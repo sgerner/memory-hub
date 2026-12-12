@@ -168,3 +168,46 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
+
+
+def test_recall_bounds_candidate_limit(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # include_inactive=False, limit=5 -> 5 + max(5, 2) = 10
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 5, "include_inactive": False},
+        )
+        assert resp.status_code == 200
+        assert [row["id"] for row in resp.json()["results"]] == ["active-1"]
+
+        # include_inactive=True, limit=5 -> 5
+        resp_inactive = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 5, "include_inactive": True},
+        )
+        assert resp_inactive.status_code == 200
+        assert {row["id"] for row in resp_inactive.json()["results"]} == {"active-1", "hidden-1"}
+
+        # include_inactive=False, limit=50 -> min(100, 50 + max(5, 25)) = 75
+        resp_50 = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 50, "include_inactive": False},
+        )
+        assert resp_50.status_code == 200
+
+        # include_inactive=True, limit=50 -> 50
+        resp_50_inactive = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 50, "include_inactive": True},
+        )
+        assert resp_50_inactive.status_code == 200
+
+    search_multi_calls = [payload for path, payload in module.service.backend.calls if path == "/search-multi"]
+    assert [payload["limit"] for payload in search_multi_calls] == [10, 5, 75, 50]

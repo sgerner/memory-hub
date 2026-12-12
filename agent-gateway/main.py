@@ -254,7 +254,10 @@ class MemoryService:
 
     async def recall(self, request: MemoryRecall) -> dict[str, Any]:
         categories = request.categories or DEFAULT_CATEGORIES
-        candidate_limit = min(100, request.limit * 3)
+        if request.include_inactive:
+            candidate_limit = request.limit
+        else:
+            candidate_limit = min(100, request.limit + max(5, request.limit // 2))
 
         async def search_category(category: str) -> dict[str, Any]:
             return await self.backend.post(
