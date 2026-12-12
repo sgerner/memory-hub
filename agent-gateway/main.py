@@ -6,6 +6,7 @@ import os
 import re
 from datetime import datetime, timezone
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
@@ -40,6 +41,7 @@ MCP_ALLOWED_ORIGINS = [
     if value.strip()
 ]
 CATEGORY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+MEMORY_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 METADATA_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 logger = logging.getLogger(__name__)
 
@@ -108,6 +110,21 @@ def validate_category(category: str) -> str:
 def require_category(category: str) -> str:
     try:
         return validate_category(category)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+
+def validate_memory_id(memory_id: str) -> str:
+    if not isinstance(memory_id, str) or not MEMORY_ID_PATTERN.fullmatch(memory_id):
+        raise ValueError(
+            "Memory ID must be 1-128 characters using letters, digits, hyphens, and underscores"
+        )
+    return memory_id
+
+
+def require_memory_id(memory_id: str) -> str:
+    try:
+        return validate_memory_id(memory_id)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
@@ -196,6 +213,11 @@ class MemorySupersede(MemoryStore):
     @classmethod
     def previous_category_is_valid(cls, value: str) -> str:
         return validate_category(value)
+
+    @field_validator("previous_id")
+    @classmethod
+    def previous_id_is_valid(cls, value: str) -> str:
+        return validate_memory_id(value)
 
 
 class Backend:
@@ -348,7 +370,11 @@ class MemoryService:
         }
 
     async def get_memory(self, category: str, memory_id: str) -> dict[str, Any]:
-        result = await self.backend.get(f"/memories/{category}/{memory_id}")
+        category = require_category(category)
+        memory_id = require_memory_id(memory_id)
+        encoded_category = quote(category, safe="")
+        encoded_memory_id = quote(memory_id, safe="")
+        result = await self.backend.get(f"/memories/{encoded_category}/{encoded_memory_id}")
         memory = result.get("memory") or {}
         return {"category": category, **memory}
 
@@ -518,6 +544,7 @@ async def memory_patch(
 ) -> dict[str, Any]:
     """Amend memory content or non-lifecycle metadata without replacing its identity."""
     require_category(category)
+    require_memory_id(memory_id)
     return await service.patch(
         category,
         memory_id,
@@ -545,6 +572,7 @@ async def memory_list(
 async def memory_get(category: str, memory_id: str) -> dict[str, Any]:
     """Fetch one full memory by category and id after recall returns a compact hit."""
     require_category(category)
+    require_memory_id(memory_id)
     return await service.get_memory(category, memory_id)
 
 
@@ -592,6 +620,7 @@ async def memory_archive(
 ) -> dict[str, Any]:
     """Remove a stale memory from normal recall while retaining its audit history."""
     require_category(category)
+    require_memory_id(memory_id)
     return await service.archive(
         category, memory_id, LifecycleReason(reason=reason, source_agent=source_agent)
     )
@@ -603,6 +632,7 @@ async def memory_forget(
 ) -> dict[str, Any]:
     """Soft-delete a memory from normal recall; physical purging remains administrative."""
     require_category(category)
+    require_memory_id(memory_id)
     return await service.forget(
         category, memory_id, LifecycleReason(reason=reason, source_agent=source_agent)
     )
@@ -677,12 +707,14 @@ async def list_memories(
 @app.get("/v1/memories/{category}/{memory_id}", dependencies=[Depends(require_gateway_token)])
 async def get_memory(category: str, memory_id: str) -> dict[str, Any]:
     require_category(category)
+    require_memory_id(memory_id)
     return await service.get_memory(category, memory_id)
 
 
 @app.patch("/v1/memories/{category}/{memory_id}", dependencies=[Depends(require_gateway_token)])
 async def patch_memory(category: str, memory_id: str, patch: MemoryPatch) -> dict[str, Any]:
     require_category(category)
+    require_memory_id(memory_id)
     return await service.patch(category, memory_id, patch)
 
 
@@ -693,6 +725,7 @@ async def archive_memory(
     category: str, memory_id: str, request: LifecycleReason
 ) -> dict[str, Any]:
     require_category(category)
+    require_memory_id(memory_id)
     return await service.archive(category, memory_id, request)
 
 
@@ -703,6 +736,7 @@ async def forget_memory(
     category: str, memory_id: str, request: LifecycleReason
 ) -> dict[str, Any]:
     require_category(category)
+    require_memory_id(memory_id)
     return await service.forget(category, memory_id, request)
 
 
@@ -714,6 +748,7 @@ async def supersede_memory(request: MemorySupersede) -> dict[str, Any]:
 @app.delete("/v1/memories/{category}/{memory_id}", dependencies=[Depends(require_admin_token)])
 async def purge_memory(category: str, memory_id: str) -> dict[str, Any]:
     require_category(category)
+    require_memory_id(memory_id)
     await backend.post("/delete", {"category": category, "id": memory_id})
     return {"success": True, "category": category, "id": memory_id, "status": "purged"}
 
