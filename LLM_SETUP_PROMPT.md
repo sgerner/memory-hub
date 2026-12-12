@@ -60,7 +60,7 @@ Restore rules:
 - Restore any local document or Obsidian source trees before starting the workers.
 - If `MEMORY_INGEST_DIR` is backed by remote mounts such as OneDrive or rclone, restore their configs and start those mount stacks before the Memory Hub workers.
 - If external sources are remote, reconnect credentials and let the workers resync.
-- If the backup repository is Kopia or another host-level backup target, make sure it includes MEMORY_DATA_DIR, /etc/docker/daemon.json, /etc/fuse.conf if relevant, any local source subtrees you want to preserve, and the stack restore helper script. The remote source-mount configs live under MEMORY_DATA_DIR. Do not include tertiary source mirrors like Obsidian here unless you explicitly want them on this host backup too.
+- If the backup repository is Kopia or another host-level backup target, make sure it includes MEMORY_DATA_DIR, /etc/docker/daemon.json, /etc/fuse.conf if relevant, any local source subtrees you want to preserve, and the stack restore helper script. Running `make init` installs `.kopiaignore` inside `MEMORY_DATA_DIR` (so exclusions apply whether Kopia snapshots `MEMORY_DATA_DIR` directly or an ancestor directory) and never modifies parent-directory `.kopiaignore` files; if a legacy parent `.kopiaignore` still contains `memory-hub/postgres/**`, `make init` leaves it untouched and prints an informational notice. The remote source-mount configs live under MEMORY_DATA_DIR. Do not include tertiary source mirrors like Obsidian here unless you explicitly want them on this host backup too.
 
 Validation:
 - Run `docker compose config` or `make up` and make sure the stack resolves cleanly.
