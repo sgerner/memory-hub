@@ -253,7 +253,7 @@ class MemoryService:
         return {"category": item.category, **result["memory"]}
 
     async def recall(self, request: MemoryRecall) -> dict[str, Any]:
-        categories = request.categories or DEFAULT_CATEGORIES
+        categories = list(dict.fromkeys(request.categories or DEFAULT_CATEGORIES))
         candidate_limit = min(100, request.limit * 3)
 
         async def search_category(category: str) -> dict[str, Any]:
@@ -271,6 +271,8 @@ class MemoryService:
 
         if len(categories) == 1:
             combined: list[dict[str, Any]] = []
+            failed_categories: list[str] = []
+            timed_out_categories: list[str] = []
             try:
                 result = await search_category(categories[0])
                 for memory in result.get("results", []):
@@ -279,6 +281,7 @@ class MemoryService:
                         combined.append({"category": categories[0], **memory})
             except (HTTPException, httpx.HTTPError):
                 combined = []
+                failed_categories = [categories[0]]
             combined.sort(
                 key=lambda row: (
                     -float(row.get("score") or 0),
@@ -286,9 +289,19 @@ class MemoryService:
                     -float(row.get("lexical_rank") or 0),
                 )
             )
-            return {"results": combined[: request.limit], "searched_categories": categories}
+            searched_categories = [c for c in categories if c not in failed_categories]
+            return {
+                "results": combined[: request.limit],
+                "searched_categories": searched_categories,
+                "partial": bool(failed_categories or timed_out_categories),
+                "failed_categories": failed_categories,
+                "timed_out_categories": timed_out_categories,
+            }
 
         combined: list[dict[str, Any]] = []
+        failed_categories: list[str] = []
+        timed_out_categories: list[str] = []
+        partial = False
         try:
             result = await self.backend.post(
                 "/search-multi",
@@ -301,6 +314,9 @@ class MemoryService:
                     "recency_decay": request.recency_decay,
                 },
             )
+            failed_categories = list(result.get("failed_categories") or [])
+            timed_out_categories = list(result.get("timed_out_categories") or [])
+            partial = bool(result.get("partial") or failed_categories or timed_out_categories)
             for memory in result.get("results", []):
                 lifecycle = memory.get("metadata", {}).get("lifecycle_status", "active")
                 if request.include_inactive or lifecycle == "active":
@@ -312,12 +328,19 @@ class MemoryService:
             )
             for category, result in zip(categories, results):
                 if isinstance(result, Exception):
+                    failed_categories.append(category)
                     logger.warning("Recall fallback search failed for category=%s query=%r: %s", category, request.query[:120], result)
                     continue
                 for memory in result.get("results", []):
                     lifecycle = memory.get("metadata", {}).get("lifecycle_status", "active")
                     if request.include_inactive or lifecycle == "active":
                         combined.append({"category": category, **memory})
+            partial = bool(failed_categories or timed_out_categories)
+
+        incomplete_categories = set(failed_categories) | set(timed_out_categories)
+        searched_categories = [
+            category for category in categories if category not in incomplete_categories
+        ]
 
         combined.sort(
             key=lambda row: (
@@ -326,7 +349,13 @@ class MemoryService:
                 -float(row.get("lexical_rank") or 0),
             )
         )
-        return {"results": combined[: request.limit], "searched_categories": categories}
+        return {
+            "results": combined[: request.limit],
+            "searched_categories": searched_categories,
+            "partial": partial,
+            "failed_categories": failed_categories,
+            "timed_out_categories": timed_out_categories,
+        }
 
     async def list_memories(
         self, category: str, limit: int, include_inactive: bool = False, offset: int = 0

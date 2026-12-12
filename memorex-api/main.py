@@ -758,6 +758,8 @@ def search_category(cur, category: str, query_text: str, emb_str: str, limit: in
     return combine_candidates(category, rows, limit, recency_decay)
 
 def hydrate_candidates(candidates: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
+    if not candidates:
+        return []
     by_category: dict[str, list[Any]] = {}
     for candidate in candidates:
         by_category.setdefault(candidate["category"], []).append(candidate["id"])
@@ -1032,7 +1034,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
 @app.post("/search-multi")
 def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
     try:
-        categories = data.categories or sorted(ALLOWED_CATEGORIES)
+        categories = list(dict.fromkeys(data.categories or sorted(ALLOWED_CATEGORIES)))
         for category in categories:
             table_for(category)
 
@@ -1047,6 +1049,9 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             response = dict(cached)
             response["cache_hit"] = True
             response["latency_ms"] = round((time.time() - started_at) * 1000, 2)
+            response.setdefault("partial", False)
+            response.setdefault("failed_categories", [])
+            response.setdefault("timed_out_categories", [])
             return response
         emb = get_cached_embedding(data.query)
         if not emb:
@@ -1055,6 +1060,8 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         sep = ","
         emb_str = f"[{sep.join(map(str, emb))}]"
         combined: list[Dict[str, Any]] = []
+        completed_categories: set[str] = set()
+        failed_set: set[str] = set()
         worker_count = min(len(categories), max(2, os.cpu_count() or 4))
         executor = ThreadPoolExecutor(max_workers=worker_count)
         futures = {
@@ -1076,7 +1083,9 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                 category = futures[future]
                 try:
                     combined.extend(future.result())
+                    completed_categories.add(category)
                 except Exception as exc:
+                    failed_set.add(category)
                     logger.warning("Search failed for category=%s query=%r: %s", category, data.query[:120], exc)
         except FuturesTimeoutError:
             logger.warning("Search budget exhausted after %d ms for query=%r", SEARCH_TOTAL_BUDGET_MS, data.query[:120])
@@ -1084,6 +1093,14 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             for future in futures:
                 future.cancel()
             executor.shutdown(wait=False, cancel_futures=True)
+
+        failed_categories = [category for category in categories if category in failed_set]
+        timed_out_categories = [
+            category
+            for category in categories
+            if category not in completed_categories and category not in failed_set
+        ]
+        partial = bool(failed_categories or timed_out_categories)
 
         combined = combine_candidates("multi", combined, fetch_limit, data.recency_decay)
         combined = hydrate_candidates(combined)
@@ -1094,8 +1111,12 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             "results": final_results,
             "latency_ms": round((time.time() - started_at) * 1000, 2),
             "cache_hit": False,
+            "partial": partial,
+            "failed_categories": failed_categories,
+            "timed_out_categories": timed_out_categories,
         }
-        put_cached_search(cache_key, response)
+        if not partial:
+            put_cached_search(cache_key, response)
         return response
     except Exception as e:
         logger.error(f"Error in /search-multi: {e}")

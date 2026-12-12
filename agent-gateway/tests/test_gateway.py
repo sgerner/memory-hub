@@ -1,5 +1,6 @@
 import importlib
 
+import httpx
 from fastapi.testclient import TestClient
 
 
@@ -168,3 +169,109 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
+
+
+def test_recall_propagates_partial_metadata_from_search_multi(monkeypatch):
+    module = app(monkeypatch)
+
+    class PartialBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/search-multi":
+                return {
+                    "success": True,
+                    "partial": True,
+                    "failed_categories": ["emails"],
+                    "timed_out_categories": ["code"],
+                    "results": [
+                        {
+                            "id": "agent-1",
+                            "category": "agent",
+                            "document": "active agent note",
+                            "metadata": {},
+                            "distance": 0.1,
+                        },
+                        {
+                            "id": "agent-hidden",
+                            "category": "agent",
+                            "document": "hidden",
+                            "metadata": {"lifecycle_status": "forgotten"},
+                            "distance": 0.05,
+                        },
+                    ],
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = PartialBackend()
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "project notes", "categories": ["agent", "emails", "code"]},
+        ).json()
+
+    assert [row["id"] for row in recalled["results"]] == ["agent-1"]
+    assert recalled["partial"] is True
+    assert recalled["failed_categories"] == ["emails"]
+    assert recalled["timed_out_categories"] == ["code"]
+    assert recalled["searched_categories"] == ["agent"]
+
+
+def test_recall_complete_multi_category_returns_non_partial(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "categories": ["agent", "code"]},
+        ).json()
+
+    assert [row["id"] for row in recalled["results"]] == ["active-1"]
+    assert recalled["partial"] is False
+    assert recalled["failed_categories"] == []
+    assert recalled["timed_out_categories"] == []
+    assert recalled["searched_categories"] == ["agent", "code"]
+
+
+def test_recall_fallback_tracks_failed_categories(monkeypatch):
+    module = app(monkeypatch)
+
+    class FallbackPartialBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/search-multi":
+                raise httpx.ConnectError("search-multi unavailable")
+            if path == "/search":
+                category = payload["category"]
+                if category == "emails":
+                    raise httpx.ReadTimeout("emails timed out")
+                return {
+                    "results": [
+                        {
+                            "id": f"{category}-1",
+                            "document": f"{category} doc",
+                            "metadata": {},
+                            "distance": 0.2,
+                        }
+                    ]
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = FallbackPartialBackend()
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "fallback check", "categories": ["agent", "emails", "code"]},
+        ).json()
+
+    assert {row["id"] for row in recalled["results"]} == {"agent-1", "code-1"}
+    assert recalled["partial"] is True
+    assert recalled["failed_categories"] == ["emails"]
+    assert recalled["timed_out_categories"] == []
+    assert recalled["searched_categories"] == ["agent", "code"]
+
