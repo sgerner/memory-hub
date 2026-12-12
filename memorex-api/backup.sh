@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+umask 077
 
 BACKUP_ROOT="${BACKUP_ROOT:-/backups}"
 DB_BACKUP_DIR="${DB_BACKUP_DIR:-$BACKUP_ROOT/agentmemory-db}"
@@ -37,7 +38,9 @@ case "$DB_DUMP_JOBS" in
     ;;
 esac
 
-mkdir -p "$BACKUP_ROOT" "$(dirname "$STATUS_PATH")"
+mkdir -p "$BACKUP_ROOT"
+chmod 700 "$BACKUP_ROOT"
+(umask 022 && mkdir -p "$(dirname "$STATUS_PATH")")
 
 tmp_db_dir=""
 tmp_settings_file=""
@@ -79,6 +82,7 @@ write_status() {
   }
 }
 EOF
+  chmod 644 "$tmp_status"
   mv "$tmp_status" "$STATUS_PATH"
 }
 
@@ -98,6 +102,13 @@ wait_for_database() {
     sleep 5
     elapsed=$((elapsed + 5))
   done
+}
+
+harden_database_dump() {
+  target_dir="$1"
+  chmod 700 "$target_dir" &&
+    find "$target_dir" -type d -exec chmod 700 {} + &&
+    find "$target_dir" -type f -exec chmod 600 {} +
 }
 
 publish_database_dump() {
@@ -169,6 +180,10 @@ run_backup_cycle() {
     last_error=$(json_string "pg_restore validation failed; the previous backup was retained")
   elif ! tar -czf "$tmp_settings_file" -C "$SETTINGS_SOURCE" .; then
     last_error=$(json_string "Failed to archive settings source $SETTINGS_SOURCE; the previous backup was retained")
+  elif ! harden_database_dump "$tmp_db_dir"; then
+    last_error=$(json_string "Failed to restrict permissions on the database backup; the previous backup was retained")
+  elif ! chmod 600 "$tmp_settings_file"; then
+    last_error=$(json_string "Failed to restrict permissions on the settings backup; the previous backup was retained")
   elif ! publish_database_dump "$tmp_db_dir"; then
     last_error=$(json_string "Failed to publish the database backup; the previous backup was retained")
   elif ! publish_settings_archive "$tmp_settings_file"; then
@@ -191,7 +206,7 @@ run_backup_cycle() {
   "backup_root": "$BACKUP_ROOT"
 }
 EOF
-    if ! mv "$manifest_tmp" "$MANIFEST_PATH"; then
+    if ! chmod 600 "$manifest_tmp" || ! mv "$manifest_tmp" "$MANIFEST_PATH"; then
       rm -f "$manifest_tmp"
       last_error=$(json_string "Failed to publish backup manifest")
     else
