@@ -50,7 +50,7 @@ REDIS_URL = os.getenv("REDIS_URL", "").strip()
 RERANKER_ENABLED = os.getenv("RERANKER_ENABLED", "true").lower() in {"1", "true", "yes"}
 LEXICAL_INDEX_CATEGORIES = {
     item.strip()
-    for item in os.getenv("LEXICAL_INDEX_CATEGORIES", "agent,emails,obsidian,documents").split(",")
+    for item in os.getenv("LEXICAL_INDEX_CATEGORIES", "agent,emails,obsidian,documents,code").split(",")
     if item.strip()
 }
 LEXICAL_STOP_WORDS = {
@@ -712,6 +712,16 @@ def search_category(cur, category: str, query_text: str, emb_str: str, limit: in
         return []
 
     where_sql, where_vals = build_metadata_where(metadata, filters, existing_cols)
+    vector_conditions = ["t.embedding IS NOT NULL"]
+    if "embedding_status" in existing_cols:
+        vector_conditions.append(
+            "COALESCE(LOWER(t.embedding_status), '') NOT IN ('pending', 'retry', 'processing')"
+        )
+    vector_where_sql = (
+        f"{where_sql} AND {' AND '.join(vector_conditions)}"
+        if where_sql
+        else f"WHERE {' AND '.join(vector_conditions)}"
+    )
     vector_limit = max(limit * 3, 20)
     lexical_limit = max(limit * SEARCH_LEXICAL_MULTIPLIER, 20)
 
@@ -720,7 +730,7 @@ def search_category(cur, category: str, query_text: str, emb_str: str, limit: in
                embedding::halfvec({EMBEDDING_DIMS}) <=> CAST(%s AS halfvec({EMBEDDING_DIMS})) AS distance,
                0.0::double precision AS lexical_rank
         FROM {table_name} t
-        {where_sql}
+        {vector_where_sql}
         ORDER BY embedding::halfvec({EMBEDDING_DIMS}) <=> CAST(%s AS halfvec({EMBEDDING_DIMS})) ASC
         LIMIT %s
     """
@@ -1270,6 +1280,7 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                     embedding_source_override = None
                 set_clauses.extend(
                     [
+                        "embedding = NULL",
                         "embedding_status = %s",
                         "embedding_source_text = %s",
                         "embedding_queued_at = %s",
