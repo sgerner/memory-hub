@@ -655,6 +655,29 @@ def text_score(rank: Any, max_rank: float) -> float:
         return 0.0
     return max(0.0, min(1.0, value / max_rank))
 
+def _parse_float(value: Any, default: float) -> float:
+    if value is None:
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(parsed):
+        return default
+    return parsed
+
+
+def candidate_sort_key(item: Dict[str, Any]) -> tuple[float, float, float, str, str]:
+    raw_id = item.get("id")
+    return (
+        -_parse_float(item.get("score"), 0.0),
+        _parse_float(item.get("distance"), 99.0),
+        -_parse_float(item.get("lexical_rank"), 0.0),
+        str(item.get("category") or ""),
+        "" if raw_id is None else str(raw_id),
+    )
+
+
 def combine_candidates(category: str, rows: list[Dict[str, Any]], limit: int, recency_decay: Optional[float] = None) -> list[Dict[str, Any]]:
     max_rank = max((float(row.get("lexical_rank") or 0) for row in rows), default=0.0)
     by_id: dict[str, Dict[str, Any]] = {}
@@ -702,7 +725,7 @@ def combine_candidates(category: str, rows: list[Dict[str, Any]], limit: int, re
         row["score"] = score
         results.append(row)
 
-    results.sort(key=lambda item: (-float(item.get("score") or 0), float(item.get("distance") or 99), -float(item.get("lexical_rank") or 0)))
+    results.sort(key=candidate_sort_key)
     return results[:limit]
 
 def search_category(cur, category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None) -> list[Dict[str, Any]]:
@@ -1055,6 +1078,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         sep = ","
         emb_str = f"[{sep.join(map(str, emb))}]"
         combined: list[Dict[str, Any]] = []
+        results_by_category: dict[str, list[Dict[str, Any]]] = {}
         worker_count = min(len(categories), max(2, os.cpu_count() or 4))
         executor = ThreadPoolExecutor(max_workers=worker_count)
         futures = {
@@ -1075,7 +1099,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             for future in as_completed(futures, timeout=SEARCH_TOTAL_BUDGET_MS / 1000):
                 category = futures[future]
                 try:
-                    combined.extend(future.result())
+                    results_by_category[category] = future.result()
                 except Exception as exc:
                     logger.warning("Search failed for category=%s query=%r: %s", category, data.query[:120], exc)
         except FuturesTimeoutError:
@@ -1084,6 +1108,9 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             for future in futures:
                 future.cancel()
             executor.shutdown(wait=False, cancel_futures=True)
+
+        for category in categories:
+            combined.extend(results_by_category.get(category, []))
 
         combined = combine_candidates("multi", combined, fetch_limit, data.recency_decay)
         combined = hydrate_candidates(combined)

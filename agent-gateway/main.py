@@ -2,6 +2,7 @@ import asyncio
 import logging
 import contextlib
 import hmac
+import math
 import os
 import re
 from datetime import datetime, timezone
@@ -227,6 +228,29 @@ class Backend:
         return response.json()
 
 
+def _parse_float(value: Any, default: float) -> float:
+    if value is None:
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(parsed):
+        return default
+    return parsed
+
+
+def candidate_sort_key(row: dict[str, Any]) -> tuple[float, float, float, str, str]:
+    raw_id = row.get("id")
+    return (
+        -_parse_float(row.get("score"), 0.0),
+        _parse_float(row.get("distance"), 99.0),
+        -_parse_float(row.get("lexical_rank"), 0.0),
+        str(row.get("category") or ""),
+        "" if raw_id is None else str(raw_id),
+    )
+
+
 class MemoryService:
     def __init__(self, backend: Backend) -> None:
         self.backend = backend
@@ -279,13 +303,7 @@ class MemoryService:
                         combined.append({"category": categories[0], **memory})
             except (HTTPException, httpx.HTTPError):
                 combined = []
-            combined.sort(
-                key=lambda row: (
-                    -float(row.get("score") or 0),
-                    float(row.get("distance") or 99),
-                    -float(row.get("lexical_rank") or 0),
-                )
-            )
+            combined.sort(key=candidate_sort_key)
             return {"results": combined[: request.limit], "searched_categories": categories}
 
         combined: list[dict[str, Any]] = []
@@ -319,13 +337,7 @@ class MemoryService:
                     if request.include_inactive or lifecycle == "active":
                         combined.append({"category": category, **memory})
 
-        combined.sort(
-            key=lambda row: (
-                -float(row.get("score") or 0),
-                float(row.get("distance") or 99),
-                -float(row.get("lexical_rank") or 0),
-            )
-        )
+        combined.sort(key=candidate_sort_key)
         return {"results": combined[: request.limit], "searched_categories": categories}
 
     async def list_memories(

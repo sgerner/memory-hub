@@ -168,3 +168,92 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
+
+
+class RankingFakeBackend:
+    def __init__(self, search_results: list[dict] | None = None, multi_results: list[dict] | None = None) -> None:
+        self.search_results = search_results or []
+        self.multi_results = multi_results or []
+
+    async def post(self, path: str, payload: dict) -> dict:
+        if path == "/search":
+            return {"results": list(self.search_results)}
+        if path == "/search-multi":
+            return {"results": list(self.multi_results)}
+        return {"success": True}
+
+
+def test_recall_single_category_zero_distance_tie_at_limit_one(monkeypatch):
+    module = app(monkeypatch)
+    module.service.backend = RankingFakeBackend(
+        search_results=[
+            {"id": "lexical-only", "document": "lex", "metadata": {}, "score": 0.8, "distance": None, "lexical_rank": 0.9},
+            {"id": "near-match", "document": "near", "metadata": {}, "score": 0.8, "distance": 0.15, "lexical_rank": 0.5},
+            {"id": "exact-match", "document": "exact", "metadata": {}, "score": 0.8, "distance": 0.0, "lexical_rank": 0.0},
+        ]
+    )
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        top1 = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "exact", "categories": ["agent"], "limit": 1},
+        ).json()
+        assert [row["id"] for row in top1["results"]] == ["exact-match"]
+
+        all_rows = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "exact", "categories": ["agent"], "limit": 5},
+        ).json()
+        assert [row["id"] for row in all_rows["results"]] == ["exact-match", "near-match", "lexical-only"]
+
+
+def test_recall_multi_category_zero_distance_mixed_ids_and_reversed_order(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    forward_rows = [
+        {"id": "exact-zero", "category": "code", "document": "exact", "metadata": {}, "score": 0.9, "distance": 0.0, "lexical_rank": 0.0},
+        {"id": "near-same-score", "category": "agent", "document": "near", "metadata": {}, "score": 0.9, "distance": 0.25, "lexical_rank": 0.5},
+        {"id": 2, "category": "agent", "document": "tie-int-2", "metadata": {}, "score": 0.5, "distance": 0.3, "lexical_rank": 0.0},
+        {"id": "10", "category": "agent", "document": "tie-str-10", "metadata": {}, "score": 0.5, "distance": 0.3, "lexical_rank": 0.0},
+        {"id": 1, "category": "agent", "document": "tie-int-1", "metadata": {}, "score": 0.5, "distance": 0.3, "lexical_rank": 0.0},
+        {"id": 0, "category": "code", "document": "tie-int-0", "metadata": {}, "score": 0.5, "distance": 0.3, "lexical_rank": 0.0},
+        {"id": "lex-none", "category": "agent", "document": "lex", "metadata": {}, "score": 0.5, "distance": None, "lexical_rank": 0.0},
+    ]
+
+    with TestClient(module.app) as client:
+        module.service.backend = RankingFakeBackend(multi_results=forward_rows)
+        top1 = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "test", "categories": ["agent", "code"], "limit": 1},
+        ).json()
+        assert [row["id"] for row in top1["results"]] == ["exact-zero"]
+
+        forward_res = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "test", "categories": ["agent", "code"], "limit": 10},
+        ).json()
+
+        module.service.backend = RankingFakeBackend(multi_results=list(reversed(forward_rows)))
+        reversed_res = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "test", "categories": ["agent", "code"], "limit": 10},
+        ).json()
+
+        expected = [
+            ("code", "exact-zero"),
+            ("agent", "near-same-score"),
+            ("agent", "1"),
+            ("agent", "10"),
+            ("agent", "2"),
+            ("code", "0"),
+            ("agent", "lex-none"),
+        ]
+        assert [(row["category"], str(row["id"])) for row in forward_res["results"]] == expected
+        assert [(row["category"], str(row["id"])) for row in reversed_res["results"]] == expected
