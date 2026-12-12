@@ -91,6 +91,52 @@ async def connect_db_with_retry():
             delay = min(DB_RETRY_MAX_DELAY_SECONDS, max(delay * 2, 0.5))
 
 
+def enrichment_filter_for_table(cur, table_name: str) -> str:
+    cur.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name=%s AND column_name='needs_enrichment'",
+        (table_name,),
+    )
+    if cur.fetchone():
+        return "AND COALESCE(LOWER(needs_enrichment), 'false') NOT IN ('true', '1', 'yes')"
+    return ""
+
+
+def count_pending_items(cur, categories: List[str]) -> tuple[bool, bool]:
+    any_left = False
+    due_left = False
+    for category in categories:
+        table_name = f"memory_{category}"
+        cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
+        if not cur.fetchone()["to_regclass"]:
+            continue
+        enrichment_filter = enrichment_filter_for_table(cur, table_name)
+        cur.execute(
+            f"""
+            SELECT
+                COUNT(*) AS total_count,
+                COUNT(*) FILTER (
+                    WHERE CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
+                       OR (
+                           embedding_status = 'processing'
+                           AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
+                       )
+                ) AS due_count
+            FROM {table_name}
+            WHERE (
+                embedding IS NULL
+                OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry', 'processing')
+            )
+            {enrichment_filter}
+            """
+        )
+        counts = cur.fetchone()
+        if counts["total_count"] > 0:
+            any_left = True
+        if counts["due_count"] > 0:
+            due_left = True
+    return any_left, due_left
+
+
 def ensure_tracking_columns(conn, table_name: str):
     with conn.cursor() as cur:
         cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s", (table_name,))
@@ -271,14 +317,8 @@ async def migrate_table(category):
                 return 0
 
         ensure_tracking_columns(conn, table_name)
-        enrichment_filter = ""
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT column_name FROM information_schema.columns WHERE table_name=%s AND column_name='needs_enrichment'",
-                (table_name,)
-            )
-            if cur.fetchone():
-                enrichment_filter = "AND COALESCE(LOWER(needs_enrichment), 'false') NOT IN ('true', '1', 'yes')"
+            enrichment_filter = enrichment_filter_for_table(cur, table_name)
 
         with conn.cursor() as cur:
             cur.execute(
@@ -492,40 +532,10 @@ async def main():
         for category in categories:
             total_processed += await migrate_table(category)
 
-        any_left = False
-        due_left = False
         conn = await connect_db_with_retry()
         try:
             with conn.cursor() as cur:
-                for category in categories:
-                    table_name = f"memory_{category}"
-                    cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
-                    if not cur.fetchone()["to_regclass"]:
-                        continue
-                    cur.execute(
-                        f"""
-                        SELECT
-                            COUNT(*) AS total_count,
-                            COUNT(*) FILTER (
-                                WHERE CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
-                                   OR (
-                                       embedding_status = 'processing'
-                                       AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
-                                   )
-                            ) AS due_count
-                        FROM {table_name}
-                        WHERE (
-                            embedding IS NULL
-                            OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry', 'processing')
-                        )
-                        AND COALESCE(LOWER(needs_enrichment), 'false') NOT IN ('true', '1', 'yes')
-                        """
-                    )
-                    counts = cur.fetchone()
-                    if counts["total_count"] > 0:
-                        any_left = True
-                    if counts["due_count"] > 0:
-                        due_left = True
+                any_left, due_left = count_pending_items(cur, categories)
         finally:
             conn.close()
 

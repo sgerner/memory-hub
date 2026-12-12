@@ -46,6 +46,11 @@ services:
       - "autovacuum_vacuum_scale_factor=0.02"
     networks:
       - memory-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
       - "diun.enable=false"
@@ -107,7 +112,7 @@ services:
       - "${AGENTMEMORY_PORT:-3111}:3111"
     depends_on:
       memory-db:
-        condition: service_started
+        condition: service_healthy
       ollama:
         condition: service_started
       search-cache:
@@ -151,8 +156,10 @@ services:
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
     depends_on:
-      - memory-db
-      - ollama
+      memory-db:
+        condition: service_healthy
+      ollama:
+        condition: service_started
     networks:
       - memory-internal
       - proxy
@@ -192,7 +199,8 @@ services:
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
     depends_on:
-      - memory-db
+      memory-db:
+        condition: service_healthy
     networks:
       - memory-internal
       - proxy
@@ -223,7 +231,8 @@ services:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings:/settings:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
     depends_on:
-      - memory-db
+      memory-db:
+        condition: service_healthy
     networks:
       - memory-internal
     labels:

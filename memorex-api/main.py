@@ -123,8 +123,37 @@ search_cache_lock = threading.Lock()
 search_cache: dict[str, tuple[float, Dict[str, Any]]] = {}
 schema_cache_lock = threading.Lock()
 schema_cache: dict[str, tuple[set[str], bool]] = {}
+table_index_locks_guard = threading.Lock()
+table_index_locks: dict[str, threading.RLock] = {}
 search_generation = 0
 redis_client = redis.Redis.from_url(REDIS_URL, decode_responses=True) if redis and REDIS_URL else None
+
+DB_POOL_INIT_MAX_ATTEMPTS = int(os.getenv("DB_POOL_INIT_MAX_ATTEMPTS", "10"))
+DB_POOL_INIT_INITIAL_DELAY_SECONDS = float(os.getenv("DB_POOL_INIT_INITIAL_DELAY_SECONDS", "1.0"))
+DB_POOL_INIT_MAX_DELAY_SECONDS = float(os.getenv("DB_POOL_INIT_MAX_DELAY_SECONDS", "15.0"))
+INDEX_BOOTSTRAP_MAX_ATTEMPTS = int(os.getenv("INDEX_BOOTSTRAP_MAX_ATTEMPTS", "0"))
+INDEX_BOOTSTRAP_INITIAL_DELAY_SECONDS = float(os.getenv("INDEX_BOOTSTRAP_INITIAL_DELAY_SECONDS", "2.0"))
+INDEX_BOOTSTRAP_MAX_DELAY_SECONDS = float(os.getenv("INDEX_BOOTSTRAP_MAX_DELAY_SECONDS", "30.0"))
+INDEXED_COLUMNS = {
+    "account",
+    "folder",
+    "uid",
+    "message_id",
+    "needs_enrichment",
+    "lifecycle_status",
+    "embedding",
+    "embedding_status",
+    "embedding_available_at",
+}
+
+
+def _get_table_lock(table_name: str) -> threading.RLock:
+    with table_index_locks_guard:
+        lock = table_index_locks.get(table_name)
+        if lock is None:
+            lock = threading.RLock()
+            table_index_locks[table_name] = lock
+        return lock
 
 
 def utc_now() -> str:
@@ -153,93 +182,111 @@ def rerank_candidates(query_text: str, candidates: list[Dict[str, Any]], limit: 
     return candidates[:limit]
 
 
-def ensure_vector_indexes():
-    try:
-        with get_db_connection() as conn:
-            conn.autocommit = True
+def _ensure_table_indexes_on_connection(
+    conn,
+    category: str,
+    *,
+    concurrently: bool = True,
+    prewarm: bool = True,
+) -> bool:
+    table_name = table_for(category)
+    lock_key = f"memorex:index:{table_name}"
+    use_session_advisory_lock = bool(concurrently or getattr(conn, "autocommit", False))
+    advisory_locked = False
+    with _get_table_lock(table_name):
+        try:
             with conn.cursor() as cur:
+                if use_session_advisory_lock:
+                    cur.execute("SELECT pg_advisory_lock(hashtext(%s))", (lock_key,))
+                    advisory_locked = True
+                else:
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
+
                 cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
                 cur.execute("CREATE EXTENSION IF NOT EXISTS pg_prewarm")
-                for category in sorted(ALLOWED_CATEGORIES):
-                    table_name = table_for(category)
-                    cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
-                    if not cur.fetchone()["to_regclass"]:
-                        continue
 
-                    existing_cols = existing_columns(cur, table_name)
+                cur.execute("SELECT to_regclass(%s) AS table_ref", (f"public.{table_name}",))
+                table_row = cur.fetchone()
+                if not table_row or not table_row["table_ref"]:
+                    return False
 
-                    if category == "emails" and {"account", "folder", "uid"}.issubset(existing_cols):
-                        email_index_name = f"{table_name}_account_folder_uid_idx"
-                        cur.execute("SELECT to_regclass(%s)", (f"public.{email_index_name}",))
-                        if not cur.fetchone()["to_regclass"]:
-                            logger.info("Creating email lookup index %s on %s", email_index_name, table_name)
-                            cur.execute(f"CREATE INDEX CONCURRENTLY {email_index_name} ON {table_name} (account, folder, uid)")
-                            logger.info("Email lookup index ready: %s", email_index_name)
+                cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s", (table_name,))
+                existing_cols = {row["column_name"] for row in cur.fetchall()}
 
-                    if category == "emails" and {"account", "message_id"}.issubset(existing_cols):
-                        email_msg_index_name = f"{table_name}_account_message_id_idx"
-                        cur.execute("SELECT to_regclass(%s)", (f"public.{email_msg_index_name}",))
-                        if not cur.fetchone()["to_regclass"]:
-                            logger.info("Creating email message_id lookup index %s on %s", email_msg_index_name, table_name)
-                            cur.execute(f"CREATE INDEX CONCURRENTLY {email_msg_index_name} ON {table_name} (account, message_id)")
-                            logger.info("Email message_id lookup index ready: %s", email_msg_index_name)
-
-                    operational_indexes: list[tuple[str, str]] = []
-                    if "embedding_status" in existing_cols:
-                        operational_indexes.append(
-                            (
-                                f"{table_name}_embedding_status_available_idx",
-                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (lower(embedding_status), embedding_available_at, id)",
-                            )
+                index_specs: list[tuple[str, str, str]] = []
+                if category == "emails" and {"account", "folder", "uid"}.issubset(existing_cols):
+                    index_specs.append(
+                        (
+                            "email lookup",
+                            f"{table_name}_account_folder_uid_idx",
+                            f"ON {table_name} (account, folder, uid)",
                         )
-                    if "embedding" in existing_cols:
-                        operational_indexes.append(
-                            (
-                                f"{table_name}_embedding_missing_idx",
-                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (id) WHERE embedding IS NULL",
-                            )
+                    )
+                if category == "emails" and {"account", "message_id"}.issubset(existing_cols):
+                    index_specs.append(
+                        (
+                            "email message_id lookup",
+                            f"{table_name}_account_message_id_idx",
+                            f"ON {table_name} (account, message_id)",
                         )
-                    if "needs_enrichment" in existing_cols:
-                        operational_indexes.append(
-                            (
-                                f"{table_name}_needs_enrichment_id_idx",
-                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (LOWER(needs_enrichment), id DESC)",
-                            )
+                    )
+
+                if {"embedding_status", "embedding_available_at"}.issubset(existing_cols):
+                    index_specs.append(
+                        (
+                            "operational",
+                            f"{table_name}_embedding_status_available_idx",
+                            f"ON {table_name} (lower(embedding_status), embedding_available_at, id)",
                         )
-                    if "lifecycle_status" in existing_cols:
-                        operational_indexes.append(
-                            (
-                                f"{table_name}_lifecycle_status_id_idx",
-                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (lifecycle_status, id DESC)",
-                            )
+                    )
+                if "embedding" in existing_cols:
+                    index_specs.append(
+                        (
+                            "operational",
+                            f"{table_name}_embedding_missing_idx",
+                            f"ON {table_name} (id) WHERE embedding IS NULL",
                         )
-
-                    for index_name, create_sql in operational_indexes:
-                        cur.execute("SELECT to_regclass(%s)", (f"public.{index_name}",))
-                        if not cur.fetchone()["to_regclass"]:
-                            logger.info("Creating operational index %s on %s", index_name, table_name)
-                            cur.execute(create_sql.format(name=index_name))
-                            logger.info("Operational index ready: %s", index_name)
-
-                    index_name = f"{table_name}_embedding_halfvec_hnsw_idx"
-                    cur.execute("SELECT to_regclass(%s)", (f"public.{index_name}",))
-                    if not cur.fetchone()["to_regclass"]:
-                        logger.info("Creating vector index %s on %s", index_name, table_name)
-                        cur.execute(
-                            f"CREATE INDEX CONCURRENTLY {index_name} ON {table_name} USING hnsw ((embedding::halfvec({EMBEDDING_DIMS})) halfvec_cosine_ops) WITH (m=32, ef_construction=128)"
+                    )
+                if "needs_enrichment" in existing_cols:
+                    index_specs.append(
+                        (
+                            "operational",
+                            f"{table_name}_needs_enrichment_id_idx",
+                            f"ON {table_name} (LOWER(needs_enrichment), id DESC)",
                         )
-                        logger.info("Vector index ready: %s", index_name)
+                    )
+                if "lifecycle_status" in existing_cols:
+                    index_specs.append(
+                        (
+                            "operational",
+                            f"{table_name}_lifecycle_status_id_idx",
+                            f"ON {table_name} (lifecycle_status, id DESC)",
+                        )
+                    )
 
-                    # Prewarm the vector index
-                    try:
-                        cur.execute("SELECT pg_prewarm(%s)", (index_name,))
-                        logger.info("Prewarmed vector index: %s", index_name)
-                    except Exception as pwe:
-                        logger.warning("Failed to prewarm index %s: %s", index_name, pwe)
+                hnsw_index_name = f"{table_name}_embedding_halfvec_hnsw_idx"
+                if "embedding" in existing_cols:
+                    index_specs.append(
+                        (
+                            "vector",
+                            hnsw_index_name,
+                            f"ON {table_name} USING hnsw ((embedding::halfvec({EMBEDDING_DIMS})) halfvec_cosine_ops) WITH (m=32, ef_construction=128)",
+                        )
+                    )
 
-                    if category not in LEXICAL_INDEX_CATEGORIES:
-                        continue
-                    lexical_index_name = f"{table_name}_document_50k_simple_tsv_idx"
+                if category in LEXICAL_INDEX_CATEGORIES and "document" in existing_cols:
+                    index_specs.append(
+                        (
+                            "lexical",
+                            f"{table_name}_document_50k_simple_tsv_idx",
+                            f"ON {table_name} USING gin (to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})))",
+                        )
+                    )
+
+                create_prefix = "CREATE INDEX CONCURRENTLY IF NOT EXISTS" if concurrently else "CREATE INDEX IF NOT EXISTS"
+                drop_prefix = "DROP INDEX CONCURRENTLY IF EXISTS" if concurrently else "DROP INDEX IF EXISTS"
+
+                for label, index_name, index_def in index_specs:
                     cur.execute(
                         """
                         SELECT i.indisvalid AND i.indisready AS ready
@@ -247,37 +294,144 @@ def ensure_vector_indexes():
                         JOIN pg_class c ON c.oid = i.indexrelid
                         WHERE c.relname = %s
                         """,
-                        (lexical_index_name,),
+                        (index_name,),
                     )
-                    lexical_status = cur.fetchone()
-                    if lexical_status and not lexical_status["ready"]:
-                        logger.info("Dropping invalid lexical index %s on %s", lexical_index_name, table_name)
-                        cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {lexical_index_name}")
-                        lexical_status = None
-                    if not lexical_status:
-                        logger.info("Creating lexical index %s on %s", lexical_index_name, table_name)
-                        cur.execute(
-                            f"CREATE INDEX CONCURRENTLY {lexical_index_name} ON {table_name} USING gin (to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})))"
-                        )
-                        logger.info("Lexical index ready: %s", lexical_index_name)
-    except Exception as exc:
-        logger.error("Vector index bootstrap failed: %s", exc)
+                    index_status = cur.fetchone()
+                    if index_status and not index_status["ready"]:
+                        logger.info("Dropping invalid %s index %s on %s", label, index_name, table_name)
+                        cur.execute(f"{drop_prefix} {index_name}")
+                        index_status = None
+                    if not index_status:
+                        logger.info("Creating %s index %s on %s", label, index_name, table_name)
+                        cur.execute(f"{create_prefix} {index_name} {index_def}")
+                        logger.info("%s index ready: %s", label.capitalize(), index_name)
+
+                if prewarm and "embedding" in existing_cols:
+                    try:
+                        cur.execute("SELECT pg_prewarm(%s)", (hnsw_index_name,))
+                        logger.info("Prewarmed vector index: %s", hnsw_index_name)
+                    except Exception as pwe:
+                        logger.warning("Failed to prewarm index %s: %s", hnsw_index_name, pwe)
+
+            if not getattr(conn, "autocommit", False):
+                conn.commit()
+        finally:
+            if advisory_locked:
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT pg_advisory_unlock(hashtext(%s))", (lock_key,))
+                except Exception:
+                    pass
+            with schema_cache_lock:
+                schema_cache.pop(table_name, None)
+    return True
+
+
+def ensure_table_indexes(
+    category: str,
+    *,
+    conn=None,
+    concurrently: bool = True,
+    prewarm: bool = True,
+) -> bool:
+    if conn is not None:
+        return _ensure_table_indexes_on_connection(
+            conn,
+            category,
+            concurrently=concurrently,
+            prewarm=prewarm,
+        )
+    with get_db_connection() as pooled_conn:
+        if concurrently:
+            pooled_conn.autocommit = True
+        return _ensure_table_indexes_on_connection(
+            pooled_conn,
+            category,
+            concurrently=concurrently,
+            prewarm=prewarm,
+        )
+
+
+def ensure_vector_indexes(
+    *,
+    max_attempts: int = INDEX_BOOTSTRAP_MAX_ATTEMPTS,
+    initial_delay: float = INDEX_BOOTSTRAP_INITIAL_DELAY_SECONDS,
+    max_delay: float = INDEX_BOOTSTRAP_MAX_DELAY_SECONDS,
+) -> bool:
+    delay = max(0.1, initial_delay)
+    attempt = 0
+    while True:
+        try:
+            with get_db_connection() as conn:
+                conn.autocommit = True
+                with conn.cursor() as cur:
+                    cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                    cur.execute("CREATE EXTENSION IF NOT EXISTS pg_prewarm")
+                for category in sorted(ALLOWED_CATEGORIES):
+                    ensure_table_indexes(
+                        category,
+                        conn=conn,
+                        concurrently=True,
+                        prewarm=True,
+                    )
+            return True
+        except Exception as exc:
+            attempt += 1
+            if max_attempts > 0 and attempt >= max_attempts:
+                logger.error("Vector index bootstrap failed after %d attempts: %s", attempt, exc)
+                return False
+            logger.warning(
+                "Vector index bootstrap failed (attempt %d): %s. Retrying in %.1fs...",
+                attempt,
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+            delay = min(max_delay, max(delay * 2, 0.1))
 
 
 db_pool = None
 
+
+def init_db_pool(
+    *,
+    max_attempts: int = DB_POOL_INIT_MAX_ATTEMPTS,
+    initial_delay: float = DB_POOL_INIT_INITIAL_DELAY_SECONDS,
+    max_delay: float = DB_POOL_INIT_MAX_DELAY_SECONDS,
+):
+    global db_pool
+    attempts_limit = max(1, max_attempts)
+    delay = max(0.1, initial_delay)
+    for attempt in range(1, attempts_limit + 1):
+        try:
+            db_pool = ThreadedConnectionPool(
+                1, 50,
+                dbname=POSTGRES_DB,
+                user=POSTGRES_USER,
+                password=POSTGRES_PASSWORD,
+                host=POSTGRES_HOST,
+                port=POSTGRES_PORT,
+                cursor_factory=RealDictCursor
+            )
+            return db_pool
+        except Exception as exc:
+            if attempt >= attempts_limit:
+                logger.error("Database pool initialization failed after %d attempts: %s", attempt, exc)
+                raise
+            logger.warning(
+                "Database pool initialization failed (attempt %d/%d): %s. Retrying in %.1fs...",
+                attempt,
+                attempts_limit,
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+            delay = min(max_delay, max(delay * 2, 0.1))
+
+
 @app.on_event("startup")
 async def bootstrap_background_tasks():
-    global db_pool
-    db_pool = ThreadedConnectionPool(
-        1, 50,
-        dbname=POSTGRES_DB,
-        user=POSTGRES_USER,
-        password=POSTGRES_PASSWORD,
-        host=POSTGRES_HOST,
-        port=POSTGRES_PORT,
-        cursor_factory=RealDictCursor
-    )
+    init_db_pool()
     threading.Thread(target=ensure_vector_indexes, daemon=True).start()
 
 @app.on_event("shutdown")
@@ -797,46 +951,80 @@ def search_category_parallel(category: str, query_text: str, emb_str: str, limit
 
 def _ensure_table(conn, category: str, metadata: Dict[str, Any]):
     table_name = table_for(category)
-    with conn.cursor() as cur:
-        # Create table if not exists
-        cur.execute(f'''
-            CREATE TABLE IF NOT EXISTS {table_name} (
-                id SERIAL PRIMARY KEY,
-                document TEXT NOT NULL,
-                embedding vector({EMBEDDING_DIMS}),
-                created_at TEXT,
-                updated_at TEXT
-            )
-        ''')
-        
-        # Check existing columns
-        cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s", (table_name,))
-        existing_cols = {row['column_name'] for row in cur.fetchall()}
+    table_created = False
+    added_columns: set[str] = set()
+    with _get_table_lock(table_name):
+        with conn.cursor() as cur:
+            cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            cur.execute("SELECT to_regclass(%s) AS table_ref", (f"public.{table_name}",))
+            table_row = cur.fetchone()
+            table_created = not bool(table_row and table_row["table_ref"])
 
-        control_columns = {
-            "embedding_source_text": "TEXT",
-            "embedding_status": "TEXT",
-            "embedding_queued_at": "TEXT",
-            "embedding_started_at": "TEXT",
-            "embedding_finished_at": "TEXT",
-            "embedding_available_at": "TEXT",
-            "embedding_attempts": "INTEGER DEFAULT 0",
-            "embedding_error": "TEXT",
-        }
-        for column_name, column_type in control_columns.items():
-            if column_name not in existing_cols:
-                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
-                existing_cols.add(column_name)
-        
-        # Add missing columns
-        for key in metadata.keys():
-            safe_key = safe_metadata_key(key)
-            if safe_key and safe_key not in existing_cols:
-                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {safe_key} TEXT")
-                existing_cols.add(safe_key)
-    conn.commit()
-    with schema_cache_lock:
-        schema_cache.pop(table_name, None)
+            # Create table if not exists
+            cur.execute(f'''
+                CREATE TABLE IF NOT EXISTS {table_name} (
+                    id SERIAL PRIMARY KEY,
+                    document TEXT NOT NULL,
+                    embedding vector({EMBEDDING_DIMS}),
+                    created_at TEXT,
+                    updated_at TEXT
+                )
+            ''')
+
+            # Check existing columns
+            cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s", (table_name,))
+            existing_cols = {row['column_name'] for row in cur.fetchall()}
+
+            control_columns = {
+                "embedding_source_text": "TEXT",
+                "embedding_status": "TEXT",
+                "embedding_queued_at": "TEXT",
+                "embedding_started_at": "TEXT",
+                "embedding_finished_at": "TEXT",
+                "embedding_available_at": "TEXT",
+                "embedding_attempts": "INTEGER DEFAULT 0",
+                "embedding_error": "TEXT",
+            }
+            for column_name, column_type in control_columns.items():
+                if column_name not in existing_cols:
+                    cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {column_name} {column_type}")
+                    existing_cols.add(column_name)
+                    added_columns.add(column_name)
+
+            # Add missing columns
+            for key in metadata.keys():
+                safe_key = safe_metadata_key(key)
+                if safe_key and safe_key not in existing_cols:
+                    cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {safe_key} TEXT")
+                    existing_cols.add(safe_key)
+                    added_columns.add(safe_key)
+
+        if not getattr(conn, "autocommit", False):
+            conn.commit()
+        with schema_cache_lock:
+            schema_cache.pop(table_name, None)
+
+        if table_created:
+            ensure_table_indexes(
+                category,
+                conn=conn,
+                concurrently=False,
+                prewarm=True,
+            )
+        elif added_columns & INDEXED_COLUMNS:
+            prev_autocommit = getattr(conn, "autocommit", False)
+            try:
+                conn.autocommit = True
+                ensure_table_indexes(
+                    category,
+                    conn=conn,
+                    concurrently=True,
+                    prewarm=True,
+                )
+            finally:
+                conn.autocommit = prev_autocommit
+        with schema_cache_lock:
+            schema_cache.pop(table_name, None)
 
 def sanitize(val):
     if val is None: return None
