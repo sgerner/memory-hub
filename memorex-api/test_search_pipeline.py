@@ -40,6 +40,50 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertNotIn("embedding'", projection)
         self.assertNotIn("document'", projection)
 
+    def test_build_lexical_tsquery_keeps_technical_terms(self):
+        technical_terms = [
+            "api",
+            "config",
+            "configuration",
+            "credential",
+            "credentials",
+            "decision",
+            "decisions",
+            "key",
+            "keys",
+            "password",
+            "secret",
+            "secrets",
+            "token",
+            "tokens",
+        ]
+        for term in technical_terms:
+            with self.subTest(term=term):
+                self.assertEqual(main.build_lexical_tsquery(term), f"{term}:*")
+
+        self.assertEqual(
+            main.build_lexical_tsquery("API key rotation and token config"),
+            "api:* | key:* | rotation:* | token:* | config:*",
+        )
+
+    def test_build_lexical_tsquery_drops_english_stop_words(self):
+        self.assertEqual(
+            main.build_lexical_tsquery("How can our secret password be rotated after this?"),
+            "secret:* | password:* | rotated:*",
+        )
+
+    def test_build_lexical_tsquery_keeps_readme_recall_query_decisions(self):
+        self.assertEqual(
+            main.build_lexical_tsquery("What decisions did I make about authentication?"),
+            "decisions:* | make:* | authentication:*",
+        )
+
+    def test_build_lexical_tsquery_returns_empty_for_stop_words_only(self):
+        self.assertEqual(
+            main.build_lexical_tsquery("What did our about and for from with the this?"),
+            "",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
