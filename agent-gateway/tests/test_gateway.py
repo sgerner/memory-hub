@@ -1,11 +1,15 @@
 import importlib
 
+import httpx
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 
 class FakeBackend:
-    def __init__(self) -> None:
+    def __init__(self, *, missing_ids: set[str] | None = None) -> None:
         self.calls: list[tuple[str, dict]] = []
+        self.missing_ids = missing_ids or set()
 
     async def post(self, path: str, payload: dict) -> dict:
         self.calls.append((path, payload))
@@ -17,6 +21,29 @@ class FakeBackend:
                     "metadata": payload["metadata"],
                 }
             }
+        if path == "/supersede":
+            if payload.get("previous_id") in self.missing_ids:
+                raise HTTPException(status_code=404, detail="Memory not found")
+            return {
+                "success": True,
+                "memory": {
+                    "id": 42,
+                    "category": payload["category"],
+                    "document": payload["content"],
+                    "metadata": payload["metadata"],
+                },
+                "previous": {
+                    "id": payload["previous_id"],
+                    "category": payload["previous_category"],
+                    "status": "archived",
+                    "success": True,
+                    "embedding_queued": False,
+                },
+            }
+        if path == "/update":
+            if payload.get("id") in self.missing_ids:
+                raise HTTPException(status_code=404, detail="Memory not found")
+            return {"success": True, "embedding_queued": False}
         if path == "/search":
             return {
                 "results": [
@@ -168,3 +195,106 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
+
+
+def test_supersede_delegates_to_single_backend_call(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        response = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "documents",
+                "previous_id": "12",
+                "content": "Updated fact",
+                "category": "agent",
+                "kind": "fact",
+                "source_agent": "tester",
+                "reason": "Corrected value",
+                "metadata": {"topic": "billing"},
+            },
+        )
+        assert response.status_code == 200
+        body = response.json()
+
+    assert len(module.service.backend.calls) == 1
+    path, payload = module.service.backend.calls[0]
+    assert path == "/supersede"
+    assert payload["previous_category"] == "documents"
+    assert payload["previous_id"] == "12"
+    assert payload["category"] == "agent"
+    assert payload["content"] == "Updated fact"
+    assert payload["metadata"]["lifecycle_status"] == "active"
+    assert payload["metadata"]["supersedes_id"] == "12"
+    assert payload["metadata"]["created_by"] == "tester"
+    assert payload["metadata"]["topic"] == "billing"
+    assert payload["previous_metadata"]["lifecycle_status"] == "archived"
+    assert payload["previous_metadata"]["archive_reason"] == "Corrected value"
+    assert payload["previous_metadata"]["modified_by"] == "tester"
+    assert "archived_at" in payload["previous_metadata"]
+
+    assert body["memory"]["id"] == 42
+    assert body["memory"]["category"] == "agent"
+    assert body["memory"]["document"] == "Updated fact"
+    assert body["previous"]["id"] == "12"
+    assert body["previous"]["category"] == "documents"
+    assert body["previous"]["status"] == "archived"
+    assert body["previous"]["success"] is True
+
+
+def test_backend_response_maps_404_and_502(monkeypatch):
+    module = app(monkeypatch)
+
+    not_found_json = httpx.Response(404, json={"detail": "Memory not found"})
+    with pytest.raises(HTTPException) as exc_info:
+        module.Backend._response(not_found_json)
+    assert exc_info.value.status_code == 404
+    assert exc_info.value.detail == "Memory not found"
+
+    not_found_text = httpx.Response(404, text="not found")
+    with pytest.raises(HTTPException) as exc_info:
+        module.Backend._response(not_found_text)
+    assert exc_info.value.status_code == 404
+    assert exc_info.value.detail == "Memory not found"
+
+    server_error = httpx.Response(500, json={"detail": "boom"})
+    with pytest.raises(HTTPException) as exc_info:
+        module.Backend._response(server_error)
+    assert exc_info.value.status_code == 502
+
+
+def test_supersede_and_update_propagate_404(monkeypatch):
+    module = app(monkeypatch)
+    module.service.backend = FakeBackend(missing_ids={"999"})
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        supersede_resp = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "agent",
+                "previous_id": "999",
+                "content": "Replacement",
+                "category": "agent",
+            },
+        )
+        assert supersede_resp.status_code == 404
+        assert supersede_resp.json()["detail"] == "Memory not found"
+
+        patch_resp = client.patch(
+            "/v1/memories/agent/999",
+            headers=headers,
+            json={"content": "Updated"},
+        )
+        assert patch_resp.status_code == 404
+
+        archive_resp = client.post(
+            "/v1/memories/agent/999/archive",
+            headers=headers,
+            json={"reason": "stale"},
+        )
+        assert archive_resp.status_code == 404
+
