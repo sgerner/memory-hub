@@ -6,6 +6,9 @@
   "bin": {
     "memorex": "./bin/memorex.js"
   },
+  "scripts": {
+    "test": "node --test"
+  },
   "files": [
     "bin",
     "README.md"

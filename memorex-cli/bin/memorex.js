@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 
 const args = process.argv.slice(2);
+const SUPPORTED_FILTER_OPERATORS = ["=", ">", ">=", "<", "<=", "!=", "in", "contains"];
+const SUPPORTED_FILTER_OPERATOR_SET = new Set(SUPPORTED_FILTER_OPERATORS);
 
 function fail(message) {
   console.error(`memorex: ${message}`);
@@ -46,7 +48,7 @@ function parse(tokens) {
       throw new Error(`--${key} requires a value`);
     }
     index += 1;
-    if (key === "meta" || key === "filter") {
+    if (key === "meta" || key === "filter" || key === "category") {
       options[key] ??= [];
       options[key].push(value);
     } else {
@@ -66,6 +68,33 @@ function metadata(values = []) {
   }));
 }
 
+function parseFilter(raw) {
+  const validOps = SUPPORTED_FILTER_OPERATORS.join(", ");
+  const firstColon = raw.indexOf(":");
+  const secondColon = firstColon === -1 ? -1 : raw.indexOf(":", firstColon + 1);
+  if (firstColon < 1 || secondColon === -1) {
+    throw new Error(
+      `invalid --filter "${raw}": expected key:op:value (valid operators: ${validOps})`,
+    );
+  }
+  const key = raw.slice(0, firstColon);
+  const rawOp = raw.slice(firstColon + 1, secondColon);
+  const value = raw.slice(secondColon + 1);
+  if (!key.trim()) {
+    throw new Error(
+      `invalid --filter "${raw}": key must be non-empty; expected key:op:value (valid operators: ${validOps})`,
+    );
+  }
+  const loweredOp = rawOp.toLowerCase();
+  const op = loweredOp === "in" || loweredOp === "contains" ? loweredOp : rawOp;
+  if (!SUPPORTED_FILTER_OPERATOR_SET.has(op)) {
+    throw new Error(
+      `invalid --filter "${raw}": unsupported operator "${rawOp}"; expected key:op:value (valid operators: ${validOps})`,
+    );
+  }
+  return { key, op, value };
+}
+
 function optionNumber(options, key, fallback) {
   if (options[key] === undefined) return fallback;
   const value = Number(options[key]);
@@ -76,6 +105,9 @@ function optionNumber(options, key, fallback) {
 }
 
 async function request(path, method, body, config) {
+  if (path !== "/health" && !config.token) {
+    throw new Error("set MEMOREX_TOKEN or pass --token");
+  }
   const headers = { Accept: "application/json" };
   if (config.token) {
     headers.Authorization = `Bearer ${config.token}`;
@@ -113,8 +145,8 @@ async function main() {
     url: (options.url ?? process.env.MEMOREX_URL ?? "http://127.0.0.1:3112").replace(/\/$/, ""),
     token: options.token ?? process.env.MEMOREX_TOKEN,
   };
-  if (command !== "health" && !config.token) {
-    throw new Error("set MEMOREX_TOKEN or pass --token");
+  if (command !== "recall" && options.category && options.category.length > 1) {
+    throw new Error(`--category cannot be repeated for ${command}`);
   }
 
   let result;
@@ -137,15 +169,12 @@ async function main() {
       if (!positional[0]) throw new Error("recall requires a query");
       result = await request("/v1/recall", "POST", {
         query: positional[0],
-        categories: options.category ? [options.category] : undefined,
+        categories: options.category?.length ? options.category : undefined,
         limit: options.limit ? optionNumber(options, "limit") : undefined,
         include_inactive: Boolean(options.inactive),
         metadata: metadata(options.meta),
-        recency_decay: options["recency-decay"] ? optionNumber(options, "recency-decay") : undefined,
-        filters: options.filter ? options.filter.map(f => {
-          const parts = f.split(':');
-          return { key: parts[0], op: parts[1], value: parts.slice(2).join(':') };
-        }) : undefined,
+        recency_decay: options["recency-decay"] !== undefined ? optionNumber(options, "recency-decay") : undefined,
+        filters: options.filter ? options.filter.map(parseFilter) : undefined,
       }, config);
       break;
     case "list":
@@ -170,7 +199,7 @@ async function main() {
       if (!positional[0]) throw new Error("store requires content");
       result = await request("/v1/memories", "POST", {
         content: positional[0],
-        category: options.category,
+        category: options.category?.[0],
         kind: options.kind,
         importance: options.importance ? optionNumber(options, "importance") : undefined,
         confidence: options.confidence ? optionNumber(options, "confidence") : undefined,

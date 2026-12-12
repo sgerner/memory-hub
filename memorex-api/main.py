@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from fastapi import FastAPI, Header, HTTPException, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
@@ -444,10 +444,27 @@ class MemoryCreate(BaseModel):
     embedding_text: Optional[str] = None
     related_to: Optional[List[str]] = None
 
+SUPPORTED_FILTER_OPERATORS = ("=", ">", ">=", "<", "<=", "!=", "in", "contains")
+SUPPORTED_FILTER_OPERATOR_SET = set(SUPPORTED_FILTER_OPERATORS)
+
+
 class FilterCriteria(BaseModel):
     key: str
     op: str
     value: Any
+
+    @field_validator("op")
+    @classmethod
+    def op_is_valid(cls, value: str) -> str:
+        lowered = value.lower()
+        if lowered in ("in", "contains"):
+            return lowered
+        if value not in SUPPORTED_FILTER_OPERATOR_SET:
+            allowed = ", ".join(SUPPORTED_FILTER_OPERATORS)
+            raise ValueError(
+                f"Unsupported filter operator: {value}. Supported operators: {allowed}"
+            )
+        return value
 
 class SearchQuery(BaseModel):
     query: str
@@ -602,27 +619,34 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                 where_vals.append(str(value))
     if filters:
         for f in filters:
+            op_lower = f.op.lower()
+            op = op_lower if op_lower in ("in", "contains") else f.op
+            if op not in SUPPORTED_FILTER_OPERATOR_SET:
+                allowed = ", ".join(SUPPORTED_FILTER_OPERATORS)
+                raise ValueError(
+                    f"Unsupported filter operator: {f.op}. Supported operators: {allowed}"
+                )
             safe_key = safe_metadata_key(f.key)
             if safe_key in existing_cols:
-                if f.op == "=":
+                if op == "=":
                     where_clauses.append(f"{alias}.{safe_key} = %s")
                     where_vals.append(str(f.value))
-                elif f.op == ">":
+                elif op == ">":
                     where_clauses.append(f"{alias}.{safe_key} > %s")
                     where_vals.append(str(f.value))
-                elif f.op == ">=":
+                elif op == ">=":
                     where_clauses.append(f"{alias}.{safe_key} >= %s")
                     where_vals.append(str(f.value))
-                elif f.op == "<":
+                elif op == "<":
                     where_clauses.append(f"{alias}.{safe_key} < %s")
                     where_vals.append(str(f.value))
-                elif f.op == "<=":
+                elif op == "<=":
                     where_clauses.append(f"{alias}.{safe_key} <= %s")
                     where_vals.append(str(f.value))
-                elif f.op == "!=":
+                elif op == "!=":
                     where_clauses.append(f"{alias}.{safe_key} != %s")
                     where_vals.append(str(f.value))
-                elif f.op.lower() in ("in", "contains"):
+                elif op in ("in", "contains"):
                     where_clauses.append(f"{alias}.{safe_key} ILIKE %s")
                     where_vals.append(f"%{f.value}%")
     return ("WHERE " + " AND ".join(where_clauses), where_vals) if where_clauses else ("", [])

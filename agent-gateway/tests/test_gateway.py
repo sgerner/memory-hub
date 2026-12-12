@@ -168,3 +168,158 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
+
+
+def _mcp_headers() -> dict[str, str]:
+    return {
+        "Authorization": "Bearer gateway-test",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+
+def _mcp_call(client: TestClient, method: str, params: dict, request_id: int = 1) -> dict:
+    response = client.post(
+        "/mcp",
+        headers=_mcp_headers(),
+        json={"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def test_mcp_memory_recall_schema_and_forwarding(monkeypatch):
+    module = app(monkeypatch)
+
+    with TestClient(module.app) as client:
+        tools_body = _mcp_call(client, "tools/list", {}, request_id=1)
+        recall_tool = next(
+            tool for tool in tools_body["result"]["tools"] if tool["name"] == "memory_recall"
+        )
+        props = recall_tool["inputSchema"]["properties"]
+        assert "filters" in props
+        assert "recency_decay" in props
+        assert props["limit"]["default"] == 5
+
+        single = _mcp_call(
+            client,
+            "tools/call",
+            {
+                "name": "memory_recall",
+                "arguments": {
+                    "query": "deploy",
+                    "categories": ["agent"],
+                    "filters": [
+                        {"key": "project", "op": "IN", "value": "alpha"},
+                        {"key": "priority", "op": ">=", "value": 2},
+                    ],
+                    "recency_decay": 7.5,
+                },
+            },
+            request_id=2,
+        )
+        assert not single["result"].get("isError")
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search"
+        assert payload["category"] == "agent"
+        assert payload["limit"] == 15
+        assert payload["recency_decay"] == 7.5
+        assert payload["filters"] == [
+            {"key": "project", "op": "in", "value": "alpha"},
+            {"key": "priority", "op": ">=", "value": 2},
+        ]
+
+        multi = _mcp_call(
+            client,
+            "tools/call",
+            {
+                "name": "memory_recall",
+                "arguments": {
+                    "query": "deploy",
+                    "categories": ["emails", "code"],
+                    "filters": [{"key": "project", "op": "CONTAINS", "value": "beta"}],
+                    "recency_decay": 14,
+                },
+            },
+            request_id=3,
+        )
+        assert not multi["result"].get("isError")
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search-multi"
+        assert payload["categories"] == ["emails", "code"]
+        assert payload["limit"] == 15
+        assert payload["recency_decay"] == 14.0
+        assert payload["filters"] == [{"key": "project", "op": "contains", "value": "beta"}]
+
+
+def test_recall_validation_parity_rest_and_mcp(monkeypatch):
+    module = app(monkeypatch)
+    rest_headers = {"Authorization": "Bearer gateway-test"}
+
+    invalid_cases = [
+        {"query": "deploy", "filters": [{"key": "lifecycle_status", "op": "=", "value": "forgotten"}]},
+        {"query": "deploy", "filters": [{"key": "created_by", "op": "=", "value": "agent"}]},
+        {"query": "deploy", "filters": [{"key": "BadKey", "op": "=", "value": "alpha"}]},
+        {"query": "deploy", "filters": [{"key": "project", "value": "alpha"}]},
+        {"query": "deploy", "filters": [{"key": "project", "op": "INVALID_OP", "value": "alpha"}]},
+        {"query": "deploy", "filters": [{"key": "project", "op": "in", "value": ["alpha"]}]},
+        {"query": "deploy", "recency_decay": 0},
+        {"query": "deploy", "recency_decay": -2.5},
+    ]
+
+    with TestClient(module.app) as client:
+        for index, case in enumerate(invalid_cases, start=1):
+            module.service.backend.calls.clear()
+            rest_response = client.post("/v1/recall", headers=rest_headers, json=case)
+            assert rest_response.status_code == 422, f"REST should reject {case}"
+            assert module.service.backend.calls == []
+
+            mcp_response = _mcp_call(
+                client,
+                "tools/call",
+                {"name": "memory_recall", "arguments": case},
+                request_id=index,
+            )
+            is_error = "error" in mcp_response or bool(
+                mcp_response.get("result", {}).get("isError")
+            )
+            assert is_error, f"MCP should reject {case}: {mcp_response}"
+            assert module.service.backend.calls == []
+
+
+def test_rest_recall_normalizes_filters_and_preserves_transient_fallback(monkeypatch):
+    import httpx
+
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        response = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "deploy",
+                "categories": ["agent"],
+                "filters": [{"key": "project", "op": "CONTAINS", "value": "hub"}],
+                "recency_decay": 30,
+            },
+        )
+        assert response.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search"
+        assert payload["limit"] == 15
+        assert payload["filters"] == [{"key": "project", "op": "contains", "value": "hub"}]
+        assert payload["recency_decay"] == 30.0
+
+        async def failing_post(_path: str, _payload: dict) -> dict:
+            raise httpx.ConnectError("backend unavailable")
+
+        module.service.backend.post = failing_post
+        fallback = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "deploy", "categories": ["agent"]},
+        )
+        assert fallback.status_code == 200
+        assert fallback.json() == {"results": [], "searched_categories": ["agent"]}
+

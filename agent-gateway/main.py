@@ -59,6 +59,9 @@ MANAGED_METADATA = {
     "forgotten_at",
 }
 
+SUPPORTED_FILTER_OPERATORS = ("=", ">", ">=", "<", "<=", "!=", "in", "contains")
+SUPPORTED_FILTER_OPERATOR_SET = set(SUPPORTED_FILTER_OPERATORS)
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -147,14 +150,42 @@ class MemoryStore(BaseModel):
         return validate_metadata(value)
 
 
+class FilterCriteria(BaseModel):
+    key: str
+    op: str
+    value: bool | int | float | str
+
+    @field_validator("key")
+    @classmethod
+    def key_is_valid(cls, value: str) -> str:
+        if not METADATA_KEY_PATTERN.fullmatch(value):
+            raise ValueError(f"Invalid metadata key: {value}")
+        if value in MANAGED_METADATA:
+            raise ValueError(f"Metadata key is lifecycle-managed: {value}")
+        return value
+
+    @field_validator("op")
+    @classmethod
+    def op_is_valid(cls, value: str) -> str:
+        lowered = value.lower()
+        if lowered in ("in", "contains"):
+            return lowered
+        if value not in SUPPORTED_FILTER_OPERATOR_SET:
+            allowed = ", ".join(SUPPORTED_FILTER_OPERATORS)
+            raise ValueError(
+                f"Unsupported filter operator: {value}. Supported operators: {allowed}"
+            )
+        return value
+
+
 class MemoryRecall(BaseModel):
     query: str = Field(min_length=1, max_length=1000)
     limit: int = Field(default=5, ge=1, le=50)
     categories: list[str] | None = Field(default=None, max_items=10)
     include_inactive: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
-    filters: list[dict[str, Any]] | None = None
-    recency_decay: float | None = None
+    filters: list[FilterCriteria] | None = None
+    recency_decay: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
     @field_validator("categories")
     @classmethod
@@ -255,6 +286,11 @@ class MemoryService:
     async def recall(self, request: MemoryRecall) -> dict[str, Any]:
         categories = request.categories or DEFAULT_CATEGORIES
         candidate_limit = min(100, request.limit * 3)
+        serialized_filters = (
+            [item.model_dump() for item in request.filters]
+            if request.filters is not None
+            else None
+        )
 
         async def search_category(category: str) -> dict[str, Any]:
             return await self.backend.post(
@@ -264,7 +300,7 @@ class MemoryService:
                     "category": category,
                     "limit": candidate_limit,
                     "metadata": request.metadata or None,
-                    "filters": request.filters,
+                    "filters": serialized_filters,
                     "recency_decay": request.recency_decay,
                 },
             )
@@ -297,7 +333,7 @@ class MemoryService:
                     "categories": categories,
                     "limit": candidate_limit,
                     "metadata": request.metadata or None,
-                    "filters": request.filters,
+                    "filters": serialized_filters,
                     "recency_decay": request.recency_decay,
                 },
             )
@@ -466,9 +502,11 @@ mcp = FastMCP(
 async def memory_recall(
     query: str,
     categories: list[str] | None = None,
-    limit: int = 3,
+    limit: int = 5,
     include_inactive: bool = False,
     metadata: dict[str, Any] | None = None,
+    filters: list[FilterCriteria] | None = None,
+    recency_decay: float | None = None,
 ) -> dict[str, Any]:
     """Semantically search personal memories. Archived and forgotten items are hidden by default."""
     return await service.recall(
@@ -478,6 +516,8 @@ async def memory_recall(
             limit=limit,
             include_inactive=include_inactive,
             metadata=metadata or {},
+            filters=filters,
+            recency_decay=recency_decay,
         )
     )
 
