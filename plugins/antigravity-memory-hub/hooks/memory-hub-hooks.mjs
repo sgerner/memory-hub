@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:3112';
 const DEFAULT_AGENT = 'antigravity';
@@ -15,8 +16,9 @@ function readStdinJson() {
 }
 
 function config() {
+  const rawGatewayUrl = typeof process.env.MEMORY_GATEWAY_URL === 'string' ? process.env.MEMORY_GATEWAY_URL.trim() : '';
   return {
-    baseUrl: (process.env.MEMORY_GATEWAY_URL || DEFAULT_GATEWAY_URL).replace(/\/+$/, ''),
+    baseUrl: (rawGatewayUrl || DEFAULT_GATEWAY_URL).replace(/\/+$/, ''),
     token: process.env.MEMORY_GATEWAY_TOKEN || '',
     adminToken: process.env.MEMORY_ADMIN_TOKEN || '',
     agent: process.env.MEMORY_AGENT_NAME || DEFAULT_AGENT,
@@ -24,6 +26,19 @@ function config() {
       process.env.MEMORY_PLUGIN_STATE_DIR ||
       path.join(os.homedir(), '.gemini', 'antigravity-cli', 'cache', 'memory-hub'),
   };
+}
+
+export function validateGatewayUrl(baseUrl) {
+  let parsed;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new Error(`Invalid MEMORY_GATEWAY_URL: ${baseUrl}`);
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+    throw new Error(`Invalid MEMORY_GATEWAY_URL: ${baseUrl} (expected http:// or https:// URL)`);
+  }
+  return baseUrl;
 }
 
 function clip(value, limit = 240) {
@@ -144,51 +159,31 @@ async function deleteTurnState(stateDir, conversationId) {
   }
 }
 
-async function gatewayRequest(pathname, { method = 'GET', body, auth = true, admin = false, timeoutMs = 4000 } = {}) {
+export async function gatewayRequest(pathname, { method = 'GET', body, auth = true, admin = false, timeoutMs = 4000 } = {}) {
   const { baseUrl, token, adminToken } = config();
+  const targetBaseUrl = validateGatewayUrl(baseUrl);
   const authToken = auth ? (admin ? adminToken || token : token) : '';
   if (auth && !authToken) {
     throw new Error('Memory Hub gateway token is unavailable');
   }
 
-  const candidates = [baseUrl];
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const hostname = new URL(baseUrl).hostname;
-    if (hostname && hostname !== '127.0.0.1' && hostname !== 'localhost') {
-      candidates.push(DEFAULT_GATEWAY_URL);
-    }
-  } catch {
-    candidates.push(DEFAULT_GATEWAY_URL);
+    const response = await fetch(`${targetBaseUrl}${pathname}`, {
+      method,
+      headers: {
+        ...(auth ? { Authorization: `Bearer ${authToken}` } : {}),
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+        Accept: 'application/json',
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+    return await readJsonResponse(response, pathname);
+  } finally {
+    clearTimeout(timeout);
   }
-
-  let lastError;
-  for (const candidate of candidates) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const response = await fetch(`${candidate}${pathname}`, {
-        method,
-        headers: {
-          ...(auth ? { Authorization: `Bearer ${authToken}` } : {}),
-          ...(body ? { 'Content-Type': 'application/json' } : {}),
-          Accept: 'application/json',
-        },
-        body: body ? JSON.stringify(body) : undefined,
-        signal: controller.signal,
-      });
-      return await readJsonResponse(response, pathname);
-    } catch (error) {
-      lastError = error;
-      const cause = error?.cause?.code || error?.code || error?.name || '';
-      if (!['EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'AbortError'].includes(cause)) {
-        throw error;
-      }
-    } finally {
-      clearTimeout(timeout);
-    }
-  }
-
-  throw lastError || new Error('Gateway request failed');
 }
 
 function recallSummary(results = []) {
@@ -471,7 +466,18 @@ async function main() {
   process.stdout.write(JSON.stringify(output));
 }
 
-main().catch((error) => {
-  console.error(error?.stack || error?.message || String(error));
-  process.stdout.write(JSON.stringify({}));
-});
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  main().catch((error) => {
+    console.error(error?.stack || error?.message || String(error));
+    process.stdout.write(JSON.stringify({}));
+  });
+}

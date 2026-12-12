@@ -5,12 +5,26 @@ const DEFAULT_AGENT = "opencode";
 const DEFAULT_CATEGORIES = ["agent", "emails", "obsidian", "documents", "code"];
 
 function gatewayConfig() {
+  const rawGatewayUrl = typeof process.env.MEMORY_GATEWAY_URL === "string" ? process.env.MEMORY_GATEWAY_URL.trim() : "";
   return {
-    baseUrl: (process.env.MEMORY_GATEWAY_URL || DEFAULT_GATEWAY_URL).replace(/\/+$/, ""),
+    baseUrl: (rawGatewayUrl || DEFAULT_GATEWAY_URL).replace(/\/+$/, ""),
     token: process.env.MEMORY_GATEWAY_TOKEN || "",
     adminToken: process.env.MEMORY_ADMIN_TOKEN || "",
     agent: process.env.MEMORY_AGENT_NAME || DEFAULT_AGENT,
   };
+}
+
+function validateGatewayUrl(baseUrl) {
+  let parsed;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new Error(`Invalid MEMORY_GATEWAY_URL: ${baseUrl}`);
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    throw new Error(`Invalid MEMORY_GATEWAY_URL: ${baseUrl} (expected http:// or https:// URL)`);
+  }
+  return baseUrl;
 }
 
 function compactJson(value) {
@@ -71,45 +85,22 @@ function parseCategories(value) {
 
 async function gatewayRequest(path, { method = "GET", body, admin = false, auth = true } = {}) {
   const { baseUrl, token, adminToken } = gatewayConfig();
+  const targetBaseUrl = validateGatewayUrl(baseUrl);
   const authToken = auth ? (admin ? adminToken || token : token) : "";
   if (auth && !authToken) {
     throw new Error("MEMORY_GATEWAY_TOKEN is required");
   }
 
-  const candidates = [baseUrl];
-  const hostname = (() => {
-    try {
-      return new URL(baseUrl).hostname;
-    } catch {
-      return "";
-    }
-  })();
-  if (hostname && hostname !== "127.0.0.1" && hostname !== "localhost") {
-    candidates.push(DEFAULT_GATEWAY_URL);
-  }
-
-  let lastError;
-  for (const candidate of candidates) {
-    try {
-      const response = await fetch(`${candidate}${path}`, {
-        method,
-        headers: {
-          ...(auth ? { Authorization: `Bearer ${authToken}` } : {}),
-          ...(body ? { "Content-Type": "application/json" } : {}),
-          Accept: "application/json",
-        },
-        body: body ? JSON.stringify(body) : undefined,
-      });
-      return await readJsonResponse(response, path);
-    } catch (error) {
-      lastError = error;
-      const cause = error?.cause?.code || error?.code || "";
-      if (!["EAI_AGAIN", "ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"].includes(cause)) {
-        throw error;
-      }
-    }
-  }
-  throw lastError || new Error("Gateway request failed");
+  const response = await fetch(`${targetBaseUrl}${path}`, {
+    method,
+    headers: {
+      ...(auth ? { Authorization: `Bearer ${authToken}` } : {}),
+      ...(body ? { "Content-Type": "application/json" } : {}),
+      Accept: "application/json",
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return await readJsonResponse(response, path);
 }
 
 function memoryOutput(payload) {
