@@ -34,6 +34,8 @@ QUARANTINE_NAMES = {'spam', 'junk', 'junk e-mail', 'trash', 'deleted', 'deleted 
 DRAFT_FLAGS = {'\\drafts'}
 DRAFT_NAMES = {'draft', 'drafts'}
 HEADER_FETCH_ITEMS = ['RFC822.HEADER', 'INTERNALDATE']
+BODY_FETCH_ITEMS = ['RFC822', 'INTERNALDATE']
+DEFAULT_BODY_FETCH_CHUNK_SIZE = 20
 
 session = requests.Session()
 session.headers.update({"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"})
@@ -157,6 +159,13 @@ def fetch_message_headers(client, uids):
         uid: parse_message_headers(uid, msg_data)
         for uid, msg_data in fetched.items()
     }
+
+
+def fetch_message_bodies(client, uids):
+    """Fetch full RFC822 message bodies for a bounded group of UIDs."""
+    if not uids:
+        return {}
+    return client.fetch(uids, BODY_FETCH_ITEMS)
 
 
 def message_dedupe_key(summary):
@@ -412,6 +421,7 @@ def process_account(account, settings):
             seen_message_ids = set()
             purged_message_ids = set()
             selected_folder = None
+            body_cache = {}
 
             # Process quarantine headers first so a message that exists in both a
             # quarantine folder and a normal folder is not re-added to memory.
@@ -419,7 +429,7 @@ def process_account(account, settings):
                 candidates,
                 key=lambda candidate: candidate["kind"] != "quarantine",
             )
-            for candidate in ordered_candidates:
+            for candidate_index, candidate in enumerate(ordered_candidates):
                 folder_name = candidate["folder"]
                 folder_kind = candidate["kind"]
                 summary = candidate["summary"]
@@ -468,9 +478,48 @@ def process_account(account, settings):
                         )
                         return True
                     selected_folder = folder_name
+                    body_cache.clear()
+
+                if uid not in body_cache:
+                    chunk_uids = []
+                    planned_keys = set()
+                    for upcoming in ordered_candidates[candidate_index:]:
+                        if upcoming["kind"] != "normal" or upcoming["folder"] != folder_name:
+                            break
+                        upcoming_summary = upcoming["summary"]
+                        upcoming_uid = upcoming_summary["uid"]
+                        upcoming_key = message_dedupe_key(upcoming_summary)
+                        if upcoming_key and (
+                            upcoming_key in seen_message_ids
+                            or upcoming_key in quarantine_keys
+                            or upcoming_key in planned_keys
+                        ):
+                            continue
+                        if upcoming_uid in body_cache:
+                            continue
+                        chunk_uids.append(upcoming_uid)
+                        if upcoming_key:
+                            planned_keys.add(upcoming_key)
+                        if len(chunk_uids) >= DEFAULT_BODY_FETCH_CHUNK_SIZE:
+                            break
+
+                    if len(chunk_uids) > 1:
+                        try:
+                            fetched_bodies = fetch_message_bodies(client, chunk_uids)
+                            if isinstance(fetched_bodies, dict):
+                                body_cache.update(fetched_bodies)
+                        except Exception as error:
+                            logger.warning(
+                                "Batched body fetch failed for %s UIDs in %s; falling back to per-UID fetch: %s",
+                                len(chunk_uids),
+                                folder_name,
+                                error,
+                            )
 
                 try:
-                    msg_data = client.fetch([uid], ['RFC822', 'INTERNALDATE'])[uid]
+                    msg_data = body_cache.pop(uid, None)
+                    if msg_data is None:
+                        msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
                     raw_email = msg_data[b'RFC822']
                     msg = email.message_from_bytes(raw_email)
                     subject = decode_header_value(msg.get("Subject", "No Subject"))
