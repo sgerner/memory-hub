@@ -168,3 +168,42 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
+
+
+def test_metadata_validation_limits_and_reserved_keys(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    bulk_metadata = {f"k_{i:03d}": f"v_{i}" for i in range(100)}
+    invalid_payloads = [
+        bulk_metadata,
+        {"123invalid": "digit_prefix"},
+        {"select": "reserved_keyword"},
+        {"created_at": "duplicate_base_col"},
+        {"updated_at": "duplicate_base_col"},
+        {"id": "base_col"},
+        {"document": "base_col"},
+        {"embedding": "base_col"},
+    ]
+
+    with TestClient(module.app) as client:
+        for bad_metadata in invalid_payloads:
+            resp = client.post(
+                "/v1/memories",
+                headers=headers,
+                json={"content": "test memory", "category": "agent", "metadata": bad_metadata},
+            )
+            assert resp.status_code == 422, f"Expected 422 for metadata={bad_metadata!r}, got {resp.status_code}"
+
+        # Ensure backend was never called for any rejected request
+        assert module.service.backend.calls == []
+
+        # Valid metadata within key cap still succeeds
+        ok = client.post(
+            "/v1/memories",
+            headers=headers,
+            json={"content": "valid memory", "category": "agent", "metadata": {"project": "memory_hub", "topic": "security"}},
+        )
+        assert ok.status_code == 200
+        assert ok.json()["metadata"]["project"] == "memory_hub"
+

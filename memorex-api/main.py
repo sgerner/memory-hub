@@ -12,8 +12,9 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from fastapi import FastAPI, Header, HTTPException, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 import psycopg2
+from psycopg2 import sql
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
 from contextlib import contextmanager
@@ -97,6 +98,10 @@ ALLOWED_CATEGORIES = {
     if item.strip()
 }
 SAFE_CATEGORY = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+SAFE_METADATA_KEY = re.compile(r"^[a-z][a-z0-9_]{0,62}$", re.ASCII)
+MAX_METADATA_KEYS_PER_REQUEST = int(os.getenv("MAX_METADATA_KEYS_PER_REQUEST", "32"))
+MAX_TABLE_COLUMNS = int(os.getenv("MAX_TABLE_COLUMNS", "100"))
+MAX_CUSTOM_COLUMNS_PER_TABLE = int(os.getenv("MAX_CUSTOM_COLUMNS_PER_TABLE", "64"))
 INTERNAL_METADATA_KEYS = [
     "embedding_source_text",
     "embedding_status",
@@ -107,6 +112,114 @@ INTERNAL_METADATA_KEYS = [
     "embedding_attempts",
     "embedding_error",
 ]
+RESERVED_METADATA_COLUMNS = frozenset(
+    {"id", "document", "embedding", "created_at", "updated_at", *INTERNAL_METADATA_KEYS}
+)
+POSTGRES_RESERVED_KEYWORDS = frozenset(
+    {
+        "all",
+        "analyse",
+        "analyze",
+        "and",
+        "any",
+        "array",
+        "as",
+        "asc",
+        "asymmetric",
+        "authorization",
+        "binary",
+        "both",
+        "case",
+        "cast",
+        "check",
+        "collate",
+        "collation",
+        "column",
+        "concurrently",
+        "constraint",
+        "create",
+        "cross",
+        "current_catalog",
+        "current_date",
+        "current_role",
+        "current_schema",
+        "current_time",
+        "current_timestamp",
+        "current_user",
+        "default",
+        "deferrable",
+        "desc",
+        "distinct",
+        "do",
+        "else",
+        "end",
+        "except",
+        "false",
+        "fetch",
+        "for",
+        "foreign",
+        "freeze",
+        "from",
+        "full",
+        "grant",
+        "group",
+        "having",
+        "ilike",
+        "in",
+        "initially",
+        "inner",
+        "intersect",
+        "into",
+        "is",
+        "isnull",
+        "join",
+        "lateral",
+        "leading",
+        "left",
+        "like",
+        "limit",
+        "localtime",
+        "localtimestamp",
+        "natural",
+        "not",
+        "notnull",
+        "null",
+        "offset",
+        "on",
+        "only",
+        "or",
+        "order",
+        "outer",
+        "overlaps",
+        "placing",
+        "primary",
+        "references",
+        "returning",
+        "right",
+        "select",
+        "session_user",
+        "similar",
+        "some",
+        "symmetric",
+        "system_user",
+        "table",
+        "tablesample",
+        "then",
+        "to",
+        "trailing",
+        "true",
+        "union",
+        "unique",
+        "user",
+        "using",
+        "variadic",
+        "verbose",
+        "when",
+        "where",
+        "window",
+        "with",
+    }
+)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -437,12 +550,39 @@ def verify_token(authorization: Optional[str] = Header(None)):
         raise HTTPException(status_code=403, detail="Unauthorized")
     return token
 
+def _validate_metadata_key(key: str) -> str:
+    if not isinstance(key, str) or not SAFE_METADATA_KEY.fullmatch(key):
+        raise ValueError(f"Invalid metadata key: {key}")
+    if key in RESERVED_METADATA_COLUMNS:
+        raise ValueError(f"Metadata key is reserved: {key}")
+    if key in POSTGRES_RESERVED_KEYWORDS:
+        raise ValueError(f"Metadata key is a reserved SQL keyword: {key}")
+    return key
+
+
+def _validate_metadata_dict(metadata: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if metadata is None:
+        return None
+    if len(metadata) > MAX_METADATA_KEYS_PER_REQUEST:
+        raise ValueError(
+            f"Too many metadata keys: {len(metadata)} exceeds maximum of {MAX_METADATA_KEYS_PER_REQUEST}"
+        )
+    for key in metadata:
+        _validate_metadata_key(key)
+    return metadata
+
+
 class MemoryCreate(BaseModel):
     content: str
     category: str
     metadata: Optional[Dict[str, Any]] = None
     embedding_text: Optional[str] = None
     related_to: Optional[List[str]] = None
+
+    @field_validator("metadata")
+    @classmethod
+    def metadata_is_valid(cls, value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        return _validate_metadata_dict(value)
 
 class FilterCriteria(BaseModel):
     key: str
@@ -474,6 +614,11 @@ class MemoryUpdate(BaseModel):
     metadata: Optional[Dict[str, Any]] = None
     embedding_text: Optional[str] = None
     related_to: Optional[List[str]] = None
+
+    @field_validator("metadata")
+    @classmethod
+    def metadata_is_valid(cls, value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        return _validate_metadata_dict(value)
 
 class MemoryDelete(BaseModel):
     id: str
@@ -533,17 +678,23 @@ def metadata_projection(alias: str = "t") -> str:
     quoted = ", ".join(f"'{item}'" for item in excluded)
     return f"to_jsonb({alias}) - ARRAY[{quoted}] AS metadata"
 
-def metadata_projection_for_columns(columns: set[str], alias: str = "t") -> str:
+def metadata_projection_for_columns(columns: set[str], alias: str = "t") -> sql.Composable:
     excluded = {"id", "document", "embedding", *INTERNAL_METADATA_KEYS}
     included = sorted(column for column in columns if column not in excluded)
     if not included:
-        return "'{}'::jsonb AS metadata"
-    pairs = ", ".join(f"('{column}', to_jsonb({alias}.{column}))" for column in included)
-    return (
-        "coalesce((SELECT jsonb_object_agg(item.key, item.value) "
-        f"FROM (VALUES {pairs}) AS item(key, value) "
-        "WHERE item.value <> 'null'::jsonb), '{}'::jsonb) AS metadata"
+        return sql.SQL("'{}'::jsonb AS metadata")
+    alias_id = sql.Identifier(alias)
+    pairs = sql.SQL(", ").join(
+        sql.SQL("({}, to_jsonb({}.{}))").format(
+            sql.Literal(column), alias_id, sql.Identifier(column)
+        )
+        for column in included
     )
+    return sql.SQL(
+        "coalesce((SELECT jsonb_object_agg(item.key, item.value) "
+        "FROM (VALUES {}) AS item(key, value) "
+        "WHERE item.value <> 'null'::jsonb), '{{}}'::jsonb) AS metadata"
+    ).format(pairs)
 
 def invalidate_search_cache():
     global search_generation
@@ -585,47 +736,51 @@ def put_cached_search(key: str, value: Dict[str, Any]):
         except Exception as exc:
             logger.warning("Redis cache write failed: %s", exc)
 
-def safe_metadata_key(key: str) -> Optional[str]:
-    safe_key = "".join([char for char in key if char.isalnum() or char == "_"]).lower()
-    if not safe_key or safe_key in INTERNAL_METADATA_KEYS or safe_key in {"id", "document", "embedding"}:
-        return None
-    return safe_key
+def safe_metadata_key(key: str) -> str:
+    try:
+        return _validate_metadata_key(key)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t") -> tuple[str, list[str]]:
-    where_clauses = []
-    where_vals = []
+def build_metadata_where(
+    metadata: Optional[Dict[str, Any]],
+    filters: Optional[List[FilterCriteria]],
+    existing_cols: set[str],
+    alias: str = "t",
+) -> tuple[sql.Composable, list[str]]:
+    where_clauses: list[sql.Composable] = []
+    where_vals: list[str] = []
+    alias_id = sql.Identifier(alias)
     if metadata:
         for key, value in metadata.items():
             safe_key = safe_metadata_key(key)
             if safe_key in existing_cols:
-                where_clauses.append(f"{alias}.{safe_key} = %s")
+                where_clauses.append(
+                    sql.SQL("{}.{} = %s").format(alias_id, sql.Identifier(safe_key))
+                )
                 where_vals.append(str(value))
     if filters:
+        op_templates = {
+            "=": "{}.{} = %s",
+            ">": "{}.{} > %s",
+            ">=": "{}.{} >= %s",
+            "<": "{}.{} < %s",
+            "<=": "{}.{} <= %s",
+            "!=": "{}.{} != %s",
+        }
         for f in filters:
             safe_key = safe_metadata_key(f.key)
             if safe_key in existing_cols:
-                if f.op == "=":
-                    where_clauses.append(f"{alias}.{safe_key} = %s")
-                    where_vals.append(str(f.value))
-                elif f.op == ">":
-                    where_clauses.append(f"{alias}.{safe_key} > %s")
-                    where_vals.append(str(f.value))
-                elif f.op == ">=":
-                    where_clauses.append(f"{alias}.{safe_key} >= %s")
-                    where_vals.append(str(f.value))
-                elif f.op == "<":
-                    where_clauses.append(f"{alias}.{safe_key} < %s")
-                    where_vals.append(str(f.value))
-                elif f.op == "<=":
-                    where_clauses.append(f"{alias}.{safe_key} <= %s")
-                    where_vals.append(str(f.value))
-                elif f.op == "!=":
-                    where_clauses.append(f"{alias}.{safe_key} != %s")
+                col_id = sql.Identifier(safe_key)
+                if f.op in op_templates:
+                    where_clauses.append(sql.SQL(op_templates[f.op]).format(alias_id, col_id))
                     where_vals.append(str(f.value))
                 elif f.op.lower() in ("in", "contains"):
-                    where_clauses.append(f"{alias}.{safe_key} ILIKE %s")
+                    where_clauses.append(sql.SQL("{}.{} ILIKE %s").format(alias_id, col_id))
                     where_vals.append(f"%{f.value}%")
-    return ("WHERE " + " AND ".join(where_clauses), where_vals) if where_clauses else ("", [])
+    if not where_clauses:
+        return (sql.SQL(""), [])
+    return (sql.SQL("WHERE ") + sql.SQL(" AND ").join(where_clauses), where_vals)
 
 def build_lexical_tsquery(query_text: str) -> str:
     terms: list[str] = []
@@ -714,16 +869,20 @@ def search_category(cur, category: str, query_text: str, emb_str: str, limit: in
     where_sql, where_vals = build_metadata_where(metadata, filters, existing_cols)
     vector_limit = max(limit * 3, 20)
     lexical_limit = max(limit * SEARCH_LEXICAL_MULTIPLIER, 20)
+    table_id = sql.Identifier(table_name)
+    dims_literal = sql.Literal(EMBEDDING_DIMS)
 
-    vector_query = f"""
+    vector_query = sql.SQL(
+        """
         SELECT id, created_at,
-               embedding::halfvec({EMBEDDING_DIMS}) <=> CAST(%s AS halfvec({EMBEDDING_DIMS})) AS distance,
+               embedding::halfvec({}) <=> CAST(%s AS halfvec({})) AS distance,
                0.0::double precision AS lexical_rank
-        FROM {table_name} t
-        {where_sql}
-        ORDER BY embedding::halfvec({EMBEDDING_DIMS}) <=> CAST(%s AS halfvec({EMBEDDING_DIMS})) ASC
+        FROM {} t
+        {}
+        ORDER BY embedding::halfvec({}) <=> CAST(%s AS halfvec({})) ASC
         LIMIT %s
-    """
+        """
+    ).format(dims_literal, dims_literal, table_id, where_sql, dims_literal, dims_literal)
     cur.execute(vector_query, [emb_str] + where_vals + [emb_str, vector_limit])
     rows = list(cur.fetchall())
 
@@ -734,16 +893,20 @@ def search_category(cur, category: str, query_text: str, emb_str: str, limit: in
     if not lexical_tsquery:
         return combine_candidates(category, rows, limit, recency_decay)
 
-    lexical_query = f"""
+    max_chars_literal = sql.Literal(SEARCH_LEXICAL_MAX_CHARS)
+    lexical_connector = sql.SQL("AND") if where_vals else sql.SQL("WHERE")
+    lexical_query = sql.SQL(
+        """
         SELECT id, created_at,
                NULL::double precision AS distance,
-               ts_rank_cd(to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})), to_tsquery('simple', %s)) AS lexical_rank
-        FROM {table_name} t
-        {where_sql}
-        {"AND" if where_sql else "WHERE"} to_tsquery('simple', %s) @@ to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS}))
+               ts_rank_cd(to_tsvector('simple', left(coalesce(document, ''), {})), to_tsquery('simple', %s)) AS lexical_rank
+        FROM {} t
+        {}
+        {} to_tsquery('simple', %s) @@ to_tsvector('simple', left(coalesce(document, ''), {}))
         ORDER BY lexical_rank DESC
         LIMIT %s
-    """
+        """
+    ).format(max_chars_literal, table_id, where_sql, lexical_connector, max_chars_literal)
     cur.execute("SAVEPOINT lexical_search")
     try:
         cur.execute(f"SET LOCAL statement_timeout = {SEARCH_LEXICAL_TIMEOUT_MS}")
@@ -768,7 +931,10 @@ def hydrate_candidates(candidates: list[Dict[str, Any]]) -> list[Dict[str, Any]]
                 table_name = table_for(category)
                 columns, _ = table_search_metadata(cur, table_name)
                 cur.execute(
-                    f"SELECT id, left(document, %s) AS document, {metadata_projection_for_columns(columns, 't')} FROM {table_name} t WHERE id = ANY(%s)",
+                    sql.SQL("SELECT id, left(document, %s) AS document, {} FROM {} t WHERE id = ANY(%s)").format(
+                        metadata_projection_for_columns(columns, "t"),
+                        sql.Identifier(table_name),
+                    ),
                     (SEARCH_DOCUMENT_MAX_CHARS, ids),
                 )
                 for row in cur.fetchall():
@@ -797,18 +963,31 @@ def search_category_parallel(category: str, query_text: str, emb_str: str, limit
 
 def _ensure_table(conn, category: str, metadata: Dict[str, Any]):
     table_name = table_for(category)
+    validated_keys: list[str] = []
+    seen_keys: set[str] = set()
+    for key in (metadata or {}).keys():
+        safe_key = safe_metadata_key(key)
+        if safe_key not in seen_keys:
+            validated_keys.append(safe_key)
+            seen_keys.add(safe_key)
+
+    table_id = sql.Identifier(table_name)
     with conn.cursor() as cur:
         # Create table if not exists
-        cur.execute(f'''
-            CREATE TABLE IF NOT EXISTS {table_name} (
-                id SERIAL PRIMARY KEY,
-                document TEXT NOT NULL,
-                embedding vector({EMBEDDING_DIMS}),
-                created_at TEXT,
-                updated_at TEXT
-            )
-        ''')
-        
+        cur.execute(
+            sql.SQL(
+                """
+                CREATE TABLE IF NOT EXISTS {} (
+                    id SERIAL PRIMARY KEY,
+                    document TEXT NOT NULL,
+                    embedding vector({}),
+                    created_at TEXT,
+                    updated_at TEXT
+                )
+                """
+            ).format(table_id, sql.Literal(EMBEDDING_DIMS))
+        )
+
         # Check existing columns
         cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s", (table_name,))
         existing_cols = {row['column_name'] for row in cur.fetchall()}
@@ -825,14 +1004,35 @@ def _ensure_table(conn, category: str, metadata: Dict[str, Any]):
         }
         for column_name, column_type in control_columns.items():
             if column_name not in existing_cols:
-                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
+                cur.execute(
+                    sql.SQL("ALTER TABLE {} ADD COLUMN {} {}").format(
+                        table_id, sql.Identifier(column_name), sql.SQL(column_type)
+                    )
+                )
                 existing_cols.add(column_name)
-        
-        # Add missing columns
-        for key in metadata.keys():
-            safe_key = safe_metadata_key(key)
-            if safe_key and safe_key not in existing_cols:
-                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {safe_key} TEXT")
+
+        # Enforce per-table column caps before executing any dynamic ALTER TABLE
+        new_keys = [safe_key for safe_key in validated_keys if safe_key not in existing_cols]
+        if new_keys:
+            existing_custom_cols = existing_cols - RESERVED_METADATA_COLUMNS
+            if (
+                len(existing_cols) + len(new_keys) > MAX_TABLE_COLUMNS
+                or len(existing_custom_cols) + len(new_keys) > MAX_CUSTOM_COLUMNS_PER_TABLE
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"Table {table_name} column limit exceeded "
+                        f"(max {MAX_TABLE_COLUMNS} total columns, {MAX_CUSTOM_COLUMNS_PER_TABLE} custom columns)"
+                    ),
+                )
+
+            for safe_key in new_keys:
+                cur.execute(
+                    sql.SQL("ALTER TABLE {} ADD COLUMN {} TEXT").format(
+                        table_id, sql.Identifier(safe_key)
+                    )
+                )
                 existing_cols.add(safe_key)
     conn.commit()
     with schema_cache_lock:
@@ -883,7 +1083,7 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
         if embedding_source_override == clean_content:
             embedding_source_override = None
         now_str = str(time.time())
-        metadata = data.metadata or {}
+        metadata = dict(data.metadata or {})
         if data.related_to:
             metadata["related_to"] = json.dumps(data.related_to)
         with get_db_connection() as conn:
@@ -976,22 +1176,22 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
             
             for k, v in metadata.items():
                 safe_key = safe_metadata_key(k)
-                if safe_key:
-                    cols.append(safe_key)
-                    vals.append(sanitize(str(v)))
-                
-            placeholders = ", ".join(["%s"] * len(vals))
-            col_str = ", ".join(cols)
-            
+                cols.append(safe_key)
+                vals.append(sanitize(str(v)))
+
+            insert_query = sql.SQL("INSERT INTO {} ({}) VALUES ({}) RETURNING id").format(
+                sql.Identifier(table_name),
+                sql.SQL(", ").join(sql.Identifier(col) for col in cols),
+                sql.SQL(", ").join(sql.Placeholder() for _ in vals),
+            )
             with conn.cursor() as cur:
-                cur.execute(
-                    f"INSERT INTO {table_name} ({col_str}) VALUES ({placeholders}) RETURNING id",
-                    vals
-                )
+                cur.execute(insert_query, vals)
                 mem_id = cur.fetchone()['id']
             conn.commit()
         invalidate_search_cache()
         return {"success": True, "memory": {"id": mem_id, "document": data.content, "metadata": metadata}}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /remember: {e}")
         logger.error(traceback.format_exc())
@@ -1024,6 +1224,8 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                 results = rerank_candidates(data.query, results, max(1, min(int(data.limit or 10), 100)))
                     
         return {"success": True, "results": results}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /search: {e}")
         logger.error(traceback.format_exc())
@@ -1035,6 +1237,12 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         categories = data.categories or sorted(ALLOWED_CATEGORIES)
         for category in categories:
             table_for(category)
+        if data.metadata:
+            for key in data.metadata:
+                safe_metadata_key(key)
+        if data.filters:
+            for f in data.filters:
+                safe_metadata_key(f.key)
 
         fetch_limit = max(1, min(int(data.limit or 10), 100)) * 2
         per_category_limit = max(fetch_limit * 3, 20)
@@ -1097,6 +1305,8 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         }
         put_cached_search(cache_key, response)
         return response
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /search-multi: {e}")
         logger.error(traceback.format_exc())
@@ -1198,6 +1408,8 @@ def get_memories_endpoint(
                         "metadata": row['metadata']
                     })
         return {"success": True, "memories": results}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /memories: {e}")
         logger.error(traceback.format_exc())
@@ -1246,18 +1458,20 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
     try:
         with get_db_connection() as conn:
             table_name = table_for(data.category)
-            metadata = data.metadata or {}
+            metadata = dict(data.metadata or {})
             if data.related_to:
                 metadata["related_to"] = json.dumps(data.related_to)
             _ensure_table(conn, data.category, metadata)
-            
-            set_clauses = ["updated_at = %s"]
-            set_vals = [str(time.time())]
+
+            set_clauses: list[sql.Composable] = [
+                sql.SQL("{} = %s").format(sql.Identifier("updated_at"))
+            ]
+            set_vals: list[Any] = [str(time.time())]
             needs_embedding_refresh = False
-            
+
             if data.content is not None:
                 clean_content = sanitize(data.content)
-                set_clauses.append("document = %s")
+                set_clauses.append(sql.SQL("{} = %s").format(sql.Identifier("document")))
                 set_vals.append(clean_content)
                 needs_embedding_refresh = True
 
@@ -1269,33 +1483,39 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                 if embedding_source_override == data.content:
                     embedding_source_override = None
                 set_clauses.extend(
-                    [
-                        "embedding_status = %s",
-                        "embedding_source_text = %s",
-                        "embedding_queued_at = %s",
-                        "embedding_started_at = %s",
-                        "embedding_finished_at = %s",
-                        "embedding_available_at = %s",
-                        "embedding_attempts = %s",
-                        "embedding_error = %s",
-                    ]
+                    sql.SQL("{} = %s").format(sql.Identifier(col))
+                    for col in (
+                        "embedding_status",
+                        "embedding_source_text",
+                        "embedding_queued_at",
+                        "embedding_started_at",
+                        "embedding_finished_at",
+                        "embedding_available_at",
+                        "embedding_attempts",
+                        "embedding_error",
+                    )
                 )
                 set_vals.extend(["pending", embedding_source_override, now_str, None, None, now_str, 0, None])
-                
+
             for k, v in metadata.items():
                 safe_key = safe_metadata_key(k)
-                if safe_key:
-                    set_clauses.append(f"{safe_key} = %s")
-                    set_vals.append(sanitize(str(v)))
-                
+                set_clauses.append(sql.SQL("{} = %s").format(sql.Identifier(safe_key)))
+                set_vals.append(sanitize(str(v)))
+
             set_vals.append(data.id)
-            set_sql = ", ".join(set_clauses)
-            
+            update_query = sql.SQL("UPDATE {} SET {} WHERE {} = %s").format(
+                sql.Identifier(table_name),
+                sql.SQL(", ").join(set_clauses),
+                sql.Identifier("id"),
+            )
+
             with conn.cursor() as cur:
-                cur.execute(f"UPDATE {table_name} SET {set_sql} WHERE id = %s", set_vals)
+                cur.execute(update_query, set_vals)
             conn.commit()
         invalidate_search_cache()
         return {"success": True, "embedding_queued": needs_embedding_refresh}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /update: {e}")
         logger.error(traceback.format_exc())
@@ -1311,6 +1531,8 @@ def delete_item(data: MemoryDelete, token: str = Depends(verify_token)):
             conn.commit()
         invalidate_search_cache()
         return {"success": True}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /delete: {e}")
         traceback.print_exc()

@@ -39,8 +39,9 @@ MCP_ALLOWED_ORIGINS = [
     for value in os.getenv("MCP_ALLOWED_ORIGINS", "").split(",")
     if value.strip()
 ]
-CATEGORY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
-METADATA_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+CATEGORY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$", re.ASCII)
+METADATA_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$", re.ASCII)
+MAX_METADATA_KEYS_PER_REQUEST = int(os.getenv("MAX_METADATA_KEYS_PER_REQUEST", "32"))
 logger = logging.getLogger(__name__)
 
 MANAGED_METADATA = {
@@ -57,7 +58,131 @@ MANAGED_METADATA = {
     "forget_reason",
     "archived_at",
     "forgotten_at",
+    "created_at",
+    "updated_at",
 }
+
+RESERVED_SYSTEM_METADATA = frozenset(
+    {
+        "id",
+        "document",
+        "embedding",
+        "embedding_source_text",
+        "embedding_status",
+        "embedding_queued_at",
+        "embedding_started_at",
+        "embedding_finished_at",
+        "embedding_available_at",
+        "embedding_attempts",
+        "embedding_error",
+    }
+)
+
+POSTGRES_RESERVED_KEYWORDS = frozenset(
+    {
+        "all",
+        "analyse",
+        "analyze",
+        "and",
+        "any",
+        "array",
+        "as",
+        "asc",
+        "asymmetric",
+        "authorization",
+        "binary",
+        "both",
+        "case",
+        "cast",
+        "check",
+        "collate",
+        "collation",
+        "column",
+        "concurrently",
+        "constraint",
+        "create",
+        "cross",
+        "current_catalog",
+        "current_date",
+        "current_role",
+        "current_schema",
+        "current_time",
+        "current_timestamp",
+        "current_user",
+        "default",
+        "deferrable",
+        "desc",
+        "distinct",
+        "do",
+        "else",
+        "end",
+        "except",
+        "false",
+        "fetch",
+        "for",
+        "foreign",
+        "freeze",
+        "from",
+        "full",
+        "grant",
+        "group",
+        "having",
+        "ilike",
+        "in",
+        "initially",
+        "inner",
+        "intersect",
+        "into",
+        "is",
+        "isnull",
+        "join",
+        "lateral",
+        "leading",
+        "left",
+        "like",
+        "limit",
+        "localtime",
+        "localtimestamp",
+        "natural",
+        "not",
+        "notnull",
+        "null",
+        "offset",
+        "on",
+        "only",
+        "or",
+        "order",
+        "outer",
+        "overlaps",
+        "placing",
+        "primary",
+        "references",
+        "returning",
+        "right",
+        "select",
+        "session_user",
+        "similar",
+        "some",
+        "symmetric",
+        "system_user",
+        "table",
+        "tablesample",
+        "then",
+        "to",
+        "trailing",
+        "true",
+        "union",
+        "unique",
+        "user",
+        "using",
+        "variadic",
+        "verbose",
+        "when",
+        "where",
+        "window",
+        "with",
+    }
+)
 
 
 def utc_now() -> str:
@@ -113,12 +238,21 @@ def require_category(category: str) -> str:
 
 
 def validate_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
+    items = metadata or {}
+    if len(items) > MAX_METADATA_KEYS_PER_REQUEST:
+        raise ValueError(
+            f"Too many metadata keys: {len(items)} exceeds maximum of {MAX_METADATA_KEYS_PER_REQUEST}"
+        )
     output: dict[str, Any] = {}
-    for key, value in (metadata or {}).items():
-        if not METADATA_KEY_PATTERN.fullmatch(key):
+    for key, value in items.items():
+        if not isinstance(key, str) or not METADATA_KEY_PATTERN.fullmatch(key):
             raise ValueError(f"Invalid metadata key: {key}")
         if key in MANAGED_METADATA:
             raise ValueError(f"Metadata key is lifecycle-managed: {key}")
+        if key in RESERVED_SYSTEM_METADATA:
+            raise ValueError(f"Metadata key is reserved: {key}")
+        if key in POSTGRES_RESERVED_KEYWORDS:
+            raise ValueError(f"Metadata key is a reserved SQL keyword: {key}")
         if not isinstance(value, (str, int, float, bool)) and value is not None:
             raise ValueError(f"Metadata value must be scalar: {key}")
         output[key] = value

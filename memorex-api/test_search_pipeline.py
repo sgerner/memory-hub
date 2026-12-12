@@ -35,10 +35,12 @@ class SearchPipelineTests(unittest.TestCase):
         projection = main.metadata_projection_for_columns(
             {"id", "document", "embedding", "embedding_status", "project", "source"}
         )
-        self.assertIn("project", projection)
-        self.assertIn("source", projection)
-        self.assertNotIn("embedding'", projection)
-        self.assertNotIn("document'", projection)
+        rendered = str(projection)
+        self.assertIsInstance(projection, main.sql.Composable)
+        self.assertIn("project", rendered)
+        self.assertIn("source", rendered)
+        self.assertNotIn("embedding'", rendered)
+        self.assertNotIn("document'", rendered)
 
 
 if __name__ == "__main__":
