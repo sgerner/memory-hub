@@ -4,7 +4,16 @@ import { loadObservability } from '$lib/server/observability';
 import type { Actions, PageServerLoad } from './$types';
 
 type Metadata = Record<string, string | number | boolean | null>;
-type Memory = { category: string; id: string; document: string; metadata: Metadata; distance?: number };
+type Memory = {
+	category: string;
+	id: string;
+	document: string;
+	metadata: Metadata;
+	distance?: number | null;
+	score?: number | null;
+	lexical_rank?: number | null;
+	cross_encoder_score?: number | null;
+};
 type Overview = {
 	categories: Array<{ category: string; loaded: number; active: number; sample_limit: number }>;
 	loaded_statuses: Record<string, number>;

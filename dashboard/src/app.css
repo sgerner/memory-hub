@@ -350,11 +350,24 @@ body::after {
 	50%       { opacity: 1;   transform: scale(1);   }
 }
 
-/* ─── Recall result distance ─────────────────────────────────────────────── */
+/* ─── Recall result distance & lexical badge ─────────────────────────────── */
 .dist-bar {
-	height: 2px;
-	background: linear-gradient(90deg, var(--color-primary-500), transparent);
-	margin-top: 0.5rem;
+	height: 1px;
+	background: linear-gradient(90deg, var(--color-primary-500), color-mix(in srgb, var(--color-primary-400) 50%, transparent), transparent);
+	margin-bottom: 0.625rem;
+}
+
+.lexical-badge {
+	display: inline-flex;
+	align-items: center;
+	font-family: var(--font-mono);
+	font-size: 0.65rem;
+	letter-spacing: 0.06em;
+	padding: 0.1rem 0.4rem;
+	border: 1px solid rgba(255, 255, 255, 0.15);
+	background: rgba(255, 255, 255, 0.03);
+	color: var(--color-surface-400);
+	border-radius: 0;
 }
 
 /* ─── Divider ────────────────────────────────────────────────────────────── */

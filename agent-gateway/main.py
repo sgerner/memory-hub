@@ -1,7 +1,8 @@
 import asyncio
-import logging
 import contextlib
 import hmac
+import logging
+import math
 import os
 import re
 from datetime import datetime, timezone
@@ -227,6 +228,30 @@ class Backend:
         return response.json()
 
 
+def _optional_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def recall_fallback_sort_key(row: dict[str, Any]) -> tuple[int, float, float, float, float]:
+    cross_encoder_score = _optional_float(row.get("cross_encoder_score"))
+    score = _optional_float(row.get("score"))
+    distance = _optional_float(row.get("distance"))
+    lexical_rank = _optional_float(row.get("lexical_rank"))
+    return (
+        0 if cross_encoder_score is not None else 1,
+        -cross_encoder_score if cross_encoder_score is not None else 0.0,
+        -score if score is not None else 0.0,
+        distance if distance is not None else float("inf"),
+        -lexical_rank if lexical_rank is not None else 0.0,
+    )
+
+
 class MemoryService:
     def __init__(self, backend: Backend) -> None:
         self.backend = backend
@@ -279,13 +304,6 @@ class MemoryService:
                         combined.append({"category": categories[0], **memory})
             except (HTTPException, httpx.HTTPError):
                 combined = []
-            combined.sort(
-                key=lambda row: (
-                    -float(row.get("score") or 0),
-                    float(row.get("distance") or 99),
-                    -float(row.get("lexical_rank") or 0),
-                )
-            )
             return {"results": combined[: request.limit], "searched_categories": categories}
 
         combined: list[dict[str, Any]] = []
@@ -318,14 +336,8 @@ class MemoryService:
                     lifecycle = memory.get("metadata", {}).get("lifecycle_status", "active")
                     if request.include_inactive or lifecycle == "active":
                         combined.append({"category": category, **memory})
+            combined.sort(key=recall_fallback_sort_key)
 
-        combined.sort(
-            key=lambda row: (
-                -float(row.get("score") or 0),
-                float(row.get("distance") or 99),
-                -float(row.get("lexical_rank") or 0),
-            )
-        )
         return {"results": combined[: request.limit], "searched_categories": categories}
 
     async def list_memories(

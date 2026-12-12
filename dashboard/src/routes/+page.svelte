@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { formatRecallScore } from '$lib/recallScore';
 	import { fade, fly } from 'svelte/transition';
 
 	let { data, form } = $props();
@@ -216,19 +217,33 @@
 				{:else}
 					<div>
 						{#each form.recallResults as memory (memory.id)}
+							{@const scoreDisplay = formatRecallScore(memory)}
 							<div class="memory-row" transition:fly={{ y: 8, duration: 160 }}>
-								<div class="flex flex-wrap items-baseline gap-x-4 gap-y-1 mb-2">
+								<div class="flex flex-wrap items-center gap-x-3 gap-y-1 mb-2">
 									<span class="status-pill {statusPillClass(lifecycle(memory))}">
 										{lifecycle(memory)}
 									</span>
-									<span class="font-mono text-[0.6rem] text-surface-600">{memory.category}</span>
-									{#if memory.distance !== undefined}
-										<span class="font-mono text-[0.6rem] text-surface-600">
-											sim {(1 - memory.distance).toFixed(3)}
+									<span class="font-mono text-[0.68rem] text-surface-500">{memory.category}</span>
+									{#if scoreDisplay.primaryLabel}
+										<span class="font-mono text-[0.68rem] font-medium text-surface-200">
+											{scoreDisplay.primaryLabel}
 										</span>
-										<div class="dist-bar" style="width: {Math.max(8, (1 - memory.distance) * 100)}%"></div>
+									{/if}
+									{#if scoreDisplay.vectorLabel}
+										<span class="font-mono text-[0.68rem] text-surface-400">
+											{scoreDisplay.vectorLabel}
+										</span>
+									{:else if scoreDisplay.isLexicalOnly}
+										<span class="lexical-badge">lexical</span>
 									{/if}
 								</div>
+								{#if scoreDisplay.barWidthPercent !== null}
+									<div
+										class="dist-bar"
+										style="width: {scoreDisplay.barWidthPercent}%"
+										aria-hidden="true"
+									></div>
+								{/if}
 								<p class="memory-body text-surface-200">{memory.document}</p>
 							</div>
 						{/each}

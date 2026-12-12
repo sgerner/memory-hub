@@ -168,3 +168,255 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
+
+
+def test_recall_preserves_single_category_rerank_order(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class RerankSingleBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path == "/search":
+                return {
+                    "results": [
+                        {
+                            "id": "lexical-rerank-top",
+                            "document": "exact lexical decision",
+                            "metadata": {"lifecycle_status": "active"},
+                            "distance": None,
+                            "lexical_rank": 0.45,
+                            "score": 0.28,
+                            "cross_encoder_score": 8.95,
+                        },
+                        {
+                            "id": "inactive-skipped",
+                            "document": "archived decision",
+                            "metadata": {"lifecycle_status": "archived"},
+                            "distance": 0.1,
+                            "score": 0.95,
+                            "cross_encoder_score": 7.50,
+                        },
+                        {
+                            "id": "vector-rerank-second",
+                            "document": "vector match with higher pre-rerank score",
+                            "metadata": {"lifecycle_status": "active"},
+                            "distance": 0.12,
+                            "lexical_rank": 0.0,
+                            "score": 0.92,
+                            "cross_encoder_score": 4.12,
+                        },
+                        {
+                            "id": "vector-rerank-third",
+                            "document": "negative rerank score",
+                            "metadata": {"lifecycle_status": "active"},
+                            "distance": 0.05,
+                            "lexical_rank": 0.0,
+                            "score": 0.97,
+                            "cross_encoder_score": -1.40,
+                        },
+                    ]
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = RerankSingleBackend()
+
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent"], "limit": 5},
+        ).json()
+
+    assert [row["id"] for row in recalled["results"]] == [
+        "lexical-rerank-top",
+        "vector-rerank-second",
+        "vector-rerank-third",
+    ]
+
+
+def test_recall_preserves_multi_category_rerank_order(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class RerankMultiBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                return {
+                    "results": [
+                        {
+                            "id": "multi-top",
+                            "category": "agent",
+                            "document": "top reranked lexical match",
+                            "metadata": {},
+                            "distance": None,
+                            "lexical_rank": 0.6,
+                            "score": 0.25,
+                            "cross_encoder_score": 9.1,
+                        },
+                        {
+                            "id": "multi-second",
+                            "category": "code",
+                            "document": "second reranked vector match",
+                            "metadata": {},
+                            "distance": 0.2,
+                            "lexical_rank": 0.0,
+                            "score": 0.88,
+                            "cross_encoder_score": 3.4,
+                        },
+                    ]
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = RerankMultiBackend()
+
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"], "limit": 5},
+        ).json()
+
+    assert [row["id"] for row in recalled["results"]] == ["multi-top", "multi-second"]
+
+
+def test_recall_fallback_sorts_by_cross_encoder_score_when_present(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class FallbackRerankedBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                raise module.HTTPException(status_code=502, detail="search-multi unavailable")
+            if path == "/search" and payload["category"] == "agent":
+                return {
+                    "results": [
+                        {
+                            "id": "agent-low-rerank",
+                            "document": "agent low",
+                            "metadata": {},
+                            "distance": 0.05,
+                            "score": 0.98,
+                            "cross_encoder_score": -0.5,
+                        },
+                        {
+                            "id": "agent-zero-rerank",
+                            "document": "agent zero",
+                            "metadata": {},
+                            "distance": 0.4,
+                            "score": 0.5,
+                            "cross_encoder_score": 0.0,
+                        },
+                    ]
+                }
+            if path == "/search" and payload["category"] == "code":
+                return {
+                    "results": [
+                        {
+                            "id": "code-top-rerank",
+                            "document": "code top",
+                            "metadata": {},
+                            "distance": None,
+                            "lexical_rank": 0.8,
+                            "score": 0.28,
+                            "cross_encoder_score": 6.25,
+                        },
+                        {
+                            "id": "code-no-rerank",
+                            "document": "code unreranked",
+                            "metadata": {},
+                            "distance": 0.01,
+                            "score": 0.99,
+                        },
+                    ]
+                }
+            return {"results": []}
+
+    module.service.backend = FallbackRerankedBackend()
+
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"], "limit": 5},
+        ).json()
+
+    assert [row["id"] for row in recalled["results"]] == [
+        "code-top-rerank",
+        "agent-zero-rerank",
+        "agent-low-rerank",
+        "code-no-rerank",
+    ]
+
+
+def test_recall_fallback_sorts_without_reranker_and_handles_zero_distance(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class FallbackNoRerankBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                raise module.HTTPException(status_code=502, detail="search-multi unavailable")
+            if path == "/search" and payload["category"] == "agent":
+                return {
+                    "results": [
+                        {
+                            "id": "dist-positive",
+                            "document": "distance 0.2",
+                            "metadata": {},
+                            "distance": 0.2,
+                            "lexical_rank": 0.0,
+                            "score": 0.8,
+                        },
+                        {
+                            "id": "lexical-null-dist",
+                            "document": "lexical only",
+                            "metadata": {},
+                            "distance": None,
+                            "lexical_rank": 0.9,
+                            "score": 0.8,
+                        },
+                    ]
+                }
+            if path == "/search" and payload["category"] == "code":
+                return {
+                    "results": [
+                        {
+                            "id": "dist-exact-zero",
+                            "document": "exact match distance 0.0",
+                            "metadata": {},
+                            "distance": 0.0,
+                            "lexical_rank": 0.0,
+                            "score": 0.8,
+                        },
+                        {
+                            "id": "higher-score",
+                            "document": "highest hybrid score",
+                            "metadata": {},
+                            "distance": 0.3,
+                            "lexical_rank": 0.1,
+                            "score": 0.95,
+                        },
+                    ]
+                }
+            return {"results": []}
+
+    module.service.backend = FallbackNoRerankBackend()
+
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"], "limit": 5},
+        ).json()
+
+    assert [row["id"] for row in recalled["results"]] == [
+        "higher-score",
+        "dist-exact-zero",
+        "dist-positive",
+        "lexical-null-dist",
+    ]
+
