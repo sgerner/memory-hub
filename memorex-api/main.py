@@ -139,18 +139,39 @@ except Exception as e:
     logger.warning(f"Failed to load cross-encoder: {e}")
     reranker_model = None
 
-def rerank_candidates(query_text: str, candidates: list[Dict[str, Any]], limit: int) -> list[Dict[str, Any]]:
-    if not reranker_model or not candidates:
-        return candidates[:limit]
-    pairs = [(query_text, str(cand.get("document", ""))) for cand in candidates]
-    try:
-        scores = reranker_model.predict(pairs)
-        for cand, score in zip(candidates, scores):
-            cand["cross_encoder_score"] = float(score)
-        candidates.sort(key=lambda item: item.get("cross_encoder_score", -9999), reverse=True)
-    except Exception as e:
-        logger.error(f"Error during reranking: {e}")
-    return candidates[:limit]
+def rerank_candidates(
+    query_text: str,
+    candidates: list[Dict[str, Any]],
+    limit: int,
+    explain: bool = False,
+    diagnostics: Optional[Dict[str, Any]] = None,
+) -> list[Dict[str, Any]]:
+    reranker_applied = False
+    if reranker_model and candidates:
+        pairs = [(query_text, str(cand.get("document", ""))) for cand in candidates]
+        try:
+            scores = [float(score) for score in reranker_model.predict(pairs)]
+            for cand, score in zip(candidates, scores):
+                cand["cross_encoder_score"] = score
+                if explain:
+                    cand_explanation = cand.setdefault("explanation", {})
+                    cand_explanation["cross_encoder_score"] = score
+                    cand_explanation["ranked_by"] = "cross_encoder"
+            candidates.sort(key=lambda item: item.get("cross_encoder_score", -9999), reverse=True)
+            reranker_applied = True
+        except Exception as e:
+            logger.error(f"Error during reranking: {e}")
+
+    if diagnostics is not None:
+        diagnostics["reranker_applied"] = reranker_applied
+
+    sliced = candidates[:limit]
+    if explain and not reranker_applied:
+        for cand in sliced:
+            if isinstance(cand.get("explanation"), dict):
+                cand["explanation"]["cross_encoder_score"] = None
+                cand["explanation"]["ranked_by"] = "hybrid"
+    return sliced
 
 
 def ensure_vector_indexes():
@@ -457,6 +478,7 @@ class SearchQuery(BaseModel):
     ef_search: Optional[int] = None
     filters: Optional[List[FilterCriteria]] = None
     recency_decay: Optional[float] = None
+    explain: bool = False
 
 class MultiSearchQuery(BaseModel):
     query: str
@@ -466,6 +488,7 @@ class MultiSearchQuery(BaseModel):
     ef_search: Optional[int] = None
     filters: Optional[List[FilterCriteria]] = None
     recency_decay: Optional[float] = None
+    explain: bool = False
 
 class MemoryUpdate(BaseModel):
     id: str
@@ -655,7 +678,13 @@ def text_score(rank: Any, max_rank: float) -> float:
         return 0.0
     return max(0.0, min(1.0, value / max_rank))
 
-def combine_candidates(category: str, rows: list[Dict[str, Any]], limit: int, recency_decay: Optional[float] = None) -> list[Dict[str, Any]]:
+def combine_candidates(
+    category: str,
+    rows: list[Dict[str, Any]],
+    limit: int,
+    recency_decay: Optional[float] = None,
+    explain: bool = False,
+) -> list[Dict[str, Any]]:
     max_rank = max((float(row.get("lexical_rank") or 0) for row in rows), default=0.0)
     by_id: dict[str, Dict[str, Any]] = {}
     for row in rows:
@@ -681,9 +710,10 @@ def combine_candidates(category: str, rows: list[Dict[str, Any]], limit: int, re
     results = []
     now_ts = time.time()
     for row in by_id.values():
-        score = (SEARCH_VECTOR_WEIGHT * vector_score(row.get("distance"))) + (
-            SEARCH_TEXT_WEIGHT * text_score(row.get("lexical_rank"), max_rank)
-        )
+        v_score = vector_score(row.get("distance"))
+        t_score = text_score(row.get("lexical_rank"), max_rank)
+        score = (SEARCH_VECTOR_WEIGHT * v_score) + (SEARCH_TEXT_WEIGHT * t_score)
+        recency_multiplier = 1.0
         if recency_decay and recency_decay > 0:
             created_at_str = row.get("created_at")
             if created_at_str:
@@ -696,19 +726,52 @@ def combine_candidates(category: str, rows: list[Dict[str, Any]], limit: int, re
                     age_days = (now_ts - created_ts) / 86400.0
                     if age_days > 0:
                         decay_multiplier = math.pow(0.5, age_days / recency_decay)
+                        recency_multiplier = decay_multiplier
                         score = score * decay_multiplier
                 except Exception:
                     pass
         row["score"] = score
+        if explain:
+            has_vector = row.get("distance") is not None
+            has_lexical = float(row.get("lexical_rank") or 0) > 0 or not has_vector
+            if has_vector and has_lexical:
+                matched_via = "hybrid"
+            elif has_lexical:
+                matched_via = "lexical"
+            else:
+                matched_via = "vector"
+            row["explanation"] = {
+                "matched_via": matched_via,
+                "vector_score": v_score,
+                "text_score": t_score,
+                "recency_multiplier": recency_multiplier,
+                "hybrid_score": score,
+                "cross_encoder_score": None,
+                "ranked_by": "hybrid",
+            }
         results.append(row)
 
     results.sort(key=lambda item: (-float(item.get("score") or 0), float(item.get("distance") or 99), -float(item.get("lexical_rank") or 0)))
     return results[:limit]
 
-def search_category(cur, category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None) -> list[Dict[str, Any]]:
+def search_category(
+    cur,
+    category: str,
+    query_text: str,
+    emb_str: str,
+    limit: int,
+    metadata: Optional[Dict[str, Any]],
+    filters: Optional[List[FilterCriteria]] = None,
+    recency_decay: Optional[float] = None,
+    explain: bool = False,
+    diagnostics: Optional[Dict[str, Any]] = None,
+) -> list[Dict[str, Any]]:
+    lexical_timed_out = False
     table_name = table_for(category)
     existing_cols, lexical_ready = table_search_metadata(cur, table_name)
     if not existing_cols:
+        if diagnostics is not None:
+            diagnostics["lexical_timed_out"] = False
         return []
 
     where_sql, where_vals = build_metadata_where(metadata, filters, existing_cols)
@@ -728,11 +791,15 @@ def search_category(cur, category: str, query_text: str, emb_str: str, limit: in
     rows = list(cur.fetchall())
 
     if not lexical_ready:
-        return combine_candidates(category, rows, limit, recency_decay)
+        if diagnostics is not None:
+            diagnostics["lexical_timed_out"] = False
+        return combine_candidates(category, rows, limit, recency_decay, explain=explain)
 
     lexical_tsquery = build_lexical_tsquery(query_text)
     if not lexical_tsquery:
-        return combine_candidates(category, rows, limit, recency_decay)
+        if diagnostics is not None:
+            diagnostics["lexical_timed_out"] = False
+        return combine_candidates(category, rows, limit, recency_decay, explain=explain)
 
     lexical_query = f"""
         SELECT id, created_at,
@@ -752,10 +819,13 @@ def search_category(cur, category: str, query_text: str, emb_str: str, limit: in
         cur.execute("SET LOCAL statement_timeout = 0")
         cur.execute("RELEASE SAVEPOINT lexical_search")
     except psycopg2.errors.QueryCanceled:
+        lexical_timed_out = True
         cur.execute("ROLLBACK TO SAVEPOINT lexical_search")
         cur.execute("RELEASE SAVEPOINT lexical_search")
         logger.warning("Lexical search timed out for category=%s query=%r", category, query_text[:120])
-    return combine_candidates(category, rows, limit, recency_decay)
+    if diagnostics is not None:
+        diagnostics["lexical_timed_out"] = lexical_timed_out
+    return combine_candidates(category, rows, limit, recency_decay, explain=explain)
 
 def hydrate_candidates(candidates: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
     by_category: dict[str, list[Any]] = {}
@@ -783,14 +853,36 @@ def hydrate_candidates(candidates: list[Dict[str, Any]]) -> list[Dict[str, Any]]
             results.append(candidate)
     return results
 
-def search_category_parallel(category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, ef_search: Optional[int] = None) -> list[Dict[str, Any]]:
+def search_category_parallel(
+    category: str,
+    query_text: str,
+    emb_str: str,
+    limit: int,
+    metadata: Optional[Dict[str, Any]],
+    filters: Optional[List[FilterCriteria]] = None,
+    recency_decay: Optional[float] = None,
+    ef_search: Optional[int] = None,
+    explain: bool = False,
+    diagnostics: Optional[Dict[str, Any]] = None,
+) -> list[Dict[str, Any]]:
     started_at = time.time()
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(f"SET statement_timeout = {SEARCH_TOTAL_BUDGET_MS}")
             if ef_search is not None:
                 cur.execute(f"SET hnsw.ef_search = {ef_search}")
-            results = search_category(cur, category, query_text, emb_str, limit, metadata, filters, recency_decay)
+            results = search_category(
+                cur,
+                category,
+                query_text,
+                emb_str,
+                limit,
+                metadata,
+                filters,
+                recency_decay,
+                explain=explain,
+                diagnostics=diagnostics,
+            )
     logger.info("Search category %s completed in %.2f ms", category, (time.time() - started_at) * 1000)
     return results
 
@@ -1000,6 +1092,9 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
 @app.post("/search")
 def search(data: SearchQuery, token: str = Depends(verify_token)):
     try:
+        started_at = time.time()
+        search_diag: Dict[str, Any] = {}
+        rerank_diag: Dict[str, Any] = {}
         with get_db_connection() as conn:
             with conn.cursor() as cur:
                 emb = get_cached_embedding(data.query)
@@ -1019,11 +1114,28 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                     data.metadata,
                     data.filters,
                     data.recency_decay,
+                    explain=data.explain,
+                    diagnostics=search_diag,
                 )
                 results = hydrate_candidates(results)
-                results = rerank_candidates(data.query, results, max(1, min(int(data.limit or 10), 100)))
-                    
-        return {"success": True, "results": results}
+                results = rerank_candidates(
+                    data.query,
+                    results,
+                    max(1, min(int(data.limit or 10), 100)),
+                    explain=data.explain,
+                    diagnostics=rerank_diag,
+                )
+
+        response: Dict[str, Any] = {"success": True, "results": results}
+        if data.explain:
+            response["explanation"] = {
+                "reranker_applied": bool(rerank_diag.get("reranker_applied", False)),
+                "lexical_timed_out": bool(search_diag.get("lexical_timed_out", False)),
+                "budget_timed_out": False,
+                "cache_hit": False,
+                "latency_ms": round((time.time() - started_at) * 1000, 2),
+            }
+        return response
     except Exception as e:
         logger.error(f"Error in /search: {e}")
         logger.error(traceback.format_exc())
@@ -1045,8 +1157,14 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         cached = get_cached_search(cache_key)
         if cached:
             response = dict(cached)
+            latency_ms = round((time.time() - started_at) * 1000, 2)
             response["cache_hit"] = True
-            response["latency_ms"] = round((time.time() - started_at) * 1000, 2)
+            response["latency_ms"] = latency_ms
+            if data.explain and isinstance(cached.get("explanation"), dict):
+                explanation = dict(cached["explanation"])
+                explanation["cache_hit"] = True
+                explanation["latency_ms"] = latency_ms
+                response["explanation"] = explanation
             return response
         emb = get_cached_embedding(data.query)
         if not emb:
@@ -1055,46 +1173,70 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         sep = ","
         emb_str = f"[{sep.join(map(str, emb))}]"
         combined: list[Dict[str, Any]] = []
+        lexical_timed_out = False
+        budget_timed_out = False
         worker_count = min(len(categories), max(2, os.cpu_count() or 4))
         executor = ThreadPoolExecutor(max_workers=worker_count)
-        futures = {
-                executor.submit(
-                    search_category_parallel,
-                    category,
-                    data.query,
-                    emb_str,
-                    per_category_limit,
-                    data.metadata,
-                    data.filters,
-                    data.recency_decay,
-                    ef_search,
-                ): category
-                for category in categories
-        }
+        futures: dict[Any, tuple[str, Dict[str, Any]]] = {}
+        for category in categories:
+            cat_diag: Dict[str, Any] = {}
+            future = executor.submit(
+                search_category_parallel,
+                category,
+                data.query,
+                emb_str,
+                per_category_limit,
+                data.metadata,
+                data.filters,
+                data.recency_decay,
+                ef_search,
+                explain=False,
+                diagnostics=cat_diag,
+            )
+            futures[future] = (category, cat_diag)
         try:
             for future in as_completed(futures, timeout=SEARCH_TOTAL_BUDGET_MS / 1000):
-                category = futures[future]
+                category, cat_diag = futures[future]
                 try:
                     combined.extend(future.result())
                 except Exception as exc:
                     logger.warning("Search failed for category=%s query=%r: %s", category, data.query[:120], exc)
+                if cat_diag.get("lexical_timed_out"):
+                    lexical_timed_out = True
         except FuturesTimeoutError:
+            budget_timed_out = True
             logger.warning("Search budget exhausted after %d ms for query=%r", SEARCH_TOTAL_BUDGET_MS, data.query[:120])
         finally:
             for future in futures:
                 future.cancel()
             executor.shutdown(wait=False, cancel_futures=True)
 
-        combined = combine_candidates("multi", combined, fetch_limit, data.recency_decay)
+        combined = combine_candidates("multi", combined, fetch_limit, data.recency_decay, explain=data.explain)
         combined = hydrate_candidates(combined)
-        final_results = rerank_candidates(data.query, combined, result_limit)
+        rerank_diag: Dict[str, Any] = {}
+        final_results = rerank_candidates(
+            data.query,
+            combined,
+            result_limit,
+            explain=data.explain,
+            diagnostics=rerank_diag,
+        )
 
-        response = {
+        latency_ms = round((time.time() - started_at) * 1000, 2)
+        response: Dict[str, Any] = {
             "success": True,
             "results": final_results,
-            "latency_ms": round((time.time() - started_at) * 1000, 2),
+            "latency_ms": latency_ms,
             "cache_hit": False,
         }
+        if data.explain:
+            response["explanation"] = {
+                "reranker_applied": bool(rerank_diag.get("reranker_applied", False)),
+                "lexical_timed_out": lexical_timed_out,
+                "budget_timed_out": budget_timed_out,
+                "cache_hit": False,
+                "latency_ms": latency_ms,
+            }
         put_cached_search(cache_key, response)
         return response
     except Exception as e:

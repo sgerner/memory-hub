@@ -155,6 +155,7 @@ class MemoryRecall(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     filters: list[dict[str, Any]] | None = None
     recency_decay: float | None = None
+    explain: bool = False
 
     @field_validator("categories")
     @classmethod
@@ -256,6 +257,12 @@ class MemoryService:
         categories = request.categories or DEFAULT_CATEGORIES
         candidate_limit = min(100, request.limit * 3)
 
+        def format_memory(memory: dict[str, Any], category: str | None = None) -> dict[str, Any]:
+            item = {"category": category, **memory} if category is not None else dict(memory)
+            if not request.explain:
+                item.pop("explanation", None)
+            return item
+
         async def search_category(category: str) -> dict[str, Any]:
             return await self.backend.post(
                 "/search",
@@ -266,17 +273,21 @@ class MemoryService:
                     "metadata": request.metadata or None,
                     "filters": request.filters,
                     "recency_decay": request.recency_decay,
+                    "explain": request.explain,
                 },
             )
 
         if len(categories) == 1:
             combined: list[dict[str, Any]] = []
+            top_explanation: dict[str, Any] | None = None
             try:
                 result = await search_category(categories[0])
+                if request.explain and isinstance(result.get("explanation"), dict):
+                    top_explanation = dict(result["explanation"])
                 for memory in result.get("results", []):
                     lifecycle = memory.get("metadata", {}).get("lifecycle_status", "active")
                     if request.include_inactive or lifecycle == "active":
-                        combined.append({"category": categories[0], **memory})
+                        combined.append(format_memory(memory, categories[0]))
             except (HTTPException, httpx.HTTPError):
                 combined = []
             combined.sort(
@@ -286,9 +297,16 @@ class MemoryService:
                     -float(row.get("lexical_rank") or 0),
                 )
             )
-            return {"results": combined[: request.limit], "searched_categories": categories}
+            response: dict[str, Any] = {
+                "results": combined[: request.limit],
+                "searched_categories": categories,
+            }
+            if request.explain and top_explanation is not None:
+                response["explanation"] = top_explanation
+            return response
 
         combined: list[dict[str, Any]] = []
+        top_explanation: dict[str, Any] | None = None
         try:
             result = await self.backend.post(
                 "/search-multi",
@@ -299,25 +317,42 @@ class MemoryService:
                     "metadata": request.metadata or None,
                     "filters": request.filters,
                     "recency_decay": request.recency_decay,
+                    "explain": request.explain,
                 },
             )
+            if request.explain and isinstance(result.get("explanation"), dict):
+                top_explanation = dict(result["explanation"])
             for memory in result.get("results", []):
                 lifecycle = memory.get("metadata", {}).get("lifecycle_status", "active")
                 if request.include_inactive or lifecycle == "active":
-                    combined.append(memory)
+                    combined.append(format_memory(memory))
         except (HTTPException, httpx.HTTPError):
             results = await asyncio.gather(
                 *(search_category(category) for category in categories),
                 return_exceptions=True,
             )
+            fallback_explanations: list[dict[str, Any]] = []
             for category, result in zip(categories, results):
                 if isinstance(result, Exception):
                     logger.warning("Recall fallback search failed for category=%s query=%r: %s", category, request.query[:120], result)
                     continue
+                if request.explain and isinstance(result.get("explanation"), dict):
+                    fallback_explanations.append(result["explanation"])
                 for memory in result.get("results", []):
                     lifecycle = memory.get("metadata", {}).get("lifecycle_status", "active")
                     if request.include_inactive or lifecycle == "active":
-                        combined.append({"category": category, **memory})
+                        combined.append(format_memory(memory, category))
+            if request.explain and fallback_explanations:
+                top_explanation = {
+                    "reranker_applied": any(bool(exp.get("reranker_applied")) for exp in fallback_explanations),
+                    "lexical_timed_out": any(bool(exp.get("lexical_timed_out")) for exp in fallback_explanations),
+                    "budget_timed_out": any(bool(exp.get("budget_timed_out")) for exp in fallback_explanations),
+                    "cache_hit": all(bool(exp.get("cache_hit")) for exp in fallback_explanations),
+                    "latency_ms": round(
+                        max((float(exp.get("latency_ms") or 0) for exp in fallback_explanations), default=0.0),
+                        2,
+                    ),
+                }
 
         combined.sort(
             key=lambda row: (
@@ -326,7 +361,10 @@ class MemoryService:
                 -float(row.get("lexical_rank") or 0),
             )
         )
-        return {"results": combined[: request.limit], "searched_categories": categories}
+        response = {"results": combined[: request.limit], "searched_categories": categories}
+        if request.explain and top_explanation is not None:
+            response["explanation"] = top_explanation
+        return response
 
     async def list_memories(
         self, category: str, limit: int, include_inactive: bool = False, offset: int = 0
@@ -469,6 +507,7 @@ async def memory_recall(
     limit: int = 3,
     include_inactive: bool = False,
     metadata: dict[str, Any] | None = None,
+    explain: bool = False,
 ) -> dict[str, Any]:
     """Semantically search personal memories. Archived and forgotten items are hidden by default."""
     return await service.recall(
@@ -478,6 +517,7 @@ async def memory_recall(
             limit=limit,
             include_inactive=include_inactive,
             metadata=metadata or {},
+            explain=explain,
         )
     )
 

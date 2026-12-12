@@ -12,7 +12,7 @@ function usage() {
   memorex health
   memorex overview [--limit <number>]
   memorex queue
-  memorex recall <query> [--category <name>] [--limit <number>] [--inactive] [--recency-decay <number>] [--filter key:op:value]
+  memorex recall <query> [--category <name>] [--limit <number>] [--inactive] [--explain] [--recency-decay <number>] [--filter key:op:value]
   memorex list <category> [--limit <number>] [--offset <number>] [--inactive]
   memorex get <category> <id>
   memorex store <content> [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--related-to <id1,id2>]
@@ -37,7 +37,7 @@ function parse(tokens) {
       continue;
     }
     const key = token.slice(2);
-    if (["inactive", "json"].includes(key)) {
+    if (["inactive", "json", "explain"].includes(key)) {
       options[key] = true;
       continue;
     }
@@ -140,6 +140,7 @@ async function main() {
         categories: options.category ? [options.category] : undefined,
         limit: options.limit ? optionNumber(options, "limit") : undefined,
         include_inactive: Boolean(options.inactive),
+        explain: options.explain ? true : undefined,
         metadata: metadata(options.meta),
         recency_decay: options["recency-decay"] ? optionNumber(options, "recency-decay") : undefined,
         filters: options.filter ? options.filter.map(f => {
