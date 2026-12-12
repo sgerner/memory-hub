@@ -757,22 +757,31 @@ def search_category(cur, category: str, query_text: str, emb_str: str, limit: in
         logger.warning("Lexical search timed out for category=%s query=%r", category, query_text[:120])
     return combine_candidates(category, rows, limit, recency_decay)
 
-def hydrate_candidates(candidates: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
+def hydrate_candidates(candidates: list[Dict[str, Any]], cur=None) -> list[Dict[str, Any]]:
+    if not candidates:
+        return []
     by_category: dict[str, list[Any]] = {}
     for candidate in candidates:
         by_category.setdefault(candidate["category"], []).append(candidate["id"])
     hydrated: dict[tuple[str, str], Dict[str, Any]] = {}
-    with get_db_connection() as conn:
-        with conn.cursor() as cur:
-            for category, ids in by_category.items():
-                table_name = table_for(category)
-                columns, _ = table_search_metadata(cur, table_name)
-                cur.execute(
-                    f"SELECT id, left(document, %s) AS document, {metadata_projection_for_columns(columns, 't')} FROM {table_name} t WHERE id = ANY(%s)",
-                    (SEARCH_DOCUMENT_MAX_CHARS, ids),
-                )
-                for row in cur.fetchall():
-                    hydrated[(category, str(row["id"]))] = row
+
+    def _hydrate_with_cursor(active_cur):
+        for category, ids in by_category.items():
+            table_name = table_for(category)
+            columns, _ = table_search_metadata(active_cur, table_name)
+            active_cur.execute(
+                f"SELECT id, left(document, %s) AS document, {metadata_projection_for_columns(columns, 't')} FROM {table_name} t WHERE id = ANY(%s)",
+                (SEARCH_DOCUMENT_MAX_CHARS, ids),
+            )
+            for row in active_cur.fetchall():
+                hydrated[(category, str(row["id"]))] = row
+
+    if cur is not None:
+        _hydrate_with_cursor(cur)
+    else:
+        with get_db_connection() as conn:
+            with conn.cursor() as active_cur:
+                _hydrate_with_cursor(active_cur)
     results = []
     for candidate in candidates:
         row = hydrated.get((candidate["category"], str(candidate["id"])))
@@ -1000,16 +1009,18 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
 @app.post("/search")
 def search(data: SearchQuery, token: str = Depends(verify_token)):
     try:
+        emb = get_cached_embedding(data.query)
+        if not emb:
+            raise Exception("Failed to generate embedding")
+
+        ef_search = data.ef_search or HNSW_EF_SEARCH
+        emb_str = f"[{','.join(map(str, emb))}]"
+        result_limit = max(1, min(int(data.limit or 10), 100))
+        fetch_limit = result_limit * 2
+
         with get_db_connection() as conn:
             with conn.cursor() as cur:
-                emb = get_cached_embedding(data.query)
-                if not emb:
-                    raise Exception("Failed to generate embedding")
-
-                ef_search = data.ef_search or HNSW_EF_SEARCH
                 cur.execute(f"SET hnsw.ef_search = {ef_search}")
-                emb_str = f"[{','.join(map(str, emb))}]"
-                fetch_limit = max(1, min(int(data.limit or 10), 100)) * 2
                 results = search_category(
                     cur,
                     data.category,
@@ -1020,9 +1031,10 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                     data.filters,
                     data.recency_decay,
                 )
-                results = hydrate_candidates(results)
-                results = rerank_candidates(data.query, results, max(1, min(int(data.limit or 10), 100)))
-                    
+                results = hydrate_candidates(results, cur=cur)
+
+        results = rerank_candidates(data.query, results, result_limit)
+
         return {"success": True, "results": results}
     except Exception as e:
         logger.error(f"Error in /search: {e}")
