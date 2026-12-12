@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { page } from '$app/state';
+	import { getBackupErrorSuggestion } from '$lib/backup-ui';
 	import { fade } from 'svelte/transition';
 	import '../app.css';
 
@@ -31,7 +32,7 @@
 			return "Check your primary/fallback API tokens under 'Enrichment' in Settings, or verify model endpoints.";
 		}
 		if (l.includes('backup')) {
-			return "Ensure the backup destination directory is writable and the filesystem has sufficient space.";
+			return getBackupErrorSuggestion(error);
 		}
 		return "Please verify the credentials, connection settings, or review the stack docker container logs.";
 	}

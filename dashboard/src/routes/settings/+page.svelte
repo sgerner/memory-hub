@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { flattenBackupManifest } from '$lib/backup-ui';
 	import { Accordion } from '@skeletonlabs/skeleton-svelte';
 	import { fade } from 'svelte/transition';
 
@@ -447,10 +448,10 @@
 				<div class="pb-8" transition:fade={{ duration: 160 }}>
 					{#if data.backupManifest}
 						<div class="divide-y" style="border-color: var(--border-dim)">
-							{#each Object.entries(data.backupManifest) as [key, value]}
+							{#each flattenBackupManifest(data.backupManifest) as entry (entry.key)}
 								<div class="flex items-center justify-between py-3 gap-4">
-									<span class="font-mono text-[0.65rem] text-surface-500">{key}</span>
-									<span class="font-mono text-[0.65rem] text-surface-200 truncate max-w-64">{String(value)}</span>
+									<span class="font-mono text-[0.65rem] text-surface-500">{entry.key}</span>
+									<span class="font-mono text-[0.65rem] text-surface-200 truncate max-w-64" title={entry.value}>{entry.value}</span>
 								</div>
 							{/each}
 						</div>
