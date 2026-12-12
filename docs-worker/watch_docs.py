@@ -100,9 +100,28 @@ def extract_text(file_path):
         return None
 
 
-def push_to_memory(file_path, content, mtime, content_limit, memory_id=None):
+def derive_source(file_path, source_path=""):
+    if source_path:
+        normalized = os.path.normpath(source_path).replace("\\", "/")
+        parts = [part for part in normalized.split("/") if part and part not in (".", "..")]
+        if parts:
+            return parts[0]
+
+    try:
+        rel_path = os.path.relpath(file_path, DOCS_DIR).replace("\\", "/")
+    except ValueError:
+        return "documents"
+
+    parts = [part for part in rel_path.split("/") if part and part != "."]
+    if len(parts) > 1 and parts[0] != "..":
+        return parts[0]
+    return "documents"
+
+
+def push_to_memory(file_path, content, mtime, content_limit, memory_id=None, source=None):
     filename = os.path.basename(file_path)
     title = os.path.splitext(filename)[0]
+    resolved_source = source or derive_source(file_path)
     payload = {
         "content": f"Title: {title}\n\n{content[:content_limit]}",
         "category": "documents",
@@ -111,7 +130,7 @@ def push_to_memory(file_path, content, mtime, content_limit, memory_id=None):
             "file_path": file_path,
             "mtime": mtime,
             "needs_enrichment": True,
-            "source": "onedrive",
+            "source": resolved_source,
         },
     }
     try:
@@ -203,6 +222,7 @@ def scan_directory(settings):
                         mtime,
                         settings["content_limit"],
                         state_id(previous),
+                        source=derive_source(file_path, source_path),
                     )
                     if memory_id:
                         state[file_path] = {"mtime": mtime, "id": memory_id}

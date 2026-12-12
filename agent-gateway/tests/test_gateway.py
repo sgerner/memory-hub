@@ -4,15 +4,16 @@ from fastapi.testclient import TestClient
 
 
 class FakeBackend:
-    def __init__(self) -> None:
+    def __init__(self, next_id: str | int = "new-1") -> None:
         self.calls: list[tuple[str, dict]] = []
+        self.next_id = next_id
 
     async def post(self, path: str, payload: dict) -> dict:
         self.calls.append((path, payload))
         if path == "/remember":
             return {
                 "memory": {
-                    "id": "new-1",
+                    "id": self.next_id,
                     "document": payload["content"],
                     "metadata": payload["metadata"],
                 }
@@ -168,3 +169,88 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
+
+
+def test_supersede_records_bidirectional_links_and_casts_int_id(monkeypatch):
+    module = app(monkeypatch)
+    backend = FakeBackend(next_id=42)
+    module.service.backend = backend
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        response = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "documents",
+                "previous_id": "17",
+                "category": "agent",
+                "content": "Updated deployment rule",
+                "kind": "decision",
+                "source_agent": "codex",
+                "reason": "Replaced outdated document rule",
+            },
+        )
+        assert response.status_code == 200
+        body = response.json()
+
+        assert body["memory"]["id"] == 42
+        assert body["memory"]["category"] == "agent"
+        assert body["memory"]["metadata"]["supersedes_id"] == "17"
+        assert body["memory"]["metadata"]["supersedes_category"] == "documents"
+        assert body["previous"]["category"] == "documents"
+        assert body["previous"]["id"] == "17"
+        assert body["previous"]["status"] == "archived"
+
+    assert len(backend.calls) == 2
+    remember_path, remember_payload = backend.calls[0]
+    update_path, update_payload = backend.calls[1]
+
+    assert remember_path == "/remember"
+    assert remember_payload["category"] == "agent"
+    assert remember_payload["metadata"]["supersedes_id"] == "17"
+    assert remember_payload["metadata"]["supersedes_category"] == "documents"
+
+    assert update_path == "/update"
+    assert update_payload["category"] == "documents"
+    assert update_payload["id"] == "17"
+    assert update_payload["metadata"]["lifecycle_status"] == "archived"
+    assert update_payload["metadata"]["superseded_by_id"] == "42"
+    assert isinstance(update_payload["metadata"]["superseded_by_id"], str)
+    assert update_payload["metadata"]["superseded_by_category"] == "agent"
+    assert update_payload["metadata"]["archive_reason"] == "Replaced outdated document rule"
+    assert update_payload["metadata"]["modified_by"] == "codex"
+
+
+def test_managed_supersede_metadata_keys_are_rejected(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        for key in ("supersedes_id", "supersedes_category", "superseded_by_id", "superseded_by_category"):
+            store_res = client.post(
+                "/v1/memories",
+                headers=headers,
+                json={"content": "attempt spoof", "metadata": {key: "spoofed"}},
+            )
+            assert store_res.status_code == 422
+
+            patch_res = client.patch(
+                "/v1/memories/agent/12",
+                headers=headers,
+                json={"metadata": {key: "spoofed"}},
+            )
+            assert patch_res.status_code == 422
+
+            supersede_res = client.post(
+                "/v1/memories/supersede",
+                headers=headers,
+                json={
+                    "previous_category": "agent",
+                    "previous_id": "12",
+                    "content": "attempt spoof",
+                    "metadata": {key: "spoofed"},
+                },
+            )
+            assert supersede_res.status_code == 422
+

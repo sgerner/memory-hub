@@ -26,7 +26,12 @@ def store_reflection(content, related_to):
     payload = {
         "content": content,
         "category": "agent",
-        "metadata": {"kind": "synthesis", "source": "reflection_worker"},
+        "metadata": {
+            "kind": "synthesis",
+            "memory_kind": "synthesis",
+            "source": "reflection_worker",
+            "created_by": "reflection_worker",
+        },
         "related_to": related_to
     }
     requests.post(f"{AGENTMEMORY_URL}/remember", json=payload, headers=headers)

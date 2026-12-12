@@ -54,6 +54,9 @@ MANAGED_METADATA = {
     "created_by",
     "modified_by",
     "supersedes_id",
+    "supersedes_category",
+    "superseded_by_id",
+    "superseded_by_category",
     "forget_reason",
     "archived_at",
     "forgotten_at",
@@ -231,7 +234,12 @@ class MemoryService:
     def __init__(self, backend: Backend) -> None:
         self.backend = backend
 
-    async def store(self, item: MemoryStore, supersedes_id: str | None = None) -> dict[str, Any]:
+    async def store(
+        self,
+        item: MemoryStore,
+        supersedes_id: str | None = None,
+        supersedes_category: str | None = None,
+    ) -> dict[str, Any]:
         metadata = {
             **item.metadata,
             "source": item.metadata.get("source", "agent"),
@@ -246,6 +254,8 @@ class MemoryService:
         }
         if supersedes_id is not None:
             metadata["supersedes_id"] = supersedes_id
+        if supersedes_category is not None:
+            metadata["supersedes_category"] = supersedes_category
         payload = {"content": item.content, "category": item.category, "metadata": metadata}
         if item.related_to:
             payload["related_to"] = item.related_to
@@ -398,7 +408,13 @@ class MemoryService:
         result = await self.backend.post("/update", payload)
         return {"category": category, "id": memory_id, **result}
 
-    async def archive(self, category: str, memory_id: str, request: LifecycleReason) -> dict[str, Any]:
+    async def archive(
+        self,
+        category: str,
+        memory_id: str,
+        request: LifecycleReason,
+        extra_metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         return await self._set_lifecycle(
             category,
             memory_id,
@@ -406,6 +422,7 @@ class MemoryService:
             "archived_at",
             "archive_reason",
             request,
+            extra_metadata=extra_metadata,
         )
 
     async def forget(self, category: str, memory_id: str, request: LifecycleReason) -> dict[str, Any]:
@@ -426,24 +443,35 @@ class MemoryService:
         timestamp_key: str,
         reason_key: str,
         request: LifecycleReason,
+        extra_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        metadata = {
+        metadata: dict[str, Any] = {
             "lifecycle_status": status_value,
             timestamp_key: utc_now(),
             reason_key: request.reason,
             "modified_by": request.source_agent,
         }
+        if extra_metadata:
+            metadata.update(extra_metadata)
         result = await self.backend.post(
             "/update", {"category": category, "id": memory_id, "metadata": metadata}
         )
         return {"category": category, "id": memory_id, "status": status_value, **result}
 
     async def supersede(self, item: MemorySupersede) -> dict[str, Any]:
-        new_memory = await self.store(item, supersedes_id=item.previous_id)
+        new_memory = await self.store(
+            item,
+            supersedes_id=item.previous_id,
+            supersedes_category=item.previous_category,
+        )
         previous = await self.archive(
             item.previous_category,
             item.previous_id,
             LifecycleReason(reason=item.reason, source_agent=item.source_agent),
+            extra_metadata={
+                "superseded_by_id": str(new_memory["id"]),
+                "superseded_by_category": item.category,
+            },
         )
         return {"memory": new_memory, "previous": previous}
 

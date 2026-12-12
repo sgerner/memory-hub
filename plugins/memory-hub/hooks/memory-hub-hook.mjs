@@ -387,6 +387,7 @@ async function stop(input) {
             hook_event: 'Stop',
             session_id: input?.session_id || null,
             turn_id: turnId || null,
+            cwd: input?.cwd || saved?.cwd || null,
             title: memory.title,
             summary: memory.summary,
             agent_value: memory.agentValue,

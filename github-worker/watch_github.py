@@ -4,6 +4,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 import requests
 
@@ -130,7 +131,7 @@ def index_repo_content(repo, state, settings, token):
         return 0
 
     logger.info("Deep scanning repository: %s...", repo_name)
-    branch = repo.get('default_branch', 'main')
+    branch = repo.get('default_branch') or 'main'
     tree_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/trees/{branch}?recursive=1", token)
     if not tree_data:
         return 0
@@ -162,6 +163,8 @@ def index_repo_content(repo, state, settings, token):
                     "repo": repo_name,
                     "path": path,
                     "sha": sha,
+                    "branch": branch,
+                    "url": f"https://github.com/{repo_name}/blob/{quote(branch, safe='/')}/{quote(path, safe='/')}",
                     "language": repo.get('language'),
                     "type": "source_code",
                 }
@@ -196,9 +199,10 @@ def index_issues_and_prs(repo, state, settings, token):
 
         is_pr = 'pull_request' in issue
         type_str = "Pull Request" if is_pr else "Issue"
+        author = (issue.get("user") or {}).get("login") or "unknown"
         content = f"{type_str} #{issue['number']}: {issue['title']}\n"
         content += f"Status: {issue['state']}\n"
-        content += f"Author: {issue['user']['login']}\n\n"
+        content += f"Author: {author}\n\n"
         content += f"Description:\n{issue.get('body', 'No description provided.')}\n"
 
         metadata = {
@@ -206,6 +210,7 @@ def index_issues_and_prs(repo, state, settings, token):
             "number": issue['number'],
             "type": "github_discussion",
             "is_pr": is_pr,
+            "author": author,
             "url": issue['html_url'],
         }
 
