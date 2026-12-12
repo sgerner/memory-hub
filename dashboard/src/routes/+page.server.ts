@@ -108,10 +108,11 @@ export const actions: Actions = {
 		return { operation: 'store', message: 'Memory stored.' };
 	},
 	archive: async ({ request }) => changeLifecycle(request, 'archive'),
-	forget: async ({ request }) => changeLifecycle(request, 'forget')
+	forget: async ({ request }) => changeLifecycle(request, 'forget'),
+	restore: async ({ request }) => changeLifecycle(request, 'restore')
 };
 
-async function changeLifecycle(request: Request, action: 'archive' | 'forget') {
+async function changeLifecycle(request: Request, action: 'archive' | 'forget' | 'restore') {
 	const input = await request.formData();
 	const category = String(input.get('category') ?? '');
 	const id = String(input.get('id') ?? '');
@@ -121,9 +122,12 @@ async function changeLifecycle(request: Request, action: 'archive' | 'forget') {
 	await gateway(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(id)}/${action}`, {
 		method: 'POST',
 		body: JSON.stringify({
-			reason: `Marked ${action} from dashboard`,
+			reason: action === 'restore' ? 'Restored from dashboard' : `Marked ${action} from dashboard`,
 			source_agent: 'dashboard'
 		})
 	});
-	return { operation: action, message: `Memory marked ${action}d.` };
+	return {
+		operation: action,
+		message: action === 'restore' ? 'Memory restored.' : `Memory marked ${action}d.`
+	};
 }

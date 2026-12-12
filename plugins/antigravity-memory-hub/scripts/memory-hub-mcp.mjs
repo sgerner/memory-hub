@@ -296,6 +296,32 @@ server.registerTool(
 );
 
 server.registerTool(
+  "memory_restore",
+  {
+    description: "Restore an archived or forgotten memory back to active recall.",
+    inputSchema: z.object({
+      category: z.string(),
+      memoryId: z.string(),
+      reason: z.string(),
+      sourceAgent: z.string().default(DEFAULT_AGENT),
+    }),
+  },
+  async ({ category, memoryId, reason, sourceAgent }) =>
+    textResult(
+      await gatewayRequest(
+        `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/restore`,
+        {
+          method: "POST",
+          body: {
+            reason,
+            source_agent: sourceAgent,
+          },
+        }
+      )
+    )
+);
+
+server.registerTool(
   "memory_supersede",
   {
     description: "Create a replacement memory and mark the old one superseded.",

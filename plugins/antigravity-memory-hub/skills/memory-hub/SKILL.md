@@ -7,7 +7,7 @@ Use Memory Hub to keep agents consistent across turns.
 - Call `memory_recall` before answering when prior decisions, preferences, or project context may matter.
 - Call `memory_get` for a specific recalled `category` and `id` only when the compact recall snippet is relevant but insufficient.
 - Call `memory_store` after a fact, preference, decision, or procedure is confirmed and should persist.
-- Use `memory_patch`, `memory_archive`, `memory_forget`, and `memory_supersede` for lifecycle updates.
+- Use `memory_patch`, `memory_archive`, `memory_forget`, `memory_restore`, and `memory_supersede` for lifecycle updates.
 - Use `memory_overview` and `memory_queue_status` when backlog health affects the task.
 
 ## Behavior

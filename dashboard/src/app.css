@@ -251,6 +251,8 @@ body::after {
 .ghost-btn:hover { border-color: rgba(255,255,255,0.2); color: var(--color-surface-100); background: rgba(255,255,255,0.04); }
 .ghost-btn.danger:hover { border-color: color-mix(in srgb, var(--color-error-400) 50%, transparent); color: var(--color-error-400); }
 .ghost-btn.warn:hover   { border-color: color-mix(in srgb, var(--color-warning-400) 50%, transparent); color: var(--color-warning-400); }
+.ghost-btn.restore      { border-color: color-mix(in srgb, var(--color-secondary-400) 55%, transparent); color: var(--color-secondary-400); }
+.ghost-btn.restore:hover { border-color: var(--color-secondary-400); color: var(--color-secondary-300); background: color-mix(in srgb, var(--color-secondary-500) 10%, transparent); }
 
 /* ─── Category tabs ──────────────────────────────────────────────────────── */
 .cat-tabs {

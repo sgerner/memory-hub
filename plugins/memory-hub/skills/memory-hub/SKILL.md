@@ -17,6 +17,7 @@ Use the Memory Hub tools directly when the task benefits from prior context or d
 - Call `memory_supersede` when a memory should be replaced by a newer or corrected one.
 - Call `memory_archive` to hide stale information from normal recall without deleting history.
 - Call `memory_forget` for soft deletion.
+- Call `memory_restore` to return an archived or forgotten memory to active recall.
 - Call `memory_overview` or `memory_queue_status` when you need operational context.
 - Avoid storing secrets, temporary scratch work, or speculative notes.
 
