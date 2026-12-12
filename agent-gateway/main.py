@@ -172,6 +172,7 @@ class MemoryRecall(BaseModel):
 
 class MemoryPatch(BaseModel):
     content: str | None = Field(default=None, min_length=1, max_length=500_000)
+    retention: Literal["ephemeral", "normal", "durable"] | None = None
     source_agent: str = Field(default="unknown", max_length=120)
     metadata: dict[str, Any] = Field(default_factory=dict)
     related_to: list[str] | None = Field(default=None, max_items=50)
@@ -386,6 +387,8 @@ class MemoryService:
             "modified_by": patch.source_agent,
             "modified_at": utc_now(),
         }
+        if patch.retention is not None:
+            metadata["retention"] = patch.retention
         payload: dict[str, Any] = {
             "category": category,
             "id": memory_id,
@@ -513,15 +516,21 @@ async def memory_patch(
     category: str,
     memory_id: str,
     content: str | None = None,
+    retention: Literal["ephemeral", "normal", "durable"] | None = None,
     source_agent: str = "unknown",
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Amend memory content or non-lifecycle metadata without replacing its identity."""
+    """Amend memory content, retention tier, or non-lifecycle metadata without replacing its identity."""
     require_category(category)
     return await service.patch(
         category,
         memory_id,
-        MemoryPatch(content=content, source_agent=source_agent, metadata=metadata or {}),
+        MemoryPatch(
+            content=content,
+            retention=retention,
+            source_agent=source_agent,
+            metadata=metadata or {},
+        ),
     )
 
 

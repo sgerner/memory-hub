@@ -58,29 +58,38 @@ async def synthesize_memories(memories):
         logger.error(f"Synthesis error: {e}")
     return None
 
+def is_eligible_for_reflection(memory):
+    metadata = memory.get("metadata") or {}
+    if metadata.get("reflected"):
+        return False
+    lifecycle_status = str(metadata.get("lifecycle_status") or "active").strip().lower()
+    return lifecycle_status == "active"
+
+async def run_reflection_pass():
+    logger.info("Running reflection pass...")
+    memories = get_memories("agent", limit=20)
+    unreflected = [m for m in memories if is_eligible_for_reflection(m)]
+
+    if len(unreflected) >= 5:
+        logger.info(f"Reflecting on {len(unreflected)} memories...")
+        summary = await synthesize_memories(unreflected)
+        if summary:
+            related = [str(m["id"]) for m in unreflected]
+            store_reflection(summary, related)
+
+            # Mark as reflected
+            headers = {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"}
+            for m in unreflected:
+                requests.post(
+                    f"{AGENTMEMORY_URL}/update",
+                    json={"id": m["id"], "category": "agent", "metadata": {"reflected": True}},
+                    headers=headers
+                )
+            logger.info("Reflection stored.")
+
 async def worker_loop():
     while True:
-        logger.info("Running reflection pass...")
-        memories = get_memories("agent", limit=20)
-        unreflected = [m for m in memories if not m.get("metadata", {}).get("reflected")]
-        
-        if len(unreflected) >= 5:
-            logger.info(f"Reflecting on {len(unreflected)} memories...")
-            summary = await synthesize_memories(unreflected)
-            if summary:
-                related = [str(m["id"]) for m in unreflected]
-                store_reflection(summary, related)
-                
-                # Mark as reflected
-                headers = {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"}
-                for m in unreflected:
-                    requests.post(
-                        f"{AGENTMEMORY_URL}/update",
-                        json={"id": m["id"], "category": "agent", "metadata": {"reflected": True}},
-                        headers=headers
-                    )
-                logger.info("Reflection stored.")
-        
+        await run_reflection_pass()
         await asyncio.sleep(3600)
 
 if __name__ == "__main__":

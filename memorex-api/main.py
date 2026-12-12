@@ -37,6 +37,7 @@ EMBEDDING_DIMS = int(os.getenv("EMBEDDING_DIMS", "2560"))
 HNSW_EF_SEARCH = int(os.getenv("VECTOR_INDEX_EF_SEARCH", "100"))
 SEARCH_VECTOR_WEIGHT = float(os.getenv("SEARCH_VECTOR_WEIGHT", "0.72"))
 SEARCH_TEXT_WEIGHT = float(os.getenv("SEARCH_TEXT_WEIGHT", "0.28"))
+SEARCH_EPHEMERAL_DECAY_RATIO = float(os.getenv("SEARCH_EPHEMERAL_DECAY_RATIO", "0.25"))
 SEARCH_LEXICAL_MULTIPLIER = int(os.getenv("SEARCH_LEXICAL_MULTIPLIER", "4"))
 SEARCH_LEXICAL_TIMEOUT_MS = int(os.getenv("SEARCH_LEXICAL_TIMEOUT_MS", "400"))
 SEARCH_LEXICAL_MAX_CHARS = int(os.getenv("SEARCH_LEXICAL_MAX_CHARS", "50000"))
@@ -655,6 +656,19 @@ def text_score(rank: Any, max_rank: float) -> float:
         return 0.0
     return max(0.0, min(1.0, value / max_rank))
 
+def retention_decay_multiplier(retention: Any, age_days: float, recency_decay: float) -> float:
+    if age_days <= 0 or recency_decay <= 0:
+        return 1.0
+    tier = str(retention).strip().lower() if retention is not None else ""
+    if tier == "durable":
+        return 1.0
+    effective_half_life = recency_decay
+    if tier == "ephemeral" and SEARCH_EPHEMERAL_DECAY_RATIO > 0:
+        effective_half_life = recency_decay * SEARCH_EPHEMERAL_DECAY_RATIO
+    if effective_half_life <= 0:
+        return 1.0
+    return math.pow(0.5, age_days / effective_half_life)
+
 def combine_candidates(category: str, rows: list[Dict[str, Any]], limit: int, recency_decay: Optional[float] = None) -> list[Dict[str, Any]]:
     max_rank = max((float(row.get("lexical_rank") or 0) for row in rows), default=0.0)
     by_id: dict[str, Dict[str, Any]] = {}
@@ -669,6 +683,7 @@ def combine_candidates(category: str, rows: list[Dict[str, Any]], limit: int, re
                 "lexical_rank": float(row.get("lexical_rank") or 0),
                 "category": row_category,
                 "created_at": row.get("created_at"),
+                "retention": row.get("retention"),
             }
             by_id[memory_id] = current
             continue
@@ -676,6 +691,10 @@ def combine_candidates(category: str, rows: list[Dict[str, Any]], limit: int, re
             current.get("distance") is None or float(row["distance"]) < float(current["distance"])
         ):
             current["distance"] = row["distance"]
+        if current.get("created_at") is None and row.get("created_at") is not None:
+            current["created_at"] = row.get("created_at")
+        if current.get("retention") is None and row.get("retention") is not None:
+            current["retention"] = row.get("retention")
         current["lexical_rank"] = max(float(current.get("lexical_rank") or 0), float(row.get("lexical_rank") or 0))
 
     results = []
@@ -695,7 +714,7 @@ def combine_candidates(category: str, rows: list[Dict[str, Any]], limit: int, re
                         created_ts = float(created_at_str)
                     age_days = (now_ts - created_ts) / 86400.0
                     if age_days > 0:
-                        decay_multiplier = math.pow(0.5, age_days / recency_decay)
+                        decay_multiplier = retention_decay_multiplier(row.get("retention"), age_days, recency_decay)
                         score = score * decay_multiplier
                 except Exception:
                     pass
@@ -714,9 +733,10 @@ def search_category(cur, category: str, query_text: str, emb_str: str, limit: in
     where_sql, where_vals = build_metadata_where(metadata, filters, existing_cols)
     vector_limit = max(limit * 3, 20)
     lexical_limit = max(limit * SEARCH_LEXICAL_MULTIPLIER, 20)
+    retention_select = "retention" if "retention" in existing_cols else "NULL::text AS retention"
 
     vector_query = f"""
-        SELECT id, created_at,
+        SELECT id, created_at, {retention_select},
                embedding::halfvec({EMBEDDING_DIMS}) <=> CAST(%s AS halfvec({EMBEDDING_DIMS})) AS distance,
                0.0::double precision AS lexical_rank
         FROM {table_name} t
@@ -735,7 +755,7 @@ def search_category(cur, category: str, query_text: str, emb_str: str, limit: in
         return combine_candidates(category, rows, limit, recency_decay)
 
     lexical_query = f"""
-        SELECT id, created_at,
+        SELECT id, created_at, {retention_select},
                NULL::double precision AS distance,
                ts_rank_cd(to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})), to_tsquery('simple', %s)) AS lexical_rank
         FROM {table_name} t
@@ -778,6 +798,7 @@ def hydrate_candidates(candidates: list[Dict[str, Any]]) -> list[Dict[str, Any]]
         row = hydrated.get((candidate["category"], str(candidate["id"])))
         if row:
             candidate.pop("created_at", None)
+            candidate.pop("retention", None)
             candidate["document"] = row["document"]
             candidate["metadata"] = row["metadata"]
             results.append(candidate)

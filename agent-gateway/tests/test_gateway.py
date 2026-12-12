@@ -168,3 +168,78 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
+        assert "memory_patch" in tools.text
+
+
+def test_patch_retention_rest_and_mcp(monkeypatch):
+    import asyncio
+    import pytest
+    from pydantic import ValidationError
+
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # Promote ephemeral note to durable via REST PATCH
+        resp = client.patch(
+            "/v1/memories/agent/mem-1",
+            headers=headers,
+            json={"retention": "durable", "source_agent": "reviewer"},
+        )
+        assert resp.status_code == 200
+        update_calls = [payload for path, payload in module.service.backend.calls if path == "/update"]
+        assert len(update_calls) == 1
+        assert update_calls[0]["id"] == "mem-1"
+        assert update_calls[0]["metadata"]["retention"] == "durable"
+        assert update_calls[0]["metadata"]["modified_by"] == "reviewer"
+
+        # Patch without retention does not overwrite retention
+        resp_no_ret = client.patch(
+            "/v1/memories/agent/mem-2",
+            headers=headers,
+            json={"content": "updated content", "source_agent": "reviewer"},
+        )
+        assert resp_no_ret.status_code == 200
+        update_calls = [payload for path, payload in module.service.backend.calls if path == "/update"]
+        assert "retention" not in update_calls[-1]["metadata"]
+        assert update_calls[-1]["content"] == "updated content"
+
+        # Invalid retention value is rejected
+        resp_invalid_ret = client.patch(
+            "/v1/memories/agent/mem-1",
+            headers=headers,
+            json={"retention": "forever"},
+        )
+        assert resp_invalid_ret.status_code == 422
+
+        # Raw metadata override for retention remains blocked by MANAGED_METADATA
+        resp_managed = client.patch(
+            "/v1/memories/agent/mem-1",
+            headers=headers,
+            json={"metadata": {"retention": "durable"}},
+        )
+        assert resp_managed.status_code == 422
+
+    # MCP memory_patch tool accepts validated retention and still blocks metadata.retention
+    result = asyncio.run(
+        module.memory_patch(
+            category="agent",
+            memory_id="mem-3",
+            retention="ephemeral",
+            source_agent="mcp-agent",
+        )
+    )
+    assert result["id"] == "mem-3"
+    update_calls = [payload for path, payload in module.service.backend.calls if path == "/update"]
+    assert update_calls[-1]["id"] == "mem-3"
+    assert update_calls[-1]["metadata"]["retention"] == "ephemeral"
+
+    with pytest.raises(ValidationError):
+        asyncio.run(
+            module.memory_patch(
+                category="agent",
+                memory_id="mem-3",
+                metadata={"retention": "durable"},
+            )
+        )
+
