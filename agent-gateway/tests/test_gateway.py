@@ -1,5 +1,9 @@
+import asyncio
 import importlib
 
+import httpx
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 
@@ -168,3 +172,120 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
+
+
+def test_overview_fetches_categories_concurrently_with_bounded_semaphore(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class DelayedBackend:
+        def __init__(self, delay: float = 0.05) -> None:
+            self.delay = delay
+            self.in_flight = 0
+            self.max_in_flight = 0
+
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            try:
+                await asyncio.sleep(self.delay)
+                category = path.rsplit("/", 1)[-1]
+                return {
+                    "memories": [
+                        {"id": f"{category}-1", "document": "doc", "metadata": {}},
+                    ]
+                }
+            finally:
+                self.in_flight -= 1
+
+    backend = DelayedBackend(delay=0.05)
+    module.service.backend = backend
+
+    with TestClient(module.app) as client:
+        response = client.get("/v1/overview?sample_limit=5", headers=headers)
+        assert response.status_code == 200
+        payload = response.json()
+        assert list(payload["categories"].keys()) == module.DEFAULT_CATEGORIES
+        assert backend.max_in_flight > 1
+        assert backend.max_in_flight == len(module.DEFAULT_CATEGORIES)
+        assert payload["loaded_statuses"] == {"active": len(module.DEFAULT_CATEGORIES)}
+
+        many_categories = [f"cat_{index}" for index in range(12)]
+        monkeypatch.setattr(module, "DEFAULT_CATEGORIES", many_categories)
+        backend.max_in_flight = 0
+
+        bounded_response = client.get("/v1/overview?sample_limit=5", headers=headers)
+        assert bounded_response.status_code == 200
+        bounded_payload = bounded_response.json()
+        assert list(bounded_payload["categories"].keys()) == many_categories
+        assert 1 < backend.max_in_flight <= module.OVERVIEW_CONCURRENCY_LIMIT
+
+
+def test_overview_partial_failure_preserves_healthy_categories_and_order(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class PartiallyFailingBackend:
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            category = path.rsplit("/", 1)[-1]
+            if category == "emails":
+                raise HTTPException(status_code=502, detail="Memory backend error (500)")
+            if category == "documents":
+                raise httpx.ConnectError("Connection refused")
+            return {
+                "memories": [
+                    {"id": f"{category}-active", "document": "active", "metadata": {}},
+                    {
+                        "id": f"{category}-archived",
+                        "document": "archived",
+                        "metadata": {"lifecycle_status": "archived"},
+                    },
+                ]
+            }
+
+    module.service.backend = PartiallyFailingBackend()
+
+    with TestClient(module.app) as client:
+        response = client.get("/v1/overview?sample_limit=10", headers=headers)
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert list(payload["categories"].keys()) == module.DEFAULT_CATEGORIES
+        assert payload["categories"]["emails"] == {
+            "memories": [],
+            "loaded": 0,
+            "error": "unavailable",
+        }
+        assert payload["categories"]["documents"] == {
+            "memories": [],
+            "loaded": 0,
+            "error": "unavailable",
+        }
+        for healthy in ("agent", "obsidian", "code"):
+            entry = payload["categories"][healthy]
+            assert "error" not in entry
+            assert entry["loaded"] == 2
+            assert [m["category"] for m in entry["memories"]] == [healthy, healthy]
+        assert payload["loaded_statuses"] == {"active": 3, "archived": 3}
+
+
+def test_overview_empty_categories_and_unexpected_errors(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    monkeypatch.setattr(module, "DEFAULT_CATEGORIES", [])
+    with TestClient(module.app) as client:
+        response = client.get("/v1/overview", headers=headers)
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["categories"] == {}
+        assert payload["loaded_statuses"] == {}
+
+    class UnexpectedErrorBackend:
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            raise RuntimeError("unexpected failure")
+
+    monkeypatch.setattr(module, "DEFAULT_CATEGORIES", ["agent"])
+    module.service.backend = UnexpectedErrorBackend()
+    with pytest.raises(RuntimeError, match="unexpected failure"):
+        asyncio.run(module.service.overview(sample_limit=5))

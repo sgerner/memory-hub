@@ -41,6 +41,7 @@ MCP_ALLOWED_ORIGINS = [
 ]
 CATEGORY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 METADATA_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+OVERVIEW_CONCURRENCY_LIMIT = 8
 logger = logging.getLogger(__name__)
 
 MANAGED_METADATA = {
@@ -355,20 +356,28 @@ class MemoryService:
     async def overview(self, sample_limit: int = 20) -> dict[str, Any]:
         categories: dict[str, Any] = {}
         loaded_statuses: dict[str, int] = {}
-        for category in DEFAULT_CATEGORIES:
-            try:
-                result = await self.backend.get(
-                    f"/memories/{category}", {"limit": sample_limit, "offset": 0}
-                )
-            except (HTTPException, httpx.HTTPError):
-                categories[category] = {"memories": [], "loaded": 0, "error": "unavailable"}
-                continue
+        semaphore = asyncio.Semaphore(OVERVIEW_CONCURRENCY_LIMIT)
+
+        async def fetch_category(category: str) -> dict[str, Any]:
+            async with semaphore:
+                try:
+                    result = await self.backend.get(
+                        f"/memories/{category}", {"limit": sample_limit, "offset": 0}
+                    )
+                except (HTTPException, httpx.HTTPError):
+                    return {"memories": [], "loaded": 0, "error": "unavailable"}
 
             memories = [{"category": category, **memory} for memory in result.get("memories", [])]
-            for memory in memories:
+            return {"memories": memories, "loaded": len(memories)}
+
+        results = await asyncio.gather(
+            *(fetch_category(category) for category in DEFAULT_CATEGORIES)
+        )
+        for category, entry in zip(DEFAULT_CATEGORIES, results):
+            for memory in entry["memories"]:
                 lifecycle = memory.get("metadata", {}).get("lifecycle_status", "active")
                 loaded_statuses[lifecycle] = loaded_statuses.get(lifecycle, 0) + 1
-            categories[category] = {"memories": memories, "loaded": len(memories)}
+            categories[category] = entry
 
         return {
             "categories": categories,
