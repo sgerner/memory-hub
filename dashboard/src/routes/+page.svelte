@@ -104,7 +104,9 @@
 				<div class="command-prompt">
 					<div class="command-input-wrap">
 						<span class="command-cursor">›</span>
+						<label class="sr-only" for="query-input">Search query</label>
 						<textarea
+							id="query-input"
 							class="command-textarea min-h-[3.5rem] max-h-48"
 							name="query"
 							rows="2"
@@ -116,7 +118,8 @@
 
 				<div class="flex flex-wrap items-center gap-4 mt-5">
 					<div class="flex-1 min-w-36">
-						<select class="field-select" name="category">
+						<label class="sr-only" for="query-category">Category</label>
+						<select id="query-category" class="field-select" name="category">
 							<option value="">All categories</option>
 							{#each data.categories as cat}
 								<option value={cat}>{cat}</option>
@@ -145,7 +148,9 @@
 				<div class="command-prompt">
 					<div class="command-input-wrap" style="border-color: color-mix(in srgb, var(--color-secondary-500) 60%, transparent)">
 						<span class="command-cursor" style="color: var(--color-secondary-400)">+</span>
+						<label class="sr-only" for="record-content">Memory content</label>
 						<textarea
+							id="record-content"
 							class="command-textarea min-h-[3.5rem] max-h-48"
 							name="content"
 							rows="2"
@@ -157,14 +162,16 @@
 
 				<div class="flex flex-wrap items-center gap-4 mt-5">
 					<div class="min-w-36">
-						<select class="field-select" name="kind">
+						<label class="sr-only" for="record-kind">Memory kind</label>
+						<select id="record-kind" class="field-select" name="kind">
 							{#each ['fact', 'preference', 'decision', 'procedure', 'observation', 'episode'] as k}
 								<option value={k}>{k}</option>
 							{/each}
 						</select>
 					</div>
 					<div class="min-w-32">
-						<select class="field-select" name="retention">
+						<label class="sr-only" for="record-retention">Retention</label>
+						<select id="record-retention" class="field-select" name="retention">
 							<option value="normal">normal</option>
 							<option value="durable">durable</option>
 							<option value="ephemeral">ephemeral</option>

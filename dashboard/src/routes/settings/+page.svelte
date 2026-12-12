@@ -117,12 +117,14 @@
 								{#each enrichmentWorker.fields as field}
 									<div class="flex flex-wrap items-center justify-between gap-3 py-3 border-b" style="border-color: var(--border-dim)">
 										<div>
-											<p class="text-sm font-medium text-surface-200">{field.label}</p>
-											<p class="font-mono text-[0.62rem] text-surface-500 mt-0.5">{field.description}</p>
+											<label class="block text-sm font-medium text-surface-200" for="enrichment-{field.key}">{field.label}</label>
+											<p id="enrichment-{field.key}-desc" class="font-mono text-[0.62rem] text-surface-500 mt-0.5">{field.description}</p>
 										</div>
 										<div>
 											{#if field.type === 'number'}
 												<input
+													id="enrichment-{field.key}"
+													aria-describedby="enrichment-{field.key}-desc"
 													class="field-input w-24 text-center"
 													type="number"
 													name={field.key}
@@ -132,7 +134,12 @@
 													required
 												/>
 											{:else}
-												<select class="field-select w-40" name={field.key}>
+												<select
+													id="enrichment-{field.key}"
+													aria-describedby="enrichment-{field.key}-desc"
+													class="field-select w-40"
+													name={field.key}
+												>
 													{#each field.options ?? [] as option}
 														<option value={option} selected={option === enrichmentWorker.values[field.key]}>{option}</option>
 													{/each}
