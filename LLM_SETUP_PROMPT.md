@@ -51,12 +51,12 @@ Deployment rules:
 - If a reverse proxy or SSO already exists, keep it outside this repo and wire it in with environment variables.
 
 Restore rules:
-- Restore the runtime data tree before starting workers.
+- Restore the runtime data tree (including `MEMORY_DATA_DIR/backups/`) before starting workers.
 - Restore `/etc/docker/daemon.json` if you use a custom Docker daemon config.
 - Restore `/etc/fuse.conf` if you use FUSE-backed remote mounts such as rclone.
-- Restore the PostgreSQL dump into the backend database if you are using the local backend.
-- Restore `settings/`, `status/`, and `email-worker/accounts.json` if they exist.
-- Restore `secrets.json` and any other worker-specific settings files before starting the workers.
+- Restore the PostgreSQL dump (`backups/agentmemory-db`) into the backend database with `pg_restore --dbname="$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges /backups/agentmemory-db` (via the `backup-stager` container) if you are using the local backend.
+- Extract `backups/memory-hub-settings.tar.gz` directly into `MEMORY_DATA_DIR` (`tar -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"`) to restore `settings/` (including `secrets.json`), `email-worker/accounts.json`, and present worker `state.json` files with their relative paths intact.
+- Restore `status/` if present from host backups, and confirm `secrets.json` and any other worker-specific settings files are in place before starting the workers.
 - Restore any local document or Obsidian source trees before starting the workers.
 - If `MEMORY_INGEST_DIR` is backed by remote mounts such as OneDrive or rclone, restore their configs and start those mount stacks before the Memory Hub workers.
 - If external sources are remote, reconnect credentials and let the workers resync.

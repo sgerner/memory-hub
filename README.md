@@ -292,14 +292,20 @@ The gateway also supports MCP host and origin allowlists for browser-based clien
 The included backup stager captures:
 
 - a PostgreSQL directory-format dump at `backups/agentmemory-db/`
-- a snapshot of the settings directory
-- a manifest JSON with filenames and timestamps
+- a settings and worker-state archive at `backups/memory-hub-settings.tar.gz` containing `settings/`, `email-worker/accounts.json`, and any present worker `state.json` files (preserving relative paths under `MEMORY_DATA_DIR`)
+- a manifest JSON at `backups/manifest.json` with filenames, archive format version, included paths, and timestamps
 
 The backup output lands under `MEMORY_DATA_DIR/backups`. The database dump uses stable table-level filenames and is published only after `pg_dump` and `pg_restore --list` validation succeeds. This allows content-addressed host backups such as Kopia to reuse unchanged table data instead of seeing a new multi-gigabyte compressed stream every day. A failed database connection or validation leaves the previous backup in place and records an error in `status/backup.json`.
 
 The backup stager runs daily by default. Historical versions are retained by Kopia snapshots; the local backup directory contains only the current database dump and settings archive. Existing timestamped `.sql.gz` files are legacy artifacts and are ignored by the checked-in Kopia policy. They can be removed separately after confirming the new backup is valid.
 
-To restore the database dump, use `pg_restore --format=directory --clean --if-exists --no-owner --no-privileges backups/agentmemory-db` against an empty or disposable target database, then restore the settings archive.
+To restore the database dump against an empty or disposable target database, run `pg_restore` with `--dbname` through the `backup-stager` container (which already has the PostgreSQL connection variables and `/backups` mount configured), then extract `backups/memory-hub-settings.tar.gz` directly into `MEMORY_DATA_DIR`:
+
+```bash
+docker compose --profile local-backend run --rm --no-deps --entrypoint /bin/sh backup-stager -c \
+  'pg_restore --dbname="$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges /backups/agentmemory-db'
+tar -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
+```
 
 If you use Kopia as host-level backup storage, include at least:
 
@@ -326,15 +332,22 @@ What you still need outside the repo:
 - any reverse proxy, SSO, DNS, or DDNS configuration you used outside this repo
 - any local source trees under `MEMORY_INGEST_DIR` if those are not re-created from remote systems
 - the Obsidian vault or its own upstream backup if you want that data restored separately
-- any worker state files you want to preserve for a clean resume, especially IMAP cursors and file state
+- any additional local worker state not present when `backups/memory-hub-settings.tar.gz` was staged (current archives include `settings/`, `email-worker/accounts.json`, and each worker's `state.json` when present)
 
 Restore order:
 
-1. Restore the runtime data and any local source trees.
+1. Restore the runtime data (including `MEMORY_DATA_DIR/backups/`) and any local source trees.
 2. Restore or recreate `.env`.
 3. Restore `/etc/docker/daemon.json` if you use a custom Docker daemon config.
-4. Restore the PostgreSQL dump into the backend database if you are using the local backend.
-5. Restore `settings/`, `status/`, and `email-worker/accounts.json`.
+4. Start `memory-db` (if using the local backend) and restore the PostgreSQL dump with `--dbname`:
+   ```bash
+   docker compose --profile local-backend run --rm --no-deps --entrypoint /bin/sh backup-stager -c \
+     'pg_restore --dbname="$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges /backups/agentmemory-db'
+   ```
+5. Extract `backups/memory-hub-settings.tar.gz` into `MEMORY_DATA_DIR` to restore `settings/`, `email-worker/accounts.json`, and present worker `state.json` files with their relative paths intact (and restore `status/` if present from host backups):
+   ```bash
+   tar -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
+   ```
 6. Restore or reconnect any remote source-mount services such as rclone or OneDrive, restore `/etc/fuse.conf` if you use FUSE-backed mounts, then run the restore helper to recreate the Docker networks and bring the stack up.
 7. Confirm the backend, gateway, dashboard, and workers are healthy.
 
