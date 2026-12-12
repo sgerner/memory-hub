@@ -16,6 +16,9 @@ memorex recall "What database migration decisions were made?"
 memorex store "Prefer migration scripts to manual ALTER TABLE changes." \
   --kind preference --retention durable --agent codex
 memorex list agent --limit 10 --inactive
+memorex list agent --limit 10 --before-id 42
+memorex export --format ndjson --out memories.ndjson
+memorex export --category agent --format markdown
 memorex queue
 memorex overview --limit 5
 ```

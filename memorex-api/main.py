@@ -1163,41 +1163,91 @@ def get_memories_endpoint(
     category: str,
     limit: int = 50,
     offset: int = 0,
+    before_id: Optional[int] = None,
+    include_inactive: bool = True,
     needs_enrichment: Optional[str] = None,
     token: str = Depends(verify_token),
 ):
     try:
         limit = max(1, min(int(limit), 250))
         offset = max(0, int(offset))
+        if before_id is not None and offset > 0:
+            raise HTTPException(
+                status_code=422,
+                detail="before_id cannot be combined with a non-zero offset",
+            )
         with get_db_connection() as conn:
             table_name = table_for(category)
             with conn.cursor() as cur:
                 cur.execute("SELECT to_regclass(%s)", (table_name,))
                 if not cur.fetchone()['to_regclass']:
-                    return {"success": True, "memories": []}
-                
-                where_sql = ""
+                    return {
+                        "success": True,
+                        "memories": [],
+                        "has_more": False,
+                        "next_cursor": None,
+                    }
+
+                where_clauses = []
                 where_vals = []
                 if needs_enrichment is not None:
-                    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s AND column_name='needs_enrichment'", (table_name,))
+                    cur.execute(
+                        "SELECT column_name FROM information_schema.columns WHERE table_name=%s AND column_name='needs_enrichment'",
+                        (table_name,),
+                    )
                     if cur.fetchone():
-                        where_sql = "WHERE LOWER(needs_enrichment) = LOWER(%s)"
-                        where_vals = [needs_enrichment]
-                
-                query = f"""SELECT id, document,
-                             {metadata_projection('t')}
-                             FROM {table_name} t {where_sql} ORDER BY id DESC LIMIT %s OFFSET %s"""
-                cur.execute(query, where_vals + [limit, offset])
+                        where_clauses.append("LOWER(t.needs_enrichment) = LOWER(%s)")
+                        where_vals.append(needs_enrichment)
+
+                if not include_inactive:
+                    cur.execute(
+                        "SELECT column_name FROM information_schema.columns WHERE table_name=%s AND column_name='lifecycle_status'",
+                        (table_name,),
+                    )
+                    if cur.fetchone():
+                        where_clauses.append(
+                            "(t.lifecycle_status IS NULL OR t.lifecycle_status = '' OR t.lifecycle_status = 'active')"
+                        )
+
+                if before_id is not None:
+                    where_clauses.append("t.id < %s")
+                    where_vals.append(before_id)
+
+                where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+                if before_id is not None:
+                    query = f"""SELECT id, document,
+                                 {metadata_projection('t')}
+                                 FROM {table_name} t {where_sql} ORDER BY id DESC LIMIT %s"""
+                    params = where_vals + [limit + 1]
+                else:
+                    query = f"""SELECT id, document,
+                                 {metadata_projection('t')}
+                                 FROM {table_name} t {where_sql} ORDER BY id DESC LIMIT %s OFFSET %s"""
+                    params = where_vals + [limit + 1, offset]
+
+                cur.execute(query, params)
                 rows = cur.fetchall()
-                
+
+                has_more = len(rows) > limit
+                page_rows = rows[:limit]
+                next_cursor = page_rows[-1]["id"] if has_more and page_rows else None
+
                 results = []
-                for row in rows:
+                for row in page_rows:
                     results.append({
                         "id": row['id'],
                         "document": row['document'],
-                        "metadata": row['metadata']
+                        "metadata": row['metadata'],
                     })
-        return {"success": True, "memories": results}
+        return {
+            "success": True,
+            "memories": results,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+        }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /memories: {e}")
         logger.error(traceback.format_exc())

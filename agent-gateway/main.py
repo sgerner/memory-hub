@@ -329,22 +329,35 @@ class MemoryService:
         return {"results": combined[: request.limit], "searched_categories": categories}
 
     async def list_memories(
-        self, category: str, limit: int, include_inactive: bool = False, offset: int = 0
+        self,
+        category: str,
+        limit: int,
+        include_inactive: bool = False,
+        offset: int = 0,
+        before_id: int | None = None,
     ) -> dict[str, Any]:
-        result = await self.backend.get(
-            f"/memories/{category}", {"limit": limit, "offset": offset}
-        )
-        memories = []
-        for memory in result.get("memories", []):
-            lifecycle = memory.get("metadata", {}).get("lifecycle_status", "active")
-            if include_inactive or lifecycle == "active":
-                memories.append({"category": category, **memory})
+        params: dict[str, Any] = {
+            "limit": limit,
+            "include_inactive": include_inactive,
+        }
+        if before_id is not None:
+            params["before_id"] = before_id
+        else:
+            params["offset"] = offset
+        result = await self.backend.get(f"/memories/{category}", params)
+        memories = [
+            {"category": category, **memory}
+            for memory in result.get("memories", [])
+        ]
         return {
             "memories": memories,
             "category": category,
             "limit": limit,
             "offset": offset,
+            "before_id": before_id,
             "include_inactive": include_inactive,
+            "has_more": bool(result.get("has_more", False)),
+            "next_cursor": result.get("next_cursor"),
         }
 
     async def get_memory(self, category: str, memory_id: str) -> dict[str, Any]:
@@ -530,15 +543,20 @@ async def memory_list(
     category: str = "agent",
     limit: int = 25,
     offset: int = 0,
+    before_id: int | None = None,
     include_inactive: bool = False,
 ) -> dict[str, Any]:
-    """List recent memories in a category with simple pagination for inspection workflows."""
+    """List recent memories in a category with offset or keyset cursor pagination."""
     require_category(category)
     if limit < 1 or limit > 250:
         raise ValueError("limit must be between 1 and 250")
     if offset < 0:
         raise ValueError("offset must be zero or greater")
-    return await service.list_memories(category, limit, include_inactive, offset)
+    if before_id is not None and offset != 0:
+        raise ValueError("before_id cannot be combined with a non-zero offset")
+    return await service.list_memories(
+        category, limit, include_inactive, offset, before_id=before_id
+    )
 
 
 @mcp.tool()
@@ -658,7 +676,11 @@ async def queue_status() -> dict[str, Any]:
 
 @app.get("/v1/memories/{category}", dependencies=[Depends(require_gateway_token)])
 async def list_memories(
-    category: str, limit: int = 25, include_inactive: bool = False, offset: int = 0
+    category: str,
+    limit: int = 25,
+    include_inactive: bool = False,
+    offset: int = 0,
+    before_id: int | None = None,
 ) -> dict[str, Any]:
     require_category(category)
     if limit < 1 or limit > 250:
@@ -671,7 +693,14 @@ async def list_memories(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="offset must be zero or greater",
         )
-    return await service.list_memories(category, limit, include_inactive, offset)
+    if before_id is not None and offset != 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="before_id cannot be combined with a non-zero offset",
+        )
+    return await service.list_memories(
+        category, limit, include_inactive, offset, before_id=before_id
+    )
 
 
 @app.get("/v1/memories/{category}/{memory_id}", dependencies=[Depends(require_gateway_token)])

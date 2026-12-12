@@ -1,6 +1,23 @@
 #!/usr/bin/env node
 
-const args = process.argv.slice(2);
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+
+export const EXPORT_SCHEMA_VERSION = 1;
+export const DEFAULT_CATEGORIES = ["agent", "emails", "obsidian", "documents", "code"];
+export const EXPORT_FORMATS = ["ndjson", "json", "markdown"];
+export const EXPORT_PAGE_LIMIT = 250;
+export const INTERNAL_METADATA_KEYS = new Set([
+  "embedding",
+  "embedding_source_text",
+  "embedding_status",
+  "embedding_queued_at",
+  "embedding_started_at",
+  "embedding_finished_at",
+  "embedding_available_at",
+  "embedding_attempts",
+  "embedding_error",
+]);
 
 function fail(message) {
   console.error(`memorex: ${message}`);
@@ -13,7 +30,8 @@ function usage() {
   memorex overview [--limit <number>]
   memorex queue
   memorex recall <query> [--category <name>] [--limit <number>] [--inactive] [--recency-decay <number>] [--filter key:op:value]
-  memorex list <category> [--limit <number>] [--offset <number>] [--inactive]
+  memorex list <category> [--limit <number>] [--offset <number>] [--before-id <id>] [--inactive]
+  memorex export [--category <name>] [--format ndjson|json|markdown] [--inactive] [--out <path>]
   memorex get <category> <id>
   memorex store <content> [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--related-to <id1,id2>]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
@@ -27,7 +45,7 @@ Configuration:
   --url / --token   Overrides the corresponding environment variable`);
 }
 
-function parse(tokens) {
+export function parse(tokens) {
   const positional = [];
   const options = {};
   for (let index = 0; index < tokens.length; index += 1) {
@@ -75,7 +93,118 @@ function optionNumber(options, key, fallback) {
   return value;
 }
 
-async function request(path, method, body, config) {
+export function sanitizeMetadata(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const cleaned = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!INTERNAL_METADATA_KEYS.has(key)) {
+      cleaned[key] = value;
+    }
+  }
+  return cleaned;
+}
+
+export function normalizeExportRecord(category, memory) {
+  return {
+    schema_version: EXPORT_SCHEMA_VERSION,
+    category: memory.category ?? category,
+    id: memory.id,
+    document: memory.document ?? "",
+    metadata: sanitizeMetadata(memory.metadata),
+  };
+}
+
+export function formatExport(records, format = "ndjson") {
+  if (format === "ndjson") {
+    return records.length
+      ? `${records.map((record) => JSON.stringify(record)).join("\n")}\n`
+      : "";
+  }
+  if (format === "json") {
+    return `${JSON.stringify(records, null, 2)}\n`;
+  }
+  if (format === "markdown") {
+    const lines = [
+      "# Memory Export",
+      "",
+      `- **schema_version**: ${EXPORT_SCHEMA_VERSION}`,
+      `- **total_records**: ${records.length}`,
+    ];
+    const grouped = new Map();
+    for (const record of records) {
+      if (!grouped.has(record.category)) {
+        grouped.set(record.category, []);
+      }
+      grouped.get(record.category).push(record);
+    }
+    for (const [category, items] of grouped.entries()) {
+      lines.push("", `## ${category}`);
+      for (const item of items) {
+        lines.push("", `### ${item.category} #${item.id}`, "");
+        lines.push(`- **schema_version**: ${item.schema_version}`);
+        lines.push(`- **category**: ${item.category}`);
+        lines.push(`- **id**: ${item.id}`);
+        for (const key of Object.keys(item.metadata).sort()) {
+          const value = item.metadata[key];
+          const rendered = typeof value === "string" ? value : JSON.stringify(value);
+          lines.push(`- **${key}**: ${rendered}`);
+        }
+        lines.push("", String(item.document));
+      }
+    }
+    return `${lines.join("\n")}\n`;
+  }
+  throw new Error(`--format must be one of: ${EXPORT_FORMATS.join(", ")}`);
+}
+
+export async function exportMemories(options, config, fetchPage = request) {
+  const format = (options.format ?? "ndjson").toLowerCase();
+  if (!EXPORT_FORMATS.includes(format)) {
+    throw new Error(`--format must be one of: ${EXPORT_FORMATS.join(", ")}`);
+  }
+  const categories = options.category ? [options.category] : DEFAULT_CATEGORIES;
+  const includeInactive = Boolean(options.inactive);
+  const records = [];
+
+  for (const category of categories) {
+    let beforeId;
+    while (true) {
+      const params = new URLSearchParams({
+        limit: String(EXPORT_PAGE_LIMIT),
+        include_inactive: String(includeInactive),
+      });
+      if (beforeId !== undefined) {
+        params.set("before_id", String(beforeId));
+      }
+      const page = await fetchPage(
+        `/v1/memories/${encodeURIComponent(category)}?${params.toString()}`,
+        "GET",
+        undefined,
+        config,
+      );
+      for (const memory of page.memories ?? []) {
+        records.push(normalizeExportRecord(category, memory));
+      }
+      if (!page.has_more || page.next_cursor === null || page.next_cursor === undefined) {
+        break;
+      }
+      if (beforeId !== undefined && Number(page.next_cursor) >= Number(beforeId)) {
+        break;
+      }
+      beforeId = page.next_cursor;
+    }
+  }
+
+  return {
+    records,
+    format,
+    output: formatExport(records, format),
+  };
+}
+
+export async function request(path, method, body, config) {
   const headers = { Accept: "application/json" };
   if (config.token) {
     headers.Authorization = `Bearer ${config.token}`;
@@ -101,14 +230,14 @@ async function request(path, method, body, config) {
   return value;
 }
 
-async function main() {
-  if (!args.length || args.includes("--help") || args.includes("-h")) {
+export async function main(argv = process.argv.slice(2)) {
+  if (!argv.length || argv.includes("--help") || argv.includes("-h")) {
     usage();
     return;
   }
 
-  const command = args[0];
-  const { positional, options } = parse(args.slice(1));
+  const command = argv[0];
+  const { positional, options } = parse(argv.slice(1));
   const config = {
     url: (options.url ?? process.env.MEMOREX_URL ?? "http://127.0.0.1:3112").replace(/\/$/, ""),
     token: options.token ?? process.env.MEMOREX_TOKEN,
@@ -148,15 +277,41 @@ async function main() {
         }) : undefined,
       }, config);
       break;
-    case "list":
+    case "list": {
       if (!positional[0]) throw new Error("list requires a category");
+      const listParams = new URLSearchParams({
+        limit: String(optionNumber(options, "limit", 25)),
+        include_inactive: String(Boolean(options.inactive)),
+      });
+      if (options["before-id"] !== undefined) {
+        const beforeId = optionNumber(options, "before-id");
+        if (!Number.isInteger(beforeId)) {
+          throw new Error("--before-id must be an integer");
+        }
+        listParams.set("before_id", String(beforeId));
+        if (options.offset !== undefined) {
+          listParams.set("offset", String(optionNumber(options, "offset")));
+        }
+      } else {
+        listParams.set("offset", String(optionNumber(options, "offset", 0)));
+      }
       result = await request(
-        `/v1/memories/${encodeURIComponent(positional[0])}?limit=${encodeURIComponent(optionNumber(options, "limit", 25))}&offset=${encodeURIComponent(optionNumber(options, "offset", 0))}&include_inactive=${Boolean(options.inactive)}`,
+        `/v1/memories/${encodeURIComponent(positional[0])}?${listParams.toString()}`,
         "GET",
         undefined,
         config,
       );
       break;
+    }
+    case "export": {
+      const exported = await exportMemories(options, config);
+      if (options.out) {
+        fs.writeFileSync(options.out, exported.output, "utf8");
+      } else {
+        process.stdout.write(exported.output);
+      }
+      return;
+    }
     case "get":
       if (!positional[0] || !positional[1]) throw new Error("get requires category and id");
       result = await request(
@@ -221,4 +376,10 @@ async function main() {
   console.log(JSON.stringify(result, null, 2));
 }
 
-main().catch((error) => fail(error.message));
+const isDirectRun =
+  process.argv[1] &&
+  fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
+
+if (isDirectRun) {
+  main().catch((error) => fail(error.message));
+}
