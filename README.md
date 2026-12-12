@@ -379,9 +379,9 @@ make logs
 
 You can also verify the running services directly:
 
-- `GET /health` on the backend at port `3111`
-- `GET /health` on the gateway at port `3112`
-- `GET /queue-status` through the gateway with the gateway token
+- `GET /ready` on the backend at port `3111` (checks Postgres connectivity, required extensions, and index validity; `GET /health` is for process liveness only)
+- `GET /ready` on the gateway at port `3112` (checks backend readiness and `MEMORY_BACKEND_TOKEN` authentication; `GET /health` is for process liveness only)
+- `GET /v1/queue-status` through the gateway with the gateway token
 - a successful `npm run check` in `dashboard/`
 
 ## Sharing this repo

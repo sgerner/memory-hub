@@ -4,6 +4,7 @@ import contextlib
 import hmac
 import os
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -20,6 +21,7 @@ BACKEND_URL = os.getenv("MEMORY_BACKEND_URL", "http://agentmemory:3111").rstrip(
 BACKEND_TOKEN = os.getenv("MEMORY_BACKEND_TOKEN", "")
 GATEWAY_TOKEN = os.getenv("MEMORY_GATEWAY_TOKEN", "")
 ADMIN_TOKEN = os.getenv("MEMORY_ADMIN_TOKEN", "")
+READINESS_TIMEOUT_SECONDS = max(0.1, min(float(os.getenv("READINESS_TIMEOUT_SECONDS", "2.0")), 2.0))
 DEFAULT_CATEGORIES = [
     value.strip()
     for value in os.getenv(
@@ -210,12 +212,125 @@ class Backend:
         await self.client.aclose()
 
     async def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        response = await self.client.post(path, json=payload)
+        response = await self._send("POST", path, json=payload)
         return self._response(response)
 
     async def get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        response = await self.client.get(path, params=params)
+        response = await self._send("GET", path, params=params)
         return self._response(response)
+
+    async def _send(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        try:
+            return await self.client.request(method, path, **kwargs)
+        except httpx.TimeoutException as exc:
+            logger.warning("Memory backend request timed out (%s %s): %s", method, path, type(exc).__name__)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Memory backend request timed out",
+            ) from exc
+        except httpx.RequestError as exc:
+            logger.warning("Memory backend unreachable (%s %s): %s", method, path, type(exc).__name__)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Memory backend unreachable",
+            ) from exc
+
+    async def check_readiness(self, timeout_seconds: float | None = None) -> tuple[bool, dict[str, Any]]:
+        budget = READINESS_TIMEOUT_SECONDS if timeout_seconds is None else max(0.1, min(timeout_seconds, 2.0))
+        checks: dict[str, Any] = {
+            "backend_ready": {"ok": False},
+            "backend_auth": {"ok": False},
+        }
+        if not BACKEND_TOKEN:
+            checks["backend_ready"] = {"ok": False, "error": "Skipped due to missing backend token"}
+            checks["backend_auth"] = {"ok": False, "error": "MEMORY_BACKEND_TOKEN is not configured"}
+            return False, checks
+
+        deadline = time.monotonic() + budget
+        try:
+            ready_response = await self.client.get("/ready", timeout=httpx.Timeout(budget))
+        except httpx.TimeoutException:
+            logger.warning("Backend readiness probe timed out after %.2fs", budget)
+            checks["backend_ready"] = {"ok": False, "error": "Backend readiness probe timed out"}
+            checks["backend_auth"] = {"ok": False, "error": "Skipped due to backend timeout"}
+            return False, checks
+        except httpx.RequestError as exc:
+            logger.warning("Backend readiness probe failed: %s", type(exc).__name__)
+            checks["backend_ready"] = {"ok": False, "error": "Backend is unreachable"}
+            checks["backend_auth"] = {"ok": False, "error": "Skipped because backend is unreachable"}
+            return False, checks
+
+        if ready_response.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN):
+            checks["backend_ready"] = {"ok": True}
+            checks["backend_auth"] = {
+                "ok": False,
+                "error": f"Backend rejected authentication ({ready_response.status_code})",
+            }
+            return False, checks
+
+        ready_payload: dict[str, Any] = {}
+        try:
+            parsed = ready_response.json()
+            if isinstance(parsed, dict):
+                ready_payload = parsed
+        except ValueError:
+            ready_payload = {}
+
+        if ready_response.status_code != status.HTTP_200_OK:
+            upstream_checks = ready_payload.get("checks")
+            ready_check: dict[str, Any] = {
+                "ok": False,
+                "error": f"Backend reported not ready ({ready_response.status_code})",
+            }
+            if isinstance(upstream_checks, dict):
+                failing = [
+                    name
+                    for name, detail in upstream_checks.items()
+                    if isinstance(detail, dict) and not detail.get("ok")
+                ]
+                if failing:
+                    ready_check["failing_checks"] = failing
+            checks["backend_ready"] = ready_check
+            checks["backend_auth"] = {"ok": False, "error": "Skipped because backend is not ready"}
+            return False, checks
+
+        checks["backend_ready"] = {"ok": True}
+        if ready_payload.get("authenticated") is True:
+            checks["backend_auth"] = {"ok": True}
+            return True, checks
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            checks["backend_auth"] = {"ok": False, "error": "Backend authentication check timed out"}
+            return False, checks
+
+        try:
+            auth_response = await self.client.get("/queue-status", timeout=httpx.Timeout(remaining))
+        except httpx.TimeoutException:
+            logger.warning("Backend authentication probe timed out")
+            checks["backend_auth"] = {"ok": False, "error": "Backend authentication check timed out"}
+            return False, checks
+        except httpx.RequestError as exc:
+            logger.warning("Backend authentication probe failed: %s", type(exc).__name__)
+            checks["backend_auth"] = {"ok": False, "error": "Backend became unreachable during authentication check"}
+            return False, checks
+
+        if auth_response.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN):
+            checks["backend_auth"] = {
+                "ok": False,
+                "error": f"Backend rejected authentication ({auth_response.status_code})",
+            }
+            return False, checks
+
+        if auth_response.is_error:
+            checks["backend_auth"] = {
+                "ok": False,
+                "error": f"Backend authentication check failed ({auth_response.status_code})",
+            }
+            return False, checks
+
+        checks["backend_auth"] = {"ok": True}
+        return True, checks
 
     @staticmethod
     def _response(response: httpx.Response) -> dict[str, Any]:
@@ -629,6 +744,20 @@ app = FastAPI(title="Personal Memory Hub Gateway", version="0.1.0", lifespan=lif
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "healthy", "service": "memory-agent-gateway"}
+
+
+@app.get("/ready")
+async def ready() -> JSONResponse:
+    is_ready, checks = await service.backend.check_readiness()
+    payload = {
+        "status": "ready" if is_ready else "not_ready",
+        "service": "memory-agent-gateway",
+        "checks": checks,
+    }
+    return JSONResponse(
+        status_code=status.HTTP_200_OK if is_ready else status.HTTP_503_SERVICE_UNAVAILABLE,
+        content=payload,
+    )
 
 
 @app.post("/v1/memories", dependencies=[Depends(require_gateway_token)])

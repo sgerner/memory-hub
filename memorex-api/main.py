@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 import json
@@ -12,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from fastapi import FastAPI, Header, HTTPException, Depends
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -29,6 +31,9 @@ POSTGRES_USER = os.getenv("POSTGRES_USER", "admin")
 POSTGRES_PASSWORD = os.environ["POSTGRES_PASSWORD"]
 POSTGRES_HOST = os.getenv("POSTGRES_HOST", "memory-db")
 POSTGRES_PORT = os.getenv("POSTGRES_PORT", "5432")
+POSTGRES_CONNECT_TIMEOUT = max(1, int(os.getenv("POSTGRES_CONNECT_TIMEOUT", "2")))
+READINESS_TIMEOUT_SECONDS = max(0.1, min(float(os.getenv("READINESS_TIMEOUT_SECONDS", "2.0")), 2.0))
+REQUIRED_EXTENSIONS = ("vector", "pg_prewarm")
 
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://ollama:11434")
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "qwen3-embedding:4b")
@@ -276,6 +281,7 @@ async def bootstrap_background_tasks():
         password=POSTGRES_PASSWORD,
         host=POSTGRES_HOST,
         port=POSTGRES_PORT,
+        connect_timeout=POSTGRES_CONNECT_TIMEOUT,
         cursor_factory=RealDictCursor
     )
     threading.Thread(target=ensure_vector_indexes, daemon=True).start()
@@ -287,20 +293,48 @@ async def shutdown_db_pool():
 
 @contextmanager
 def get_db_connection():
+    if db_pool is None or getattr(db_pool, "closed", False):
+        raise RuntimeError("Database connection pool is not initialized")
     conn = db_pool.getconn()
-    conn.autocommit = False
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
+    if getattr(conn, "closed", 0):
         try:
-            conn.rollback()
+            db_pool.putconn(conn, close=True)
         except Exception:
             pass
-        db_pool.putconn(conn)
+        conn = db_pool.getconn()
+        if getattr(conn, "closed", 0):
+            try:
+                db_pool.putconn(conn, close=True)
+            except Exception:
+                pass
+            raise psycopg2.OperationalError("Database connection is closed")
+    discard = False
+    try:
+        conn.autocommit = False
+        yield conn
+        if not getattr(conn, "autocommit", False):
+            conn.commit()
+    except Exception as exc:
+        if isinstance(exc, (psycopg2.InterfaceError, psycopg2.OperationalError)) or getattr(conn, "closed", 0):
+            discard = True
+        if not getattr(conn, "closed", 0):
+            try:
+                if not getattr(conn, "autocommit", False):
+                    conn.rollback()
+            except Exception:
+                discard = True
+        raise
+    finally:
+        if not discard and not getattr(conn, "closed", 0):
+            try:
+                if not getattr(conn, "autocommit", False):
+                    conn.rollback()
+            except Exception:
+                discard = True
+        try:
+            db_pool.putconn(conn, close=discard or bool(getattr(conn, "closed", 0)))
+        except Exception:
+            pass
 
 def split_embedding_text(text: str, chunk_size: int = EMBED_CHUNK_SIZE, overlap: int = EMBED_CHUNK_OVERLAP) -> List[str]:
     cleaned = str(text).replace('\x00', '').strip()
@@ -1399,6 +1433,135 @@ async def root():
 @app.get("/health")
 async def health():
     return {"status": "healthy"}
+
+
+def _run_readiness_checks(timeout_ms: int) -> tuple[bool, Dict[str, Any]]:
+    checks: Dict[str, Any] = {
+        "database": {"ok": False},
+        "extensions": {"ok": False},
+        "indexes": {"ok": False},
+    }
+    if db_pool is None or getattr(db_pool, "closed", False):
+        checks["database"] = {"ok": False, "error": "Database connection pool is not initialized"}
+        checks["extensions"] = {"ok": False, "error": "Skipped due to database failure"}
+        checks["indexes"] = {"ok": False, "error": "Skipped due to database failure"}
+        return False, checks
+
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+                cur.execute("SELECT 1 AS ok")
+                cur.fetchone()
+                checks["database"] = {"ok": True}
+
+                cur.execute(
+                    "SELECT extname FROM pg_extension WHERE extname = ANY(%s)",
+                    (list(REQUIRED_EXTENSIONS),),
+                )
+                installed = sorted(row["extname"] for row in cur.fetchall())
+                missing = sorted(set(REQUIRED_EXTENSIONS) - set(installed))
+                if missing:
+                    checks["extensions"] = {
+                        "ok": False,
+                        "installed": installed,
+                        "missing": missing,
+                        "error": f"Missing required PostgreSQL extensions: {', '.join(missing)}",
+                    }
+                else:
+                    checks["extensions"] = {
+                        "ok": True,
+                        "installed": installed,
+                    }
+
+                checked_tables: list[str] = []
+                invalid_indexes: list[str] = []
+                for category in sorted(ALLOWED_CATEGORIES):
+                    table_name = table_for(category)
+                    cur.execute("SELECT to_regclass(%s) AS table_ref", (f"public.{table_name}",))
+                    table_row = cur.fetchone()
+                    if not table_row or not table_row.get("table_ref"):
+                        continue
+                    checked_tables.append(table_name)
+                    cur.execute(
+                        """
+                        SELECT c.relname AS index_name, i.indisvalid, i.indisready
+                        FROM pg_index i
+                        JOIN pg_class c ON c.oid = i.indexrelid
+                        JOIN pg_class t ON t.oid = i.indrelid
+                        JOIN pg_namespace n ON n.oid = t.relnamespace
+                        WHERE n.nspname = 'public' AND t.relname = %s
+                        """,
+                        (table_name,),
+                    )
+                    for idx_row in cur.fetchall():
+                        if not idx_row.get("indisvalid") or not idx_row.get("indisready"):
+                            invalid_indexes.append(f"{table_name}.{idx_row['index_name']}")
+
+                if invalid_indexes:
+                    checks["indexes"] = {
+                        "ok": False,
+                        "checked_tables": checked_tables,
+                        "invalid_indexes": invalid_indexes,
+                        "error": f"Invalid or unready indexes: {', '.join(invalid_indexes)}",
+                    }
+                else:
+                    checks["indexes"] = {
+                        "ok": True,
+                        "checked_tables": checked_tables,
+                    }
+    except Exception as exc:
+        logger.warning("Readiness database check failed: %s", type(exc).__name__)
+        if not checks["database"].get("ok"):
+            checks["database"] = {"ok": False, "error": "Database connectivity check failed"}
+            checks["extensions"] = {"ok": False, "error": "Skipped due to database failure"}
+            checks["indexes"] = {"ok": False, "error": "Skipped due to database failure"}
+        elif not checks["extensions"].get("ok"):
+            checks["extensions"] = {"ok": False, "error": "Extension verification query failed"}
+            checks["indexes"] = {"ok": False, "error": "Skipped due to extension check failure"}
+        else:
+            checks["indexes"] = {"ok": False, "error": "Index validity check failed"}
+        return False, checks
+
+    all_ok = all(check.get("ok") for check in checks.values())
+    return all_ok, checks
+
+
+@app.get("/ready")
+async def ready(authorization: Optional[str] = Header(None)):
+    authenticated = False
+    if authorization is not None:
+        verify_token(authorization)
+        authenticated = True
+
+    timeout_ms = max(100, int(READINESS_TIMEOUT_SECONDS * 1000))
+    try:
+        is_ready, checks = await asyncio.wait_for(
+            asyncio.to_thread(_run_readiness_checks, timeout_ms),
+            timeout=READINESS_TIMEOUT_SECONDS,
+        )
+    except (asyncio.TimeoutError, TimeoutError):
+        logger.warning("Readiness check timed out after %.2fs", READINESS_TIMEOUT_SECONDS)
+        payload: Dict[str, Any] = {
+            "status": "not_ready",
+            "service": "memorex-api",
+            "checks": {
+                "database": {"ok": False, "error": "Readiness check timed out"},
+                "extensions": {"ok": False, "error": "Skipped due to timeout"},
+                "indexes": {"ok": False, "error": "Skipped due to timeout"},
+            },
+        }
+        return JSONResponse(status_code=503, content=payload)
+
+    payload = {
+        "status": "ready" if is_ready else "not_ready",
+        "service": "memorex-api",
+        "checks": checks,
+    }
+    if authenticated:
+        payload["authenticated"] = True
+
+    return JSONResponse(status_code=200 if is_ready else 503, content=payload)
 
 if __name__ == "__main__":
     import uvicorn

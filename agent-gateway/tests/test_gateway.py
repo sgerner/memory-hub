@@ -1,5 +1,6 @@
 import importlib
 
+import httpx
 from fastapi.testclient import TestClient
 
 
@@ -168,3 +169,166 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
+
+
+def app_with_transport(monkeypatch, handler):
+    monkeypatch.setenv("MEMORY_BACKEND_URL", "http://backend.test:3111")
+    monkeypatch.setenv("MEMORY_BACKEND_TOKEN", "backend-secret-token")
+    monkeypatch.setenv("MEMORY_GATEWAY_TOKEN", "gateway-test")
+    monkeypatch.setenv("MEMORY_ADMIN_TOKEN", "admin-test")
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "testserver")
+
+    import main
+
+    module = importlib.reload(main)
+    module.backend.client = httpx.AsyncClient(
+        base_url=module.BACKEND_URL,
+        transport=httpx.MockTransport(handler),
+        headers={"Authorization": f"Bearer {module.BACKEND_TOKEN}"},
+    )
+    module.service.backend = module.backend
+    return module
+
+
+def test_ready_returns_200_when_backend_ready_and_authenticated(monkeypatch):
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path, request.headers.get("Authorization")))
+        assert request.url.path == "/ready"
+        return httpx.Response(200, json={"status": "ready", "authenticated": True})
+
+    module = app_with_transport(monkeypatch, handler)
+    with TestClient(module.app) as client:
+        response = client.get("/ready")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ready"
+    assert body["checks"]["backend_ready"]["ok"] is True
+    assert body["checks"]["backend_auth"]["ok"] is True
+    assert seen == [("GET", "/ready", "Bearer backend-secret-token")]
+
+
+def test_ready_verifies_auth_via_queue_status_when_backend_ready_is_unauthenticated(monkeypatch):
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/ready":
+            return httpx.Response(200, json={"status": "ready"})
+        if request.url.path == "/queue-status":
+            return httpx.Response(200, json={"success": True, "totals": {}})
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    module = app_with_transport(monkeypatch, handler)
+    with TestClient(module.app) as client:
+        response = client.get("/ready")
+
+    assert response.status_code == 200
+    assert seen == ["/ready", "/queue-status"]
+
+
+def test_ready_returns_503_when_backend_is_unreachable_and_health_stays_200(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    module = app_with_transport(monkeypatch, handler)
+    with TestClient(module.app) as client:
+        health = client.get("/health")
+        ready = client.get("/ready")
+
+    assert health.status_code == 200
+    assert health.json()["status"] == "healthy"
+    assert ready.status_code == 503
+    body = ready.json()
+    assert body["status"] == "not_ready"
+    assert body["checks"]["backend_ready"]["ok"] is False
+    assert "unreachable" in body["checks"]["backend_ready"]["error"].lower()
+    assert "backend-secret-token" not in ready.text
+
+
+def test_ready_returns_503_when_backend_times_out(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    module = app_with_transport(monkeypatch, handler)
+    with TestClient(module.app) as client:
+        ready = client.get("/ready")
+
+    assert ready.status_code == 503
+    body = ready.json()
+    assert body["status"] == "not_ready"
+    assert "timed out" in body["checks"]["backend_ready"]["error"].lower()
+
+
+def test_ready_returns_503_when_backend_reports_not_ready(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            503,
+            json={
+                "status": "not_ready",
+                "checks": {
+                    "database": {"ok": False, "error": "Database connectivity check failed"},
+                    "extensions": {"ok": False, "error": "Skipped"},
+                },
+            },
+        )
+
+    module = app_with_transport(monkeypatch, handler)
+    with TestClient(module.app) as client:
+        ready = client.get("/ready")
+
+    assert ready.status_code == 503
+    body = ready.json()
+    assert body["status"] == "not_ready"
+    assert body["checks"]["backend_ready"]["ok"] is False
+    assert "database" in body["checks"]["backend_ready"]["failing_checks"]
+
+
+def test_ready_returns_503_when_backend_rejects_authentication(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/ready":
+            return httpx.Response(403, json={"detail": "Unauthorized"})
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    module = app_with_transport(monkeypatch, handler)
+    with TestClient(module.app) as client:
+        health = client.get("/health")
+        ready = client.get("/ready")
+
+    assert health.status_code == 200
+    assert ready.status_code == 503
+    body = ready.json()
+    assert body["status"] == "not_ready"
+    assert body["checks"]["backend_auth"]["ok"] is False
+    assert "403" in body["checks"]["backend_auth"]["error"]
+    assert "backend-secret-token" not in ready.text
+
+
+def test_backend_transport_errors_return_503_instead_of_500(monkeypatch):
+    def connect_error_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    module = app_with_transport(monkeypatch, connect_error_handler)
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app) as client:
+        response = client.get("/v1/queue-status", headers=headers)
+        unversioned = client.get("/queue-status", headers=headers)
+
+    assert response.status_code == 503
+    assert "unreachable" in response.json()["detail"].lower()
+    assert unversioned.status_code == 404
+
+
+def test_backend_timeout_errors_return_503_instead_of_500(monkeypatch):
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    module = app_with_transport(monkeypatch, timeout_handler)
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app) as client:
+        response = client.get("/v1/queue-status", headers=headers)
+
+    assert response.status_code == 503
+    assert "timed out" in response.json()["detail"].lower()
