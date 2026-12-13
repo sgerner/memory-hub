@@ -1120,14 +1120,23 @@ def queue_status(token: str = Depends(verify_token)):
                     enrichment_pending = 0
 
                     if "embedding" in existing_cols:
-                        embedding_conditions = ["embedding IS NULL"]
                         if "embedding_status" in existing_cols:
-                            embedding_conditions.append(
-                                "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL)"
+                            cur.execute(
+                                f"""
+                                SELECT COUNT(*) AS count
+                                FROM {table_name}
+                                WHERE (
+                                    embedding IS NULL
+                                    OR LOWER(embedding_status) IN ('pending', 'retry', 'processing')
+                                    OR embedding_status IS NULL
+                                )
+                                AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
+                                """
                             )
-                        cur.execute(
-                            f"SELECT COUNT(*) AS count FROM {table_name} WHERE {' OR '.join(embedding_conditions)}"
-                        )
+                        else:
+                            cur.execute(
+                                f"SELECT COUNT(*) AS count FROM {table_name} WHERE embedding IS NULL"
+                            )
                         embedding_pending = int(cur.fetchone()["count"])
 
                     if "needs_enrichment" in existing_cols:
