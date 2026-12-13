@@ -565,6 +565,7 @@ def build_queue_status_query(
         if "embedding" in existing_cols:
             embedding_conditions = ["embedding IS NULL"]
             if "embedding_status" in existing_cols:
+                embedding_conditions[0] = "(embedding IS NULL AND COALESCE(LOWER(embedding_status), 'pending') != 'failed')"
                 embedding_conditions.append(
                     "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL)"
                 )
