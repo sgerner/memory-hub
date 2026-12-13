@@ -2,6 +2,6 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY personal.py proposals.py focus.py workspace_files.py work_items.py .
+COPY personal.py atlas.py proposals.py focus.py workspace_files.py work_items.py .
 USER 1000:1000
 CMD ["uvicorn", "personal:app", "--host", "0.0.0.0", "--port", "3122", "--no-access-log"]

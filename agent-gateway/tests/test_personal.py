@@ -100,3 +100,12 @@ def test_context(client, monkeypatch):
     monkeypatch.setattr(p, "upstream", search)
     response = client.post("/tools/focus", json={"action":"context","args":{"query":"migration"}})
     assert response.json()["partial"] and response.json()["results"][0]["id"] == 4
+
+
+def test_registry(client):
+    p.POLICY.write_text(json.dumps({"one": dict(GRANT, allow=["atlas.ingest", "atlas.sources"])}))
+    def call(action, **args):
+        return client.post("/tools/atlas", json={"action":action,"args":args})
+    assert call("ingest", category="calendar", id="meeting", title="Planning", text="Meet Lee").is_success
+    assert call("sources", query="Lee").json()["items"][0]["id"] == "meeting"
+    assert call("forget", category="calendar", id="meeting").status_code == 403
