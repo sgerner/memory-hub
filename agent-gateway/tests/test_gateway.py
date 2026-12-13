@@ -583,7 +583,7 @@ def test_recall_and_list_forward_include_inactive_and_avoid_starvation(monkeypat
             {
                 "query": "deployment",
                 "category": "agent",
-                "limit": 9,
+                "limit": 8,
                 "include_inactive": False,
                 "metadata": None,
                 "filters": None,
@@ -914,3 +914,162 @@ def test_httpx_legacy_fallback_and_memory_id_validation(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         asyncio.run(module.memory_get("code", "invalid/id"))
     assert exc.value.status_code == 422
+
+
+def test_recall_rejects_invalid_filters_and_disallowed_keys(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # Unknown operator -> 422
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "filters": [{"key": "tag", "op": "eq", "value": "prod"}]},
+        )
+        assert resp.status_code == 422
+
+        # Malformed filter object (missing value) -> 422
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "filters": [{"key": "tag", "op": "="}]},
+        )
+        assert resp.status_code == 422
+
+        # Disallowed core/internal keys in filters -> 422
+        for bad_key in ("id", "document", "embedding", "embedding_status", ""):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "x", "filters": [{"key": bad_key, "op": "=", "value": "foo"}]},
+            )
+            assert resp.status_code == 422
+
+        # Disallowed keys in metadata -> 422
+        for bad_key in ("id", "document", "embedding", "embedding_status"):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "x", "metadata": {bad_key: "foo"}},
+            )
+            assert resp.status_code == 422
+
+        # Empty `in` value set -> 422
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "filters": [{"key": "tag", "op": "in", "value": []}]},
+        )
+        assert resp.status_code == 422
+
+        # Valid filters including lifecycle_status != and CSV/list `in` succeed and serialize cleanly
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "x",
+                "categories": ["agent"],
+                "filters": [
+                    {"key": "lifecycle_status", "op": "!=", "value": "archived"},
+                    {"key": "tag", "op": "in", "value": "prod,staging"},
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search"
+        assert payload["filters"] == [
+            {"key": "lifecycle_status", "op": "!=", "value": "archived"},
+            {"key": "tag", "op": "in", "value": ["prod", "staging"]},
+        ]
+
+def test_recall_preserves_backend_4xx_instead_of_swallowing(monkeypatch):
+    import httpx
+    from fastapi import HTTPException
+
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    # Verify Backend._response forwards 4xx status and detail (and keeps 5xx as 502)
+    req = httpx.Request("POST", "http://backend/search")
+    resp_422 = httpx.Response(422, json={"detail": "Invalid metadata filter key"}, request=req)
+    try:
+        module.Backend._response(resp_422)
+        assert False, "Expected HTTPException for 422"
+    except HTTPException as exc:
+        assert exc.status_code == 422
+        assert exc.detail == "Invalid metadata filter key"
+
+    resp_500 = httpx.Response(500, json={"detail": "boom"}, request=req)
+    try:
+        module.Backend._response(resp_500)
+        assert False, "Expected HTTPException for 500"
+    except HTTPException as exc:
+        assert exc.status_code == 502
+
+    # Verify MemoryService.recall does not swallow backend 4xx into empty 200 (single & multi)
+    class ValidationErrorBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            raise HTTPException(status_code=422, detail="Backend rejected filter")
+
+    module.service.backend = ValidationErrorBackend()
+    with TestClient(module.app) as client:
+        single = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "categories": ["agent"]},
+        )
+        assert single.status_code == 422
+        assert single.json()["detail"] == "Backend rejected filter"
+
+        multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "categories": ["agent", "emails"]},
+        )
+        assert multi.status_code == 422
+        assert multi.json()["detail"] == "Backend rejected filter"
+
+
+def test_recall_bounds_candidate_limit(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # include_inactive=False, limit=5 -> 5 + max(5, 2) = 10
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 5, "include_inactive": False},
+        )
+        assert resp.status_code == 200
+        assert [row["id"] for row in resp.json()["results"]] == ["active-1"]
+
+        # include_inactive=True, limit=5 -> 5
+        resp_inactive = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 5, "include_inactive": True},
+        )
+        assert resp_inactive.status_code == 200
+        assert {row["id"] for row in resp_inactive.json()["results"]} == {"active-1", "hidden-1"}
+
+        # include_inactive=False, limit=50 -> min(100, 50 + max(5, 25)) = 75
+        resp_50 = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 50, "include_inactive": False},
+        )
+        assert resp_50.status_code == 200
+
+        # include_inactive=True, limit=50 -> 50
+        resp_50_inactive = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 50, "include_inactive": True},
+        )
+        assert resp_50_inactive.status_code == 200
+
+    search_multi_calls = [payload for path, payload in module.service.backend.calls if path == "/search-multi"]
+    assert [payload["limit"] for payload in search_multi_calls] == [10, 5, 75, 50]

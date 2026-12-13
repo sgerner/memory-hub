@@ -1407,6 +1407,15 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
 def search(data: SearchQuery, token: str = Depends(verify_token)):
     try:
         started_at = time.time()
+        emb = get_cached_embedding(data.query)
+        if not emb:
+            raise Exception("Failed to generate embedding")
+
+        ef_search = data.ef_search or HNSW_EF_SEARCH
+        emb_str = f"[{','.join(map(str, emb))}]"
+        result_limit = max(1, min(int(data.limit or 10), 100))
+        fetch_limit = result_limit * 2
+
         search_diag: Dict[str, Any] = {}
         rerank_diag: Dict[str, Any] = {}
         with get_db_connection() as conn:
@@ -1433,12 +1442,12 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                 )
                 results = hydrate_candidates(results, cur=cur)
         results = rerank_candidates(
-                    data.query,
-                    results,
-                    max(1, min(int(data.limit or 10), 100)),
-                    explain=data.explain,
-                    diagnostics=rerank_diag,
-                )
+            data.query,
+            results,
+            max(1, min(int(data.limit or 10), 100)),
+            explain=data.explain,
+            diagnostics=rerank_diag,
+        )
 
         response: Dict[str, Any] = {"success": True, "results": results}
         if data.explain:

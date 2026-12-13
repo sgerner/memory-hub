@@ -134,6 +134,410 @@ class FakeConnection:
 
 
 class SearchPipelineTests(unittest.TestCase):
+    def test_search_holds_single_db_connection_only_during_sql(self):
+        pool = _TrackingPool(
+            rows=[{"id": 42, "document": "hydrated doc", "metadata": {"source": "unit"}}]
+        )
+        observed_active = {}
+
+        def fake_embedding(query):
+            observed_active["embedding"] = pool.active
+            return [0.1, 0.2, 0.3]
+
+        def fake_search_category(cur, category, query_text, emb_str, limit, metadata, filters, recency_decay, include_inactive=True, project=None, base_limit=None):
+            observed_active["search_category"] = pool.active
+            return [{"id": 42, "category": category, "score": 0.95, "created_at": "2026-01-01"}]
+
+        def fake_rerank(query_text, candidates, limit, **kwargs):
+            observed_active["rerank"] = pool.active
+            return candidates[:limit]
+
+        req = main.SearchQuery(query="find memory", category="code", limit=5)
+        with (
+            patch.object(main, "db_pool", pool),
+            patch.object(main, "get_cached_embedding", side_effect=fake_embedding),
+            patch.object(main, "search_category", side_effect=fake_search_category),
+            patch.object(main, "table_search_metadata", return_value=({"id", "document", "source"}, False)),
+            patch.object(main, "rerank_candidates", side_effect=fake_rerank),
+        ):
+            response = main.search(req, token="test")
+
+        self.assertTrue(response["success"])
+        self.assertEqual(len(response["results"]), 1)
+        self.assertEqual(response["results"][0]["document"], "hydrated doc")
+        self.assertEqual(response["results"][0]["metadata"], {"source": "unit"})
+        self.assertEqual(observed_active["embedding"], 0)
+        self.assertEqual(observed_active["search_category"], 1)
+        self.assertEqual(observed_active["rerank"], 0)
+        self.assertEqual(pool.peak, 1)
+        self.assertEqual(pool.checkouts, 1)
+        self.assertEqual(pool.active, 0)
+
+    def test_search_embedding_failure_does_not_touch_db_pool(self):
+        pool = _TrackingPool()
+        req = main.SearchQuery(query="empty embedding", category="code", limit=5)
+        with (
+            patch.object(main, "db_pool", pool),
+            patch.object(main, "get_cached_embedding", return_value=[]),
+        ):
+            with self.assertRaises(main.HTTPException) as ctx:
+                main.search(req, token="test")
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertEqual(pool.checkouts, 0)
+        self.assertEqual(pool.peak, 0)
+
+    def test_hydrate_candidates_empty_checks_out_zero_connections(self):
+        pool = _TrackingPool()
+        with patch.object(main, "db_pool", pool):
+            results = main.hydrate_candidates([])
+        self.assertEqual(results, [])
+        self.assertEqual(pool.checkouts, 0)
+        self.assertEqual(pool.peak, 0)
+
+    def test_hydrate_candidates_without_cur_opens_pool_connection(self):
+        pool = _TrackingPool(
+            rows=[{"id": 9, "document": "standalone doc", "metadata": {"project": "hub"}}]
+        )
+        items = [{"id": 9, "category": "code", "score": 0.8, "created_at": "2026-01-01"}]
+        with (
+            patch.object(main, "db_pool", pool),
+            patch.object(main, "table_search_metadata", return_value=({"id", "document", "project"}, False)),
+        ):
+            results = main.hydrate_candidates(items)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["document"], "standalone doc")
+        self.assertEqual(results[0]["metadata"], {"project": "hub"})
+        self.assertNotIn("created_at", results[0])
+        self.assertEqual(pool.checkouts, 1)
+        self.assertEqual(pool.peak, 1)
+        self.assertEqual(pool.active, 0)
+
+    def test_hydrate_candidates_with_cur_reuses_cursor_without_pool_checkout(self):
+        pool = _TrackingPool()
+        cur = _StubCursor(
+            rows=[{"id": 11, "document": "shared cur doc", "metadata": {"source": "shared"}}]
+        )
+        items = [{"id": 11, "category": "code", "score": 0.7}]
+        with (
+            patch.object(main, "db_pool", pool),
+            patch.object(main, "table_search_metadata", return_value=({"id", "document", "source"}, False)),
+        ):
+            results = main.hydrate_candidates(items, cur=cur)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["document"], "shared cur doc")
+        self.assertEqual(pool.checkouts, 0)
+        self.assertEqual(len(cur.executed), 1)
+
+    def test_search_category_sql_limits(self):
+        cases = [
+            # (limit, base_limit, lexical_multiplier, expected_vector, expected_lexical)
+            (10, 5, 4, 20, 20),
+            (2, 1, 4, 20, 20),
+            (6, 3, 4, 20, 20),
+            (100, 50, 4, 100, 200),
+            (30, None, 4, 60, 120),
+            (100, 50, 1, 100, 100),
+        ]
+        for limit, base_limit, lex_mult, expected_vec, expected_lex in cases:
+            executed: list[tuple[str, list]] = []
+            cur = _RecordingCursor(executed)
+            with (
+                mock.patch.object(main, "SEARCH_LEXICAL_MULTIPLIER", lex_mult),
+                mock.patch.object(main, "table_search_metadata", return_value=({"id", "document", "created_at"}, True)),
+            ):
+                main.search_category(
+                    cur,
+                    "agent",
+                    "deployment architecture notes",
+                    "[0.1,0.2]",
+                    limit,
+                    None,
+                    base_limit=base_limit,
+                )
+            vector_limits, lexical_limits = _extract_search_limits(executed)
+            self.assertEqual(vector_limits, [expected_vec], f"vector_limit mismatch for case {(limit, base_limit, lex_mult)}")
+            self.assertEqual(lexical_limits, [expected_lex], f"lexical_limit mismatch for case {(limit, base_limit, lex_mult)}")
+
+    def test_search_multi_sql_limits_and_reuses_shared_executor(self):
+        executed: list[tuple[str, list]] = []
+
+        class _FakeConn:
+            def cursor(self):
+                return _RecordingCursor(executed)
+
+        @contextmanager
+        def _fake_db():
+            yield _FakeConn()
+
+        categories = ["agent", "code", "documents"]
+        with (
+            mock.patch.object(main, "get_db_connection", _fake_db),
+            mock.patch.object(main, "table_search_metadata", return_value=({"id", "document", "created_at"}, True)),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "SEARCH_LEXICAL_MULTIPLIER", 4),
+        ):
+            main.search_cache.clear()
+            first = main.search_multi(
+                main.MultiSearchQuery(query="deployment architecture", categories=categories, limit=5),
+                token="test",
+            )
+            self.assertTrue(first["success"])
+            first_executor = main.search_executor
+            self.assertIsNotNone(first_executor)
+            self.assertFalse(first_executor._shutdown)
+            vec_limits_5, lex_limits_5 = _extract_search_limits(executed)
+            self.assertEqual(vec_limits_5, [20, 20, 20])
+            self.assertEqual(lex_limits_5, [20, 20, 20])
+
+            executed.clear()
+            main.search_cache.clear()
+            second = main.search_multi(
+                main.MultiSearchQuery(query="deployment architecture", categories=categories, limit=50),
+                token="test",
+            )
+            self.assertTrue(second["success"])
+            second_executor = main.search_executor
+            self.assertIs(first_executor, second_executor)
+            self.assertFalse(second_executor._shutdown)
+            vec_limits_50, lex_limits_50 = _extract_search_limits(executed)
+            self.assertEqual(vec_limits_50, [100, 100, 100])
+            self.assertEqual(lex_limits_50, [200, 200, 200])
+
+    def test_search_multi_timeout_preserves_shared_executor(self):
+        executor = main.get_search_executor()
+
+        with (
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "search_category_parallel", return_value=[]),
+            mock.patch.object(main, "hydrate_candidates", return_value=[]),
+            mock.patch.object(main, "as_completed", side_effect=main.FuturesTimeoutError()),
+        ):
+            main.search_cache.clear()
+            response = main.search_multi(
+                main.MultiSearchQuery(query="slow query", categories=["agent", "code"], limit=5),
+                token="test",
+            )
+            self.assertTrue(response["success"])
+            self.assertIs(main.search_executor, executor)
+            self.assertFalse(executor._shutdown)
+
+    def test_build_metadata_where_fails_closed_for_missing_columns_on_positive_filters(self):
+        existing = {"id", "document", "embedding", "source"}
+        self.assertEqual(
+            main.build_metadata_where({"sender": "alice@example.com"}, None, existing),
+            ("WHERE FALSE", []),
+        )
+        for op, value in [
+            ("=", "alice@example.com"),
+            (">", "2026-01-01"),
+            (">=", "2026-01-01"),
+            ("<", "2026-12-31"),
+            ("<=", "2026-12-31"),
+            ("in", ["prod", "staging"]),
+            ("contains", "alice"),
+        ]:
+            criteria = [main.FilterCriteria(key="sender", op=op, value=value)]
+            self.assertEqual(
+                main.build_metadata_where(None, criteria, existing),
+                ("WHERE FALSE", []),
+                f"Expected WHERE FALSE for missing column with op={op}",
+            )
+
+    def test_build_metadata_where_not_equal_is_null_safe_and_handles_missing_column(self):
+        existing = {"id", "document", "embedding", "lifecycle_status"}
+        where_sql, where_vals = main.build_metadata_where(
+            None,
+            [main.FilterCriteria(key="lifecycle_status", op="!=", value="archived")],
+            existing,
+        )
+        self.assertEqual(where_sql, "WHERE t.lifecycle_status IS DISTINCT FROM %s")
+        self.assertEqual(where_vals, ["archived"])
+
+        where_sql, where_vals = main.build_metadata_where(
+            None,
+            [main.FilterCriteria(key="lifecycle_status", op="!=", value=None)],
+            existing,
+        )
+        self.assertEqual(where_sql, "WHERE t.lifecycle_status IS DISTINCT FROM %s")
+        self.assertEqual(where_vals, [None])
+
+        # Missing column: every row is treated as NULL
+        absent = {"id", "document", "embedding"}
+        self.assertEqual(
+            main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="lifecycle_status", op="!=", value="archived")],
+                absent,
+            ),
+            ("", []),
+        )
+        self.assertEqual(
+            main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="lifecycle_status", op="!=", value=None)],
+                absent,
+            ),
+            ("WHERE FALSE", []),
+        )
+
+    def test_build_metadata_where_in_uses_exact_any_set_matching_for_list_and_csv(self):
+        existing = {"id", "document", "embedding", "tag"}
+        where_sql, where_vals = main.build_metadata_where(
+            None,
+            [main.FilterCriteria(key="tag", op="in", value=["prod", "staging"])],
+            existing,
+        )
+        self.assertEqual(where_sql, "WHERE t.tag = ANY(%s)")
+        self.assertEqual(where_vals, [["prod", "staging"]])
+
+        where_sql_csv, where_vals_csv = main.build_metadata_where(
+            None,
+            [main.FilterCriteria(key="tag", op="in", value="ai, ml")],
+            existing,
+        )
+        self.assertEqual(where_sql_csv, "WHERE t.tag = ANY(%s)")
+        self.assertEqual(where_vals_csv, [["ai", "ml"]])
+
+        # contains stays ILIKE substring matching
+        where_sql_contains, where_vals_contains = main.build_metadata_where(
+            None,
+            [main.FilterCriteria(key="tag", op="contains", value="ai")],
+            existing,
+        )
+        self.assertEqual(where_sql_contains, "WHERE t.tag ILIKE %s")
+        self.assertEqual(where_vals_contains, ["%ai%"])
+
+    def test_build_metadata_where_rejects_disallowed_keys_unknown_ops_and_empty_in(self):
+        existing = {"id", "document", "embedding", "embedding_status", "tag"}
+        for bad_key in ("", " ", "id", "document", "embedding", "embedding_status", "tag; DROP TABLE"):
+            with self.assertRaises(ValueError):
+                main.build_metadata_where({bad_key: "x"}, None, existing)
+            with self.assertRaises(ValueError):
+                main.build_metadata_where(None, [SimpleNamespace(key=bad_key, op="=", value="x")], existing)
+
+        for bad_op in ("eq", "not_in", "like", "ilike", ""):
+            with self.assertRaises(ValueError):
+                main.build_metadata_where(None, [SimpleNamespace(key="tag", op=bad_op, value="x")], existing)
+
+        for empty_in in ([], "", " , , ", [""]):
+            with self.assertRaises(ValueError):
+                main.build_metadata_where(None, [SimpleNamespace(key="tag", op="in", value=empty_in)], existing)
+
+        # Validation still fails even when an earlier filter references an absent column
+        with self.assertRaises(ValueError):
+            main.build_metadata_where(
+                None,
+                [
+                    SimpleNamespace(key="sender", op="=", value="alice@example.com"),
+                    SimpleNamespace(key="tag", op="eq", value="prod"),
+                ],
+                existing,
+            )
+
+    def test_search_category_skips_queries_when_filter_column_absent(self):
+        cur = FakeCursor([[{"id": 1, "created_at": None, "distance": 0.1, "lexical_rank": 0.0}]])
+        with patch.object(
+            main,
+            "table_search_metadata",
+            return_value=({"id", "document", "embedding", "source"}, True),
+        ):
+            results = main.search_category(
+                cur,
+                "agent",
+                "quarterly report",
+                "[0.1,0.2]",
+                10,
+                None,
+                [main.FilterCriteria(key="sender", op="=", value="alice@example.com")],
+            )
+        self.assertEqual(results, [])
+        self.assertEqual(cur.executed, [])
+
+    def test_search_category_executes_query_when_column_exists_and_raises_422_on_invalid_filter(self):
+        cur = FakeCursor([[{"id": 42, "created_at": None, "distance": 0.1, "lexical_rank": 0.0}]])
+        with patch.object(
+            main,
+            "table_search_metadata",
+            return_value=({"id", "document", "embedding", "sender"}, False),
+        ):
+            results = main.search_category(
+                cur,
+                "emails",
+                "quarterly report",
+                "[0.1,0.2]",
+                10,
+                None,
+                [main.FilterCriteria(key="sender", op="=", value="alice@example.com")],
+            )
+        self.assertEqual([r["id"] for r in results], [42])
+        self.assertEqual(len(cur.executed), 1)
+        self.assertIn("WHERE t.sender = %s", cur.executed[0][0])
+
+        with patch.object(
+            main,
+            "table_search_metadata",
+            return_value=({"id", "document", "embedding", "sender"}, False),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                main.search_category(
+                    cur,
+                    "emails",
+                    "quarterly report",
+                    "[0.1,0.2]",
+                    10,
+                    None,
+                    [SimpleNamespace(key="sender", op="eq", value="alice@example.com")],
+                )
+        self.assertEqual(ctx.exception.status_code, 422)
+
+    def test_search_and_search_multi_preserve_422_validation_errors(self):
+        client = TestClient(main.app)
+        headers = {"Authorization": "Bearer test"}
+
+        for endpoint, base_payload in [
+            ("/search", {"query": "hello", "category": "agent"}),
+            ("/search-multi", {"query": "hello", "categories": ["agent", "emails"]}),
+        ]:
+            # Unknown operator -> 422
+            resp = client.post(
+                endpoint,
+                headers=headers,
+                json={**base_payload, "filters": [{"key": "tag", "op": "eq", "value": "prod"}]},
+            )
+            self.assertEqual(resp.status_code, 422)
+
+            # Disallowed internal key -> 422
+            resp = client.post(
+                endpoint,
+                headers=headers,
+                json={**base_payload, "filters": [{"key": "embedding_status", "op": "=", "value": "ready"}]},
+            )
+            self.assertEqual(resp.status_code, 422)
+
+            # Disallowed metadata key -> 422
+            resp = client.post(
+                endpoint,
+                headers=headers,
+                json={**base_payload, "metadata": {"document": "secret"}},
+            )
+            self.assertEqual(resp.status_code, 422)
+
+            # Empty `in` value set -> 422
+            resp = client.post(
+                endpoint,
+                headers=headers,
+                json={**base_payload, "filters": [{"key": "tag", "op": "in", "value": []}]},
+            )
+            self.assertEqual(resp.status_code, 422)
+
+        # Invalid category in /search-multi must remain 422 (not 500)
+        resp = client.post(
+            "/search-multi",
+            headers=headers,
+            json={"query": "hello", "categories": ["not_a_category"]},
+        )
+        self.assertEqual(resp.status_code, 422)
+
     def setUp(self):
         main.invalidate_search_cache()
         with main.schema_cache_lock:
@@ -386,7 +790,7 @@ class SearchPipelineTests(unittest.TestCase):
             )
             return contextlib.nullcontext(FakeConnection(cur))
 
-        def fake_hydrate(candidates):
+        def fake_hydrate(candidates, cur=None):
             for c in candidates:
                 c["document"] = f"doc-{c['id']}"
                 c["metadata"] = {}
@@ -625,7 +1029,7 @@ class SearchPipelineTests(unittest.TestCase):
             filters=None,
             recency_decay=None,
             include_inactive=True,
-            project=None,
+            project=None, base_limit=None,
         ):
             seen["include_inactive"] = include_inactive
             return [{"id": 42, "category": category, "distance": 0.1, "lexical_rank": 0.0, "score": 0.9}]
@@ -640,7 +1044,7 @@ class SearchPipelineTests(unittest.TestCase):
              patch.object(
                  main,
                  "hydrate_candidates",
-                 side_effect=lambda items: [{**item, "document": "active doc", "metadata": {}} for item in items],
+                 side_effect=lambda items, cur=None: [{**item, "document": "active doc", "metadata": {}} for item in items],
              ):
             response = main.search(
                 main.SearchQuery(query="alpha", category="agent", limit=5, include_inactive=False),
@@ -930,3 +1334,103 @@ def test_expiry_is_reversible_and_applies_only_to_ephemeral():
         assert main.build_metadata_where(None, None, cols, include_inactive=True) == ("", [])
     with patch.object(main, "EPHEMERAL_RECALL_DAYS", 0):
         assert main.build_metadata_where(None, None, cols, include_inactive=False) == ("", [])
+
+
+from types import SimpleNamespace
+
+from fastapi import HTTPException
+
+
+class _RecordingCursor:
+    def __init__(self, executed: list[tuple[str, list]]):
+        self.executed = executed
+        self._rows: list[dict] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, sql, params=None):
+        sql_norm = " ".join(sql.split())
+        self.executed.append((sql_norm, list(params) if params is not None else []))
+        if "FROM memory_" in sql_norm and "LIMIT %s" in sql_norm:
+            if "NULL::double precision AS distance" in sql_norm:
+                self._rows = [{"id": 2, "created_at": None, "distance": None, "lexical_rank": 0.9}]
+            else:
+                self._rows = [{"id": 1, "created_at": None, "distance": 0.1, "lexical_rank": 0.0}]
+        elif "WHERE id = ANY(%s)" in sql_norm:
+            ids = params[1]
+            self._rows = [{"id": row_id, "document": f"doc-{row_id}", "metadata": {}} for row_id in ids]
+        else:
+            self._rows = []
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+def _extract_search_limits(executed: list[tuple[str, list]]) -> tuple[list[int], list[int]]:
+    vector_limits: list[int] = []
+    lexical_limits: list[int] = []
+    for sql_norm, params in executed:
+        if "FROM memory_" not in sql_norm or "LIMIT %s" not in sql_norm:
+            continue
+        if "NULL::double precision AS distance" in sql_norm:
+            lexical_limits.append(int(params[-1]))
+        else:
+            vector_limits.append(int(params[-1]))
+    return vector_limits, lexical_limits
+
+
+class _StubCursor:
+    def __init__(self, rows=None):
+        self.rows = rows if rows is not None else []
+        self.executed = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def execute(self, sql, params=None):
+        self.executed.append((sql, params))
+
+    def fetchall(self):
+        return list(self.rows)
+
+class _StubConnection:
+    def __init__(self, rows=None):
+        self.autocommit = False
+        self.rows = rows if rows is not None else []
+        self.committed = 0
+        self.rolled_back = 0
+
+    def cursor(self):
+        return _StubCursor(self.rows)
+
+    def commit(self):
+        self.committed += 1
+
+    def rollback(self):
+        self.rolled_back += 1
+
+class _TrackingPool:
+    def __init__(self, rows=None):
+        self.rows = rows if rows is not None else []
+        self.active = 0
+        self.peak = 0
+        self.checkouts = 0
+
+    def getconn(self):
+        self.active += 1
+        self.checkouts += 1
+        if self.active > self.peak:
+            self.peak = self.active
+        return _StubConnection(self.rows)
+
+    def putconn(self, conn):
+        self.active -= 1
