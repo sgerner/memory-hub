@@ -85,6 +85,8 @@ services:
       - BACKUP_INTERVAL_SECONDS=${BACKUP_INTERVAL_SECONDS:-86400}
       - BACKUP_DB_READY_TIMEOUT_SECONDS=${BACKUP_DB_READY_TIMEOUT_SECONDS:-300}
       - BACKUP_DB_DUMP_JOBS=${BACKUP_DB_DUMP_JOBS:-1}
+      - BACKUP_DIR_MODE=${BACKUP_DIR_MODE:-0755}
+      - BACKUP_FILE_MODE=${BACKUP_FILE_MODE:-0644}
     command: ["/bin/sh", "/backup.sh"]
     volumes:
       - ./backup.sh:/backup.sh:ro
