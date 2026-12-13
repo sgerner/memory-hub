@@ -512,9 +512,11 @@ class MemoryService:
                     ),
                 }
             rows.sort(key=lambda row: (
+                row.get("rerank_score") is not None,
+                0.0 if row.get("rerank_score") is None else row["rerank_score"],
                 row.get("cross_encoder_score") is not None,
-                row.get("cross_encoder_score") or 0,
-                row.get("score") or 0,
+                0.0 if row.get("cross_encoder_score") is None else row["cross_encoder_score"],
+                0.0 if row.get("score") is None else row["score"],
             ), reverse=True)
 
         searched = [c for c in categories if c not in failed and c not in timed_out]

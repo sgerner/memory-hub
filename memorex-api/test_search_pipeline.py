@@ -755,7 +755,259 @@ class SearchPipelineTests(unittest.TestCase):
             unranked = main.rerank_candidates("auth", fallback_candidates, 1, explain=True, diagnostics=diag_none)
         self.assertFalse(diag_none["reranker_applied"])
         self.assertIsNone(unranked[0]["explanation"]["cross_encoder_score"])
+        self.assertIsNone(unranked[0]["explanation"]["rerank_score"])
         self.assertEqual(unranked[0]["explanation"]["ranked_by"], "hybrid")
+
+    def test_sigmoid_numeric_stability_and_monotonicity(self):
+        self.assertAlmostEqual(main._sigmoid(0.0), 0.5, places=12)
+        self.assertGreater(main._sigmoid(5.0), main._sigmoid(1.0))
+        self.assertGreater(main._sigmoid(-1.0), main._sigmoid(-5.0))
+        self.assertEqual(main._sigmoid(1000.0), 1.0)
+        self.assertEqual(main._sigmoid(-1000.0), 0.0)
+
+    def test_rerank_candidates_recency_decay_negative_logits_and_explain_modes(self):
+        now = time.time()
+        fresh_ts = str(now - 3600)          # 1 hour old
+        stale_ts = str(now - (365 * 86400)) # 365 days old
+
+        class NegativeLogitReranker:
+            def predict(self, pairs):
+                # Stale memory has a higher (less negative) raw logit than fresh memory.
+                return [-1.5 if "stale" in doc else -2.0 for _, doc in pairs]
+
+        for explain in (False, True):
+            rows = [
+                {"id": 1, "category": "agent", "distance": 0.2, "lexical_rank": 0.0, "created_at": stale_ts},
+                {"id": 2, "category": "agent", "distance": 0.2, "lexical_rank": 0.0, "created_at": fresh_ts},
+            ]
+            combined = main.combine_candidates("agent", rows, 10, recency_decay=7.0, explain=explain)
+            for item in combined:
+                item.pop("created_at", None)
+                item["document"] = "stale doc" if item["id"] == 1 else "fresh doc"
+
+            diag = {}
+            with mock.patch.object(main, "reranker_model", NegativeLogitReranker()):
+                reranked = main.rerank_candidates(
+                    "recent context",
+                    combined,
+                    2,
+                    explain=explain,
+                    diagnostics=diag,
+                    recency_decay=7.0,
+                )
+
+            self.assertTrue(diag["reranker_applied"])
+            # Fresh memory must outrank stale memory even with negative logits.
+            self.assertEqual([c["id"] for c in reranked], [2, 1])
+            self.assertGreater(reranked[0]["rerank_score"], reranked[1]["rerank_score"])
+            for cand in reranked:
+                self.assertNotIn("_recency_multiplier", cand)
+                self.assertNotIn("created_at", cand)
+
+            if explain:
+                self.assertEqual(reranked[0]["explanation"]["cross_encoder_score"], -2.0)
+                self.assertAlmostEqual(
+                    reranked[0]["explanation"]["rerank_score"],
+                    reranked[0]["rerank_score"],
+                    places=9,
+                )
+                self.assertEqual(reranked[0]["explanation"]["ranked_by"], "cross_encoder_recency")
+                self.assertEqual(reranked[1]["explanation"]["cross_encoder_score"], -1.5)
+                self.assertEqual(reranked[1]["explanation"]["ranked_by"], "cross_encoder_recency")
+            else:
+                self.assertNotIn("explanation", reranked[0])
+
+    def test_rerank_candidates_non_decayed_order_and_error_fallback(self):
+        class HighContrastReranker:
+            def predict(self, pairs):
+                return [60.0 if "higher" in doc else 50.0 for _, doc in pairs]
+
+        for decay in (None, 0.0, -7.0):
+            candidates = [
+                {"id": 1, "document": "lower", "_recency_multiplier": 1.0, "explanation": {"recency_multiplier": 1.0}},
+                {"id": 2, "document": "higher", "_recency_multiplier": 1.0, "explanation": {"recency_multiplier": 1.0}},
+            ]
+            with mock.patch.object(main, "reranker_model", HighContrastReranker()):
+                reranked = main.rerank_candidates("query", candidates, 2, explain=True, recency_decay=decay)
+            self.assertEqual([c["id"] for c in reranked], [2, 1])
+            self.assertEqual(reranked[0]["explanation"]["ranked_by"], "cross_encoder")
+            self.assertNotIn("_recency_multiplier", reranked[0])
+
+        class BrokenReranker:
+            def predict(self, pairs):
+                raise RuntimeError("inference error")
+
+        now = time.time()
+        rows = [
+            {"id": 1, "category": "agent", "distance": 0.1, "lexical_rank": 0.0, "created_at": str(now - 90 * 86400)},
+            {"id": 2, "category": "agent", "distance": 0.2, "lexical_rank": 0.0, "created_at": str(now - 3600)},
+        ]
+        combined = main.combine_candidates("agent", rows, 10, recency_decay=7.0, explain=True)
+        for item in combined:
+            item.pop("created_at", None)
+            item["document"] = f"doc-{item['id']}"
+
+        diag = {}
+        with mock.patch.object(main, "reranker_model", BrokenReranker()):
+            fallback = main.rerank_candidates("query", combined, 2, explain=True, diagnostics=diag, recency_decay=7.0)
+        self.assertFalse(diag["reranker_applied"])
+        self.assertEqual([c["id"] for c in fallback], [2, 1])
+        self.assertIsNone(fallback[0]["explanation"]["cross_encoder_score"])
+        self.assertIsNone(fallback[0]["explanation"]["rerank_score"])
+        self.assertEqual(fallback[0]["explanation"]["ranked_by"], "hybrid")
+        self.assertNotIn("_recency_multiplier", fallback[0])
+
+    def test_search_endpoint_recency_decay_with_active_reranker(self):
+        headers = {"Authorization": "Bearer test"}
+        client = TestClient(main.app)
+        now = time.time()
+        fresh_ts = str(now - 3600)          # 1 hour old
+        stale_ts = str(now - (365 * 86400)) # 365 days old
+
+        class FakeReranker:
+            def predict(self, pairs):
+                # Stale memory has a slightly higher raw logit than the 1-hour-old memory.
+                return [5.0 if "stale" in doc else 4.2 for _, doc in pairs]
+
+        def make_conn():
+            cur = ExplainFakeCursor(
+                vector_rows=[
+                    {"id": 1, "created_at": stale_ts, "distance": 0.2, "lexical_rank": 0.0},
+                    {"id": 2, "created_at": fresh_ts, "distance": 0.25, "lexical_rank": 0.0},
+                ],
+                lexical_rows=[],
+            )
+            return contextlib.nullcontext(FakeConnection(cur))
+
+        def fake_hydrate(candidates, cur=None):
+            for c in candidates:
+                c.pop("created_at", None)
+                c["document"] = "stale memory" if c["id"] == 1 else "fresh memory"
+                c["metadata"] = {}
+            return candidates
+
+        with (
+            mock.patch.object(main, "get_db_connection", side_effect=make_conn),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "table_search_metadata", return_value=({"id", "document", "created_at"}, False)),
+            mock.patch.object(main, "hydrate_candidates", side_effect=fake_hydrate),
+            mock.patch.object(main, "reranker_model", FakeReranker()),
+        ):
+            default_resp = client.post(
+                "/search",
+                headers=headers,
+                json={"query": "project status", "category": "agent", "limit": 2, "recency_decay": 7.0},
+            ).json()
+            self.assertEqual([r["id"] for r in default_resp["results"]], [2, 1])
+            self.assertNotIn("explanation", default_resp)
+            for item in default_resp["results"]:
+                self.assertNotIn("explanation", item)
+                self.assertNotIn("_recency_multiplier", item)
+                self.assertNotIn("created_at", item)
+
+            explained_resp = client.post(
+                "/search",
+                headers=headers,
+                json={
+                    "query": "project status",
+                    "category": "agent",
+                    "limit": 2,
+                    "recency_decay": 7.0,
+                    "explain": True,
+                },
+            ).json()
+            self.assertTrue(explained_resp["explanation"]["reranker_applied"])
+            self.assertEqual([r["id"] for r in explained_resp["results"]], [2, 1])
+            top_exp = explained_resp["results"][0]["explanation"]
+            self.assertEqual(top_exp["cross_encoder_score"], 4.2)
+            self.assertEqual(top_exp["ranked_by"], "cross_encoder_recency")
+            self.assertAlmostEqual(
+                top_exp["rerank_score"],
+                main._sigmoid(4.2) * top_exp["recency_multiplier"],
+                places=9,
+            )
+
+            no_decay_resp = client.post(
+                "/search",
+                headers=headers,
+                json={"query": "project status", "category": "agent", "limit": 2, "explain": True},
+            ).json()
+            self.assertEqual([r["id"] for r in no_decay_resp["results"]], [1, 2])
+            self.assertEqual(no_decay_resp["results"][0]["explanation"]["ranked_by"], "cross_encoder")
+
+    def test_search_multi_recency_decay_applies_once_with_active_reranker(self):
+        headers = {"Authorization": "Bearer test"}
+        client = TestClient(main.app)
+        now = time.time()
+        fresh_ts = str(now - (2 * 3600))   # 2 hours old
+        stale_ts = str(now - (90 * 86400)) # 90 days old
+
+        class FakeReranker:
+            def predict(self, pairs):
+                return [4.8 if "stale" in doc else 4.0 for _, doc in pairs]
+
+        def fake_parallel(
+            category,
+            query_text,
+            emb_str,
+            limit,
+            metadata,
+            filters=None,
+            recency_decay=None,
+            ef_search=None,
+            include_inactive=True,
+            project=None,
+            base_limit=None,
+            explain=False,
+            diagnostics=None,
+        ):
+            if category == "agent":
+                rows = [{"id": 10, "category": "agent", "distance": 0.2, "lexical_rank": 0.0, "created_at": fresh_ts}]
+            else:
+                rows = [{"id": 20, "category": "code", "distance": 0.15, "lexical_rank": 0.0, "created_at": stale_ts}]
+            return main.combine_candidates(category, rows, limit, recency_decay, explain=explain)
+
+        def fake_hydrate(candidates, cur=None):
+            for c in candidates:
+                c.pop("created_at", None)
+                c["document"] = "fresh multi" if c["id"] == 10 else "stale multi"
+                c["metadata"] = {}
+            return candidates
+
+        with (
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "search_category_parallel", side_effect=fake_parallel),
+            mock.patch.object(main, "hydrate_candidates", side_effect=fake_hydrate),
+            mock.patch.object(main, "reranker_model", FakeReranker()),
+        ):
+            main.search_cache.clear()
+            resp = client.post(
+                "/search-multi",
+                headers=headers,
+                json={
+                    "query": "deployment notes",
+                    "categories": ["agent", "code"],
+                    "limit": 2,
+                    "recency_decay": 7.0,
+                    "explain": True,
+                },
+            ).json()
+
+        self.assertTrue(resp["explanation"]["reranker_applied"])
+        self.assertEqual([r["id"] for r in resp["results"]], [10, 20])
+        stale_exp = resp["results"][1]["explanation"]
+        expected_stale_mult = 0.5 ** (90.0 / 7.0)
+        # Verify decay was applied once (not squared across category + multi combine passes).
+        self.assertAlmostEqual(stale_exp["recency_multiplier"], expected_stale_mult, places=6)
+        self.assertAlmostEqual(
+            stale_exp["rerank_score"],
+            main._sigmoid(4.8) * stale_exp["recency_multiplier"],
+            places=9,
+        )
+        self.assertEqual(stale_exp["ranked_by"], "cross_encoder_recency")
+        for item in resp["results"]:
+            self.assertNotIn("_recency_multiplier", item)
+            self.assertNotIn("created_at", item)
 
     def test_search_category_lexical_timeout_sets_diagnostic(self):
         cur = ExplainFakeCursor(

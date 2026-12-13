@@ -1526,3 +1526,166 @@ def test_mail_proxy_is_opt_in_and_rejects_memory_tokens(monkeypatch):
         monkeypatch.setattr(httpx.AsyncClient, "post", post)
         result = client.post("/v1/mail/list", json={}, headers=headers)
         assert result.status_code == 403 and result.headers["cache-control"] == "private, no-store"
+
+
+def test_recall_recency_decay_preserves_multi_order_and_legacy_fallback_prefers_rerank_score(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class RecencyBackend(FakeBackend):
+        def __init__(self, *, fail_multi: bool = False) -> None:
+            super().__init__()
+            self.fail_multi = fail_multi
+
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                if self.fail_multi:
+                    raise HTTPException(404, "Not found")
+                return {
+                    "results": [
+                        {
+                            "id": "fresh-2h",
+                            "category": "agent",
+                            "document": "fresh memory",
+                            "metadata": {},
+                            "score": 0.71,
+                            "cross_encoder_score": 4.0,
+                            "rerank_score": 0.974,
+                            "explanation": {
+                                "matched_via": "vector",
+                                "vector_score": 0.85,
+                                "text_score": 0.0,
+                                "recency_multiplier": 0.9918,
+                                "hybrid_score": 0.71,
+                                "cross_encoder_score": 4.0,
+                                "rerank_score": 0.974,
+                                "ranked_by": "cross_encoder_recency",
+                            },
+                        },
+                        {
+                            "id": "stale-90d",
+                            "category": "code",
+                            "document": "stale memory",
+                            "metadata": {},
+                            "score": 0.0001,
+                            "cross_encoder_score": 4.8,
+                            "rerank_score": 0.00013,
+                            "explanation": {
+                                "matched_via": "vector",
+                                "vector_score": 0.9,
+                                "text_score": 0.0,
+                                "recency_multiplier": 0.000135,
+                                "hybrid_score": 0.0001,
+                                "cross_encoder_score": 4.8,
+                                "rerank_score": 0.00013,
+                                "ranked_by": "cross_encoder_recency",
+                            },
+                        },
+                    ],
+                    "explanation": {
+                        "reranker_applied": True,
+                        "lexical_timed_out": False,
+                        "budget_timed_out": False,
+                        "cache_hit": False,
+                        "latency_ms": 11.2,
+                    },
+                }
+
+            if path == "/search":
+                category = payload["category"]
+                if category == "agent":
+                    return {
+                        "results": [
+                            {
+                                "id": "fresh-2h",
+                                "document": "fresh memory",
+                                "metadata": {},
+                                "score": 0.71,
+                                "cross_encoder_score": 4.0,
+                                "rerank_score": 0.974,
+                            }
+                        ]
+                    }
+                return {
+                    "results": [
+                        {
+                            "id": "stale-90d",
+                            "document": "stale memory",
+                            "metadata": {},
+                            "score": 0.0001,
+                            "cross_encoder_score": 4.8,
+                            "rerank_score": 0.00013,
+                        }
+                    ]
+                }
+            return await super().post(path, payload)
+
+    backend = RecencyBackend(fail_multi=False)
+    module.service.backend = backend
+    with TestClient(module.app) as client:
+        multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "recent deploy",
+                "categories": ["agent", "code"],
+                "recency_decay": 7.0,
+                "explain": True,
+            },
+        )
+        assert multi.status_code == 200
+        multi_body = multi.json()
+        assert [r["id"] for r in multi_body["results"]] == ["fresh-2h", "stale-90d"]
+        assert multi_body["results"][0]["explanation"]["ranked_by"] == "cross_encoder_recency"
+        assert multi_body["results"][0]["explanation"]["rerank_score"] == 0.974
+        assert backend.calls[-1][1]["recency_decay"] == 7.0
+
+        # Legacy 404 fallback fan-out must sort by rerank_score before raw cross_encoder_score.
+        module.service.backend = RecencyBackend(fail_multi=True)
+        fallback = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "recent deploy",
+                "categories": ["agent", "code"],
+                "recency_decay": 7.0,
+            },
+        )
+        assert fallback.status_code == 200
+        assert [r["id"] for r in fallback.json()["results"]] == ["fresh-2h", "stale-90d"]
+
+
+def test_recall_legacy_fallback_without_rerank_score_uses_cross_encoder_then_score(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class LegacyBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/search-multi":
+                raise HTTPException(404, "Not found")
+            if path == "/search":
+                if payload["category"] == "agent":
+                    return {
+                        "results": [
+                            {"id": "ce-neg-low", "document": "a", "metadata": {}, "score": 0.9, "cross_encoder_score": -2.0},
+                            {"id": "hybrid-only", "document": "b", "metadata": {}, "score": 0.95},
+                        ]
+                    }
+                return {
+                    "results": [
+                        {"id": "ce-neg-high", "document": "c", "metadata": {}, "score": 0.1, "cross_encoder_score": -0.5},
+                    ]
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = LegacyBackend()
+    with TestClient(module.app) as client:
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "legacy", "categories": ["agent", "code"]},
+        )
+        assert resp.status_code == 200
+        assert [r["id"] for r in resp.json()["results"]] == ["ce-neg-high", "ce-neg-low", "hybrid-only"]
+

@@ -134,25 +134,61 @@ except Exception as e:
     logger.warning(f"Failed to load cross-encoder: {e}")
     reranker_model = None
 
+def _sigmoid(logit: float) -> float:
+    if logit >= 0:
+        return 1.0 / (1.0 + math.exp(-logit))
+    exp_x = math.exp(logit)
+    return exp_x / (1.0 + exp_x)
+
+
+def _candidate_recency_multiplier(cand: Dict[str, Any], recency_decay: Optional[float] = None) -> float:
+    raw = cand.pop("_recency_multiplier", None)
+    if recency_decay is not None and recency_decay <= 0:
+        return 1.0
+    if raw is None and "recency_multiplier" in cand:
+        raw = cand.get("recency_multiplier")
+    if raw is None and isinstance(cand.get("explanation"), dict):
+        raw = cand["explanation"].get("recency_multiplier")
+    if raw is None:
+        return 1.0
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+
+
 def rerank_candidates(
     query_text: str,
     candidates: list[Dict[str, Any]],
     limit: int,
     explain: bool = False,
     diagnostics: Optional[Dict[str, Any]] = None,
+    recency_decay: Optional[float] = None,
 ) -> list[Dict[str, Any]]:
+    multipliers = [_candidate_recency_multiplier(cand, recency_decay=recency_decay) for cand in candidates]
+    decay_requested = bool(recency_decay is not None and recency_decay > 0)
     reranker_applied = False
     if reranker_model and candidates:
         pairs = [(query_text, str(cand.get("document", ""))) for cand in candidates]
         try:
             scores = [float(score) for score in reranker_model.predict(pairs)]
-            for cand, score in zip(candidates, scores):
+            for cand, score, multiplier in zip(candidates, scores, multipliers):
+                rerank_score = _sigmoid(score) * multiplier
                 cand["cross_encoder_score"] = score
+                cand["rerank_score"] = rerank_score
                 if explain:
+                    decay_applied = decay_requested or (recency_decay is None and multiplier != 1.0)
                     cand_explanation = cand.setdefault("explanation", {})
                     cand_explanation["cross_encoder_score"] = score
-                    cand_explanation["ranked_by"] = "cross_encoder"
-            candidates.sort(key=lambda item: item.get("cross_encoder_score", -9999), reverse=True)
+                    cand_explanation["rerank_score"] = rerank_score
+                    cand_explanation["ranked_by"] = "cross_encoder_recency" if decay_applied else "cross_encoder"
+            candidates.sort(
+                key=lambda item: (
+                    item.get("rerank_score", -9999),
+                    item.get("cross_encoder_score", -9999),
+                ),
+                reverse=True,
+            )
             reranker_applied = True
         except Exception as e:
             logger.error(f"Error during reranking: {e}")
@@ -165,6 +201,7 @@ def rerank_candidates(
         for cand in sliced:
             if isinstance(cand.get("explanation"), dict):
                 cand["explanation"]["cross_encoder_score"] = None
+                cand["explanation"]["rerank_score"] = None
                 cand["explanation"]["ranked_by"] = "hybrid"
     return sliced
 
@@ -1107,6 +1144,7 @@ def combine_candidates(
                 except Exception:
                     pass
         row["score"] = score
+        row["_recency_multiplier"] = recency_multiplier
         if explain:
             has_vector = row.get("distance") is not None
             has_lexical = float(row.get("lexical_rank") or 0) > 0 or not has_vector
@@ -1123,6 +1161,7 @@ def combine_candidates(
                 "recency_multiplier": recency_multiplier,
                 "hybrid_score": score,
                 "cross_encoder_score": None,
+                "rerank_score": None,
                 "ranked_by": "hybrid",
             }
         results.append(row)
@@ -1695,6 +1734,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
             max(1, min(int(data.limit or 10), 100)),
             explain=data.explain,
             diagnostics=rerank_diag,
+            recency_decay=data.recency_decay,
         )
 
         response: Dict[str, Any] = {"success": True, "results": results}
@@ -1811,6 +1851,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             result_limit,
             explain=data.explain,
             diagnostics=rerank_diag,
+            recency_decay=data.recency_decay,
         )
 
         latency_ms = round((time.time() - started_at) * 1000, 2)
