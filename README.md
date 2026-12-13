@@ -448,3 +448,7 @@ Profiles guide retrieval. Anyone with a shared gateway credential can request ot
 Mark temporary handoffs with `retention=ephemeral`. Normal recall hides them after seven days by default. Set `EPHEMERAL_RECALL_DAYS=0` to disable expiry. This is a search filter on backend creation timestamps. History remains available through explicit inactive searches and direct reads. Legacy rows without a numeric timestamp remain visible. Normal and durable memories have no time limit.
 
 The optional reflection worker only synthesizes active, non-ephemeral agent notes with explicit project or repository metadata, separately per project. It sends source text to the configured synthesis provider. Keep sensitive content out of that worker unless the provider is approved for it.
+
+### Measuring agent outcomes
+
+Use the [paired evaluation protocol](scripts/recall_eval.md) to compare no recall, selective compact recall and broad recall on the same tasks. The offline report accepts task metrics without prompts or message contents. Gateway request volume alone cannot measure the impact of recall on completed work.
