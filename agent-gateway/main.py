@@ -13,7 +13,7 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
@@ -67,6 +67,19 @@ MANAGED_METADATA = {
     "archived_at",
     "forgotten_at",
 }
+
+INTERNAL_METADATA_KEYS = {
+    "embedding_source_text",
+    "embedding_status",
+    "embedding_queued_at",
+    "embedding_started_at",
+    "embedding_finished_at",
+    "embedding_available_at",
+    "embedding_attempts",
+    "embedding_error",
+}
+DISALLOWED_METADATA_KEYS = {"id", "document", "embedding", *INTERNAL_METADATA_KEYS}
+ALLOWED_FILTER_OPERATORS = ("=", "!=", ">", ">=", "<", "<=", "in", "contains")
 
 
 def utc_now() -> str:
@@ -126,12 +139,84 @@ def validate_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
     for key, value in (metadata or {}).items():
         if not METADATA_KEY_PATTERN.fullmatch(key):
             raise ValueError(f"Invalid metadata key: {key}")
+        if key in DISALLOWED_METADATA_KEYS:
+            raise ValueError(f"Disallowed metadata key: {key}")
         if key in MANAGED_METADATA:
             raise ValueError(f"Metadata key is lifecycle-managed: {key}")
         if not isinstance(value, (str, int, float, bool)) and value is not None:
             raise ValueError(f"Metadata value must be scalar: {key}")
         output[key] = value
     return output
+
+
+def validate_filter_key(key: str) -> str:
+    if not isinstance(key, str):
+        raise ValueError("Filter key must be a string")
+    cleaned = key.lower()
+    if not cleaned or not METADATA_KEY_PATTERN.fullmatch(cleaned):
+        raise ValueError(f"Invalid filter key: {key!r}")
+    if cleaned in DISALLOWED_METADATA_KEYS:
+        raise ValueError(f"Disallowed filter key: {cleaned}")
+    return cleaned
+
+
+def validate_filter_operator(op: str) -> str:
+    if not isinstance(op, str):
+        raise ValueError("Filter operator must be a string")
+    normalized = op.strip().lower()
+    if normalized not in ALLOWED_FILTER_OPERATORS:
+        raise ValueError(
+            f"Unsupported filter operator: {op!r}. Allowed operators: {', '.join(ALLOWED_FILTER_OPERATORS)}"
+        )
+    return normalized
+
+
+def normalize_in_values(value: Any) -> list[str]:
+    if isinstance(value, (list, tuple, set)):
+        items: list[str] = []
+        for item in value:
+            if item is None or not isinstance(item, (str, int, float, bool)):
+                raise ValueError("Filter operator 'in' values must be non-null scalars")
+            text = item.strip() if isinstance(item, str) else str(item)
+            if text:
+                items.append(text)
+        if not items:
+            raise ValueError("Filter operator 'in' requires at least one non-empty value")
+        return items
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+        if not items:
+            raise ValueError("Filter operator 'in' requires at least one non-empty value")
+        return items
+    raise ValueError("Filter operator 'in' requires a non-empty list of scalars or comma-separated string")
+
+
+class FilterCriteria(BaseModel):
+    key: str
+    op: str
+    value: Any
+
+    @field_validator("key")
+    @classmethod
+    def key_is_valid(cls, value: str) -> str:
+        return validate_filter_key(value)
+
+    @field_validator("op")
+    @classmethod
+    def op_is_valid(cls, value: str) -> str:
+        return validate_filter_operator(value)
+
+    @model_validator(mode="after")
+    def value_is_valid(self) -> "FilterCriteria":
+        if self.op == "in":
+            self.value = normalize_in_values(self.value)
+        elif self.op in ("=", "!="):
+            if self.value is not None and not isinstance(self.value, (str, int, float, bool)):
+                raise ValueError(f"Filter operator '{self.op}' requires a scalar or null value")
+        else:
+            if self.value is None or not isinstance(self.value, (str, int, float, bool)):
+                raise ValueError(f"Filter operator '{self.op}' requires a non-null scalar value")
+        return self
 
 
 class MemoryStore(BaseModel):
@@ -194,7 +279,7 @@ class MemoryRecall(BaseModel):
     categories: list[str] | None = Field(default=None, min_length=1, max_length=10)
     include_inactive: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
-    filters: list[dict[str, Any]] | None = None
+    filters: list[FilterCriteria] | None = None
     recency_decay: float | None = None
 
     @field_validator("categories")
@@ -260,6 +345,16 @@ class Backend:
 
     @staticmethod
     def _response(response: httpx.Response) -> dict[str, Any]:
+        if 400 <= response.status_code < 500:
+            detail: Any = f"Memory backend validation error ({response.status_code})"
+            try:
+                payload = response.json()
+                if isinstance(payload, dict) and "detail" in payload:
+                    detail = payload["detail"]
+            except ValueError:
+                if response.text:
+                    detail = response.text
+            raise HTTPException(status_code=response.status_code, detail=detail)
         if response.is_error:
             raise HTTPException(
                 status_code=404 if response.status_code == 404 else status.HTTP_502_BAD_GATEWAY,
@@ -331,11 +426,15 @@ class MemoryService:
         except (HTTPException, httpx.HTTPError, KeyError, ValueError) as exc:
             # Only a legacy backend without /search-multi needs fan-out.
             code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else getattr(exc, "status_code", None)
+            if isinstance(exc, HTTPException) and 400 <= exc.status_code < 500 and (len(categories) == 1 or exc.status_code != 404):
+                raise
             if len(categories) == 1 or code != 404:
                 raise HTTPException(503, "Memory search unavailable") from exc
             batches = await asyncio.gather(*(single(c) for c in categories), return_exceptions=True)
             rows = []
             for category, batch in zip(categories, batches):
+                if isinstance(batch, HTTPException) and 400 <= batch.status_code < 500:
+                    raise batch
                 if isinstance(batch, BaseException):
                     failed.append(category)
                 else:
