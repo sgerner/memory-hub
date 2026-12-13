@@ -2,6 +2,7 @@
 	import { enhance } from '$app/forms';
 	import { goto } from '$app/navigation';
 	import { fade, fly } from 'svelte/transition';
+	import { formatMemoryDate, formatProvenance } from '$lib/provenance';
 
 	let { data, form } = $props();
 
@@ -20,13 +21,7 @@
 	const lifecycle = (memory: { metadata?: Record<string, unknown> }) =>
 		String(memory.metadata?.lifecycle_status ?? 'active');
 
-	const dateLabel = (memory: { metadata?: Record<string, unknown> }) => {
-		const value = memory.metadata?.recorded_at ?? memory.metadata?.updated_at ?? memory.metadata?.created_at;
-		if (!value) return null;
-		const asNumber = Number(value);
-		const date = Number.isFinite(asNumber) ? new Date(asNumber * 1000) : new Date(String(value));
-		return Number.isNaN(date.valueOf()) ? null : date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-	};
+	const dateLabel = (memory: { metadata?: Record<string, unknown> }) => formatMemoryDate(memory);
 
 	const actionBusy = (...actions: string[]) => actions.includes(pendingAction ?? '');
 
@@ -229,19 +224,41 @@
 				{:else}
 					<div>
 						{#each form.recallResults as memory (memory.id)}
+							{@const provenance = formatProvenance(memory)}
+							{@const date = dateLabel(memory)}
 							<div class="memory-row" transition:fly={{ y: 8, duration: 160 }}>
-								<div class="flex flex-wrap items-baseline gap-x-4 gap-y-1 mb-2">
-									<span class="status-pill {statusPillClass(lifecycle(memory))}">
-										{lifecycle(memory)}
-									</span>
-									<span class="font-mono text-[0.6rem] text-surface-600">{memory.category}</span>
-									{#if memory.distance !== undefined}
-										<span class="font-mono text-[0.6rem] text-surface-600">
-											sim {(1 - memory.distance).toFixed(3)}
+								<div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+									<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+										<span class="status-pill {statusPillClass(lifecycle(memory))}">
+											{lifecycle(memory)}
 										</span>
-										<div class="dist-bar" style="width: {Math.max(8, (1 - memory.distance) * 100)}%"></div>
+										<span class="font-mono text-[0.65rem] text-surface-300 font-medium">{memory.category}</span>
+										<span class="font-mono text-[0.58rem] text-surface-500 tracking-wider">
+											#{String(memory.id).slice(0, 12)}
+										</span>
+										{#if date}
+											<span class="font-mono text-[0.58rem] text-surface-500">
+												{date}
+											</span>
+										{/if}
+									</div>
+									{#if memory.distance !== undefined}
+										<div class="flex items-center gap-2 shrink-0">
+											<span class="font-mono text-[0.6rem] text-surface-400">
+												sim {(1 - memory.distance).toFixed(3)}
+											</span>
+											<div class="w-16 h-1 bg-white/10 overflow-hidden">
+												<div
+													class="h-full bg-primary-500"
+													style="width: {Math.max(8, Math.min(100, (1 - memory.distance) * 100))}%"
+												></div>
+											</div>
+										</div>
 									{/if}
 								</div>
+								{#if provenance}
+									<p class="memory-provenance" title={provenance}>{provenance}</p>
+								{/if}
 								<p class="memory-body text-surface-200">{memory.document}</p>
 							</div>
 						{/each}
@@ -292,23 +309,28 @@
 		{:else}
 			<div>
 				{#each data.memories as memory (memory.id)}
+					{@const provenance = formatProvenance(memory)}
+					{@const date = dateLabel(memory)}
 					<div class="memory-row" transition:fly={{ y: 8, duration: 160 }}>
 						<div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
 							<!-- Left: meta + content -->
 							<div class="min-w-0 flex-1">
-								<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1 mb-2.5">
+								<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1 mb-1.5">
 									<span class="status-pill {statusPillClass(lifecycle(memory))}">
 										{lifecycle(memory)}
 									</span>
-									<span class="font-mono text-[0.58rem] text-surface-600 tracking-wider">
+									<span class="font-mono text-[0.58rem] text-surface-500 tracking-wider">
 										#{String(memory.id).slice(0, 12)}
 									</span>
-									{#if dateLabel(memory)}
-										<span class="font-mono text-[0.58rem] text-surface-600">
-											{dateLabel(memory)}
+									{#if date}
+										<span class="font-mono text-[0.58rem] text-surface-500">
+											{date}
 										</span>
 									{/if}
 								</div>
+								{#if provenance}
+									<p class="memory-provenance" title={provenance}>{provenance}</p>
+								{/if}
 								<p class="memory-body text-surface-200">{memory.document}</p>
 							</div>
 

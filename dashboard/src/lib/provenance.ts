@@ -1,0 +1,216 @@
+export type ProvenanceMemory = {
+	category?: string | null;
+	metadata?: Record<string, unknown> | null;
+};
+
+const MAX_PATH_LEN = 48;
+const MAX_REPO_LEN = 40;
+const MAX_SENDER_LEN = 36;
+const MAX_REASON_LEN = 64;
+const MAX_TOKEN_LEN = 32;
+
+const CATEGORY_SOURCE_ALIASES: Record<string, Set<string>> = {
+	agent: new Set(['agent']),
+	emails: new Set(['email', 'emails']),
+	obsidian: new Set(['obsidian']),
+	documents: new Set(['document', 'documents']),
+	code: new Set(['code'])
+};
+
+function cleanString(value: unknown): string {
+	if (typeof value === 'string') {
+		return value.replace(/\s+/g, ' ').trim();
+	}
+	if (typeof value === 'number' && Number.isFinite(value)) {
+		return String(value);
+	}
+	return '';
+}
+
+export function clipText(value: unknown, limit = MAX_TOKEN_LEN): string {
+	const text = cleanString(value);
+	if (!text) return '';
+	if (limit <= 1 || text.length <= limit) return text;
+	return `${text.slice(0, limit - 1)}…`;
+}
+
+export function clipPath(value: unknown, limit = MAX_PATH_LEN): string {
+	const raw = cleanString(value).replace(/\\/g, '/');
+	if (!raw) return '';
+	if (limit <= 1 || raw.length <= limit) return raw;
+
+	const segments = raw.split('/').filter(Boolean);
+	if (segments.length <= 1) {
+		return `${raw.slice(0, limit - 1)}…`;
+	}
+
+	let tail = segments[segments.length - 1];
+	for (let i = segments.length - 2; i >= 0; i -= 1) {
+		const candidate = `${segments[i]}/${tail}`;
+		if (candidate.length + 2 > limit) {
+			break;
+		}
+		tail = candidate;
+	}
+
+	if (tail.length + 2 <= limit) {
+		return `…/${tail}`;
+	}
+	return `…${raw.slice(-(limit - 1))}`;
+}
+
+export function parseMemoryDate(value: unknown): Date | null {
+	if (value === null || value === undefined || value === '') return null;
+	if (typeof value === 'boolean') return null;
+
+	const asNumber = Number(value);
+	if (Number.isFinite(asNumber) && String(value).trim() !== '') {
+		const millis = Math.abs(asNumber) >= 1e12 ? asNumber : asNumber * 1000;
+		const date = new Date(millis);
+		return Number.isNaN(date.valueOf()) ? null : date;
+	}
+
+	const date = new Date(String(value));
+	return Number.isNaN(date.valueOf()) ? null : date;
+}
+
+export function formatMemoryDate(memory: ProvenanceMemory): string | null {
+	const metadata = memory.metadata ?? {};
+	const raw = metadata.recorded_at ?? metadata.updated_at ?? metadata.created_at;
+	const date = parseMemoryDate(raw);
+	if (!date) return null;
+	return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function shortRef(value: unknown, length = 6): string {
+	const cleaned = cleanString(value).replace(/^#+/, '');
+	if (!cleaned) return '';
+	return `#${cleaned.slice(0, length)}`;
+}
+
+function formatRepoLocation(repoRaw: string, pathRaw: string): string {
+	const repo = clipText(repoRaw, MAX_REPO_LEN);
+	if (!repo) return '';
+	const relPath = cleanString(pathRaw).replace(/^\/+/, '');
+	if (!relPath) return repo;
+	const clippedPath = clipPath(relPath, Math.max(20, MAX_PATH_LEN - Math.min(repo.length, 24)));
+	return `${repo}:${clippedPath}`;
+}
+
+function isRedundantSource(source: string, category: string, hasSpecificLocator: boolean): boolean {
+	if (!hasSpecificLocator) return false;
+	const aliases = CATEGORY_SOURCE_ALIASES[category];
+	return Boolean(aliases?.has(source.toLowerCase()));
+}
+
+export function provenanceTokens(memory: ProvenanceMemory): string[] {
+	const metadata = memory.metadata ?? {};
+	const category = cleanString(memory.category).toLowerCase();
+	const tokens: string[] = [];
+	const seenTokens = new Set<string>();
+	const seenOrigins = new Set<string>();
+
+	const pushToken = (token: string) => {
+		const normalized = token.trim();
+		if (!normalized) return;
+		const key = normalized.toLowerCase();
+		if (seenTokens.has(key)) return;
+		seenTokens.add(key);
+		tokens.push(normalized);
+	};
+
+	const kind = clipText(metadata.memory_kind ?? metadata.kind, MAX_TOKEN_LEN);
+	if (kind) {
+		pushToken(kind);
+	}
+
+	const repo = cleanString(metadata.repo);
+	const repoPath = cleanString(metadata.path);
+	const filePath = cleanString(metadata.file_path);
+	const sender = cleanString(metadata.sender);
+	const source = cleanString(metadata.source ?? metadata.plugin);
+	const createdBy = cleanString(metadata.created_by);
+
+	let hasSpecificLocator = false;
+
+	if (category === 'code') {
+		if (repo) {
+			hasSpecificLocator = true;
+			seenOrigins.add(repo.toLowerCase());
+			pushToken(`repo: ${formatRepoLocation(repo, repoPath)}`);
+		} else if (filePath) {
+			hasSpecificLocator = true;
+			pushToken(`file: ${clipPath(filePath, MAX_PATH_LEN)}`);
+		}
+	} else if (category === 'emails') {
+		if (sender) {
+			hasSpecificLocator = true;
+			seenOrigins.add(sender.toLowerCase());
+			pushToken(`from: ${clipText(sender, MAX_SENDER_LEN)}`);
+		}
+	} else if (category === 'obsidian' || category === 'documents') {
+		if (filePath) {
+			hasSpecificLocator = true;
+			pushToken(`file: ${clipPath(filePath, MAX_PATH_LEN)}`);
+		}
+	} else {
+		if (repo) {
+			hasSpecificLocator = true;
+			seenOrigins.add(repo.toLowerCase());
+			pushToken(`repo: ${formatRepoLocation(repo, repoPath)}`);
+		}
+		if (filePath) {
+			hasSpecificLocator = true;
+			pushToken(`file: ${clipPath(filePath, MAX_PATH_LEN)}`);
+		}
+		if (sender) {
+			hasSpecificLocator = true;
+			seenOrigins.add(sender.toLowerCase());
+			pushToken(`from: ${clipText(sender, MAX_SENDER_LEN)}`);
+		}
+	}
+
+	if (source && !seenOrigins.has(source.toLowerCase()) && !isRedundantSource(source, category, hasSpecificLocator)) {
+		seenOrigins.add(source.toLowerCase());
+		pushToken(`source: ${clipText(source, MAX_TOKEN_LEN)}`);
+	}
+
+	if (createdBy && !seenOrigins.has(createdBy.toLowerCase())) {
+		seenOrigins.add(createdBy.toLowerCase());
+		pushToken(`by: ${clipText(createdBy, MAX_TOKEN_LEN)}`);
+	}
+
+	// Include secondary locators if present on non-matching categories (e.g. code file_path or email attachment)
+	if (category === 'code' && !repo && !filePath && repoPath) {
+		pushToken(`file: ${clipPath(repoPath, MAX_PATH_LEN)}`);
+	}
+
+	const supersedes = shortRef(metadata.supersedes_id, 6);
+	if (supersedes) {
+		pushToken(`supersedes: ${supersedes}`);
+	}
+
+	const status = cleanString(metadata.lifecycle_status).toLowerCase() || 'active';
+	if (status !== 'active') {
+		const modifiedBy = clipText(metadata.modified_by, MAX_TOKEN_LEN);
+		const rawReason =
+			status === 'forgotten'
+				? metadata.forget_reason ?? metadata.archive_reason
+				: metadata.archive_reason ?? metadata.forget_reason;
+		const reason = clipText(rawReason, MAX_REASON_LEN);
+
+		if (modifiedBy && reason) {
+			pushToken(`${status} by ${modifiedBy}: ${reason}`);
+		} else if (reason) {
+			pushToken(`${status}: ${reason}`);
+		} else if (modifiedBy) {
+			pushToken(`${status} by ${modifiedBy}`);
+		}
+	}
+
+	return tokens;
+}
+
+export function formatProvenance(memory: ProvenanceMemory): string {
+	return provenanceTokens(memory).join(' · ');
+}

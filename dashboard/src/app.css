@@ -111,6 +111,17 @@ body::after {
 	height: 0 !important;
 }
 
+.memory-provenance {
+	font-family: var(--font-mono);
+	font-size: 0.72rem;
+	line-height: 1.4;
+	color: var(--color-surface-500);
+	margin-bottom: 0.35rem;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
 .memory-body {
 	display: -webkit-box;
 	-webkit-box-orient: vertical;
