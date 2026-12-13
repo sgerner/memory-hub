@@ -1,0 +1,123 @@
+"""Private, content-free usage summaries for the shared pilot."""
+
+import sqlite3
+import time
+from collections import Counter, defaultdict
+from contextlib import closing
+from pathlib import Path
+from urllib.parse import quote
+
+WINDOW_SECONDS = 30 * 24 * 60 * 60
+RATINGS = ("helpful", "missed", "irrelevant", "stale")
+
+
+def _connect_readonly(path):
+    uri = "file:" + quote(str(path.resolve()), safe="/") + "?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=5)
+
+
+def _has_table(db, name):
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone()
+        is not None
+    )
+
+
+def _empty(name):
+    return {
+        "name": name,
+        "calls": 0,
+        "p95_ms": None,
+        "bytes": 0,
+        "errors": 0,
+        "ratings": {rating: 0 for rating in RATINGS},
+        "helpful": 0,
+        "abstained": 0,
+        "context_calls": 0,
+        "context_results": 0,
+        "context_bytes": 0,
+        "actions": [],
+    }
+
+
+def summary(state: Path):
+    """Aggregate the last 30 days of activity and focus outcomes by actor.
+
+    Only actor labels, tool/action names, counters, feedback categories and
+    latency summaries are returned. Query hashes and content are never read
+    into the response.
+    """
+    state = Path(state)
+    cutoff = int(time.time()) - WINDOW_SECONDS
+    actors = {}
+    latencies = defaultdict(list)
+    actions = defaultdict(Counter)
+
+    activity_path = state / "activity.sqlite"
+    if activity_path.is_file():
+        with closing(_connect_readonly(activity_path)) as db:
+            if _has_table(db, "activity"):
+                rows = db.execute(
+                    """SELECT actor,tool,action,status,ms,bytes,feedback
+                       FROM activity WHERE ts>=? ORDER BY actor,ts""",
+                    (cutoff,),
+                )
+                for actor, tool, action, status, ms, byte_count, feedback in rows:
+                    if not isinstance(actor, str) or not actor:
+                        continue
+                    item = actors.setdefault(actor, _empty(actor))
+                    item["calls"] += 1
+                    item["bytes"] += max(0, int(byte_count or 0))
+                    item["errors"] += int(status is None or int(status) >= 400)
+                    if ms is not None:
+                        latencies[actor].append(max(0, int(ms)))
+                    if isinstance(feedback, str) and feedback in RATINGS:
+                        item["ratings"][feedback] += 1
+                    if isinstance(tool, str) and isinstance(action, str):
+                        key = (actor, tool, action)
+                        actions[key]["calls"] += 1
+                        actions[key]["errors"] += int(
+                            status is None or int(status) >= 400
+                        )
+
+    focus_path = state / "focus.sqlite"
+    if focus_path.is_file():
+        with closing(_connect_readonly(focus_path)) as db:
+            if _has_table(db, "impressions"):
+                rows = db.execute(
+                    """SELECT actor,count,bytes,rating FROM impressions
+                       WHERE ts>=? ORDER BY actor,ts""",
+                    (cutoff,),
+                )
+                for actor, count, byte_count, rating in rows:
+                    if not isinstance(actor, str) or not actor:
+                        continue
+                    item = actors.setdefault(actor, _empty(actor))
+                    item["context_calls"] += 1
+                    item["context_results"] += max(0, int(count or 0))
+                    item["context_bytes"] += max(0, int(byte_count or 0))
+                    item["abstained"] += int(count == 0)
+                    if isinstance(rating, str) and rating in RATINGS:
+                        item["ratings"][rating] += 1
+
+    for actor, values in latencies.items():
+        values.sort()
+        # Nearest-rank p95, bounded to one latency value per actor in output.
+        item = actors[actor]
+        item["p95_ms"] = values[((95 * len(values) + 99) // 100) - 1]
+    for (actor, tool, action), counts in actions.items():
+        actors[actor]["actions"].append(
+            {"tool": tool, "action": action, **dict(counts)}
+        )
+
+    items = []
+    for actor in sorted(actors):
+        item = actors[actor]
+        item["helpful"] = item["ratings"]["helpful"]
+        item["actions"].sort(
+            key=lambda row: (-row["calls"], row["tool"], row["action"])
+        )
+        items.append(item)
+    return {"items": items}

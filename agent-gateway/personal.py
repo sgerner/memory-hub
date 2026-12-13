@@ -19,6 +19,7 @@ import proposals
 import atlas
 import radar
 import focus
+import insights
 import work_items
 import workspace_files
 
@@ -34,7 +35,7 @@ ACTIONS = {
     "work": "brief list get create update history",
     "files": "list read create replace append",
     "mail": "accounts list history preview draft archive move flag undo",
-    "operations": "queue ready usage feedback",
+    "operations": "queue ready usage feedback summary",
 }
 CATEGORIES = {"agent", "emails", "documents", "obsidian", "code"}
 
@@ -139,6 +140,8 @@ async def execute(actor, grant, tool, action, args):
             raise HTTPException(403)
         return await upstream("/v1/mail/" + action, args, mail=grant["mailToken"])
     if tool == "operations":
+        if action == "summary":
+            return await asyncio.to_thread(insights.summary, STATE)
         if action == "usage":
             return await asyncio.to_thread(usage, actor)
         if action == "feedback":
