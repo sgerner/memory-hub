@@ -160,7 +160,7 @@
 			<label class="flex min-h-11 cursor-pointer items-center gap-2 px-2 text-sm text-surface-200 select-none">
 				<input id="query-explain" type="checkbox" class="checkbox" name="explain" value="true"
 					checked={form?.operation === 'recall' ? Boolean(form.explain) : false}/>
-				<span>Explain<span class="sr-only sm:not-sr-only"> ranking</span></span>
+				<span>Explain<span class="sr-only sm:not-sr-only">&#32;ranking</span></span>
 			</label>
 			<button class="btn preset-filled-primary-400-600 col-span-2 min-h-11 font-medium sm:col-span-1" type="submit" disabled={actionBusy('recall')}>
 				{actionBusy('recall') ? 'Searching…' : 'Search'} <Icon name="arrow" size={17}/>
