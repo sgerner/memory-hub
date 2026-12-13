@@ -141,6 +141,8 @@ class FakeHTTPSession:
 
     def post(self, url, json=None, timeout=None):
         self.calls.append((url, json, timeout))
+        if callable(self._response):
+            return self._response(url, json, timeout)
         return self._response
 
     async def __aenter__(self):
@@ -420,6 +422,192 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         # Healthy table had due_count=1 so sleep was called with 5s, not 60s idle
         sleep_mock.assert_awaited_once_with(5)
         self.assertEqual(saved_statuses[-1]["status"], "running")
+
+    async def test_get_embedding_mid_document_overflow_averages_all_chunks(self):
+        chunks = ["A" * 30, "B" * 30, "C" * 30]
+        sub_chunks = ["B" * 15, "b" * 15]
+        original_split = mv.split_embedding_text
+
+        def fake_split(text, chunk_size=mv.EMBED_CHUNK_SIZE, overlap=mv.EMBED_CHUNK_OVERLAP):
+            if text == "full-document":
+                return list(chunks)
+            if text == chunks[1]:
+                self.assertLess(overlap, chunk_size)
+                return list(sub_chunks)
+            return original_split(text, chunk_size, overlap)
+
+        def responder(url, payload, timeout):
+            prompt = payload["prompt"]
+            if prompt == chunks[0]:
+                return FakeHTTPResponse(status=200, json_data={"embedding": [1.0, 0.0]})
+            if prompt == chunks[1]:
+                return FakeHTTPResponse(status=400, text_data="input exceeds context length")
+            if prompt == sub_chunks[0]:
+                return FakeHTTPResponse(status=200, json_data={"embedding": [0.0, 1.0]})
+            if prompt == sub_chunks[1]:
+                return FakeHTTPResponse(status=200, json_data={"embedding": [0.0, 1.0]})
+            if prompt == chunks[2]:
+                return FakeHTTPResponse(status=200, json_data={"embedding": [1.0, 0.0]})
+            raise AssertionError(f"Unexpected prompt: {prompt}")
+
+        session = FakeHTTPSession(responder)
+        with (
+            patch.object(mv, "EMBED_RETRY_MIN_CHUNK", 10),
+            patch.object(mv, "split_embedding_text", side_effect=fake_split),
+        ):
+            result = await mv.get_embedding(session, "full-document")
+
+        requested_prompts = [payload["prompt"] for _, payload, _ in session.calls]
+        self.assertEqual(requested_prompts, [chunks[0], chunks[1], sub_chunks[0], sub_chunks[1], chunks[2]])
+        expected_chunk2 = mv.average_embeddings([[0.0, 1.0], [0.0, 1.0]])
+        expected = mv.average_embeddings([[1.0, 0.0], expected_chunk2, [1.0, 0.0]])
+        self.assertEqual(result, expected)
+
+    async def test_get_embedding_failed_sub_chunk_returns_none(self):
+        chunks = ["A" * 30, "B" * 30, "C" * 30]
+        sub_chunks = ["B" * 15, "b" * 15]
+
+        def fake_split(text, chunk_size=mv.EMBED_CHUNK_SIZE, overlap=mv.EMBED_CHUNK_OVERLAP):
+            if text == "full-document":
+                return list(chunks)
+            if text == chunks[1]:
+                return list(sub_chunks)
+            return [text]
+
+        def responder(url, payload, timeout):
+            prompt = payload["prompt"]
+            if prompt == chunks[0]:
+                return FakeHTTPResponse(status=200, json_data={"embedding": [1.0, 0.0]})
+            if prompt == chunks[1]:
+                return FakeHTTPResponse(status=400, text_data="context length exceeded")
+            if prompt == sub_chunks[0]:
+                return FakeHTTPResponse(status=200, json_data={"embedding": [0.0, 1.0]})
+            if prompt == sub_chunks[1]:
+                return FakeHTTPResponse(status=500, text_data="ollama error")
+            raise AssertionError(f"Should not request remaining chunks after failure: {prompt}")
+
+        session = FakeHTTPSession(responder)
+        with (
+            patch.object(mv, "EMBED_RETRY_MIN_CHUNK", 10),
+            patch.object(mv, "split_embedding_text", side_effect=fake_split),
+        ):
+            result = await mv.get_embedding(session, "full-document")
+
+        self.assertIsNone(result)
+        requested_prompts = [payload["prompt"] for _, payload, _ in session.calls]
+        self.assertEqual(requested_prompts, [chunks[0], chunks[1], sub_chunks[0], sub_chunks[1]])
+
+    async def test_get_embedding_empty_or_invalid_http_200_returns_none(self):
+        chunks = ["chunk-one", "chunk-two"]
+        invalid_payloads = [
+            {"embedding": []},
+            {"embedding": None},
+            {"embedding": "not-a-list"},
+            {},
+            ["not-a-dict"],
+        ]
+
+        for bad_payload in invalid_payloads:
+            with self.subTest(bad_payload=bad_payload):
+                def responder(url, payload, timeout, bad=bad_payload):
+                    if payload["prompt"] == chunks[0]:
+                        return FakeHTTPResponse(status=200, json_data={"embedding": [1.0, 0.0]})
+                    return FakeHTTPResponse(status=200, json_data=bad)
+
+                session = FakeHTTPSession(responder)
+                with patch.object(mv, "split_embedding_text", return_value=list(chunks)):
+                    result = await mv.get_embedding(session, "two-chunk-doc")
+
+                self.assertIsNone(result)
+                self.assertEqual(len(session.calls), 2)
+
+    async def test_get_embedding_stops_recursion_when_chunk_cannot_shrink(self):
+        chunk = "X" * 30
+
+        def non_shrinking_split(text, chunk_size=mv.EMBED_CHUNK_SIZE, overlap=mv.EMBED_CHUNK_OVERLAP):
+            return [chunk]
+
+        session = FakeHTTPSession(FakeHTTPResponse(status=400, text_data="context length exceeded"))
+        with (
+            patch.object(mv, "EMBED_RETRY_MIN_CHUNK", 10),
+            patch.object(mv, "split_embedding_text", side_effect=non_shrinking_split),
+        ):
+            result = await mv.get_embedding(session, chunk)
+
+        self.assertIsNone(result)
+        self.assertEqual(len(session.calls), 1)
+
+    async def test_get_embedding_clamps_sub_overlap_for_small_chunks(self):
+        # Exercises real split_embedding_text with small EMBED_RETRY_MIN_CHUNK < default overlap (50)
+        chunk = " ".join(["word"] * 12)  # length 59
+
+        def responder(url, payload, timeout):
+            if len(payload["prompt"]) > 35:
+                return FakeHTTPResponse(status=400, text_data="context length exceeded")
+            return FakeHTTPResponse(status=200, json_data={"embedding": [0.6, 0.8]})
+
+        session = FakeHTTPSession(responder)
+        with (
+            patch.object(mv, "EMBED_CHUNK_SIZE", 100),
+            patch.object(mv, "EMBED_CHUNK_OVERLAP", 150),
+            patch.object(mv, "EMBED_RETRY_MIN_CHUNK", 20),
+        ):
+            result = await mv.get_embedding(session, chunk)
+
+        self.assertIsNotNone(result)
+        self.assertGreater(len(session.calls), 1)
+        for _, payload, _ in session.calls[1:]:
+            self.assertLess(len(payload["prompt"]), len(chunk))
+
+    async def test_process_row_retries_on_partial_chunk_or_empty_embedding(self):
+        chunks = ["chunk-1", "chunk-2"]
+        db_lock = asyncio.Lock()
+
+        scenarios = [
+            (
+                "empty_200_second_chunk",
+                lambda url, payload, timeout: (
+                    FakeHTTPResponse(status=200, json_data={"embedding": [1.0, 0.0]})
+                    if payload["prompt"] == chunks[0]
+                    else FakeHTTPResponse(status=200, json_data={"embedding": []})
+                ),
+            ),
+            (
+                "failed_sub_chunk_overflow",
+                lambda url, payload, timeout: (
+                    FakeHTTPResponse(status=200, json_data={"embedding": [1.0, 0.0]})
+                    if payload["prompt"] == chunks[0]
+                    else FakeHTTPResponse(status=400, text_data="context length exceeded")
+                ),
+            ),
+        ]
+
+        for name, responder in scenarios:
+            with self.subTest(scenario=name):
+                conn = FakeConnection(lambda q, p: None)
+                session = FakeHTTPSession(responder)
+                with (
+                    patch.object(mv, "EMBEDDING_MAX_ATTEMPTS", 5),
+                    patch.object(mv, "EMBED_RETRY_MIN_CHUNK", 100),
+                    patch.object(mv, "split_embedding_text", return_value=list(chunks)),
+                ):
+                    result = await mv.process_row(
+                        session,
+                        "memory_agent",
+                        {"id": 99, "document": "multi-chunk document", "embedding_attempts": 1},
+                        conn,
+                        db_lock,
+                    )
+
+                self.assertFalse(result)
+                self.assertEqual(conn.commit_count, 1)
+                self.assertEqual(conn.rollback_count, 0)
+                query, params = conn.executed[0]
+                self.assertIn("SET embedding_status = %s", query)
+                self.assertNotIn("embedding_status = 'done'", query)
+                self.assertEqual(params[0], "retry")
+                self.assertIsNotNone(params[2])
+                self.assertEqual(params[4], 99)
 
 if __name__ == "__main__":
     unittest.main()

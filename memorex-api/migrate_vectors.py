@@ -219,6 +219,45 @@ def average_embeddings(vectors: List[List[float]]) -> List[float]:
     return averaged
 
 
+async def _embed_chunk(session, chunk):
+    async with session.post(
+        f"{OLLAMA_HOST}/api/embeddings",
+        json={"model": DEFAULT_MODEL, "prompt": chunk},
+        timeout=REQUEST_TIMEOUT_SECONDS,
+    ) as response:
+        if response.status == 200:
+            data = await response.json()
+            vector = data.get("embedding") if isinstance(data, dict) else None
+            if not isinstance(vector, list) or not vector:
+                print("Ollama returned an empty or invalid embedding payload.")
+                return None
+            return vector
+
+        body = await response.text()
+        if "context length" in body.lower() and len(chunk) > EMBED_RETRY_MIN_CHUNK:
+            smaller_size = max(1, EMBED_RETRY_MIN_CHUNK, len(chunk) // 2)
+            if smaller_size >= len(chunk):
+                print(f"Ollama context length error: unable to shrink chunk of length {len(chunk)}.")
+                return None
+
+            sub_overlap = min(max(EMBED_CHUNK_OVERLAP // 2, 50), max(0, smaller_size // 2))
+            sub_chunks = split_embedding_text(chunk, smaller_size, sub_overlap)
+            if not sub_chunks or any(len(sub_chunk) >= len(chunk) for sub_chunk in sub_chunks):
+                print(f"Ollama context length error: unable to split chunk of length {len(chunk)} smaller.")
+                return None
+
+            nested_vectors = []
+            for sub_chunk in sub_chunks:
+                sub_vector = await _embed_chunk(session, sub_chunk)
+                if not sub_vector:
+                    return None
+                nested_vectors.append(sub_vector)
+            return average_embeddings(nested_vectors) or None
+
+        print(f"Ollama error {response.status}: {body}")
+        return None
+
+
 async def get_embedding(session, text):
     try:
         chunks = split_embedding_text(text)
@@ -227,36 +266,12 @@ async def get_embedding(session, text):
 
         vectors = []
         for chunk in chunks:
-            async with session.post(
-                f"{OLLAMA_HOST}/api/embeddings",
-                json={"model": DEFAULT_MODEL, "prompt": chunk},
-                timeout=REQUEST_TIMEOUT_SECONDS,
-            ) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    vector = data.get("embedding", [])
-                    if vector:
-                        vectors.append(vector)
-                    continue
-
-                body = await response.text()
-                if "context length" in body.lower() and len(chunk) > EMBED_RETRY_MIN_CHUNK:
-                    smaller_size = max(EMBED_RETRY_MIN_CHUNK, len(chunk) // 2)
-                    nested_vectors = []
-                    for sub_chunk in split_embedding_text(
-                        chunk,
-                        smaller_size,
-                        max(EMBED_CHUNK_OVERLAP // 2, 50),
-                    ):
-                        sub_vector = await get_embedding(session, sub_chunk)
-                        if sub_vector:
-                            nested_vectors.append(sub_vector)
-                    return average_embeddings(nested_vectors)
-
-                print(f"Ollama error {response.status}: {body}")
+            vector = await _embed_chunk(session, chunk)
+            if not vector:
                 return None
+            vectors.append(vector)
 
-        return average_embeddings(vectors)
+        return average_embeddings(vectors) or None
     except Exception as exc:
         print(f"Ollama connection error: {exc}")
         return None
