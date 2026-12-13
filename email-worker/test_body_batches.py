@@ -90,6 +90,9 @@ class FakeIMAPClient:
 
 
 class EmailWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(worker, "validate_imap_host", side_effect=lambda h, p: h))
+
     def test_uid_search_drops_wildcard_fallback_at_mailbox_end(self):
         self.assertEqual(worker.new_uids_after(100, [100]), [])
         self.assertEqual(worker.new_uids_after(100, [102, 101, 100]), [101, 102])
@@ -277,12 +280,12 @@ class EmailWorkerTests(unittest.TestCase):
                 ))
             saved_state = json.loads(state_path.read_text())
 
-        self.assertEqual([item["uid"] for item in pushed], [1, 3, 4])
+        self.assertEqual([item["uid"] for item in pushed], [1])
         self.assertEqual(
             [uids for _, uids, _ in fake_client.full_fetches],
-            [[1, 2, 3, 4], [1], [2, 3, 4], [2], [3, 4]],
+            [[1, 2, 3, 4], [1], [2]],
         )
-        self.assertEqual(saved_state["test"]["INBOX"], {"uid": 4, "uidvalidity": "1"})
+        self.assertEqual(saved_state["test"]["INBOX"], {"uid": 1, "uidvalidity": "1"})
 
 
 if __name__ == "__main__":

@@ -527,6 +527,7 @@ def process_account(account, settings):
             purged_message_ids = set()
             selected_folder = None
             body_cache = {}
+            batch_disabled = set()
 
             # Process quarantine headers first so a message that exists in both a
             # quarantine folder and a normal folder is not re-added to memory.
@@ -587,7 +588,7 @@ def process_account(account, settings):
                     selected_folder = folder_name
                     body_cache.clear()
 
-                if uid not in body_cache:
+                if uid not in body_cache and folder_name not in batch_disabled:
                     chunk_uids = []
                     planned_keys = set()
                     for upcoming in ordered_candidates[candidate_index:]:
@@ -616,11 +617,12 @@ def process_account(account, settings):
                             if isinstance(fetched_bodies, dict):
                                 body_cache.update(fetched_bodies)
                         except Exception as error:
+                            batch_disabled.add(folder_name)
                             logger.warning(
                                 "Batched body fetch failed for %s UIDs in %s; falling back to per-UID fetch: %s",
                                 len(chunk_uids),
                                 folder_name,
-                                error,
+                                type(error).__name__,
                             )
 
                 try:
@@ -711,8 +713,8 @@ def process_account(account, settings):
                         deferred_status(name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated)
                         return True
                 except Exception as error:
-                    logger.error("Error processing email UID %s in %s: %s", uid, folder_name, error)
-                    blocked_folders[folder_name] = f"UID {uid}: {error}"
+                    logger.error("Error processing email UID %s in %s: %s", uid, folder_name, type(error).__name__)
+                    blocked_folders[folder_name] = f"UID {uid}: {sanitize_worker_error(name, error)}"
                     blocked_from_uid[folder_name] = uid
 
     except Exception as error:

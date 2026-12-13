@@ -147,6 +147,7 @@ class DocsWorkerTests(unittest.TestCase):
             )
             status_path = Path(tmpdir) / "status" / "docs-worker.json"
 
+            (docs_dir / ".mounted").touch()  # An empty mount is protected from deletion.
             delete_calls = {"count": 0}
 
             def fake_delete(_path, _memory_id):

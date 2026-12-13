@@ -41,6 +41,16 @@ class _FakeResponse:
 
 
 class GitHubWorkerTests(unittest.TestCase):
+    def test_incomplete_scans_do_not_advance_repo(self):
+        blob = {"type": "blob", "path": "app.py", "sha": "new"}
+        for tree, content in [({"truncated": True, "tree": []}, None),
+                              ({"tree": [blob]}, None), ({"tree": [blob]}, {"content": "YQ=="})]:
+            state = {}
+            with patch.object(worker, "github_api_get", side_effect=[tree, content]), \
+                 patch.object(worker, "push_to_memory", return_value=None), patch.object(worker, "save_state"):
+                worker.index_repo_content(self._sample_repo(), state, {"content_limit": 1000}, "test")
+            self.assertNotIn("repo_meta_101", state)
+
     def _sample_repo(self):
         return {
             "id": 101,

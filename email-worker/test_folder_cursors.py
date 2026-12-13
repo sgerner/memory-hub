@@ -91,6 +91,9 @@ class FakeIMAPClient:
 
 
 class EmailWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(worker, "validate_imap_host", side_effect=lambda h, p: h))
+
     def test_uid_search_drops_wildcard_fallback_at_mailbox_end(self):
         self.assertEqual(worker.new_uids_after(100, [100]), [])
         self.assertEqual(worker.new_uids_after(100, [102, 101, 100]), [101, 102])
@@ -186,7 +189,7 @@ class EmailWorkerTests(unittest.TestCase):
         self.assertEqual([item["uid"] for item in pushed], [10])
         self.assertEqual(
             [(folder, uids) for folder, uids, _items in fake_client.full_fetches],
-            [("INBOX", [10]), ("INBOX", [11])],
+            [("INBOX", [10, 11, 12]), ("INBOX", [10]), ("INBOX", [11])],
         )
         self.assertEqual(saved_state["test"]["INBOX"], {"uid": 10, "uidvalidity": "1"})
         self.assertEqual(statuses[-1]["status"], "deferred")

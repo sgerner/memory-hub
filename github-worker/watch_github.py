@@ -171,6 +171,7 @@ def index_repo_content(repo, state, settings, token):
         return 0
 
     files_indexed = 0
+    scan_complete = not tree_data.get("truncated") and isinstance(tree_data.get("tree"), list)
     for item in tree_data.get('tree', []):
         if item['type'] != 'blob':
             continue
@@ -215,10 +216,17 @@ def index_repo_content(repo, state, settings, token):
                     state[file_state_key] = {"sha": sha, "memory_id": memory_id}
                     save_state(state)
                     files_indexed += 1
+                else:
+                    scan_complete = False
             except Exception as exc:
+                scan_complete = False
                 logger.error("Error decoding/pushing %s: %s", path, exc)
 
-    state[f"repo_meta_{repo_id}"] = last_pushed
+        else:
+            scan_complete = False
+
+    if scan_complete:
+        state[f"repo_meta_{repo_id}"] = last_pushed
     save_state(state)
     return files_indexed
 
