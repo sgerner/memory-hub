@@ -429,6 +429,8 @@ def process_account(account, settings):
                 )
 
             candidates = []
+            blocked_folders = {}
+            blocked_from_uid = {}
             for flags, delimiter, folder_name in folders:
                 if b'\\Noselect' in flags:
                     continue
@@ -491,13 +493,21 @@ def process_account(account, settings):
 
                 for uid in uids_to_process:
                     summary = header_map.get(uid)
-                    if summary is not None:
-                        candidates.append({
-                            "folder": folder_name,
-                            "kind": folder_kind,
-                            "uidvalidity": uidvalidity,
-                            "summary": summary,
-                        })
+                    if summary is None:
+                        logger.warning(
+                            "Missing header for UID %s in %s; halting folder cursor advancement",
+                            uid,
+                            folder_name,
+                        )
+                        blocked_folders[folder_name] = f"missing header for UID {uid}"
+                        blocked_from_uid[folder_name] = uid
+                        break
+                    candidates.append({
+                        "folder": folder_name,
+                        "kind": folder_kind,
+                        "uidvalidity": uidvalidity,
+                        "summary": summary,
+                    })
 
             quarantine_keys = {
                 message_dedupe_key(candidate["summary"])
@@ -520,6 +530,8 @@ def process_account(account, settings):
                 summary = candidate["summary"]
                 uid = summary["uid"]
                 uidvalidity = candidate["uidvalidity"]
+                if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
+                    continue
                 key = message_dedupe_key(summary)
 
                 if folder_kind == "quarantine":
@@ -651,6 +663,8 @@ def process_account(account, settings):
                         return True
                 except Exception as error:
                     logger.error("Error processing email UID %s in %s: %s", uid, folder_name, error)
+                    blocked_folders[folder_name] = f"UID {uid}: {error}"
+                    blocked_from_uid[folder_name] = uid
 
     except Exception as error:
         human_error = sanitize_worker_error(name, error)
@@ -671,6 +685,21 @@ def process_account(account, settings):
             "updated_at": utc_now(),
         })
         return False
+
+    if blocked_folders:
+        summary_text = "; ".join(
+            f"{folder} ({reason})" for folder, reason in blocked_folders.items()
+        )
+        deferred_status(
+            name,
+            started_at,
+            folders_seen,
+            messages_processed,
+            headers_fetched,
+            deduplicated,
+            f"Halted folder cursor advancement due to per-UID errors: {summary_text}",
+        )
+        return True
 
     save_status({
         "service": "email-worker",
