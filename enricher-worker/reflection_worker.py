@@ -22,12 +22,134 @@ if not NVIDIA_API_KEY:
 NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
 NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3-super-120b-a12b").strip()
 
-def get_memories(category, limit=50):
+MEMORY_PAGE_SIZE = 250
+MAX_MEMORY_PAGES = 100
+MIN_REFLECTION_GROUP_SIZE = 5
+REFLECTION_BATCH_SIZE = 20
+
+
+def get_memories(category, limit=MEMORY_PAGE_SIZE, max_pages=MAX_MEMORY_PAGES):
     headers = {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"}
-    resp = requests.get(f"{AGENTMEMORY_URL}/memories/{category}?limit={limit}&include_inactive=false", headers=headers, timeout=30)
-    if resp.status_code == 200:
-        return resp.json().get("memories", [])
-    return []
+    page_size = max(1, min(int(limit), MEMORY_PAGE_SIZE))
+    page_cap = max(0, int(max_pages))
+    memories = []
+    before_id = None
+
+    for _ in range(page_cap):
+        params = {"limit": page_size, "include_inactive": "false"}
+        if before_id is not None:
+            params["before_id"] = before_id
+        resp = requests.get(
+            f"{AGENTMEMORY_URL}/memories/{category}",
+            params=params,
+            headers=headers,
+            timeout=30,
+        )
+        if resp.status_code != 200:
+            break
+        page = resp.json().get("memories") or []
+        if not page:
+            break
+        memories.extend(page)
+        if len(page) < page_size:
+            break
+        raw_last_id = page[-1].get("id") if isinstance(page[-1], dict) else None
+        try:
+            next_before_id = int(raw_last_id)
+        except (TypeError, ValueError):
+            break
+        if before_id is not None and next_before_id >= before_id:
+            break
+        before_id = next_before_id
+
+    return memories
+
+
+def parse_related_to(value):
+    if value is None:
+        return set()
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return set()
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return set()
+        if not isinstance(parsed, list):
+            return set()
+    elif isinstance(value, (list, tuple, set)):
+        parsed = value
+    else:
+        return set()
+
+    ids = set()
+    for item in parsed:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, int):
+            ids.add(str(item))
+        elif isinstance(item, str):
+            normalized = item.strip()
+            if normalized:
+                ids.add(normalized)
+    return ids
+
+
+def synthesized_memory_ids(memories):
+    ids = set()
+    for memory in memories:
+        meta = memory.get("metadata") or {}
+        if (meta.get("lifecycle_status") or "active") != "active":
+            continue
+        if meta.get("source") != "reflection_worker":
+            continue
+        ids.update(parse_related_to(meta.get("related_to")))
+    return ids
+
+
+def unreflected_synthesized_memories(memories, synthesized_ids):
+    if not synthesized_ids:
+        return []
+    pending_backfill = []
+    for memory in memories:
+        memory_id = memory.get("id")
+        if memory_id is None or str(memory_id) not in synthesized_ids:
+            continue
+        meta = memory.get("metadata") or {}
+        if (meta.get("lifecycle_status") or "active") != "active":
+            continue
+        if meta.get("source") == "reflection_worker":
+            continue
+        if str(meta.get("reflected")).lower() in {"true", "1"}:
+            continue
+        pending_backfill.append(memory)
+    return pending_backfill
+
+
+def mark_memory_reflected(memory_id):
+    try:
+        resp = requests.post(
+            f"{AGENTMEMORY_URL}/update",
+            json={"id": memory_id, "category": "agent", "metadata": {"reflected": True}},
+            headers={"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"},
+            timeout=30,
+        )
+        if resp.status_code == 404:
+            logger.info("Skipping reflected update for missing memory %s (HTTP 404)", memory_id)
+            return False
+        resp.raise_for_status()
+        return True
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if status == 404:
+            logger.info("Skipping reflected update for missing memory %s (HTTP 404)", memory_id)
+            return False
+        logger.warning("Failed to mark memory %s as reflected (HTTP %s): %s", memory_id, status, exc)
+        return False
+    except requests.RequestException as exc:
+        logger.warning("Failed to mark memory %s as reflected: %s", memory_id, exc)
+        return False
 
 def store_reflection(content, related_to, project):
     headers = {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"}
@@ -66,7 +188,10 @@ async def synthesize_memories(memories):
         logger.error(f"Synthesis error: {e}")
     return None
 
-def reflection_groups(memories):
+def reflection_groups(memories, synthesized_ids=None):
+    already_synthesized = (
+        synthesized_memory_ids(memories) if synthesized_ids is None else synthesized_ids
+    )
     groups = {}
     for memory in memories:
         meta = memory.get("metadata") or {}
@@ -76,6 +201,9 @@ def reflection_groups(memories):
             continue
         if str(meta.get("reflected")).lower() in {"true", "1"}:
             continue
+        memory_id = memory.get("id")
+        if memory_id is not None and str(memory_id) in already_synthesized:
+            continue
         project = meta.get("project") or meta.get("repo") or meta.get("repository")
         # Never mix unrelated projects or send unscoped personal notes for synthesis.
         if project and str(project).strip():
@@ -84,20 +212,21 @@ def reflection_groups(memories):
 
 
 async def reflection_pass():
-    memories = get_memories("agent", limit=20)
-    for project, group in reflection_groups(memories).items():
-        if len(group) < 5:
-            continue
-        summary = await synthesize_memories(group)
-        if summary:
-            store_reflection(summary, [str(m["id"]) for m in group], project)
-            for memory in group:
-                requests.post(
-                    f"{AGENTMEMORY_URL}/update",
-                    json={"id": memory["id"], "category": "agent", "metadata": {"reflected": True}},
-                    headers={"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"},
-                    timeout=30,
-                ).raise_for_status()
+    memories = get_memories("agent")
+    synthesized_ids = synthesized_memory_ids(memories)
+    for memory in unreflected_synthesized_memories(memories, synthesized_ids):
+        mark_memory_reflected(memory["id"])
+
+    for project, group in reflection_groups(memories, synthesized_ids=synthesized_ids).items():
+        for start in range(0, len(group), REFLECTION_BATCH_SIZE):
+            batch = group[start : start + REFLECTION_BATCH_SIZE]
+            if len(batch) < MIN_REFLECTION_GROUP_SIZE:
+                continue
+            summary = await synthesize_memories(batch)
+            if summary:
+                store_reflection(summary, [str(m["id"]) for m in batch], project)
+                for memory in batch:
+                    mark_memory_reflected(memory["id"])
 
 
 async def worker_loop():
