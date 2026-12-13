@@ -260,12 +260,13 @@ class SupersedeTests(unittest.TestCase):
         self.assertEqual(db.committed_tables["memory_agent"][7]["archive_reason"], "outdated")
         self.assertEqual(db.committed_tables["memory_agent"][100]["document"], "new corrected fact")
         self.assertEqual(db.committed_tables["memory_agent"][100]["supersedes_id"], "7")
+        self.assertEqual(db.committed_tables["memory_agent"][7]["superseded_by_id"], "100")
 
         # Write transaction ran UPDATE and INSERT in one connection after DDL prep.
         self.assertEqual(len(db.connections), 2)
         write_conn = db.connections[1]
         sql_ops = [stmt.split()[0] for stmt, _ in write_conn.statements]
-        self.assertEqual(sql_ops, ["SELECT", "UPDATE", "INSERT"])
+        self.assertEqual(sql_ops, ["SELECT", "UPDATE", "INSERT", "UPDATE"])
         self.assertEqual(write_conn.rollback_count, 0)
         invalidate.assert_called_once()
 

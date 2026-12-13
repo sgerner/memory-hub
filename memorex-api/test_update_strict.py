@@ -61,7 +61,7 @@ class StrictUpdateTests(unittest.TestCase):
             with self.assertRaises(api.HTTPException) as ctx:
                 api.update(
                     api.MemoryUpdate(
-                        id="non-existent-id",
+                        id="456",
                         category="obsidian",
                         content="Updated content",
                         metadata={"title": "Missing"},
@@ -73,7 +73,7 @@ class StrictUpdateTests(unittest.TestCase):
         self.assertEqual(ctx.exception.detail, "Memory not found")
         conn.commit.assert_not_called()
         invalidate_cache.assert_not_called()
-        cursor.execute.assert_called_once()
+        self.assertIn("UPDATE ", cursor.execute.call_args.args[0])
 
     def test_update_existing_id_commits_and_returns_success(self):
         conn, cursor = self._mock_db(rowcount=1)
@@ -85,7 +85,7 @@ class StrictUpdateTests(unittest.TestCase):
             db.return_value.__enter__.return_value = conn
             result = api.update(
                 api.MemoryUpdate(
-                    id="existing-id",
+                    id="123",
                     category="documents",
                     content="Updated content",
                     metadata={"title": "Doc"},
@@ -96,7 +96,7 @@ class StrictUpdateTests(unittest.TestCase):
         self.assertEqual(result, {"success": True, "embedding_queued": True})
         conn.commit.assert_called_once()
         invalidate_cache.assert_called_once()
-        cursor.execute.assert_called_once()
+        self.assertIn("UPDATE ", cursor.execute.call_args.args[0])
 
     def test_update_and_cascade_update_share_strict_handler(self):
         routes = {

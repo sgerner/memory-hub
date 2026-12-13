@@ -154,7 +154,7 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertIn("embedding_status = %s", query)
         self.assertIn("updated deployment runbook", values)
         self.assertIn("pending", values)
-        self.assertEqual(values[-1], "42")
+        self.assertEqual(values[-1], 42)
         self.assertEqual(result, {"success": True, "embedding_queued": True})
         invalidate.assert_called_once()
 

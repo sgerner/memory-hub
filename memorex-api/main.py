@@ -1888,10 +1888,13 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
         table_name = table_for(data.category)
         memory_id = parse_memory_id(data.id)
         with get_db_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT to_regclass(%s)", (table_name,))
-                if not cur.fetchone()['to_regclass']:
-                    raise HTTPException(status_code=404, detail="Memory not found")
+            with schema_cache_lock:
+                known_table = table_name in schema_cache
+            if not known_table:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT to_regclass(%s)", (table_name,))
+                    if not cur.fetchone()['to_regclass']:
+                        raise HTTPException(status_code=404, detail="Memory not found")
 
             metadata = dict(data.metadata or {})
             if data.related_to:
@@ -1988,6 +1991,9 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             else {"lifecycle_status": "archived"}
         )
 
+        metadata.update(supersedes_category=data.previous_category, supersedes_id=str(previous_id))
+        previous_metadata.update(superseded_by_category=data.category, superseded_by_id="")
+
         # Ensure schema columns before the write transaction because _ensure_table commits.
         with get_db_connection() as ddl_conn:
             with ddl_conn.cursor() as cur:
@@ -2062,6 +2068,10 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
                     vals,
                 )
                 mem_id = cur.fetchone()['id']
+                cur.execute(
+                    f"UPDATE {prev_table_name} SET superseded_by_id = %s WHERE id = %s",
+                    (str(mem_id), previous_id),
+                )
             conn.commit()
 
         invalidate_search_cache()

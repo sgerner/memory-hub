@@ -65,6 +65,7 @@ MANAGED_METADATA = {
     "created_by",
     "modified_by",
     "supersedes_id",
+    "supersedes_category", "superseded_by_category", "superseded_by_id",
     "archive_reason",
     "forget_reason",
     "restore_reason",
@@ -378,6 +379,8 @@ class Backend:
 
     @staticmethod
     def _response(response: httpx.Response) -> dict[str, Any]:
+        if response.status_code == 404:
+            raise HTTPException(status_code=404, detail="Memory not found")
         if 400 <= response.status_code < 500:
             detail: Any = f"Memory backend validation error ({response.status_code})"
             try:
@@ -895,6 +898,7 @@ async def memory_restore(
 ) -> dict[str, Any]:
     """Restore an archived or forgotten memory back to active recall while retaining its audit history."""
     require_category(category)
+    require_memory_id(memory_id)
     return await service.restore(
         category, memory_id, LifecycleReason(reason=reason, source_agent=source_agent)
     )
@@ -1020,6 +1024,7 @@ async def restore_memory(
     category: str, memory_id: str, request: LifecycleReason
 ) -> dict[str, Any]:
     require_category(category)
+    require_memory_id(memory_id)
     return await service.restore(category, memory_id, request)
 
 
