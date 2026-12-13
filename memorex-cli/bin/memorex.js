@@ -12,6 +12,7 @@ function fail(message) {
 function usage() {
   console.log(`Usage:
   memorex health
+  memorex ready
   memorex overview [--limit <number>]
   memorex queue
   memorex recall <query> [--category <name>] [--limit <number>] [--inactive] [--recency-decay <number>] [--filter key:op:value]
@@ -151,6 +152,9 @@ async function main() {
 
   let result;
   switch (command) {
+    case "ready":
+      result = await request("/ready", "GET", undefined, config);
+      break;
     case "health":
       result = await request("/health", "GET", undefined, config);
       break;
