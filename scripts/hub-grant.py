@@ -12,7 +12,7 @@ import tempfile
 import time
 
 PROFILES = {
-    "reader": "knowledge.search knowledge.read knowledge.open",
+    "reader": "focus.context focus.rate focus.metrics focus.preferences knowledge.search knowledge.read knowledge.open",
     "collaborator": "work.brief work.list work.get work.history work.create work.update files.read files.list files.create files.replace files.append",
     "monitor": "operations.ready operations.queue operations.usage operations.feedback",
 }

@@ -108,3 +108,16 @@ python3 scripts/backup-personal-state.py restore "$snapshot" "$snapshot-check"
 ```
 
 If mailbox actions are active add --mail-journal /path/to/journal-volume to backup. The isolated target contains activity.sqlite, optional work.sqlite, files/ and optional mail/actions.sqlite. Each database uses its own SQLite online snapshot. The workspace is locked during file copying. Stop writers first if you require a single point in time across services. Restore only to a new directory, inspect it and stop services before switching state. Keep the existing journal safe and reconcile pending actions before resuming mail. Credentials, grants, original sources and the main database require separate recovery. Snapshots contain private data. Use encrypted off-host storage. Checksums detect corruption and do not authenticate a maliciously replaced snapshot.
+
+### Adaptive recall
+
+Use `echo '{"query":"invoice migration","session":"thread-123"}' | hub-personal focus context`.
+At depths 0 through 4 the result caps are 0, 1, 3, 6 and 10 snippets. Default depth 2
+uses at most 1200 UTF-8 bytes of snippet JSON, excluding envelope overhead. This is
+a byte bound, not a tokenizer. Only matching terms qualify. Reusing a session
+suppresses identical snippets for 24 hours. Use knowledge search for semantic
+matches without term overlap. Rate a response with focus rate and its id and rating
+(helpful, missed, irrelevant, stale). The last rating on the same normalized terms
+adjusts depth by one for misses or noise. Focus metrics covers 90 days per client.
+Focus preferences accepts depth and budget (0–8000). Existing grants need the
+focus.context, focus.rate, focus.preferences and focus.metrics actions explicitly.
