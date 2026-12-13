@@ -242,109 +242,211 @@ def read_safe_text_file(base_dir, file_path):
         return handle.read()
 
 
+def is_path_under_root(path, root):
+    norm_root = os.path.normpath(root)
+    norm_path = os.path.normpath(path)
+    try:
+        return os.path.commonpath([norm_root, norm_path]) == norm_root
+    except ValueError:
+        return False
+
+
 def scan_directory(settings):
-    vault_root = resolve_configured_root(OBSIDIAN_DIR, settings["vault_path"])
     logger.info("Scanning Obsidian vault...")
+    cycle_started_at = utc_now()
+    for mount in filter(None, os.environ.get("OBSIDIAN_REQUIRED_MOUNTS", "").split(os.pathsep)):
+        if not os.path.ismount(mount):
+            logger.warning("Required Obsidian mount %s unavailable, skipping scan", mount)
+            finished_at = utc_now()
+            save_status(
+                {
+                    "service": "obsidian-worker",
+                    "status": "waiting",
+                    "last_cycle_started_at": cycle_started_at,
+                    "last_cycle_finished_at": finished_at,
+                    "last_error": f"Required mount unavailable: {mount}",
+                    "source": OBSIDIAN_DIR,
+                    "updated_at": finished_at,
+                }
+            )
+            return
+
+    vault_root = resolve_configured_root(OBSIDIAN_DIR, settings["vault_path"])
     if vault_root is None:
+        finished_at = utc_now()
         save_status(
             {
                 "service": "obsidian-worker",
                 "status": "waiting",
-                "last_cycle_started_at": utc_now(),
-                "last_cycle_finished_at": utc_now(),
+                "last_cycle_started_at": cycle_started_at,
+                "last_cycle_finished_at": finished_at,
                 "last_error": f"Invalid vault path: {settings['vault_path']}",
                 "source": OBSIDIAN_DIR,
-                "updated_at": utc_now(),
+                "updated_at": finished_at,
             }
         )
         return
     state = load_state()
     updated_count = 0
     current_files = set()
+    protected_roots = {}
+
+    def skipped_roots_details():
+        return [
+            {"path": root, "reason": reason}
+            for root, reason in protected_roots.items()
+        ]
+
     if not os.path.exists(vault_root):
         logger.warning("Directory %s does not exist. Waiting...", vault_root)
+        finished_at = utc_now()
         save_status(
             {
                 "service": "obsidian-worker",
                 "status": "waiting",
-                "last_cycle_started_at": utc_now(),
-                "last_cycle_finished_at": utc_now(),
+                "last_cycle_started_at": cycle_started_at,
+                "last_cycle_finished_at": finished_at,
                 "last_error": f"Missing vault path: {vault_root}",
                 "source": vault_root,
-                "updated_at": utc_now(),
+                "updated_at": finished_at,
             }
         )
         return
 
-    for root, dirs, files in os.walk(vault_root, followlinks=False):
-        if any(part.startswith(".") for part in root.split(os.sep)):
-            dirs[:] = []
-            continue
-        if os.path.islink(root) or not is_within_root(OBSIDIAN_DIR, root):
-            logger.warning("Skipping symlinked or out-of-root directory %s", root)
-            dirs[:] = []
-            continue
-        safe_dirs = []
-        for dirname in dirs:
-            dir_path = os.path.join(root, dirname)
-            if os.path.islink(dir_path) or not is_within_root(OBSIDIAN_DIR, dir_path):
-                logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)
+    try:
+        entries = os.listdir(vault_root)
+    except OSError as exc:
+        logger.warning("Vault directory %s is unreadable (%s). Waiting...", vault_root, exc)
+        finished_at = utc_now()
+        save_status(
+            {
+                "service": "obsidian-worker",
+                "status": "waiting",
+                "last_cycle_started_at": cycle_started_at,
+                "last_cycle_finished_at": finished_at,
+                "last_error": f"Unreadable vault path: {vault_root} ({exc})",
+                "source": vault_root,
+                "updated_at": finished_at,
+            }
+        )
+        return
+
+    if not entries and any(is_path_under_root(tracked_path, vault_root) for tracked_path in state):
+        logger.warning("Vault directory %s is empty while tracked notes exist. Waiting...", vault_root)
+        finished_at = utc_now()
+        save_status(
+            {
+                "service": "obsidian-worker",
+                "status": "waiting",
+                "last_cycle_started_at": cycle_started_at,
+                "last_cycle_finished_at": finished_at,
+                "last_error": f"Empty vault path while tracked notes exist: {vault_root}",
+                "source": vault_root,
+                "updated_at": finished_at,
+            }
+        )
+        return
+
+    def handle_walk_error(exc):
+        failed_path = exc.filename or vault_root
+        logger.warning(
+            "Error walking Obsidian vault path %s (%s). Protecting tracked notes under this path.",
+            failed_path,
+            exc,
+        )
+        protected_roots[failed_path] = "walk_error"
+
+    try:
+        for root, dirs, files in os.walk(vault_root, followlinks=False, onerror=handle_walk_error):
+            if any(part.startswith(".") for part in root.split(os.sep)):
+                dirs[:] = []
                 continue
-            safe_dirs.append(dirname)
-        dirs[:] = safe_dirs
-        for filename in files:
-            if not filename.endswith(".md"):
+            if os.path.islink(root) or not is_within_root(OBSIDIAN_DIR, root):
+                logger.warning("Skipping symlinked or out-of-root directory %s", root)
+                dirs[:] = []
                 continue
-            file_path = os.path.join(root, filename)
-            if os.path.islink(file_path) or not is_safe_regular_file(OBSIDIAN_DIR, file_path):
-                logger.warning("Skipping symlinked or out-of-root file %s", file_path)
-                continue
-            current_files.add(file_path)
-            try:
-                mtime = os.lstat(file_path).st_mtime
-                previous = state.get(file_path)
-                if previous is not None and state_mtime(previous) >= mtime:
+            safe_dirs = []
+            for dirname in dirs:
+                dir_path = os.path.join(root, dirname)
+                if os.path.islink(dir_path) or not is_within_root(OBSIDIAN_DIR, dir_path):
+                    logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)
                     continue
-                content = read_safe_text_file(OBSIDIAN_DIR, file_path)
-                if content is None:
+                safe_dirs.append(dirname)
+            dirs[:] = safe_dirs
+            for filename in files:
+                if not filename.endswith(".md"):
                     continue
-                memory_id = push_to_memory(
-                    file_path,
-                    content,
-                    mtime,
-                    settings["content_limit"],
-                    state_id(previous),
-                )
-                if memory_id:
-                    state[file_path] = {"mtime": mtime, "id": memory_id}
-                    updated_count += 1
-                    save_state(state)
-                else:
-                    save_state(state)
-                    logger.warning("Memory backend is busy; deferring remaining notes until the next scan.")
-                    return
-            except Exception as exc:
-                logger.error("Error processing %s: %s", file_path, exc)
+                file_path = os.path.join(root, filename)
+                if os.path.islink(file_path) or not is_safe_regular_file(OBSIDIAN_DIR, file_path):
+                    logger.warning("Skipping symlinked or out-of-root file %s", file_path)
+                    continue
+                current_files.add(file_path)
+                try:
+                    mtime = os.lstat(file_path).st_mtime
+                    previous = state.get(file_path)
+                    if previous is not None and state_mtime(previous) >= mtime:
+                        continue
+                    content = read_safe_text_file(OBSIDIAN_DIR, file_path)
+                    if content is None:
+                        continue
+                    memory_id = push_to_memory(
+                        file_path,
+                        content,
+                        mtime,
+                        settings["content_limit"],
+                        state_id(previous),
+                    )
+                    if memory_id:
+                        state[file_path] = {"mtime": mtime, "id": memory_id}
+                        updated_count += 1
+                        save_state(state)
+                    else:
+                        save_state(state)
+                        logger.warning("Memory backend is busy; deferring remaining notes until the next scan.")
+                        return
+                except Exception as exc:
+                    logger.error("Error processing %s: %s", file_path, exc)
+    except OSError as exc:
+        logger.warning(
+            "Error walking Obsidian vault %s (%s). Protecting tracked notes under this root.",
+            vault_root,
+            exc,
+        )
+        protected_roots[vault_root] = "walk_error"
 
     deleted_count = 0
-    for missing_file in set(state) - current_files:
+    protected_count = 0
+    missing = set(state) - current_files
+    if len(missing) > 20 and len(missing) > len(state) * 0.1:
+        logger.warning("Protecting %d notes after unusually large disappearance", len(missing))
+        protected_count = len(missing)
+        missing.clear()
+    for missing_file in missing:
+        if any(is_path_under_root(missing_file, root) for root in protected_roots):
+            protected_count += 1
+            continue
         if delete_from_memory(missing_file, state_id(state[missing_file])):
             del state[missing_file]
             deleted_count += 1
             save_state(state)
     save_state(state)
     logger.info("Scan complete. %s notes updated. %s deleted.", updated_count, deleted_count)
+    finished_at = utc_now()
     save_status(
         {
             "service": "obsidian-worker",
             "status": "idle",
-            "last_cycle_started_at": utc_now(),
-            "last_cycle_finished_at": utc_now(),
-            "last_success_at": utc_now(),
+            "last_cycle_started_at": cycle_started_at,
+            "last_cycle_finished_at": finished_at,
+            "last_success_at": finished_at,
             "items_processed": updated_count,
             "items_deleted": deleted_count,
             "source": vault_root,
-            "updated_at": utc_now(),
+            "details": {
+                "skipped_roots": skipped_roots_details(),
+                "protected_files": protected_count,
+            },
+            "updated_at": finished_at,
         }
     )
 
