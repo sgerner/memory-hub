@@ -490,3 +490,13 @@ def test_project_filter_is_bound_before_both_candidate_limits():
     keys = [main.search_cache_key(main.MultiSearchQuery(query="same", project=name), ["code"], 3)
             for name in (None, "demo", "other")]
     assert len(set(keys)) == 3
+
+
+def test_expiry_is_reversible_and_applies_only_to_ephemeral():
+    cols = {"retention", "created_at"}
+    with patch.object(main, "EPHEMERAL_RECALL_DAYS", 3):
+        sql, args = main.build_metadata_where(None, None, cols, include_inactive=False)
+        assert "IS DISTINCT FROM 'ephemeral'" in sql and args == [259200]
+        assert main.build_metadata_where(None, None, cols, include_inactive=True) == ("", [])
+    with patch.object(main, "EPHEMERAL_RECALL_DAYS", 0):
+        assert main.build_metadata_where(None, None, cols, include_inactive=False) == ("", [])
