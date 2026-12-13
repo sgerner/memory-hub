@@ -65,8 +65,8 @@ Restore rules:
 Validation:
 - Run `docker compose config` or `make up` and make sure the stack resolves cleanly.
 - Verify `GET /health` on the backend at port 3111.
-- Verify `GET /health` on the gateway at port 3112.
-- Verify `GET /queue-status` through the gateway with the gateway token.
+- Verify authenticated `GET /ready` on the gateway at port 3112. Use `GET /health` for liveness.
+- Verify `GET /v1/queue-status` through the gateway with the gateway token.
 - Verify worker status snapshots in MEMORY_DATA_DIR/status.
 - Verify the dashboard build with `npm run check` in dashboard/.
 - Confirm that no live secrets were committed.

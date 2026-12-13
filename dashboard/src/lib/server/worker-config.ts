@@ -20,6 +20,22 @@ export type EmailAccount = {
 	folder?: string | null;
 };
 
+export type PublicEmailAccount = Omit<EmailAccount, 'password'> & {
+	hasPassword: boolean;
+};
+
+export function redactEmailAccount(account: EmailAccount): PublicEmailAccount {
+	return {
+		name: account.name,
+		host: account.host,
+		port: account.port ?? null,
+		ssl: account.ssl ?? null,
+		user: account.user,
+		folder: account.folder ?? null,
+		hasPassword: Boolean(account.password)
+	};
+}
+
 export type DocumentSettings = {
 	sleep_interval: number;
 	content_limit: number;
@@ -38,6 +54,11 @@ const obsidianSettingsPath = join(settingsDir, 'obsidian.json');
 
 export async function loadEmailAccounts(): Promise<EmailAccount[]> {
 	return loadNamedJson<EmailAccount[]>(emailWorkerDir, 'accounts.json', []);
+}
+
+export async function loadPublicEmailAccounts(): Promise<PublicEmailAccount[]> {
+	const accounts = await loadEmailAccounts();
+	return accounts.map(redactEmailAccount);
 }
 
 export async function saveEmailAccounts(accounts: EmailAccount[]): Promise<void> {

@@ -199,6 +199,7 @@ class SearchPipelineTests(unittest.TestCase):
             filters=None,
             recency_decay=None,
             include_inactive=True,
+            project=None,
         ):
             seen["include_inactive"] = include_inactive
             return [{"id": 42, "category": category, "distance": 0.1, "lexical_rank": 0.0, "score": 0.9}]
@@ -462,3 +463,40 @@ class SearchMultiPartialCacheTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_ready_probes_embedding_even_with_warm_cache():
+    with mock.patch.object(main, "get_db_connection"), mock.patch.object(main, "get_embedding") as embed:
+        embed.return_value = [0.1] * main.EMBEDDING_DIMS
+        assert main.readiness("test") == {"status": "ready"}
+        embed.return_value = []
+        with unittest.TestCase().assertRaises(main.HTTPException) as error:
+            main.readiness("test")
+        assert error.exception.status_code == 503
+
+
+def test_project_filter_is_bound_before_both_candidate_limits():
+    cur = FakeCursor([[], []])
+    with patch.object(main, "table_search_metadata", return_value=({"project", "repo"}, True)):
+        main.search_category(cur, "agent", "recipe", "[0]", 3, None, project="Demo")
+    queries = [(sql, params) for sql, params in cur.executed if "ORDER BY" in sql]
+    assert len(queries) == 2
+    for sql, params in queries:
+        assert sql.index("regexp_replace") < sql.index("ORDER BY")
+        assert "Demo" in params and "Demo" not in sql
+    assert main.build_metadata_where(None, None, set(), project="demo") == ("WHERE FALSE", [])
+    sql, args = main.build_metadata_where(None, None, {"repo"}, project="owner/demo")
+    assert "regexp_replace" not in sql and args == ["owner/demo"]
+    keys = [main.search_cache_key(main.MultiSearchQuery(query="same", project=name), ["code"], 3)
+            for name in (None, "demo", "other")]
+    assert len(set(keys)) == 3
+
+
+def test_expiry_is_reversible_and_applies_only_to_ephemeral():
+    cols = {"retention", "created_at"}
+    with patch.object(main, "EPHEMERAL_RECALL_DAYS", 3):
+        sql, args = main.build_metadata_where(None, None, cols, include_inactive=False)
+        assert "IS DISTINCT FROM 'ephemeral'" in sql and args == [259200]
+        assert main.build_metadata_where(None, None, cols, include_inactive=True) == ("", [])
+    with patch.object(main, "EPHEMERAL_RECALL_DAYS", 0):
+        assert main.build_metadata_where(None, None, cols, include_inactive=False) == ("", [])
