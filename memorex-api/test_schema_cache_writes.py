@@ -122,6 +122,7 @@ class SchemaCacheWriteTests(unittest.TestCase):
         self.assertTrue(result["success"])
         executed_sqls = [call.args[0] for call in cursor.execute.call_args_list]
         self.assertTrue(any("CREATE TABLE IF NOT EXISTS memory_agent" in sql for sql in executed_sqls))
+        self.assertEqual(executed_sqls[0], "SET LOCAL lock_timeout = '1s'")
         self.assertTrue(any("ALTER TABLE memory_agent ADD COLUMN IF NOT EXISTS priority TEXT" in sql for sql in executed_sqls))
         self.assertEqual(conn.commit.call_count, 2)  # slow-path DDL commit + INSERT commit
 
