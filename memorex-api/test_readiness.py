@@ -1,8 +1,6 @@
-import asyncio
 import importlib.util
 import os
 import sys
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -22,23 +20,9 @@ spec.loader.exec_module(api)
 
 
 class FakeCursor:
-    def __init__(self, *, extensions=None, existing_tables=None, indexes_by_table=None, fail_on_select1=None):
-        self.extensions = extensions if extensions is not None else ["vector", "pg_prewarm"]
-        self.existing_tables = set(existing_tables if existing_tables is not None else ["memory_agent"])
-        self.indexes_by_table = (
-            indexes_by_table
-            if indexes_by_table is not None
-            else {
-                "memory_agent": [
-                    {
-                        "index_name": "memory_agent_embedding_halfvec_hnsw_idx",
-                        "indisvalid": True,
-                        "indisready": True,
-                    }
-                ]
-            }
-        )
-        self.fail_on_select1 = fail_on_select1
+    def __init__(self, *, has_vector=True, fail_on_query=None):
+        self.has_vector = has_vector
+        self.fail_on_query = fail_on_query
         self._result = None
         self.executed = []
 
@@ -50,38 +34,21 @@ class FakeCursor:
 
     def execute(self, query, params=None):
         self.executed.append((query, params))
-        normalized = " ".join(query.split())
-        if normalized.startswith("SET LOCAL statement_timeout"):
-            self._result = None
-        elif normalized == "SELECT 1 AS ok":
-            if self.fail_on_select1 is not None:
-                raise self.fail_on_select1
-            self._result = {"ok": 1}
-        elif "FROM pg_extension" in normalized:
-            requested = set(params[0]) if params else set()
-            self._result = [{"extname": ext} for ext in self.extensions if ext in requested]
-        elif "SELECT to_regclass" in normalized:
-            table_ref = params[0] if params else ""
-            table_name = table_ref.removeprefix("public.")
-            self._result = {"table_ref": table_name if table_name in self.existing_tables else None}
-        elif "FROM pg_index" in normalized:
-            table_name = params[0] if params else ""
-            self._result = list(self.indexes_by_table.get(table_name, []))
+        if self.fail_on_query is not None:
+            raise self.fail_on_query
+        if "FROM pg_extension" in query:
+            self._result = {"?column?": 1} if self.has_vector else None
         else:
-            raise AssertionError(f"Unexpected query: {normalized}")
+            raise AssertionError(f"Unexpected query: {query}")
 
     def fetchone(self):
         return self._result
 
-    def fetchall(self):
-        return self._result if isinstance(self._result, list) else []
-
 
 class FakeConnection:
-    def __init__(self, cursor_factory, *, closed=0, close_on_error=False):
+    def __init__(self, cursor_factory, *, closed=0):
         self._cursor_factory = cursor_factory
         self.closed = closed
-        self.close_on_error = close_on_error
         self.autocommit = False
         self.committed = 0
         self.rolled_back = 0
@@ -120,6 +87,7 @@ class FakePool:
 class ReadinessAndPoolTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(api.app)
+        self.auth_headers = {"Authorization": f"Bearer {api.AUTH_TOKEN}"}
 
     def test_health_stays_200_when_database_pool_is_unavailable(self):
         with patch.object(api, "db_pool", None):
@@ -127,120 +95,74 @@ class ReadinessAndPoolTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "healthy"})
 
-    def test_ready_returns_200_when_all_checks_pass(self):
-        conn = FakeConnection(lambda: FakeCursor())
-        pool = FakePool([conn])
-        with patch.object(api, "db_pool", pool):
-            response = self.client.get("/ready")
+    def test_ready_requires_authentication(self):
+        response = self.client.get("/ready")
+        self.assertIn(response.status_code, (401, 403))
 
-        self.assertEqual(response.status_code, 200)
-        body = response.json()
-        self.assertEqual(body["status"], "ready")
-        self.assertTrue(body["checks"]["database"]["ok"])
-        self.assertTrue(body["checks"]["extensions"]["ok"])
-        self.assertEqual(body["checks"]["extensions"]["installed"], ["pg_prewarm", "vector"])
-        self.assertTrue(body["checks"]["indexes"]["ok"])
-        self.assertEqual(body["checks"]["indexes"]["checked_tables"], ["memory_agent"])
-        self.assertNotIn("authenticated", body)
-
-    def test_ready_with_valid_and_invalid_authorization_header(self):
-        conn = FakeConnection(lambda: FakeCursor())
-        pool = FakePool([conn])
-        with patch.object(api, "db_pool", pool):
-            ok_response = self.client.get("/ready", headers={"Authorization": f"Bearer {api.AUTH_TOKEN}"})
-            bad_response = self.client.get("/ready", headers={"Authorization": "Bearer wrong-token"})
-
-        self.assertEqual(ok_response.status_code, 200)
-        self.assertTrue(ok_response.json().get("authenticated"))
+        bad_response = self.client.get("/ready", headers={"Authorization": "Bearer wrong-token"})
         self.assertEqual(bad_response.status_code, 403)
 
-    def test_ready_returns_503_when_db_pool_is_none(self):
-        with patch.object(api, "db_pool", None):
-            response = self.client.get("/ready")
+    def test_ready_returns_200_when_vector_and_embedding_probe_succeed(self):
+        conn = FakeConnection(lambda: FakeCursor(has_vector=True))
+        pool = FakePool([conn])
+        with (
+            patch.object(api, "db_pool", pool),
+            patch.object(api, "get_embedding", return_value=[0.1] * api.EMBEDDING_DIMS) as embed,
+        ):
+            response = self.client.get("/ready", headers=self.auth_headers)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ready"})
+        embed.assert_called_once_with("readiness")
+
+    def test_ready_returns_503_when_embedding_probe_fails(self):
+        conn = FakeConnection(lambda: FakeCursor(has_vector=True))
+        pool = FakePool([conn])
+        with (
+            patch.object(api, "db_pool", pool),
+            patch.object(api, "get_embedding", return_value=[]),
+        ):
+            response = self.client.get("/ready", headers=self.auth_headers)
 
         self.assertEqual(response.status_code, 503)
-        body = response.json()
-        self.assertEqual(body["status"], "not_ready")
-        self.assertFalse(body["checks"]["database"]["ok"])
-        self.assertIn("not initialized", body["checks"]["database"]["error"])
+        self.assertEqual(response.json()["detail"], "Memory search unavailable")
+
+    def test_ready_returns_503_when_vector_extension_is_missing(self):
+        conn = FakeConnection(lambda: FakeCursor(has_vector=False))
+        pool = FakePool([conn])
+        with patch.object(api, "db_pool", pool):
+            response = self.client.get("/ready", headers=self.auth_headers)
+
+        self.assertEqual(response.status_code, 503)
 
     def test_ready_returns_503_when_postgres_is_down_without_leaking_secrets(self):
         error = psycopg2.OperationalError(
             "could not connect to server: password=super-secret-db-password token=super-secret-backend-token"
         )
-        conn = FakeConnection(lambda: FakeCursor(fail_on_select1=error))
+        conn = FakeConnection(lambda: FakeCursor(fail_on_query=error))
         pool = FakePool([conn])
         with patch.object(api, "db_pool", pool):
-            response = self.client.get("/ready")
+            response = self.client.get("/ready", headers=self.auth_headers)
 
         self.assertEqual(response.status_code, 503)
-        body = response.json()
-        self.assertEqual(body["status"], "not_ready")
-        self.assertFalse(body["checks"]["database"]["ok"])
-        self.assertIn("error", body["checks"]["database"])
         self.assertNotIn("super-secret-db-password", response.text)
         self.assertNotIn("super-secret-backend-token", response.text)
         self.assertNotIn("Traceback", response.text)
         self.assertEqual(pool.put_calls[-1][1], True)
 
-    def test_ready_returns_503_when_vector_extension_is_missing(self):
-        conn = FakeConnection(lambda: FakeCursor(extensions=["pg_prewarm"]))
-        pool = FakePool([conn])
-        with patch.object(api, "db_pool", pool):
-            response = self.client.get("/ready")
+    def test_malformed_connect_timeout_env_does_not_fail_at_import(self):
+        for bad_value, expected in (("not-an-int", 2), ("", 2), ("   ", 2), ("0", 1), ("-5", 1), ("7", 7)):
+            with patch.dict(os.environ, {"POSTGRES_CONNECT_TIMEOUT": bad_value}):
+                self.assertEqual(api._parse_positive_int_env("POSTGRES_CONNECT_TIMEOUT", 2), expected)
 
-        self.assertEqual(response.status_code, 503)
-        body = response.json()
-        self.assertEqual(body["status"], "not_ready")
-        self.assertTrue(body["checks"]["database"]["ok"])
-        self.assertFalse(body["checks"]["extensions"]["ok"])
-        self.assertEqual(body["checks"]["extensions"]["missing"], ["vector"])
-        self.assertIn("vector", body["checks"]["extensions"]["error"])
-
-    def test_ready_returns_503_when_category_table_has_invalid_index(self):
-        conn = FakeConnection(
-            lambda: FakeCursor(
-                existing_tables=["memory_agent"],
-                indexes_by_table={
-                    "memory_agent": [
-                        {
-                            "index_name": "memory_agent_embedding_halfvec_hnsw_idx",
-                            "indisvalid": False,
-                            "indisready": True,
-                        }
-                    ]
-                },
+        with patch.dict(os.environ, {"POSTGRES_CONNECT_TIMEOUT": "malformed", "READINESS_TIMEOUT_SECONDS": "bad"}):
+            reload_spec = importlib.util.spec_from_file_location(
+                "api_readiness_malformed_env_test",
+                Path(__file__).with_name("main.py"),
             )
-        )
-        pool = FakePool([conn])
-        with patch.object(api, "db_pool", pool):
-            response = self.client.get("/ready")
-
-        self.assertEqual(response.status_code, 503)
-        body = response.json()
-        self.assertEqual(body["status"], "not_ready")
-        self.assertTrue(body["checks"]["database"]["ok"])
-        self.assertTrue(body["checks"]["extensions"]["ok"])
-        self.assertFalse(body["checks"]["indexes"]["ok"])
-        self.assertEqual(
-            body["checks"]["indexes"]["invalid_indexes"],
-            ["memory_agent.memory_agent_embedding_halfvec_hnsw_idx"],
-        )
-
-    def test_ready_enforces_bounded_timeout(self):
-        def slow_check(_timeout_ms):
-            time.sleep(0.3)
-            return True, {}
-
-        with patch.object(api, "READINESS_TIMEOUT_SECONDS", 0.05), patch.object(
-            api, "_run_readiness_checks", side_effect=slow_check
-        ):
-            response = self.client.get("/ready")
-
-        self.assertEqual(response.status_code, 503)
-        body = response.json()
-        self.assertEqual(body["status"], "not_ready")
-        self.assertIn("timed out", body["checks"]["database"]["error"])
+            reloaded = importlib.util.module_from_spec(reload_spec)
+            reload_spec.loader.exec_module(reloaded)
+            self.assertEqual(reloaded.POSTGRES_CONNECT_TIMEOUT, 2)
 
     def test_get_db_connection_handles_none_pool_without_attribute_error(self):
         with patch.object(api, "db_pool", None):
