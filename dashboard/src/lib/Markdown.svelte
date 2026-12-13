@@ -22,7 +22,8 @@
 		{:else if block.type === 'paragraph'}
 			<p class="md-p">{@render inline(block.segments)}</p>
 		{:else if block.type === 'code'}
-			<pre class="md-pre"><code>{block.text}</code></pre>
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<pre class="md-pre" tabindex="0" role="region" aria-label="Code block"><code>{block.text}</code></pre>
 		{:else if block.type === 'quote'}
 			<blockquote class="md-quote"><Markdown blocks={block.children} /></blockquote>
 		{:else if block.type === 'hr'}
@@ -46,7 +47,8 @@
 				</ul>
 			{/if}
 		{:else if block.type === 'table'}
-			<div class="md-table-wrap">
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div class="md-table-wrap" tabindex="0" role="region" aria-label="Data table">
 				<table class="md-table">
 					<thead>
 						<tr>
@@ -83,10 +85,12 @@
 	.md-hr { border: 0; border-top: 1px solid var(--border); margin: 1.5rem 0; }
 	.md-code { font-family: var(--font-mono); font-size: 0.85em; background: rgba(255,255,255,0.07); border: 1px solid var(--border-dim); padding: 0.08em 0.35em; overflow-wrap: anywhere; }
 	.md-pre { margin: 0 0 1.1rem; padding: 1rem; overflow-x: auto; background: rgba(255,255,255,0.035); border: 1px solid var(--border); font-family: var(--font-mono); font-size: 0.82rem; line-height: 1.65; }
+	.md-pre:focus-visible { outline: 2px solid var(--color-primary-300); outline-offset: 2px; }
 	.md-link { color: var(--color-primary-300); text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
 	.md-link:hover { color: var(--color-primary-200); }
 	.md-link:focus-visible { outline: 2px solid var(--color-primary-300); outline-offset: 2px; }
 	.md-table-wrap { overflow-x: auto; margin: 0 0 1.1rem; border: 1px solid var(--border); }
+	.md-table-wrap:focus-visible { outline: 2px solid var(--color-primary-300); outline-offset: 2px; }
 	.md-table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }
 	.md-table th, .md-table td { padding: 0.55rem 0.75rem; text-align: left; vertical-align: top; border-bottom: 1px solid var(--border-dim); overflow-wrap: anywhere; }
 	.md-table th { font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--color-surface-200); background: rgba(255,255,255,0.04); }

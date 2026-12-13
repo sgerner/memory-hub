@@ -336,7 +336,7 @@
 				{#if newestHref}
 					<a class="ghost-btn mail-btn" href={newestHref} rel="prev">← newest messages</a>
 				{:else}
-					<span class="ghost-btn mail-btn is-disabled" aria-disabled="true">← newest messages</span>
+					<button type="button" class="ghost-btn mail-btn is-disabled" disabled>← newest messages</button>
 				{/if}
 				<span class="font-mono text-[0.62rem] text-surface-400">
 					{data.before_uid ? 'Older page' : 'Newest page'}
@@ -344,7 +344,7 @@
 				{#if olderHref}
 					<a class="ghost-btn mail-btn" href={olderHref} rel="next">older messages →</a>
 				{:else}
-					<span class="ghost-btn mail-btn is-disabled" aria-disabled="true">older messages →</span>
+					<button type="button" class="ghost-btn mail-btn is-disabled" disabled>older messages →</button>
 				{/if}
 			</nav>
 		{/if}
@@ -452,7 +452,7 @@
 		{/if}
 
 		{#if preview}
-			<div class="mail-preview-card" aria-labelledby="preview-card-heading">
+			<section class="mail-preview-card" aria-labelledby="preview-card-heading">
 				<h3 id="preview-card-heading" class="section-label mb-3">Draft preview</h3>
 				<dl class="mail-preview-list">
 					<div><dt>To</dt><dd>{preview.to || '—'}</dd></div>
@@ -460,8 +460,9 @@
 					<div><dt>Draft ID</dt><dd class="break-all">{preview.draft_id}</dd></div>
 					<div><dt>Version</dt><dd>{preview.version || '—'}</dd></div>
 				</dl>
-				<p class="mail-preview-body-label">Body</p>
-				<pre class="mail-preview-body">{preview.body || '(empty)'}</pre>
+				<p id="preview-body-label" class="mail-preview-body-label">Body</p>
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<pre class="mail-preview-body" tabindex="0" role="region" aria-labelledby="preview-body-label">{preview.body || '(empty)'}</pre>
 
 				<form method="POST" action="?/send" use:enhance={makeEnhancer('send')} class="mail-send-form" aria-busy={busy('send')}>
 				<input type="hidden" name="request_id" value={`${data.nonce}-send`} />
@@ -479,7 +480,7 @@
 						<p class="mail-hint">This preview has no version, so it cannot be sent.</p>
 					{/if}
 				</form>
-			</div>
+			</section>
 		{/if}
 	</section>
 
@@ -585,6 +586,7 @@
 	.mail-preview-list dd { font-size: 0.9rem; color: var(--color-surface-100); overflow-wrap: anywhere; }
 	.mail-preview-body-label { font-family: var(--font-mono); font-size: 0.62rem; font-weight: 700; letter-spacing: 0.16em; text-transform: uppercase; color: var(--color-surface-400); margin-top: 0.75rem; }
 	.mail-preview-body { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 0.85rem; line-height: 1.65; border: 1px solid var(--border-dim); background: rgba(0,0,0,0.25); padding: 1rem; max-height: 22rem; overflow-y: auto; }
+	.mail-preview-body:focus-visible { outline: 2px solid var(--color-primary-300); outline-offset: 2px; }
 	.mail-send-form { display: flex; flex-direction: column; gap: 1rem; border-top: 1px solid var(--border-dim); padding-top: 1.25rem; margin-top: 0.75rem; }
 	.mail-confirm { display: flex; align-items: flex-start; gap: 0.6rem; font-size: 0.9rem; line-height: 1.5; color: var(--color-surface-100); cursor: pointer; }
 	.mail-confirm input { width: 1.1rem; height: 1.1rem; margin-top: 0.15rem; accent-color: var(--color-primary-500); flex-shrink: 0; }

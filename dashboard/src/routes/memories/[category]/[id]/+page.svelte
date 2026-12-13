@@ -160,7 +160,7 @@
 								{#if data.thread.hasPrev}
 									<a class="ghost-btn reader-btn" href={threadOffsetParam(data.thread.prevOffset)} rel="prev">← newer messages</a>
 								{:else}
-									<span class="ghost-btn reader-btn is-disabled" aria-disabled="true">← newer messages</span>
+									<button type="button" class="ghost-btn reader-btn is-disabled" disabled>← newer messages</button>
 								{/if}
 								<span class="font-mono text-[0.62rem] text-surface-400">
 									{data.thread.messages.length ? `Showing ${data.thread.rangeStart}–${data.thread.rangeEnd} of ${data.thread.total}` : 'No messages'}
@@ -168,7 +168,7 @@
 								{#if data.thread.hasNext}
 									<a class="ghost-btn reader-btn" href={threadOffsetParam(data.thread.nextOffset)} rel="next">older messages →</a>
 								{:else}
-									<span class="ghost-btn reader-btn is-disabled" aria-disabled="true">older messages →</span>
+									<button type="button" class="ghost-btn reader-btn is-disabled" disabled>older messages →</button>
 								{/if}
 							</nav>
 						{/if}

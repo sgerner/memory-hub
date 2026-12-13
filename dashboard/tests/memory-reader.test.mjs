@@ -48,7 +48,7 @@ const agentMemory = {
 	category: 'agent',
 	id: 'mem-1',
 	document:
-		'# Decision\n\n<script>alert(1)</script> **bold** [bad](javascript:alert(1)) [ok](https://example.com/page)',
+		'# Decision\n\n<script>alert(1)</script> **bold** [bad](javascript:alert(1)) [ok](https://example.com/page)\n\n```js\nconst wideLine = "abcdefghijklmnopqrstuvwxyz0123456789";\n```\n\n| Key | Value |\n| --- | --- |\n| status | active |',
 	metadata: { memory_kind: 'decision', source: 'test', recorded_at: '2026-12-09T18:30:00Z' }
 };
 const emailMemory = {
@@ -158,6 +158,16 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(!reader.includes('href="javascript:'), 'unsafe link schemes must be dropped');
 		assert.ok(reader.includes('href="https://example.com/page"'), 'safe links kept');
 		assert.ok(reader.includes('<strong>bold</strong>'), 'markdown bold rendered');
+		assert.match(
+			reader,
+			/<pre[^>]*class="md-pre[^"]*"[^>]*tabindex="0"[^>]*role="region"[^>]*aria-label="Code block"[^>]*>/,
+			'markdown code block is keyboard-focusable with region role and label'
+		);
+		assert.match(
+			reader,
+			/<div[^>]*class="md-table-wrap[^"]*"[^>]*tabindex="0"[^>]*role="region"[^>]*aria-label="Data table"[^>]*>/,
+			'markdown table wrapper is keyboard-focusable with region role and label'
+		);
 		assert.ok(reader.includes('decision'), 'provenance shown');
 		assert.ok(reader.includes('copy link'), 'copy link action shown');
 		assert.ok(!reader.includes('href="/memories/agent/mem-1/original"'), 'no original for agent notes');
@@ -170,6 +180,12 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(email.includes('Earlier thread body'), 'thread preview shown');
 		assert.ok(email.includes('partial'), 'partial thread notice shown');
 		assert.ok(email.includes('?thread_offset=10'), 'thread next page link shown');
+		assert.ok(!email.includes('aria-disabled="true"'), 'disabled thread pager must not use span with aria-disabled');
+		assert.match(
+			email,
+			/<button[^>]*type="button"[^>]*class="ghost-btn reader-btn is-disabled[^"]*"[^>]*disabled[^>]*>← newer messages<\/button>/,
+			'disabled thread pager control renders as native disabled button'
+		);
 		assert.ok(email.includes('href="/memories/emails/e1/original"'), 'email original link shown');
 		assert.ok(email.includes('Attachments are unavailable'), 'attachments degrade gracefully');
 		assert.ok(email.includes('href="/memories/emails/e0"'), 'thread message links to its reader');

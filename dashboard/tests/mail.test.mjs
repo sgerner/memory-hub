@@ -269,11 +269,39 @@ test('mail page: auth, no-store, mail token, paging, actions, draft/preview/conf
 		assert.ok(!html.includes('href="/memories/emails/null"'), 'live message must not link to reader');
 		assert.match(html, /not indexed · read-only|temporarily read-only/, 'live message is read-only');
 		assert.ok(html.includes('before_uid=41'), 'older paging link present');
+		assert.ok(!html.includes('aria-disabled="true"'), 'disabled pager must not use span with aria-disabled');
+		assert.match(
+			html,
+			/<button[^>]*type="button"[^>]*class="ghost-btn mail-btn is-disabled[^"]*"[^>]*disabled[^>]*>← newest messages<\/button>/,
+			'disabled pager control renders as native disabled button'
+		);
 		assert.ok(html.includes('act-1'), 'history action shown');
 		assert.ok(html.includes('undo'), 'undo control shown');
 		assert.ok(html.includes('Preview body') === false, 'no preview before one is requested');
 		assert.ok(!html.includes(MAIL_TOKEN), 'mail token must never reach the client');
 		assert.ok(!html.includes(GATEWAY_TOKEN), 'gateway token must never reach the client');
+
+		// Draft preview rendered via query uses a named section landmark and focusable body region.
+		const previewPageRes = await fetch(`${baseUrl}/mail?account=work&draft_id=draft-9`, {
+			headers: { authorization: authHeader }
+		});
+		assert.equal(previewPageRes.status, 200, stderr());
+		const previewHtml = await previewPageRes.text();
+		assert.match(
+			previewHtml,
+			/<section[^>]*class="mail-preview-card[^"]*"[^>]*aria-labelledby="preview-card-heading"/,
+			'draft preview card renders as a named section landmark'
+		);
+		assert.match(
+			previewHtml,
+			/<p[^>]*id="preview-body-label"[^>]*class="mail-preview-body-label[^"]*"[^>]*>Body<\/p>/,
+			'draft preview body label has id for aria-labelledby'
+		);
+		assert.match(
+			previewHtml,
+			/<pre[^>]*class="mail-preview-body[^"]*"[^>]*tabindex="0"[^>]*role="region"[^>]*aria-labelledby="preview-body-label"[^>]*>/,
+			'draft preview body is keyboard-focusable with region role and label'
+		);
 
 		assert.ok(mailCalls().length >= 3, 'accounts/list/history called');
 		assert.ok(mailCalls().every((call) => call.auth === `Bearer ${MAIL_TOKEN}`), 'all mail calls use mail token');
