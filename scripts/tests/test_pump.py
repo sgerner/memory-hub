@@ -76,3 +76,37 @@ def test_research_isolates_failures(monkeypatch):
 
     monkeypatch.setitem(pump["research"].__globals__, "call", call)
     assert pump["research"]() == 1
+
+
+def test_old_mail_is_not_new_work(tmp_path, monkeypatch):
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "agent-gateway"))
+    import atlas, radar
+
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["deliver"].__globals__
+    calls = []
+    row = dict(
+        body="I'll review the draft.",
+        meta=dict(
+            date="2006-04-03 14:30:00", created_at="1797000000", lifecycle_status=None
+        ),
+    )
+    monkeypatch.setitem(env, "sql", lambda q: [json.dumps(row)])
+    monkeypatch.setitem(env, "columns", lambda _: "date")
+    monkeypatch.setitem(
+        env, "call", lambda tool, action, **args: calls.append((tool, args))
+    )
+    pump["deliver"](dict(category="emails", source_id=8))
+    assert len(calls) == 1 and calls[0][1]["occurred_at"].startswith("2006")
+    state = tmp_path / "state"
+    state.mkdir()
+    item = dict(calls[0][1], occurred_at="2026-03-03")
+    atlas.ingest_batch(state / "atlas.sqlite", "operator", [item])
+    radar.run(state / "radar.sqlite", "operator", "scan", dict(items=[item]))
+    monkeypatch.setitem(env, "sql", lambda q: [json.dumps([8, row["meta"]["date"]])])
+    pump["repair_dates"](tmp_path)
+    assert not radar.run(state / "radar.sqlite", "operator", "inbox", {})["items"]
+    assert atlas.run(state / "atlas.sqlite", "operator", "sources", {})["items"][0][
+        "occurred_at"
+    ].startswith("2006")
