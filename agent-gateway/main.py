@@ -342,6 +342,10 @@ class Backend:
         return response.json()
 
 
+def lifecycle_status_for(memory: dict[str, Any]) -> str:
+    return (memory.get("metadata") or {}).get("lifecycle_status") or "active"
+
+
 class MemoryService:
     def __init__(self, backend: Backend) -> None:
         self.backend = backend
@@ -378,6 +382,7 @@ class MemoryService:
                     "query": request.query,
                     "category": category,
                     "limit": candidate_limit,
+                    "include_inactive": request.include_inactive,
                     "metadata": request.metadata or None,
                     "filters": request.filters,
                     "recency_decay": request.recency_decay,
@@ -389,7 +394,7 @@ class MemoryService:
             try:
                 result = await search_category(categories[0])
                 for memory in result.get("results", []):
-                    lifecycle = memory.get("metadata", {}).get("lifecycle_status", "active")
+                    lifecycle = lifecycle_status_for(memory)
                     if request.include_inactive or lifecycle == "active":
                         combined.append({"category": categories[0], **memory})
             except (HTTPException, httpx.HTTPError):
@@ -411,13 +416,14 @@ class MemoryService:
                     "query": request.query,
                     "categories": categories,
                     "limit": candidate_limit,
+                    "include_inactive": request.include_inactive,
                     "metadata": request.metadata or None,
                     "filters": request.filters,
                     "recency_decay": request.recency_decay,
                 },
             )
             for memory in result.get("results", []):
-                lifecycle = memory.get("metadata", {}).get("lifecycle_status", "active")
+                lifecycle = lifecycle_status_for(memory)
                 if request.include_inactive or lifecycle == "active":
                     combined.append(memory)
         except (HTTPException, httpx.HTTPError):
@@ -430,7 +436,7 @@ class MemoryService:
                     logger.warning("Recall fallback search failed for category=%s query=%r: %s", category, request.query[:120], result)
                     continue
                 for memory in result.get("results", []):
-                    lifecycle = memory.get("metadata", {}).get("lifecycle_status", "active")
+                    lifecycle = lifecycle_status_for(memory)
                     if request.include_inactive or lifecycle == "active":
                         combined.append({"category": category, **memory})
 
@@ -447,11 +453,12 @@ class MemoryService:
         self, category: str, limit: int, include_inactive: bool = False, offset: int = 0
     ) -> dict[str, Any]:
         result = await self.backend.get(
-            f"/memories/{category}", {"limit": limit, "offset": offset}
+            f"/memories/{category}",
+            {"limit": limit, "offset": offset, "include_inactive": include_inactive},
         )
         memories = []
         for memory in result.get("memories", []):
-            lifecycle = memory.get("metadata", {}).get("lifecycle_status", "active")
+            lifecycle = lifecycle_status_for(memory)
             if include_inactive or lifecycle == "active":
                 memories.append({"category": category, **memory})
         return {
@@ -481,7 +488,7 @@ class MemoryService:
 
             memories = [{"category": category, **memory} for memory in result.get("memories", [])]
             for memory in memories:
-                lifecycle = memory.get("metadata", {}).get("lifecycle_status", "active")
+                lifecycle = lifecycle_status_for(memory)
                 loaded_statuses[lifecycle] = loaded_statuses.get(lifecycle, 0) + 1
             categories[category] = {"memories": memories, "loaded": len(memories)}
 

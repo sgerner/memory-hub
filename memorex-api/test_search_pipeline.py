@@ -2,7 +2,9 @@ import importlib.util
 import os
 import sys
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 
 os.environ.setdefault("POSTGRES_PASSWORD", "test")
@@ -16,7 +18,42 @@ sys.modules[spec.name] = main
 spec.loader.exec_module(main)
 
 
+class FakeCursor:
+    def __init__(self, responses=None):
+        self.executed = []
+        self._responses = list(responses or [])
+
+    def execute(self, query, params=None):
+        self.executed.append((query, list(params) if params is not None else None))
+
+    def fetchone(self):
+        return self._responses.pop(0) if self._responses else None
+
+    def fetchall(self):
+        return self._responses.pop(0) if self._responses else []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class FakeConnection:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def cursor(self):
+        return self._cursor
+
+
 class SearchPipelineTests(unittest.TestCase):
+    def setUp(self):
+        with main.schema_cache_lock:
+            main.schema_cache.clear()
+        with main.search_cache_lock:
+            main.search_cache.clear()
+
     def test_candidate_identity_includes_category(self):
         rows = [
             {"id": 7, "category": "agent", "distance": 0.1, "lexical_rank": 0, "created_at": None},
@@ -39,6 +76,225 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertIn("source", projection)
         self.assertNotIn("embedding'", projection)
         self.assertNotIn("document'", projection)
+
+    def test_search_models_default_include_inactive_true(self):
+        self.assertTrue(main.SearchQuery(query="hello", category="agent").include_inactive)
+        self.assertTrue(main.MultiSearchQuery(query="hello").include_inactive)
+        self.assertFalse(
+            main.SearchQuery(query="hello", category="agent", include_inactive=False).include_inactive
+        )
+        self.assertFalse(
+            main.MultiSearchQuery(query="hello", include_inactive=False).include_inactive
+        )
+
+    def test_build_metadata_where_active_lifecycle_pushdown(self):
+        cols = {"id", "document", "project", "priority", "lifecycle_status"}
+        where_sql, where_vals = main.build_metadata_where(
+            {"project": "hub"},
+            [main.FilterCriteria(key="priority", op=">=", value="2")],
+            cols,
+            include_inactive=False,
+        )
+        self.assertEqual(
+            where_sql,
+            "WHERE t.project = %s AND t.priority >= %s AND (t.lifecycle_status IS NULL OR t.lifecycle_status = 'active')",
+        )
+        self.assertEqual(where_vals, ["hub", "2"])
+
+        unfiltered_sql, unfiltered_vals = main.build_metadata_where(
+            None, None, cols, include_inactive=True
+        )
+        self.assertEqual(unfiltered_sql, "")
+        self.assertEqual(unfiltered_vals, [])
+
+    def test_build_metadata_where_skips_lifecycle_when_column_missing(self):
+        cols = {"id", "document", "source"}
+        where_sql, where_vals = main.build_metadata_where(
+            None, None, cols, include_inactive=False
+        )
+        self.assertEqual(where_sql, "")
+        self.assertEqual(where_vals, [])
+
+    def test_search_cache_key_isolates_include_inactive(self):
+        active_only = main.MultiSearchQuery(query="release notes", categories=["agent"], include_inactive=False)
+        with_inactive = main.MultiSearchQuery(query="release notes", categories=["agent"], include_inactive=True)
+        default_query = main.MultiSearchQuery(query="release notes", categories=["agent"])
+
+        key_active = main.search_cache_key(active_only, ["agent"], 10)
+        key_inactive = main.search_cache_key(with_inactive, ["agent"], 10)
+        key_default = main.search_cache_key(default_query, ["agent"], 10)
+
+        self.assertNotEqual(key_active, key_inactive)
+        self.assertEqual(key_inactive, key_default)
+
+    def test_search_category_pushes_lifecycle_filter_into_vector_and_lexical_queries(self):
+        cur = FakeCursor(
+            responses=[
+                [{"id": 10, "created_at": None, "distance": 0.25, "lexical_rank": 0.0}],
+                [{"id": 11, "created_at": None, "distance": None, "lexical_rank": 0.8}],
+            ]
+        )
+        with patch.object(
+            main,
+            "table_search_metadata",
+            return_value=({"id", "document", "lifecycle_status"}, True),
+        ):
+            results = main.search_category(
+                cur,
+                "agent",
+                "deployment pipeline",
+                "[0.1,0.2]",
+                5,
+                None,
+                include_inactive=False,
+            )
+
+        self.assertEqual({row["id"] for row in results}, {10, 11})
+        vector_sql = cur.executed[0][0]
+        lexical_sql = next(sql for sql, _ in cur.executed if "ts_rank_cd" in sql)
+
+        clause = "(t.lifecycle_status IS NULL OR t.lifecycle_status = 'active')"
+        self.assertIn(f"WHERE {clause}", vector_sql)
+        self.assertLess(vector_sql.index(clause), vector_sql.index("LIMIT %s"))
+        self.assertIn(f"WHERE {clause}", lexical_sql)
+        self.assertIn("AND to_tsquery('simple', %s)", lexical_sql)
+        self.assertLess(lexical_sql.index(clause), lexical_sql.index("LIMIT %s"))
+
+    def test_search_category_omits_lifecycle_filter_when_include_inactive_true(self):
+        cur = FakeCursor(
+            responses=[
+                [{"id": 1, "created_at": None, "distance": 0.1, "lexical_rank": 0.0}],
+            ]
+        )
+        with patch.object(
+            main,
+            "table_search_metadata",
+            return_value=({"id", "document", "lifecycle_status"}, False),
+        ):
+            main.search_category(
+                cur,
+                "agent",
+                "deployment",
+                "[0.1,0.2]",
+                5,
+                None,
+                include_inactive=True,
+            )
+
+        self.assertNotIn("lifecycle_status", cur.executed[0][0])
+
+    def test_search_endpoint_passes_include_inactive_before_hydration_and_reranking(self):
+        cur = FakeCursor()
+        seen = {}
+
+        def fake_search_category(
+            _cur,
+            category,
+            query_text,
+            emb_str,
+            limit,
+            metadata,
+            filters=None,
+            recency_decay=None,
+            include_inactive=True,
+        ):
+            seen["include_inactive"] = include_inactive
+            return [{"id": 42, "category": category, "distance": 0.1, "lexical_rank": 0.0, "score": 0.9}]
+
+        @contextmanager
+        def fake_db():
+            yield FakeConnection(cur)
+
+        with patch.object(main, "get_db_connection", fake_db), \
+             patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]), \
+             patch.object(main, "search_category", side_effect=fake_search_category), \
+             patch.object(
+                 main,
+                 "hydrate_candidates",
+                 side_effect=lambda items: [{**item, "document": "active doc", "metadata": {}} for item in items],
+             ):
+            response = main.search(
+                main.SearchQuery(query="alpha", category="agent", limit=5, include_inactive=False),
+                token="test",
+            )
+
+        self.assertFalse(seen["include_inactive"])
+        self.assertEqual([row["id"] for row in response["results"]], [42])
+
+    def test_get_memories_endpoint_active_filter_and_needs_enrichment(self):
+        cur = FakeCursor(
+            responses=[
+                {"to_regclass": "memory_agent"},
+                [{"column_name": "id"}, {"column_name": "needs_enrichment"}, {"column_name": "lifecycle_status"}],
+                [{"id": 5, "document": "worker row", "metadata": {"lifecycle_status": None}}],
+            ]
+        )
+
+        @contextmanager
+        def fake_db():
+            yield FakeConnection(cur)
+
+        with patch.object(main, "get_db_connection", fake_db):
+            response = main.get_memories_endpoint(
+                category="agent",
+                limit=10,
+                offset=20,
+                needs_enrichment="true",
+                include_inactive=False,
+                token="test",
+            )
+
+        self.assertEqual(len(response["memories"]), 1)
+        self.assertEqual(response["memories"][0]["id"], 5)
+        select_sql, select_params = cur.executed[-1]
+        self.assertIn(
+            "WHERE LOWER(t.needs_enrichment) = LOWER(%s) AND (t.lifecycle_status IS NULL OR t.lifecycle_status = 'active')",
+            select_sql,
+        )
+        self.assertLess(select_sql.index("lifecycle_status"), select_sql.index("ORDER BY id DESC LIMIT %s OFFSET %s"))
+        self.assertEqual(select_params, ["true", 10, 20])
+
+    def test_get_memories_endpoint_handles_missing_lifecycle_column_and_default_unfiltered(self):
+        cur_missing_col = FakeCursor(
+            responses=[
+                {"to_regclass": "memory_docs"},
+                [{"column_name": "id"}, {"column_name": "document"}],
+                [{"id": 9, "document": "legacy doc", "metadata": {}}],
+            ]
+        )
+
+        @contextmanager
+        def fake_db_missing():
+            yield FakeConnection(cur_missing_col)
+
+        with patch.object(main, "get_db_connection", fake_db_missing):
+            response = main.get_memories_endpoint(
+                category="documents",
+                limit=5,
+                offset=0,
+                include_inactive=False,
+                token="test",
+            )
+
+        self.assertEqual([m["id"] for m in response["memories"]], [9])
+        self.assertNotIn("lifecycle_status", cur_missing_col.executed[-1][0])
+
+        cur_default = FakeCursor(
+            responses=[
+                {"to_regclass": "memory_agent"},
+                [{"id": 1, "document": "archived doc", "metadata": {"lifecycle_status": "archived"}}],
+            ]
+        )
+
+        @contextmanager
+        def fake_db_default():
+            yield FakeConnection(cur_default)
+
+        with patch.object(main, "get_db_connection", fake_db_default):
+            response_default = main.get_memories_endpoint(category="agent", token="test")
+
+        self.assertEqual([m["id"] for m in response_default["memories"]], [1])
+        self.assertNotIn("WHERE", cur_default.executed[-1][0])
 
 
 if __name__ == "__main__":
