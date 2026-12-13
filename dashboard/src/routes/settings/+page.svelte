@@ -27,7 +27,7 @@
 	<title>Settings — Memory Hub</title>
 </svelte:head>
 
-<main class="shell pb-24 pt-8 md:pt-12 max-w-3xl">
+<main id="main-content" tabindex="-1" class="shell pb-24 pt-8 md:pt-12 max-w-3xl scroll-mt-24 outline-none">
 
 	<div class="mb-10">
 		<p class="section-label mb-1">System</p>
@@ -50,14 +50,16 @@
 
 		<!-- ── Section 1: Enrichment ────────────────────────────────────── -->
 		<Accordion.Item value="enrichment" class="settings-section">
-			<Accordion.ItemTrigger class="settings-trigger">
-				<div>
-					<p class="settings-tag text-primary-400">Enrichment</p>
-					<p class="settings-title">Tokens & Routing</p>
-					<p class="settings-meta">{configuredSecrets()} of {data.enrichmentSecretDefinitions.length} tokens active</p>
-				</div>
-				<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
-			</Accordion.ItemTrigger>
+			<h2 class="m-0">
+				<Accordion.ItemTrigger class="settings-trigger">
+					<span class="block">
+						<span class="settings-tag text-primary-400 block">Enrichment</span>
+						<span class="settings-title block">Tokens & Routing</span>
+						<span class="settings-meta block">{configuredSecrets()} of {data.enrichmentSecretDefinitions.length} tokens active</span>
+					</span>
+					<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
+				</Accordion.ItemTrigger>
+			</h2>
 
 			<Accordion.ItemContent>
 				<div class="pb-8 space-y-8" transition:fade={{ duration: 160 }}>
@@ -71,7 +73,7 @@
 									<div class="flex flex-wrap items-center justify-between gap-2 mb-4">
 										<div>
 											<p class="text-sm font-semibold text-surface-100">{secret.label}</p>
-											<p class="font-mono text-[0.65rem] text-surface-500 mt-0.5">{secret.description}</p>
+											<p class="font-mono text-[0.65rem] text-muted mt-0.5">{secret.description}</p>
 										</div>
 										<span class="status-pill {secret.configured ? 'active' : 'archived'}">
 											{secret.configured ? 'active' : 'missing'}
@@ -125,12 +127,14 @@
 								{#each enrichmentWorker.fields as field}
 									<div class="flex flex-wrap items-center justify-between gap-3 py-3 border-b" style="border-color: var(--border-dim)">
 										<div>
-											<p class="text-sm font-medium text-surface-200">{field.label}</p>
-											<p class="font-mono text-[0.62rem] text-surface-500 mt-0.5">{field.description}</p>
+											<label class="block text-sm font-medium text-surface-200" for="enrichment-{field.key}">{field.label}</label>
+											<p id="enrichment-{field.key}-desc" class="font-mono text-[0.62rem] text-surface-500 mt-0.5">{field.description}</p>
 										</div>
 										<div>
 											{#if field.type === 'number'}
 												<input
+													id="enrichment-{field.key}"
+													aria-describedby="enrichment-{field.key}-desc"
 													class="field-input w-24 text-center"
 													type="number"
 													name={field.key}
@@ -140,7 +144,12 @@
 													required
 												/>
 											{:else}
-												<select class="field-select w-40" name={field.key}>
+												<select
+													id="enrichment-{field.key}"
+													aria-describedby="enrichment-{field.key}-desc"
+													class="field-select w-40"
+													name={field.key}
+												>
 													{#each field.options ?? [] as option}
 														<option value={option} selected={option === enrichmentWorker.values[field.key]}>{option}</option>
 													{/each}
@@ -164,23 +173,25 @@
 
 		<!-- ── Section 2: Email ──────────────────────────────────────────── -->
 		<Accordion.Item value="email" class="settings-section">
-			<Accordion.ItemTrigger class="settings-trigger">
-				<div>
-					<p class="settings-tag text-secondary-400">Email Ingestion</p>
-					<p class="settings-title">IMAP Accounts</p>
-					<p class="settings-meta">{data.emailAccounts.length} account{data.emailAccounts.length === 1 ? '' : 's'} configured</p>
-				</div>
-				<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
-			</Accordion.ItemTrigger>
+			<h2 class="m-0">
+				<Accordion.ItemTrigger class="settings-trigger">
+					<span class="block">
+						<span class="settings-tag text-secondary-400 block">Email Ingestion</span>
+						<span class="settings-title block">IMAP Accounts</span>
+						<span class="settings-meta block">{data.emailAccounts.length} account{data.emailAccounts.length === 1 ? '' : 's'} configured</span>
+					</span>
+					<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
+				</Accordion.ItemTrigger>
+			</h2>
 
 			<Accordion.ItemContent>
 				<div class="pb-8 space-y-0" transition:fade={{ duration: 160 }}>
 					{#each data.emailAccounts as account}
 						<details class="border-b group" style="border-color: var(--border-dim)">
-							<summary class="flex cursor-pointer list-none items-center justify-between gap-4 py-4 [&::-webkit-details-marker]:hidden">
+							<summary class="flex cursor-pointer list-none items-center justify-between gap-4 py-4 [&::-webkit-details-marker]:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300">
 								<div>
 											<p class="text-sm font-semibold text-surface-100">{account.name}</p>
-											<p class="font-mono text-[0.62rem] text-surface-500 mt-0.5">
+											<p class="font-mono text-[0.62rem] text-muted mt-0.5">
 												{account.host}:{account.port ?? 993} · {account.ssl === false ? 'plain' : 'ssl/tls'} · {account.user}
 											</p>
 										</div>
@@ -206,7 +217,7 @@
 										<label class="field-label" for="essl-{account.name}">Use SSL/TLS</label>
 									</div>
 								</div>
-								<div><label class="field-label" for="epw-{account.name}">Password</label><input id="epw-{account.name}" class="field-input" type="password" name="password" placeholder="Leave blank to keep existing…" /></div>
+								<div><label class="field-label" for="epw-{account.name}">Password</label><input id="epw-{account.name}" class="field-input" type="password" name="password" placeholder={account.hasPassword ? 'Leave blank to keep existing…' : 'App password or token…'} /></div>
 								<div class="flex gap-2 justify-end pt-1">
 									<button class="btn-primary" type="submit" disabled={actionBusy(`email-${account.name}`)}>
 										{actionBusy(`email-${account.name}`) ? '…' : 'save account'}
@@ -219,7 +230,7 @@
 
 					<!-- Add Account -->
 					<details class="group pt-2">
-						<summary class="flex cursor-pointer list-none items-center gap-3 py-3 [&::-webkit-details-marker]:hidden">
+						<summary class="flex cursor-pointer list-none items-center gap-3 py-3 [&::-webkit-details-marker]:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300">
 							<span class="section-label">Add IMAP account</span>
 							<svg class="w-3.5 h-3.5 text-surface-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="2" d="M12 5v14m-7-7h14"/></svg>
 						</summary>
@@ -257,14 +268,16 @@
 
 		<!-- ── Section 3: Sources ────────────────────────────────────────── -->
 		<Accordion.Item value="sources" class="settings-section">
-			<Accordion.ItemTrigger class="settings-trigger">
-				<div>
-					<p class="settings-tag text-tertiary-400">File Ingestion</p>
-					<p class="settings-title">Local Vaults & GitHub</p>
-					<p class="settings-meta">Directories, notes, and repository tokens</p>
-				</div>
-				<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
-			</Accordion.ItemTrigger>
+			<h2 class="m-0">
+				<Accordion.ItemTrigger class="settings-trigger">
+					<span class="block">
+						<span class="settings-tag text-tertiary-400 block">File Ingestion</span>
+						<span class="settings-title block">Local Vaults & GitHub</span>
+						<span class="settings-meta block">Directories, notes, and repository tokens</span>
+					</span>
+					<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
+				</Accordion.ItemTrigger>
+			</h2>
 
 			<Accordion.ItemContent>
 				<div class="pb-8 space-y-8" transition:fade={{ duration: 160 }}>
@@ -302,7 +315,7 @@
 					<div class="border-t pt-6" style="border-color: var(--border-dim)">
 						<div class="flex items-center justify-between mb-3">
 							<p class="field-label">Documents Ingestion</p>
-							<span class="font-mono text-[0.6rem] text-surface-500">{data.documentSettings.source_paths.length} paths</span>
+							<span class="font-mono text-[0.6rem] text-muted">{data.documentSettings.source_paths.length} paths</span>
 						</div>
 						{#if data.documentSettings.source_paths.length > 0}
 							<div class="mb-4">
@@ -330,7 +343,7 @@
 							<div class="flex items-center justify-between px-4 py-3 border-b" style="border-color: var(--border-dim)">
 								<div>
 									<p class="font-mono text-[0.6rem] font-bold tracking-widest uppercase text-surface-400">File Explorer</p>
-									<p class="font-mono text-[0.58rem] text-surface-600 mt-0.5">{data.documentBrowser.rootPath}</p>
+									<p class="font-mono text-[0.58rem] text-subtle mt-0.5">{data.documentBrowser.rootPath}</p>
 								</div>
 								<a class="ghost-btn" href={data.documentBrowser.rootHref}>root</a>
 							</div>
@@ -345,7 +358,7 @@
 							<div class="flex flex-wrap items-center gap-1.5 px-4 py-2 border-b font-mono text-[0.6rem]" style="border-color: var(--border-dim)">
 								{#each data.documentBrowser.breadcrumbs as crumb, idx}
 									{#if idx > 0}<span class="text-surface-700">/</span>{/if}
-									<a class="text-surface-400 hover:text-surface-100 transition-colors" href={crumb.href}>{crumb.label}</a>
+									<a class="text-surface-400 hover:text-surface-100 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300" href={crumb.href}>{crumb.label}</a>
 								{/each}
 							</div>
 
@@ -380,7 +393,7 @@
 					<div class="border-t pt-6" style="border-color: var(--border-dim)">
 						<div class="flex items-center justify-between mb-3">
 							<p class="field-label">Obsidian Integration</p>
-							<span class="font-mono text-[0.6rem] text-surface-500 truncate max-w-40">{data.obsidianSettings.vault_path || 'root'}</span>
+							<span class="font-mono text-[0.6rem] text-muted truncate max-w-40">{data.obsidianSettings.vault_path || 'root'}</span>
 						</div>
 
 						<div class="flex items-center justify-between py-3 border-b mb-4" style="border-color: var(--border-dim)">
@@ -396,7 +409,7 @@
 							<div class="flex items-center justify-between px-4 py-3 border-b" style="border-color: var(--border-dim)">
 								<div>
 									<p class="font-mono text-[0.6rem] font-bold tracking-widest uppercase text-surface-400">Vault Explorer</p>
-									<p class="font-mono text-[0.58rem] text-surface-600 mt-0.5">{data.obsidianBrowser.rootPath}</p>
+									<p class="font-mono text-[0.58rem] text-subtle mt-0.5">{data.obsidianBrowser.rootPath}</p>
 								</div>
 								<a class="ghost-btn" href={data.obsidianBrowser.rootHref}>root</a>
 							</div>
@@ -410,7 +423,7 @@
 							<div class="flex flex-wrap items-center gap-1.5 px-4 py-2 border-b font-mono text-[0.6rem]" style="border-color: var(--border-dim)">
 								{#each data.obsidianBrowser.breadcrumbs as crumb, idx}
 									{#if idx > 0}<span class="text-surface-700">/</span>{/if}
-									<a class="text-surface-400 hover:text-surface-100 transition-colors" href={crumb.href}>{crumb.label}</a>
+									<a class="text-surface-400 hover:text-surface-100 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300" href={crumb.href}>{crumb.label}</a>
 								{/each}
 							</div>
 
@@ -446,14 +459,16 @@
 
 		<!-- ── Section 4: Backup ─────────────────────────────────────────── -->
 		<Accordion.Item value="backup" class="settings-section">
-			<Accordion.ItemTrigger class="settings-trigger">
-				<div>
-					<p class="settings-tag text-surface-500">Preservation</p>
-					<p class="settings-title">System Backup</p>
-					<p class="settings-meta">Snapshot repository metadata</p>
-				</div>
-				<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
-			</Accordion.ItemTrigger>
+			<h2 class="m-0">
+				<Accordion.ItemTrigger class="settings-trigger">
+					<span class="block">
+						<span class="settings-tag text-surface-500 block">Preservation</span>
+						<span class="settings-title block">System Backup</span>
+						<span class="settings-meta block">Snapshot repository metadata</span>
+					</span>
+					<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
+				</Accordion.ItemTrigger>
+			</h2>
 
 			<Accordion.ItemContent>
 				<div class="pb-8" transition:fade={{ duration: 160 }}>
@@ -461,13 +476,13 @@
 						<div class="divide-y" style="border-color: var(--border-dim)">
 							{#each Object.entries(data.backupManifest) as [key, value]}
 								<div class="flex items-center justify-between py-3 gap-4">
-									<span class="font-mono text-[0.65rem] text-surface-500">{key}</span>
+									<span class="font-mono text-[0.65rem] text-muted">{key}</span>
 									<span class="font-mono text-[0.65rem] text-surface-200 truncate max-w-64">{String(value)}</span>
 								</div>
 							{/each}
 						</div>
 					{:else}
-						<p class="font-mono text-xs text-surface-600 py-10 text-center">No system backups recorded yet.</p>
+						<p class="font-mono text-xs text-subtle py-10 text-center">No system backups recorded yet.</p>
 					{/if}
 				</div>
 			</Accordion.ItemContent>

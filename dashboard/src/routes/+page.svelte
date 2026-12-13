@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { fade, fly } from 'svelte/transition';
+	import { formatMemoryDate, formatProvenance } from '$lib/provenance';
 
 	let { data, form } = $props();
 
@@ -21,13 +23,7 @@
 	const lifecycle = (memory: { metadata?: Record<string, unknown> }) =>
 		String(memory.metadata?.lifecycle_status ?? 'active');
 
-	const dateLabel = (memory: { metadata?: Record<string, unknown> }) => {
-		const value = memory.metadata?.recorded_at ?? memory.metadata?.updated_at ?? memory.metadata?.created_at;
-		if (!value) return null;
-		const asNumber = Number(value);
-		const date = Number.isFinite(asNumber) ? new Date(asNumber * 1000) : new Date(String(value));
-		return Number.isNaN(date.valueOf()) ? null : date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-	};
+	const dateLabel = (memory: { metadata?: Record<string, unknown> }) => formatMemoryDate(memory);
 
 	const actionBusy = (...actions: string[]) => actions.includes(pendingAction ?? '');
 
@@ -72,7 +68,8 @@
 	<title>Memory Hub</title>
 </svelte:head>
 
-<main class="shell pb-24 pt-8 md:pt-12">
+<main id="main-content" tabindex="-1" class="shell pb-24 pt-8 md:pt-12 scroll-mt-24 outline-none">
+	<h1 class="sr-only">Memory Hub Overview</h1>
 
 	<!-- Flash messages -->
 	<div role="alert" aria-live="assertive" aria-atomic="true">
@@ -102,14 +99,18 @@
 		<!-- Mode toggle -->
 		<div class="flex items-center gap-6 mb-8">
 			<button
+				type="button"
+				aria-pressed={activeView === 'query'}
 				onclick={() => { activeView = 'query'; }}
-				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all {activeView === 'query' ? 'text-primary-300 border-primary-400' : 'text-surface-600 border-transparent hover:text-surface-400'}"
+				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300 {activeView === 'query' ? 'text-primary-300 border-primary-400' : 'text-subtle border-transparent hover:text-muted'}"
 			>
 				Query
 			</button>
 			<button
+				type="button"
+				aria-pressed={activeView === 'store'}
 				onclick={() => { activeView = 'store'; }}
-				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all {activeView === 'store' ? 'text-primary-300 border-primary-400' : 'text-surface-600 border-transparent hover:text-surface-400'}"
+				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300 {activeView === 'store' ? 'text-primary-300 border-primary-400' : 'text-subtle border-transparent hover:text-muted'}"
 			>
 				Record
 			</button>
@@ -127,7 +128,9 @@
 				<div class="command-prompt">
 					<div class="command-input-wrap">
 						<span class="command-cursor">›</span>
+						<label class="sr-only" for="query-input">Search query</label>
 						<textarea
+							id="query-input"
 							class="command-textarea min-h-[3.5rem] max-h-48"
 							name="query"
 							rows="2"
@@ -139,7 +142,8 @@
 
 				<div class="flex flex-wrap items-center gap-4 mt-5">
 					<div class="flex-1 min-w-36">
-						<select class="field-select" name="category">
+						<label class="sr-only" for="query-category">Category</label>
+						<select id="query-category" class="field-select" name="category">
 							<option value="">All categories</option>
 							{#each data.categories as cat}
 								<option value={cat}>{cat}</option>
@@ -168,7 +172,9 @@
 				<div class="command-prompt">
 					<div class="command-input-wrap" style="border-color: color-mix(in srgb, var(--color-secondary-500) 60%, transparent)">
 						<span class="command-cursor" style="color: var(--color-secondary-400)">+</span>
+						<label class="sr-only" for="record-content">Memory content</label>
 						<textarea
+							id="record-content"
 							class="command-textarea min-h-[3.5rem] max-h-48"
 							name="content"
 							rows="2"
@@ -180,14 +186,16 @@
 
 				<div class="flex flex-wrap items-center gap-4 mt-5">
 					<div class="min-w-36">
-						<select class="field-select" name="kind">
+						<label class="sr-only" for="record-kind">Memory kind</label>
+						<select id="record-kind" class="field-select" name="kind">
 							{#each ['fact', 'preference', 'decision', 'procedure', 'observation', 'episode'] as k}
 								<option value={k}>{k}</option>
 							{/each}
 						</select>
 					</div>
 					<div class="min-w-32">
-						<select class="field-select" name="retention">
+						<label class="sr-only" for="record-retention">Retention</label>
+						<select id="record-retention" class="field-select" name="retention">
 							<option value="normal">normal</option>
 							<option value="durable">durable</option>
 							<option value="ephemeral">ephemeral</option>
@@ -213,12 +221,12 @@
 	     ══════════════════════════════════════════════════════════════════ -->
 	<p class="sr-only" role="status" aria-live="polite" aria-atomic="true">{liveStatusMessage}</p>
 	{#if form?.recallResults || (actionBusy('recall') && !form?.recallResults)}
-		<section class="mb-16" transition:fly={{ y: 16, duration: 240 }}>
+		<section class="mb-16" aria-labelledby="recall-results-heading" transition:fly={{ y: 16, duration: 240 }}>
 			<div class="flex items-center justify-between mb-6">
 				<div class="flex items-center gap-3">
-					<span class="section-label">Results</span>
+					<h2 id="recall-results-heading" class="section-label">Results</h2>
 					{#if form?.recallResults}
-						<span class="font-mono text-[0.6rem] text-surface-500">
+						<span class="font-mono text-[0.6rem] text-muted">
 							{form.recallResults.length} match{form.recallResults.length === 1 ? '' : 'es'}
 						</span>
 					{/if}
@@ -236,23 +244,45 @@
 				</div>
 			{:else if form?.recallResults}
 				{#if form.recallResults.length === 0}
-					<p class="font-mono text-sm text-surface-500 py-8">No matches found.</p>
+					<p class="font-mono text-sm text-subtle py-8">No matches found.</p>
 				{:else}
 					<div>
 						{#each form.recallResults as memory (memory.id)}
+							{@const provenance = formatProvenance(memory)}
+							{@const date = dateLabel(memory)}
 							<div class="memory-row" transition:fly={{ y: 8, duration: 160 }}>
-								<div class="flex flex-wrap items-baseline gap-x-4 gap-y-1 mb-2">
-									<span class="status-pill {statusPillClass(lifecycle(memory))}">
-										{lifecycle(memory)}
-									</span>
-									<span class="font-mono text-[0.6rem] text-surface-600">{memory.category}</span>
-									{#if memory.distance !== undefined}
-										<span class="font-mono text-[0.6rem] text-surface-600">
-											sim {(1 - memory.distance).toFixed(3)}
+								<div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+									<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+										<span class="status-pill {statusPillClass(lifecycle(memory))}">
+											{lifecycle(memory)}
 										</span>
-										<div class="dist-bar" style="width: {Math.max(8, (1 - memory.distance) * 100)}%"></div>
+										<span class="font-mono text-[0.65rem] text-surface-300 font-medium">{memory.category}</span>
+										<span class="font-mono text-[0.58rem] text-surface-500 tracking-wider">
+											#{String(memory.id).slice(0, 12)}
+										</span>
+										{#if date}
+											<span class="font-mono text-[0.58rem] text-surface-500">
+												{date}
+											</span>
+										{/if}
+									</div>
+									{#if typeof memory.distance === "number" && Number.isFinite(memory.distance)}
+										<div class="flex items-center gap-2 shrink-0">
+											<span class="font-mono text-[0.6rem] text-surface-400">
+												sim {(1 - memory.distance).toFixed(3)}
+											</span>
+											<div class="w-16 h-1 bg-white/10 overflow-hidden">
+												<div
+													class="h-full bg-primary-500"
+													style="width: {Math.max(8, Math.min(100, (1 - memory.distance) * 100))}%"
+												></div>
+											</div>
+										</div>
 									{/if}
 								</div>
+								{#if provenance}
+									<p class="memory-provenance" title={provenance}>{provenance}</p>
+								{/if}
 								<p class="memory-body text-surface-200">{memory.document}</p>
 							</div>
 						{/each}
@@ -265,25 +295,29 @@
 	<!-- ══════════════════════════════════════════════════════════════════════
 	     RECORDS DATABASE
 	     ══════════════════════════════════════════════════════════════════ -->
-	<section id="records">
+	<section id="records" aria-labelledby="records-heading">
+		<h2 id="records-heading" class="sr-only">Memory Records</h2>
 		<!-- Category tabs -->
 		<div class="flex flex-wrap items-center justify-between gap-4 mb-6">
-			<div class="cat-tabs overflow-x-auto no-scrollbar">
+			<nav aria-label="Memory categories" class="cat-tabs overflow-x-auto no-scrollbar">
 				{#each data.categories as cat}
 					<a
 						class="cat-tab {data.category === cat ? 'active' : ''}"
 						href={`/?category=${cat}&inactive=${data.includeInactive}#records`}
+						aria-current={data.category === cat ? 'true' : undefined}
 					>
 						{cat}
 					</a>
 				{/each}
-			</div>
-			<a
+			</nav>
+			<button
+				type="button"
 				class="ghost-btn {data.includeInactive ? 'warn' : ''}"
-				href={`/?category=${data.category}&inactive=${!data.includeInactive}#records`}
+				aria-pressed={data.includeInactive}
+				onclick={() => goto(`/?category=${data.category}&inactive=${!data.includeInactive}#records`)}
 			>
 				{data.includeInactive ? '× inactive' : '+ inactive'}
-			</a>
+			</button>
 		</div>
 
 		<!-- Records -->
@@ -292,30 +326,35 @@
 		{/if}
 
 		{#if data.memories.length === 0}
-			<p class="font-mono text-xs text-surface-600 py-16 text-center">
-				No records in <em class="not-italic text-surface-500">{data.category}</em>
+			<p class="font-mono text-xs text-subtle py-16 text-center">
+				No records in <em class="not-italic text-muted">{data.category}</em>
 				{#if !data.includeInactive} — try enabling inactive{/if}
 			</p>
 		{:else}
 			<div>
 				{#each data.memories as memory (memory.id)}
+					{@const provenance = formatProvenance(memory)}
+					{@const date = dateLabel(memory)}
 					<div class="memory-row" transition:fly={{ y: 8, duration: 160 }}>
 						<div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
 							<!-- Left: meta + content -->
 							<div class="min-w-0 flex-1">
-								<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1 mb-2.5">
+								<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1 mb-1.5">
 									<span class="status-pill {statusPillClass(lifecycle(memory))}">
 										{lifecycle(memory)}
 									</span>
-									<span class="font-mono text-[0.58rem] text-surface-600 tracking-wider">
+									<span class="font-mono text-[0.58rem] text-surface-500 tracking-wider">
 										#{String(memory.id).slice(0, 12)}
 									</span>
-									{#if dateLabel(memory)}
-										<span class="font-mono text-[0.58rem] text-surface-600">
-											{dateLabel(memory)}
+									{#if date}
+										<span class="font-mono text-[0.58rem] text-surface-500">
+											{date}
 										</span>
 									{/if}
 								</div>
+								{#if provenance}
+									<p class="memory-provenance" title={provenance}>{provenance}</p>
+								{/if}
 								<p class="memory-body text-surface-200">{memory.document}</p>
 							</div>
 
