@@ -77,6 +77,10 @@ services:
       - PGPASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       - BACKUP_ROOT=/backups
       - SETTINGS_SOURCE=/settings
+      - EMAIL_WORKER_SOURCE=/email-worker
+      - DOCS_WORKER_SOURCE=/docs-worker
+      - OBSIDIAN_WORKER_SOURCE=/obsidian-worker
+      - GITHUB_WORKER_SOURCE=/github-worker
       - STATUS_PATH=/app/status/backup.json
       - BACKUP_INTERVAL_SECONDS=${BACKUP_INTERVAL_SECONDS:-86400}
       - BACKUP_DB_READY_TIMEOUT_SECONDS=${BACKUP_DB_READY_TIMEOUT_SECONDS:-300}
@@ -86,6 +90,10 @@ services:
       - ./backup.sh:/backup.sh:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/backups:/backups
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings:/settings:ro
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/email-worker:/email-worker:ro
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/docs-worker:/docs-worker:ro
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/obsidian-worker:/obsidian-worker:ro
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/github-worker:/github-worker:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
     networks:
       - memory-internal
