@@ -1517,6 +1517,30 @@ def email_message_id(metadata: Dict[str, Any]) -> Optional[str]:
         return None
     return normalize_message_id(metadata.get("message_id"))
 
+def bind_legacy_mail(cur, metadata, document, has_lifecycle=True):
+    """Claim only one unchanged, epoch-less row. Never infer identity from UID alone."""
+    account, folder, uid = email_identity(metadata)
+    validity = metadata.get("uidvalidity")
+    signature = [metadata.get(k) for k in ("sender", "subject", "date")]
+    if not (account and folder and uid and validity and "message_id" in metadata
+            and all(isinstance(f, str) and f.strip() for f in signature)):
+        return None
+    active = "AND (lifecycle_status IS NULL OR lifecycle_status='active')" if has_lifecycle else ""
+    cur.execute(f"""
+        SELECT id FROM memory_emails
+        WHERE account=%s AND folder=%s AND uid=%s AND sender=%s AND subject=%s AND date=%s
+        AND NULLIF(uidvalidity,'') IS NULL AND NULLIF(message_id,'') IS NULL
+        AND document=%s {active} LIMIT 2 FOR UPDATE
+    """, (account,folder,uid,*signature,document))
+    matches = cur.fetchall()
+    if len(matches) != 1:
+        return None
+    mid = matches[0]["id"]
+    cur.execute("UPDATE memory_emails SET uidvalidity=%s,message_id=%s WHERE id=%s",
+                (str(validity),email_message_id(metadata) or "",mid))
+    return mid
+
+
 @app.post("/remember")
 def remember(data: MemoryCreate, token: str = Depends(verify_token)):
     try:
@@ -1541,6 +1565,11 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                         account, folder, uid = email_identity(metadata)
                         message_id = email_message_id(metadata)
                         uidvalidity = str(metadata["uidvalidity"]) if metadata.get("uidvalidity") is not None else None
+                        if account and folder and uid and uidvalidity and metadata.get("date"):
+                            with conn.cursor() as cur:
+                                # Serialize concurrent replays before checking any identity.
+                                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                                            (json.dumps([account, message_id or [folder,uid]]),))
                         if account and message_id:
                             with conn.cursor() as cur:
                                 cur.execute(
@@ -1591,6 +1620,19 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                                             "deduplicated": True,
                                         },
                                     }
+
+                                claimed = bind_legacy_mail(
+                                    cur, metadata, clean_content,
+                                    "lifecycle_status" in existing_columns(cur, table_name)
+                                    if metadata.get("date") else False,
+                                )
+                                if claimed is not None:
+                                    conn.commit()
+                                    invalidate_search_cache()
+                                    return {"success": True, "memory": {
+                                        "id": claimed, "document": data.content,
+                                        "metadata": metadata, "deduplicated": True,
+                                    }}
 
                     cols = [
                         "document",

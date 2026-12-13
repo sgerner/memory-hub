@@ -120,3 +120,20 @@ class EmailIdentityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_legacy_claim_requires_unique_exact_document():
+    cur = MagicMock()
+    meta = dict(account="one",folder="inbox",uid="2",uidvalidity="3",
+                sender="a",subject="project",date="2026-02-01",message_id="<a@b>")
+    cur.fetchall.return_value = [{"id":10}]
+    assert api.bind_legacy_mail(cur,meta,"exact body") == 10
+    sql, params = cur.execute.call_args_list[0].args
+    assert "document=%s" in sql and "FOR UPDATE" in sql and params[-1] == "exact body"
+    assert cur.execute.call_args.args[1][-1] == 10
+    cur.reset_mock()
+    cur.fetchall.return_value = [{"id":1},{"id":2}]
+    assert api.bind_legacy_mail(cur,meta,"exact body") is None
+    assert cur.execute.call_count == 1
+    assert api.bind_legacy_mail(cur,dict(meta,date=""),"exact body") is None
+    assert cur.execute.call_count == 1
