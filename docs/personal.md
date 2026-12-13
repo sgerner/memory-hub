@@ -95,3 +95,16 @@ For [OpenClaw](https://docs.openclaw.ai/tools/mcp) on the service host (or with 
 ```
 
 Check the runtime can call work brief with an empty args object. It returns unresolved work with overdue and due-today items first, then blockers, then upcoming dates. Use operations usage to inspect call status and output sizes. Neither requires scheduling an LLM or copying source records.
+
+## Recovery
+
+Use Python 3.10+ as the state owner with private, trusted source and target directories.
+
+```sh
+snapshot="$HOME/private-snapshots/$(date +%Y%m%d-%H%M%S)"
+python3 scripts/backup-personal-state.py backup "$HUB_HOME/state" "$snapshot"
+python3 scripts/backup-personal-state.py verify "$snapshot"
+python3 scripts/backup-personal-state.py restore "$snapshot" "$snapshot-check"
+```
+
+If mailbox actions are active add --mail-journal /path/to/journal-volume to backup. The isolated target contains activity.sqlite, optional work.sqlite, files/ and optional mail/actions.sqlite. Each database uses its own SQLite online snapshot. The workspace is locked during file copying. Stop writers first if you require a single point in time across services. Restore only to a new directory, inspect it and stop services before switching state. Keep the existing journal safe and reconcile pending actions before resuming mail. Credentials, grants, original sources and the main database require separate recovery. Snapshots contain private data. Use encrypted off-host storage. Checksums detect corruption and do not authenticate a maliciously replaced snapshot.
