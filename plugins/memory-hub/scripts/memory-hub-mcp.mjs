@@ -245,6 +245,35 @@ function isEnrichmentPending(metadata) {
   return normalized === "true" || normalized === "1" || normalized === "yes";
 }
 
+const PROVENANCE_MAX_LEN = 140;
+
+// The gateway owns provenance formatting. Clients only pass through its
+// bounded string (sanitized and clipped here as defense in depth) and date.
+function boundedProvenance(value) {
+  if (typeof value !== "string") return "";
+  const text = value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/gu, " ").trim();
+  const chars = [...text];
+  return chars.length > PROVENANCE_MAX_LEN ? `${chars.slice(0, PROVENANCE_MAX_LEN - 1).join("")}…` : text;
+}
+
+function boundedRecordedAt(value) {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  const asNumber = Number(trimmed);
+  const isNumeric = typeof value === "number" || /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed);
+  const date = isNumeric
+    ? new Date(Math.abs(asNumber) >= 1e12 ? asNumber : asNumber * 1000)
+    : new Date(trimmed);
+  if (Number.isNaN(date.valueOf())) return null;
+  try {
+    const iso = date.toISOString();
+    return /^\d{4}-\d{2}-\d{2}T/.test(iso) ? iso.slice(0, 10) : null;
+  } catch {
+    return null;
+  }
+}
+
 function compactHit(row) {
   const category = row.category;
   const id = row?.id ?? row?.memory_id;
@@ -257,7 +286,19 @@ function compactHit(row) {
   const flattened = text.replace(/\s+/gu, " ").trim();
   const chars = [...flattened];
   const summary = chars.length > 260 ? `${chars.slice(0, 259).join("")}…` : flattened;
-  return { category, id, summary };
+  const hit = { category, id, summary };
+  if (row.explanation && typeof row.explanation === "object") {
+    hit.explanation = row.explanation;
+  }
+  const provenance = boundedProvenance(row.provenance);
+  if (provenance) {
+    hit.provenance = provenance;
+  }
+  const recordedAt = boundedRecordedAt(row.recorded_at);
+  if (recordedAt) {
+    hit.recorded_at = recordedAt;
+  }
+  return hit;
 }
 
 function compactRecall(response, allowedCategories) {
@@ -265,7 +306,7 @@ function compactRecall(response, allowedCategories) {
   if (Array.isArray(response)) return results;
 
   const compact = { results };
-  for (const key of ["success", "partial", "failed_categories", "timed_out_categories", "searched_categories"]) {
+  for (const key of ["success", "partial", "failed_categories", "timed_out_categories", "searched_categories", "explanation"]) {
     if (Object.hasOwn(response, key)) compact[key] = response[key];
   }
   return compact;
@@ -333,10 +374,11 @@ server.registerTool(
       limit: z.number().int().min(1).max(50).optional(),
       full: z.boolean().optional(),
       includeInactive: z.boolean().optional(),
+      explain: z.boolean().optional(),
       metadata: z.any().optional(),
     }),
   },
-  async ({ query, profile, project, categories, limit, full, includeInactive, metadata }) => {
+  async ({ query, profile, project, categories, limit, full, includeInactive, explain, metadata }) => {
     const selectedProfile = profile || DEFAULT_PROFILE;
     const requestedCategories = validateCategories(categories ?? PROFILE_CATEGORIES[selectedProfile]);
     const selectedProject = project !== undefined
@@ -352,6 +394,7 @@ server.registerTool(
         categories: requestedCategories,
         limit: limit ?? 3,
         include_inactive: includeInactive ?? false,
+        ...(explain ? { explain: true } : {}),
         metadata: parseJson(metadata, {}),
       },
     });
@@ -431,23 +474,27 @@ server.registerTool(
 server.registerTool(
   "memory_read",
   {
-    description: "Read a bounded character slice of one memory. Page with offset/limit (limit is characters, max 16000) instead of memory_get when content may be long.",
+    description: "Read a bounded character slice of one memory. Page with offset/limit (limit is characters, max 16000) instead of memory_get when content may be long. Set includeInactive to inspect archived or forgotten records.",
     inputSchema: z.object({
       category: z.string().min(1),
       memoryId: z.string().min(1),
       offset: z.number().int().min(0).optional(),
       limit: z.number().int().min(1).max(16000).optional(),
+      includeInactive: z.boolean().optional(),
     }),
   },
-  async ({ category, memoryId, offset, limit }) =>
-    textResult(
+  async ({ category, memoryId, offset, limit, includeInactive }) => {
+    const params = new URLSearchParams({
+      offset: String(offset ?? 0),
+      limit: String(limit ?? 4000),
+    });
+    if (includeInactive === true) params.set("include_inactive", "true");
+    return textResult(
       await gatewayRequest(
-        `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/read?${new URLSearchParams({
-          offset: String(offset ?? 0),
-          limit: String(limit ?? 4000),
-        })}`
+        `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/read?${params}`
       )
-    )
+    );
+  }
 );
 
 server.registerTool(
@@ -479,16 +526,19 @@ server.registerTool(
 server.registerTool(
   "memory_open",
   {
-    description: "Get the dashboard URL ({url, ...}) for one memory, to share with the user.",
+    description: "Get the dashboard URL ({url, ...}) for one memory, to share with the user. Set includeInactive for archived or forgotten records.",
     inputSchema: z.object({
       category: z.string().min(1),
       memoryId: z.string().min(1),
+      includeInactive: z.boolean().optional(),
     }),
   },
-  async ({ category, memoryId }) =>
-    textResult(
-      await gatewayRequest(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/open`)
-    )
+  async ({ category, memoryId, includeInactive }) => {
+    const query = includeInactive === true ? "?include_inactive=true" : "";
+    return textResult(
+      await gatewayRequest(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/open${query}`)
+    );
+  }
 );
 
 server.registerTool(

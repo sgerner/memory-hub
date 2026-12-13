@@ -6,10 +6,16 @@ type LoadFn = (event: { url: URL }) => Promise<Record<string, unknown>>;
 type ActionFn = (event: { request: Request }) => Promise<Record<string, unknown>>;
 type ActionsMap = Record<'archive' | 'forget' | 'restore', ActionFn>;
 
+
+type RecallActionFn = (event: { request: Request }) => Promise<Record<string, unknown>>;
+
 describe('home route +page.server.ts load', () => {
 	let vite: ViteDevServer;
 	let load: LoadFn;
 	let actions: ActionsMap;
+
+
+	let recallAction: RecallActionFn;
 	const originalFetch = globalThis.fetch;
 	const originalGatewayUrl = process.env.MEMORY_GATEWAY_URL;
 	const originalGatewayToken = process.env.MEMORY_GATEWAY_TOKEN;
@@ -27,10 +33,13 @@ describe('home route +page.server.ts load', () => {
 		});
 		const mod = (await vite.ssrLoadModule('/src/routes/+page.server.ts')) as {
 			load: LoadFn;
-			actions: ActionsMap;
+			actions: ActionsMap & { recall: RecallActionFn };
 		};
 		load = mod.load;
 		actions = mod.actions;
+
+
+		recallAction = mod.actions.recall;
 	});
 
 	after(async () => {
@@ -232,5 +241,102 @@ describe('home route +page.server.ts load', () => {
 			}
 		}
 		assert.equal(fetchCalls, 0, 'invalid lifecycle references must never call the gateway');
+	});
+
+
+
+	it('recall action omits explain when unchecked and returns recallResults without explanation', async () => {
+		const bodies: Array<Record<string, unknown>> = [];
+		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			bodies.push(JSON.parse(String(init?.body ?? '{}')));
+			return new Response(
+				JSON.stringify({
+					results: [
+						{
+							category: 'agent',
+							id: 'mem-1',
+							document: 'Prefer Authentik forward auth.',
+							metadata: { lifecycle_status: 'active' },
+							distance: 0.15
+						},
+						{
+							category: 'code',
+							id: 'mem-2',
+							document: 'Traefik forwardAuth middleware',
+							metadata: { lifecycle_status: 'active' },
+							distance: null,
+							score: 0.64
+						}
+					]
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } }
+			);
+		}) as typeof fetch;
+
+		const formData = new FormData();
+		formData.set('query', 'forward auth');
+		const request = new Request('http://localhost/?/recall', { method: 'POST', body: formData });
+		const result = await recallAction({ request });
+
+		assert.equal(bodies.length, 1);
+		assert.equal('explain' in bodies[0], false, 'explain must be omitted when unchecked');
+		assert.equal(result.explain, false);
+		assert.equal(result.recallExplanation, null);
+		assert.equal((result.recallResults as unknown[]).length, 2);
+	});
+
+	it('recall action forwards explain: true when checked and returns top-level and per-hit explanations', async () => {
+		const bodies: Array<Record<string, unknown>> = [];
+		const topExplanation = {
+			reranker_applied: true,
+			lexical_timed_out: true,
+			budget_timed_out: false,
+			cache_hit: false,
+			latency_ms: 142
+		};
+		const hitExplanation = {
+			matched_via: 'hybrid',
+			vector_score: 0.842,
+			text_score: 0.61,
+			recency_multiplier: 0.96,
+			hybrid_score: 0.781,
+			cross_encoder_score: 0.914,
+			ranked_by: 'cross_encoder'
+		};
+
+		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			bodies.push(JSON.parse(String(init?.body ?? '{}')));
+			return new Response(
+				JSON.stringify({
+					results: [
+						{
+							category: 'agent',
+							id: 'mem-1',
+							document: 'Prefer Authentik forward auth.',
+							metadata: { lifecycle_status: 'active' },
+							distance: 0.158,
+							explanation: hitExplanation
+						}
+					],
+					explanation: topExplanation
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } }
+			);
+		}) as typeof fetch;
+
+		const formData = new FormData();
+		formData.set('query', 'forward auth');
+		formData.set('explain', 'true');
+		const request = new Request('http://localhost/?/recall', { method: 'POST', body: formData });
+		const result = await recallAction({ request });
+
+		assert.equal(bodies.length, 1);
+		assert.equal(bodies[0].explain, true);
+		assert.equal(result.explain, true);
+		assert.deepEqual(result.recallExplanation, topExplanation);
+		assert.deepEqual(
+			(result.recallResults as Array<{ explanation?: unknown }>)[0].explanation,
+			hitExplanation
+		);
 	});
 });

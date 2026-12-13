@@ -1,11 +1,12 @@
 <script lang="ts">
+	import { enhance } from '$app/forms';
 	import Markdown from '$lib/Markdown.svelte';
 	import { parseMarkdown } from '$lib/markdown';
 	import { formatProvenance } from '$lib/provenance';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade, fly } from 'svelte/transition';
 
-	let { data } = $props();
+	let { data, form } = $props();
 
 	const blocks = $derived(parseMarkdown(data.memory.document));
 	const provenance = $derived(formatProvenance(data.memory));
@@ -25,6 +26,20 @@
 	let copyStatus = $state('');
 	let copying = $state(false);
 	let copyTimer: ReturnType<typeof setTimeout> | undefined;
+	let pendingLifecycle = $state<string | null>(null);
+	let reasonInput = $state('');
+
+	const enhanceLifecycle = ({ action }: { action: URL }) => {
+		pendingLifecycle = action.search.replace(/^\?\//, '') || 'lifecycle';
+		return async ({ update, result }: { update: () => Promise<void>; result: { type: string } }) => {
+			try {
+				await update();
+				if (result.type === 'success') reasonInput = '';
+			} finally {
+				pendingLifecycle = null;
+			}
+		};
+	};
 
 	async function copyLink() {
 		if (copying) return;
@@ -99,11 +114,25 @@
 						<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath + '?preview=pdf'} target="_blank" rel="noopener noreferrer">View PDF</a>
 					{/if}
 				{/if}
+				<form method="POST" class="flex flex-wrap items-center gap-2" use:enhance={enhanceLifecycle} aria-busy={pendingLifecycle !== null}>
+					<label class="sr-only" for="reader-lifecycle-reason">Lifecycle reason</label>
+					<input id="reader-lifecycle-reason" class="input min-h-11 w-44" type="text" name="reason" bind:value={reasonInput} maxlength="500" placeholder="Reason (optional)" disabled={pendingLifecycle !== null}/>
+					{#if lifecycle === 'active'}
+						<button type="submit" formaction="?/archive" class="btn preset-tonal-warning min-h-11" disabled={pendingLifecycle !== null}>{pendingLifecycle === 'archive' ? 'archiving…' : 'archive'}</button>
+						<button type="submit" formaction="?/forget" class="btn preset-tonal-error min-h-11" disabled={pendingLifecycle !== null}>{pendingLifecycle === 'forget' ? 'forgetting…' : 'forget'}</button>
+					{:else}
+						<button type="submit" formaction="?/restore" class="btn preset-tonal-success min-h-11" disabled={pendingLifecycle !== null}>{pendingLifecycle === 'restore' ? 'restoring…' : 'restore'}</button>
+					{/if}
+				</form>
 				<span id="copy-status" role="status" aria-live="polite" class="min-h-5 w-full text-sm text-primary-300 lg:text-right">
 					{#if copyStatus}{copyStatus}{/if}
 				</span>
 			</div>
 		</header>
+
+		{#if form?.message}
+			<p role="status" class="card mt-6 p-4 text-sm {form.error ? 'preset-tonal-error' : 'preset-tonal-primary'}" transition:fade={{ duration: reduceMotion ? 0 : 180 }}>{form.message}</p>
+		{/if}
 
 		<div class="grid gap-12 pt-10 lg:grid-cols-3">
 			<div class="min-w-0 lg:col-span-2">
@@ -168,7 +197,7 @@
 									{#if data.thread.hasPrev}
 										<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={threadOffsetParam(data.thread.prevOffset)} rel="prev">← newer messages</a>
 									{:else}
-										<span class="btn preset-tonal-surface pointer-events-none opacity-50" aria-disabled="true">← newer messages</span>
+										<button type="button" class="btn preset-tonal-surface opacity-50" disabled>← newer messages</button>
 									{/if}
 									<span class="text-sm text-surface-400">
 										{data.thread.messages.length ? `Showing ${data.thread.rangeStart}–${data.thread.rangeEnd} of ${data.thread.total}` : 'No messages'}
@@ -176,7 +205,7 @@
 									{#if data.thread.hasNext}
 										<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={threadOffsetParam(data.thread.nextOffset)} rel="next">older messages →</a>
 									{:else}
-										<span class="btn preset-tonal-surface pointer-events-none opacity-50" aria-disabled="true">older messages →</span>
+										<button type="button" class="btn preset-tonal-surface opacity-50" disabled>older messages →</button>
 									{/if}
 								</nav>
 							{/if}
@@ -192,7 +221,7 @@
 						{#each data.provenanceDetails as detail (detail.label)}
 							<div class="py-3">
 								<dt class="text-sm text-surface-500">{detail.label}</dt>
-								<dd class="mt-1 text-sm leading-relaxed text-surface-100 wrap-anywhere">{detail.value}</dd>
+								<dd class="mt-1 text-sm leading-relaxed text-surface-100 wrap-anywhere">{#if detail.href}<a class="text-primary-300 underline underline-offset-2 transition-colors hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={detail.href}>{detail.value} <span aria-hidden="true">→</span></a>{:else}{detail.value}{/if}</dd>
 							</div>
 						{/each}
 					</dl>

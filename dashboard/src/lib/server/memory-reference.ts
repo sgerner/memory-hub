@@ -1,17 +1,7 @@
 import { error } from '@sveltejs/kit';
 
-export const MEMORY_CATEGORIES = ['agent', 'emails', 'obsidian', 'documents', 'code'] as const;
-export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number];
-
-export const MEMORY_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
-
-export function isValidMemoryCategory(category: string): category is MemoryCategory {
-	return (MEMORY_CATEGORIES as readonly string[]).includes(category);
-}
-
-export function isValidMemoryId(id: string): boolean {
-	return MEMORY_ID_PATTERN.test(id);
-}
+import { isValidMemoryCategory, isValidMemoryId, type MemoryCategory } from '../memory-reader.ts';
+export { MEMORY_CATEGORIES, MEMORY_ID_PATTERN, isValidMemoryCategory, isValidMemoryId, type MemoryCategory } from '../memory-reader.ts';
 
 export function validateMemoryReference(
 	category: string,

@@ -104,3 +104,89 @@ test("OpenCode memory_supersede forwards metadata and inheritProjectScope withou
   assert.deepEqual(requests[1].body.metadata, { project: "other-repo", topic: "infra" });
   assert.equal(requests[1].body.inherit_project_scope, false);
 });
+
+
+test("OpenCode memory_recall forwards opt-in explain and preserves explanation in compact mode", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  delete process.env.MEMORY_HUB_PROFILE;
+  delete process.env.MEMORY_HUB_PROJECT;
+  const requests = [];
+  const hitExplanation = {
+    matched_via: "lexical",
+    vector_score: 0,
+    text_score: 0.64,
+    recency_multiplier: 1,
+    hybrid_score: 0.64,
+    cross_encoder_score: null,
+    ranked_by: "hybrid",
+  };
+  const topExplanation = {
+    reranker_applied: false,
+    lexical_timed_out: false,
+    budget_timed_out: false,
+    cache_hit: false,
+    latency_ms: 48,
+  };
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    const body = JSON.parse(init.body);
+    requests.push(body);
+    if (body.explain) {
+      return Response.json({
+        results: [{ category: "code", id: "mem-2", summary: "Traefik forwardAuth", explanation: hitExplanation }],
+        explanation: topExplanation,
+      });
+    }
+    return Response.json({
+      results: [{ category: "code", id: "mem-2", summary: "Traefik forwardAuth" }],
+    });
+  });
+
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+  const defaultOut = JSON.parse(await tool.memory_recall.execute({ query: "forwardAuth" }));
+  assert.equal("explain" in requests[0], false);
+  assert.equal("explanation" in defaultOut, false);
+  assert.equal("explanation" in defaultOut.results[0], false);
+
+  const explainOut = JSON.parse(await tool.memory_recall.execute({ query: "forwardAuth", explain: true }));
+  assert.equal(requests[1].explain, true);
+  assert.equal(requests[1].compact, true);
+  assert.deepEqual(explainOut.explanation, topExplanation);
+  assert.deepEqual(explainOut.results[0].explanation, hitExplanation);
+});
+test("memory_read/open forward includeInactive and memory_restore posts to restore endpoint", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  const previousUrl = process.env.MEMORY_GATEWAY_URL;
+  process.env.MEMORY_GATEWAY_URL = "http://127.0.0.1:3112";
+  t.after(() => {
+    if (previousUrl === undefined) delete process.env.MEMORY_GATEWAY_URL;
+    else process.env.MEMORY_GATEWAY_URL = previousUrl;
+  });
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({ url: String(url), method: init?.method || "GET", body: init?.body ? JSON.parse(init.body) : null });
+    return Response.json({ id: "4821", category: "agent", lifecycle_status: "active", success: true });
+  });
+  const { tool } = await MemoryHubPlugin({});
+  assert.ok(tool.memory_restore, "memory_restore should be registered");
+
+  await tool.memory_read.execute({ category: "agent", memoryId: "4821", includeInactive: true });
+  assert.equal(calls.at(-1).url, "http://127.0.0.1:3112/v1/memories/agent/4821/read?offset=0&limit=4000&include_inactive=true");
+
+  await tool.memory_open.execute({ category: "agent", memoryId: "4821", includeInactive: true });
+  assert.equal(calls.at(-1).url, "http://127.0.0.1:3112/v1/memories/agent/4821/open?include_inactive=true");
+
+  const restored = JSON.parse(await tool.memory_restore.execute({
+    category: "agent",
+    memoryId: "4821",
+    reason: "Archived by mistake",
+    sourceAgent: "opencode-audit",
+  }));
+  assert.equal(restored.success, true);
+  assert.deepEqual(calls.at(-1), {
+    url: "http://127.0.0.1:3112/v1/memories/agent/4821/restore",
+    method: "POST",
+    body: { reason: "Archived by mistake", source_agent: "opencode-audit" },
+  });
+
+  await assert.rejects(tool.memory_restore.execute({ category: "", memoryId: "4821", reason: "nope" }));
+});

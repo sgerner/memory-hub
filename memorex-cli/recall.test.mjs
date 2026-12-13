@@ -163,6 +163,12 @@ test("both MCP adapters expose bounded memory_read/memory_thread/memory_open alo
       assert.equal(JSON.parse(open.content[0].text).url, "https://dashboard.example/m/1");
       assert.equal(paths.at(-1), "/v1/memories/agent/1/open");
 
+      await call({ category: "agent", memoryId: "1", includeInactive: true }, "memory_read");
+      assert.equal(paths.at(-1), "/v1/memories/agent/1/read?offset=0&limit=4000&include_inactive=true");
+
+      await call({ category: "agent", memoryId: "1", includeInactive: true }, "memory_open");
+      assert.equal(paths.at(-1), "/v1/memories/agent/1/open?include_inactive=true");
+
       const sent = paths.length;
       assert.ok((await call({ category: "agent", memoryId: "1" }, "memory_thread")).isError);
       assert.ok((await call({ category: "emails", memoryId: "1", limit: 31 }, "memory_thread")).isError);
@@ -279,4 +285,216 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
       await client.close();
     }
   }
+});
+
+
+
+for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
+  test(plugin + " MCP forwards opt-in explain and preserves explanation in compact mode", async t => {
+    const calls = [];
+    const hitExplanation = {
+      matched_via: "hybrid",
+      vector_score: 0.842,
+      text_score: 0.61,
+      recency_multiplier: 0.96,
+      hybrid_score: 0.781,
+      cross_encoder_score: 0.914,
+      ranked_by: "cross_encoder",
+    };
+    const topExplanation = {
+      reranker_applied: true,
+      lexical_timed_out: true,
+      budget_timed_out: false,
+      cache_hit: false,
+      latency_ms: 142,
+    };
+    const server = createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      calls.push(body);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (body.explain) {
+        res.end(JSON.stringify({
+          results: [{
+            category: "agent",
+            id: "mem-1",
+            summary: "Prefer Authentik forward auth.",
+            explanation: hitExplanation,
+          }],
+          searched_categories: body.categories,
+          explanation: topExplanation,
+        }));
+        return;
+      }
+      res.end(JSON.stringify({
+        results: [{ category: "agent", id: "mem-1", summary: "Prefer Authentik forward auth." }],
+        searched_categories: body.categories,
+      }));
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+
+    const url = "http://127.0.0.1:" + server.address().port;
+    const env = { PATH: process.env.PATH, MEMORY_GATEWAY_URL: url, MEMORY_GATEWAY_TOKEN: "test" };
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    t.after(() => client.close());
+
+    const defaultRes = await client.callTool({ name: "memory_recall", arguments: { query: "forward auth" } });
+    assert.ok(!defaultRes.isError, defaultRes.content[0].text);
+    assert.equal("explain" in calls[0], false, "explain must be omitted by default");
+    const defaultPayload = JSON.parse(defaultRes.content[0].text);
+    assert.equal("explanation" in defaultPayload, false);
+    assert.deepEqual(Object.keys(defaultPayload.results[0]).sort(), ["category", "id", "summary"]);
+
+    const explainRes = await client.callTool({
+      name: "memory_recall",
+      arguments: { query: "forward auth", explain: true },
+    });
+    assert.ok(!explainRes.isError, explainRes.content[0].text);
+    assert.equal(calls[1].explain, true);
+    assert.equal(calls[1].compact, true);
+    const explainPayload = JSON.parse(explainRes.content[0].text);
+    assert.deepEqual(explainPayload.explanation, topExplanation);
+    assert.deepEqual(explainPayload.results[0].explanation, hitExplanation);
+  });
+}
+
+
+
+test("CLI and both MCP adapters pass through bounded gateway provenance/dates only, with no extra requests", async t => {
+  let requestCount = 0;
+  const server = createServer(async (req, res) => {
+    requestCount += 1;
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (body.query === "compact-gw") {
+      res.end(JSON.stringify({
+        results: [{
+          category: "agent",
+          id: 7,
+          summary: "Gateway compact hit",
+          provenance: "decision · source: codex-hook · by: codex",
+          recorded_at: "2026-12-09",
+        }],
+        searched_categories: body.categories,
+      }));
+      return;
+    }
+    if (body.query === "hostile-gw") {
+      res.end(JSON.stringify({
+        results: [{
+          category: "agent",
+          id: 9,
+          summary: "Hostile hit",
+          provenance: "repo: a/b\ninjected\u0000 " + "y".repeat(300),
+          recorded_at: "not-a-date",
+          metadata: {
+            repo: "sgerner/memory-hub",
+            sender: "Alice Example <alice@example.com>",
+            updated_at: 1731542400,
+          },
+        }],
+        searched_categories: body.categories,
+      }));
+      return;
+    }
+    res.end(JSON.stringify({
+      results: [{
+        category: "code",
+        id: 8,
+        document: "Legacy uncompacted hit",
+        metadata: {
+          repo: "sgerner/memory-hub",
+          path: "agent-gateway/main.py",
+          source: "code",
+          updated_at: 1731542400,
+        },
+      }],
+      searched_categories: body.categories,
+    }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const url = "http://127.0.0.1:" + server.address().port;
+  const env = {
+    PATH: process.env.PATH,
+    MEMORY_HUB_PROJECT: "demo",
+    MEMORY_GATEWAY_URL: url,
+    MEMORY_GATEWAY_TOKEN: "test",
+    MEMOREX_URL: url,
+    MEMOREX_TOKEN: "test",
+  };
+
+  const compactCli = JSON.parse((await run(process.execPath, [cli, "recall", "compact-gw"], { env })).stdout);
+  assert.deepEqual(compactCli.results, [{
+    category: "agent",
+    id: 7,
+    summary: "Gateway compact hit",
+    provenance: "decision · source: codex-hook · by: codex",
+    recorded_at: "2026-12-09",
+  }]);
+
+  // Metadata-only rows get no synthesized provenance or date: formatting is the gateway's job.
+  const legacyCli = JSON.parse((await run(process.execPath, [cli, "recall", "legacy-gw"], { env })).stdout);
+  assert.deepEqual(legacyCli.results, [{
+    category: "code",
+    id: 8,
+    summary: "Legacy uncompacted hit",
+  }]);
+
+  const hostileCli = JSON.parse((await run(process.execPath, [cli, "recall", "hostile-gw"], { env })).stdout).results[0];
+  assert.equal(hostileCli.summary, "Hostile hit");
+  assert.equal([...hostileCli.provenance].length, 140);
+  assert.ok(hostileCli.provenance.startsWith("repo: a/b injected"));
+  assert.ok(hostileCli.provenance.endsWith("…"));
+  assert.ok(!hostileCli.provenance.includes("\n"));
+  assert.ok(!("recorded_at" in hostileCli));
+
+  for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    try {
+      const compactMcp = await client.callTool({ name: "memory_recall", arguments: { query: "compact-gw" } });
+      assert.ok(!compactMcp.isError, compactMcp.content[0].text);
+      assert.deepEqual(JSON.parse(compactMcp.content[0].text).results, [{
+        category: "agent",
+        id: 7,
+        summary: "Gateway compact hit",
+        provenance: "decision · source: codex-hook · by: codex",
+        recorded_at: "2026-12-09",
+      }]);
+
+      const legacyMcp = await client.callTool({ name: "memory_recall", arguments: { query: "legacy-gw" } });
+      assert.ok(!legacyMcp.isError, legacyMcp.content[0].text);
+      assert.deepEqual(JSON.parse(legacyMcp.content[0].text).results, [{
+        category: "code",
+        id: 8,
+        summary: "Legacy uncompacted hit",
+      }]);
+
+      const hostileMcp = await client.callTool({ name: "memory_recall", arguments: { query: "hostile-gw" } });
+      assert.ok(!hostileMcp.isError, hostileMcp.content[0].text);
+      const hostileHit = JSON.parse(hostileMcp.content[0].text).results[0];
+      assert.equal([...hostileHit.provenance].length, 140);
+      assert.ok(hostileHit.provenance.startsWith("repo: a/b injected"));
+      assert.ok(!hostileHit.provenance.includes("\n"));
+      assert.ok(!("recorded_at" in hostileHit));
+    } finally {
+      await client.close();
+    }
+  }
+  // 3 CLI recalls + 3 recalls per MCP adapter, and nothing else.
+  assert.equal(requestCount, 9);
 });

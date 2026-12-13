@@ -1,10 +1,21 @@
 import { fail } from '@sveltejs/kit';
 import { MEMORY_CATEGORIES, MEMORY_ID_PATTERN, gateway } from '$lib/server/gateway';
+import type { HitExplanation, RecallExplanation } from '$lib/recall-explain';
 import { loadObservability } from '$lib/server/observability';
 import type { Actions, PageServerLoad } from './$types';
 
 type Metadata = Record<string, string | number | boolean | null>;
-type Memory = { category: string; id: string; document: string; metadata: Metadata; distance?: number };
+type Memory = {
+	category: string;
+	id: string;
+	document: string;
+	metadata: Metadata;
+	distance?: number | null;
+	score?: number | null;
+	cross_encoder_score?: number | null;
+	lexical_rank?: number | null;
+	explanation?: HitExplanation | null;
+};
 
 type QueueStatus = {
 	totals: {
@@ -63,17 +74,26 @@ export const actions: Actions = {
 		const input = await request.formData();
 		const query = String(input.get('query') ?? '').trim();
 		const category = String(input.get('category') ?? '');
+		const explain = input.get('explain') === 'true' || input.get('explain') === 'on';
 		if (!query) return fail(400, { operation: 'recall', message: 'Enter a search query.' });
-		const result = await gateway<{ results: Memory[] }>('/v1/recall', {
+		const result = await gateway<{ results: Memory[]; explanation?: RecallExplanation }>('/v1/recall', {
 			method: 'POST',
 			body: JSON.stringify({
 				query,
 				categories: categories.includes(category) ? [category] : undefined,
 				limit: 12,
-				include_inactive: input.get('include_inactive') === 'true'
+				include_inactive: input.get('include_inactive') === 'true',
+				...(explain ? { explain: true } : {})
 			})
 		});
-		return { operation: 'recall', query, recallResults: result.results };
+		return {
+			operation: 'recall',
+			query,
+			category,
+			explain,
+			recallResults: result.results,
+			recallExplanation: explain ? (result.explanation ?? null) : null
+		};
 	},
 	store: async ({ request }) => {
 		const input = await request.formData();

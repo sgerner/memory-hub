@@ -346,7 +346,7 @@
 				{#if newestHref}
 					<a class="btn preset-tonal-surface" href={newestHref} rel="prev">← newest messages</a>
 				{:else}
-					<span class="btn preset-tonal-surface pointer-events-none opacity-40" aria-disabled="true">← newest messages</span>
+					<button type="button" class="btn preset-tonal-surface opacity-40" disabled>← newest messages</button>
 				{/if}
 				<span class="text-sm text-surface-300">
 					{data.before_uid ? 'Older page' : 'Newest page'}
@@ -354,7 +354,7 @@
 				{#if olderHref}
 					<a class="btn preset-tonal-surface" href={olderHref} rel="next">older messages →</a>
 				{:else}
-					<span class="btn preset-tonal-surface pointer-events-none opacity-40" aria-disabled="true">older messages →</span>
+					<button type="button" class="btn preset-tonal-surface opacity-40" disabled>older messages →</button>
 				{/if}
 			</nav>
 		{/if}
@@ -462,7 +462,7 @@
 		{/if}
 
 		{#if preview}
-			<div
+			<section
 				class="mt-10 border-t border-surface-800 pt-8"
 				aria-labelledby="preview-card-heading"
 				transition:fade={{ duration: prefersReducedMotion.current ? 0 : 200 }}
@@ -486,8 +486,9 @@
 						<dd class="mt-1 text-sm break-all text-surface-100">{preview.version || '—'}</dd>
 					</div>
 				</dl>
-				<p class="mt-8 text-sm font-medium text-surface-300">Body</p>
-				<pre class="mt-2 max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-surface-800 bg-surface-900 p-4 text-sm leading-relaxed text-surface-100">{preview.body || '(empty)'}</pre>
+				<p id="preview-body-label" class="mt-8 text-sm font-medium text-surface-300">Body</p>
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<pre tabindex="0" role="region" aria-labelledby="preview-body-label" class="mt-2 max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-surface-800 bg-surface-900 p-4 text-sm leading-relaxed text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">{preview.body || '(empty)'}</pre>
 
 				<form method="POST" action="?/send" use:enhance={makeEnhancer('send')} class="mt-8 flex flex-col items-start gap-4 border-t border-surface-800 pt-6" aria-busy={busy('send')}>
 					<input type="hidden" name="request_id" value={`${data.nonce}-send`} />
@@ -505,7 +506,7 @@
 						<p class="text-sm text-surface-500">This preview has no version, so it cannot be sent.</p>
 					{/if}
 				</form>
-			</div>
+			</section>
 		{/if}
 	</section>
 

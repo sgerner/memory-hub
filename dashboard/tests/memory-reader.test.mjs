@@ -49,16 +49,32 @@ const agentMemory = {
 	category: 'agent',
 	id: 'mem-1',
 	document:
-		'# Decision\n\n<script>alert(1)</script> **bold** [bad](javascript:alert(1)) [ok](https://example.com/page)\n\n' +
+		'# Decision\n\n<script>alert(1)</script> **bold** [bad](javascript:alert(1)) [ok](https://example.com/page)\n\n```js\nconst wideLine = "abcdefghijklmnopqrstuvwxyz0123456789";\n```\n\n| Key | Value |\n| --- | --- |\n| status | active |\n\n' +
 		'Detail line for preview truncation check. '.repeat(50) +
 		`\n\n${fullTailMarker}`,
-	metadata: { memory_kind: 'decision', source: 'test', recorded_at: '2026-12-09T18:30:00Z' }
+	metadata: {
+		memory_kind: 'decision',
+		source: 'test',
+		recorded_at: '2026-12-09T18:30:00Z',
+		lifecycle_status: 'archived',
+		archived_at: '2026-12-11T14:14:00Z',
+		archive_reason: 'Superseded by updated policy',
+		superseded_by_category: 'agent',
+		superseded_by_id: 'mem-2',
+		supersedes_id: 'mem-0'
+	}
 };
 const emailMemory = {
 	category: 'emails',
 	id: 'e1',
 	document: 'Latest email body.',
 	metadata: { subject: 'Friday deploy', sender: 'Alice <alice@example.com>', recorded_at: '2026-12-10T09:00:00Z' }
+};
+const deepQuoteMemory = {
+	category: 'code',
+	id: 'test-doc',
+	document: '> '.repeat(5000) + 'marker',
+	metadata: { source: 'test', recorded_at: '2026-12-11T09:00:00Z' }
 };
 
 function startFakeGateway(port) {
@@ -77,6 +93,12 @@ function startFakeGateway(port) {
 			});
 		}
 		if (pathname === '/v1/recall') return send(200, { results: [agentMemory] });
+		if (pathname === '/v1/memories/agent/mem-1/restore' && req.method === 'POST') {
+			agentMemory.metadata.lifecycle_status = 'active';
+			agentMemory.metadata.restored_at = '2026-12-12T10:00:00Z';
+			agentMemory.metadata.restore_reason = 'Audit restore';
+			return send(200, { success: true, memory: agentMemory });
+		}
 		if (pathname === '/v1/memories/agent/mem-1') return send(200, agentMemory);
 		if (pathname === '/v1/memories/agent') {
 			const maxCharsRaw = url.searchParams.get('document_max_chars');
@@ -98,6 +120,7 @@ function startFakeGateway(port) {
 		}
 		if (pathname === '/v1/memories/emails/e1/attachments') return send(503, { detail: 'attachments down' });
 		if (pathname === '/v1/memories/emails/e1') return send(200, emailMemory);
+		if (pathname === '/v1/memories/code/test-doc') return send(200, deepQuoteMemory);
 		return send(404, { detail: `Unexpected: ${pathname}` });
 	});
 	return new Promise((resolve, reject) => {
@@ -146,6 +169,9 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 			'overview list should request truncated preview via document_max_chars=1500'
 		);
 
+
+		assert.ok(home.includes('href="/memories/agent/mem-2"'), 'list should link to replacement memory');
+
 		// Recall results link to the reader too.
 		const form = new URLSearchParams({ query: 'decision', category: '' });
 		const recallRes = await fetch(`${baseUrl}/?/recall`, {
@@ -169,9 +195,38 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(reader.includes('href="https://example.com/page"'), 'safe links kept');
 		assert.ok(reader.includes('<strong>bold</strong>'), 'markdown bold rendered');
 		assert.ok(reader.includes(fullTailMarker), 'reader route must render the full untruncated document');
+
+
+		assert.match(
+			reader,
+			/<pre[^>]*tabindex="0"[^>]*role="region"[^>]*aria-label="Code block"[^>]*class="[^"]*overflow-x-auto[^"]*"[^>]*>/,
+			'markdown code block is keyboard-focusable with region role and label'
+		);
+		assert.match(
+			reader,
+			/<div[^>]*tabindex="0"[^>]*role="region"[^>]*aria-label="Data table"[^>]*class="[^"]*overflow-x-auto[^"]*"[^>]*>/,
+			'markdown table wrapper is keyboard-focusable with region role and label'
+		);
 		assert.ok(reader.includes('decision'), 'provenance shown');
 		assert.ok(reader.includes('copy link'), 'copy link action shown');
+		assert.ok(reader.includes('href="/memories/agent/mem-2"'), 'sidebar should link to Superseded by target');
+		assert.ok(reader.includes('href="/memories/agent/mem-0"'), 'sidebar should link to Supersedes target');
+		assert.ok(reader.includes('Superseded by updated policy'), 'sidebar should include archive reason');
+		assert.ok(reader.includes('formaction="?/restore"'), 'archived reader should expose restore action');
 		assert.ok(!reader.includes('href="/memories/agent/mem-1/original"'), 'no original for agent notes');
+
+		// Submitting restore updates lifecycle status and reflects active on reload.
+		const restoreRes = await fetch(`${baseUrl}/memories/agent/mem-1?/restore`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
+			body: new URLSearchParams({ reason: 'Audit restore' }).toString()
+		});
+		assert.equal(restoreRes.status, 200, `restore action failed; stderr=${stderr}`);
+		const reloadedRes = await fetch(`${baseUrl}/memories/agent/mem-1`);
+		assert.equal(reloadedRes.status, 200, stderr);
+		const reloaded = await reloadedRes.text();
+		assert.ok(reloaded.includes('formaction="?/archive"'), 'reloaded active reader should expose archive action');
+		assert.ok(reloaded.includes('Audit restore'), 'reloaded reader should show restore reason');
 
 		// Email reader: thread preview + pagination survive attachments failure.
 		const emailRes = await fetch(`${baseUrl}/memories/emails/e1`);
@@ -181,6 +236,12 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(email.includes('Earlier thread body'), 'thread preview shown');
 		assert.ok(email.includes('partial'), 'partial thread notice shown');
 		assert.ok(email.includes('?thread_offset=10'), 'thread next page link shown');
+		assert.ok(!email.includes('aria-disabled="true"'), 'disabled thread pager must not use span with aria-disabled');
+		assert.match(
+			email,
+			/<button[^>]*type="button"[^>]*class="btn preset-tonal-surface[^"]*"[^>]*disabled[^>]*>← newer messages<\/button>/,
+			'disabled thread pager control renders as native disabled button'
+		);
 		assert.ok(email.includes('href="/memories/emails/e1/original"'), 'email original link shown');
 		assert.ok(email.includes('Attachments are unavailable'), 'attachments degrade gracefully');
 		assert.ok(email.includes('href="/memories/emails/e0"'), 'thread message links to its reader');
@@ -201,6 +262,14 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.equal(badArchiveBody.type, 'failure', `expected failure action result; stderr=${stderr}`);
 		assert.equal(badArchiveBody.status, 400, `expected 400 action failure for dot-segment ID; stderr=${stderr}`);
 		assert.ok(String(badArchiveBody.data).includes('Invalid memory reference.'));
+
+
+
+		// Deeply nested blockquotes must not overflow the SSR call stack.
+		const deepQuoteRes = await fetch(`${baseUrl}/memories/code/test-doc`);
+		assert.equal(deepQuoteRes.status, 200, stderr);
+		const deepQuote = await deepQuoteRes.text();
+		assert.ok(deepQuote.includes('marker'), 'deeply nested blockquote preserves content');
 	} finally {
 		proc.kill('SIGTERM');
 		await new Promise((resolve) => proc.once('exit', resolve));

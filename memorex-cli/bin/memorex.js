@@ -277,6 +277,35 @@ function isEnrichmentPending(metadata) {
   return normalized === "true" || normalized === "1" || normalized === "yes";
 }
 
+const PROVENANCE_MAX_LEN = 140;
+
+// The gateway owns provenance formatting. Clients only pass through its
+// bounded string (sanitized and clipped here as defense in depth) and date.
+function boundedProvenance(value) {
+  if (typeof value !== "string") return "";
+  const text = value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/gu, " ").trim();
+  const chars = [...text];
+  return chars.length > PROVENANCE_MAX_LEN ? `${chars.slice(0, PROVENANCE_MAX_LEN - 1).join("")}…` : text;
+}
+
+function boundedRecordedAt(value) {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  const asNumber = Number(trimmed);
+  const isNumeric = typeof value === "number" || /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed);
+  const date = isNumeric
+    ? new Date(Math.abs(asNumber) >= 1e12 ? asNumber : asNumber * 1000)
+    : new Date(trimmed);
+  if (Number.isNaN(date.valueOf())) return null;
+  try {
+    const iso = date.toISOString();
+    return /^\d{4}-\d{2}-\d{2}T/.test(iso) ? iso.slice(0, 10) : null;
+  } catch {
+    return null;
+  }
+}
+
 function compactHit(row) {
   const category = row.category;
   const id = row?.id ?? row?.memory_id;
@@ -290,6 +319,14 @@ function compactHit(row) {
   const chars = [...flattened];
   const summary = chars.length > 260 ? `${chars.slice(0, 259).join("")}…` : flattened;
   const hit = { category, id, summary };
+  const provenance = boundedProvenance(row.provenance);
+  if (provenance) {
+    hit.provenance = provenance;
+  }
+  const recordedAt = boundedRecordedAt(row.recorded_at);
+  if (recordedAt) {
+    hit.recorded_at = recordedAt;
+  }
   if (row.explanation && typeof row.explanation === "object") {
     hit.explanation = row.explanation;
   }
