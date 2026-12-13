@@ -8,6 +8,7 @@ services:
       - AGENTMEMORY_TOKEN=${AGENTMEMORY_TOKEN:?Set AGENTMEMORY_TOKEN in .env}
       - BATCH_SIZE=${EMAIL_BATCH_SIZE:-200}
       - SLEEP_INTERVAL=${EMAIL_SLEEP_INTERVAL:-900}
+      - EMAIL_ALLOWED_INTERNAL_HOSTS=${EMAIL_ALLOWED_INTERNAL_HOSTS:-}
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/email-worker:/app/config
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings/email.json:/app/config/settings.json:ro

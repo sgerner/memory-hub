@@ -1207,48 +1207,87 @@ def get_pending_memories(settings):
             if category == "emails" and email_strategy == "off":
                 continue
 
-            claim_payload = {
-                "category": category,
-                "worker_name": WORKER_NAME,
-                "limit": claim_limit,
-                "lease_seconds": lease_seconds,
-            }
-            response = memory_session.post(f"{AGENTMEMORY_URL}/enrichment/claim", json=claim_payload, timeout=15)
-            if response.status_code != 200:
-                logger.warning("Failed to claim pending memories for %s (status %s)", category, response.status_code)
-                continue
-
-            memories = response.json().get("memories", [])
-            if not memories:
-                continue
-
-            released_ids = []
-            for item in memories:
-                content = item.get("document", item.get("content", ""))
-                metadata = item.get("metadata") or {}
-                item_id = item.get("id")
-
+            category_pending = []
+            before_id = None
+            # Keep paging with a keyset cursor until we fill the batch with matching rows or exhaust the category.
+            while len(category_pending) < batch_target:
+                request_limit = max(1, min(claim_limit, batch_target - len(category_pending)))
+                claim_payload = {
+                    "category": category,
+                    "worker_name": WORKER_NAME,
+                    "limit": request_limit,
+                    "lease_seconds": lease_seconds,
+                    "include_inactive": False,
+                }
+                if before_id is not None:
+                    claim_payload["before_id"] = before_id
                 if category == "emails":
-                    if is_empty_email_body(content):
-                        if email_strategy in {"off", "large_only"}:
+                    claim_payload["email_strategy"] = email_strategy
+                    claim_payload["email_max_chars"] = int(
+                        settings.get("email_max_chars", ENRICH_EMAIL_MAX_CHARS)
+                    )
+                    claim_payload["email_require_no_attachments"] = normalize_bool(
+                        settings.get(
+                            "email_require_no_attachments",
+                            ENRICH_EMAIL_REQUIRE_NO_ATTACHMENTS,
+                        )
+                    )
+
+                response = memory_session.post(
+                    f"{AGENTMEMORY_URL}/enrichment/claim",
+                    json=claim_payload,
+                    timeout=15,
+                )
+                if response.status_code != 200:
+                    logger.warning("Failed to claim pending memories for %s (status %s)", category, response.status_code)
+                    break
+
+                memories = response.json().get("memories", [])
+                if not memories:
+                    break
+
+                released_ids = []
+                page_ids = []
+                for item in memories:
+                    content = item.get("document", item.get("content", ""))
+                    metadata = item.get("metadata") or {}
+                    item_id = item.get("id")
+                    try:
+                        page_ids.append(int(item_id))
+                    except (TypeError, ValueError):
+                        pass
+
+                    if category == "emails":
+                        if is_empty_email_body(content):
+                            if email_strategy in {"off", "large_only"}:
+                                released_ids.append(item_id)
+                                continue
+                        elif not email_matches_strategy(content, metadata, settings):
                             released_ids.append(item_id)
                             continue
-                    elif not email_matches_strategy(content, metadata, settings):
-                        released_ids.append(item_id)
-                        continue
 
-                pending.append(
-                    {
-                        "id": item_id,
-                        "category": category,
-                        "content": content,
-                        "metadata": metadata,
-                    }
-                )
+                    category_pending.append(
+                        {
+                            "id": item_id,
+                            "category": category,
+                            "content": content,
+                            "metadata": metadata,
+                        }
+                    )
 
-            if released_ids:
-                release_enrichment_leases_sync(category, released_ids, retry=False)
+                if released_ids:
+                    release_enrichment_leases_sync(category, released_ids, retry=False)
 
+                if len(memories) < request_limit:
+                    break
+                if not page_ids:
+                    break
+                next_before_id = min(page_ids)
+                if before_id is not None and next_before_id >= before_id:
+                    break
+                before_id = next_before_id
+
+            pending.extend(category_pending)
         return pending
     except Exception as exc:
         logger.error("Failed to claim pending memories: %s", exc)
@@ -1296,9 +1335,10 @@ async def call_gemini(session, api_key, model, category, text, text_limit, sourc
                 "maxOutputTokens": 1024,
             },
         }
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        headers = {"x-goog-api-key": api_key}
 
-        async with session.post(url, json=payload, timeout=GEMINI_REQUEST_TIMEOUT_SECONDS) as response:
+        async with session.post(url, headers=headers, json=payload, timeout=GEMINI_REQUEST_TIMEOUT_SECONDS) as response:
             if response.status == 429:
                 return "RATE_LIMIT"
             response.raise_for_status()
@@ -1314,8 +1354,11 @@ async def call_gemini(session, api_key, model, category, text, text_limit, sourc
                 if texts:
                     return "\n".join(texts).strip()
             return ""
+    except aiohttp.ClientResponseError as exc:
+        logger.error("Gemini call to %s failed with HTTP %s: %s", model, exc.status, exc.message)
+        return None
     except Exception as exc:
-        logger.error("Gemini call to %s failed: %s", model, exc)
+        logger.error("Gemini call to %s failed: %s", model, str(exc) or type(exc).__name__)
         return None
 
 

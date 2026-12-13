@@ -142,7 +142,7 @@ class EnricherWorkerLeaseTests(unittest.TestCase):
     def tearDown(self):
         self.tmpdir.cleanup()
 
-    def test_strategy_mismatch_releases_non_empty_email_without_penalty(self):
+    def test_strategy_mismatch_never_claims_large_email_and_other_worker_claims_it(self):
         small_id = self.db.insert_row("emails", "short note", needs_enrichment="True", subject="Short")
         large_id = self.db.insert_row("emails", "x" * 200, needs_enrichment="True", subject="Large")
         bridge = InProcessApiBridge(self.db)
@@ -155,19 +155,74 @@ class EnricherWorkerLeaseTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in pending], [small_id])
         self.assertEqual(bridge.claim_calls[0]["worker_name"], "enricher-worker-email-remote")
         self.assertEqual(bridge.claim_calls[0]["lease_seconds"], 120)
+        self.assertEqual(bridge.claim_calls[0]["email_strategy"], "small_only")
+        self.assertEqual(bridge.claim_calls[0]["email_max_chars"], 50)
+        self.assertTrue(bridge.claim_calls[0]["email_require_no_attachments"])
+        self.assertEqual(bridge.release_calls, [])
 
-        # Large email was released immediately without incrementing attempts or backoff.
+        # Large email was never claimed and remains immediately eligible without penalty.
         large_row = self.db.get_row("emails", large_id)
-        self.assertEqual(large_row["enrichment_status"], "pending")
+        self.assertIsNone(large_row["enrichment_claimed_by"])
         self.assertEqual(large_row["enrichment_attempts"], 0)
         self.assertIsNone(large_row["enrichment_available_at"])
-        self.assertIsNone(large_row["enrichment_claimed_by"])
 
         # Another eligible worker (strategy=all) immediately claims the large email.
         with patch.object(worker, "WORKER_NAME", "enricher-worker-nim"), \
              patch.object(worker.memory_session, "post", side_effect=bridge.sync_post):
             pending_nim = worker.get_pending_memories(_base_settings(email_strategy="all"))
         self.assertEqual([item["id"] for item in pending_nim], [large_id])
+
+    def test_newest_large_backlog_does_not_starve_older_small_emails(self):
+        small_ids = [
+            self.db.insert_row("emails", f"small {i}", needs_enrichment="True", subject=f"Small {i}")
+            for i in range(10)
+        ]
+        for i in range(50):
+            self.db.insert_row("emails", "L" * 200, needs_enrichment="True", subject=f"Large {i}")
+
+        bridge = InProcessApiBridge(self.db)
+        settings = _base_settings(batch_size=10, email_strategy="small_only", email_max_chars=50)
+
+        with patch.object(worker, "WORKER_NAME", "enricher-worker-small"), \
+             patch.object(worker.memory_session, "post", side_effect=bridge.sync_post):
+            pending = worker.get_pending_memories(settings)
+
+        self.assertEqual([item["id"] for item in pending], list(reversed(small_ids)))
+        self.assertEqual(len(bridge.claim_calls), 1)
+        self.assertEqual(bridge.release_calls, [])
+
+    def test_keyset_before_id_advances_past_locally_released_skipped_rows(self):
+        # Even if a server ignores email_strategy and returns mismatched newest rows,
+        # get_pending_memories releases them without penalty AND advances before_id
+        # so older matching rows are reached instead of re-claiming the same newest rows.
+        small_id = self.db.insert_row("emails", "short note", needs_enrichment="True", subject="Short")
+        large_id_1 = self.db.insert_row("emails", "x" * 200, needs_enrichment="True", subject="Large 1")
+        large_id_2 = self.db.insert_row("emails", "x" * 200, needs_enrichment="True", subject="Large 2")
+        bridge = InProcessApiBridge(self.db)
+
+        def legacy_server_post(url, json=None, timeout=None):
+            payload = dict(json or {})
+            if url.endswith("/enrichment/claim"):
+                # Strip email_strategy to simulate an older server that doesn't filter server-side.
+                payload.pop("email_strategy", None)
+            return bridge.sync_post(url, json=payload, timeout=timeout)
+
+        settings = _base_settings(batch_size=2, email_strategy="small_only", email_max_chars=50)
+        with patch.object(worker, "WORKER_NAME", "enricher-worker-small"), \
+             patch.object(worker.memory_session, "post", side_effect=legacy_server_post):
+            pending = worker.get_pending_memories(settings)
+
+        self.assertEqual([item["id"] for item in pending], [small_id])
+        self.assertEqual(len(bridge.claim_calls), 2)
+        self.assertNotIn("before_id", bridge.claim_calls[0])
+        self.assertEqual(bridge.claim_calls[1]["before_id"], large_id_1)
+        self.assertEqual(len(bridge.release_calls), 1)
+        self.assertEqual(set(bridge.release_calls[0]["ids"]), {str(large_id_1), str(large_id_2)})
+        self.assertFalse(bridge.release_calls[0]["retry"])
+        for lid in (large_id_1, large_id_2):
+            row = self.db.get_row("emails", lid)
+            self.assertEqual(row["enrichment_status"], "pending")
+            self.assertEqual(row["enrichment_attempts"], 0)
 
     def test_empty_body_email_completes_deterministically_and_passes_embedding_gate(self):
         empty_id = self.db.insert_row(

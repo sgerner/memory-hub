@@ -108,12 +108,14 @@ class _SyntheticCursor:
     def __init__(self, db: SyntheticMemoryDB):
         self.db = db
         self._result = []
+        self.rowcount = 0
 
     def execute(self, sql: str, params=None):
         normalized = " ".join(sql.split())
         params_tuple = tuple(params) if params is not None else ()
         self.db.executed_sql.append((normalized, params_tuple))
         self._result = []
+        self.rowcount = 0
 
         if normalized.startswith("CREATE EXTENSION"):
             return
@@ -158,25 +160,82 @@ class _SyntheticCursor:
             return
 
         if normalized.startswith("WITH claimed AS ("):
-            match = re.search(r"FROM (\S+) WHERE", normalized)
+            match = re.search(r"FROM (\S+) t\b", normalized)
             table_name = match.group(1)
-            stale_cutoff, now_ts, limit, worker_name, started_at = params_tuple
+            stale_cutoff = params_tuple[0]
+            now_ts = params_tuple[1]
+            idx = 2
+            before_id = None
+            if "t.id < %s" in normalized:
+                before_id = int(params_tuple[idx])
+                idx += 1
+            strategy_max_chars = None
+            if "CHAR_LENGTH(stripped.body)" in normalized:
+                strategy_max_chars = int(params_tuple[idx])
+                idx += 1
+            limit, worker_name, started_at = params_tuple[idx : idx + 3]
+
+            def _strip_doc(doc: str) -> str:
+                text = (doc or "").replace("\x00", "").strip()
+                if text.startswith("Enrichment:"):
+                    parts = text.split("\n\n", 1)
+                    return parts[1].strip() if len(parts) > 1 else ""
+                marker = text.find("Summary:")
+                if marker > 0 and marker < 2000:
+                    prefix = text[:marker]
+                    if "\n" in prefix or "Body:" in prefix or "Subject:" in prefix:
+                        rest = text[marker:]
+                        if "\n\n" in rest:
+                            return rest.split("\n\n", 1)[1].strip()
+                return text
+
+            def _matches_strategy(doc: str) -> bool:
+                if "CROSS JOIN LATERAL" not in normalized:
+                    return True
+                body = _strip_doc(doc)
+                lowered = body.lower()
+                has_att = "attachments:" in lowered or "attachment content:" in lowered
+                if "CHAR_LENGTH(stripped.body) <= %s" in normalized:
+                    if body == "":
+                        return True
+                    if len(body) > strategy_max_chars:
+                        return False
+                    if "STRPOS(LOWER(stripped.body), 'attachments:') = 0" in normalized and has_att:
+                        return False
+                    return True
+                if "CHAR_LENGTH(stripped.body) > %s" in normalized:
+                    if body == "":
+                        return False
+                    if "OR (STRPOS(LOWER(stripped.body), 'attachments:') > 0" in normalized:
+                        return len(body) > strategy_max_chars or has_att
+                    return len(body) > strategy_max_chars
+                if "STRPOS(LOWER(stripped.body), 'attachments:') = 0" in normalized:
+                    return body == "" or not has_att
+                return True
+
             with self.db.lock:
                 table = self.db.tables[table_name]
                 candidates = []
                 for row in sorted(table["rows"], key=lambda r: int(r["id"]), reverse=True):
+                    if before_id is not None and int(row["id"]) >= before_id:
+                        continue
                     needs = str(row.get("needs_enrichment") or "false").lower()
                     if needs not in {"true", "1", "yes"}:
+                        continue
+                    if "lifecycle_status" in normalized and str(row.get("lifecycle_status") or "active").lower() != "active":
                         continue
                     status = str(row.get("enrichment_status") or "pending").lower()
                     started = float(row.get("enrichment_started_at") or 0)
                     available = float(row.get("enrichment_available_at") or 0)
                     if available > float(now_ts):
                         continue
-                    if status in {"pending", "retry"} or (status == "processing" and started < float(stale_cutoff)):
-                        candidates.append(row)
-                        if len(candidates) >= int(limit):
-                            break
+                    if not (status in {"pending", "retry"} or (status == "processing" and started < float(stale_cutoff))):
+                        continue
+                    if not _matches_strategy(row.get("document") or ""):
+                        continue
+                    candidates.append(row)
+                    if len(candidates) >= int(limit):
+                        break
                 returned = []
                 for row in candidates:
                     row["enrichment_status"] = "processing"
@@ -192,6 +251,7 @@ class _SyntheticCursor:
                         }
                     )
                 self._result = returned
+                self.rowcount = len(returned)
             return
 
         if normalized.startswith("UPDATE ") and "SET enrichment_status = 'retry'" in normalized:
@@ -219,6 +279,7 @@ class _SyntheticCursor:
                     row["enrichment_available_at"] = str(float(now_ts) + delay)
                     returned.append({"id": row["id"]})
                 self._result = returned
+                self.rowcount = len(returned)
             return
 
         if normalized.startswith("UPDATE ") and "SET enrichment_status = CASE" in normalized:
@@ -244,26 +305,37 @@ class _SyntheticCursor:
                     row["enrichment_available_at"] = None
                     returned.append({"id": row["id"]})
                 self._result = returned
+                self.rowcount = len(returned)
             return
 
         if normalized.startswith("UPDATE ") and "WHERE id = %s" in normalized:
             match = re.match(r"UPDATE (\S+) SET (.+) WHERE id = %s", normalized)
             table_name, set_part = match.group(1), match.group(2)
-            assignments = [part.strip().split(" = ")[0] for part in set_part.split(",")]
+            assignments = [tuple(p.strip() for p in part.split("=", 1)) for part in set_part.split(",")]
             row_id = params_tuple[-1]
-            values = params_tuple[:-1]
+            values = list(params_tuple[:-1])
             with self.db.lock:
+                updated = 0
                 for row in self.db.tables[table_name]["rows"]:
                     if str(row["id"]) == str(row_id):
-                        for col, val in zip(assignments, values):
+                        updated += 1
+                        val_idx = 0
+                        for col, rhs in assignments:
                             self.db.tables[table_name]["columns"].add(col)
-                            row[col] = val
+                            if rhs == "%s":
+                                row[col] = values[val_idx]
+                                val_idx += 1
+                            elif rhs.upper() == "NULL":
+                                row[col] = None
+                            else:
+                                row[col] = rhs.strip("'")
+                self.rowcount = updated
             return
 
-        if normalized.startswith("SELECT id, document,") and "ORDER BY id DESC LIMIT %s OFFSET %s" in normalized:
+        if (normalized.startswith("SELECT id, document,") or normalized.startswith("SELECT t.id, t.document,")) and "ORDER BY id DESC LIMIT %s OFFSET %s" in normalized:
             match = re.search(r"FROM (\S+) t", normalized)
             table_name = match.group(1)
-            has_needs_filter = "WHERE LOWER(needs_enrichment) = LOWER(%s)" in normalized
+            has_needs_filter = "LOWER(t.needs_enrichment) = LOWER(%s)" in normalized or "LOWER(needs_enrichment) = LOWER(%s)" in normalized
             if has_needs_filter:
                 needs_val, limit, offset = params_tuple
             else:
@@ -298,9 +370,12 @@ class EnrichmentLeaseApiTests(unittest.TestCase):
         self.db.create_table("emails", extra_columns={"subject", "sender"})
 
     def test_internal_enrichment_columns_omitted_from_metadata_projection_and_get_memories(self):
-        projection = api.metadata_projection("t")
+        all_cols = {"id", "document", "embedding", "subject", "needs_enrichment", *api.ENRICHMENT_CONTROL_COLUMNS.keys()}
+        projection = api.metadata_projection_for_columns(all_cols, "t")
+        self.assertIn("'subject'", projection)
+        self.assertIn("'needs_enrichment'", projection)
         for col in api.ENRICHMENT_CONTROL_COLUMNS:
-            self.assertIn(f"'{col}'", projection)
+            self.assertNotIn(f"'{col}'", projection)
             self.assertIsNone(api.safe_metadata_key(col))
 
         self.db.insert_row(
@@ -371,7 +446,7 @@ class EnrichmentLeaseApiTests(unittest.TestCase):
         self.assertTrue(ids_a.isdisjoint(ids_b))
         self.assertEqual(ids_a | ids_b, set(range(1, 11)))
 
-        claim_queries = [sql for sql, _ in self.db.executed_sql if "FOR UPDATE SKIP LOCKED" in sql]
+        claim_queries = [sql for sql, _ in self.db.executed_sql if "FOR UPDATE OF t SKIP LOCKED" in sql]
         self.assertGreaterEqual(len(claim_queries), 2)
 
     def test_stale_lease_reclaimed_after_timeout(self):
@@ -508,6 +583,111 @@ class EnrichmentLeaseApiTests(unittest.TestCase):
         self.assertEqual(row["needs_enrichment"], "False")
         self.assertEqual(row["enrichment_status"], "done")
         self.assertIsNone(row["enrichment_claimed_by"])
+
+    def test_claim_filters_email_strategy_server_side_and_avoids_starvation(self):
+        # Seed 5 older small emails (ids 1..5), 1 empty-body email (id 6),
+        # and 20 newer large emails (ids 7..26).
+        small_ids = [
+            self.db.insert_row("emails", f"short email {i}", needs_enrichment="True", subject=f"S{i}")
+            for i in range(5)
+        ]
+        empty_id = self.db.insert_row("emails", "   \n  ", needs_enrichment="True", subject="Empty")
+        large_ids = [
+            self.db.insert_row("emails", "L" * 500, needs_enrichment="True", subject=f"L{i}")
+            for i in range(20)
+        ]
+
+        with patch.object(api, "get_db_connection", side_effect=self.db.connection):
+            resp = api.claim_enrichment_endpoint(
+                api.EnrichmentClaimRequest(
+                    category="emails",
+                    worker_name="worker-small",
+                    limit=10,
+                    lease_seconds=300,
+                    email_strategy="small_only",
+                    email_max_chars=100,
+                    email_require_no_attachments=True,
+                ),
+                token="test",
+            )
+
+        # Worker immediately claims the empty-body email + all 5 older small emails without touching the 20 newer large emails.
+        self.assertEqual([m["id"] for m in resp["memories"]], [empty_id, *reversed(small_ids)])
+        for lid in large_ids:
+            row = self.db.get_row("emails", lid)
+            self.assertIsNone(row["enrichment_claimed_by"])
+            self.assertNotEqual(row["enrichment_status"], "processing")
+
+        # Meanwhile a large_only worker claims only the large emails (never the empty-body email).
+        with patch.object(api, "get_db_connection", side_effect=self.db.connection):
+            large_resp = api.claim_enrichment_endpoint(
+                api.EnrichmentClaimRequest(
+                    category="emails",
+                    worker_name="worker-large",
+                    limit=5,
+                    lease_seconds=300,
+                    email_strategy="large_only",
+                    email_max_chars=100,
+                    email_require_no_attachments=True,
+                ),
+                token="test",
+            )
+        self.assertEqual([m["id"] for m in large_resp["memories"]], list(reversed(large_ids[-5:])))
+
+    def test_claim_supports_before_id_keyset_and_strategy_off_short_circuit(self):
+        ids = [self.db.insert_row("emails", f"msg {i}", needs_enrichment="True") for i in range(1, 6)]
+
+        # strategy=off returns empty without touching DB.
+        with patch.object(api, "get_db_connection") as db_mock:
+            off_resp = api.claim_enrichment_endpoint(
+                api.EnrichmentClaimRequest(
+                    category="emails",
+                    worker_name="worker-off",
+                    limit=10,
+                    email_strategy="off",
+                ),
+                token="test",
+            )
+        self.assertEqual(off_resp, {"success": True, "memories": []})
+        db_mock.assert_not_called()
+
+        # before_id scans strictly older rows (t.id < before_id).
+        with patch.object(api, "get_db_connection", side_effect=self.db.connection):
+            resp = api.claim_enrichment_endpoint(
+                api.EnrichmentClaimRequest(
+                    category="emails",
+                    worker_name="worker-keyset",
+                    limit=10,
+                    before_id=ids[2],  # id=3 -> only ids 2, 1
+                ),
+                token="test",
+            )
+        self.assertEqual([m["id"] for m in resp["memories"]], [ids[1], ids[0]])
+        # Newer rows (ids 3, 4, 5) remain untouched.
+        for newer_id in ids[2:]:
+            self.assertIsNone(self.db.get_row("emails", newer_id)["enrichment_claimed_by"])
+
+    def test_build_email_strategy_sql_include_empty_body_modes(self):
+        join_small, clauses_small, vals_small = api.build_email_strategy_sql(
+            "small_only", email_max_chars=500, email_require_no_attachments=True, include_empty_body=True
+        )
+        self.assertIn("CROSS JOIN LATERAL", join_small)
+        self.assertEqual(len(clauses_small), 1)
+        self.assertIn("stripped.body = ''", clauses_small[0])
+        self.assertIn("CHAR_LENGTH(stripped.body) <= %s", clauses_small[0])
+        self.assertEqual(vals_small, [500])
+
+        join_large, clauses_large, vals_large = api.build_email_strategy_sql(
+            "large_only", email_max_chars=500, email_require_no_attachments=True, include_empty_body=True
+        )
+        self.assertIn("CROSS JOIN LATERAL", join_large)
+        self.assertIn("stripped.body <> ''", clauses_large)
+        self.assertEqual(vals_large, [500])
+
+        join_all, clauses_all, vals_all = api.build_email_strategy_sql(
+            "all", email_max_chars=500, email_require_no_attachments=True, include_empty_body=True
+        )
+        self.assertEqual((join_all, clauses_all, vals_all), ("", [], []))
 
 
 if __name__ == "__main__":
