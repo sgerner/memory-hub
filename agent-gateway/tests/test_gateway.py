@@ -227,7 +227,7 @@ class StarvationBackend:
         if path == "/search-multi" and self.fail_multi:
             from fastapi import HTTPException
 
-            raise HTTPException(status_code=502, detail="Simulated multi-search failure")
+            raise HTTPException(status_code=404, detail="Legacy backend")
 
         include_inactive = payload.get("include_inactive", True)
         rows = self.rows
@@ -480,3 +480,125 @@ def test_mcp_recall_and_list_avoid_starvation(monkeypatch):
         ).json()
         list_inactive_ids = [m["id"] for m in list_inactive["result"]["structuredContent"]["memories"]]
         assert list_inactive_ids == ["inactive-1", "inactive-2"]
+
+
+def test_rank_partial_and_outage(monkeypatch):
+    from fastapi import HTTPException
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    rows = [{"id": str(i), "category": "agent", "score": i, "cross_encoder_score": -i} for i in (1, 2)]
+    result = {"results": rows}
+
+    class Backend(FakeBackend):
+        async def post(self, path, payload):
+            if result:
+                return result
+            raise HTTPException(502, "failed")
+
+    module.service.backend = Backend()
+    with TestClient(module.app) as client:
+        def recall(categories):
+            return client.post("/v1/recall", headers=headers, json={"query": "test", "categories": categories})
+        for categories in (["agent"], ["agent", "code"]):
+            assert recall(categories).json()["results"] == rows
+        result.update(failed_categories=["code"])
+        partial = recall(["agent", "code"]).json()
+        assert partial["partial"] and partial["searched_categories"] == ["agent"]
+        result.update(timed_out_categories=["agent"])
+        assert recall(["agent", "code"]).status_code == 503
+        result.clear()
+        for categories in (["agent"], ["agent", "code"]):
+            assert recall(categories).status_code == 503
+
+
+def test_profiles_project_and_compact_budget(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class Mixed(FakeBackend):
+        async def post(self, path, payload):
+            self.calls.append((path, payload))
+            return {"results": [
+                {"id": 1, "category": "agent", "metadata": {"project": "other", "enrichment_project": "demo"}},
+                {"id": 2, "category": "emails", "metadata": {"project": "demo"}, "document": "private"},
+                *[{"id": i, "category": "agent", "metadata": {"repo": "Owner/Demo", "summary": "a" * 900},
+                   "document": "raw" * 4000} for i in (3, 4)],
+                {"id": 5, "category": "agent", "metadata": {"enrichment_project": "demo"}, "document": "helpful"},
+            ]}
+
+    backend = module.service.backend = Mixed()
+    with TestClient(module.app) as client:
+        def recall(**options):
+            return client.post("/v1/recall", json={"query": "test", **options}, headers=headers)
+        result = recall(profile="coding", project="demo", compact=True)
+        assert result.status_code == 200
+        assert backend.calls[-1][1]["project"] == "demo"
+        assert backend.calls[-1][1]["categories"] == ["agent", "code"]
+        assert result.json()["results"] == [
+            {"id": 3, "category": "agent", "summary": "a" * 259 + "…"},
+            {"id": 5, "category": "agent", "summary": "helpful"},
+        ]
+        assert len(result.content) < 500
+        assert recall(profile="coding", project="different/demo").json()["results"] == []
+        assert recall(profile="email").json()["searched_categories"] == ["emails"]
+        assert recall(profile="personal").json()["searched_categories"] == ["agent", "emails", "documents", "obsidian"]
+        assert recall(profile="personal", categories=["code"]).json()["searched_categories"] == ["code"]
+        for bad in ({"categories": []}, {"profile": "typo"}, {"project": " "}):
+            assert recall(**bad).status_code == 422
+        monkeypatch.setattr(module, "DEFAULT_CATEGORIES", ["agent"])
+        assert recall(profile="email").status_code == 422
+        assert recall(profile="personal").json()["searched_categories"] == ["agent"]
+
+
+def test_gateway_allowlist_cannot_be_widened(monkeypatch):
+    monkeypatch.setenv("MEMORY_GATEWAY_CATEGORIES", "emails")
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app, headers=headers) as client:
+        for payload in ({"profile": "coding"}, {"profile": "email", "categories": ["code"]}):
+            assert client.post("/v1/recall", json={"query": "x", **payload}).status_code == 422
+        assert client.get("/v1/memories/agent/1").status_code == 422
+        assert client.post("/v1/memories", json={"content": "x"}).status_code == 422
+        assert not module.service.backend.calls
+        result = client.post("/v1/recall", json={"query": "x", "profile": "all"})
+        assert result.json()["searched_categories"] == ["emails"]
+
+
+def test_compact_dedup_uses_visible_summary_and_project(monkeypatch):
+    module = app(monkeypatch)
+    class Repeated(FakeBackend):
+        async def post(self, path, payload):
+            return {"results": [
+                {"id": i, "document": text, "metadata": {"project": project, "summary": summary}}
+                for i, (project, text, summary) in enumerate([
+                    ("A", "same", "first"), ("A", "same", "second"),
+                    ("A", "different", " first "), ("B", "same", "first")])
+            ]}
+
+    module.service.backend = Repeated()
+    with TestClient(module.app, headers={"Authorization": "Bearer gateway-test"}) as client:
+        for compact, expected in ((True, [0, 1, 3]), (False, [0, 1, 2, 3])):
+            result = client.post("/v1/recall", json={"query": "x", "compact": compact, "categories": ["agent"]})
+            assert [row["id"] for row in result.json()["results"]] == expected
+
+
+def test_httpx_legacy_fallback_and_memory_id_validation(monkeypatch):
+    import asyncio
+    import httpx
+    import pytest
+    from fastapi import HTTPException
+
+    module = app(monkeypatch)
+
+    class Legacy(FakeBackend):
+        async def post(self, path, payload):
+            if path == "/search-multi":
+                httpx.Response(404, request=httpx.Request("POST", "https://example.invalid")).raise_for_status()
+            return await super().post(path, payload)
+
+    module.service.backend = Legacy()
+    result = asyncio.run(module.memory_recall("test", categories=["agent", "code"]))
+    assert [row["category"] for row in result["results"]] == ["agent", "code"]
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(module.memory_get("code", "invalid/id"))
+    assert exc.value.status_code == 422

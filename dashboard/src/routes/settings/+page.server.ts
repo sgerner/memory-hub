@@ -7,6 +7,7 @@ import {
 	loadDocumentSettings,
 	loadEmailAccounts,
 	loadObsidianSettings,
+	loadPublicEmailAccounts,
 	saveDocumentSettings,
 	saveEmailAccounts,
 	saveObsidianSettings
@@ -64,7 +65,7 @@ export const load: PageServerLoad = async ({ url }) => {
 	] = await Promise.all([
 		getWorkerSettings(),
 		readSecretsMap(),
-		loadEmailAccounts(),
+		loadPublicEmailAccounts(),
 		loadDocumentSettings(),
 		loadObsidianSettings(),
 		loadBackupManifest()

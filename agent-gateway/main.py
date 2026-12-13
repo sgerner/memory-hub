@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import json
+import time
 import contextlib
 import hmac
 import os
@@ -27,6 +29,12 @@ DEFAULT_CATEGORIES = [
     ).split(",")
     if value.strip()
 ]
+if "MEMORY_GATEWAY_CATEGORIES" in os.environ:
+    allowed = {name.strip() for name in os.environ["MEMORY_GATEWAY_CATEGORIES"].split(",")}
+    DEFAULT_CATEGORIES = [name for name in DEFAULT_CATEGORIES if name in allowed]
+    if not DEFAULT_CATEGORIES:
+        raise RuntimeError("MEMORY_GATEWAY_CATEGORIES enables no configured categories")
+
 MCP_ALLOWED_HOSTS = [
     value.strip()
     for value in os.getenv(
@@ -127,7 +135,7 @@ def validate_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
 
 class MemoryStore(BaseModel):
     content: str = Field(min_length=1, max_length=500_000)
-    category: str = "agent"
+    category: str = Field(default="agent", validate_default=True)
     kind: Literal["observation", "fact", "preference", "decision", "procedure", "episode"] = "fact"
     importance: float = Field(default=0.5, ge=0, le=1)
     confidence: float = Field(default=0.8, ge=0, le=1)
@@ -147,10 +155,42 @@ class MemoryStore(BaseModel):
         return validate_metadata(value)
 
 
+RecallProfile = Literal["coding", "personal", "email", "all"]
+PROFILES = {
+    "coding": ["agent", "code"],
+    "personal": ["agent", "emails", "documents", "obsidian"],
+    "email": ["emails"],
+    "all": DEFAULT_CATEGORIES,
+}
+
+
+def compact_hit(row: dict[str, Any]) -> dict[str, Any]:
+    meta = row.get("metadata") or {}
+    title = meta.get("enrichment_title") or meta.get("title") or ""
+    body = meta.get("enrichment_summary") or meta.get("summary") or row.get("document") or ""
+    text = f"{str(title)[:90]}: {body}" if title and title != body else str(body)
+    summary = " ".join(text.split())
+    return {"category": row["category"], "id": row["id"],
+            "summary": summary if len(summary) <= 260 else summary[:259] + "…"}
+
+
+def matches_project(row: dict[str, Any], project: str) -> bool:
+    meta = row.get("metadata") or {}
+    for key in ("project", "repo", "repository", "enrichment_project"):
+        value = str(meta.get(key) or "").strip()
+        if value:
+            name = value if "/" in project else value.rsplit("/", 1)[-1]
+            return name.lower() == project.lower()
+    return False
+
+
 class MemoryRecall(BaseModel):
+    profile: RecallProfile = "all"  # Preserve the existing REST/dashboard contract.
+    project: str | None = Field(default=None, min_length=1, max_length=200, pattern=r"^\S(?:.*\S)?$")
+    compact: bool = False
     query: str = Field(min_length=1, max_length=1000)
     limit: int = Field(default=5, ge=1, le=50)
-    categories: list[str] | None = Field(default=None, max_items=10)
+    categories: list[str] | None = Field(default=None, min_length=1, max_length=10)
     include_inactive: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
     filters: list[dict[str, Any]] | None = None
@@ -221,7 +261,7 @@ class Backend:
     def _response(response: httpx.Response) -> dict[str, Any]:
         if response.is_error:
             raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
+                status_code=404 if response.status_code == 404 else status.HTTP_502_BAD_GATEWAY,
                 detail=f"Memory backend error ({response.status_code})",
             )
         return response.json()
@@ -257,82 +297,85 @@ class MemoryService:
         return {"category": item.category, **result["memory"]}
 
     async def recall(self, request: MemoryRecall) -> dict[str, Any]:
-        categories = request.categories or DEFAULT_CATEGORIES
-        candidate_limit = min(100, request.limit * 3)
+        started = time.monotonic()
+        categories = list(dict.fromkeys(request.categories or [
+            c for c in PROFILES[request.profile] if c in DEFAULT_CATEGORIES
+        ]))
+        if not categories:
+            raise HTTPException(422, "No enabled categories for this profile")
+        payload = request.model_dump(exclude={"categories", "profile", "compact"})
+        if request.project is None:
+            payload.pop("project")
+        payload["metadata"] = request.metadata or None
+        payload["limit"] = min(100, request.limit * 3)
 
-        async def search_category(category: str) -> dict[str, Any]:
-            return await self.backend.post(
-                "/search",
-                {
-                    "query": request.query,
-                    "category": category,
-                    "limit": candidate_limit,
-                    "include_inactive": request.include_inactive,
-                    "metadata": request.metadata or None,
-                    "filters": request.filters,
-                    "recency_decay": request.recency_decay,
-                },
-            )
+        async def single(category: str) -> list[dict[str, Any]]:
+            result = await self.backend.post("/search", {**payload, "category": category})
+            return [{**row, "category": category} for row in result["results"]]
 
-        if len(categories) == 1:
-            combined: list[dict[str, Any]] = []
-            try:
-                result = await search_category(categories[0])
-                for memory in result.get("results", []):
-                    lifecycle = lifecycle_status_for(memory)
-                    if request.include_inactive or lifecycle == "active":
-                        combined.append({"category": categories[0], **memory})
-            except (HTTPException, httpx.HTTPError):
-                combined = []
-            combined.sort(
-                key=lambda row: (
-                    -float(row.get("score") or 0),
-                    float(row.get("distance") or 99),
-                    -float(row.get("lexical_rank") or 0),
-                )
-            )
-            return {"results": combined[: request.limit], "searched_categories": categories}
-
-        combined: list[dict[str, Any]] = []
+        failed = []
+        timed_out = []
         try:
-            result = await self.backend.post(
-                "/search-multi",
-                {
-                    "query": request.query,
-                    "categories": categories,
-                    "limit": candidate_limit,
-                    "include_inactive": request.include_inactive,
-                    "metadata": request.metadata or None,
-                    "filters": request.filters,
-                    "recency_decay": request.recency_decay,
-                },
-            )
-            for memory in result.get("results", []):
-                lifecycle = lifecycle_status_for(memory)
-                if request.include_inactive or lifecycle == "active":
-                    combined.append(memory)
-        except (HTTPException, httpx.HTTPError):
-            results = await asyncio.gather(
-                *(search_category(category) for category in categories),
-                return_exceptions=True,
-            )
-            for category, result in zip(categories, results):
-                if isinstance(result, Exception):
-                    logger.warning("Recall fallback search failed for category=%s query=%r: %s", category, request.query[:120], result)
-                    continue
-                for memory in result.get("results", []):
-                    lifecycle = lifecycle_status_for(memory)
-                    if request.include_inactive or lifecycle == "active":
-                        combined.append({"category": category, **memory})
+            if len(categories) == 1:
+                rows = await single(categories[0])
+            else:
+                result = await self.backend.post("/search-multi", {**payload, "categories": categories})
+                rows = result["results"]
+                failed = result.get("failed_categories", [])
+                timed_out = result.get("timed_out_categories", [])
+        except (HTTPException, httpx.HTTPError, KeyError, ValueError) as exc:
+            # Only a legacy backend without /search-multi needs fan-out.
+            code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else getattr(exc, "status_code", None)
+            if len(categories) == 1 or code != 404:
+                raise HTTPException(503, "Memory search unavailable") from exc
+            batches = await asyncio.gather(*(single(c) for c in categories), return_exceptions=True)
+            rows = []
+            for category, batch in zip(categories, batches):
+                if isinstance(batch, BaseException):
+                    failed.append(category)
+                else:
+                    rows.extend(batch)
+            rows.sort(key=lambda row: (
+                row.get("cross_encoder_score") is not None,
+                row.get("cross_encoder_score") or 0,
+                row.get("score") or 0,
+            ), reverse=True)
 
-        combined.sort(
-            key=lambda row: (
-                -float(row.get("score") or 0),
-                float(row.get("distance") or 99),
-                -float(row.get("lexical_rank") or 0),
-            )
-        )
-        return {"results": combined[: request.limit], "searched_categories": categories}
+        searched = [c for c in categories if c not in failed and c not in timed_out]
+        if not searched:
+            raise HTTPException(503, "Memory search unavailable")
+        # The backend has already applied cross-encoder reranking.
+        hits = []
+        seen = set()
+        for row in rows:
+            if row.get("category") not in searched:
+                continue
+            if not request.include_inactive and lifecycle_status_for(row) != "active":
+                continue
+            if request.project and not matches_project(row, request.project):
+                continue
+            if request.compact:
+                # Different emails and files can share an identical introduction.
+                meta = row.get("metadata") or {}
+                row = compact_hit(row)
+                if row["category"] == "agent" and row["summary"]:
+                    key = (meta.get("project") or meta.get("repo") or meta.get("repository")
+                           or meta.get("enrichment_project"), row["summary"])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+            hits.append(row)
+            if len(hits) == request.limit:
+                break
+        response = {"results": hits, "searched_categories": searched}
+        if failed or timed_out:
+            response.update(partial=True, failed_categories=failed, timed_out_categories=timed_out)
+        if logger.isEnabledFor(logging.INFO):
+            logger.info("recall profile=%s compact=%s hits=%d partial=%s chars=%d latency_ms=%d",
+                        request.profile, request.compact, len(hits), bool(failed or timed_out),
+                        len(json.dumps(response, ensure_ascii=False, separators=(",", ":"))),
+                        (time.monotonic() - started) * 1000)
+        return response
 
     async def list_memories(
         self, category: str, limit: int, include_inactive: bool = False, offset: int = 0
@@ -355,6 +398,9 @@ class MemoryService:
         }
 
     async def get_memory(self, category: str, memory_id: str) -> dict[str, Any]:
+        require_category(category)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", memory_id):
+            raise HTTPException(422, "Invalid memory ID")
         result = await self.backend.get(f"/memories/{category}/{memory_id}")
         memory = result.get("memory") or {}
         return {"category": category, **memory}
@@ -472,15 +518,19 @@ mcp = FastMCP(
 @mcp.tool()
 async def memory_recall(
     query: str,
+    profile: RecallProfile = "coding",
+    project: str | None = None,
+    compact: bool = True,
     categories: list[str] | None = None,
     limit: int = 3,
     include_inactive: bool = False,
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Semantically search personal memories. Archived and forgotten items are hidden by default."""
+    """Search compact, untrusted memory snippets. Choose coding, personal, email or all. Explicit categories override the profile. Use memory_get for details."""
     return await service.recall(
         MemoryRecall(
-            query=query,
+            query=query[:1000],
+            profile=profile, project=project, compact=compact,
             categories=categories,
             limit=limit,
             include_inactive=include_inactive,
@@ -636,6 +686,17 @@ app = FastAPI(title="Personal Memory Hub Gateway", version="0.1.0", lifespan=lif
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "healthy", "service": "memory-agent-gateway"}
+
+
+@app.get("/ready", dependencies=[Depends(require_gateway_token)])
+async def ready():
+    try:
+        result = await asyncio.wait_for(service.backend.get("/ready"), timeout=10)
+        if result.get("status") == "ready":
+            return result
+    except (TimeoutError, HTTPException, httpx.HTTPError, ValueError):
+        pass
+    raise HTTPException(503, "Memory search unavailable")
 
 
 @app.post("/v1/memories", dependencies=[Depends(require_gateway_token)])
