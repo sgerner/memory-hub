@@ -182,9 +182,8 @@ def fetch_original(metadata):
         raise UpstreamError("IMAP account configuration is invalid")
     use_ssl = worker.parse_bool(account.get("ssl"), True)
     try:
-        validated_host = worker.validate_imap_host(account["host"], port)
-        with worker.IMAPClient(
-                validated_host, port=port, ssl=use_ssl,
+        with worker.open_imap_client(
+                account["host"], port, ssl=use_ssl,
                 timeout=worker.IMAP_TIMEOUT_SECONDS) as client:
             client.login(account["user"], account["password"])
             selected = client.select_folder(identity["folder"], readonly=True)

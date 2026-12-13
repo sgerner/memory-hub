@@ -5,6 +5,7 @@ import sys
 import time
 import json
 import socket
+import smtplib
 import argparse
 import imaplib
 import logging
@@ -12,8 +13,10 @@ import ipaddress
 import email
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
-from imapclient import IMAPClient
+from imapclient import IMAPClient, imap4 as imapclient_imap4, tls as imapclient_tls
 from imapclient.exceptions import IMAPClientError, LoginError
+
+_REAL_IMAPCLIENT = IMAPClient
 from bs4 import BeautifulSoup
 import html2text
 import requests
@@ -91,7 +94,13 @@ def _is_disallowed_ip(ip_obj):
     )
 
 
-def validate_imap_host(host, port):
+def resolve_validated_mail_host(host, port):
+    """Validate host and return (hostname, validated_addrs) from a single DNS lookup.
+
+    ``validated_addrs`` is a tuple of ``(family, socktype, proto, sockaddr)`` tuples
+    for non-allowlisted hosts, or ``None`` when the host is explicitly allowlisted via
+    ``EMAIL_ALLOWED_INTERNAL_HOSTS``.
+    """
     raw_host = str(host or "").strip()
     if not raw_host or any(ch.isspace() for ch in raw_host) or "://" in raw_host:
         raise DisallowedIMAPHostError("Invalid IMAP host format")
@@ -102,21 +111,267 @@ def validate_imap_host(host, port):
         raise DisallowedIMAPHostError("IMAP host is empty")
 
     if normalized in get_allowed_internal_hosts():
-        return unwrapped
+        return unwrapped, None
 
     addrinfo = socket.getaddrinfo(unwrapped, port, type=socket.SOCK_STREAM)
     if not addrinfo:
         raise socket.gaierror(f"No addresses returned for {unwrapped}")
 
-    for _family, _socktype, _proto, _canonname, sockaddr in addrinfo:
+    validated_addrs = []
+    for family, socktype, proto, _canonname, sockaddr in addrinfo:
         ip_str = sockaddr[0].split("%", 1)[0]
         ip_obj = ipaddress.ip_address(ip_str)
         if _is_disallowed_ip(ip_obj):
             raise DisallowedIMAPHostError(
                 f"Resolved address {ip_obj} for IMAP host {unwrapped} is not globally routable"
             )
+        validated_addrs.append((family, socktype, proto, sockaddr))
 
-    return unwrapped
+    return unwrapped, tuple(validated_addrs)
+
+
+def validate_imap_host(host, port):
+    validated_host, _ = resolve_validated_mail_host(host, port)
+    return validated_host
+
+
+_REAL_VALIDATE_IMAP_HOST = validate_imap_host
+
+
+def _resolve_mail_host(host, port, validator=None):
+    active_validator = validate_imap_host if validator is None else validator
+    if active_validator is _REAL_VALIDATE_IMAP_HOST:
+        return resolve_validated_mail_host(host, port)
+    result = active_validator(host, port)
+    if isinstance(result, tuple) and len(result) == 2:
+        return result
+    return result, None
+
+
+def _connect_pinned_addresses(validated_addrs, timeout=None, source_address=None):
+    err = None
+    for family, socktype, proto, sockaddr in validated_addrs:
+        sock = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            if timeout is not None and timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            err = None
+            return sock
+        except OSError as exc:
+            err = exc
+            if sock is not None:
+                sock.close()
+    if err is not None:
+        try:
+            raise err
+        finally:
+            err = None
+    raise OSError("getaddrinfo returns an empty list")
+
+
+class _PinnedIMAP4_TLS(imapclient_tls.IMAP4_TLS):
+    def __init__(self, host, port, validated_addrs, ssl_context=None, timeout=None):
+        self._validated_addrs = tuple(validated_addrs)
+        super().__init__(host, port, ssl_context, timeout)
+
+    def _create_socket(self, timeout=None):
+        effective_timeout = self._timeout if timeout is None else timeout
+        sock = _connect_pinned_addresses(self._validated_addrs, timeout=effective_timeout)
+        try:
+            return imapclient_tls.wrap_socket(sock, self.ssl_context, self.host)
+        except BaseException:
+            sock.close()
+            raise
+
+
+class _PinnedIMAP4WithTimeout(imapclient_imap4.IMAP4WithTimeout):
+    def __init__(self, address, port, validated_addrs, timeout=None):
+        self._validated_addrs = tuple(validated_addrs)
+        super().__init__(address, port, timeout)
+
+    def _create_socket(self, timeout=None):
+        effective_timeout = timeout if timeout is not None else self._timeout
+        return _connect_pinned_addresses(self._validated_addrs, timeout=effective_timeout)
+
+
+class PinnedIMAPClient(_REAL_IMAPCLIENT):
+    def __init__(
+        self,
+        host,
+        validated_addrs,
+        port=None,
+        use_uid=True,
+        ssl=True,
+        stream=False,
+        ssl_context=None,
+        timeout=None,
+    ):
+        self._validated_addrs = tuple(validated_addrs)
+        super().__init__(
+            host,
+            port=port,
+            use_uid=use_uid,
+            ssl=ssl,
+            stream=stream,
+            ssl_context=ssl_context,
+            timeout=timeout,
+        )
+
+    def _create_IMAP4(self):
+        if self.stream:
+            return imaplib.IMAP4_stream(self.host)
+        connect_timeout = getattr(self._timeout, "connect", None)
+        if self.ssl:
+            return _PinnedIMAP4_TLS(
+                self.host,
+                self.port,
+                self._validated_addrs,
+                self.ssl_context,
+                connect_timeout,
+            )
+        return _PinnedIMAP4WithTimeout(
+            self.host,
+            self.port,
+            self._validated_addrs,
+            connect_timeout,
+        )
+
+
+class PinnedSMTP(smtplib.SMTP):
+    def __init__(
+        self,
+        host,
+        validated_addrs,
+        port=0,
+        local_hostname=None,
+        timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address=None,
+    ):
+        self._validated_addrs = tuple(validated_addrs)
+        super().__init__(
+            host=host,
+            port=port,
+            local_hostname=local_hostname,
+            timeout=timeout,
+            source_address=source_address,
+        )
+
+    def _get_socket(self, host, port, timeout):
+        if timeout is not None and not timeout:
+            raise ValueError("Non-blocking socket (timeout=0) is not supported")
+        if self.debuglevel > 0:
+            self._print_debug("connect: to", (host, port), self.source_address)
+        return _connect_pinned_addresses(
+            self._validated_addrs,
+            timeout=timeout,
+            source_address=self.source_address,
+        )
+
+
+class PinnedSMTP_SSL(smtplib.SMTP_SSL):
+    def __init__(
+        self,
+        host,
+        validated_addrs,
+        port=0,
+        local_hostname=None,
+        timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address=None,
+        context=None,
+    ):
+        self._validated_addrs = tuple(validated_addrs)
+        if context is None:
+            context = ssl.create_default_context()
+        super().__init__(
+            host=host,
+            port=port,
+            local_hostname=local_hostname,
+            timeout=timeout,
+            source_address=source_address,
+            context=context,
+        )
+
+    def _get_socket(self, host, port, timeout):
+        if timeout is not None and not timeout:
+            raise ValueError("Non-blocking socket (timeout=0) is not supported")
+        if self.debuglevel > 0:
+            self._print_debug("connect:", (host, port))
+        new_socket = _connect_pinned_addresses(
+            self._validated_addrs,
+            timeout=timeout,
+            source_address=self.source_address,
+        )
+        try:
+            return self.context.wrap_socket(new_socket, server_hostname=self._host)
+        except BaseException:
+            new_socket.close()
+            raise
+
+
+def open_imap_client(
+    host,
+    port,
+    *,
+    ssl=True,
+    timeout=None,
+    ssl_context=None,
+    client_factory=None,
+    validator=None,
+):
+    validated_host, validated_addrs = _resolve_mail_host(host, port, validator=validator)
+    factory = IMAPClient if client_factory is None else client_factory
+    if factory is _REAL_IMAPCLIENT and validated_addrs is not None:
+        return PinnedIMAPClient(
+            validated_host,
+            validated_addrs,
+            port=port,
+            ssl=ssl,
+            ssl_context=ssl_context,
+            timeout=timeout,
+        )
+    kwargs = {"port": port, "ssl": ssl, "timeout": timeout}
+    if ssl_context is not None:
+        kwargs["ssl_context"] = ssl_context
+    return factory(validated_host, **kwargs)
+
+
+def open_smtp_client(
+    host,
+    port,
+    *,
+    security="starttls",
+    timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+    context=None,
+    smtp_cls=None,
+    smtp_ssl_cls=None,
+    validator=None,
+):
+    validated_host, validated_addrs = _resolve_mail_host(host, port, validator=validator)
+    if security == "ssl":
+        cls = smtplib.SMTP_SSL if smtp_ssl_cls is None else smtp_ssl_cls
+        if cls is smtplib.SMTP_SSL and validated_addrs is not None:
+            return PinnedSMTP_SSL(
+                validated_host,
+                validated_addrs,
+                port=port,
+                timeout=timeout,
+                context=context,
+            )
+        return cls(validated_host, port=port, timeout=timeout, context=context)
+
+    cls = smtplib.SMTP if smtp_cls is None else smtp_cls
+    if cls is smtplib.SMTP and validated_addrs is not None:
+        return PinnedSMTP(
+            validated_host,
+            validated_addrs,
+            port=port,
+            timeout=timeout,
+        )
+    return cls(validated_host, port=port, timeout=timeout)
 
 
 def sanitize_worker_error(account_name, error):
@@ -546,8 +801,7 @@ def process_account(account, settings):
         account_state = {}
 
     try:
-        validated_host = validate_imap_host(host, port)
-        with IMAPClient(validated_host, port=port, ssl=use_ssl, timeout=IMAP_TIMEOUT_SECONDS) as client:
+        with open_imap_client(host, port, ssl=use_ssl, timeout=IMAP_TIMEOUT_SECONDS) as client:
             client.login(user, password)
             folders = client.list_folders()
             special_use_flags = {
@@ -1136,8 +1390,7 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
             use_ssl = parse_bool(account.get("ssl"), True)
             user = account["user"]
             password = account["password"]
-            validated_host = validate_imap_host(host, port)
-            client_ctx = IMAPClient(validated_host, port=port, ssl=use_ssl, timeout=IMAP_TIMEOUT_SECONDS)
+            client_ctx = open_imap_client(host, port, ssl=use_ssl, timeout=IMAP_TIMEOUT_SECONDS)
             client = client_ctx.__enter__()
             client.login(user, password)
         except Exception as error:

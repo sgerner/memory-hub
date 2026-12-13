@@ -299,13 +299,20 @@ class Provider:
         factory = _imap_client_factory()
         if factory is None:
             raise ProviderError("IMAP client is unavailable")
+        open_client = getattr(worker, "open_imap_client", None)
         validate = getattr(worker, "validate_imap_host", None)
         try:
-            host = validate(self._host, self._port) if callable(validate) else self._host
             timeout = float(getattr(worker, "IMAP_TIMEOUT_SECONDS", 30))
-            ctx = factory(
-                host, port=self._port,
-                ssl=_parse_bool(self._account.get("ssl"), True), timeout=timeout)
+            use_ssl = _parse_bool(self._account.get("ssl"), True)
+            if callable(open_client):
+                ctx = open_client(
+                    self._host, self._port,
+                    ssl=use_ssl, timeout=timeout, client_factory=factory)
+            else:
+                host = validate(self._host, self._port) if callable(validate) else self._host
+                ctx = factory(
+                    host, port=self._port,
+                    ssl=use_ssl, timeout=timeout)
         except ProviderError:
             raise
         except Exception as error:

@@ -250,6 +250,9 @@ def _validate_host(host, port):
     return unwrapped
 
 
+_REAL_VALIDATE_HOST = _validate_host
+
+
 def _validate_single_address(value, field="to"):
     """Return a bare addr-spec (exactly one address, no display name), or raise 400."""
     if not isinstance(value, str):
@@ -490,16 +493,23 @@ class Drafts:
                 break
         use_ssl = _parse_bool(ssl_value, True)
         timeout = self._timeout_setting("imap_timeout", "timeout")
-        validated_host = _validate_host(host, port)
         factory = IMAPClient
         if factory is None and worker is not None:
             factory = getattr(worker, "IMAPClient", None)
         if factory is None:
             raise DraftConfigError("IMAP client is unavailable")
+        open_client = getattr(worker, "open_imap_client", None) if worker is not None else None
+        validator = None if _validate_host is _REAL_VALIDATE_HOST else _validate_host
         ctx = None
         client = None
         try:
-            ctx = factory(validated_host, port=port, ssl=use_ssl, timeout=timeout)
+            if callable(open_client):
+                ctx = open_client(
+                    host, port, ssl=use_ssl, timeout=timeout,
+                    client_factory=factory, validator=validator)
+            else:
+                validated_host = _validate_host(host, port)
+                ctx = factory(validated_host, port=port, ssl=use_ssl, timeout=timeout)
             client = ctx.__enter__()
             client.login(user, password)
         except DraftError:
@@ -970,16 +980,25 @@ class Drafts:
 
     def _send_via_smtp(self, message, sender, to_addr):
         settings = self._smtp_settings()
-        validated_host = _validate_host(settings["host"], settings["port"])
         context = ssl.create_default_context()
+        open_smtp = getattr(worker, "open_smtp_client", None) if worker is not None else None
+        validator = None if _validate_host is _REAL_VALIDATE_HOST else _validate_host
         submitting = False
         try:
-            if settings["security"] == "ssl":
-                smtp_ctx = SMTP_SSL(validated_host, port=settings["port"],
-                                    timeout=settings["timeout"], context=context)
+            if callable(open_smtp):
+                smtp_ctx = open_smtp(
+                    settings["host"], settings["port"],
+                    security=settings["security"], timeout=settings["timeout"],
+                    context=context, smtp_cls=SMTP, smtp_ssl_cls=SMTP_SSL,
+                    validator=validator)
             else:
-                smtp_ctx = SMTP(validated_host, port=settings["port"],
-                                timeout=settings["timeout"])
+                validated_host = _validate_host(settings["host"], settings["port"])
+                if settings["security"] == "ssl":
+                    smtp_ctx = SMTP_SSL(validated_host, port=settings["port"],
+                                        timeout=settings["timeout"], context=context)
+                else:
+                    smtp_ctx = SMTP(validated_host, port=settings["port"],
+                                    timeout=settings["timeout"])
             with smtp_ctx as server:
                 if settings["security"] == "starttls":
                     server.ehlo()
