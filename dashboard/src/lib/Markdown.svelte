@@ -1,10 +1,42 @@
 <script lang="ts">
-	import type { InlineSegment, MarkdownBlock } from './markdown.ts';
+	import { MAX_BLOCK_DEPTH, type InlineSegment, type MarkdownBlock } from './markdown.ts';
 	import Markdown from './Markdown.svelte';
 
-	let { blocks }: { blocks: MarkdownBlock[] } = $props();
+	let { blocks, depth = 0 }: { blocks: MarkdownBlock[]; depth?: number } = $props();
 
 	const headingTag = (level: number): string => `h${Math.min(6, Math.max(2, level + 1))}`;
+
+	function flattenQuoteText(rootBlocks: MarkdownBlock[]): string {
+		const parts: string[] = [];
+		const stack: MarkdownBlock[] = [...rootBlocks].reverse();
+		while (stack.length > 0) {
+			const current = stack.pop()!;
+			if (current.type === 'quote') {
+				for (let j = current.children.length - 1; j >= 0; j -= 1) {
+					stack.push(current.children[j]);
+				}
+			} else if (current.type === 'paragraph' || current.type === 'heading') {
+				const text = current.segments.map((s) => s.text).join('');
+				if (text) parts.push(text);
+			} else if (current.type === 'code') {
+				if (current.text) parts.push(current.text);
+			} else if (current.type === 'list') {
+				for (const item of current.items) {
+					const text = item.segments.map((s) => s.text).join('');
+					if (text) parts.push(text);
+				}
+			} else if (current.type === 'table') {
+				for (const row of [current.header, ...current.rows]) {
+					const rowText = row
+						.map((cell) => cell.map((s) => s.text).join(''))
+						.filter(Boolean)
+						.join(' ');
+					if (rowText) parts.push(rowText);
+				}
+			}
+		}
+		return parts.join(' ');
+	}
 </script>
 
 {#snippet inline(segments: InlineSegment[])}
@@ -24,7 +56,14 @@
 		{:else if block.type === 'code'}
 			<pre class="md-pre"><code>{block.text}</code></pre>
 		{:else if block.type === 'quote'}
-			<blockquote class="md-quote"><Markdown blocks={block.children} /></blockquote>
+			{#if depth < MAX_BLOCK_DEPTH}
+				<blockquote class="md-quote"><Markdown blocks={block.children} depth={depth + 1} /></blockquote>
+			{:else}
+				{@const flattened = flattenQuoteText(block.children)}
+				{#if flattened}
+					<p class="md-p">{flattened}</p>
+				{/if}
+			{/if}
 		{:else if block.type === 'hr'}
 			<hr class="md-hr" />
 		{:else if block.type === 'list'}

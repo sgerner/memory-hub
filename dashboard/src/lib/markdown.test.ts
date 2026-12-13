@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseMarkdown, safeHref } from './markdown.ts';
+import {
+	MAX_BLOCK_DEPTH,
+	MAX_INLINE_DEPTH,
+	parseInline,
+	parseMarkdown,
+	safeHref,
+	type MarkdownBlock
+} from './markdown.ts';
 
 const textOf = (segments: { text: string }[]): string => segments.map((s) => s.text).join('');
 
@@ -105,4 +112,72 @@ test('bare and angle autolinks linkify, snake_case stays intact', () => {
 test('empty and whitespace-only documents produce no blocks', () => {
 	assert.deepEqual(parseMarkdown(''), []);
 	assert.deepEqual(parseMarkdown('\n\n  \n'), []);
+});
+
+function maxQuoteDepth(blocks: MarkdownBlock[]): number {
+	let max = 0;
+	for (const block of blocks) {
+		if (block.type === 'quote') {
+			max = Math.max(max, 1 + maxQuoteDepth(block.children));
+		}
+	}
+	return max;
+}
+
+function collectText(blocks: MarkdownBlock[]): string {
+	const parts: string[] = [];
+	for (const block of blocks) {
+		if (block.type === 'quote') {
+			parts.push(collectText(block.children));
+		} else if (block.type === 'paragraph' || block.type === 'heading') {
+			parts.push(textOf(block.segments));
+		} else if (block.type === 'code') {
+			parts.push(block.text);
+		} else if (block.type === 'list') {
+			for (const item of block.items) parts.push(textOf(item.segments));
+		}
+	}
+	return parts.join(' ');
+}
+
+test('deeply nested blockquotes cap recursion depth and preserve trailing text', () => {
+	const blocks = parseMarkdown('> '.repeat(5000) + 'marker');
+	assert.equal(maxQuoteDepth(blocks), MAX_BLOCK_DEPTH);
+	assert.ok(collectText(blocks).includes('marker'));
+});
+
+test('mixed deep quote prefixes with blank lines and block markers terminate cleanly', () => {
+	const deepPrefix = '> '.repeat(MAX_BLOCK_DEPTH + 10);
+	const md = [
+		`${deepPrefix}first line`,
+		`${deepPrefix}`,
+		`${deepPrefix}# not-a-nested-heading`,
+		'',
+		`${deepPrefix}second block`
+	].join('\n');
+	const blocks = parseMarkdown(md);
+	assert.equal(maxQuoteDepth(blocks), MAX_BLOCK_DEPTH);
+	const text = collectText(blocks);
+	assert.ok(text.includes('first line'));
+	assert.ok(text.includes('# not-a-nested-heading'));
+	assert.ok(text.includes('second block'));
+});
+
+test('deeply nested inline markup completes without throwing and respects MAX_INLINE_DEPTH', () => {
+	const repeated = '**~~'.repeat(2000) + 'marker' + '~~**'.repeat(2000);
+	const blocks = parseMarkdown(repeated);
+	assert.ok(collectText(blocks).includes('marker'));
+
+	const capped = parseInline('**bold** [link](https://example.com)', { bold: true, italic: false, strike: false }, MAX_INLINE_DEPTH);
+	assert.deepEqual(capped, [
+		{
+			text: '**bold** [link](https://example.com)',
+			bold: true,
+			italic: false,
+			code: false,
+			strike: false,
+			href: null
+		}
+	]);
+	assert.deepEqual(parseInline('', { bold: false, italic: false, strike: false }, MAX_INLINE_DEPTH), []);
 });

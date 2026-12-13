@@ -57,6 +57,12 @@ const emailMemory = {
 	document: 'Latest email body.',
 	metadata: { subject: 'Friday deploy', sender: 'Alice <alice@example.com>', recorded_at: '2026-12-10T09:00:00Z' }
 };
+const deepQuoteMemory = {
+	category: 'code',
+	id: 'test-doc',
+	document: '> '.repeat(5000) + 'marker',
+	metadata: { source: 'test', recorded_at: '2026-12-11T09:00:00Z' }
+};
 
 function startFakeGateway(port) {
 	const server = createServer((req, res) => {
@@ -87,6 +93,7 @@ function startFakeGateway(port) {
 		}
 		if (pathname === '/v1/memories/emails/e1/attachments') return send(503, { detail: 'attachments down' });
 		if (pathname === '/v1/memories/emails/e1') return send(200, emailMemory);
+		if (pathname === '/v1/memories/code/test-doc') return send(200, deepQuoteMemory);
 		return send(404, { detail: `Unexpected: ${pathname}` });
 	});
 	return new Promise((resolve, reject) => {
@@ -173,6 +180,12 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(email.includes('href="/memories/emails/e1/original"'), 'email original link shown');
 		assert.ok(email.includes('Attachments are unavailable'), 'attachments degrade gracefully');
 		assert.ok(email.includes('href="/memories/emails/e0"'), 'thread message links to its reader');
+
+		// Deeply nested blockquotes must not overflow the SSR call stack.
+		const deepQuoteRes = await fetch(`${baseUrl}/memories/code/test-doc`);
+		assert.equal(deepQuoteRes.status, 200, stderr);
+		const deepQuote = await deepQuoteRes.text();
+		assert.ok(deepQuote.includes('marker'), 'deeply nested blockquote preserves content');
 	} finally {
 		proc.kill('SIGTERM');
 		await new Promise((resolve) => proc.once('exit', resolve));

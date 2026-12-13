@@ -34,6 +34,9 @@ export type MarkdownBlock =
 
 type Marks = { bold: boolean; italic: boolean; strike: boolean };
 
+export const MAX_BLOCK_DEPTH = 16;
+export const MAX_INLINE_DEPTH = 16;
+
 export function safeHref(raw: string): string | null {
 	const value = raw.trim();
 	if (!value) return null;
@@ -53,7 +56,15 @@ export function safeHref(raw: string): string | null {
 	return null;
 }
 
-function parseInline(text: string, marks: Marks = { bold: false, italic: false, strike: false }): InlineSegment[] {
+export function parseInline(
+	text: string,
+	marks: Marks = { bold: false, italic: false, strike: false },
+	depth = 0
+): InlineSegment[] {
+	if (depth >= MAX_INLINE_DEPTH) {
+		return text ? [{ text, ...marks, code: false, href: null }] : [];
+	}
+
 	const segments: InlineSegment[] = [];
 	let buffer = '';
 
@@ -69,7 +80,7 @@ function parseInline(text: string, marks: Marks = { bold: false, italic: false, 
 	};
 	const pushParsed = (value: string, extra: Partial<Marks>, href: string | null = null) => {
 		flush();
-		for (const seg of parseInline(value, { ...marks, ...extra })) {
+		for (const seg of parseInline(value, { ...marks, ...extra }, depth + 1)) {
 			segments.push(href && !seg.href ? { ...seg, href } : seg);
 		}
 	};
@@ -106,15 +117,15 @@ function parseInline(text: string, marks: Marks = { bold: false, italic: false, 
 			let linkUrl = '';
 			let consumed = 0;
 			if (closeBracket > bracket && text[closeBracket + 1] === '(') {
-				let depth = 0;
+				let parenDepth = 0;
 				for (let j = closeBracket + 1; j < text.length; j += 1) {
 					if (text[j] === '\\') {
 						j += 1;
 					} else if (text[j] === '(') {
-						depth += 1;
+						parenDepth += 1;
 					} else if (text[j] === ')') {
-						depth -= 1;
-						if (depth === 0) {
+						parenDepth -= 1;
+						if (parenDepth === 0) {
 							linkText = text.slice(bracket + 1, closeBracket);
 							linkUrl = text.slice(closeBracket + 2, j);
 							consumed = j - i + 1;
@@ -126,7 +137,7 @@ function parseInline(text: string, marks: Marks = { bold: false, italic: false, 
 			if (linkText !== null) {
 				const href = safeHref(linkUrl);
 				flush();
-				const inner = parseInline(linkText, marks);
+				const inner = parseInline(linkText, marks, depth + 1);
 				if (inner.length === 0) {
 					segments.push({ text: linkText, ...marks, code: false, href });
 				} else {
@@ -243,7 +254,27 @@ function startsBlock(line: string, next: string | undefined): boolean {
 	);
 }
 
+function stripLeadingQuotes(line: string): string {
+	let pos = 0;
+	while (pos < line.length) {
+		let spaces = 0;
+		while (spaces < 3 && pos + spaces < line.length && /\s/.test(line[pos + spaces])) {
+			spaces += 1;
+		}
+		if (line[pos + spaces] !== '>') break;
+		pos += spaces + 1;
+		if (pos < line.length && /\s/.test(line[pos])) {
+			pos += 1;
+		}
+	}
+	return line.slice(pos);
+}
+
 export function parseMarkdown(source: string): MarkdownBlock[] {
+	return parseBlocks(source, 0);
+}
+
+function parseBlocks(source: string, depth: number): MarkdownBlock[] {
 	const lines = (source ?? '').replace(/\r\n?/g, '\n').split('\n');
 	const blocks: MarkdownBlock[] = [];
 	let i = 0;
@@ -303,14 +334,24 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
 			continue;
 		}
 
-		// Blockquote (parsed recursively so nested blocks render normally)
+		// Blockquote (parsed recursively up to MAX_BLOCK_DEPTH so nested blocks render safely)
 		if (QUOTE_RE.test(line)) {
 			const inner: string[] = [];
 			while (i < lines.length && (QUOTE_RE.test(lines[i]) || (lines[i].trim() && inner.length && !startsBlock(lines[i], lines[i + 1])))) {
 				inner.push(lines[i].replace(QUOTE_RE, ''));
 				i += 1;
 			}
-			blocks.push({ type: 'quote', children: parseMarkdown(inner.join('\n')) });
+			if (depth >= MAX_BLOCK_DEPTH) {
+				const flattened = inner
+					.map((l) => stripLeadingQuotes(l).trim())
+					.filter(Boolean)
+					.join(' ');
+				if (flattened) {
+					blocks.push({ type: 'paragraph', segments: parseInline(flattened) });
+				}
+			} else {
+				blocks.push({ type: 'quote', children: parseBlocks(inner.join('\n'), depth + 1) });
+			}
 			continue;
 		}
 
