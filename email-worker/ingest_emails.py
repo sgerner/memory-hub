@@ -963,12 +963,15 @@ def fetch_backend_memory(memory_id):
     return memory
 
 
-def update_backend_thread_headers(memory_id, fields):
+def update_backend_thread_headers(memory_id, fields, expected):
     """Metadata-only update (never sends content, so no re-embedding is queued)."""
     payload = {
         "id": str(memory_id),
         "category": "emails",
         "metadata": dict(fields),
+        "expected_mail": {key: expected.get(key) for key in (
+            "account", "folder", "uid", "uidvalidity", "message_id",
+            "sender", "subject", "date", "thread_headers_version")},
     }
     resp = session.post(
         f"{AGENTMEMORY_URL}/update",
@@ -1030,7 +1033,7 @@ def reconcile_deduplicated_email(memory_id, email_data):
         **thread_metadata_fields(email_data),
     }
     try:
-        return update_backend_thread_headers(memory_id, fields)
+        return update_backend_thread_headers(memory_id, fields, metadata)
     except Exception as error:
         logger.warning("Could not reconcile deduplicated email %s (%s)", memory_id, type(error).__name__)
         return False
@@ -1218,20 +1221,23 @@ def _load_header_repair_state(state_file, account_name):
         with open(state_file, "r", encoding="utf-8") as source:
             state = json.load(source)
     except FileNotFoundError:
-        return None
+        return None, []
     if not isinstance(state, dict) or state.get("version") != 1 or state.get("account") != account_name:
         raise ValueError("Header repair state does not match this account scope")
+    pending = state.get("pending", [])
+    if not isinstance(pending, list) or not all(isinstance(k, str) and k.isdigit() for k in pending):
+        raise ValueError("Invalid pending header IDs")
     before_id = state.get("before_id")
     if before_id is None:
-        return None
+        return None, pending
     try:
         value = int(before_id)
     except (TypeError, ValueError):
         raise ValueError("Header repair state has an invalid before_id")
-    return value if value > 0 else None
+    return (value if value > 0 else None), pending
 
 
-def _save_header_repair_state(state_file, account_name, before_id):
+def _save_header_repair_state(state_file, account_name, before_id, pending):
     os.makedirs(os.path.dirname(os.path.abspath(state_file)), exist_ok=True)
     temp_path = f"{state_file}.tmp"
     with open(temp_path, "w", encoding="utf-8") as target:
@@ -1239,6 +1245,7 @@ def _save_header_repair_state(state_file, account_name, before_id):
             "version": 1,
             "account": account_name,
             "before_id": before_id,
+            "pending": list(dict.fromkeys(pending)),
             "updated_at": utc_now(),
         }, target)
         target.flush()
@@ -1275,7 +1282,12 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
         raise ValueError("--resume cannot be combined with --memory-id")
     if state_file is None:
         state_file = HEADER_REPAIR_STATE_PATH
-    start_before_id = _load_header_repair_state(state_file, account_name) if resume else None
+    start_before_id, pending = _load_header_repair_state(state_file, account_name) if resume else (None, [])
+
+    def defer(records):
+        stats["errors"] += len(records)
+        pending.extend(record["id"] for record in records)
+
     last_scanned_id = None
     if memory_id is None:
         candidates = []
@@ -1311,9 +1323,25 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
             page_size=page_size,
             stats=stats,
         )
+    if resume and not candidates and pending:
+        # Retry deferred IDs in rotation after the main scan. Never let one
+        # unavailable mailbox block unrelated accounts or mark a failed run done.
+        retry, pending = pending[:limit], pending[limit:]
+        for mid in retry:
+            try:
+                record = fetch_backend_memory(mid)
+            except Exception:
+                pending.append(mid)
+                stats["errors"] += 1
+                continue
+            stats["scanned"] += 1
+            candidate = _backfill_candidate(record, account_name, stats)
+            if candidate:
+                candidates.append(candidate)
     if not candidates:
-        if resume and last_scanned_id is not None and stats["errors"] == 0:
-            _save_header_repair_state(state_file, account_name, last_scanned_id)
+        if resume:
+            _save_header_repair_state(state_file, account_name, last_scanned_id or start_before_id, pending)
+            stats["pending"] = len(pending)
         return stats
 
     accounts_by_name = {}
@@ -1333,7 +1361,7 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
             logger.warning("Backfill: no configured account %s; skipping %s record(s)",
                            account_name_group, len(account_candidates))
             stats["skipped"] += len(account_candidates)
-            stats["errors"] += len(account_candidates)
+            defer(account_candidates)
             continue
         client_ctx = None
         try:
@@ -1355,7 +1383,7 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
             logger.warning("Backfill: could not connect account %s (%s)",
                            account_name_group, type(error).__name__)
             stats["skipped"] += len(account_candidates)
-            stats["errors"] += len(account_candidates)
+            defer(account_candidates)
             continue
 
         try:
@@ -1376,7 +1404,7 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                         logger.warning("Backfill: could not select folder %s (%s)",
                                        folder_name, type(error).__name__)
                         stats["skipped"] += len(chunk)
-                        stats["errors"] += len(chunk)
+                        defer(chunk)
                         continue
 
                     uids = list(dict.fromkeys(
@@ -1390,7 +1418,7 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                         logger.warning("Backfill: header fetch failed in %s (%s)",
                                        folder_name, type(error).__name__)
                         stats["skipped"] += len(chunk)
-                        stats["errors"] += len(chunk)
+                        defer(chunk)
                         continue
 
                     try:
@@ -1401,12 +1429,12 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                         logger.warning("Backfill: UIDVALIDITY re-check failed in %s (%s)",
                                        folder_name, type(error).__name__)
                         stats["skipped"] += len(chunk)
-                        stats["errors"] += len(chunk)
+                        defer(chunk)
                         continue
-                    if uidvalidity and uidvalidity_after and not _same_uidvalidity(uidvalidity, uidvalidity_after):
+                    if not (uidvalidity.isdigit() and int(uidvalidity) > 0 and _same_uidvalidity(uidvalidity, uidvalidity_after)):
                         logger.warning("Backfill: UIDVALIDITY changed in %s; skipping chunk", folder_name)
                         stats["skipped"] += len(chunk)
-                        stats["errors"] += len(chunk)
+                        defer(chunk)
                         continue
 
                     for candidate in chunk:
@@ -1443,6 +1471,8 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                                     stats["skipped"] += 1
                                     continue
                                 found_headers = fetch_message_headers(client, found_uids) if found_uids else {}
+                                if any(not found_headers.get(uid) for uid in found_uids):
+                                    raise RuntimeError("Incomplete header search results")
                                 matches = []
                                 for found_uid in found_uids:
                                     found_summary = found_headers.get(found_uid)
@@ -1466,7 +1496,7 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                                 logger.warning("Backfill: Message-ID reconciliation failed for memory %s (%s)",
                                                candidate["id"], type(error).__name__)
                                 stats["skipped"] += 1
-                                stats["errors"] += 1
+                                defer([candidate])
                                 continue
                         if summary is None or int(summary.get("uid", -1)) != live_uid:
                             stats["skipped"] += 1
@@ -1504,20 +1534,22 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                             logger.warning("Backfill: backend re-check failed for memory %s (%s)",
                                            candidate["id"], type(error).__name__)
                             stats["skipped"] += 1
-                            stats["errors"] += 1
+                            defer([candidate])
                             continue
                         fresh_metadata = fresh.get("metadata") if isinstance(fresh, dict) else None
                         if (
                             fresh is None
                             or not is_active_memory_metadata(fresh_metadata)
                             or not _backfill_identity_matches(identity, fresh_metadata)
+                            or (not identity["message_id"] and
+                                not _matches_legacy_header_fingerprint(summary, fresh_metadata))
                             or sanitize_str(fresh_metadata.get("thread_headers_version")).strip()
                             == str(THREAD_HEADERS_VERSION)
                         ):
                             stats["skipped"] += 1
                             continue
                         try:
-                            ok = update_backend_thread_headers(candidate["id"], fields)
+                            ok = update_backend_thread_headers(candidate["id"], fields, fresh_metadata)
                         except Exception as error:
                             logger.warning("Backfill: backend update failed for memory %s (%s)",
                                            candidate["id"], type(error).__name__)
@@ -1527,14 +1559,15 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                             stats["updated"] += 1
                         else:
                             stats["skipped"] += 1
-                            stats["errors"] += 1
+                            defer([candidate])
         finally:
             try:
                 client_ctx.__exit__(None, None, None)
             except Exception:
                 pass
-    if resume and last_scanned_id is not None and stats["errors"] == 0:
-        _save_header_repair_state(state_file, account_name, last_scanned_id)
+    if resume:
+        _save_header_repair_state(state_file, account_name, last_scanned_id or start_before_id, pending)
+        stats["pending"] = len(pending)
     return stats
 
 

@@ -602,7 +602,12 @@ class MultiSearchQuery(BaseModel):
     def metadata_is_valid(cls, value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         return validate_search_metadata(value)
 
+MAIL_GUARD_FIELDS = ("account", "folder", "uid", "uidvalidity", "message_id",
+                     "sender", "subject", "date", "thread_headers_version")
+
+
 class MemoryUpdate(BaseModel):
+    expected_mail: Optional[Dict[str, Optional[str]]] = None
     id: str
     category: str
     content: Optional[str] = None
@@ -2270,12 +2275,29 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                     set_vals.append(sanitize(str(v)))
                 
             set_vals.append(memory_id)
+            guard = ""
+            if data.expected_mail is not None:
+                if data.category != "emails" or set(data.expected_mail) != set(MAIL_GUARD_FIELDS):
+                    raise HTTPException(422, "Incomplete email identity")
+                # Only trusted constant column names are interpolated.
+                with conn.cursor() as cur:
+                    columns = existing_columns(cur, table_name)
+                for key in MAIL_GUARD_FIELDS:
+                    if key in columns:
+                        guard += f" AND {key} IS NOT DISTINCT FROM %s"
+                        set_vals.append(data.expected_mail[key])
+                    elif data.expected_mail[key] is not None:
+                        raise HTTPException(409, "Mailbox identity changed")
+                if "lifecycle_status" in columns:
+                    guard += " AND coalesce(lifecycle_status,'active')='active'"
             set_sql = ", ".join(set_clauses)
             
             for attempt in range(2):
                 try:
                     with conn.cursor() as cur:
-                        cur.execute(f"UPDATE {table_name} SET {set_sql} WHERE id = %s", set_vals)
+                        cur.execute(f"UPDATE {table_name} SET {set_sql} WHERE id = %s{guard}", set_vals)
+                        if cur.rowcount == 0 and data.expected_mail is not None:
+                            raise HTTPException(409, "Mailbox identity changed")
                         if cur.rowcount == 0:
                             raise HTTPException(status_code=404, detail="Memory not found")
                     break

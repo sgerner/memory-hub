@@ -20,8 +20,13 @@ python email-worker/backfill_thread_headers.py --apply --resume --account ACCOUN
 Repeat the apply command to continue through older memory IDs. The checkpoint
 is stored at `/app/config/header-repair-state.json` in the worker container
 (override it with `--state-file` or `HEADER_REPAIR_STATE_PATH`). It is scoped
-to the account filter; use the same scope when resuming. If a backend or IMAP
-error occurs, the checkpoint does not move, so the unfinished page is retried.
+to the account filter; use the same scope when resuming. A page-fetch error leaves the cursor unchanged. Individual account, IMAP
+and write errors enter a persisted pending list. The main scan advances and
+then rotates through deferred IDs. Completion requires no pending IDs.
+Unverified or ambiguous rows are skipped. Reset the checkpoint and completion
+marker after correcting an account mapping to rescan skipped rows.
+The API compares the full observed header identity in the write transaction.
+Concurrent changes return a conflict for retry.
 Already repaired rows are skipped on retry. Use `--memory-id ID` for a single
 record; this mode does not use a checkpoint.
 
