@@ -179,7 +179,7 @@ class ThreadHeaderTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual([call[0] for call in calls], ["post", "get", "post"])
         update = calls[-1][2]
-        self.assertEqual(set(update), {"id", "category", "metadata"})
+        self.assertEqual(set(update), {"id", "category", "metadata", "expected_mail"})
         self.assertEqual(update["metadata"]["uidvalidity"], "10")
         self.assertEqual(update["metadata"]["uid"], "3")
         self.assertNotIn("content", update)

@@ -17,7 +17,7 @@ case "${1:-}" in
         python3 -c 'import json,sys,pathlib
 stats=json.loads(sys.argv[1])
 if stats.get("errors") != 0: sys.exit(1)
-if not stats["eligible"]: pathlib.Path(sys.argv[2]).touch()' "$result" "$HUB_HOME/headers.done"
+if not stats["eligible"] and not stats.get("pending"): pathlib.Path(sys.argv[2]).touch()' "$result" "$HUB_HOME/headers.done"
         ;;
     *) echo "Expected events or headers" >&2; exit 2;;
 esac

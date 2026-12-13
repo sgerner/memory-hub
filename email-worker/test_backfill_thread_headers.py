@@ -148,7 +148,7 @@ class BackfillThreadHeaderTests(unittest.TestCase):
         self.assertEqual(stats["updated"], 1)
         self.assertEqual(len(backend.posts), 1)
         payload = backend.posts[0]["json"]
-        self.assertEqual(set(payload), {"id", "category", "metadata"})
+        self.assertEqual(set(payload), {"id", "category", "metadata", "expected_mail"})
         self.assertNotIn("content", payload)
         self.assertEqual(payload["id"], "42")
         self.assertEqual(payload["category"], "emails")
@@ -207,6 +207,32 @@ class BackfillThreadHeaderTests(unittest.TestCase):
         )
         self.assertEqual(stats["updated"], 0)
         self.assertEqual(backend.posts, [])
+
+    def test_failed_account_does_not_block_other_mail(self):
+        records = [make_record(43,account="missing"), make_record(42)]
+        state_file = self.temp_dir.name + "/repair.json"
+        options = dict(apply_changes=True, resume=True, state_file=state_file, limit=1)
+        first, _, _ = self.run_backfill(records, **options)
+        self.assertEqual(first["pending"],1)
+        second, _, _ = self.run_backfill(records, **options)
+        self.assertEqual(second["updated"],1)
+        self.assertEqual(second["pending"],1)
+        third, _, _ = self.run_backfill([make_record(43)], **options)
+        self.assertEqual(third["updated"],1)
+        self.assertEqual(third["pending"],0)
+
+    def test_partial_search_cannot_establish_uniqueness(self):
+        client = FakeIMAPClient(validity=101, search_uids=[1,2])
+        fetch = client.fetch
+        client.fetch = lambda uids,items: fetch(uids[:1],items)
+        stats, backend, _ = self.run_backfill([make_record()],fake_imap=client,apply_changes=True)
+        self.assertEqual(stats["errors"],1)
+        self.assertFalse(backend.posts)
+
+    def test_missing_epoch_never_updates(self):
+        stats, backend, _ = self.run_backfill([make_record()], fake_imap=FakeIMAPClient(validity=""), apply_changes=True)
+        self.assertEqual(stats["errors"],1)
+        self.assertFalse(backend.posts)
 
     def test_resume_checkpoint_pages_past_previously_repaired_ids(self):
         records = [make_record(memory_id=43), make_record(memory_id=42)]
