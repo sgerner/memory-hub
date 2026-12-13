@@ -22,7 +22,7 @@ function usage() {
   memorex ready
   memorex overview [--limit <number>]
   memorex queue
-  memorex recall <query> [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--recency-decay <number>] [--filter key:op:value]
+  memorex recall <query> [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--explain] [--recency-decay <number>] [--filter key:op:value]
   memorex list <category> [--limit <number>] [--offset <number>] [--inactive]
   memorex get <category> <id>
   memorex store <content> [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--related-to <id1,id2>]
@@ -50,7 +50,7 @@ function parse(tokens) {
     }
     if (token === "--") { positional.push(...tokens.slice(index + 1)); break; }
     const key = token.slice(2);
-    if (["inactive", "json", "full"].includes(key)) {
+    if (["inactive", "json", "full", "explain"].includes(key)) {
       options[key] = true;
       continue;
     }
@@ -69,6 +69,22 @@ function parse(tokens) {
   return { positional, options };
 }
 
+const ALLOWED_FILTER_OPS = ["=", "!=", ">", ">=", "<", "<=", "in", "contains"];
+const FILTER_KEY_PATTERN = /^[a-z][a-z0-9_]{0,62}$/;
+const DISALLOWED_FILTER_KEYS = new Set([
+  "id",
+  "document",
+  "embedding",
+  "embedding_source_text",
+  "embedding_status",
+  "embedding_queued_at",
+  "embedding_started_at",
+  "embedding_finished_at",
+  "embedding_available_at",
+  "embedding_attempts",
+  "embedding_error",
+]);
+
 function metadata(values = []) {
   return Object.fromEntries(values.map((pair) => {
     const separator = pair.indexOf("=");
@@ -77,6 +93,48 @@ function metadata(values = []) {
     }
     return [pair.slice(0, separator), pair.slice(separator + 1)];
   }));
+}
+
+function parseFilter(token) {
+  const firstColon = token.indexOf(":");
+  const secondColon = firstColon === -1 ? -1 : token.indexOf(":", firstColon + 1);
+  if (firstColon < 1 || secondColon === -1 || secondColon === firstColon + 1) {
+    throw new Error(`filter must be key:op:value: ${token}`);
+  }
+  const rawKey = token.slice(0, firstColon);
+  const rawOp = token.slice(firstColon + 1, secondColon);
+  const rawValue = token.slice(secondColon + 1);
+
+  const key = rawKey.toLowerCase();
+  if (!FILTER_KEY_PATTERN.test(key) || DISALLOWED_FILTER_KEYS.has(key)) {
+    throw new Error(`invalid or disallowed filter key: ${rawKey}`);
+  }
+
+  const op = rawOp.trim().toLowerCase();
+  if (!ALLOWED_FILTER_OPS.includes(op)) {
+    throw new Error(
+      `unsupported filter operator "${rawOp}" (allowed: ${ALLOWED_FILTER_OPS.join(", ")})`,
+    );
+  }
+
+  if (op === "in") {
+    const values = rawValue.split(",").map((item) => item.trim()).filter(Boolean);
+    if (values.length === 0) {
+      throw new Error(`filter operator "in" requires at least one value: ${token}`);
+    }
+    return { key, op, value: values };
+  }
+
+  if (rawValue.length === 0) {
+    throw new Error(`filter must include a value (key:op:value): ${token}`);
+  }
+
+  return { key, op, value: rawValue };
+}
+
+function parseFilters(values) {
+  if (!values) return undefined;
+  return values.map(parseFilter);
 }
 
 function optionNumber(options, key, fallback) {
@@ -198,7 +256,11 @@ function compactHit(row) {
   const flattened = summaryText.replace(/\s+/gu, " ").trim();
   const chars = [...flattened];
   const summary = chars.length > 260 ? `${chars.slice(0, 259).join("")}…` : flattened;
-  return { category, id, summary };
+  const hit = { category, id, summary };
+  if (row.explanation && typeof row.explanation === "object") {
+    hit.explanation = row.explanation;
+  }
+  return hit;
 }
 
 function compactRecall(response, allowedCategories) {
@@ -206,7 +268,7 @@ function compactRecall(response, allowedCategories) {
   if (Array.isArray(response)) return results;
 
   const compact = { results };
-  for (const key of ["success", "partial", "failed_categories", "timed_out_categories", "searched_categories"]) {
+  for (const key of ["success", "partial", "failed_categories", "timed_out_categories", "searched_categories", "explanation"]) {
     if (Object.hasOwn(response, key)) compact[key] = response[key];
   }
   return compact;
@@ -295,13 +357,10 @@ async function main() {
           compact: !options.full,
           limit: optionInteger(options, "limit", 3, { min: 1, max: 50 }),
           include_inactive: Boolean(options.inactive),
+          explain: options.explain ? true : undefined,
           metadata: metadata(options.meta),
           recency_decay: options["recency-decay"] ? optionNumber(options, "recency-decay") : undefined,
-          filters: options.filter ? options.filter.map(f => {
-            const parts = f.split(":");
-            if (!parts[0] || !parts[1] || parts.length < 3) throw new Error("Use --filter key:op:value");
-            return { key: parts[0], op: parts[1], value: parts.slice(2).join(":") };
-          }) : undefined,
+          filters: parseFilters(options.filter),
         };
         const response = await request("/v1/recall", "POST", requestBody, config);
         result = options.full ? fullRecall(response, categories) : compactRecall(response, categories);

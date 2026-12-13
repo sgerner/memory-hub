@@ -13,7 +13,7 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
@@ -67,6 +67,19 @@ MANAGED_METADATA = {
     "archived_at",
     "forgotten_at",
 }
+
+INTERNAL_METADATA_KEYS = {
+    "embedding_source_text",
+    "embedding_status",
+    "embedding_queued_at",
+    "embedding_started_at",
+    "embedding_finished_at",
+    "embedding_available_at",
+    "embedding_attempts",
+    "embedding_error",
+}
+DISALLOWED_METADATA_KEYS = {"id", "document", "embedding", *INTERNAL_METADATA_KEYS}
+ALLOWED_FILTER_OPERATORS = ("=", "!=", ">", ">=", "<", "<=", "in", "contains")
 
 
 def utc_now() -> str:
@@ -126,12 +139,84 @@ def validate_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
     for key, value in (metadata or {}).items():
         if not METADATA_KEY_PATTERN.fullmatch(key):
             raise ValueError(f"Invalid metadata key: {key}")
+        if key in DISALLOWED_METADATA_KEYS:
+            raise ValueError(f"Disallowed metadata key: {key}")
         if key in MANAGED_METADATA:
             raise ValueError(f"Metadata key is lifecycle-managed: {key}")
         if not isinstance(value, (str, int, float, bool)) and value is not None:
             raise ValueError(f"Metadata value must be scalar: {key}")
         output[key] = value
     return output
+
+
+def validate_filter_key(key: str) -> str:
+    if not isinstance(key, str):
+        raise ValueError("Filter key must be a string")
+    cleaned = key.lower()
+    if not cleaned or not METADATA_KEY_PATTERN.fullmatch(cleaned):
+        raise ValueError(f"Invalid filter key: {key!r}")
+    if cleaned in DISALLOWED_METADATA_KEYS:
+        raise ValueError(f"Disallowed filter key: {cleaned}")
+    return cleaned
+
+
+def validate_filter_operator(op: str) -> str:
+    if not isinstance(op, str):
+        raise ValueError("Filter operator must be a string")
+    normalized = op.strip().lower()
+    if normalized not in ALLOWED_FILTER_OPERATORS:
+        raise ValueError(
+            f"Unsupported filter operator: {op!r}. Allowed operators: {', '.join(ALLOWED_FILTER_OPERATORS)}"
+        )
+    return normalized
+
+
+def normalize_in_values(value: Any) -> list[str]:
+    if isinstance(value, (list, tuple, set)):
+        items: list[str] = []
+        for item in value:
+            if item is None or not isinstance(item, (str, int, float, bool)):
+                raise ValueError("Filter operator 'in' values must be non-null scalars")
+            text = item.strip() if isinstance(item, str) else str(item)
+            if text:
+                items.append(text)
+        if not items:
+            raise ValueError("Filter operator 'in' requires at least one non-empty value")
+        return items
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+        if not items:
+            raise ValueError("Filter operator 'in' requires at least one non-empty value")
+        return items
+    raise ValueError("Filter operator 'in' requires a non-empty list of scalars or comma-separated string")
+
+
+class FilterCriteria(BaseModel):
+    key: str
+    op: str
+    value: Any
+
+    @field_validator("key")
+    @classmethod
+    def key_is_valid(cls, value: str) -> str:
+        return validate_filter_key(value)
+
+    @field_validator("op")
+    @classmethod
+    def op_is_valid(cls, value: str) -> str:
+        return validate_filter_operator(value)
+
+    @model_validator(mode="after")
+    def value_is_valid(self) -> "FilterCriteria":
+        if self.op == "in":
+            self.value = normalize_in_values(self.value)
+        elif self.op in ("=", "!="):
+            if self.value is not None and not isinstance(self.value, (str, int, float, bool)):
+                raise ValueError(f"Filter operator '{self.op}' requires a scalar or null value")
+        else:
+            if self.value is None or not isinstance(self.value, (str, int, float, bool)):
+                raise ValueError(f"Filter operator '{self.op}' requires a non-null scalar value")
+        return self
 
 
 class MemoryStore(BaseModel):
@@ -165,14 +250,20 @@ PROFILES = {
 }
 
 
-def compact_hit(row: dict[str, Any]) -> dict[str, Any]:
+def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[str, Any]:
     meta = row.get("metadata") or {}
     title = meta.get("enrichment_title") or meta.get("title") or ""
     body = meta.get("enrichment_summary") or meta.get("summary") or row.get("document") or ""
     text = f"{str(title)[:90]}: {body}" if title and title != body else str(body)
     summary = " ".join(text.split())
-    return {"category": row["category"], "id": row["id"],
-            "summary": summary if len(summary) <= 260 else summary[:259] + "…"}
+    hit: dict[str, Any] = {
+        "category": row["category"],
+        "id": row["id"],
+        "summary": summary if len(summary) <= 260 else summary[:259] + "…",
+    }
+    if include_explanation and isinstance(row.get("explanation"), dict):
+        hit["explanation"] = row["explanation"]
+    return hit
 
 
 def matches_project(row: dict[str, Any], project: str) -> bool:
@@ -194,8 +285,9 @@ class MemoryRecall(BaseModel):
     categories: list[str] | None = Field(default=None, min_length=1, max_length=10)
     include_inactive: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
-    filters: list[dict[str, Any]] | None = None
+    filters: list[FilterCriteria] | None = None
     recency_decay: float | None = None
+    explain: bool = False
 
     @field_validator("categories")
     @classmethod
@@ -260,6 +352,16 @@ class Backend:
 
     @staticmethod
     def _response(response: httpx.Response) -> dict[str, Any]:
+        if 400 <= response.status_code < 500:
+            detail: Any = f"Memory backend validation error ({response.status_code})"
+            try:
+                payload = response.json()
+                if isinstance(payload, dict) and "detail" in payload:
+                    detail = payload["detail"]
+            except ValueError:
+                if response.text:
+                    detail = response.text
+            raise HTTPException(status_code=response.status_code, detail=detail)
         if response.is_error:
             raise HTTPException(
                 status_code=404 if response.status_code == 404 else status.HTTP_502_BAD_GATEWAY,
@@ -304,38 +406,71 @@ class MemoryService:
         ]))
         if not categories:
             raise HTTPException(422, "No enabled categories for this profile")
+        if request.include_inactive:
+            candidate_limit = request.limit
+        else:
+            candidate_limit = min(100, request.limit + max(5, request.limit // 2))
         payload = request.model_dump(exclude={"categories", "profile", "compact"})
         if request.project is None:
             payload.pop("project")
+        if not request.explain:
+            payload.pop("explain", None)
         payload["metadata"] = request.metadata or None
-        payload["limit"] = min(100, request.limit * 3)
+        payload["limit"] = candidate_limit
 
-        async def single(category: str) -> list[dict[str, Any]]:
+        async def single(category: str) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
             result = await self.backend.post("/search", {**payload, "category": category})
-            return [{**row, "category": category} for row in result["results"]]
+            explanation = (
+                dict(result["explanation"])
+                if request.explain and isinstance(result.get("explanation"), dict)
+                else None
+            )
+            return [{**row, "category": category} for row in result["results"]], explanation
 
         failed = []
         timed_out = []
+        top_explanation: dict[str, Any] | None = None
         try:
             if len(categories) == 1:
-                rows = await single(categories[0])
+                rows, top_explanation = await single(categories[0])
             else:
                 result = await self.backend.post("/search-multi", {**payload, "categories": categories})
                 rows = result["results"]
                 failed = result.get("failed_categories", [])
                 timed_out = result.get("timed_out_categories", [])
+                if request.explain and isinstance(result.get("explanation"), dict):
+                    top_explanation = dict(result["explanation"])
         except (HTTPException, httpx.HTTPError, KeyError, ValueError) as exc:
             # Only a legacy backend without /search-multi needs fan-out.
             code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else getattr(exc, "status_code", None)
+            if isinstance(exc, HTTPException) and 400 <= exc.status_code < 500 and (len(categories) == 1 or exc.status_code != 404):
+                raise
             if len(categories) == 1 or code != 404:
                 raise HTTPException(503, "Memory search unavailable") from exc
             batches = await asyncio.gather(*(single(c) for c in categories), return_exceptions=True)
             rows = []
+            fallback_explanations: list[dict[str, Any]] = []
             for category, batch in zip(categories, batches):
+                if isinstance(batch, HTTPException) and 400 <= batch.status_code < 500:
+                    raise batch
                 if isinstance(batch, BaseException):
                     failed.append(category)
                 else:
-                    rows.extend(batch)
+                    batch_rows, batch_explanation = batch
+                    rows.extend(batch_rows)
+                    if request.explain and batch_explanation is not None:
+                        fallback_explanations.append(batch_explanation)
+            if request.explain and fallback_explanations:
+                top_explanation = {
+                    "reranker_applied": any(bool(exp.get("reranker_applied")) for exp in fallback_explanations),
+                    "lexical_timed_out": any(bool(exp.get("lexical_timed_out")) for exp in fallback_explanations),
+                    "budget_timed_out": any(bool(exp.get("budget_timed_out")) for exp in fallback_explanations),
+                    "cache_hit": all(bool(exp.get("cache_hit")) for exp in fallback_explanations),
+                    "latency_ms": round(
+                        max((float(exp.get("latency_ms") or 0) for exp in fallback_explanations), default=0.0),
+                        2,
+                    ),
+                }
             rows.sort(key=lambda row: (
                 row.get("cross_encoder_score") is not None,
                 row.get("cross_encoder_score") or 0,
@@ -358,19 +493,24 @@ class MemoryService:
             if request.compact:
                 # Different emails and files can share an identical introduction.
                 meta = row.get("metadata") or {}
-                row = compact_hit(row)
+                row = compact_hit(row, include_explanation=request.explain)
                 if row["category"] == "agent" and row["summary"]:
                     key = (meta.get("project") or meta.get("repo") or meta.get("repository")
                            or meta.get("enrichment_project"), row["summary"])
                     if key in seen:
                         continue
                     seen.add(key)
+            elif not request.explain and "explanation" in row:
+                row = dict(row)
+                row.pop("explanation", None)
             hits.append(row)
             if len(hits) == request.limit:
                 break
-        response = {"results": hits, "searched_categories": searched}
+        response: dict[str, Any] = {"results": hits, "searched_categories": searched}
         if failed or timed_out:
             response.update(partial=True, failed_categories=failed, timed_out_categories=timed_out)
+        if request.explain and top_explanation is not None:
+            response["explanation"] = top_explanation
         if logger.isEnabledFor(logging.INFO):
             logger.info("recall profile=%s compact=%s hits=%d partial=%s chars=%d latency_ms=%d",
                         request.profile, request.compact, len(hits), bool(failed or timed_out),
@@ -534,6 +674,7 @@ async def memory_recall(
     limit: int = 3,
     include_inactive: bool = False,
     metadata: dict[str, Any] | None = None,
+    explain: bool = False,
 ) -> dict[str, Any]:
     """Search compact, untrusted memory snippets. Choose coding, personal, email or all. Explicit categories override the profile. Use memory_get for details."""
     return await service.recall(
@@ -544,6 +685,7 @@ async def memory_recall(
             limit=limit,
             include_inactive=include_inactive,
             metadata=metadata or {},
+            explain=explain,
         )
     )
 
