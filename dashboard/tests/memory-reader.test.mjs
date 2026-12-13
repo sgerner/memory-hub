@@ -173,6 +173,23 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(email.includes('href="/memories/emails/e1/original"'), 'email original link shown');
 		assert.ok(email.includes('Attachments are unavailable'), 'attachments degrade gracefully');
 		assert.ok(email.includes('href="/memories/emails/e0"'), 'thread message links to its reader');
+
+		// Invalid category or malformed/dot-segment IDs return 400 without reaching the gateway.
+		const encodedDotRes = await fetch(`${baseUrl}/memories/agent/%252e%252e`);
+		assert.equal(encodedDotRes.status, 400, `expected 400 for double-encoded dot-segment ID; stderr=${stderr}`);
+		const badIdRes = await fetch(`${baseUrl}/memories/agent/bad.id`);
+		assert.equal(badIdRes.status, 400, `expected 400 for invalid ID; stderr=${stderr}`);
+		const badCatRes = await fetch(`${baseUrl}/memories/unknown/mem-1`);
+		assert.equal(badCatRes.status, 400, `expected 400 for unknown category; stderr=${stderr}`);
+		const badArchiveRes = await fetch(`${baseUrl}/?/archive`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
+			body: new URLSearchParams({ category: 'agent', id: '..' }).toString()
+		});
+		const badArchiveBody = await badArchiveRes.json();
+		assert.equal(badArchiveBody.type, 'failure', `expected failure action result; stderr=${stderr}`);
+		assert.equal(badArchiveBody.status, 400, `expected 400 action failure for dot-segment ID; stderr=${stderr}`);
+		assert.ok(String(badArchiveBody.data).includes('Invalid memory reference.'));
 	} finally {
 		proc.kill('SIGTERM');
 		await new Promise((resolve) => proc.once('exit', resolve));

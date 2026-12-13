@@ -3,10 +3,13 @@ import { after, before, describe, it } from 'node:test';
 import { createServer, type ViteDevServer } from 'vite';
 
 type LoadFn = (event: { url: URL }) => Promise<Record<string, unknown>>;
+type ActionFn = (event: { request: Request }) => Promise<Record<string, unknown>>;
+type ActionsMap = Record<'archive' | 'forget' | 'restore', ActionFn>;
 
 describe('home route +page.server.ts load', () => {
 	let vite: ViteDevServer;
 	let load: LoadFn;
+	let actions: ActionsMap;
 	const originalFetch = globalThis.fetch;
 	const originalGatewayUrl = process.env.MEMORY_GATEWAY_URL;
 	const originalGatewayToken = process.env.MEMORY_GATEWAY_TOKEN;
@@ -22,8 +25,12 @@ describe('home route +page.server.ts load', () => {
 			appType: 'custom',
 			logLevel: 'silent'
 		});
-		const mod = (await vite.ssrLoadModule('/src/routes/+page.server.ts')) as { load: LoadFn };
+		const mod = (await vite.ssrLoadModule('/src/routes/+page.server.ts')) as {
+			load: LoadFn;
+			actions: ActionsMap;
+		};
 		load = mod.load;
+		actions = mod.actions;
 	});
 
 	after(async () => {
@@ -152,5 +159,74 @@ describe('home route +page.server.ts load', () => {
 		});
 		assert.equal(typeof data.backendError, 'string');
 		assert.ok((data.backendError as string).length > 0);
+	});
+
+	it('lifecycle actions forward valid category and id to gateway', async () => {
+		for (const action of ['archive', 'forget', 'restore'] as const) {
+			const calls: Array<{ url: string; method?: string }> = [];
+			globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+				const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+				calls.push({ url: urlStr, method: init?.method });
+				return new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			}) as typeof fetch;
+
+			const form = new FormData();
+			form.set('category', 'agent');
+			form.set('id', 'mem_1-valid');
+			const request = new Request(`http://localhost/?/${action}`, { method: 'POST', body: form });
+
+			const result = await actions[action]({ request });
+			assert.equal(result.operation, action);
+			assert.deepEqual(calls, [
+				{ url: `http://gateway.test/v1/memories/agent/mem_1-valid/${action}`, method: 'POST' }
+			]);
+		}
+	});
+
+	it('lifecycle actions reject dot segments, malformed IDs, and unknown categories without calling gateway', async () => {
+		const invalidCases: Array<[string, string]> = [
+			['agent', ''],
+			['agent', '.'],
+			['agent', '..'],
+			['agent', '../queue-status'],
+			['agent', '%2e%2e'],
+			['agent', 'a/b'],
+			['agent', 'a\\b'],
+			['agent', 'a'.repeat(129)],
+			['unknown', 'mem-1'],
+			['..', 'mem-1']
+		];
+
+		let fetchCalls = 0;
+		globalThis.fetch = (async () => {
+			fetchCalls += 1;
+			return new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}) as typeof fetch;
+
+		for (const action of ['archive', 'forget', 'restore'] as const) {
+			for (const [category, id] of invalidCases) {
+				const form = new FormData();
+				form.set('category', category);
+				form.set('id', id);
+				const request = new Request(`http://localhost/?/${action}`, { method: 'POST', body: form });
+
+				const result = (await actions[action]({ request })) as {
+					status?: number;
+					data?: { operation?: string; message?: string };
+				};
+				assert.equal(result.status, 400, `expected 400 for ${action} category=${category} id=${id}`);
+				assert.deepEqual(result.data, {
+					operation: action,
+					message: 'Invalid memory reference.'
+				});
+			}
+		}
+		assert.equal(fetchCalls, 0, 'invalid lifecycle references must never call the gateway');
 	});
 });

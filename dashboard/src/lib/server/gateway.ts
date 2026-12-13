@@ -1,5 +1,24 @@
 import { env } from '$env/dynamic/private';
 import { error } from '@sveltejs/kit';
+import {
+	MEMORY_CATEGORIES,
+	MEMORY_ID_PATTERN,
+	assertSafeGatewayPath,
+	isValidMemoryCategory,
+	isValidMemoryId,
+	validateMemoryReference,
+	type MemoryCategory
+} from './memory-reference.ts';
+
+export {
+	MEMORY_CATEGORIES,
+	MEMORY_ID_PATTERN,
+	assertSafeGatewayPath,
+	isValidMemoryCategory,
+	isValidMemoryId,
+	validateMemoryReference,
+	type MemoryCategory
+};
 
 const gatewayUrl = (env.MEMORY_GATEWAY_URL ?? 'http://memory-agent-gateway:3112').replace(/\/$/, '');
 
@@ -8,6 +27,7 @@ async function requestJson<T>(
 	options: RequestInit,
 	token: string
 ): Promise<T> {
+	assertSafeGatewayPath(path);
 	const response = await fetch(`${gatewayUrl}${path}`, {
 		...options,
 		redirect: 'error',
@@ -57,7 +77,7 @@ export async function mailGateway<T>(
 }
 
 export async function download(category: string, id: string, index?: string): Promise<Response> {
-	if (!['emails', 'documents', 'obsidian'].includes(category) || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)
+	if (!['emails', 'documents', 'obsidian'].includes(category) || !MEMORY_ID_PATTERN.test(id)
 		|| (index !== undefined && (category !== 'emails' || !/^\d{1,6}$/.test(index)))) {
 		error(404, 'Unknown source');
 	}

@@ -1,5 +1,5 @@
 import { fail } from '@sveltejs/kit';
-import { gateway } from '$lib/server/gateway';
+import { MEMORY_CATEGORIES, MEMORY_ID_PATTERN, gateway } from '$lib/server/gateway';
 import { loadObservability } from '$lib/server/observability';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -15,7 +15,7 @@ type QueueStatus = {
 	generated_at: string;
 };
 
-const categories = ['agent', 'emails', 'obsidian', 'documents', 'code'];
+const categories: string[] = [...MEMORY_CATEGORIES];
 
 export const load: PageServerLoad = async ({ url }) => {
 	const category = categories.includes(url.searchParams.get('category') ?? '')
@@ -99,7 +99,7 @@ async function changeLifecycle(request: Request, action: 'archive' | 'forget' | 
 	const input = await request.formData();
 	const category = String(input.get('category') ?? '');
 	const id = String(input.get('id') ?? '');
-	if (!categories.includes(category) || !id) {
+	if (!categories.includes(category) || !MEMORY_ID_PATTERN.test(id)) {
 		return fail(400, { operation: action, message: 'Invalid memory reference.' });
 	}
 	await gateway(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(id)}/${action}`, {

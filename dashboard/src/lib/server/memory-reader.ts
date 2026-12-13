@@ -1,3 +1,4 @@
+import { error } from '@sveltejs/kit';
 import {
 	THREAD_LIMIT,
 	buildProvenanceDetails,
@@ -12,6 +13,7 @@ import {
 	type ThreadPage
 } from '../memory-reader.ts';
 import { formatMemoryDate, parseMemoryDate } from '../provenance.ts';
+import { isValidMemoryId, validateMemoryReference } from './memory-reference.ts';
 
 export type GatewayGet = <T>(path: string) => Promise<T>;
 
@@ -53,8 +55,9 @@ export async function loadMemoryReader(
 	searchParams: { get(name: string): string | null },
 	originals = true
 ): Promise<MemoryReaderData> {
-	const raw = await get<unknown>(`/v1/memories/${enc(category)}/${enc(id)}`);
-	const memory = normalizeMemory(raw, category, id);
+	const validated = validateMemoryReference(category, id, 400);
+	const raw = await get<unknown>(`/v1/memories/${enc(validated.category)}/${enc(validated.id)}`);
+	const memory = normalizeMemory(raw, validated.category, validated.id);
 	const isEmail = memory.category === 'emails';
 	const offset = parseThreadOffset(searchParams);
 
@@ -64,6 +67,9 @@ export async function loadMemoryReader(
 	let attachmentsUnavailable = false;
 
 	if (isEmail) {
+		if (!isValidMemoryId(memory.id)) {
+			throw error(400, 'Invalid memory reference.');
+		}
 		const [threadResult, attachmentsResult] = await Promise.allSettled([
 			get<unknown>(`/v1/memories/emails/${enc(memory.id)}/thread?limit=${THREAD_LIMIT}&offset=${offset}`),
 			originals ? get<unknown>(`/v1/memories/emails/${enc(memory.id)}/attachments`) : Promise.resolve({ attachments: [] })
