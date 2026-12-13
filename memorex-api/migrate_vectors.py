@@ -1,12 +1,14 @@
 import asyncio
+import inspect
 import json
 import os
 import math
+import random
 import time
 import uuid
 import weakref
 from datetime import datetime, timezone
-from typing import List
+from typing import List, Optional
 
 import aiohttp
 import psycopg2
@@ -28,9 +30,41 @@ GEMINI_EMBED_MODEL = ""
 GEMINI_OUTPUT_DIMENSIONALITY = 2560
 VERCEL_API_KEY = ""
 VERCEL_MODEL = ""
+def _parse_positive_int_env(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return max(minimum, default)
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return max(minimum, default)
+
+
+def _parse_float_env(name: str, default: float, minimum: float = 0.0, maximum: Optional[float] = None) -> float:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        value = default
+    else:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = default
+    value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
+
+
 STATUS_PATH = os.getenv("STATUS_PATH", "/app/status/embedding-worker.json")
 PROCESSING_STALE_AFTER_SECONDS = int(os.getenv("EMBEDDING_PROCESSING_TIMEOUT_SECONDS", "900"))
-EMBEDDING_MAX_ATTEMPTS = max(1, int(os.getenv("EMBEDDING_MAX_ATTEMPTS", "5")))
+EMBEDDING_MAX_ATTEMPTS = _parse_positive_int_env("EMBEDDING_MAX_ATTEMPTS", 12, minimum=1)
+EMBEDDING_BACKOFF_BASE_SECONDS = _parse_float_env("EMBEDDING_BACKOFF_BASE_SECONDS", 30.0, minimum=1.0)
+EMBEDDING_BACKOFF_MAX_SECONDS = _parse_float_env(
+    "EMBEDDING_BACKOFF_MAX_SECONDS", 3600.0, minimum=EMBEDDING_BACKOFF_BASE_SECONDS
+)
+EMBEDDING_BACKOFF_JITTER_RATIO = _parse_float_env("EMBEDDING_BACKOFF_JITTER_RATIO", 0.2, minimum=0.0, maximum=1.0)
+EMBEDDING_FAILED_COOLDOWN_SECONDS = _parse_float_env("EMBEDDING_FAILED_COOLDOWN_SECONDS", 1800.0, minimum=60.0)
+DB_RECONNECT_MAX_ATTEMPTS = _parse_positive_int_env("DB_RECONNECT_MAX_ATTEMPTS", 3, minimum=1)
 
 BATCH_SIZE = int(os.getenv("MIGRATION_BATCH_SIZE", "1000"))
 CONCURRENCY = int(os.getenv("MIGRATION_CONCURRENCY", "1"))
@@ -107,7 +141,7 @@ def get_db_connection():
     )
 
 
-async def connect_db_with_retry():
+async def connect_db_with_retry(max_attempts: Optional[int] = None):
     delay = max(0.5, DB_RETRY_INITIAL_DELAY_SECONDS)
     attempt = 0
     while True:
@@ -115,9 +149,79 @@ async def connect_db_with_retry():
             return await asyncio.to_thread(get_db_connection)
         except Exception as exc:
             attempt += 1
+            if max_attempts is not None and attempt >= max_attempts:
+                print(f"Postgres connection error (attempt {attempt}/{max_attempts}): {exc}. Giving up.")
+                raise
             print(f"Postgres connection error (attempt {attempt}): {exc}. Retrying in {delay:.1f}s...")
             await asyncio.sleep(delay)
             delay = min(DB_RETRY_MAX_DELAY_SECONDS, max(delay * 2, 0.5))
+
+
+async def _reconnect_db(max_attempts: int = DB_RECONNECT_MAX_ATTEMPTS):
+    sig = inspect.signature(connect_db_with_retry)
+    if "max_attempts" in sig.parameters:
+        return await connect_db_with_retry(max_attempts=max_attempts)
+    last_exc = None
+    for attempt in range(max(1, max_attempts)):
+        try:
+            return await connect_db_with_retry()
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 >= max(1, max_attempts):
+                raise
+    raise last_exc
+
+
+def _is_connection_error(conn, exc: Exception) -> bool:
+    if conn is None or getattr(conn, "closed", 0):
+        return True
+    conn_error_types = tuple(
+        err
+        for err in (
+            getattr(psycopg2, "OperationalError", None),
+            getattr(psycopg2, "InterfaceError", None),
+        )
+        if isinstance(err, type) and issubclass(err, BaseException)
+    )
+    if conn_error_types and isinstance(exc, conn_error_types):
+        return True
+    return False
+
+
+class _ConnectionHolder:
+    """Shared mutable DB connection holder supporting mid-batch reconnection and early abort."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.aborted = False
+        self.abort_error = None
+
+    @property
+    def closed(self) -> bool:
+        return self.conn is None or bool(getattr(self.conn, "closed", 0))
+
+    async def ensure_connected(self):
+        if self.aborted:
+            raise RuntimeError(f"Database connection aborted: {self.abort_error}")
+        if self.closed:
+            await self.reconnect()
+        return self.conn
+
+    async def reconnect(self):
+        old_conn = self.conn
+        if old_conn is not None and not getattr(old_conn, "closed", 0):
+            try:
+                await asyncio.to_thread(old_conn.close)
+            except Exception:
+                pass
+        try:
+            self.conn = await _reconnect_db(max_attempts=DB_RECONNECT_MAX_ATTEMPTS)
+            return self.conn
+        except Exception as exc:
+            self.conn = None
+            self.aborted = True
+            self.abort_error = exc
+            raise
 
 
 def safe_rollback(conn):
@@ -219,11 +323,36 @@ def average_embeddings(vectors: List[List[float]]) -> List[float]:
     return averaged
 
 
+class EmbeddingError(Exception):
+    def __init__(self, message: str, *, transient: bool):
+        super().__init__(message)
+        self.transient = transient
+
+
+class TransientEmbeddingError(EmbeddingError):
+    def __init__(self, message: str):
+        super().__init__(message, transient=True)
+
+
+class PermanentEmbeddingError(EmbeddingError):
+    def __init__(self, message: str):
+        super().__init__(message, transient=False)
+
+
+def _compute_retry_delay(attempts: int) -> float:
+    exponent = max(0, int(attempts) - 1)
+    base_delay = min(EMBEDDING_BACKOFF_MAX_SECONDS, EMBEDDING_BACKOFF_BASE_SECONDS * (2 ** exponent))
+    if EMBEDDING_BACKOFF_JITTER_RATIO > 0:
+        jitter = base_delay * EMBEDDING_BACKOFF_JITTER_RATIO * random.uniform(-1.0, 1.0)
+        return max(1.0, base_delay + jitter)
+    return max(1.0, base_delay)
+
+
 async def get_embedding(session, text):
     try:
         chunks = split_embedding_text(text)
         if not chunks:
-            return None
+            raise PermanentEmbeddingError("Empty text; cannot generate embedding.")
 
         vectors = []
         for chunk in chunks:
@@ -251,15 +380,28 @@ async def get_embedding(session, text):
                         sub_vector = await get_embedding(session, sub_chunk)
                         if sub_vector:
                             nested_vectors.append(sub_vector)
-                    return average_embeddings(nested_vectors)
+                    averaged_nested = average_embeddings(nested_vectors)
+                    if not averaged_nested:
+                        raise TransientEmbeddingError("Ollama returned an empty embedding for sub-chunks.")
+                    return averaged_nested
 
                 print(f"Ollama error {response.status}: {body}")
-                return None
+                snippet = body.strip()[:200]
+                if response.status in (408, 429) or response.status >= 500:
+                    raise TransientEmbeddingError(f"Ollama transient error {response.status}: {snippet}")
+                if 400 <= response.status < 500:
+                    raise PermanentEmbeddingError(f"Ollama permanent error {response.status}: {snippet}")
+                raise TransientEmbeddingError(f"Ollama unexpected status {response.status}: {snippet}")
 
-        return average_embeddings(vectors)
+        averaged = average_embeddings(vectors)
+        if not averaged:
+            raise TransientEmbeddingError("Ollama returned an empty embedding.")
+        return averaged
+    except EmbeddingError:
+        raise
     except Exception as exc:
         print(f"Ollama connection error: {exc}")
-        return None
+        raise TransientEmbeddingError(f"Ollama connection error: {exc}") from exc
 
 
 def _update_row_embedding(conn, table_name, emb_str, now_str, row_id, started, attempts):
@@ -331,14 +473,23 @@ def _count_todo(conn, table_name: str, enrichment_filter: str) -> int:
             SELECT COUNT(*) as count
             FROM {table_name}
             WHERE (
-                (embedding IS NULL AND COALESCE(embedding_status, 'pending') <> 'processing')
-                OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry')
+                (
+                    (
+                        (embedding IS NULL AND COALESCE(embedding_status, 'pending') <> 'processing')
+                        OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry')
+                        OR (
+                            embedding_status = 'processing'
+                            AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
+                        )
+                    )
+                    AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
+                )
                 OR (
-                    embedding_status = 'processing'
-                    AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
+                    LOWER(embedding_status) = 'failed'
+                    AND NULLIF(embedding_available_at, '') IS NOT NULL
+                    AND CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
                 )
             )
-            AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
             {enrichment_filter}
             """
         )
@@ -354,14 +505,22 @@ def _claim_batch(conn, table_name: str, enrichment_filter: str, limit: int, star
                     SELECT id, document, embedding_source_text
                     FROM {table_name}
                     WHERE (
-                        (embedding IS NULL AND COALESCE(embedding_status, 'pending') <> 'processing')
-                        OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry')
+                        (
+                            (
+                                (embedding IS NULL AND COALESCE(embedding_status, 'pending') <> 'processing')
+                                OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry')
+                                OR (
+                                    embedding_status = 'processing'
+                                    AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
+                                )
+                            )
+                            AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
+                        )
                         OR (
-                            embedding_status = 'processing'
-                            AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
+                            LOWER(embedding_status) = 'failed'
+                            AND NULLIF(embedding_available_at, '') IS NOT NULL
                         )
                     )
-                      AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
                       AND CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
                       {enrichment_filter}
                     ORDER BY id DESC
@@ -394,6 +553,7 @@ def _claim_batch(conn, table_name: str, enrichment_filter: str, limit: int, star
 def _check_remaining_work(conn, categories: List[str]):
     any_left = False
     due_left = False
+    failed_count = 0
     for category in categories:
         table_name = f"memory_{category}"
         try:
@@ -405,23 +565,49 @@ def _check_remaining_work(conn, categories: List[str]):
                 cur.execute(
                     f"""
                     SELECT
-                        COUNT(*) AS total_count,
                         COUNT(*) FILTER (
-                        WHERE (
-                            COALESCE(embedding_status, 'pending') <> 'processing'
-                            AND CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
-                        )
-                           OR (
-                               embedding_status = 'processing'
-                               AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
-                           )
-                    ) AS due_count
+                            WHERE (
+                                (
+                                    embedding IS NULL
+                                    OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry', 'processing')
+                                )
+                                AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
+                            )
+                            OR (
+                                LOWER(embedding_status) = 'failed'
+                                AND NULLIF(embedding_available_at, '') IS NOT NULL
+                                AND CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
+                            )
+                        ) AS total_count,
+                        COUNT(*) FILTER (
+                            WHERE (
+                                (
+                                    embedding IS NULL
+                                    OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry', 'processing')
+                                )
+                                AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
+                                AND (
+                                    (
+                                        COALESCE(embedding_status, 'pending') <> 'processing'
+                                        AND CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
+                                    )
+                                    OR (
+                                        embedding_status = 'processing'
+                                        AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
+                                    )
+                                )
+                            )
+                            OR (
+                                LOWER(embedding_status) = 'failed'
+                                AND NULLIF(embedding_available_at, '') IS NOT NULL
+                                AND CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
+                            )
+                        ) AS due_count,
+                        COUNT(*) FILTER (
+                            WHERE LOWER(embedding_status) = 'failed'
+                        ) AS failed_count
                     FROM {table_name}
-                    WHERE (
-                        embedding IS NULL
-                        OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry', 'processing')
-                    )
-                    AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
+                    WHERE 1=1
                     {enrichment_filter}
                     """
                 )
@@ -430,40 +616,94 @@ def _check_remaining_work(conn, categories: List[str]):
                     any_left = True
                 if counts["due_count"] > 0:
                     due_left = True
+                failed_count += int(counts.get("failed_count", 0) or 0)
         except Exception as exc:
             print(f"Error checking remaining rows in {table_name}: {exc}")
             safe_rollback(conn)
-    return any_left, due_left
+    return any_left, due_left, failed_count
+
+
+async def _run_db_update_with_reconnect(conn_or_holder, db_lock, update_fn, *args):
+    is_holder = isinstance(conn_or_holder, _ConnectionHolder)
+    async with db_lock:
+        if not is_holder:
+            return await asyncio.to_thread(update_fn, conn_or_holder, *args)
+
+        if conn_or_holder.aborted:
+            return False
+
+        active_conn = await conn_or_holder.ensure_connected()
+        try:
+            return await asyncio.to_thread(update_fn, active_conn, *args)
+        except Exception as exc:
+            if not _is_connection_error(active_conn, exc):
+                raise
+            print(f"DB connection dropped during update ({exc}); reconnecting once...")
+            active_conn = await conn_or_holder.reconnect()
+            return await asyncio.to_thread(update_fn, active_conn, *args)
 
 
 async def process_row(session, table_name, row, conn, db_lock):
+    is_holder = isinstance(conn, _ConnectionHolder)
+    if is_holder:
+        if conn.aborted:
+            return False
+        if conn.closed:
+            try:
+                async with db_lock:
+                    if conn.aborted:
+                        return False
+                    await conn.ensure_connected()
+            except Exception as exc:
+                print(f"DB reconnect failed before processing row {row.get('id')} in {table_name}: {exc}")
+                return False
+
     embedding_text = row.get("embedding_source_text") or row.get("document")
     is_empty_text = embedding_text is None or not split_embedding_text(embedding_text)
-    emb = None if is_empty_text else await get_embedding(session, embedding_text)
+    emb = None
+    embed_error = None
+    if not is_empty_text:
+        try:
+            emb = await get_embedding(session, embedding_text)
+        except EmbeddingError as exc:
+            embed_error = exc
+        except Exception as exc:
+            embed_error = TransientEmbeddingError(f"Ollama connection error: {exc}")
+
     now_str = str(time.time())
     lease = (row["id"], row.get("embedding_started_at"), row.get("embedding_attempts"))
     try:
         if emb:
             emb_str = f"[{','.join(map(str, emb))}]"
-            async with db_lock:
-                return await asyncio.to_thread(_update_row_embedding, conn, table_name, emb_str, now_str, *lease)
+            return await _run_db_update_with_reconnect(
+                conn, db_lock, _update_row_embedding, table_name, emb_str, now_str, *lease
+            )
 
         attempts = int(row.get("embedding_attempts") or 0)
         if is_empty_text:
             next_status = "failed"
             failure_message = "Empty text; cannot generate embedding."
             retry_after = None
+        elif isinstance(embed_error, PermanentEmbeddingError):
+            next_status = "failed"
+            failure_message = str(embed_error)
+            retry_after = None
         elif attempts >= EMBEDDING_MAX_ATTEMPTS:
             next_status = "failed"
-            failure_message = f"Failed to generate embedding after {attempts} attempts."
-            retry_after = None
+            failure_message = (
+                str(embed_error)
+                if embed_error is not None
+                else f"Failed to generate embedding after {attempts} attempts."
+            )
+            retry_after = str(time.time() + EMBEDDING_FAILED_COOLDOWN_SECONDS)
         else:
             next_status = "retry"
-            failure_message = "Failed to generate embedding."
-            retry_after = str(time.time() + min(3600, max(60, 30 * max(1, attempts))))
+            failure_message = str(embed_error) if embed_error is not None else "Failed to generate embedding."
+            retry_after = str(time.time() + _compute_retry_delay(attempts))
 
-        async with db_lock:
-            await asyncio.to_thread(_update_row_retry, conn, table_name, next_status, failure_message, retry_after, now_str, *lease)
+        await _run_db_update_with_reconnect(
+            conn, db_lock, _update_row_retry, table_name, next_status, failure_message, retry_after, now_str, *lease
+        )
     except Exception as exc:
         print(f"DB error updating row {row.get('id')} in {table_name}: {exc}")
     return False
@@ -473,9 +713,9 @@ async def migrate_table(category):
     table_name = f"memory_{category}"
     print(f"\n--- Processing {table_name} ---")
 
-    conn = await connect_db_with_retry()
+    conn_holder = _ConnectionHolder(await connect_db_with_retry())
     try:
-        if not await asyncio.to_thread(_table_exists, conn, table_name):
+        if not await asyncio.to_thread(_table_exists, conn_holder.conn, table_name):
             await save_status_async(
                 {
                     "service": "embedding-worker",
@@ -489,10 +729,10 @@ async def migrate_table(category):
             )
             return 0
 
-        await asyncio.to_thread(ensure_tracking_columns, conn, table_name)
-        enrichment_filter = await asyncio.to_thread(_get_enrichment_filter, conn, table_name)
+        await asyncio.to_thread(ensure_tracking_columns, conn_holder.conn, table_name)
+        enrichment_filter = await asyncio.to_thread(_get_enrichment_filter, conn_holder.conn, table_name)
 
-        total_todo = await asyncio.to_thread(_count_todo, conn, table_name, enrichment_filter)
+        total_todo = await asyncio.to_thread(_count_todo, conn_holder.conn, table_name, enrichment_filter)
         print(f"Found {total_todo} records needing embeddings.")
 
         if total_todo == 0:
@@ -513,7 +753,7 @@ async def migrate_table(category):
         started_at = str(time.time())
         rows = await asyncio.to_thread(
             _claim_batch,
-            conn,
+            conn_holder.conn,
             table_name,
             enrichment_filter,
             min(BATCH_SIZE, total_todo),
@@ -574,7 +814,9 @@ async def migrate_table(category):
             async def throttled_process(row):
                 nonlocal completed_in_batch, successful_in_batch, last_written_completed
                 async with semaphore:
-                    result = await process_row(session, table_name, row, conn, db_lock)
+                    if conn_holder.aborted:
+                        return False
+                    result = await process_row(session, table_name, row, conn_holder, db_lock)
 
                 snapshot = None
                 snapshot_completed = 0
@@ -617,6 +859,30 @@ async def migrate_table(category):
                     print(f"Row processing error in {table_name}: {result}")
 
             success_count = sum(1 for result in results if result is True)
+            if conn_holder.aborted:
+                print(
+                    f"Batch aborted early due to database disconnection in {table_name}. "
+                    f"Success: {success_count}/{len(rows)}"
+                )
+                await save_status_async(
+                    {
+                        "service": "embedding-worker",
+                        "status": "error",
+                        "current_table": table_name,
+                        "items_total": total_todo,
+                        "items_processed": total_todo - len(rows) + success_count,
+                        "items_remaining": max(0, total_todo - (total_todo - len(rows) + success_count)),
+                        "last_error": str(conn_holder.abort_error),
+                        "updated_at": utc_now(),
+                        "details": {
+                            "batch_size": len(rows),
+                            "concurrency": max(1, provider_concurrency),
+                            "aborted": True,
+                        },
+                    }
+                )
+                return success_count
+
             print(f"Batch complete. Success: {success_count}/{len(rows)}")
             await save_status_async(
                 {
@@ -637,7 +903,7 @@ async def migrate_table(category):
             return success_count
 
     except Exception as exc:
-        await asyncio.to_thread(safe_rollback, conn)
+        await asyncio.to_thread(safe_rollback, conn_holder.conn)
         print(f"Error in table {table_name}: {exc}")
         await save_status_async(
             {
@@ -650,7 +916,11 @@ async def migrate_table(category):
         )
         return 0
     finally:
-        await asyncio.to_thread(conn.close)
+        if conn_holder.conn is not None:
+            try:
+                await asyncio.to_thread(conn_holder.conn.close)
+            except Exception:
+                pass
 
 
 async def main():
@@ -679,39 +949,57 @@ async def main():
 
         conn = await connect_db_with_retry()
         try:
-            any_left, due_left = await asyncio.to_thread(_check_remaining_work, conn, categories)
+            any_left, due_left, failed_count = await asyncio.to_thread(_check_remaining_work, conn, categories)
         finally:
             await asyncio.to_thread(conn.close)
 
         if not any_left:
             finished_at = utc_now()
-            print("No more items to migrate. Waiting for new items...")
-            await save_status_async(
-                {
-                    "service": "embedding-worker",
-                    "status": "idle",
-                    "current_table": None,
-                    "items_processed": total_processed,
-                    "items_remaining": 0,
-                    "last_success_at": finished_at,
-                    "updated_at": finished_at,
-                }
-            )
+            if failed_count > 0:
+                print(f"No pending items due; {failed_count} failed item(s) remain. Reporting degraded status...")
+                await save_status_async(
+                    {
+                        "service": "embedding-worker",
+                        "status": "degraded",
+                        "current_table": None,
+                        "items_processed": total_processed,
+                        "items_remaining": 0,
+                        "last_success_at": finished_at,
+                        "updated_at": finished_at,
+                        "details": {
+                            "failed_items": failed_count,
+                        },
+                    }
+                )
+            else:
+                print("No more items to migrate. Waiting for new items...")
+                await save_status_async(
+                    {
+                        "service": "embedding-worker",
+                        "status": "idle",
+                        "current_table": None,
+                        "items_processed": total_processed,
+                        "items_remaining": 0,
+                        "last_success_at": finished_at,
+                        "updated_at": finished_at,
+                    }
+                )
             await asyncio.sleep(60)
             continue
 
         sleep_seconds = 5 if due_left else 30
         print(f"Completed a cycle. Starting next batch in {sleep_seconds}s...")
-        await save_status_async(
-            {
-                "service": "embedding-worker",
-                "status": "running",
-                "current_table": None,
-                "items_processed": total_processed,
-                "items_remaining": None,
-                "updated_at": utc_now(),
-            }
-        )
+        status_payload = {
+            "service": "embedding-worker",
+            "status": "degraded" if (not due_left and failed_count > 0) else "running",
+            "current_table": None,
+            "items_processed": total_processed,
+            "items_remaining": None,
+            "updated_at": utc_now(),
+        }
+        if failed_count > 0:
+            status_payload["details"] = {"failed_items": failed_count}
+        await save_status_async(status_payload)
         await asyncio.sleep(sleep_seconds)
 
 
