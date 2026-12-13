@@ -168,3 +168,120 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
+
+
+def test_recall_rejects_invalid_filters_and_disallowed_keys(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # Unknown operator -> 422
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "filters": [{"key": "tag", "op": "eq", "value": "prod"}]},
+        )
+        assert resp.status_code == 422
+
+        # Malformed filter object (missing value) -> 422
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "filters": [{"key": "tag", "op": "="}]},
+        )
+        assert resp.status_code == 422
+
+        # Disallowed core/internal keys in filters -> 422
+        for bad_key in ("id", "document", "embedding", "embedding_status", ""):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "x", "filters": [{"key": bad_key, "op": "=", "value": "foo"}]},
+            )
+            assert resp.status_code == 422
+
+        # Disallowed keys in metadata -> 422
+        for bad_key in ("id", "document", "embedding", "embedding_status"):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "x", "metadata": {bad_key: "foo"}},
+            )
+            assert resp.status_code == 422
+
+        # Empty `in` value set -> 422
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "filters": [{"key": "tag", "op": "in", "value": []}]},
+        )
+        assert resp.status_code == 422
+
+        # Valid filters including lifecycle_status != and CSV/list `in` succeed and serialize cleanly
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "x",
+                "categories": ["agent"],
+                "filters": [
+                    {"key": "lifecycle_status", "op": "!=", "value": "archived"},
+                    {"key": "tag", "op": "in", "value": "prod,staging"},
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search"
+        assert payload["filters"] == [
+            {"key": "lifecycle_status", "op": "!=", "value": "archived"},
+            {"key": "tag", "op": "in", "value": ["prod", "staging"]},
+        ]
+
+
+def test_recall_preserves_backend_4xx_instead_of_swallowing(monkeypatch):
+    import httpx
+    from fastapi import HTTPException
+
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    # Verify Backend._response forwards 4xx status and detail (and keeps 5xx as 502)
+    req = httpx.Request("POST", "http://backend/search")
+    resp_422 = httpx.Response(422, json={"detail": "Invalid metadata filter key"}, request=req)
+    try:
+        module.Backend._response(resp_422)
+        assert False, "Expected HTTPException for 422"
+    except HTTPException as exc:
+        assert exc.status_code == 422
+        assert exc.detail == "Invalid metadata filter key"
+
+    resp_500 = httpx.Response(500, json={"detail": "boom"}, request=req)
+    try:
+        module.Backend._response(resp_500)
+        assert False, "Expected HTTPException for 500"
+    except HTTPException as exc:
+        assert exc.status_code == 502
+
+    # Verify MemoryService.recall does not swallow backend 4xx into empty 200 (single & multi)
+    class ValidationErrorBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            raise HTTPException(status_code=422, detail="Backend rejected filter")
+
+    module.service.backend = ValidationErrorBackend()
+    with TestClient(module.app) as client:
+        single = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "categories": ["agent"]},
+        )
+        assert single.status_code == 422
+        assert single.json()["detail"] == "Backend rejected filter"
+
+        multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "categories": ["agent", "emails"]},
+        )
+        assert multi.status_code == 422
+        assert multi.json()["detail"] == "Backend rejected filter"

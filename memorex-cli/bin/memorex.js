@@ -56,6 +56,22 @@ function parse(tokens) {
   return { positional, options };
 }
 
+const ALLOWED_FILTER_OPS = ["=", "!=", ">", ">=", "<", "<=", "in", "contains"];
+const FILTER_KEY_PATTERN = /^[a-z][a-z0-9_]{0,62}$/;
+const DISALLOWED_FILTER_KEYS = new Set([
+  "id",
+  "document",
+  "embedding",
+  "embedding_source_text",
+  "embedding_status",
+  "embedding_queued_at",
+  "embedding_started_at",
+  "embedding_finished_at",
+  "embedding_available_at",
+  "embedding_attempts",
+  "embedding_error",
+]);
+
 function metadata(values = []) {
   return Object.fromEntries(values.map((pair) => {
     const separator = pair.indexOf("=");
@@ -64,6 +80,48 @@ function metadata(values = []) {
     }
     return [pair.slice(0, separator), pair.slice(separator + 1)];
   }));
+}
+
+function parseFilter(token) {
+  const firstColon = token.indexOf(":");
+  const secondColon = firstColon === -1 ? -1 : token.indexOf(":", firstColon + 1);
+  if (firstColon < 1 || secondColon === -1 || secondColon === firstColon + 1) {
+    throw new Error(`filter must be key:op:value: ${token}`);
+  }
+  const rawKey = token.slice(0, firstColon);
+  const rawOp = token.slice(firstColon + 1, secondColon);
+  const rawValue = token.slice(secondColon + 1);
+
+  const key = rawKey.toLowerCase();
+  if (!FILTER_KEY_PATTERN.test(key) || DISALLOWED_FILTER_KEYS.has(key)) {
+    throw new Error(`invalid or disallowed filter key: ${rawKey}`);
+  }
+
+  const op = rawOp.trim().toLowerCase();
+  if (!ALLOWED_FILTER_OPS.includes(op)) {
+    throw new Error(
+      `unsupported filter operator "${rawOp}" (allowed: ${ALLOWED_FILTER_OPS.join(", ")})`,
+    );
+  }
+
+  if (op === "in") {
+    const values = rawValue.split(",").map((item) => item.trim()).filter(Boolean);
+    if (values.length === 0) {
+      throw new Error(`filter operator "in" requires at least one value: ${token}`);
+    }
+    return { key, op, value: values };
+  }
+
+  if (rawValue.length === 0) {
+    throw new Error(`filter must include a value (key:op:value): ${token}`);
+  }
+
+  return { key, op, value: rawValue };
+}
+
+function parseFilters(values) {
+  if (!values) return undefined;
+  return values.map(parseFilter);
 }
 
 function optionNumber(options, key, fallback) {
@@ -142,10 +200,7 @@ async function main() {
         include_inactive: Boolean(options.inactive),
         metadata: metadata(options.meta),
         recency_decay: options["recency-decay"] ? optionNumber(options, "recency-decay") : undefined,
-        filters: options.filter ? options.filter.map(f => {
-          const parts = f.split(':');
-          return { key: parts[0], op: parts[1], value: parts.slice(2).join(':') };
-        }) : undefined,
+        filters: parseFilters(options.filter),
       }, config);
       break;
     case "list":

@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from fastapi import FastAPI, Header, HTTPException, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator, model_validator
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
@@ -107,6 +107,9 @@ INTERNAL_METADATA_KEYS = [
     "embedding_attempts",
     "embedding_error",
 ]
+ALLOWED_FILTER_OPERATORS = ("=", "!=", ">", ">=", "<", "<=", "in", "contains")
+DISALLOWED_FILTER_KEYS = {"id", "document", "embedding", *INTERNAL_METADATA_KEYS}
+SAFE_METADATA_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -444,10 +447,82 @@ class MemoryCreate(BaseModel):
     embedding_text: Optional[str] = None
     related_to: Optional[List[str]] = None
 
+def validate_filter_key(key: str) -> str:
+    if not isinstance(key, str):
+        raise ValueError("Metadata filter key must be a string")
+    cleaned = key.lower()
+    if not cleaned or not SAFE_METADATA_KEY_PATTERN.fullmatch(cleaned):
+        raise ValueError(f"Invalid metadata filter key: {key!r}")
+    if cleaned in DISALLOWED_FILTER_KEYS:
+        raise ValueError(f"Disallowed metadata filter key: {cleaned}")
+    return cleaned
+
+def validate_filter_operator(op: str) -> str:
+    if not isinstance(op, str):
+        raise ValueError("Filter operator must be a string")
+    normalized = op.strip().lower()
+    if normalized not in ALLOWED_FILTER_OPERATORS:
+        raise ValueError(
+            f"Unsupported filter operator: {op!r}. Allowed operators: {', '.join(ALLOWED_FILTER_OPERATORS)}"
+        )
+    return normalized
+
+def normalize_in_values(value: Any) -> list[str]:
+    if isinstance(value, (list, tuple, set)):
+        items: list[str] = []
+        for item in value:
+            if item is None or not isinstance(item, (str, int, float, bool)):
+                raise ValueError("Filter operator 'in' values must be non-null scalars")
+            text = item.strip() if isinstance(item, str) else str(item)
+            if text:
+                items.append(text)
+        if not items:
+            raise ValueError("Filter operator 'in' requires at least one non-empty value")
+        return items
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+        if not items:
+            raise ValueError("Filter operator 'in' requires at least one non-empty value")
+        return items
+    raise ValueError("Filter operator 'in' requires a non-empty list of scalars or comma-separated string")
+
+def validate_search_metadata(metadata: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if metadata is None:
+        return None
+    normalized: Dict[str, Any] = {}
+    for key, value in metadata.items():
+        safe_key = validate_filter_key(key)
+        if value is not None and not isinstance(value, (str, int, float, bool)):
+            raise ValueError(f"Metadata filter value must be scalar: {key}")
+        normalized[safe_key] = value
+    return normalized
+
 class FilterCriteria(BaseModel):
     key: str
     op: str
     value: Any
+
+    @field_validator("key")
+    @classmethod
+    def key_is_valid(cls, value: str) -> str:
+        return validate_filter_key(value)
+
+    @field_validator("op")
+    @classmethod
+    def op_is_valid(cls, value: str) -> str:
+        return validate_filter_operator(value)
+
+    @model_validator(mode="after")
+    def value_is_valid(self) -> "FilterCriteria":
+        if self.op == "in":
+            self.value = normalize_in_values(self.value)
+        elif self.op in ("=", "!="):
+            if self.value is not None and not isinstance(self.value, (str, int, float, bool)):
+                raise ValueError(f"Filter operator '{self.op}' requires a scalar or null value")
+        else:
+            if self.value is None or not isinstance(self.value, (str, int, float, bool)):
+                raise ValueError(f"Filter operator '{self.op}' requires a non-null scalar value")
+        return self
 
 class SearchQuery(BaseModel):
     query: str
@@ -458,6 +533,11 @@ class SearchQuery(BaseModel):
     filters: Optional[List[FilterCriteria]] = None
     recency_decay: Optional[float] = None
 
+    @field_validator("metadata")
+    @classmethod
+    def metadata_is_valid(cls, value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        return validate_search_metadata(value)
+
 class MultiSearchQuery(BaseModel):
     query: str
     categories: Optional[List[str]] = None
@@ -466,6 +546,11 @@ class MultiSearchQuery(BaseModel):
     ef_search: Optional[int] = None
     filters: Optional[List[FilterCriteria]] = None
     recency_decay: Optional[float] = None
+
+    @field_validator("metadata")
+    @classmethod
+    def metadata_is_valid(cls, value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        return validate_search_metadata(value)
 
 class MemoryUpdate(BaseModel):
     id: str
@@ -591,40 +676,75 @@ def safe_metadata_key(key: str) -> Optional[str]:
         return None
     return safe_key
 
-def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t") -> tuple[str, list[str]]:
-    where_clauses = []
-    where_vals = []
+def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t") -> tuple[str, list[Any]]:
+    where_clauses: list[str] = []
+    where_vals: list[Any] = []
+    unsatisfiable = False
+
     if metadata:
         for key, value in metadata.items():
-            safe_key = safe_metadata_key(key)
-            if safe_key in existing_cols:
+            safe_key = validate_filter_key(key)
+            if value is not None and not isinstance(value, (str, int, float, bool)):
+                raise ValueError(f"Metadata filter value must be scalar: {key}")
+            if safe_key not in existing_cols:
+                unsatisfiable = True
+                continue
+            if value is None:
+                where_clauses.append(f"{alias}.{safe_key} IS NULL")
+            else:
                 where_clauses.append(f"{alias}.{safe_key} = %s")
                 where_vals.append(str(value))
+
     if filters:
         for f in filters:
-            safe_key = safe_metadata_key(f.key)
-            if safe_key in existing_cols:
-                if f.op == "=":
+            safe_key = validate_filter_key(f.key)
+            op = validate_filter_operator(f.op)
+            if op == "in":
+                in_vals = normalize_in_values(f.value)
+                if safe_key not in existing_cols:
+                    unsatisfiable = True
+                    continue
+                where_clauses.append(f"{alias}.{safe_key} = ANY(%s)")
+                where_vals.append(in_vals)
+            elif op == "!=":
+                if f.value is not None and not isinstance(f.value, (str, int, float, bool)):
+                    raise ValueError("Filter operator '!=' requires a scalar or null value")
+                if safe_key not in existing_cols:
+                    if f.value is None:
+                        unsatisfiable = True
+                    continue
+                where_clauses.append(f"{alias}.{safe_key} IS DISTINCT FROM %s")
+                where_vals.append(None if f.value is None else str(f.value))
+            elif op == "contains":
+                if f.value is None or not isinstance(f.value, (str, int, float, bool)):
+                    raise ValueError("Filter operator 'contains' requires a non-null scalar value")
+                if safe_key not in existing_cols:
+                    unsatisfiable = True
+                    continue
+                where_clauses.append(f"{alias}.{safe_key} ILIKE %s")
+                where_vals.append(f"%{f.value}%")
+            elif op == "=":
+                if f.value is not None and not isinstance(f.value, (str, int, float, bool)):
+                    raise ValueError("Filter operator '=' requires a scalar or null value")
+                if safe_key not in existing_cols:
+                    unsatisfiable = True
+                    continue
+                if f.value is None:
+                    where_clauses.append(f"{alias}.{safe_key} IS NULL")
+                else:
                     where_clauses.append(f"{alias}.{safe_key} = %s")
                     where_vals.append(str(f.value))
-                elif f.op == ">":
-                    where_clauses.append(f"{alias}.{safe_key} > %s")
-                    where_vals.append(str(f.value))
-                elif f.op == ">=":
-                    where_clauses.append(f"{alias}.{safe_key} >= %s")
-                    where_vals.append(str(f.value))
-                elif f.op == "<":
-                    where_clauses.append(f"{alias}.{safe_key} < %s")
-                    where_vals.append(str(f.value))
-                elif f.op == "<=":
-                    where_clauses.append(f"{alias}.{safe_key} <= %s")
-                    where_vals.append(str(f.value))
-                elif f.op == "!=":
-                    where_clauses.append(f"{alias}.{safe_key} != %s")
-                    where_vals.append(str(f.value))
-                elif f.op.lower() in ("in", "contains"):
-                    where_clauses.append(f"{alias}.{safe_key} ILIKE %s")
-                    where_vals.append(f"%{f.value}%")
+            else:
+                if f.value is None or not isinstance(f.value, (str, int, float, bool)):
+                    raise ValueError(f"Filter operator '{op}' requires a non-null scalar value")
+                if safe_key not in existing_cols:
+                    unsatisfiable = True
+                    continue
+                where_clauses.append(f"{alias}.{safe_key} {op} %s")
+                where_vals.append(str(f.value))
+
+    if unsatisfiable:
+        return ("WHERE FALSE", [])
     return ("WHERE " + " AND ".join(where_clauses), where_vals) if where_clauses else ("", [])
 
 def build_lexical_tsquery(query_text: str) -> str:
@@ -708,10 +828,12 @@ def combine_candidates(category: str, rows: list[Dict[str, Any]], limit: int, re
 def search_category(cur, category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None) -> list[Dict[str, Any]]:
     table_name = table_for(category)
     existing_cols, lexical_ready = table_search_metadata(cur, table_name)
-    if not existing_cols:
+    try:
+        where_sql, where_vals = build_metadata_where(metadata, filters, existing_cols)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not existing_cols or where_sql == "WHERE FALSE":
         return []
-
-    where_sql, where_vals = build_metadata_where(metadata, filters, existing_cols)
     vector_limit = max(limit * 3, 20)
     lexical_limit = max(limit * SEARCH_LEXICAL_MULTIPLIER, 20)
 
@@ -1024,6 +1146,8 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                 results = rerank_candidates(data.query, results, max(1, min(int(data.limit or 10), 100)))
                     
         return {"success": True, "results": results}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /search: {e}")
         logger.error(traceback.format_exc())
@@ -1076,6 +1200,8 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                 category = futures[future]
                 try:
                     combined.extend(future.result())
+                except HTTPException:
+                    raise
                 except Exception as exc:
                     logger.warning("Search failed for category=%s query=%r: %s", category, data.query[:120], exc)
         except FuturesTimeoutError:
@@ -1097,6 +1223,8 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         }
         put_cached_search(cache_key, response)
         return response
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /search-multi: {e}")
         logger.error(traceback.format_exc())
