@@ -1224,6 +1224,8 @@ def _ensure_table(conn, category: str, metadata: Dict[str, Any]):
         return
 
     with conn.cursor() as cur:
+        # A queued ALTER behind pg_dump would also block subsequent readers.
+        cur.execute("SET LOCAL lock_timeout = '1s'")
         # Create table if not exists
         cur.execute(f'''
             CREATE TABLE IF NOT EXISTS {table_name} (
