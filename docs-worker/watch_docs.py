@@ -1,10 +1,12 @@
 import errno
+import io
 import json
 import logging
 import os
 import stat
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 import docx2txt
 import requests
@@ -157,30 +159,80 @@ def is_safe_regular_file(base_dir, file_path):
         return False
 
 
-def read_safe_text_file(base_dir, file_path):
-    if not is_safe_regular_file(base_dir, file_path):
+_SAFE_OPEN_REJECT_ERRNOS = frozenset(
+    err
+    for err in (
+        errno.ELOOP,
+        errno.ENOTDIR,
+        errno.ENOENT,
+        errno.ENXIO,
+        errno.EISDIR,
+        getattr(errno, "EOPNOTSUPP", None),
+    )
+    if err is not None
+)
+
+
+def open_safe_binary_file(base_dir, file_path):
+    base_path = Path(base_dir)
+    target_path = Path(file_path)
+    if base_path.is_absolute() != target_path.is_absolute():
+        base_path = Path(os.path.abspath(base_dir))
+        target_path = Path(os.path.abspath(file_path))
+    try:
+        rel_path = target_path.relative_to(base_path)
+    except ValueError:
         logger.warning("Skipping unsafe or symlinked file %s", file_path)
         return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    parts = [part for part in rel_path.parts if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        logger.warning("Skipping unsafe or symlinked file %s", file_path)
+        return None
+
+    base_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    dir_flags = base_flags | getattr(os, "O_DIRECTORY", 0)
+    file_flags = base_flags | getattr(os, "O_NONBLOCK", 0)
+
     try:
-        fd = os.open(file_path, flags)
+        folder_fd = os.open(base_dir, dir_flags)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            logger.warning("Refusing to follow symlink %s", file_path)
+        if exc.errno in _SAFE_OPEN_REJECT_ERRNOS:
+            logger.warning("Refusing to open unsafe base directory for %s: %s", file_path, exc)
             return None
         raise
+
+    try:
+        for part in parts[:-1]:
+            child_fd = os.open(part, dir_flags, dir_fd=folder_fd)
+            os.close(folder_fd)
+            folder_fd = child_fd
+        fd = os.open(parts[-1], file_flags, dir_fd=folder_fd)
+    except OSError as exc:
+        if exc.errno in _SAFE_OPEN_REJECT_ERRNOS:
+            logger.warning("Refusing to open unsafe or symlinked file %s: %s", file_path, exc)
+            return None
+        raise
+    finally:
+        os.close(folder_fd)
+
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             logger.warning("Skipping non-regular file %s", file_path)
             os.close(fd)
             return None
-        handle = os.fdopen(fd, "r", encoding="utf-8", errors="ignore")
+        return os.fdopen(fd, "rb")
     except Exception:
         os.close(fd)
         raise
-    with handle:
-        return handle.read()
+
+
+def read_safe_text_file(base_dir, file_path):
+    handle = open_safe_binary_file(base_dir, file_path)
+    if handle is None:
+        return None
+    with io.TextIOWrapper(handle, encoding="utf-8", errors="ignore") as text_handle:
+        return text_handle.read()
 
 
 def is_path_under_root(path, root):
@@ -194,16 +246,24 @@ def is_path_under_root(path, root):
 
 def extract_text(file_path):
     try:
-        if not is_safe_regular_file(DOCS_DIR, file_path):
-            logger.warning("Rejecting unsafe file path in extract_text: %s", file_path)
-            return None
         ext = os.path.splitext(file_path)[1].lower()
         if ext == ".txt":
             return read_safe_text_file(DOCS_DIR, file_path)
+        handle = open_safe_binary_file(DOCS_DIR, file_path)
+        if handle is None:
+            logger.warning("Rejecting unsafe file path in extract_text: %s", file_path)
+            return None
         if ext == ".pdf":
-            return "\n".join(page.extract_text() or "" for page in PdfReader(file_path).pages)
+            with handle:
+                raw_bytes = handle.read()
+            with io.BytesIO(raw_bytes) as stream:
+                return "\n".join(page.extract_text() or "" for page in PdfReader(stream).pages)
         if ext == ".docx":
-            return docx2txt.process(file_path) or ""
+            with handle:
+                raw_bytes = handle.read()
+            with io.BytesIO(raw_bytes) as stream:
+                return docx2txt.process(stream) or ""
+        handle.close()
         return ""
     except Exception as exc:
         logger.error("Failed to extract text from %s: %s", file_path, exc)

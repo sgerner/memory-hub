@@ -1,11 +1,45 @@
+import ctypes
 import errno
+import io
 import json
 import os
+import socket
+import sys
 import tempfile
+import threading
 import unittest
+import zipfile
 from unittest.mock import MagicMock, patch
 
 import watch_docs
+
+_AT_FDCWD = -100
+_RENAME_EXCHANGE = 2
+
+
+def _get_renameat2():
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        fn = libc.renameat2
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        return fn
+    except (OSError, AttributeError):
+        return None
+
+
+def _write_minimal_docx(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    xml = (
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body>"
+        "</w:document>"
+    )
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("word/document.xml", xml)
+    return path
 
 
 class FakeResponse:
@@ -130,9 +164,19 @@ class WatchDocsContainmentTests(unittest.TestCase):
         fake_page = MagicMock()
         fake_page.extract_text.return_value = "PDF body"
         fake_reader = MagicMock(pages=[fake_page])
+        pdf_args = []
+        docx_args = []
 
-        with patch.object(watch_docs, "PdfReader", return_value=fake_reader) as mock_pdf, patch.object(
-            watch_docs.docx2txt, "process", return_value="DOCX body"
+        def fake_pdf_reader(arg):
+            pdf_args.append((arg, arg.read() if hasattr(arg, "read") else None))
+            return fake_reader
+
+        def fake_docx_process(arg):
+            docx_args.append((arg, arg.read() if hasattr(arg, "read") else None))
+            return "DOCX body"
+
+        with patch.object(watch_docs, "PdfReader", side_effect=fake_pdf_reader) as mock_pdf, patch.object(
+            watch_docs.docx2txt, "process", side_effect=fake_docx_process
         ) as mock_docx:
             self.assertIsNone(watch_docs.extract_text(outside_txt))
             self.assertIsNone(watch_docs.extract_text(outside_pdf))
@@ -144,13 +188,118 @@ class WatchDocsContainmentTests(unittest.TestCase):
 
             self.assertEqual(watch_docs.extract_text(valid_pdf), "PDF body")
             self.assertEqual(watch_docs.extract_text(valid_docx), "DOCX body")
-            mock_pdf.assert_called_once_with(valid_pdf)
-            mock_docx.assert_called_once_with(valid_docx)
+            self.assertEqual(len(pdf_args), 1)
+            self.assertEqual(len(docx_args), 1)
+            self.assertIsInstance(pdf_args[0][0], io.BytesIO)
+            self.assertNotIsInstance(pdf_args[0][0], (str, bytes, os.PathLike))
+            self.assertEqual(pdf_args[0][1], b"%PDF-1.4")
+            self.assertIsInstance(docx_args[0][0], io.BytesIO)
+            self.assertNotIsInstance(docx_args[0][0], (str, bytes, os.PathLike))
+            self.assertEqual(docx_args[0][1], b"PK")
 
     def test_read_safe_text_file_handles_eloop(self):
         valid_txt = self._write_file(os.path.join(self.ingest_dir, "race.txt"), "hello")
         with patch.object(watch_docs.os, "open", side_effect=OSError(errno.ELOOP, "Too many symbolic links")):
             self.assertIsNone(watch_docs.read_safe_text_file(self.ingest_dir, valid_txt))
+
+    def test_extract_text_parses_real_docx_and_rejects_non_regular_files_and_path_errors(self):
+        nested_docx = _write_minimal_docx(
+            os.path.join(self.ingest_dir, "nested", "sub", "report.docx"),
+            "Nested DOCX stream content",
+        )
+        self.assertEqual(watch_docs.extract_text(nested_docx), "Nested DOCX stream content")
+
+        # Non-regular file: FIFO (must not block)
+        fifo_path = os.path.join(self.ingest_dir, "pipe.txt")
+        os.mkfifo(fifo_path)
+        self.assertIsNone(watch_docs.read_safe_text_file(self.ingest_dir, fifo_path))
+        self.assertIsNone(watch_docs.extract_text(fifo_path))
+
+        # Non-regular file: Unix domain socket
+        sock_path = os.path.join(self.ingest_dir, "sock.txt")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.bind(sock_path)
+            self.assertIsNone(watch_docs.read_safe_text_file(self.ingest_dir, sock_path))
+        finally:
+            sock.close()
+
+        # ENOENT (missing file)
+        missing_path = os.path.join(self.ingest_dir, "missing.txt")
+        self.assertIsNone(watch_docs.read_safe_text_file(self.ingest_dir, missing_path))
+
+        # ENOTDIR (regular file used as parent directory component)
+        regular_file = self._write_file(os.path.join(self.ingest_dir, "not_a_dir"), "plain")
+        self.assertIsNone(
+            watch_docs.read_safe_text_file(self.ingest_dir, os.path.join(regular_file, "child.txt"))
+        )
+
+        # Parent symlink directory
+        outside_sub = os.path.join(self.outside_dir, "sub")
+        self._write_file(os.path.join(outside_sub, "secret.txt"), "PARENT_SYMLINK_CANARY")
+        os.symlink(outside_sub, os.path.join(self.ingest_dir, "linked_parent"))
+        self.assertIsNone(
+            watch_docs.extract_text(os.path.join(self.ingest_dir, "linked_parent", "secret.txt"))
+        )
+
+    def test_concurrent_renameat2_swaps_never_return_outside_canary(self):
+        renameat2 = _get_renameat2()
+        if renameat2 is None:
+            self.skipTest("renameat2 is only available on Linux")
+
+        # 1. Directory swap: ingest/subdir <-> symlink(outside_dir)
+        inside_subdir = os.path.join(self.ingest_dir, "subdir")
+        swap_link = os.path.join(self.ingest_dir, "subdir_swap_link")
+        inside_txt = self._write_file(os.path.join(inside_subdir, "doc.txt"), "INSIDE_DOC_CONTENT")
+        self._write_file(os.path.join(self.outside_dir, "doc.txt"), "OUTSIDE_DIR_CANARY")
+        os.symlink(self.outside_dir, swap_link)
+
+        # 2. Leaf swap for .pdf
+        inside_pdf = self._write_file(os.path.join(self.ingest_dir, "sample.pdf"), "INSIDE_PDF_BYTES")
+        outside_pdf = self._write_file(os.path.join(self.outside_dir, "sample.pdf"), "OUTSIDE_PDF_CANARY")
+        pdf_swap_link = os.path.join(self.ingest_dir, "sample_pdf_swap_link")
+        os.symlink(outside_pdf, pdf_swap_link)
+
+        # 3. Leaf swap for .docx
+        inside_docx = _write_minimal_docx(os.path.join(self.ingest_dir, "sample.docx"), "INSIDE_DOCX_TEXT")
+        outside_docx = _write_minimal_docx(os.path.join(self.outside_dir, "sample.docx"), "OUTSIDE_DOCX_CANARY")
+        docx_swap_link = os.path.join(self.ingest_dir, "sample_docx_swap_link")
+        os.symlink(outside_docx, docx_swap_link)
+
+        stop_event = threading.Event()
+        swap_pairs = [
+            (inside_subdir.encode(), swap_link.encode()),
+            (inside_pdf.encode(), pdf_swap_link.encode()),
+            (inside_docx.encode(), docx_swap_link.encode()),
+        ]
+
+        def swapper():
+            while not stop_event.is_set():
+                for left, right in swap_pairs:
+                    renameat2(_AT_FDCWD, left, _AT_FDCWD, right, _RENAME_EXCHANGE)
+
+        def decode_pdf_stream(stream):
+            self.assertIsInstance(stream, io.BytesIO)
+            page = MagicMock()
+            page.extract_text.return_value = stream.read().decode("utf-8", errors="ignore")
+            return MagicMock(pages=[page])
+
+        worker_thread = threading.Thread(target=swapper, daemon=True)
+        worker_thread.start()
+        try:
+            with patch.object(watch_docs, "PdfReader", side_effect=decode_pdf_stream):
+                for _ in range(250):
+                    txt_res = watch_docs.extract_text(inside_txt)
+                    self.assertIn(txt_res, (None, "INSIDE_DOC_CONTENT"))
+
+                    pdf_res = watch_docs.extract_text(inside_pdf)
+                    self.assertIn(pdf_res, (None, "INSIDE_PDF_BYTES"))
+
+                    docx_res = watch_docs.extract_text(inside_docx)
+                    self.assertIn(docx_res, (None, "INSIDE_DOCX_TEXT"))
+        finally:
+            stop_event.set()
+            worker_thread.join(timeout=5)
 
     def test_acceptance_criteria_canary_scenario(self):
         outside_file = self._write_file(os.path.join(self.outside_dir, "canary.txt"), "CANARY_SECRET")
