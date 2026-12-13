@@ -1171,9 +1171,9 @@ def search_category_parallel(
     started_at = time.time()
     with get_db_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(f"SET statement_timeout = {SEARCH_TOTAL_BUDGET_MS}")
+            cur.execute(f"SET LOCAL statement_timeout = {SEARCH_TOTAL_BUDGET_MS}")
             if ef_search is not None:
-                cur.execute(f"SET hnsw.ef_search = {ef_search}")
+                cur.execute(f"SET LOCAL hnsw.ef_search = {ef_search}")
             results = search_category(
                 cur,
                 category,
@@ -1442,7 +1442,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
         rerank_diag: Dict[str, Any] = {}
         with get_db_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute(f"SET hnsw.ef_search = {ef_search}")
+                cur.execute(f"SET LOCAL hnsw.ef_search = {ef_search}")
                 search_kwargs: Dict[str, Any] = {
                     "include_inactive": data.include_inactive,
                     "project": data.project,
