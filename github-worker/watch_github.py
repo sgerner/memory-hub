@@ -73,10 +73,28 @@ def load_github_token():
 
 
 def save_state(state):
+    state_dir = os.path.dirname(STATE_PATH)
+    if state_dir:
+        os.makedirs(state_dir, exist_ok=True)
     temp_path = f"{STATE_PATH}.tmp"
     with open(temp_path, 'w', encoding='utf-8') as handle:
         json.dump(state, handle)
     os.replace(temp_path, STATE_PATH)
+
+
+def state_marker(entry, key):
+    if isinstance(entry, dict):
+        return entry.get(key)
+    if isinstance(entry, str):
+        return entry
+    return None
+
+
+def state_memory_id(entry):
+    if isinstance(entry, dict):
+        memory_id = entry.get("memory_id") or entry.get("id")
+        return str(memory_id) if memory_id else None
+    return None
 
 
 def github_api_get(url, token):
@@ -97,7 +115,7 @@ def github_api_get(url, token):
         return None
 
 
-def push_to_memory(uid, title, content, category, metadata, content_limit):
+def push_to_memory(uid, title, content, category, metadata, content_limit, memory_id=None):
     try:
         payload = {
             "content": f"Title: {title}\n\n{content[:content_limit]}",
@@ -110,14 +128,31 @@ def push_to_memory(uid, title, content, category, metadata, content_limit):
             },
         }
 
+        if memory_id:
+            update_payload = {**payload, "id": str(memory_id)}
+            response = memory_session.post(f"{AGENTMEMORY_URL}/update", json=update_payload, timeout=35)
+            if response.status_code == 404:
+                logger.warning("Memory %s for %s not found; recreating via /remember", memory_id, title)
+                memory_id = None
+            elif response.status_code not in (200, 201):
+                logger.error("Agentmemory error %s: %s", response.status_code, response.text)
+                return None
+            else:
+                return str(memory_id)
+
         response = memory_session.post(f"{AGENTMEMORY_URL}/remember", json=payload, timeout=35)
         if response.status_code not in (200, 201):
             logger.error("Agentmemory error %s: %s", response.status_code, response.text)
-            return False
-        return True
+            return None
+        body = response.json()
+        new_id = (body.get("memory") or {}).get("id") or body.get("id")
+        if not new_id:
+            logger.error("Agentmemory response missing memory id for %s: %s", title, body)
+            return None
+        return str(new_id)
     except Exception as exc:
         logger.error("Failed to push to memory: %s", exc)
-        return False
+        return None
 
 
 def index_repo_content(repo, state, settings, token):
@@ -151,7 +186,8 @@ def index_repo_content(repo, state, settings, token):
 
         sha = item['sha']
         file_state_key = f"file_{repo_id}_{path}"
-        if state.get(file_state_key) == sha:
+        previous = state.get(file_state_key)
+        if state_marker(previous, "sha") == sha:
             continue
 
         file_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/blobs/{sha}", token)
@@ -166,13 +202,24 @@ def index_repo_content(repo, state, settings, token):
                     "type": "source_code",
                 }
 
-                if push_to_memory(f"{repo_id}_{sha}", f"File: {path} ({repo_name})", raw_content, "code", metadata, settings["content_limit"]):
-                    state[file_state_key] = sha
+                memory_id = push_to_memory(
+                    f"{repo_id}_{sha}",
+                    f"File: {path} ({repo_name})",
+                    raw_content,
+                    "code",
+                    metadata,
+                    settings["content_limit"],
+                    memory_id=state_memory_id(previous),
+                )
+                if memory_id:
+                    state[file_state_key] = {"sha": sha, "memory_id": memory_id}
+                    save_state(state)
                     files_indexed += 1
             except Exception as exc:
                 logger.error("Error decoding/pushing %s: %s", path, exc)
 
     state[f"repo_meta_{repo_id}"] = last_pushed
+    save_state(state)
     return files_indexed
 
 
@@ -191,7 +238,8 @@ def index_issues_and_prs(repo, state, settings, token):
     for issue in issues:
         issue_id = f"issue_{issue['id']}"
         updated_at = issue['updated_at']
-        if state.get(issue_id) == updated_at:
+        previous = state.get(issue_id)
+        if state_marker(previous, "updated_at") == updated_at:
             continue
 
         is_pr = 'pull_request' in issue
@@ -209,8 +257,18 @@ def index_issues_and_prs(repo, state, settings, token):
             "url": issue['html_url'],
         }
 
-        if push_to_memory(issue_id, f"{type_str} #{issue['number']} in {repo_name}", content, "code", metadata, settings["content_limit"]):
-            state[issue_id] = updated_at
+        memory_id = push_to_memory(
+            issue_id,
+            f"{type_str} #{issue['number']} in {repo_name}",
+            content,
+            "code",
+            metadata,
+            settings["content_limit"],
+            memory_id=state_memory_id(previous),
+        )
+        if memory_id:
+            state[issue_id] = {"updated_at": updated_at, "memory_id": memory_id}
+            save_state(state)
             indexed += 1
 
     return indexed
