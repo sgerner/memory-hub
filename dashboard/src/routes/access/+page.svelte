@@ -104,7 +104,7 @@ Available tools:
 	<title>Access — Memory Hub</title>
 </svelte:head>
 
-<main class="shell pb-32 pt-10 md:pt-14 max-w-5xl" in:fade={{ duration: 180 }}>
+<main id="main-content" tabindex="-1" class="shell pb-32 pt-10 md:pt-14 max-w-5xl scroll-mt-24 outline-none" in:fade={{ duration: 180 }}>
 
 	<!-- ── Page header ─────────────────────────────────────────────────── -->
 	<div class="mb-14 flex flex-col md:flex-row md:items-end justify-between gap-6">
@@ -124,7 +124,7 @@ Available tools:
 	<div class="access-origin-card mb-14" in:fly={{ y: 8, duration: 200, delay: 40 }}>
 		<div class="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
 			<div>
-				<p class="section-label mb-2">Resolved Public Origin</p>
+				<h2 class="section-label mb-2">Resolved Public Origin</h2>
 				<p class="text-lg text-surface-100 font-mono break-all font-medium">{data.publicOrigin}</p>
 			</div>
 			<div class="flex flex-wrap gap-2 shrink-0">
@@ -174,7 +174,7 @@ Available tools:
 
 	<!-- ── Integration cards ───────────────────────────────────────────── -->
 	<div class="mb-4">
-		<span class="section-label">Integration Methods</span>
+		<h2 class="section-label">Integration Methods</h2>
 	</div>
 	<div class="grid gap-6 md:grid-cols-3 mb-16">
 		{#each integrations as intg, i}
@@ -213,7 +213,7 @@ Available tools:
 		<!-- System Prompt -->
 		<div>
 			<span class="section-label">System Instructions</span>
-			<h3 class="text-xl font-bold text-surface-50 mt-1 mb-2">Inject into Agent Context</h3>
+			<h2 class="text-xl font-bold text-surface-50 mt-1 mb-2">Inject into Agent Context</h2>
 			<p class="font-mono text-sm text-surface-500 leading-relaxed mb-5">
 				Add this snippet to your agent's system prompt or workspace context file to enable standard Memory Hub tool usage.
 			</p>
@@ -237,7 +237,7 @@ Available tools:
 		<!-- Memory lifecycle rules -->
 		<div>
 			<span class="section-label">Cognitive Flow</span>
-			<h3 class="text-xl font-bold text-surface-50 mt-1 mb-2">Memory Lifecycle Rules</h3>
+			<h2 class="text-xl font-bold text-surface-50 mt-1 mb-2">Memory Lifecycle Rules</h2>
 			<p class="font-mono text-sm text-surface-500 leading-relaxed mb-6">
 				Standard operating instructions for agents managing system memories during tasks.
 			</p>

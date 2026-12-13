@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { goto } from '$app/navigation';
 	import { fade, fly } from 'svelte/transition';
 
 	let { data, form } = $props();
@@ -57,7 +58,8 @@
 	<title>Memory Hub</title>
 </svelte:head>
 
-<main class="shell pb-24 pt-8 md:pt-12">
+<main id="main-content" tabindex="-1" class="shell pb-24 pt-8 md:pt-12 scroll-mt-24 outline-none">
+	<h1 class="sr-only">Memory Hub Overview</h1>
 
 	<!-- Flash messages -->
 	{#if data.backendError}
@@ -79,12 +81,16 @@
 		<!-- Mode toggle -->
 		<div class="flex items-center gap-6 mb-8">
 			<button
+				type="button"
+				aria-pressed={activeView === 'query'}
 				onclick={() => { activeView = 'query'; }}
 				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all {activeView === 'query' ? 'text-primary-300 border-primary-400' : 'text-surface-600 border-transparent hover:text-surface-400'}"
 			>
 				Query
 			</button>
 			<button
+				type="button"
+				aria-pressed={activeView === 'store'}
 				onclick={() => { activeView = 'store'; }}
 				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all {activeView === 'store' ? 'text-primary-300 border-primary-400' : 'text-surface-600 border-transparent hover:text-surface-400'}"
 			>
@@ -196,10 +202,10 @@
 	     RECALL RESULTS  (only shown when present)
 	     ══════════════════════════════════════════════════════════════════ -->
 	{#if form?.recallResults || (actionBusy('recall') && !form?.recallResults)}
-		<section class="mb-16" transition:fly={{ y: 16, duration: 240 }}>
+		<section class="mb-16" aria-labelledby="recall-results-heading" transition:fly={{ y: 16, duration: 240 }}>
 			<div class="flex items-center justify-between mb-6">
 				<div class="flex items-center gap-3">
-					<span class="section-label">Results</span>
+					<h2 id="recall-results-heading" class="section-label">Results</h2>
 					{#if form?.recallResults}
 						<span class="font-mono text-[0.6rem] text-surface-500">
 							{form.recallResults.length} match{form.recallResults.length === 1 ? '' : 'es'}
@@ -248,25 +254,29 @@
 	<!-- ══════════════════════════════════════════════════════════════════════
 	     RECORDS DATABASE
 	     ══════════════════════════════════════════════════════════════════ -->
-	<section id="records">
+	<section id="records" aria-labelledby="records-heading">
+		<h2 id="records-heading" class="sr-only">Memory Records</h2>
 		<!-- Category tabs -->
 		<div class="flex flex-wrap items-center justify-between gap-4 mb-6">
-			<div class="cat-tabs overflow-x-auto no-scrollbar">
+			<nav aria-label="Memory categories" class="cat-tabs overflow-x-auto no-scrollbar">
 				{#each data.categories as cat}
 					<a
 						class="cat-tab {data.category === cat ? 'active' : ''}"
 						href={`/?category=${cat}&inactive=${data.includeInactive}#records`}
+						aria-current={data.category === cat ? 'true' : undefined}
 					>
 						{cat}
 					</a>
 				{/each}
-			</div>
-			<a
+			</nav>
+			<button
+				type="button"
 				class="ghost-btn {data.includeInactive ? 'warn' : ''}"
-				href={`/?category=${data.category}&inactive=${!data.includeInactive}#records`}
+				aria-pressed={data.includeInactive}
+				onclick={() => goto(`/?category=${data.category}&inactive=${!data.includeInactive}#records`)}
 			>
 				{data.includeInactive ? '× inactive' : '+ inactive'}
-			</a>
+			</button>
 		</div>
 
 		<!-- Records -->

@@ -25,7 +25,7 @@
 	<title>Settings — Memory Hub</title>
 </svelte:head>
 
-<main class="shell pb-24 pt-8 md:pt-12 max-w-3xl">
+<main id="main-content" tabindex="-1" class="shell pb-24 pt-8 md:pt-12 max-w-3xl scroll-mt-24 outline-none">
 
 	<div class="mb-10">
 		<p class="section-label mb-1">System</p>
@@ -42,14 +42,16 @@
 
 		<!-- ── Section 1: Enrichment ────────────────────────────────────── -->
 		<Accordion.Item value="enrichment" class="settings-section">
-			<Accordion.ItemTrigger class="settings-trigger">
-				<div>
-					<p class="settings-tag text-primary-400">Enrichment</p>
-					<p class="settings-title">Tokens & Routing</p>
-					<p class="settings-meta">{configuredSecrets()} of {data.enrichmentSecretDefinitions.length} tokens active</p>
-				</div>
-				<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
-			</Accordion.ItemTrigger>
+			<h2 class="m-0">
+				<Accordion.ItemTrigger class="settings-trigger">
+					<span class="block">
+						<span class="settings-tag text-primary-400 block">Enrichment</span>
+						<span class="settings-title block">Tokens & Routing</span>
+						<span class="settings-meta block">{configuredSecrets()} of {data.enrichmentSecretDefinitions.length} tokens active</span>
+					</span>
+					<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
+				</Accordion.ItemTrigger>
+			</h2>
 
 			<Accordion.ItemContent>
 				<div class="pb-8 space-y-8" transition:fade={{ duration: 160 }}>
@@ -163,14 +165,16 @@
 
 		<!-- ── Section 2: Email ──────────────────────────────────────────── -->
 		<Accordion.Item value="email" class="settings-section">
-			<Accordion.ItemTrigger class="settings-trigger">
-				<div>
-					<p class="settings-tag text-secondary-400">Email Ingestion</p>
-					<p class="settings-title">IMAP Accounts</p>
-					<p class="settings-meta">{data.emailAccounts.length} account{data.emailAccounts.length === 1 ? '' : 's'} configured</p>
-				</div>
-				<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
-			</Accordion.ItemTrigger>
+			<h2 class="m-0">
+				<Accordion.ItemTrigger class="settings-trigger">
+					<span class="block">
+						<span class="settings-tag text-secondary-400 block">Email Ingestion</span>
+						<span class="settings-title block">IMAP Accounts</span>
+						<span class="settings-meta block">{data.emailAccounts.length} account{data.emailAccounts.length === 1 ? '' : 's'} configured</span>
+					</span>
+					<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
+				</Accordion.ItemTrigger>
+			</h2>
 
 			<Accordion.ItemContent>
 				<div class="pb-8 space-y-0" transition:fade={{ duration: 160 }}>
@@ -256,14 +260,16 @@
 
 		<!-- ── Section 3: Sources ────────────────────────────────────────── -->
 		<Accordion.Item value="sources" class="settings-section">
-			<Accordion.ItemTrigger class="settings-trigger">
-				<div>
-					<p class="settings-tag text-tertiary-400">File Ingestion</p>
-					<p class="settings-title">Local Vaults & GitHub</p>
-					<p class="settings-meta">Directories, notes, and repository tokens</p>
-				</div>
-				<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
-			</Accordion.ItemTrigger>
+			<h2 class="m-0">
+				<Accordion.ItemTrigger class="settings-trigger">
+					<span class="block">
+						<span class="settings-tag text-tertiary-400 block">File Ingestion</span>
+						<span class="settings-title block">Local Vaults & GitHub</span>
+						<span class="settings-meta block">Directories, notes, and repository tokens</span>
+					</span>
+					<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
+				</Accordion.ItemTrigger>
+			</h2>
 
 			<Accordion.ItemContent>
 				<div class="pb-8 space-y-8" transition:fade={{ duration: 160 }}>
@@ -441,14 +447,16 @@
 
 		<!-- ── Section 4: Backup ─────────────────────────────────────────── -->
 		<Accordion.Item value="backup" class="settings-section">
-			<Accordion.ItemTrigger class="settings-trigger">
-				<div>
-					<p class="settings-tag text-surface-500">Preservation</p>
-					<p class="settings-title">System Backup</p>
-					<p class="settings-meta">Snapshot repository metadata</p>
-				</div>
-				<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
-			</Accordion.ItemTrigger>
+			<h2 class="m-0">
+				<Accordion.ItemTrigger class="settings-trigger">
+					<span class="block">
+						<span class="settings-tag text-surface-500 block">Preservation</span>
+						<span class="settings-title block">System Backup</span>
+						<span class="settings-meta block">Snapshot repository metadata</span>
+					</span>
+					<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
+				</Accordion.ItemTrigger>
+			</h2>
 
 			<Accordion.ItemContent>
 				<div class="pb-8" transition:fade={{ duration: 160 }}>
