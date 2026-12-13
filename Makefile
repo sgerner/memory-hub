@@ -29,9 +29,12 @@ KOPIA_IGNORE_FILE := $(CURDIR)/kopia/appdata.kopiaignore
 KOPIA_SOURCE_ROOT ?= $(abspath $(DATA_DIR)/..)
 KOPIA_IGNORE_TARGET := $(KOPIA_SOURCE_ROOT)/.kopiaignore
 
+export BOOTSTRAP_GPU BOOTSTRAP_PROXY BOOTSTRAP_FORCE
+
 .PHONY: init up down logs ps rebuild
 
 init:
+	@test -f .env || { echo "Missing .env file. Run 'cp .env.example .env' and fill in your values before running 'make init'."; exit 1; }
 	@test -n "$(DATA_DIR)" || { echo "Set MEMORY_DATA_DIR in .env"; exit 1; }
 	@test -n "$(INGEST_DIR)" || { echo "Set MEMORY_INGEST_DIR in .env"; exit 1; }
 	@test -n "$(OBSIDIAN_DIR)" || { echo "Set MEMORY_OBSIDIAN_DIR in .env"; exit 1; }
@@ -61,6 +64,11 @@ init:
 	@if [ ! -e "$(DATA_DIR)/email-worker/accounts.json" ]; then \
 		cp "$(DEFAULTS_DIR)/email-worker/accounts.json" "$(DATA_DIR)/email-worker/accounts.json"; \
 	fi
+	@sh "$(CURDIR)/scripts/bootstrap-host.sh"
+	@$(COMPOSE) $(PROFILES) config --quiet || { \
+		echo "Compose configuration validation failed. Check required variables in .env (compare with .env.example) and verify compose.override.yml."; \
+		exit 1; \
+	}
 
 up: init
 	$(COMPOSE) $(PROFILES) up -d --build

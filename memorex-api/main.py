@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 import json
@@ -29,6 +30,8 @@ POSTGRES_USER = os.getenv("POSTGRES_USER", "admin")
 POSTGRES_PASSWORD = os.environ["POSTGRES_PASSWORD"]
 POSTGRES_HOST = os.getenv("POSTGRES_HOST", "memory-db")
 POSTGRES_PORT = os.getenv("POSTGRES_PORT", "5432")
+DB_STARTUP_MAX_ATTEMPTS = max(1, int(os.getenv("DB_STARTUP_MAX_ATTEMPTS", "15")))
+DB_STARTUP_RETRY_DELAY_SECONDS = max(0.0, float(os.getenv("DB_STARTUP_RETRY_DELAY_SECONDS", "2.0")))
 
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://ollama:11434")
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "qwen3-embedding:4b")
@@ -269,15 +272,37 @@ db_pool = None
 @app.on_event("startup")
 async def bootstrap_background_tasks():
     global db_pool
-    db_pool = ThreadedConnectionPool(
-        1, 50,
-        dbname=POSTGRES_DB,
-        user=POSTGRES_USER,
-        password=POSTGRES_PASSWORD,
-        host=POSTGRES_HOST,
-        port=POSTGRES_PORT,
-        cursor_factory=RealDictCursor
-    )
+    last_error = None
+    for attempt in range(1, DB_STARTUP_MAX_ATTEMPTS + 1):
+        try:
+            db_pool = ThreadedConnectionPool(
+                1, 50,
+                dbname=POSTGRES_DB,
+                user=POSTGRES_USER,
+                password=POSTGRES_PASSWORD,
+                host=POSTGRES_HOST,
+                port=POSTGRES_PORT,
+                cursor_factory=RealDictCursor
+            )
+            last_error = None
+            break
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            last_error = exc
+            if attempt >= DB_STARTUP_MAX_ATTEMPTS:
+                logger.error(
+                    "Database connection pool initialization failed after %d attempts: %s",
+                    DB_STARTUP_MAX_ATTEMPTS,
+                    exc,
+                )
+                raise
+            logger.warning(
+                "Database not ready on startup (attempt %d/%d): %s; retrying in %.1fs",
+                attempt,
+                DB_STARTUP_MAX_ATTEMPTS,
+                exc,
+                DB_STARTUP_RETRY_DELAY_SECONDS,
+            )
+            await asyncio.sleep(DB_STARTUP_RETRY_DELAY_SECONDS)
     threading.Thread(target=ensure_vector_indexes, daemon=True).start()
 
 @app.on_event("shutdown")

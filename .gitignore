@@ -2,6 +2,9 @@
 **/.env
 !**/.env.example
 
+# Local overrides
+compose.override.yml
+
 # Python
 **/__pycache__/
 **/*.py[cod]

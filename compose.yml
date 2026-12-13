@@ -24,26 +24,11 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/postgres:/var/lib/postgresql/data
-    command:
-      - "postgres"
-      - "-c"
-      - "shared_buffers=8GB"
-      - "-c"
-      - "effective_cache_size=24GB"
-      - "-c"
-      - "maintenance_work_mem=1GB"
-      - "-c"
-      - "work_mem=32MB"
-      - "-c"
-      - "max_parallel_workers_per_gather=4"
-      - "-c"
-      - "random_page_cost=1.1"
-      - "-c"
-      - "effective_io_concurrency=200"
-      - "-c"
-      - "autovacuum_analyze_scale_factor=0.01"
-      - "-c"
-      - "autovacuum_vacuum_scale_factor=0.02"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER:-admin}\" -d \"$${POSTGRES_DB:-agentmemory}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     networks:
       - memory-internal
     labels:
@@ -56,13 +41,6 @@ services:
     restart: unless-stopped
     environment:
       OLLAMA_KEEP_ALIVE: "24h"
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
     command: ["serve"]
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/ollama:/root/.ollama
@@ -107,14 +85,13 @@ services:
       - "${AGENTMEMORY_PORT:-3111}:3111"
     depends_on:
       memory-db:
-        condition: service_started
+        condition: service_healthy
       ollama:
         condition: service_started
       search-cache:
         condition: service_healthy
     networks:
       - memory-internal
-      - proxy
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
       - "diun.enable=false"
@@ -151,11 +128,12 @@ services:
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
     depends_on:
-      - memory-db
-      - ollama
+      memory-db:
+        condition: service_healthy
+      ollama:
+        condition: service_started
     networks:
       - memory-internal
-      - proxy
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
       - "diun.enable=false"
@@ -192,10 +170,10 @@ services:
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
     depends_on:
-      - memory-db
+      memory-db:
+        condition: service_healthy
     networks:
       - memory-internal
-      - proxy
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
       - "diun.enable=false"
@@ -223,7 +201,8 @@ services:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings:/settings:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
     depends_on:
-      - memory-db
+      memory-db:
+        condition: service_healthy
     networks:
       - memory-internal
     labels:
@@ -246,14 +225,12 @@ services:
       - "${GATEWAY_PORT:-3112}:3112"
     networks:
       - memory-internal
-      - proxy
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
       - "diun.enable=false"
   memory-dashboard:
     build: ./dashboard
     container_name: memory-dashboard
-    user: "1000:1000"
     restart: unless-stopped
     environment:
       MEMORY_PUBLIC_ORIGIN: ${MEMORY_PUBLIC_ORIGIN:-}
@@ -272,7 +249,6 @@ services:
       - memory-agent-gateway
     networks:
       - memory-internal
-      - proxy
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
       - "diun.enable=false"
@@ -533,6 +509,4 @@ services:
 networks:
   memory-internal:
     name: ${MEMORY_NETWORK_NAME:-memory-internal}
-    external: true
-  proxy:
     external: true

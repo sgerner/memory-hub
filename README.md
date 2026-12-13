@@ -144,13 +144,34 @@ Copy the example environment file and fill in your values:
 cp .env.example .env
 ```
 
-Then initialize the runtime tree:
+Then initialize the runtime tree and generate local host overrides:
 
 ```bash
 make init
 ```
 
-That creates the expected directory layout and writes default JSON settings if they are missing.
+That creates the expected directory layout, writes default JSON settings if they are missing, runs `scripts/bootstrap-host.sh` to generate a gitignored `compose.override.yml`, and validates the merged stack with `docker compose config --quiet`.
+
+The bootstrap preflight script probes the host using POSIX shell utilities and the Docker CLI (no Python or Node required on the host):
+
+- **Host RAM**: sizes PostgreSQL memory flags (`shared_buffers`, `effective_cache_size`, `maintenance_work_mem`, `work_mem`, and `max_parallel_workers_per_gather`) safely for the machine (for example, 25% of host RAM capped at `8GB` for `shared_buffers`).
+- **NVIDIA GPU runtime**: checks `docker info` for the `nvidia` runtime and adds GPU reservation to `ollama` only when available.
+- **External `proxy` network**: checks `docker network inspect proxy` and attaches the web/API services to `proxy` only when that network already exists.
+- **Host UID/GID**: sets `memory-dashboard` to run as the invoking `id -u`:`id -g` so it can write settings under `MEMORY_DATA_DIR`.
+
+You can override the detected defaults with environment toggles:
+
+| Variable | Values | Purpose |
+| --- | --- | --- |
+| `BOOTSTRAP_GPU` | `auto` (default), `on`, `off` | Control whether `ollama` reserves an NVIDIA GPU in `compose.override.yml` |
+| `BOOTSTRAP_PROXY` | `auto` (default), `on`, `off` | Control whether services attach to an external `proxy` Docker network |
+| `BOOTSTRAP_FORCE` | `0` (default), `1` | Overwrite `compose.override.yml` even if it has manual edits |
+
+Re-running `make init` preserves any manual edits you make to `compose.override.yml` unless `BOOTSTRAP_FORCE=1` is set:
+
+```bash
+BOOTSTRAP_GPU=off BOOTSTRAP_PROXY=off BOOTSTRAP_FORCE=1 make init
+```
 
 If you want an LLM to do the setup or restore work, start with [LLM_SETUP_PROMPT.md](./LLM_SETUP_PROMPT.md).
 
