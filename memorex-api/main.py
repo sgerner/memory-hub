@@ -913,8 +913,37 @@ def search_category_parallel(category: str, query_text: str, emb_str: str, limit
     return results
 
 
+BASE_TABLE_COLUMNS = frozenset({"id", "document", "embedding", "created_at", "updated_at"})
+CONTROL_COLUMNS = {
+    "embedding_source_text": "TEXT",
+    "embedding_status": "TEXT",
+    "embedding_queued_at": "TEXT",
+    "embedding_started_at": "TEXT",
+    "embedding_finished_at": "TEXT",
+    "embedding_available_at": "TEXT",
+    "embedding_attempts": "INTEGER DEFAULT 0",
+    "embedding_error": "TEXT",
+}
+
+
+def _invalidate_schema_cache(table_name: str):
+    with schema_cache_lock:
+        schema_cache.pop(table_name, None)
+
+
 def _ensure_table(conn, category: str, metadata: Dict[str, Any]):
     table_name = table_for(category)
+    required_cols = set(BASE_TABLE_COLUMNS) | set(CONTROL_COLUMNS.keys())
+    for key in (metadata or {}).keys():
+        safe_key = safe_metadata_key(key)
+        if safe_key:
+            required_cols.add(safe_key)
+
+    with schema_cache_lock:
+        cached = schema_cache.get(table_name)
+    if cached and required_cols.issubset(cached[0]):
+        return
+
     with conn.cursor() as cur:
         # Create table if not exists
         cur.execute(f'''
@@ -931,30 +960,23 @@ def _ensure_table(conn, category: str, metadata: Dict[str, Any]):
         cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s", (table_name,))
         existing_cols = {row['column_name'] for row in cur.fetchall()}
 
-        control_columns = {
-            "embedding_source_text": "TEXT",
-            "embedding_status": "TEXT",
-            "embedding_queued_at": "TEXT",
-            "embedding_started_at": "TEXT",
-            "embedding_finished_at": "TEXT",
-            "embedding_available_at": "TEXT",
-            "embedding_attempts": "INTEGER DEFAULT 0",
-            "embedding_error": "TEXT",
-        }
-        for column_name, column_type in control_columns.items():
+        for column_name, column_type in CONTROL_COLUMNS.items():
             if column_name not in existing_cols:
-                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
+                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {column_name} {column_type}")
                 existing_cols.add(column_name)
         
         # Add missing columns
-        for key in metadata.keys():
+        for key in (metadata or {}).keys():
             safe_key = safe_metadata_key(key)
             if safe_key and safe_key not in existing_cols:
-                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {safe_key} TEXT")
+                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {safe_key} TEXT")
                 existing_cols.add(safe_key)
     conn.commit()
     with schema_cache_lock:
-        schema_cache.pop(table_name, None)
+        prior = schema_cache.get(table_name)
+        prior_cols = prior[0] if prior else set()
+        lexical_ready = prior[1] if prior else False
+        schema_cache[table_name] = (set(prior_cols) | set(existing_cols), lexical_ready)
 
 def sanitize(val):
     if val is None: return None
@@ -1008,105 +1030,114 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
             _ensure_table(conn, data.category, metadata)
             table_name = table_for(data.category)
 
-            if data.category == "emails":
-                account, folder, uid = email_identity(metadata)
-                message_id = email_message_id(metadata)
-                uidvalidity = str(metadata["uidvalidity"]) if metadata.get("uidvalidity") is not None else None
-                if account and message_id:
+            for attempt in range(2):
+                try:
+                    if data.category == "emails":
+                        account, folder, uid = email_identity(metadata)
+                        message_id = email_message_id(metadata)
+                        uidvalidity = str(metadata["uidvalidity"]) if metadata.get("uidvalidity") is not None else None
+                        if account and message_id:
+                            with conn.cursor() as cur:
+                                cur.execute(
+                                    f"""
+                                    SELECT id
+                                    FROM {table_name}
+                                    WHERE account = %s AND message_id = %s
+                                    ORDER BY id DESC
+                                    LIMIT 1
+                                    """,
+                                    (account, message_id),
+                                )
+                                existing = cur.fetchone()
+                                if existing:
+                                    conn.commit()
+                                    return {
+                                        "success": True,
+                                        "memory": {
+                                            "id": existing["id"],
+                                            "document": data.content,
+                                            "metadata": metadata,
+                                            "deduplicated": True,
+                                        },
+                                    }
+                        if account and folder and uid:
+                            with conn.cursor() as cur:
+                                identity_sql = "account = %s AND folder = %s AND uid = %s"
+                                identity_values = [account, folder, uid]
+                                if uidvalidity:
+                                    identity_sql += " AND uidvalidity = %s"
+                                    identity_values.append(uidvalidity)
+                                elif "uidvalidity" in existing_columns(cur, table_name):
+                                    # Epoch-less clients must not match rows in a known epoch.
+                                    identity_sql += " AND uidvalidity IS NULL"
+                                cur.execute(
+                                    f"SELECT id FROM {table_name} WHERE {identity_sql} ORDER BY id DESC LIMIT 1",
+                                    tuple(identity_values),
+                                )
+                                existing = cur.fetchone()
+                                if existing:
+                                    conn.commit()
+                                    return {
+                                        "success": True,
+                                        "memory": {
+                                            "id": existing["id"],
+                                            "document": data.content,
+                                            "metadata": metadata,
+                                            "deduplicated": True,
+                                        },
+                                    }
+
+                    cols = [
+                        "document",
+                        "embedding",
+                        "embedding_source_text",
+                        "created_at",
+                        "updated_at",
+                        "embedding_status",
+                        "embedding_queued_at",
+                        "embedding_started_at",
+                        "embedding_finished_at",
+                        "embedding_available_at",
+                        "embedding_attempts",
+                        "embedding_error",
+                    ]
+                    vals = [
+                        clean_content,
+                        None,
+                        embedding_source_override,
+                        now_str,
+                        now_str,
+                        "pending",
+                        now_str,
+                        None,
+                        None,
+                        now_str,
+                        0,
+                        None,
+                    ]
+
+                    for k, v in metadata.items():
+                        safe_key = safe_metadata_key(k)
+                        if safe_key:
+                            cols.append(safe_key)
+                            vals.append(sanitize(str(v)))
+
+                    placeholders = ", ".join(["%s"] * len(vals))
+                    col_str = ", ".join(cols)
+
                     with conn.cursor() as cur:
                         cur.execute(
-                            f"""
-                            SELECT id
-                            FROM {table_name}
-                            WHERE account = %s AND message_id = %s
-                            ORDER BY id DESC
-                            LIMIT 1
-                            """,
-                            (account, message_id),
+                            f"INSERT INTO {table_name} ({col_str}) VALUES ({placeholders}) RETURNING id",
+                            vals
                         )
-                        existing = cur.fetchone()
-                        if existing:
-                            conn.commit()
-                            return {
-                                "success": True,
-                                "memory": {
-                                    "id": existing["id"],
-                                    "document": data.content,
-                                    "metadata": metadata,
-                                    "deduplicated": True,
-                                },
-                            }
-                if account and folder and uid:
-                    with conn.cursor() as cur:
-                        identity_sql = "account = %s AND folder = %s AND uid = %s"
-                        identity_values = [account, folder, uid]
-                        if uidvalidity:
-                            identity_sql += " AND uidvalidity = %s"
-                            identity_values.append(uidvalidity)
-                        elif "uidvalidity" in existing_columns(cur, table_name):
-                            # Epoch-less clients must not match rows in a known epoch.
-                            identity_sql += " AND uidvalidity IS NULL"
-                        cur.execute(
-                            f"SELECT id FROM {table_name} WHERE {identity_sql} ORDER BY id DESC LIMIT 1",
-                            tuple(identity_values),
-                        )
-                        existing = cur.fetchone()
-                        if existing:
-                            conn.commit()
-                            return {
-                                "success": True,
-                                "memory": {
-                                    "id": existing["id"],
-                                    "document": data.content,
-                                    "metadata": metadata,
-                                    "deduplicated": True,
-                                },
-                            }
-            
-            cols = [
-                "document",
-                "embedding",
-                "embedding_source_text",
-                "created_at",
-                "updated_at",
-                "embedding_status",
-                "embedding_queued_at",
-                "embedding_started_at",
-                "embedding_finished_at",
-                "embedding_available_at",
-                "embedding_attempts",
-                "embedding_error",
-            ]
-            vals = [
-                clean_content,
-                None,
-                embedding_source_override,
-                now_str,
-                now_str,
-                "pending",
-                now_str,
-                None,
-                None,
-                now_str,
-                0,
-                None,
-            ]
-            
-            for k, v in metadata.items():
-                safe_key = safe_metadata_key(k)
-                if safe_key:
-                    cols.append(safe_key)
-                    vals.append(sanitize(str(v)))
-                
-            placeholders = ", ".join(["%s"] * len(vals))
-            col_str = ", ".join(cols)
-            
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"INSERT INTO {table_name} ({col_str}) VALUES ({placeholders}) RETURNING id",
-                    vals
-                )
-                mem_id = cur.fetchone()['id']
+                        mem_id = cur.fetchone()['id']
+                    break
+                except (psycopg2.errors.UndefinedTable, psycopg2.errors.UndefinedColumn):
+                    if attempt == 1:
+                        raise
+                    conn.rollback()
+                    _invalidate_schema_cache(table_name)
+                    _ensure_table(conn, data.category, metadata)
             conn.commit()
         invalidate_search_cache()
         return {"success": True, "memory": {"id": mem_id, "document": data.content, "metadata": metadata}}
@@ -1561,10 +1592,19 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
             set_vals.append(data.id)
             set_sql = ", ".join(set_clauses)
             
-            with conn.cursor() as cur:
-                cur.execute(f"UPDATE {table_name} SET {set_sql} WHERE id = %s", set_vals)
-                if cur.rowcount == 0:
-                    raise HTTPException(status_code=404, detail="Memory not found")
+            for attempt in range(2):
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(f"UPDATE {table_name} SET {set_sql} WHERE id = %s", set_vals)
+                        if cur.rowcount == 0:
+                            raise HTTPException(status_code=404, detail="Memory not found")
+                    break
+                except (psycopg2.errors.UndefinedTable, psycopg2.errors.UndefinedColumn):
+                    if attempt == 1:
+                        raise
+                    conn.rollback()
+                    _invalidate_schema_cache(table_name)
+                    _ensure_table(conn, data.category, metadata)
             conn.commit()
         invalidate_search_cache()
         return {"success": True, "embedding_queued": needs_embedding_refresh}
