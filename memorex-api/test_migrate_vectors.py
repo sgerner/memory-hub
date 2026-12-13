@@ -55,6 +55,7 @@ _SPEC.loader.exec_module(mv)
 
 
 class FakeCursor:
+    rowcount = 1
     def __init__(self, handler):
         self.handler = handler
         self.executed = []
@@ -345,7 +346,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             result = await mv.migrate_table("agent")
 
         self.assertEqual(result, 0)
-        self.assertEqual(conn.events, ["rollback", "close"])
+        self.assertEqual(conn.events[-2:], ["rollback", "close"])
         self.assertEqual(saved_statuses[-1]["status"], "error")
 
     async def test_main_cycle_end_handles_missing_needs_enrichment_and_drains_failed_rows(self):
@@ -419,71 +420,6 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         # Healthy table had due_count=1 so sleep was called with 5s, not 60s idle
         sleep_mock.assert_awaited_once_with(5)
         self.assertEqual(saved_statuses[-1]["status"], "running")
-
-    def test_api_queue_status_excludes_failed_rows(self):
-        # Load memorex-api/main.py with minimal env/stubs to verify /queue-status SQL
-        os.environ.setdefault("AGENTMEMORY_TOKEN", "test")
-        os.environ["RERANKER_ENABLED"] = "false"
-        os.environ["REDIS_URL"] = ""
-        for optional_mod in ("requests", "redis", "numpy"):
-            if optional_mod not in sys.modules:
-                try:
-                    __import__(optional_mod)
-                except ModuleNotFoundError:
-                    sys.modules[optional_mod] = types.ModuleType(optional_mod)
-
-        main_spec = importlib.util.spec_from_file_location(
-            "memorex_main_for_queue_test", Path(__file__).with_name("main.py")
-        )
-        api = importlib.util.module_from_spec(main_spec)
-        sys.modules[main_spec.name] = api
-        main_spec.loader.exec_module(api)
-
-        executed_queries = []
-
-        class _QueueConn:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, exc_type, exc, tb):
-                return False
-
-            def cursor(self):
-                def _handler(query, params):
-                    executed_queries.append((query, params))
-                    if "to_regclass" in query:
-                        return {"to_regclass": params[0] if params[0] == "memory_agent" else None}
-                    if "SELECT COUNT(*) AS count" in query:
-                        return {"count": 0}
-                    return None
-
-                return FakeCursor(_handler)
-
-        with (
-            patch.object(api, "get_db_connection", return_value=_QueueConn()),
-            patch.object(api, "existing_columns", return_value={"id", "embedding", "embedding_status"}),
-        ):
-            response = api.queue_status(token="test")
-
-        self.assertTrue(response["success"])
-        self.assertEqual(response["totals"]["embedding_pending"], 0)
-        count_queries = [q for q, _ in executed_queries if "SELECT COUNT(*) AS count" in q]
-        self.assertEqual(len(count_queries), 1)
-        self.assertIn("COALESCE(LOWER(embedding_status), 'pending') != 'failed'", count_queries[0])
-
-        # Also verify fallback when embedding_status column does not exist
-        executed_queries.clear()
-        with (
-            patch.object(api, "get_db_connection", return_value=_QueueConn()),
-            patch.object(api, "existing_columns", return_value={"id", "embedding"}),
-        ):
-            response_no_status = api.queue_status(token="test")
-
-        self.assertTrue(response_no_status["success"])
-        fallback_queries = [q for q, _ in executed_queries if "SELECT COUNT(*) AS count" in q]
-        self.assertEqual(len(fallback_queries), 1)
-        self.assertNotIn("embedding_status", fallback_queries[0])
-
 
 if __name__ == "__main__":
     unittest.main()

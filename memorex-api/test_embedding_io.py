@@ -68,6 +68,7 @@ class _FakeClientSession:
 
 
 class _FakeCursor:
+    rowcount = 1
     def __init__(self, conn):
         self.conn = conn
         self._last = None
@@ -469,9 +470,9 @@ class MigrateVectorsAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(main_thread_id, conn.commit_threads)
         self.assertEqual(len(conn.executed), 1)
         sql, params = conn.executed[0]
-        self.assertIn("SET embedding_status = 'retry'", sql)
-        self.assertEqual(params[0], "Failed to generate embedding.")
-        self.assertEqual(params[3], 42)
+        self.assertIn("SET embedding_status = %s", sql)
+        self.assertEqual(params[1], "Failed to generate embedding.")
+        self.assertEqual(params[4], 42)
 
     async def test_db_write_error_rolls_back_connection(self):
         mv = _load_migrate_vectors(module_name="migrate_vectors_rollback_test")
@@ -483,8 +484,7 @@ class MigrateVectorsAsyncTests(unittest.IsolatedAsyncioTestCase):
             return [0.1, 0.2]
 
         with mock.patch.object(mv, "get_embedding", side_effect=ok_embed):
-            with self.assertRaises(RuntimeError):
-                await mv.process_row(None, "memory_agent", row, conn, db_lock)
+            self.assertFalse(await mv.process_row(None, "memory_agent", row, conn, db_lock))
 
         self.assertEqual(conn.rollbacks, 1)
         self.assertEqual(conn.commits, 0)

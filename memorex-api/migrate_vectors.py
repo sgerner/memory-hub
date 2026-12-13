@@ -262,7 +262,7 @@ async def get_embedding(session, text):
         return None
 
 
-def _update_row_embedding(conn, table_name, emb_str, now_str, row_id):
+def _update_row_embedding(conn, table_name, emb_str, now_str, row_id, started, attempts):
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -274,32 +274,42 @@ def _update_row_embedding(conn, table_name, emb_str, now_str, row_id):
                     embedding_error = NULL,
                     embedding_available_at = NULL
                 WHERE id = %s
+                  AND embedding_status = 'processing'
+                  AND embedding_started_at = %s
+                  AND embedding_attempts = %s
                 """,
-                (emb_str, now_str, row_id),
+                (emb_str, now_str, row_id, started, attempts),
             )
+            updated = cur.rowcount == 1
         conn.commit()
+        return updated
     except Exception:
-        conn.rollback()
+        safe_rollback(conn)
         raise
 
 
-def _update_row_retry(conn, table_name, failure_message, retry_after, now_str, row_id):
+def _update_row_retry(conn, table_name, next_status, failure_message, retry_after, now_str, row_id, started, attempts):
     try:
         with conn.cursor() as cur:
             cur.execute(
                 f"""
                 UPDATE {table_name}
-                SET embedding_status = 'retry',
+                SET embedding_status = %s,
                     embedding_error = %s,
                     embedding_available_at = %s,
                     embedding_finished_at = %s
                 WHERE id = %s
+                  AND embedding_status = 'processing'
+                  AND embedding_started_at = %s
+                  AND embedding_attempts = %s
                 """,
-                (failure_message, retry_after, now_str, row_id),
+                (next_status, failure_message, retry_after, now_str, row_id, started, attempts),
             )
+            updated = cur.rowcount == 1
         conn.commit()
+        return updated
     except Exception:
-        conn.rollback()
+        safe_rollback(conn)
         raise
 
 
@@ -311,13 +321,7 @@ def _table_exists(conn, table_name: str) -> bool:
 
 def _get_enrichment_filter(conn, table_name: str) -> str:
     with conn.cursor() as cur:
-        cur.execute(
-            "SELECT column_name FROM information_schema.columns WHERE table_name=%s AND column_name='needs_enrichment'",
-            (table_name,),
-        )
-        if cur.fetchone():
-            return "AND COALESCE(LOWER(needs_enrichment), 'false') NOT IN ('true', '1', 'yes')"
-    return ""
+        return enrichment_filter_sql(cur, table_name)
 
 
 def _count_todo(conn, table_name: str, enrichment_filter: str) -> int:
@@ -327,13 +331,14 @@ def _count_todo(conn, table_name: str, enrichment_filter: str) -> int:
             SELECT COUNT(*) as count
             FROM {table_name}
             WHERE (
-                embedding IS NULL
+                (embedding IS NULL AND COALESCE(embedding_status, 'pending') <> 'processing')
                 OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry')
                 OR (
                     embedding_status = 'processing'
                     AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
                 )
             )
+            AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
             {enrichment_filter}
             """
         )
@@ -349,7 +354,7 @@ def _claim_batch(conn, table_name: str, enrichment_filter: str, limit: int, star
                     SELECT id, document, embedding_source_text
                     FROM {table_name}
                     WHERE (
-                        embedding IS NULL
+                        (embedding IS NULL AND COALESCE(embedding_status, 'pending') <> 'processing')
                         OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry')
                         OR (
                             embedding_status = 'processing'
@@ -373,6 +378,7 @@ def _claim_batch(conn, table_name: str, enrichment_filter: str, limit: int, star
                 RETURNING t.id,
                           claimed.document,
                           claimed.embedding_source_text,
+                          t.embedding_started_at,
                           COALESCE(t.embedding_attempts, 0) AS embedding_attempts
                 """,
                 (limit, started_at),
@@ -388,53 +394,78 @@ def _claim_batch(conn, table_name: str, enrichment_filter: str, limit: int, star
 def _check_remaining_work(conn, categories: List[str]):
     any_left = False
     due_left = False
-    with conn.cursor() as cur:
-        for category in categories:
-            table_name = f"memory_{category}"
-            cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
-            if not cur.fetchone()["to_regclass"]:
-                continue
-            cur.execute(
-                f"""
-                SELECT
-                    COUNT(*) AS total_count,
-                    COUNT(*) FILTER (
-                        WHERE CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
+    for category in categories:
+        table_name = f"memory_{category}"
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
+                if not cur.fetchone()["to_regclass"]:
+                    continue
+                enrichment_filter = enrichment_filter_sql(cur, table_name)
+                cur.execute(
+                    f"""
+                    SELECT
+                        COUNT(*) AS total_count,
+                        COUNT(*) FILTER (
+                        WHERE (
+                            COALESCE(embedding_status, 'pending') <> 'processing'
+                            AND CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
+                        )
                            OR (
                                embedding_status = 'processing'
                                AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
                            )
                     ) AS due_count
-                FROM {table_name}
-                WHERE (
-                    embedding IS NULL
-                    OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry', 'processing')
+                    FROM {table_name}
+                    WHERE (
+                        embedding IS NULL
+                        OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry', 'processing')
+                    )
+                    AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
+                    {enrichment_filter}
+                    """
                 )
-                AND COALESCE(LOWER(needs_enrichment), 'false') NOT IN ('true', '1', 'yes')
-                """
-            )
-            counts = cur.fetchone()
-            if counts["total_count"] > 0:
-                any_left = True
-            if counts["due_count"] > 0:
-                due_left = True
+                counts = cur.fetchone()
+                if counts["total_count"] > 0:
+                    any_left = True
+                if counts["due_count"] > 0:
+                    due_left = True
+        except Exception as exc:
+            print(f"Error checking remaining rows in {table_name}: {exc}")
+            safe_rollback(conn)
     return any_left, due_left
 
 
 async def process_row(session, table_name, row, conn, db_lock):
-    embedding_text = row.get("embedding_source_text") or row["document"]
-    emb = await get_embedding(session, embedding_text)
+    embedding_text = row.get("embedding_source_text") or row.get("document")
+    is_empty_text = embedding_text is None or not split_embedding_text(embedding_text)
+    emb = None if is_empty_text else await get_embedding(session, embedding_text)
     now_str = str(time.time())
-    if emb:
-        emb_str = f"[{','.join(map(str, emb))}]"
-        async with db_lock:
-            await asyncio.to_thread(_update_row_embedding, conn, table_name, emb_str, now_str, row["id"])
-        return True
+    lease = (row["id"], row.get("embedding_started_at"), row.get("embedding_attempts"))
+    try:
+        if emb:
+            emb_str = f"[{','.join(map(str, emb))}]"
+            async with db_lock:
+                return await asyncio.to_thread(_update_row_embedding, conn, table_name, emb_str, now_str, *lease)
 
-    failure_message = "Failed to generate embedding."
-    retry_after = str(time.time() + min(3600, max(60, 30 * max(1, int(row.get("embedding_attempts") or 1)))))
-    async with db_lock:
-        await asyncio.to_thread(_update_row_retry, conn, table_name, failure_message, retry_after, now_str, row["id"])
+        attempts = int(row.get("embedding_attempts") or 0)
+        if is_empty_text:
+            next_status = "failed"
+            failure_message = "Empty text; cannot generate embedding."
+            retry_after = None
+        elif attempts >= EMBEDDING_MAX_ATTEMPTS:
+            next_status = "failed"
+            failure_message = f"Failed to generate embedding after {attempts} attempts."
+            retry_after = None
+        else:
+            next_status = "retry"
+            failure_message = "Failed to generate embedding."
+            retry_after = str(time.time() + min(3600, max(60, 30 * max(1, attempts))))
+
+        async with db_lock:
+            await asyncio.to_thread(_update_row_retry, conn, table_name, next_status, failure_message, retry_after, now_str, *lease)
+    except Exception as exc:
+        print(f"DB error updating row {row.get('id')} in {table_name}: {exc}")
     return False
 
 
@@ -606,6 +637,7 @@ async def migrate_table(category):
             return success_count
 
     except Exception as exc:
+        await asyncio.to_thread(safe_rollback, conn)
         print(f"Error in table {table_name}: {exc}")
         await save_status_async(
             {

@@ -126,7 +126,7 @@ class _SQLiteCompatConnection:
     """Thin psycopg2-like wrapper around an isolated in-memory SQLite database."""
 
     def __init__(self, now_fn):
-        self._conn = sqlite3.connect(":memory:")
+        self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.create_function("now_epoch", 0, now_fn)
         self._init_schema()
