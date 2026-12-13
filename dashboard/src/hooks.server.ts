@@ -19,9 +19,15 @@ function applySecurityHeaders(response: Response, noStore: boolean): Response {
 export const handle: Handle = async ({ event, resolve }) => {
 	const pathname = event.url.pathname;
 	const reader = (event.route.id?.startsWith('/memories/') ?? false) || pathname.startsWith('/memories/');
-	// /mail (including its __data.json payloads) is never proxy-trusted:
-	// it requires a configured dashboard password on every request.
-	const mail = event.route.id === '/mail' || pathname === '/mail' || pathname.startsWith('/mail/');
+	// /mail and /personal (including their __data.json payloads) are never proxy-trusted:
+	// they require a configured dashboard password on every request.
+	const protectedRoute =
+		event.route.id === '/personal' ||
+		pathname === '/personal' ||
+		pathname.startsWith('/personal/') ||
+		event.route.id === '/mail' ||
+		pathname === '/mail' ||
+		pathname.startsWith('/mail/');
 	const settings = event.route.id === '/settings' || pathname === '/settings' || pathname.startsWith('/settings/');
 	const access = event.route.id === '/access' || pathname === '/access' || pathname.startsWith('/access/');
 	const password = env.MEMORY_DASHBOARD_PASSWORD;
@@ -36,9 +42,9 @@ export const handle: Handle = async ({ event, resolve }) => {
 				true
 			);
 		}
-	} else if (mail) {
+	} else if (protectedRoute) {
 		return applySecurityHeaders(
-			new Response('Mail requires dashboard authentication to be configured.', { status: 403 }),
+			new Response('This page requires dashboard authentication to be configured.', { status: 403 }),
 			true
 		);
 	} else if (reader && env.MEMORY_READER_TRUST_PROXY !== 'true') {
@@ -48,5 +54,5 @@ export const handle: Handle = async ({ event, resolve }) => {
 		);
 	}
 	const response = await resolve(event);
-	return applySecurityHeaders(response, reader || mail || settings || access);
+	return applySecurityHeaders(response, reader || protectedRoute || settings || access);
 };

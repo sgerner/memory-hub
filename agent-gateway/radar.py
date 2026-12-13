@@ -1,0 +1,550 @@
+"""Shared evidence radar for candidate commitments and recurring research.
+
+Only extracted sentences and source pointers are stored. Extracted items
+always require review; scanning never silently creates trusted commitments.
+"""
+
+import hashlib
+import re
+import sqlite3
+import time
+import uuid
+from contextlib import closing
+from datetime import datetime, timezone
+
+
+MAX_SCAN_ITEMS = 100
+MAX_TEXT = 50_000
+MAX_LIMIT = 100
+_BAD_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SPLIT_SENTENCES = re.compile(r"(?<=[.!?])\s+|\n+")
+_COMMITMENT = re.compile(
+    r"\b(?:i|we)(?:(?:\s+(?:will|shall|need to|should|am going to|are going to))|"
+    r"(?:['’]ll)|(?:['’](?:m|re)\s+going to))\s+"
+    r"(?:send|share|write|draft|prepare|review|check|contact|schedule|deliver|"
+    r"build|create|finish|complete|update|investigate|research|fix|provide|"
+    r"confirm|make|handle|take|look|follow)\b",
+    re.I,
+)
+_FOLLOWUP = re.compile(
+    r"\b(?:follow[ -]?up|circle back|check back|touch base|revisit|remind me to)\b",
+    re.I,
+)
+_ACTION_LABEL = re.compile(r"^\s*(?:todo|to-do|action item)\s*:\s*\S", re.I)
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS radar_items (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    dedup_key TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'needs_review',
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    reviewed_by TEXT,
+    reviewed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS radar_items_status ON radar_items(status, created_at);
+CREATE TABLE IF NOT EXISTS radar_evidence (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id TEXT NOT NULL REFERENCES radar_items(id) ON DELETE CASCADE,
+    category TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_title TEXT NOT NULL,
+    url TEXT,
+    excerpt TEXT NOT NULL,
+    subscription_id TEXT,
+    UNIQUE(item_id, category, source_id, excerpt)
+);
+CREATE INDEX IF NOT EXISTS radar_evidence_source ON radar_evidence(category, source_id);
+CREATE TABLE IF NOT EXISTS radar_subscriptions (
+    id TEXT PRIMARY KEY,
+    query TEXT NOT NULL,
+    query_key TEXT NOT NULL UNIQUE,
+    interval_days INTEGER NOT NULL,
+    next_due INTEGER NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_researched INTEGER
+);
+CREATE TABLE IF NOT EXISTS radar_monitor_results (
+    subscription_id TEXT NOT NULL REFERENCES radar_subscriptions(id) ON DELETE CASCADE,
+    category TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_title TEXT NOT NULL,
+    url TEXT,
+    excerpt TEXT NOT NULL,
+    scanned_at INTEGER NOT NULL,
+    PRIMARY KEY(subscription_id, category, source_id)
+);
+"""
+
+
+def _fail(message="invalid radar arguments"):
+    raise ValueError(message)
+
+
+def _text(value, field, maximum, *, required=True):
+    if not isinstance(value, str):
+        _fail(f"{field} must be a string")
+    value = value.strip()
+    if required and not value:
+        _fail(f"{field} must not be empty")
+    if len(value) > maximum or _BAD_CONTROL.search(value):
+        _fail(f"invalid {field}")
+    return value
+
+
+def _now(args):
+    value = args.get("now")
+    if value is None:
+        return int(time.time())
+    if type(value) is int:
+        return value
+    if not isinstance(value, str):
+        _fail("now must be an ISO timestamp or integer timestamp")
+    candidate = value.strip()
+    if candidate.endswith("Z"):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        _fail("now must be an ISO timestamp or integer timestamp")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp())
+
+
+def _iso(timestamp):
+    return (
+        datetime.fromtimestamp(timestamp, timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _limit(args, default=50):
+    value = args.get("limit", default)
+    if type(value) is not int or not 1 <= value <= MAX_LIMIT:
+        _fail("limit must be an integer from 1 to 100")
+    return value
+
+
+def _key(kind, title):
+    normalized = " ".join(re.findall(r"[\w']+", title.casefold()))
+    return hashlib.sha256((kind + "\0" + normalized).encode("utf-8")).hexdigest()
+
+
+def _extract(text):
+    candidates = []
+    for raw in _SPLIT_SENTENCES.split(text):
+        sentence = " ".join(raw.split()).strip(" \t-*•")
+        if not sentence:
+            continue
+        if len(sentence) > 1000:
+            sentence = sentence[:1000].rstrip()
+        if _ACTION_LABEL.match(raw):
+            kind = "commitment"
+            sentence = re.sub(
+                r"^(?:todo|to-do|action item)\s*:\s*", "", sentence, flags=re.I
+            )
+        elif _FOLLOWUP.search(sentence):
+            kind = "follow_up"
+        elif _COMMITMENT.search(sentence):
+            kind = "commitment"
+        else:
+            continue
+        candidates.append((kind, sentence))
+    return candidates
+
+
+def _source(item):
+    if not isinstance(item, dict):
+        _fail("each scan item must be an object")
+    category = _text(item.get("category"), "category", 64)
+    raw_id = item.get("id")
+    if type(raw_id) not in (str, int) or (
+        isinstance(raw_id, str) and not raw_id.strip()
+    ):
+        _fail("source id must be a non-empty string or integer")
+    source_id = _text(str(raw_id), "source id", 128)
+    title = _text(item.get("title"), "source title", 500)
+    text = _text(item.get("text"), "text", MAX_TEXT, required=False)
+    url = item.get("url")
+    if url is not None:
+        url = _text(url, "url", 2000)
+    return category, source_id, title, text, url
+
+
+def _evidence(db, item_id):
+    rows = db.execute(
+        """SELECT category,source_id,source_title,url,excerpt
+           FROM radar_evidence WHERE item_id=? ORDER BY id""",
+        (item_id,),
+    ).fetchall()
+    return [
+        {
+            "category": row[0],
+            "id": row[1],
+            "title": row[2],
+            "url": row[3],
+            "excerpt": row[4],
+        }
+        for row in rows
+    ]
+
+
+def _item(db, row):
+    return {
+        "id": row[0],
+        "kind": row[1],
+        "title": row[2],
+        "status": row[3],
+        "created_at": _iso(row[4]),
+        "evidence": _evidence(db, row[0]),
+    }
+
+
+def _pending(db, limit):
+    rows = db.execute(
+        """SELECT id,kind,title,status,created_at FROM radar_items
+           WHERE status='needs_review' ORDER BY created_at DESC,id LIMIT ?""",
+        (limit,),
+    ).fetchall()
+    return [_item(db, row) for row in rows]
+
+
+def _due(db, now, limit):
+    rows = db.execute(
+        """SELECT id,query,interval_days,next_due FROM radar_subscriptions
+           WHERE next_due<=? ORDER BY next_due,id LIMIT ?""",
+        (now, limit),
+    ).fetchall()
+    return [
+        {"id": row[0], "query": row[1], "interval_days": row[2], "due_at": _iso(row[3])}
+        for row in rows
+    ]
+
+
+def _monitor_results(db, subscription_id, limit=10):
+    rows = db.execute(
+        """SELECT category,source_id,source_title,url,excerpt,scanned_at
+           FROM radar_monitor_results WHERE subscription_id=?
+           ORDER BY scanned_at DESC,category,source_id LIMIT ?""",
+        (subscription_id, limit),
+    ).fetchall()
+    return [
+        {
+            "category": row[0],
+            "id": row[1],
+            "title": row[2],
+            "url": row[3],
+            "excerpt": row[4],
+            "scanned_at": _iso(row[5]),
+        }
+        for row in rows
+    ]
+
+
+def run(path, actor, action, args, on_accept=None):
+    """Run a radar action against the shared pilot database.
+
+    Actor is audit attribution; records are shared by all actors on this path.
+    """
+    actions = {
+        "scan",
+        "inbox",
+        "review",
+        "rules",
+        "subscribe",
+        "subscriptions",
+        "unsubscribe",
+        "research",
+        "digest",
+        "forget",
+    }
+    if (
+        not isinstance(actor, str)
+        or not actor.strip()
+        or not isinstance(args, dict)
+        or (on_accept is not None and not callable(on_accept))
+    ):
+        _fail()
+    if not isinstance(action, str) or action not in actions:
+        _fail("unknown radar action")
+
+    with closing(sqlite3.connect(path, timeout=15)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript(_SCHEMA)
+        db.execute("BEGIN IMMEDIATE")
+        now = _now(args)
+
+        if action == "scan":
+            sources = args.get("items")
+            if not isinstance(sources, list) or len(sources) > MAX_SCAN_ITEMS:
+                _fail("items must be a list of at most 100 sources")
+            subscription_id = args.get("subscription_id")
+            subscription = None
+            if subscription_id is not None:
+                subscription_id = _text(subscription_id, "subscription_id", 64)
+                subscription = db.execute(
+                    "SELECT id,interval_days,next_due FROM radar_subscriptions WHERE id=?",
+                    (subscription_id,),
+                ).fetchone()
+                if not subscription:
+                    _fail("unknown subscription_id")
+            extracted = added = evidence_added = 0
+            for raw in sources:
+                category, source_id, source_title, text, url = _source(raw)
+                if subscription:
+                    db.execute(
+                        """INSERT INTO radar_monitor_results
+                           (subscription_id,category,source_id,source_title,url,excerpt,scanned_at)
+                           VALUES(?,?,?,?,?,?,?)
+                           ON CONFLICT(subscription_id,category,source_id) DO UPDATE SET
+                           source_title=excluded.source_title,url=excluded.url,
+                           excerpt=excluded.excerpt,scanned_at=excluded.scanned_at""",
+                        (
+                            subscription_id,
+                            category,
+                            source_id,
+                            source_title,
+                            url,
+                            text[:1000],
+                            now,
+                        ),
+                    )
+                for kind, sentence in _extract(text):
+                    extracted += 1
+                    key = _key(kind, sentence)
+                    row = db.execute(
+                        "SELECT id FROM radar_items WHERE dedup_key=?", (key,)
+                    ).fetchone()
+                    if row:
+                        item_id = row[0]
+                    else:
+                        item_id = uuid.uuid4().hex
+                        db.execute(
+                            """INSERT INTO radar_items
+                               (id,kind,title,dedup_key,status,created_by,created_at)
+                               VALUES(?,?,?,?,'needs_review',?,?)""",
+                            (item_id, kind, sentence, key, actor, now),
+                        )
+                        added += 1
+                    if db.execute(
+                        """INSERT OR IGNORE INTO radar_evidence
+                           (item_id,category,source_id,source_title,url,excerpt,subscription_id)
+                           VALUES(?,?,?,?,?,?,?)""",
+                        (
+                            item_id,
+                            category,
+                            source_id,
+                            source_title,
+                            url,
+                            sentence,
+                            subscription_id,
+                        ),
+                    ).rowcount:
+                        evidence_added += 1
+            if subscription and subscription[2] <= now:
+                seconds = subscription[1] * 86400
+                next_due = (
+                    subscription[2] + ((now - subscription[2]) // seconds + 1) * seconds
+                )
+                db.execute(
+                    "UPDATE radar_subscriptions SET next_due=?,last_researched=? WHERE id=?",
+                    (next_due, now, subscription_id),
+                )
+            return {
+                "scanned": len(sources),
+                "extracted": extracted,
+                "added": added,
+                "duplicates": extracted - added,
+                "evidence_added": evidence_added,
+                "subscription_id": subscription_id,
+            }
+
+        if action == "inbox":
+            items = _pending(db, _limit(args))
+            total = db.execute(
+                "SELECT count(*) FROM radar_items WHERE status='needs_review'"
+            ).fetchone()[0]
+            return {
+                "items": items,
+                "total": total,
+                "review_required": bool(total),
+                "review_action": {
+                    "action": "review",
+                    "decisions": ["accept", "dismiss"],
+                },
+            }
+
+        if action == "review":
+            item_id = _text(args.get("id"), "id", 64)
+            decision = args.get("decision")
+            if decision not in ("accept", "dismiss"):
+                _fail("decision must be accept or dismiss")
+            status = "accepted" if decision == "accept" else "dismissed"
+            row = db.execute(
+                """SELECT id,kind,title,status,created_at FROM radar_items
+                   WHERE id=? AND status='needs_review'""",
+                (item_id,),
+            ).fetchone()
+            if not row:
+                _fail("unknown or already reviewed item")
+            candidate = _item(db, row)
+            accept_result = None
+            if decision == "accept" and on_accept is not None:
+                candidate["status"] = status
+                accept_result = on_accept(candidate)
+            changed = db.execute(
+                """UPDATE radar_items SET status=?,reviewed_by=?,reviewed_at=?
+                   WHERE id=? AND status='needs_review'""",
+                (status, actor, now, item_id),
+            ).rowcount
+            if not changed:
+                _fail("unknown or already reviewed item")
+            row = db.execute(
+                "SELECT id,kind,title,status,created_at FROM radar_items WHERE id=?",
+                (item_id,),
+            ).fetchone()
+            result = {
+                "item": _item(db, row),
+                "reviewed_by": actor,
+                "reviewed_at": _iso(now),
+            }
+            if decision == "accept" and on_accept is not None:
+                result["accept_result"] = accept_result
+            return result
+
+        if action == "rules":
+            return {
+                "review_required": True,
+                "rules": [
+                    {
+                        "kind": "commitment",
+                        "matches": "I/we will, shall, need to, or should do a recognized action; or TODO/action item labels.",
+                    },
+                    {
+                        "kind": "follow_up",
+                        "matches": "follow up, circle back, check back, touch base, revisit, or remind me to.",
+                    },
+                ],
+            }
+
+        if action == "subscribe":
+            query = _text(args.get("query"), "query", 500)
+            interval = args.get("interval_days", 7)
+            if type(interval) is not int or not 1 <= interval <= 365:
+                _fail("interval_days must be an integer from 1 to 365")
+            query_key = " ".join(query.casefold().split())
+            existing = db.execute(
+                "SELECT id,query,interval_days,next_due FROM radar_subscriptions WHERE query_key=?",
+                (query_key,),
+            ).fetchone()
+            if existing:
+                return {
+                    "id": existing[0],
+                    "query": existing[1],
+                    "interval_days": existing[2],
+                    "next_due": _iso(existing[3]),
+                    "created": False,
+                }
+            sub_id = uuid.uuid4().hex
+            db.execute(
+                """INSERT INTO radar_subscriptions
+                   (id,query,query_key,interval_days,next_due,created_by,created_at)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (sub_id, query, query_key, interval, now, actor, now),
+            )
+            return {
+                "id": sub_id,
+                "query": query,
+                "interval_days": interval,
+                "next_due": _iso(now),
+                "created": True,
+            }
+
+        if action == "subscriptions":
+            rows = db.execute(
+                """SELECT id,query,interval_days,next_due,last_researched
+                   FROM radar_subscriptions ORDER BY query_key"""
+            ).fetchall()
+            return {
+                "subscriptions": [
+                    {
+                        "id": row[0],
+                        "query": row[1],
+                        "interval_days": row[2],
+                        "next_due": _iso(row[3]),
+                        "last_researched": _iso(row[4]) if row[4] is not None else None,
+                        "results": _monitor_results(db, row[0]),
+                    }
+                    for row in rows
+                ]
+            }
+
+        if action == "unsubscribe":
+            sub_id = _text(args.get("id"), "id", 64)
+            if not db.execute(
+                "DELETE FROM radar_subscriptions WHERE id=?", (sub_id,)
+            ).rowcount:
+                _fail("unknown subscription")
+            return {"unsubscribed": True, "id": sub_id}
+
+        if action == "research":
+            return {"due": _due(db, now, _limit(args))}
+
+        if action == "digest":
+            limit = _limit(args)
+            items = _pending(db, limit)
+            due = _due(db, now, limit)
+            return {
+                "generated_at": _iso(now),
+                "items": items,
+                "due": due,
+                "counts": {
+                    "review": db.execute(
+                        "SELECT count(*) FROM radar_items WHERE status='needs_review'"
+                    ).fetchone()[0],
+                    "research": db.execute(
+                        "SELECT count(*) FROM radar_subscriptions WHERE next_due<=?",
+                        (now,),
+                    ).fetchone()[0],
+                },
+            }
+
+        if action == "forget":
+            category = _text(args.get("category"), "category", 64)
+            raw_id = args.get("id")
+            if type(raw_id) not in (str, int):
+                _fail("id must be a string or integer")
+            source_id = _text(str(raw_id), "id", 128)
+            ids = [
+                row[0]
+                for row in db.execute(
+                    "SELECT DISTINCT item_id FROM radar_evidence WHERE category=? AND source_id=?",
+                    (category, source_id),
+                )
+            ]
+            evidence_count = db.execute(
+                "DELETE FROM radar_evidence WHERE category=? AND source_id=?",
+                (category, source_id),
+            ).rowcount
+            result_count = db.execute(
+                "DELETE FROM radar_monitor_results WHERE category=? AND source_id=?",
+                (category, source_id),
+            ).rowcount
+            removed = 0
+            for item_id in ids:
+                if db.execute(
+                    "DELETE FROM radar_items WHERE id=? AND NOT EXISTS "
+                    "(SELECT 1 FROM radar_evidence WHERE item_id=?)",
+                    (item_id, item_id),
+                ).rowcount:
+                    removed += 1
+            return {
+                "forgotten_evidence": evidence_count,
+                "forgotten_results": result_count,
+                "forgotten_items": removed,
+            }

@@ -233,7 +233,8 @@ test('dashboard HTML routes enforce framing and CSP headers while preserving dow
 			'/access',
 			'/memories/agent/mem-1',
 			'/memories/emails/e1',
-			'/mail'
+			'/mail',
+			'/personal'
 		];
 		for (const route of htmlRoutes) {
 			const res = await fetch(`${baseUrl}${route}`, { headers: { authorization: authHeader } });
@@ -251,6 +252,8 @@ test('dashboard HTML routes enforce framing and CSP headers while preserving dow
 			'/access/__data.json',
 			'/mail',
 			'/mail/__data.json',
+			'/personal',
+			'/personal/__data.json',
 			'/memories/agent/mem-1'
 		]) {
 			const res = await fetch(`${baseUrl}${route}`, { headers: { authorization: authHeader } });
@@ -309,7 +312,7 @@ test('early 403 responses for unconfigured auth include baseline security header
 
 	try {
 		await waitForServer(baseUrl, proc);
-		for (const route of ['/mail', '/memories/agent/mem-1']) {
+		for (const route of ['/mail', '/personal', '/memories/agent/mem-1']) {
 			const res = await fetch(`${baseUrl}${route}`);
 			assert.equal(res.status, 403, `${route} should be 403; stderr=${stderr()}`);
 			assertBaseSecurityHeaders(res, `${route} (403)`);
