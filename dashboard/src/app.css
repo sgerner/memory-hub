@@ -12,6 +12,8 @@
 
 	--border:     rgba(255,255,255,0.08);
 	--border-dim: rgba(255,255,255,0.04);
+	--border-control:       rgba(255, 255, 255, 0.42);
+	--border-control-hover: rgba(255, 255, 255, 0.58);
 	--scan-line:  rgba(255,255,255,0.015);
 
 	--text-muted: #9ca3af;
@@ -330,22 +332,22 @@ body::after {
 	letter-spacing: 0.1em;
 	text-transform: uppercase;
 	padding: 0.25rem 0.65rem;
-	border: 1px solid var(--border);
+	border: 1px solid var(--border-control);
 	background: transparent;
 	color: var(--color-surface-400);
 	cursor: pointer;
 	transition: all 0.15s;
 	border-radius: 0;
 }
-.ghost-btn:hover { border-color: rgba(255,255,255,0.2); color: var(--color-surface-100); background: rgba(255,255,255,0.04); }
+.ghost-btn:hover { border-color: var(--border-control-hover); color: var(--color-surface-100); background: rgba(255,255,255,0.04); }
 .ghost-btn:focus-visible {
 	outline: 2px solid var(--color-primary-300);
 	outline-offset: 2px;
-	border-color: rgba(255,255,255,0.2);
+	border-color: var(--border-control-hover);
 	color: var(--color-surface-100);
 }
-.ghost-btn.danger:hover { border-color: color-mix(in srgb, var(--color-error-400) 50%, transparent); color: var(--color-error-400); }
-.ghost-btn.warn:hover   { border-color: color-mix(in srgb, var(--color-warning-400) 50%, transparent); color: var(--color-warning-400); }
+.ghost-btn.danger:hover { border-color: color-mix(in srgb, var(--color-error-400) 75%, transparent); color: var(--color-error-400); }
+.ghost-btn.warn:hover   { border-color: color-mix(in srgb, var(--color-warning-400) 75%, transparent); color: var(--color-warning-400); }
 .ghost-btn.restore      { border-color: color-mix(in srgb, var(--color-secondary-400) 55%, transparent); color: var(--color-secondary-400); }
 .ghost-btn.restore:hover { border-color: var(--color-secondary-400); color: var(--color-secondary-300); background: color-mix(in srgb, var(--color-secondary-500) 10%, transparent); }
 
@@ -405,7 +407,7 @@ body::after {
 	font-family: var(--font-mono);
 	font-size: 0.85rem;
 	background: rgba(255,255,255,0.03);
-	border: 1px solid var(--border);
+	border: 1px solid var(--border-control);
 	color: var(--color-surface-100);
 	padding: 0.5rem 0.75rem;
 	border-radius: 0;
