@@ -523,3 +523,5 @@ installation. Check the working directory and project name before installing els
 DOCS_REQUIRED_MOUNTS accepts colon-separated mount paths inside the docs container.
 Missing required mounts defer scanning. If over 20 tracked files and over 10 percent
 of the index disappear together, the worker suspends deletion for that scan.
+
+For scoped personal agents, shared work, file actions and MCP setup see [Personal agent service](docs/personal.md).
