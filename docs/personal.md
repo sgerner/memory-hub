@@ -148,3 +148,23 @@ manual on the second host. The optional systemd user timer assumes a checkout
 at ~/code/memory-hub and unattended SSH access. Copy deploy/systemd/personal-backup@.*
 to ~/.config/systemd/user, reload and enable the timer with an escaped SSH host
 as instance. Check journal output for recent restore dates.
+
+## Personal pilot
+
+Open /personal on the dashboard for Today, Inbox, Ask, People, Projects,
+Library, Timeline, Opportunities, Research, Agents, Approvals and History.
+Ask returns source excerpts. Use Open source for the original. Review
+follow-ups before accepting them as tracked work. Research monitors query
+the indexed corpus. Agent activity covers the personal bridge only.
+
+- [Source history and aliases](atlas.md) and [dated facts](chronicle.md)
+- [Suggestions and recurring research](radar.md)
+- [Calendar and address book exports](sync.md)
+- [Delivery jobs and pilot setup](events.md) and [email repairs](header-repair.md)
+- [MCP setup and doctor](connect.md) and [optional OAuth](oauth-bridge.md)
+- [Hermes scripts](../deploy/hermes/README.md) and [operator maintenance](maintenance.md)
+
+The pilot shares Atlas, Chronicle, Radar and work data among enabled clients.
+Agent-specific isolation for those datasets is outside this pilot. Existing
+mail controls and dashboard authentication still apply. The scheduler and
+backup jobs run separately from the application containers.
