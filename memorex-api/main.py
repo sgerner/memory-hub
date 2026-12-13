@@ -457,6 +457,7 @@ class SearchQuery(BaseModel):
     ef_search: Optional[int] = None
     filters: Optional[List[FilterCriteria]] = None
     recency_decay: Optional[float] = None
+    include_inactive: bool = True
 
 class MultiSearchQuery(BaseModel):
     query: str
@@ -466,6 +467,7 @@ class MultiSearchQuery(BaseModel):
     ef_search: Optional[int] = None
     filters: Optional[List[FilterCriteria]] = None
     recency_decay: Optional[float] = None
+    include_inactive: bool = True
 
 class MemoryUpdate(BaseModel):
     id: str
@@ -591,7 +593,12 @@ def safe_metadata_key(key: str) -> Optional[str]:
         return None
     return safe_key
 
-def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t") -> tuple[str, list[str]]:
+def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, alias: str = "t") -> Optional[str]:
+    if include_inactive or "lifecycle_status" not in existing_cols:
+        return None
+    return f"({alias}.lifecycle_status IS NULL OR {alias}.lifecycle_status = 'active')"
+
+def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t", include_inactive: bool = True) -> tuple[str, list[str]]:
     where_clauses = []
     where_vals = []
     if metadata:
@@ -625,6 +632,9 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                 elif f.op.lower() in ("in", "contains"):
                     where_clauses.append(f"{alias}.{safe_key} ILIKE %s")
                     where_vals.append(f"%{f.value}%")
+    lifecycle_clause = active_lifecycle_clause(existing_cols, include_inactive, alias=alias)
+    if lifecycle_clause:
+        where_clauses.append(lifecycle_clause)
     return ("WHERE " + " AND ".join(where_clauses), where_vals) if where_clauses else ("", [])
 
 def build_lexical_tsquery(query_text: str) -> str:
@@ -705,13 +715,13 @@ def combine_candidates(category: str, rows: list[Dict[str, Any]], limit: int, re
     results.sort(key=lambda item: (-float(item.get("score") or 0), float(item.get("distance") or 99), -float(item.get("lexical_rank") or 0)))
     return results[:limit]
 
-def search_category(cur, category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None) -> list[Dict[str, Any]]:
+def search_category(cur, category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, include_inactive: bool = True) -> list[Dict[str, Any]]:
     table_name = table_for(category)
     existing_cols, lexical_ready = table_search_metadata(cur, table_name)
     if not existing_cols:
         return []
 
-    where_sql, where_vals = build_metadata_where(metadata, filters, existing_cols)
+    where_sql, where_vals = build_metadata_where(metadata, filters, existing_cols, include_inactive=include_inactive)
     vector_limit = max(limit * 3, 20)
     lexical_limit = max(limit * SEARCH_LEXICAL_MULTIPLIER, 20)
 
@@ -792,14 +802,14 @@ def hydrate_candidates(candidates: list[Dict[str, Any]], cur=None) -> list[Dict[
             results.append(candidate)
     return results
 
-def search_category_parallel(category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, ef_search: Optional[int] = None) -> list[Dict[str, Any]]:
+def search_category_parallel(category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, ef_search: Optional[int] = None, include_inactive: bool = True) -> list[Dict[str, Any]]:
     started_at = time.time()
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(f"SET statement_timeout = {SEARCH_TOTAL_BUDGET_MS}")
             if ef_search is not None:
                 cur.execute(f"SET hnsw.ef_search = {ef_search}")
-            results = search_category(cur, category, query_text, emb_str, limit, metadata, filters, recency_decay)
+            results = search_category(cur, category, query_text, emb_str, limit, metadata, filters, recency_decay, include_inactive=include_inactive)
     logger.info("Search category %s completed in %.2f ms", category, (time.time() - started_at) * 1000)
     return results
 
@@ -1030,6 +1040,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                     data.metadata,
                     data.filters,
                     data.recency_decay,
+                    include_inactive=data.include_inactive,
                 )
                 results = hydrate_candidates(results, cur=cur)
 
@@ -1080,6 +1091,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                     data.filters,
                     data.recency_decay,
                     ef_search,
+                    data.include_inactive,
                 ): category
                 for category in categories
         }
@@ -1176,6 +1188,7 @@ def get_memories_endpoint(
     limit: int = 50,
     offset: int = 0,
     needs_enrichment: Optional[str] = None,
+    include_inactive: bool = True,
     token: str = Depends(verify_token),
 ):
     try:
@@ -1188,13 +1201,17 @@ def get_memories_endpoint(
                 if not cur.fetchone()['to_regclass']:
                     return {"success": True, "memories": []}
                 
-                where_sql = ""
+                where_clauses = []
                 where_vals = []
-                if needs_enrichment is not None:
-                    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s AND column_name='needs_enrichment'", (table_name,))
-                    if cur.fetchone():
-                        where_sql = "WHERE LOWER(needs_enrichment) = LOWER(%s)"
-                        where_vals = [needs_enrichment]
+                if needs_enrichment is not None or not include_inactive:
+                    existing_cols = existing_columns(cur, table_name)
+                    if needs_enrichment is not None and "needs_enrichment" in existing_cols:
+                        where_clauses.append("LOWER(t.needs_enrichment) = LOWER(%s)")
+                        where_vals.append(needs_enrichment)
+                    lifecycle_clause = active_lifecycle_clause(existing_cols, include_inactive, alias="t")
+                    if lifecycle_clause:
+                        where_clauses.append(lifecycle_clause)
+                where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
                 
                 query = f"""SELECT id, document,
                              {metadata_projection('t')}
