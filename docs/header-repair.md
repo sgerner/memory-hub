@@ -50,3 +50,10 @@ Useful result fields are `scanned`, `eligible`, `would_update`, `updated`,
 `skipped`, and `errors`. A dry run reports `would_update`; an apply run reports
 both `would_update` and `updated`. A row is skipped when its live Message-ID
 cannot be verified or the result would be ambiguous.
+
+On a fresh IMAP epoch the API checks for one active legacy row with no
+Message-ID or UIDVALIDITY after ordinary deduplication misses. Account,
+folder, UID, sender, subject, internal date and the entire stored document
+must match exactly. It adopts the verified identifiers in place without
+replacing the body or requesting an embedding. Differing bodies remain
+separate for review. Incoming replays take a transaction-scoped identity lock.
