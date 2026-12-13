@@ -1800,7 +1800,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             for category in categories
             if category not in completed_categories and category not in failed_set
         ]
-        partial = bool(failed_categories or timed_out_categories)
+        partial = bool(failed_categories or timed_out_categories or lexical_timed_out)
 
         combined = combine_candidates("multi", combined, fetch_limit, data.recency_decay, explain=data.explain)
         combined = hydrate_candidates(combined)

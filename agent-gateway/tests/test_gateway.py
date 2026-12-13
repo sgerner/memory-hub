@@ -986,6 +986,54 @@ def test_rank_partial_and_outage(monkeypatch):
             assert recall(categories).status_code == 503
 
 
+def test_recall_forwards_backend_partial_with_empty_failure_lists(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    rows = [
+        {"id": "1", "category": "agent", "document": "agent hit", "metadata": {}, "score": 0.8},
+        {"id": "2", "category": "code", "document": "code vector hit", "metadata": {}, "score": 0.7},
+    ]
+    backend_response = {
+        "results": rows,
+        "partial": True,
+        "failed_categories": [],
+        "timed_out_categories": [],
+    }
+
+    class PartialBackend(FakeBackend):
+        async def post(self, path, payload):
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                return dict(backend_response)
+            return await super().post(path, payload)
+
+    module.service.backend = PartialBackend()
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"]},
+        )
+        assert recalled.status_code == 200
+        body = recalled.json()
+        assert body["partial"] is True
+        assert body["searched_categories"] == ["agent", "code"]
+        assert body["failed_categories"] == []
+        assert body["timed_out_categories"] == []
+        assert [row["id"] for row in body["results"]] == ["1", "2"]
+
+        backend_response["partial"] = False
+        healthy = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"]},
+        )
+        assert healthy.status_code == 200
+        healthy_body = healthy.json()
+        assert "partial" not in healthy_body
+        assert healthy_body["searched_categories"] == ["agent", "code"]
+
+
 def test_profiles_project_and_compact_budget(monkeypatch):
     module = app(monkeypatch)
     headers = {"Authorization": "Bearer gateway-test"}

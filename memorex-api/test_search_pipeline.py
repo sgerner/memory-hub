@@ -840,7 +840,7 @@ class SearchPipelineTests(unittest.TestCase):
         def fake_parallel(category, *args, **kwargs):
             diagnostics = kwargs.get("diagnostics")
             if diagnostics is not None:
-                diagnostics["lexical_timed_out"] = category == "code"
+                diagnostics["lexical_timed_out"] = False
             return [{"id": 1, "category": category, "distance": 0.2, "lexical_rank": 0.0, "created_at": None}]
 
         def fake_hydrate(candidates):
@@ -860,6 +860,7 @@ class SearchPipelineTests(unittest.TestCase):
                 headers=headers,
                 json={"query": "auth", "categories": ["agent", "code"], "limit": 5},
             ).json()
+            self.assertFalse(r_default["partial"])
             self.assertNotIn("explanation", r_default)
             self.assertNotIn("explanation", r_default["results"][0])
 
@@ -868,9 +869,10 @@ class SearchPipelineTests(unittest.TestCase):
                 headers=headers,
                 json={"query": "auth", "categories": ["agent", "code"], "limit": 5, "explain": True},
             ).json()
+            self.assertFalse(r_explain_miss["partial"])
             self.assertIn("explanation", r_explain_miss)
             self.assertFalse(r_explain_miss["explanation"]["cache_hit"])
-            self.assertTrue(r_explain_miss["explanation"]["lexical_timed_out"])
+            self.assertFalse(r_explain_miss["explanation"]["lexical_timed_out"])
             self.assertFalse(r_explain_miss["explanation"]["budget_timed_out"])
             self.assertIn("explanation", r_explain_miss["results"][0])
 
@@ -881,10 +883,88 @@ class SearchPipelineTests(unittest.TestCase):
                 json={"query": "auth", "categories": ["agent", "code"], "limit": 5, "explain": True},
             ).json()
             self.assertEqual(parallel_mock.call_count, calls_before_hit)
+            self.assertFalse(r_explain_hit["partial"])
             self.assertTrue(r_explain_hit["cache_hit"])
             self.assertTrue(r_explain_hit["explanation"]["cache_hit"])
             self.assertEqual(r_explain_hit["explanation"]["latency_ms"], r_explain_hit["latency_ms"])
             self.assertFalse(r_explain_miss["explanation"]["cache_hit"])
+
+    def test_search_multi_lexical_timeout_marks_partial_and_skips_cache(self):
+        headers = {"Authorization": "Bearer test"}
+        client = TestClient(main.app)
+        state = {"lexical_timeout": True}
+
+        def fake_parallel(category, *args, **kwargs):
+            diagnostics = kwargs.get("diagnostics")
+            timed_out = state["lexical_timeout"] and category == "code"
+            if diagnostics is not None:
+                diagnostics["lexical_timed_out"] = timed_out
+            rows = [{"id": 101, "category": category, "distance": 0.2, "lexical_rank": 0.0, "created_at": None}]
+            if category == "code" and not timed_out:
+                rows.append({"id": 202, "category": "code", "distance": None, "lexical_rank": 0.9, "created_at": None})
+            return rows
+
+        def fake_hydrate(candidates):
+            for c in candidates:
+                c["document"] = f"doc-{c['category']}-{c['id']}"
+                c["metadata"] = {}
+            return candidates
+
+        with (
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "search_category_parallel", side_effect=fake_parallel) as parallel_mock,
+            mock.patch.object(main, "hydrate_candidates", side_effect=fake_hydrate),
+            mock.patch.object(main, "reranker_model", None),
+        ):
+            # Lexical timeout with explain=False still marks partial=True and skips caching
+            first_no_explain = client.post(
+                "/search-multi",
+                headers=headers,
+                json={"query": "auth", "categories": ["agent", "code"], "limit": 5, "explain": False},
+            ).json()
+            self.assertTrue(first_no_explain["success"])
+            self.assertTrue(first_no_explain["partial"])
+            self.assertFalse(first_no_explain["cache_hit"])
+            self.assertEqual(first_no_explain["failed_categories"], [])
+            self.assertEqual(first_no_explain["timed_out_categories"], [])
+            self.assertNotIn("explanation", first_no_explain)
+            self.assertEqual(len(main.search_cache), 0)
+
+            # Lexical timeout with explain=True also marks partial=True and skips caching
+            first_explain = client.post(
+                "/search-multi",
+                headers=headers,
+                json={"query": "auth", "categories": ["agent", "code"], "limit": 5, "explain": True},
+            ).json()
+            self.assertTrue(first_explain["partial"])
+            self.assertFalse(first_explain["cache_hit"])
+            self.assertTrue(first_explain["explanation"]["lexical_timed_out"])
+            self.assertEqual(len(main.search_cache), 0)
+            self.assertNotIn(202, [row["id"] for row in first_explain["results"]])
+
+            # Immediate retry after lexical search recovers returns lexical-only row and populates cache
+            state["lexical_timeout"] = False
+            retry_resp = client.post(
+                "/search-multi",
+                headers=headers,
+                json={"query": "auth", "categories": ["agent", "code"], "limit": 5, "explain": False},
+            ).json()
+            self.assertFalse(retry_resp["partial"])
+            self.assertFalse(retry_resp["cache_hit"])
+            self.assertIn(202, [row["id"] for row in retry_resp["results"]])
+            self.assertEqual(len(main.search_cache), 1)
+
+            # Subsequent identical request is served from cache
+            calls_before_cached = parallel_mock.call_count
+            cached_resp = client.post(
+                "/search-multi",
+                headers=headers,
+                json={"query": "auth", "categories": ["agent", "code"], "limit": 5, "explain": False},
+            ).json()
+            self.assertEqual(parallel_mock.call_count, calls_before_cached)
+            self.assertFalse(cached_resp["partial"])
+            self.assertTrue(cached_resp["cache_hit"])
+            self.assertIn(202, [row["id"] for row in cached_resp["results"]])
 
     def test_search_multi_budget_timeout_sets_explanation_flag(self):
         headers = {"Authorization": "Bearer test"}

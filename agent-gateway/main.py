@@ -469,6 +469,7 @@ class MemoryService:
 
         failed = []
         timed_out = []
+        backend_partial = False
         top_explanation: dict[str, Any] | None = None
         try:
             if len(categories) == 1:
@@ -478,6 +479,7 @@ class MemoryService:
                 rows = result["results"]
                 failed = result.get("failed_categories", [])
                 timed_out = result.get("timed_out_categories", [])
+                backend_partial = bool(result.get("partial", False))
                 if request.explain and isinstance(result.get("explanation"), dict):
                     top_explanation = dict(result["explanation"])
         except (HTTPException, httpx.HTTPError, KeyError, ValueError) as exc:
@@ -546,14 +548,15 @@ class MemoryService:
             hits.append(row)
             if len(hits) == request.limit:
                 break
+        partial = bool(backend_partial or failed or timed_out)
         response: dict[str, Any] = {"results": hits, "searched_categories": searched}
-        if failed or timed_out:
+        if partial:
             response.update(partial=True, failed_categories=failed, timed_out_categories=timed_out)
         if request.explain and top_explanation is not None:
             response["explanation"] = top_explanation
         if logger.isEnabledFor(logging.INFO):
             logger.info("recall profile=%s compact=%s hits=%d partial=%s chars=%d latency_ms=%d",
-                        request.profile, request.compact, len(hits), bool(failed or timed_out),
+                        request.profile, request.compact, len(hits), partial,
                         len(json.dumps(response, ensure_ascii=False, separators=(",", ":"))),
                         (time.monotonic() - started) * 1000)
         return response
