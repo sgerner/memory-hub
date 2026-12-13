@@ -45,6 +45,7 @@ EMBED_CACHE_MAX_ITEMS = int(os.getenv("EMBED_CACHE_MAX_ITEMS", "512"))
 SEARCH_TOTAL_BUDGET_MS = int(os.getenv("SEARCH_TOTAL_BUDGET_MS", "1100"))
 SEARCH_RESULT_CACHE_TTL_SECONDS = int(os.getenv("SEARCH_RESULT_CACHE_TTL_SECONDS", "30"))
 SEARCH_RESULT_CACHE_MAX_ITEMS = int(os.getenv("SEARCH_RESULT_CACHE_MAX_ITEMS", "256"))
+EPHEMERAL_RECALL_DAYS = max(0, int(os.getenv("EPHEMERAL_RECALL_DAYS", "7")))
 SEARCH_DOCUMENT_MAX_CHARS = int(os.getenv("SEARCH_DOCUMENT_MAX_CHARS", "12000"))
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
 RERANKER_ENABLED = os.getenv("RERANKER_ENABLED", "true").lower() in {"1", "true", "yes"}
@@ -557,7 +558,7 @@ def invalidate_search_cache():
 
 def search_cache_key(data: MultiSearchQuery, categories: list[str], limit: int) -> str:
     payload = json.dumps(
-        [search_generation, data.model_dump(mode="json") if hasattr(data, "model_dump") else data.dict(), categories, limit],
+        [search_generation, EPHEMERAL_RECALL_DAYS, data.model_dump(mode="json") if hasattr(data, "model_dump") else data.dict(), categories, limit],
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -646,6 +647,15 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                 elif f.op.lower() in ("in", "contains"):
                     where_clauses.append(f"{alias}.{safe_key} ILIKE %s")
                     where_vals.append(f"%{f.value}%")
+    if not include_inactive and EPHEMERAL_RECALL_DAYS and {"retention", "created_at"} <= existing_cols:
+        # The backend writes Unix seconds as text. Preserve undated legacy rows.
+        where_clauses.append(
+            f"({alias}.retention IS DISTINCT FROM 'ephemeral' OR CASE "
+            f"WHEN {alias}.created_at ~ '^[0-9]{{1,12}}([.][0-9]+)?$' "
+            f"THEN {alias}.created_at::double precision >= extract(epoch from now()) - %s "
+            "ELSE TRUE END)"
+        )
+        where_vals.append(EPHEMERAL_RECALL_DAYS * 86400)
     lifecycle_clause = active_lifecycle_clause(existing_cols, include_inactive, alias=alias)
     if lifecycle_clause:
         where_clauses.append(lifecycle_clause)
