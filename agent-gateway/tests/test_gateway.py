@@ -1010,7 +1010,7 @@ def test_profiles_project_and_compact_budget(monkeypatch):
         assert backend.calls[-1][1]["project"] == "demo"
         assert backend.calls[-1][1]["categories"] == ["agent", "code"]
         assert result.json()["results"] == [
-            {"id": 3, "category": "agent", "summary": "a" * 259 + "…"},
+            {"id": 3, "category": "agent", "summary": "a" * 259 + "…", "provenance": "repo: Owner/Demo"},
             {"id": 5, "category": "agent", "summary": "helpful"},
         ]
         assert len(result.content) < 500
@@ -1023,6 +1023,127 @@ def test_profiles_project_and_compact_budget(monkeypatch):
         monkeypatch.setattr(module, "DEFAULT_CATEGORIES", ["agent"])
         assert recall(profile="email").status_code == 422
         assert recall(profile="personal").json()["searched_categories"] == ["agent"]
+
+
+def test_compact_hit_provenance_dates_truncation_and_omission(monkeypatch):
+    module = app(monkeypatch)
+
+    # Agent memory with kind, source, creator, supersedes, and ISO timestamp
+    agent_hit = module.compact_hit({
+        "category": "agent",
+        "id": 10,
+        "document": "Prefer migration scripts.",
+        "metadata": {
+            "memory_kind": "decision",
+            "source": "codex-hook",
+            "created_by": "codex",
+            "supersedes_id": "8c20b199a044",
+            "lifecycle_status": "active",
+            "recorded_at": "2026-12-09T18:30:00Z",
+        },
+    })
+    assert agent_hit == {
+        "category": "agent",
+        "id": 10,
+        "summary": "Prefer migration scripts.",
+        "provenance": "decision · source: codex-hook · by: codex · supersedes: #8c20b1",
+        "recorded_at": "2026-12-09",
+    }
+
+    # Code memory combines repo+path and suppresses redundant "code" source
+    code_hit = module.compact_hit({
+        "category": "code",
+        "id": 11,
+        "document": "Dashboard route",
+        "metadata": {
+            "repo": "sgerner/memory-hub",
+            "path": "dashboard/src/routes/+page.svelte",
+            "source": "code",
+            "updated_at": 1731542400,
+        },
+    })
+    assert code_hit["provenance"] == "repo: sgerner/memory-hub:…/src/routes/+page.svelte"
+    assert code_hit["recorded_at"] == "2024-11-14"
+
+    # Code memory secondary fallback to path when repo and file_path are absent
+    code_path_hit = module.compact_hit({
+        "category": "code",
+        "id": 12,
+        "document": "Snippet",
+        "metadata": {"path": "src/main.py", "created_at": 1731542400000},
+    })
+    assert code_path_hit["provenance"] == "file: src/main.py"
+    assert code_path_hit["recorded_at"] == "2024-11-14"
+
+    # Emails memory uses sender and suppresses redundant "email" source
+    email_hit = module.compact_hit({
+        "category": "emails",
+        "id": 13,
+        "document": "Invoice attached",
+        "metadata": {
+            "sender": "Alice Example\n<alice@example.com>",
+            "source": "email",
+            "recorded_at": "Mon, 09 Dec 2026 18:30:00 +0000",
+        },
+    })
+    assert email_hit["provenance"] == "from: Alice Example <alice@example.com>"
+    assert "\n" not in email_hit["provenance"]
+    assert email_hit["recorded_at"] == "2026-12-09"
+
+    # Obsidian suppresses redundant source; documents keeps non-redundant source
+    obsidian_hit = module.compact_hit({
+        "category": "obsidian",
+        "id": 14,
+        "document": "Auth notes",
+        "metadata": {"memory_kind": "note", "source": "obsidian", "file_path": "vault/auth-notes.md"},
+    })
+    assert obsidian_hit["provenance"] == "note · file: vault/auth-notes.md"
+    assert "recorded_at" not in obsidian_hit
+
+    doc_hit = module.compact_hit({
+        "category": "documents",
+        "id": 15,
+        "document": "Topology",
+        "metadata": {"file_path": "/ingest/docs/2026/network-topology.pdf", "source": "onedrive"},
+    })
+    assert doc_hit["provenance"] == "file: /ingest/docs/2026/network-topology.pdf · source: onedrive"
+
+    # Truncation to <= 140 chars and newline/control-char sanitization
+    long_hit = module.compact_hit({
+        "category": "agent",
+        "id": 16,
+        "document": "Long metadata",
+        "metadata": {
+            "memory_kind": "decision",
+            "repo": "organization-name/very-long-repository-name-here",
+            "path": "services/authentication/internal/handlers/session_validation_middleware.py",
+            "file_path": "/mnt/user/documents/projects/2026/infrastructure/reverse-proxy/migration-guide.pdf",
+            "sender": "Very Long Automated Notification Service <notifications@example.org>",
+            "source": "custom\r\nplugin\x00source",
+            "created_by": "agent\tuser",
+            "lifecycle_status": "archived",
+            "modified_by": "dashboard",
+            "archive_reason": "Superseded by a newer architecture decision after migrating all internal services",
+            "recorded_at": "not-a-date",
+        },
+    })
+    assert len(long_hit["provenance"]) <= 140
+    assert long_hit["provenance"].endswith("…")
+    assert "\n" not in long_hit["provenance"]
+    assert "\r" not in long_hit["provenance"]
+    assert "\x00" not in long_hit["provenance"]
+    assert "recorded_at" not in long_hit
+
+    # Empty metadata and invalid/boolean timestamps omit both provenance and recorded_at
+    empty_hit = module.compact_hit({
+        "category": "agent",
+        "id": 17,
+        "document": "Plain memory",
+        "metadata": {"enrichment_project": "demo", "recorded_at": True},
+    })
+    assert empty_hit == {"category": "agent", "id": 17, "summary": "Plain memory"}
+    assert "provenance" not in empty_hit
+    assert "recorded_at" not in empty_hit
 
 
 def test_gateway_allowlist_cannot_be_widened(monkeypatch):
