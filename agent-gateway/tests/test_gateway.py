@@ -1057,6 +1057,52 @@ def test_compact_dedup_uses_visible_summary_and_project(monkeypatch):
             assert [row["id"] for row in result.json()["results"]] == expected
 
 
+def test_compact_dedup_uses_full_normalized_summary_before_truncation(monkeypatch):
+    module = app(monkeypatch)
+    shared_prefix = "shared-prefix-" + ("x" * 260)
+    shared_long_title = "T" * 95
+
+    class LongSummaries(FakeBackend):
+        async def post(self, path, payload):
+            return {"results": [
+                # Distinct memories sharing >260-char prefix
+                {"id": 101, "category": "agent", "metadata": {"project": "alpha"}, "document": f"{shared_prefix} ending one"},
+                {"id": 102, "category": "agent", "metadata": {"project": "alpha"}, "document": f"{shared_prefix} ending two"},
+                # Exact duplicate of 101 with different whitespace (>260 chars) -> should collapse
+                {"id": 103, "category": "agent", "metadata": {"project": "alpha"}, "document": f"  {shared_prefix}\n\tending   one  "},
+                # Distinct memories sharing >90-char title prefix with identical body -> both kept
+                {"id": 104, "category": "agent", "metadata": {"repo": "org/beta", "title": f"{shared_long_title} part A"}, "document": "same body"},
+                {"id": 105, "category": "agent", "metadata": {"repo": "org/beta", "title": f"{shared_long_title} part B"}, "document": "same body"},
+                # Duplicate of 104 with whitespace difference in title -> should collapse
+                {"id": 106, "category": "agent", "metadata": {"repo": "org/beta", "title": f" {shared_long_title}  part   A "}, "document": "same body"},
+                # Empty / whitespace-only agent summaries -> should not deduplicate
+                {"id": 107, "category": "agent", "metadata": {"project": "alpha"}, "document": "   "},
+                {"id": 108, "category": "agent", "metadata": {"project": "alpha"}, "document": ""},
+                # Non-agent category with identical long summaries -> should not deduplicate
+                {"id": 109, "category": "code", "metadata": {"project": "alpha"}, "document": f"{shared_prefix} same"},
+                {"id": 110, "category": "code", "metadata": {"project": "alpha"}, "document": f"{shared_prefix} same"},
+            ]}
+
+    module.service.backend = LongSummaries()
+    with TestClient(module.app, headers={"Authorization": "Bearer gateway-test"}) as client:
+        resp = client.post(
+            "/v1/recall",
+            json={"query": "x", "compact": True, "categories": ["agent", "code"], "limit": 20},
+        )
+        assert resp.status_code == 200
+        results = resp.json()["results"]
+        assert [row["id"] for row in results] == [101, 102, 104, 105, 107, 108, 109, 110]
+        # Compact display payload still truncates summary to 260 chars and title to 90 chars
+        by_id = {row["id"]: row for row in results}
+        assert len(by_id[101]["summary"]) == 260
+        assert by_id[101]["summary"].endswith("…")
+        assert by_id[101]["summary"] == by_id[102]["summary"]
+        assert by_id[104]["summary"] == f"{'T' * 90}: same body"
+        assert by_id[104]["summary"] == by_id[105]["summary"]
+        assert by_id[107]["summary"] == ""
+        assert by_id[108]["summary"] == ""
+
+
 def test_httpx_legacy_fallback_and_memory_id_validation(monkeypatch):
     import asyncio
     import httpx

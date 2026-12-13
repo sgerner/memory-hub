@@ -3,6 +3,7 @@ import logging
 import json
 import time
 import contextlib
+import hashlib
 import hmac
 import os
 import re
@@ -275,6 +276,14 @@ PROFILES = {
 }
 
 
+def full_normalized_summary(row: dict[str, Any]) -> str:
+    meta = row.get("metadata") or {}
+    title = " ".join(str(meta.get("enrichment_title") or meta.get("title") or "").split())
+    body = " ".join(str(meta.get("enrichment_summary") or meta.get("summary") or row.get("document") or "").split())
+    text = f"{title}: {body}" if title and title != body else body
+    return " ".join(text.split())
+
+
 def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[str, Any]:
     meta = row.get("metadata") or {}
     title = meta.get("enrichment_title") or meta.get("title") or ""
@@ -533,13 +542,18 @@ class MemoryService:
             if request.compact:
                 # Different emails and files can share an identical introduction.
                 meta = row.get("metadata") or {}
+                if row.get("category") == "agent":
+                    full_summary = full_normalized_summary(row)
+                    if full_summary:
+                        key = (
+                            meta.get("project") or meta.get("repo") or meta.get("repository")
+                            or meta.get("enrichment_project"),
+                            hashlib.sha256(full_summary.encode("utf-8")).digest(),
+                        )
+                        if key in seen:
+                            continue
+                        seen.add(key)
                 row = compact_hit(row, include_explanation=request.explain)
-                if row["category"] == "agent" and row["summary"]:
-                    key = (meta.get("project") or meta.get("repo") or meta.get("repository")
-                           or meta.get("enrichment_project"), row["summary"])
-                    if key in seen:
-                        continue
-                    seen.add(key)
             elif not request.explain and "explanation" in row:
                 row = dict(row)
                 row.pop("explanation", None)
