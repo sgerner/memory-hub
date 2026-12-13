@@ -419,3 +419,7 @@ Keep machine traffic separate from browser SSO:
 Changing the Compose file takes effect only after recreating the dashboard
 container. Check the published address with `docker compose ps` and verify that
 other hosts cannot connect directly to port 3000.
+
+### Search availability
+
+Use authenticated `memorex ready` or `GET /ready` on demand. It checks the gateway-to-backend credentials, Postgres vector extension and a fresh embedding, which may use the configured paid provider. Keep lightweight process monitoring on `/health`. Recall returns 503 when no category could be searched. For incomplete results inspect `partial`, `failed_categories` and `timed_out_categories`. Incomplete results are never cached.
