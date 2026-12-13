@@ -1297,6 +1297,96 @@ def queue_status(token: str = Depends(verify_token)):
         logger.error(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
 
+EMAIL_TRIM_CHARS_SQL = "E' \\t\\n\\r\\f\\x0b\\u00a0'"
+
+EMAIL_STRIPPED_BODY_LATERAL_SQL = f"""
+CROSS JOIN LATERAL (
+    SELECT BTRIM(COALESCE(t.document, ''), {EMAIL_TRIM_CHARS_SQL}) AS norm_text
+    LIMIT 1
+) norm
+CROSS JOIN LATERAL (
+    SELECT CASE
+        WHEN norm.norm_text = '' THEN ''
+        WHEN LEFT(norm.norm_text, 11) = 'Enrichment:' THEN
+            CASE
+                WHEN STRPOS(norm.norm_text, E'\\n\\n') > 0 THEN
+                    BTRIM(
+                        SUBSTRING(norm.norm_text FROM STRPOS(norm.norm_text, E'\\n\\n') + 2),
+                        {EMAIL_TRIM_CHARS_SQL}
+                    )
+                ELSE ''
+            END
+        WHEN STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') > 0
+             AND STRPOS(SUBSTRING(norm.norm_text FROM STRPOS(LEFT(norm.norm_text, 2007), 'Summary:')), E'\\n\\n') > 0
+             AND (
+                 STRPOS(LEFT(norm.norm_text, STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') - 1), E'\\n') > 0
+                 OR STRPOS(LEFT(norm.norm_text, STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') - 1), 'Body:') > 0
+                 OR STRPOS(LEFT(norm.norm_text, STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') - 1), 'Subject:') > 0
+             ) THEN
+            BTRIM(
+                SUBSTRING(
+                    norm.norm_text
+                    FROM STRPOS(LEFT(norm.norm_text, 2007), 'Summary:')
+                         + STRPOS(SUBSTRING(norm.norm_text FROM STRPOS(LEFT(norm.norm_text, 2007), 'Summary:')), E'\\n\\n')
+                         + 1
+                ),
+                {EMAIL_TRIM_CHARS_SQL}
+            )
+        ELSE norm.norm_text
+    END AS body
+    LIMIT 1
+) stripped
+""".strip()
+
+
+def normalize_email_strategy(email_strategy: Optional[str]) -> Optional[str]:
+    if email_strategy is None:
+        return None
+    return str(email_strategy).replace("\x00", "").strip().lower()
+
+
+def build_email_strategy_sql(
+    email_strategy: str,
+    email_max_chars: int = 1500,
+    email_require_no_attachments: bool = True,
+) -> tuple[str, list[str], list[Any]]:
+    strategy = normalize_email_strategy(email_strategy) or ""
+    max_chars = int(email_max_chars)
+    require_no_attachments = bool(email_require_no_attachments)
+
+    has_attachments_sql = (
+        "(STRPOS(LOWER(stripped.body), 'attachments:') > 0 "
+        "OR STRPOS(LOWER(stripped.body), 'attachment content:') > 0)"
+    )
+    no_attachments_sql = (
+        "(STRPOS(LOWER(stripped.body), 'attachments:') = 0 "
+        "AND STRPOS(LOWER(stripped.body), 'attachment content:') = 0)"
+    )
+
+    where_clauses = ["stripped.body <> ''"]
+    where_vals: list[Any] = []
+
+    if strategy == "small_only":
+        where_clauses.append("CHAR_LENGTH(stripped.body) <= %s")
+        where_vals.append(max_chars)
+        if require_no_attachments:
+            where_clauses.append(no_attachments_sql)
+    elif strategy == "large_only":
+        if require_no_attachments:
+            where_clauses.append(f"(CHAR_LENGTH(stripped.body) > %s OR {has_attachments_sql})")
+        else:
+            where_clauses.append("CHAR_LENGTH(stripped.body) > %s")
+        where_vals.append(max_chars)
+    elif strategy == "no_attachments":
+        where_clauses.append(no_attachments_sql)
+    elif strategy == "off":
+        where_clauses.append("FALSE")
+    # "all", "", and unknown strategy values fall back to matching all non-empty bodies,
+    # mirroring email_matches_strategy in enricher-worker/enrich_memory.py.
+
+    return EMAIL_STRIPPED_BODY_LATERAL_SQL, where_clauses, where_vals
+
+
 @app.get("/memories/{category}")
 def get_memories_endpoint(
     category: str,
@@ -1304,35 +1394,68 @@ def get_memories_endpoint(
     offset: int = 0,
     needs_enrichment: Optional[str] = None,
     include_inactive: bool = True,
+    before_id: Optional[int] = None,
+    email_strategy: Optional[str] = None,
+    email_max_chars: int = 1500,
+    email_require_no_attachments: bool = True,
     token: str = Depends(verify_token),
 ):
     try:
         limit = max(1, min(int(limit), 250))
         offset = max(0, int(offset))
+        table_name = table_for(category)
+
+        normalized_strategy = normalize_email_strategy(email_strategy) if category == "emails" else None
+        if category == "emails" and normalized_strategy == "off":
+            return {"success": True, "memories": []}
+
         with get_db_connection() as conn:
-            table_name = table_for(category)
             with conn.cursor() as cur:
                 cur.execute("SELECT to_regclass(%s)", (table_name,))
                 if not cur.fetchone()['to_regclass']:
                     return {"success": True, "memories": []}
-                columns = existing_columns(cur, table_name)
-                
-                where_clauses = []
-                where_vals = []
-                if needs_enrichment is not None and "needs_enrichment" in columns:
+
+                join_sql = ""
+                where_clauses: list[str] = []
+                where_vals: list[Any] = []
+
+                existing_cols = existing_columns(cur, table_name)
+                if needs_enrichment is not None and "needs_enrichment" in existing_cols:
                     where_clauses.append("LOWER(t.needs_enrichment) = LOWER(%s)")
                     where_vals.append(needs_enrichment)
-                lifecycle_clause = active_lifecycle_clause(columns, include_inactive, alias="t")
+                lifecycle_clause = active_lifecycle_clause(existing_cols, include_inactive, alias="t")
                 if lifecycle_clause:
                     where_clauses.append(lifecycle_clause)
+
+                if before_id is not None:
+                    where_clauses.append("t.id < %s")
+                    where_vals.append(int(before_id))
+
+                if category == "emails" and normalized_strategy is not None:
+                    join_sql, strategy_clauses, strategy_vals = build_email_strategy_sql(
+                        normalized_strategy,
+                        email_max_chars=email_max_chars,
+                        email_require_no_attachments=email_require_no_attachments,
+                    )
+                    where_clauses.extend(strategy_clauses)
+                    where_vals.extend(strategy_vals)
+
                 where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-                
-                query = f"""SELECT id, document,
-                             {metadata_projection_for_columns(columns, 't')}
-                             FROM {table_name} t {where_sql} ORDER BY id DESC LIMIT %s OFFSET %s"""
-                cur.execute(query, where_vals + [limit, offset])
+
+                if before_id is not None:
+                    query = f"""SELECT t.id, t.document,
+                                 {metadata_projection_for_columns(existing_cols, 't')}
+                                 FROM {table_name} t {join_sql} {where_sql} ORDER BY t.id DESC LIMIT %s"""
+                    params = where_vals + [limit]
+                else:
+                    query = f"""SELECT t.id, t.document,
+                                 {metadata_projection_for_columns(existing_cols, 't')}
+                                 FROM {table_name} t {join_sql} {where_sql} ORDER BY id DESC LIMIT %s OFFSET %s"""
+                    params = where_vals + [limit, offset]
+
+                cur.execute(query, params)
                 rows = cur.fetchall()
-                
+
                 results = []
                 for row in rows:
                     results.append({
@@ -1341,6 +1464,8 @@ def get_memories_endpoint(
                         "metadata": row['metadata']
                     })
         return {"success": True, "memories": results}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /memories: {e}")
         logger.error(traceback.format_exc())
