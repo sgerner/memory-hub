@@ -1,6 +1,8 @@
+import errno
 import json
 import logging
 import os
+import stat
 import time
 from datetime import datetime, timezone
 
@@ -62,6 +64,9 @@ def load_state():
 
 
 def save_state(state):
+    state_dir = os.path.dirname(STATE_PATH)
+    if state_dir:
+        os.makedirs(state_dir, exist_ok=True)
     temp_path = f"{STATE_PATH}.tmp"
     with open(temp_path, "w", encoding="utf-8") as handle:
         json.dump(state, handle)
@@ -91,14 +96,19 @@ def push_to_memory(file_path, content, mtime, content_limit, memory_id=None):
         },
     }
     try:
-        endpoint = "/update" if memory_id else "/remember"
         if memory_id:
-            payload["id"] = str(memory_id)
-        response = session.post(f"{AGENTMEMORY_URL}{endpoint}", json=payload, timeout=35)
+            update_payload = {**payload, "id": str(memory_id)}
+            response = session.post(f"{AGENTMEMORY_URL}/update", json=update_payload, timeout=35)
+            if response.status_code == 404:
+                logger.warning("Memory %s for %s not found; recreating via /remember", memory_id, filename)
+                memory_id = None
+            else:
+                response.raise_for_status()
+                logger.info("Updated note %s in memory", filename)
+                return str(memory_id)
+
+        response = session.post(f"{AGENTMEMORY_URL}/remember", json=payload, timeout=35)
         response.raise_for_status()
-        if memory_id:
-            logger.info("Updated note %s in memory", filename)
-            return str(memory_id)
         new_id = response.json()["memory"]["id"]
         logger.info("Stored note %s in memory", filename)
         return str(new_id)
@@ -138,9 +148,116 @@ def delete_from_memory(file_path, memory_id=None):
         return False
 
 
+def is_within_root(base_dir, target_path):
+    try:
+        base_real = os.path.realpath(base_dir)
+        target_real = os.path.realpath(target_path)
+        return os.path.commonpath([base_real, target_real]) == base_real
+    except (OSError, ValueError):
+        return False
+
+
+def has_symlink_component(base_dir, target_path):
+    try:
+        if os.path.islink(base_dir):
+            return True
+        base_abs = os.path.abspath(base_dir)
+        target_abs = os.path.abspath(target_path)
+        rel_path = os.path.relpath(target_abs, base_abs)
+        if rel_path == ".":
+            return False
+        if rel_path == ".." or rel_path.startswith(f"..{os.sep}") or os.path.isabs(rel_path):
+            return True
+        current = base_abs
+        for part in rel_path.split(os.sep):
+            if not part or part == ".":
+                continue
+            current = os.path.join(current, part)
+            if os.path.islink(current):
+                return True
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def resolve_configured_root(base_dir, configured_path):
+    if configured_path is None:
+        raw_path = ""
+    else:
+        raw_path = str(configured_path).strip()
+
+    if raw_path:
+        normalized_slashes = raw_path.replace("\\", "/")
+        if os.path.isabs(raw_path) or normalized_slashes.startswith("/"):
+            logger.warning("Rejecting absolute configured path %r outside %s", raw_path, base_dir)
+            return None
+        if any(part == ".." for part in normalized_slashes.split("/")):
+            logger.warning("Rejecting parent-traversing configured path %r outside %s", raw_path, base_dir)
+            return None
+        candidate = os.path.join(base_dir, raw_path)
+    else:
+        candidate = base_dir
+
+    if has_symlink_component(base_dir, candidate) or not is_within_root(base_dir, candidate):
+        logger.warning("Rejecting configured path %r that resolves outside or via symlink from %s", raw_path, base_dir)
+        return None
+    return candidate
+
+
+def is_safe_regular_file(base_dir, file_path):
+    try:
+        if os.path.islink(file_path) or has_symlink_component(base_dir, file_path):
+            return False
+        if not is_within_root(base_dir, file_path):
+            return False
+        st = os.lstat(file_path)
+        return stat.S_ISREG(st.st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def read_safe_text_file(base_dir, file_path):
+    if not is_safe_regular_file(base_dir, file_path):
+        logger.warning("Skipping unsafe or symlinked file %s", file_path)
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(file_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            logger.warning("Refusing to follow symlink %s", file_path)
+            return None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            logger.warning("Skipping non-regular file %s", file_path)
+            os.close(fd)
+            return None
+        handle = os.fdopen(fd, "r", encoding="utf-8", errors="ignore")
+    except Exception:
+        os.close(fd)
+        raise
+    with handle:
+        return handle.read()
+
+
 def scan_directory(settings):
-    vault_root = os.path.join(OBSIDIAN_DIR, settings["vault_path"]) if settings["vault_path"] else OBSIDIAN_DIR
+    vault_root = resolve_configured_root(OBSIDIAN_DIR, settings["vault_path"])
     logger.info("Scanning Obsidian vault...")
+    if vault_root is None:
+        save_status(
+            {
+                "service": "obsidian-worker",
+                "status": "waiting",
+                "last_cycle_started_at": utc_now(),
+                "last_cycle_finished_at": utc_now(),
+                "last_error": f"Invalid vault path: {settings['vault_path']}",
+                "source": OBSIDIAN_DIR,
+                "updated_at": utc_now(),
+            }
+        )
+        return
     state = load_state()
     updated_count = 0
     current_files = set()
@@ -159,21 +276,38 @@ def scan_directory(settings):
         )
         return
 
-    for root, _, files in os.walk(vault_root):
+    for root, dirs, files in os.walk(vault_root, followlinks=False):
         if any(part.startswith(".") for part in root.split(os.sep)):
+            dirs[:] = []
             continue
+        if os.path.islink(root) or not is_within_root(OBSIDIAN_DIR, root):
+            logger.warning("Skipping symlinked or out-of-root directory %s", root)
+            dirs[:] = []
+            continue
+        safe_dirs = []
+        for dirname in dirs:
+            dir_path = os.path.join(root, dirname)
+            if os.path.islink(dir_path) or not is_within_root(OBSIDIAN_DIR, dir_path):
+                logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)
+                continue
+            safe_dirs.append(dirname)
+        dirs[:] = safe_dirs
         for filename in files:
             if not filename.endswith(".md"):
                 continue
             file_path = os.path.join(root, filename)
+            if os.path.islink(file_path) or not is_safe_regular_file(OBSIDIAN_DIR, file_path):
+                logger.warning("Skipping symlinked or out-of-root file %s", file_path)
+                continue
             current_files.add(file_path)
             try:
-                mtime = os.path.getmtime(file_path)
+                mtime = os.lstat(file_path).st_mtime
                 previous = state.get(file_path)
                 if previous is not None and state_mtime(previous) >= mtime:
                     continue
-                with open(file_path, "r", encoding="utf-8", errors="ignore") as handle:
-                    content = handle.read()
+                content = read_safe_text_file(OBSIDIAN_DIR, file_path)
+                if content is None:
+                    continue
                 memory_id = push_to_memory(
                     file_path,
                     content,
@@ -184,8 +318,7 @@ def scan_directory(settings):
                 if memory_id:
                     state[file_path] = {"mtime": mtime, "id": memory_id}
                     updated_count += 1
-                    if updated_count % 50 == 0:
-                        save_state(state)
+                    save_state(state)
                 else:
                     save_state(state)
                     logger.warning("Memory backend is busy; deferring remaining notes until the next scan.")
@@ -198,6 +331,7 @@ def scan_directory(settings):
         if delete_from_memory(missing_file, state_id(state[missing_file])):
             del state[missing_file]
             deleted_count += 1
+            save_state(state)
     save_state(state)
     logger.info("Scan complete. %s notes updated. %s deleted.", updated_count, deleted_count)
     save_status(

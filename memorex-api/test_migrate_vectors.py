@@ -451,23 +451,31 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             def cursor(self):
                 def _handler(query, params):
                     executed_queries.append((query, params))
-                    if "to_regclass" in query:
-                        return {"to_regclass": params[0] if params[0] == "memory_agent" else None}
-                    if "SELECT COUNT(*) AS count" in query:
-                        return {"count": 0}
-                    return None
+                    if "AS embedding_pending" in query:
+                        return [
+                            {
+                                "category": "agent",
+                                "embedding_pending": 0,
+                                "enrichment_pending": 0,
+                            }
+                        ]
+                    return []
 
                 return FakeCursor(_handler)
 
         with (
             patch.object(api, "get_db_connection", return_value=_QueueConn()),
-            patch.object(api, "existing_columns", return_value={"id", "embedding", "embedding_status"}),
+            patch.object(
+                api,
+                "existing_tables_columns",
+                return_value={"memory_agent": {"id", "embedding", "embedding_status"}},
+            ),
         ):
             response = api.queue_status(token="test")
 
         self.assertTrue(response["success"])
         self.assertEqual(response["totals"]["embedding_pending"], 0)
-        count_queries = [q for q, _ in executed_queries if "SELECT COUNT(*) AS count" in q]
+        count_queries = [q for q, _ in executed_queries if "AS embedding_pending" in q]
         self.assertEqual(len(count_queries), 1)
         self.assertIn("COALESCE(LOWER(embedding_status), 'pending') != 'failed'", count_queries[0])
 
@@ -475,12 +483,16 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         executed_queries.clear()
         with (
             patch.object(api, "get_db_connection", return_value=_QueueConn()),
-            patch.object(api, "existing_columns", return_value={"id", "embedding"}),
+            patch.object(
+                api,
+                "existing_tables_columns",
+                return_value={"memory_agent": {"id", "embedding"}},
+            ),
         ):
             response_no_status = api.queue_status(token="test")
 
         self.assertTrue(response_no_status["success"])
-        fallback_queries = [q for q, _ in executed_queries if "SELECT COUNT(*) AS count" in q]
+        fallback_queries = [q for q, _ in executed_queries if "AS embedding_pending" in q]
         self.assertEqual(len(fallback_queries), 1)
         self.assertNotIn("embedding_status", fallback_queries[0])
 

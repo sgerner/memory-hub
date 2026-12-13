@@ -45,45 +45,32 @@ EMBED_CACHE_MAX_ITEMS = int(os.getenv("EMBED_CACHE_MAX_ITEMS", "512"))
 SEARCH_TOTAL_BUDGET_MS = int(os.getenv("SEARCH_TOTAL_BUDGET_MS", "1100"))
 SEARCH_RESULT_CACHE_TTL_SECONDS = int(os.getenv("SEARCH_RESULT_CACHE_TTL_SECONDS", "30"))
 SEARCH_RESULT_CACHE_MAX_ITEMS = int(os.getenv("SEARCH_RESULT_CACHE_MAX_ITEMS", "256"))
+EPHEMERAL_RECALL_DAYS = max(0, int(os.getenv("EPHEMERAL_RECALL_DAYS", "7")))
 SEARCH_DOCUMENT_MAX_CHARS = int(os.getenv("SEARCH_DOCUMENT_MAX_CHARS", "12000"))
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
 RERANKER_ENABLED = os.getenv("RERANKER_ENABLED", "true").lower() in {"1", "true", "yes"}
 LEXICAL_INDEX_CATEGORIES = {
     item.strip()
-    for item in os.getenv("LEXICAL_INDEX_CATEGORIES", "agent,emails,obsidian,documents").split(",")
+    for item in os.getenv("LEXICAL_INDEX_CATEGORIES", "agent,emails,obsidian,documents,code").split(",")
     if item.strip()
 }
 LEXICAL_STOP_WORDS = {
     "about",
     "after",
     "and",
-    "api",
     "are",
     "but",
     "can",
-    "config",
-    "configuration",
-    "credential",
-    "credentials",
-    "decision",
-    "decisions",
     "did",
     "for",
     "from",
     "how",
     "into",
-    "key",
-    "keys",
     "not",
     "our",
-    "password",
     "the",
     "then",
-    "secret",
-    "secrets",
     "this",
-    "token",
-    "tokens",
     "was",
     "what",
     "when",
@@ -457,6 +444,8 @@ class SearchQuery(BaseModel):
     ef_search: Optional[int] = None
     filters: Optional[List[FilterCriteria]] = None
     recency_decay: Optional[float] = None
+    include_inactive: bool = True
+    project: Optional[str] = None
 
 class MultiSearchQuery(BaseModel):
     query: str
@@ -466,6 +455,8 @@ class MultiSearchQuery(BaseModel):
     ef_search: Optional[int] = None
     filters: Optional[List[FilterCriteria]] = None
     recency_decay: Optional[float] = None
+    include_inactive: bool = True
+    project: Optional[str] = None
 
 class MemoryUpdate(BaseModel):
     id: str
@@ -507,6 +498,99 @@ def existing_columns(cur, table_name: str) -> set[str]:
         schema_cache[table_name] = (columns, False)
     return columns
 
+
+def existing_tables_columns(cur, table_names: List[str]) -> dict[str, set[str]]:
+    resolved: dict[str, set[str]] = {}
+    uncached: list[str] = []
+    seen: set[str] = set()
+    with schema_cache_lock:
+        for table_name in table_names:
+            if table_name in seen:
+                continue
+            seen.add(table_name)
+            cached = schema_cache.get(table_name)
+            if cached is not None:
+                resolved[table_name] = cached[0]
+            else:
+                uncached.append(table_name)
+
+    if not uncached:
+        return resolved
+
+    cur.execute(
+        """
+        SELECT c.relname AS table_name, a.attname AS column_name
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        LEFT JOIN pg_attribute a
+          ON a.attrelid = c.oid
+         AND a.attnum > 0
+         AND NOT a.attisdropped
+        WHERE n.nspname = 'public'
+          AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+          AND c.relname = ANY(%s)
+        """,
+        (uncached,),
+    )
+    fetched: dict[str, set[str]] = {}
+    for row in cur.fetchall():
+        tname = row["table_name"]
+        cols = fetched.setdefault(tname, set())
+        col_name = row.get("column_name")
+        if col_name:
+            cols.add(col_name)
+
+    if fetched:
+        with schema_cache_lock:
+            for tname, cols in fetched.items():
+                existing = schema_cache.get(tname)
+                has_lexical_idx = existing[1] if existing else False
+                schema_cache[tname] = (cols, has_lexical_idx)
+        resolved.update(fetched)
+
+    return resolved
+
+
+def build_queue_status_query(
+    category_tables: List[tuple[str, str]],
+    tables_columns: dict[str, set[str]],
+) -> tuple[Optional[str], list[str]]:
+    branches: list[str] = []
+    params: list[str] = []
+    for category, table_name in category_tables:
+        if table_name not in tables_columns:
+            continue
+        existing_cols = tables_columns[table_name]
+
+        if "embedding" in existing_cols:
+            if "embedding_status" in existing_cols:
+                embedding_expr = (
+                    f"(SELECT COUNT(*) FROM {table_name} "
+                    f"WHERE (embedding IS NULL OR (LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL)) "
+                    f"AND COALESCE(LOWER(embedding_status), 'pending') != 'failed')"
+                )
+            else:
+                embedding_expr = f"(SELECT COUNT(*) FROM {table_name} WHERE embedding IS NULL)"
+        else:
+            embedding_expr = "0"
+
+        if "needs_enrichment" in existing_cols:
+            enrichment_expr = (
+                f"(SELECT COUNT(*) FROM {table_name} "
+                f"WHERE LOWER(needs_enrichment) IN ('true', '1', 'yes'))"
+            )
+        else:
+            enrichment_expr = "0"
+
+        branches.append(
+            f"SELECT %s AS category, {embedding_expr} AS embedding_pending, {enrichment_expr} AS enrichment_pending"
+        )
+        params.append(category)
+
+    if not branches:
+        return None, []
+    return " UNION ALL ".join(branches), params
+
 def table_search_metadata(cur, table_name: str) -> tuple[set[str], bool]:
     with schema_cache_lock:
         cached = schema_cache.get(table_name)
@@ -528,11 +612,6 @@ def table_search_metadata(cur, table_name: str) -> tuple[set[str], bool]:
         schema_cache[table_name] = value
     return value
 
-def metadata_projection(alias: str = "t") -> str:
-    excluded = ["id", "document", "embedding", *INTERNAL_METADATA_KEYS]
-    quoted = ", ".join(f"'{item}'" for item in excluded)
-    return f"to_jsonb({alias}) - ARRAY[{quoted}] AS metadata"
-
 def metadata_projection_for_columns(columns: set[str], alias: str = "t") -> str:
     excluded = {"id", "document", "embedding", *INTERNAL_METADATA_KEYS}
     included = sorted(column for column in columns if column not in excluded)
@@ -553,7 +632,7 @@ def invalidate_search_cache():
 
 def search_cache_key(data: MultiSearchQuery, categories: list[str], limit: int) -> str:
     payload = json.dumps(
-        [search_generation, data.model_dump(mode="json") if hasattr(data, "model_dump") else data.dict(), categories, limit],
+        [search_generation, EPHEMERAL_RECALL_DAYS, data.model_dump(mode="json") if hasattr(data, "model_dump") else data.dict(), categories, limit],
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -591,9 +670,26 @@ def safe_metadata_key(key: str) -> Optional[str]:
         return None
     return safe_key
 
-def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t") -> tuple[str, list[str]]:
+def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, alias: str = "t") -> Optional[str]:
+    if include_inactive or "lifecycle_status" not in existing_cols:
+        return None
+    return f"({alias}.lifecycle_status IS NULL OR {alias}.lifecycle_status = 'active')"
+
+def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t", include_inactive: bool = True, project: Optional[str] = None) -> tuple[str, list[str]]:
     where_clauses = []
     where_vals = []
+    if project is not None:
+        # Prefer explicit scope over inferred enrichment. Never drop a filter
+        # simply because this category has no matching metadata columns.
+        fields = [f"NULLIF(btrim({alias}.{key}), '')" for key in
+                  ("project", "repo", "repository", "enrichment_project") if key in existing_cols]
+        if not fields:
+            return "WHERE FALSE", []
+        scope = f"lower(coalesce({', '.join(fields)}))"
+        if "/" not in project:
+            scope = f"regexp_replace({scope}, '^.*/', '')"
+        where_clauses.append(f"{scope} = lower(%s)")
+        where_vals.append(project)
     if metadata:
         for key, value in metadata.items():
             safe_key = safe_metadata_key(key)
@@ -625,6 +721,18 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                 elif f.op.lower() in ("in", "contains"):
                     where_clauses.append(f"{alias}.{safe_key} ILIKE %s")
                     where_vals.append(f"%{f.value}%")
+    if not include_inactive and EPHEMERAL_RECALL_DAYS and {"retention", "created_at"} <= existing_cols:
+        # The backend writes Unix seconds as text. Preserve undated legacy rows.
+        where_clauses.append(
+            f"({alias}.retention IS DISTINCT FROM 'ephemeral' OR CASE "
+            f"WHEN {alias}.created_at ~ '^[0-9]{{1,12}}([.][0-9]+)?$' "
+            f"THEN {alias}.created_at::double precision >= extract(epoch from now()) - %s "
+            "ELSE TRUE END)"
+        )
+        where_vals.append(EPHEMERAL_RECALL_DAYS * 86400)
+    lifecycle_clause = active_lifecycle_clause(existing_cols, include_inactive, alias=alias)
+    if lifecycle_clause:
+        where_clauses.append(lifecycle_clause)
     return ("WHERE " + " AND ".join(where_clauses), where_vals) if where_clauses else ("", [])
 
 def build_lexical_tsquery(query_text: str) -> str:
@@ -702,16 +810,26 @@ def combine_candidates(category: str, rows: list[Dict[str, Any]], limit: int, re
         row["score"] = score
         results.append(row)
 
-    results.sort(key=lambda item: (-float(item.get("score") or 0), float(item.get("distance") or 99), -float(item.get("lexical_rank") or 0)))
+    results.sort(key=lambda item: (-float(item.get("score") or 0), float(item["distance"]) if item.get("distance") is not None else math.inf, -float(item.get("lexical_rank") or 0)))
     return results[:limit]
 
-def search_category(cur, category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None) -> list[Dict[str, Any]]:
+def search_category(cur, category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, include_inactive: bool = True, project: Optional[str] = None) -> list[Dict[str, Any]]:
     table_name = table_for(category)
     existing_cols, lexical_ready = table_search_metadata(cur, table_name)
     if not existing_cols:
         return []
 
-    where_sql, where_vals = build_metadata_where(metadata, filters, existing_cols)
+    where_sql, where_vals = build_metadata_where(metadata, filters, existing_cols, include_inactive=include_inactive, project=project)
+    vector_conditions = ["t.embedding IS NOT NULL"]
+    if "embedding_status" in existing_cols:
+        vector_conditions.append(
+            "COALESCE(LOWER(t.embedding_status), '') NOT IN ('pending', 'retry', 'processing')"
+        )
+    vector_where_sql = (
+        f"{where_sql} AND {' AND '.join(vector_conditions)}"
+        if where_sql
+        else f"WHERE {' AND '.join(vector_conditions)}"
+    )
     vector_limit = max(limit * 3, 20)
     lexical_limit = max(limit * SEARCH_LEXICAL_MULTIPLIER, 20)
 
@@ -720,7 +838,7 @@ def search_category(cur, category: str, query_text: str, emb_str: str, limit: in
                embedding::halfvec({EMBEDDING_DIMS}) <=> CAST(%s AS halfvec({EMBEDDING_DIMS})) AS distance,
                0.0::double precision AS lexical_rank
         FROM {table_name} t
-        {where_sql}
+        {vector_where_sql}
         ORDER BY embedding::halfvec({EMBEDDING_DIMS}) <=> CAST(%s AS halfvec({EMBEDDING_DIMS})) ASC
         LIMIT %s
     """
@@ -754,10 +872,12 @@ def search_category(cur, category: str, query_text: str, emb_str: str, limit: in
     except psycopg2.errors.QueryCanceled:
         cur.execute("ROLLBACK TO SAVEPOINT lexical_search")
         cur.execute("RELEASE SAVEPOINT lexical_search")
-        logger.warning("Lexical search timed out for category=%s query=%r", category, query_text[:120])
+        logger.warning("Lexical search timed out for category=%s", category)
     return combine_candidates(category, rows, limit, recency_decay)
 
 def hydrate_candidates(candidates: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
+    if not candidates:
+        return []
     by_category: dict[str, list[Any]] = {}
     for candidate in candidates:
         by_category.setdefault(candidate["category"], []).append(candidate["id"])
@@ -783,20 +903,49 @@ def hydrate_candidates(candidates: list[Dict[str, Any]]) -> list[Dict[str, Any]]
             results.append(candidate)
     return results
 
-def search_category_parallel(category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, ef_search: Optional[int] = None) -> list[Dict[str, Any]]:
+def search_category_parallel(category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, ef_search: Optional[int] = None, include_inactive: bool = True, project: Optional[str] = None) -> list[Dict[str, Any]]:
     started_at = time.time()
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(f"SET statement_timeout = {SEARCH_TOTAL_BUDGET_MS}")
             if ef_search is not None:
                 cur.execute(f"SET hnsw.ef_search = {ef_search}")
-            results = search_category(cur, category, query_text, emb_str, limit, metadata, filters, recency_decay)
+            results = search_category(cur, category, query_text, emb_str, limit, metadata, filters, recency_decay, include_inactive=include_inactive, project=project)
     logger.info("Search category %s completed in %.2f ms", category, (time.time() - started_at) * 1000)
     return results
 
 
+BASE_TABLE_COLUMNS = frozenset({"id", "document", "embedding", "created_at", "updated_at"})
+CONTROL_COLUMNS = {
+    "embedding_source_text": "TEXT",
+    "embedding_status": "TEXT",
+    "embedding_queued_at": "TEXT",
+    "embedding_started_at": "TEXT",
+    "embedding_finished_at": "TEXT",
+    "embedding_available_at": "TEXT",
+    "embedding_attempts": "INTEGER DEFAULT 0",
+    "embedding_error": "TEXT",
+}
+
+
+def _invalidate_schema_cache(table_name: str):
+    with schema_cache_lock:
+        schema_cache.pop(table_name, None)
+
+
 def _ensure_table(conn, category: str, metadata: Dict[str, Any]):
     table_name = table_for(category)
+    required_cols = set(BASE_TABLE_COLUMNS) | set(CONTROL_COLUMNS.keys())
+    for key in (metadata or {}).keys():
+        safe_key = safe_metadata_key(key)
+        if safe_key:
+            required_cols.add(safe_key)
+
+    with schema_cache_lock:
+        cached = schema_cache.get(table_name)
+    if cached and required_cols.issubset(cached[0]):
+        return
+
     with conn.cursor() as cur:
         # Create table if not exists
         cur.execute(f'''
@@ -813,30 +962,23 @@ def _ensure_table(conn, category: str, metadata: Dict[str, Any]):
         cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s", (table_name,))
         existing_cols = {row['column_name'] for row in cur.fetchall()}
 
-        control_columns = {
-            "embedding_source_text": "TEXT",
-            "embedding_status": "TEXT",
-            "embedding_queued_at": "TEXT",
-            "embedding_started_at": "TEXT",
-            "embedding_finished_at": "TEXT",
-            "embedding_available_at": "TEXT",
-            "embedding_attempts": "INTEGER DEFAULT 0",
-            "embedding_error": "TEXT",
-        }
-        for column_name, column_type in control_columns.items():
+        for column_name, column_type in CONTROL_COLUMNS.items():
             if column_name not in existing_cols:
-                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
+                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {column_name} {column_type}")
                 existing_cols.add(column_name)
         
         # Add missing columns
-        for key in metadata.keys():
+        for key in (metadata or {}).keys():
             safe_key = safe_metadata_key(key)
             if safe_key and safe_key not in existing_cols:
-                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {safe_key} TEXT")
+                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {safe_key} TEXT")
                 existing_cols.add(safe_key)
     conn.commit()
     with schema_cache_lock:
-        schema_cache.pop(table_name, None)
+        prior = schema_cache.get(table_name)
+        prior_cols = prior[0] if prior else set()
+        lexical_ready = prior[1] if prior else False
+        schema_cache[table_name] = (set(prior_cols) | set(existing_cols), lexical_ready)
 
 def sanitize(val):
     if val is None: return None
@@ -890,105 +1032,114 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
             _ensure_table(conn, data.category, metadata)
             table_name = table_for(data.category)
 
-            if data.category == "emails":
-                account, folder, uid = email_identity(metadata)
-                message_id = email_message_id(metadata)
-                uidvalidity = str(metadata["uidvalidity"]) if metadata.get("uidvalidity") is not None else None
-                if account and message_id:
+            for attempt in range(2):
+                try:
+                    if data.category == "emails":
+                        account, folder, uid = email_identity(metadata)
+                        message_id = email_message_id(metadata)
+                        uidvalidity = str(metadata["uidvalidity"]) if metadata.get("uidvalidity") is not None else None
+                        if account and message_id:
+                            with conn.cursor() as cur:
+                                cur.execute(
+                                    f"""
+                                    SELECT id
+                                    FROM {table_name}
+                                    WHERE account = %s AND message_id = %s
+                                    ORDER BY id DESC
+                                    LIMIT 1
+                                    """,
+                                    (account, message_id),
+                                )
+                                existing = cur.fetchone()
+                                if existing:
+                                    conn.commit()
+                                    return {
+                                        "success": True,
+                                        "memory": {
+                                            "id": existing["id"],
+                                            "document": data.content,
+                                            "metadata": metadata,
+                                            "deduplicated": True,
+                                        },
+                                    }
+                        if account and folder and uid:
+                            with conn.cursor() as cur:
+                                identity_sql = "account = %s AND folder = %s AND uid = %s"
+                                identity_values = [account, folder, uid]
+                                if uidvalidity:
+                                    identity_sql += " AND uidvalidity = %s"
+                                    identity_values.append(uidvalidity)
+                                elif "uidvalidity" in existing_columns(cur, table_name):
+                                    # Epoch-less clients must not match rows in a known epoch.
+                                    identity_sql += " AND uidvalidity IS NULL"
+                                cur.execute(
+                                    f"SELECT id FROM {table_name} WHERE {identity_sql} ORDER BY id DESC LIMIT 1",
+                                    tuple(identity_values),
+                                )
+                                existing = cur.fetchone()
+                                if existing:
+                                    conn.commit()
+                                    return {
+                                        "success": True,
+                                        "memory": {
+                                            "id": existing["id"],
+                                            "document": data.content,
+                                            "metadata": metadata,
+                                            "deduplicated": True,
+                                        },
+                                    }
+
+                    cols = [
+                        "document",
+                        "embedding",
+                        "embedding_source_text",
+                        "created_at",
+                        "updated_at",
+                        "embedding_status",
+                        "embedding_queued_at",
+                        "embedding_started_at",
+                        "embedding_finished_at",
+                        "embedding_available_at",
+                        "embedding_attempts",
+                        "embedding_error",
+                    ]
+                    vals = [
+                        clean_content,
+                        None,
+                        embedding_source_override,
+                        now_str,
+                        now_str,
+                        "pending",
+                        now_str,
+                        None,
+                        None,
+                        now_str,
+                        0,
+                        None,
+                    ]
+
+                    for k, v in metadata.items():
+                        safe_key = safe_metadata_key(k)
+                        if safe_key:
+                            cols.append(safe_key)
+                            vals.append(sanitize(str(v)))
+
+                    placeholders = ", ".join(["%s"] * len(vals))
+                    col_str = ", ".join(cols)
+
                     with conn.cursor() as cur:
                         cur.execute(
-                            f"""
-                            SELECT id
-                            FROM {table_name}
-                            WHERE account = %s AND message_id = %s
-                            ORDER BY id DESC
-                            LIMIT 1
-                            """,
-                            (account, message_id),
+                            f"INSERT INTO {table_name} ({col_str}) VALUES ({placeholders}) RETURNING id",
+                            vals
                         )
-                        existing = cur.fetchone()
-                        if existing:
-                            conn.commit()
-                            return {
-                                "success": True,
-                                "memory": {
-                                    "id": existing["id"],
-                                    "document": data.content,
-                                    "metadata": metadata,
-                                    "deduplicated": True,
-                                },
-                            }
-                if account and folder and uid:
-                    with conn.cursor() as cur:
-                        identity_sql = "account = %s AND folder = %s AND uid = %s"
-                        identity_values = [account, folder, uid]
-                        if uidvalidity:
-                            identity_sql += " AND uidvalidity = %s"
-                            identity_values.append(uidvalidity)
-                        elif "uidvalidity" in existing_columns(cur, table_name):
-                            # Epoch-less clients must not match rows in a known epoch.
-                            identity_sql += " AND uidvalidity IS NULL"
-                        cur.execute(
-                            f"SELECT id FROM {table_name} WHERE {identity_sql} ORDER BY id DESC LIMIT 1",
-                            tuple(identity_values),
-                        )
-                        existing = cur.fetchone()
-                        if existing:
-                            conn.commit()
-                            return {
-                                "success": True,
-                                "memory": {
-                                    "id": existing["id"],
-                                    "document": data.content,
-                                    "metadata": metadata,
-                                    "deduplicated": True,
-                                },
-                            }
-            
-            cols = [
-                "document",
-                "embedding",
-                "embedding_source_text",
-                "created_at",
-                "updated_at",
-                "embedding_status",
-                "embedding_queued_at",
-                "embedding_started_at",
-                "embedding_finished_at",
-                "embedding_available_at",
-                "embedding_attempts",
-                "embedding_error",
-            ]
-            vals = [
-                clean_content,
-                None,
-                embedding_source_override,
-                now_str,
-                now_str,
-                "pending",
-                now_str,
-                None,
-                None,
-                now_str,
-                0,
-                None,
-            ]
-            
-            for k, v in metadata.items():
-                safe_key = safe_metadata_key(k)
-                if safe_key:
-                    cols.append(safe_key)
-                    vals.append(sanitize(str(v)))
-                
-            placeholders = ", ".join(["%s"] * len(vals))
-            col_str = ", ".join(cols)
-            
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"INSERT INTO {table_name} ({col_str}) VALUES ({placeholders}) RETURNING id",
-                    vals
-                )
-                mem_id = cur.fetchone()['id']
+                        mem_id = cur.fetchone()['id']
+                    break
+                except (psycopg2.errors.UndefinedTable, psycopg2.errors.UndefinedColumn):
+                    if attempt == 1:
+                        raise
+                    conn.rollback()
+                    _invalidate_schema_cache(table_name)
+                    _ensure_table(conn, data.category, metadata)
             conn.commit()
         invalidate_search_cache()
         return {"success": True, "memory": {"id": mem_id, "document": data.content, "metadata": metadata}}
@@ -1019,6 +1170,8 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                     data.metadata,
                     data.filters,
                     data.recency_decay,
+                    include_inactive=data.include_inactive,
+                    project=data.project,
                 )
                 results = hydrate_candidates(results)
                 results = rerank_candidates(data.query, results, max(1, min(int(data.limit or 10), 100)))
@@ -1032,7 +1185,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
 @app.post("/search-multi")
 def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
     try:
-        categories = data.categories or sorted(ALLOWED_CATEGORIES)
+        categories = list(dict.fromkeys(data.categories or sorted(ALLOWED_CATEGORIES)))
         for category in categories:
             table_for(category)
 
@@ -1047,6 +1200,9 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             response = dict(cached)
             response["cache_hit"] = True
             response["latency_ms"] = round((time.time() - started_at) * 1000, 2)
+            response.setdefault("partial", False)
+            response.setdefault("failed_categories", [])
+            response.setdefault("timed_out_categories", [])
             return response
         emb = get_cached_embedding(data.query)
         if not emb:
@@ -1055,6 +1211,8 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         sep = ","
         emb_str = f"[{sep.join(map(str, emb))}]"
         combined: list[Dict[str, Any]] = []
+        completed_categories: set[str] = set()
+        failed_set: set[str] = set()
         worker_count = min(len(categories), max(2, os.cpu_count() or 4))
         executor = ThreadPoolExecutor(max_workers=worker_count)
         futures = {
@@ -1068,6 +1226,8 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                     data.filters,
                     data.recency_decay,
                     ef_search,
+                    data.include_inactive,
+                    data.project,
                 ): category
                 for category in categories
         }
@@ -1076,14 +1236,24 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                 category = futures[future]
                 try:
                     combined.extend(future.result())
+                    completed_categories.add(category)
                 except Exception as exc:
-                    logger.warning("Search failed for category=%s query=%r: %s", category, data.query[:120], exc)
+                    failed_set.add(category)
+                    logger.warning("Search failed for category=%s: %s", category, type(exc).__name__)
         except FuturesTimeoutError:
-            logger.warning("Search budget exhausted after %d ms for query=%r", SEARCH_TOTAL_BUDGET_MS, data.query[:120])
+            logger.warning("Search budget exhausted after %d ms", SEARCH_TOTAL_BUDGET_MS)
         finally:
             for future in futures:
                 future.cancel()
             executor.shutdown(wait=False, cancel_futures=True)
+
+        failed_categories = [category for category in categories if category in failed_set]
+        timed_out_categories = [
+            category
+            for category in categories
+            if category not in completed_categories and category not in failed_set
+        ]
+        partial = bool(failed_categories or timed_out_categories)
 
         combined = combine_candidates("multi", combined, fetch_limit, data.recency_decay)
         combined = hydrate_candidates(combined)
@@ -1094,8 +1264,12 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             "results": final_results,
             "latency_ms": round((time.time() - started_at) * 1000, 2),
             "cache_hit": False,
+            "partial": partial,
+            "failed_categories": failed_categories,
+            "timed_out_categories": timed_out_categories,
         }
-        put_cached_search(cache_key, response)
+        if not partial:
+            put_cached_search(cache_key, response)
         return response
     except Exception as e:
         logger.error(f"Error in /search-multi: {e}")
@@ -1107,48 +1281,37 @@ def queue_status(token: str = Depends(verify_token)):
     try:
         totals = {"embedding_pending": 0, "enrichment_pending": 0}
         categories: dict[str, dict[str, int]] = {}
+        category_tables = [(category, table_for(category)) for category in sorted(ALLOWED_CATEGORIES)]
+        candidate_tables = [table_name for _, table_name in category_tables]
+
         with get_db_connection() as conn:
             with conn.cursor() as cur:
-                for category in sorted(ALLOWED_CATEGORIES):
-                    table_name = table_for(category)
-                    cur.execute("SELECT to_regclass(%s)", (table_name,))
-                    if not cur.fetchone()["to_regclass"]:
+                rows_by_category: dict[str, Dict[str, Any]] = {}
+                for attempt in range(2):
+                    tables_columns = existing_tables_columns(cur, candidate_tables)
+                    query, params = build_queue_status_query(category_tables, tables_columns)
+                    if not query:
+                        rows_by_category = {}
+                        break
+                    try:
+                        cur.execute(query, params)
+                        rows_by_category = {row["category"]: row for row in cur.fetchall()}
+                        break
+                    except psycopg2.errors.UndefinedTable:
+                        conn.rollback()
+                        with schema_cache_lock:
+                            for table_name in candidate_tables:
+                                schema_cache.pop(table_name, None)
+                        if attempt == 0:
+                            continue
+                        raise
+
+                for category, _ in category_tables:
+                    row = rows_by_category.get(category)
+                    if row is None:
                         continue
-
-                    existing_cols = existing_columns(cur, table_name)
-                    embedding_pending = 0
-                    enrichment_pending = 0
-
-                    if "embedding" in existing_cols:
-                        if "embedding_status" in existing_cols:
-                            cur.execute(
-                                f"""
-                                SELECT COUNT(*) AS count
-                                FROM {table_name}
-                                WHERE (
-                                    embedding IS NULL
-                                    OR LOWER(embedding_status) IN ('pending', 'retry', 'processing')
-                                    OR embedding_status IS NULL
-                                )
-                                AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
-                                """
-                            )
-                        else:
-                            cur.execute(
-                                f"SELECT COUNT(*) AS count FROM {table_name} WHERE embedding IS NULL"
-                            )
-                        embedding_pending = int(cur.fetchone()["count"])
-
-                    if "needs_enrichment" in existing_cols:
-                        cur.execute(
-                            f"""
-                            SELECT COUNT(*) AS count
-                            FROM {table_name}
-                            WHERE LOWER(needs_enrichment) IN ('true', '1', 'yes')
-                            """
-                        )
-                        enrichment_pending = int(cur.fetchone()["count"])
-
+                    embedding_pending = int(row["embedding_pending"])
+                    enrichment_pending = int(row["enrichment_pending"])
                     categories[category] = {
                         "embedding_pending": embedding_pending,
                         "enrichment_pending": enrichment_pending,
@@ -1167,38 +1330,165 @@ def queue_status(token: str = Depends(verify_token)):
         logger.error(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
 
+EMAIL_TRIM_CHARS_SQL = "E' \\t\\n\\r\\f\\x0b\\u00a0'"
+
+EMAIL_STRIPPED_BODY_LATERAL_SQL = f"""
+CROSS JOIN LATERAL (
+    SELECT BTRIM(COALESCE(t.document, ''), {EMAIL_TRIM_CHARS_SQL}) AS norm_text
+    LIMIT 1
+) norm
+CROSS JOIN LATERAL (
+    SELECT CASE
+        WHEN norm.norm_text = '' THEN ''
+        WHEN LEFT(norm.norm_text, 11) = 'Enrichment:' THEN
+            CASE
+                WHEN STRPOS(norm.norm_text, E'\\n\\n') > 0 THEN
+                    BTRIM(
+                        SUBSTRING(norm.norm_text FROM STRPOS(norm.norm_text, E'\\n\\n') + 2),
+                        {EMAIL_TRIM_CHARS_SQL}
+                    )
+                ELSE ''
+            END
+        WHEN STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') > 0
+             AND STRPOS(SUBSTRING(norm.norm_text FROM STRPOS(LEFT(norm.norm_text, 2007), 'Summary:')), E'\\n\\n') > 0
+             AND (
+                 STRPOS(LEFT(norm.norm_text, STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') - 1), E'\\n') > 0
+                 OR STRPOS(LEFT(norm.norm_text, STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') - 1), 'Body:') > 0
+                 OR STRPOS(LEFT(norm.norm_text, STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') - 1), 'Subject:') > 0
+             ) THEN
+            BTRIM(
+                SUBSTRING(
+                    norm.norm_text
+                    FROM STRPOS(LEFT(norm.norm_text, 2007), 'Summary:')
+                         + STRPOS(SUBSTRING(norm.norm_text FROM STRPOS(LEFT(norm.norm_text, 2007), 'Summary:')), E'\\n\\n')
+                         + 1
+                ),
+                {EMAIL_TRIM_CHARS_SQL}
+            )
+        ELSE norm.norm_text
+    END AS body
+    LIMIT 1
+) stripped
+""".strip()
+
+
+def normalize_email_strategy(email_strategy: Optional[str]) -> Optional[str]:
+    if email_strategy is None:
+        return None
+    return str(email_strategy).replace("\x00", "").strip().lower()
+
+
+def build_email_strategy_sql(
+    email_strategy: str,
+    email_max_chars: int = 1500,
+    email_require_no_attachments: bool = True,
+) -> tuple[str, list[str], list[Any]]:
+    strategy = normalize_email_strategy(email_strategy) or ""
+    max_chars = int(email_max_chars)
+    require_no_attachments = bool(email_require_no_attachments)
+
+    has_attachments_sql = (
+        "(STRPOS(LOWER(stripped.body), 'attachments:') > 0 "
+        "OR STRPOS(LOWER(stripped.body), 'attachment content:') > 0)"
+    )
+    no_attachments_sql = (
+        "(STRPOS(LOWER(stripped.body), 'attachments:') = 0 "
+        "AND STRPOS(LOWER(stripped.body), 'attachment content:') = 0)"
+    )
+
+    where_clauses = ["stripped.body <> ''"]
+    where_vals: list[Any] = []
+
+    if strategy == "small_only":
+        where_clauses.append("CHAR_LENGTH(stripped.body) <= %s")
+        where_vals.append(max_chars)
+        if require_no_attachments:
+            where_clauses.append(no_attachments_sql)
+    elif strategy == "large_only":
+        if require_no_attachments:
+            where_clauses.append(f"(CHAR_LENGTH(stripped.body) > %s OR {has_attachments_sql})")
+        else:
+            where_clauses.append("CHAR_LENGTH(stripped.body) > %s")
+        where_vals.append(max_chars)
+    elif strategy == "no_attachments":
+        where_clauses.append(no_attachments_sql)
+    elif strategy == "off":
+        where_clauses.append("FALSE")
+    # "all", "", and unknown strategy values fall back to matching all non-empty bodies,
+    # mirroring email_matches_strategy in enricher-worker/enrich_memory.py.
+
+    return EMAIL_STRIPPED_BODY_LATERAL_SQL, where_clauses, where_vals
+
+
 @app.get("/memories/{category}")
 def get_memories_endpoint(
     category: str,
     limit: int = 50,
     offset: int = 0,
     needs_enrichment: Optional[str] = None,
+    include_inactive: bool = True,
+    before_id: Optional[int] = None,
+    email_strategy: Optional[str] = None,
+    email_max_chars: int = 1500,
+    email_require_no_attachments: bool = True,
     token: str = Depends(verify_token),
 ):
     try:
         limit = max(1, min(int(limit), 250))
         offset = max(0, int(offset))
+        table_name = table_for(category)
+
+        normalized_strategy = normalize_email_strategy(email_strategy) if category == "emails" else None
+        if category == "emails" and normalized_strategy == "off":
+            return {"success": True, "memories": []}
+
         with get_db_connection() as conn:
-            table_name = table_for(category)
             with conn.cursor() as cur:
                 cur.execute("SELECT to_regclass(%s)", (table_name,))
                 if not cur.fetchone()['to_regclass']:
                     return {"success": True, "memories": []}
-                
-                where_sql = ""
-                where_vals = []
-                if needs_enrichment is not None:
-                    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s AND column_name='needs_enrichment'", (table_name,))
-                    if cur.fetchone():
-                        where_sql = "WHERE LOWER(needs_enrichment) = LOWER(%s)"
-                        where_vals = [needs_enrichment]
-                
-                query = f"""SELECT id, document,
-                             {metadata_projection('t')}
-                             FROM {table_name} t {where_sql} ORDER BY id DESC LIMIT %s OFFSET %s"""
-                cur.execute(query, where_vals + [limit, offset])
+
+                join_sql = ""
+                where_clauses: list[str] = []
+                where_vals: list[Any] = []
+
+                existing_cols = existing_columns(cur, table_name)
+                if needs_enrichment is not None and "needs_enrichment" in existing_cols:
+                    where_clauses.append("LOWER(t.needs_enrichment) = LOWER(%s)")
+                    where_vals.append(needs_enrichment)
+                lifecycle_clause = active_lifecycle_clause(existing_cols, include_inactive, alias="t")
+                if lifecycle_clause:
+                    where_clauses.append(lifecycle_clause)
+
+                if before_id is not None:
+                    where_clauses.append("t.id < %s")
+                    where_vals.append(int(before_id))
+
+                if category == "emails" and normalized_strategy is not None:
+                    join_sql, strategy_clauses, strategy_vals = build_email_strategy_sql(
+                        normalized_strategy,
+                        email_max_chars=email_max_chars,
+                        email_require_no_attachments=email_require_no_attachments,
+                    )
+                    where_clauses.extend(strategy_clauses)
+                    where_vals.extend(strategy_vals)
+
+                where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+                if before_id is not None:
+                    query = f"""SELECT t.id, t.document,
+                                 {metadata_projection_for_columns(existing_cols, 't')}
+                                 FROM {table_name} t {join_sql} {where_sql} ORDER BY t.id DESC LIMIT %s"""
+                    params = where_vals + [limit]
+                else:
+                    query = f"""SELECT t.id, t.document,
+                                 {metadata_projection_for_columns(existing_cols, 't')}
+                                 FROM {table_name} t {join_sql} {where_sql} ORDER BY id DESC LIMIT %s OFFSET %s"""
+                    params = where_vals + [limit, offset]
+
+                cur.execute(query, params)
                 rows = cur.fetchall()
-                
+
                 results = []
                 for row in rows:
                     results.append({
@@ -1207,6 +1497,8 @@ def get_memories_endpoint(
                         "metadata": row['metadata']
                     })
         return {"success": True, "memories": results}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /memories: {e}")
         logger.error(traceback.format_exc())
@@ -1225,9 +1517,10 @@ def get_memory_endpoint(
                 cur.execute("SELECT to_regclass(%s)", (table_name,))
                 if not cur.fetchone()['to_regclass']:
                     raise HTTPException(status_code=404, detail="Memory not found")
+                columns = existing_columns(cur, table_name)
 
                 query = f"""SELECT id, document,
-                             {metadata_projection('t')}
+                             {metadata_projection_for_columns(columns, 't')}
                              FROM {table_name} t WHERE id = %s LIMIT 1"""
                 cur.execute(query, (memory_id,))
                 row = cur.fetchone()
@@ -1279,6 +1572,7 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                     embedding_source_override = None
                 set_clauses.extend(
                     [
+                        "embedding = NULL",
                         "embedding_status = %s",
                         "embedding_source_text = %s",
                         "embedding_queued_at = %s",
@@ -1300,11 +1594,24 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
             set_vals.append(data.id)
             set_sql = ", ".join(set_clauses)
             
-            with conn.cursor() as cur:
-                cur.execute(f"UPDATE {table_name} SET {set_sql} WHERE id = %s", set_vals)
+            for attempt in range(2):
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(f"UPDATE {table_name} SET {set_sql} WHERE id = %s", set_vals)
+                        if cur.rowcount == 0:
+                            raise HTTPException(status_code=404, detail="Memory not found")
+                    break
+                except (psycopg2.errors.UndefinedTable, psycopg2.errors.UndefinedColumn):
+                    if attempt == 1:
+                        raise
+                    conn.rollback()
+                    _invalidate_schema_cache(table_name)
+                    _ensure_table(conn, data.category, metadata)
             conn.commit()
         invalidate_search_cache()
         return {"success": True, "embedding_queued": needs_embedding_refresh}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /update: {e}")
         logger.error(traceback.format_exc())
@@ -1404,6 +1711,21 @@ async def root():
         "service": "Memorex Direct-to-Postgres API",
         "version": "3.0.0"
     }
+
+@app.get("/ready")
+def readiness(token: str = Depends(verify_token)):
+    # Uncached by design. Probe on demand, never on each agent turn.
+    try:
+        with get_db_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM pg_extension WHERE extname = 'vector'")
+            if not cur.fetchone():
+                raise ValueError("vector unavailable")
+        if len(get_embedding("readiness")) != EMBEDDING_DIMS:
+            raise ValueError("embedding unavailable")
+    except Exception as exc:
+        raise HTTPException(503, "Memory search unavailable") from exc
+    return {"status": "ready"}
+
 
 @app.get("/health")
 async def health():

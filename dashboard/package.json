@@ -7,7 +7,8 @@
     "dev": "vite dev",
     "build": "vite build",
     "preview": "vite preview",
-    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json"
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "test": "npm run build && node --test tests/*.test.mjs src/routes/*.test.ts src/lib/*.test.ts src/lib/server/*.test.ts"
   },
   "dependencies": {
     "@skeletonlabs/skeleton": "^4.15.2",

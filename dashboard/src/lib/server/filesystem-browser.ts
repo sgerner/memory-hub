@@ -1,5 +1,5 @@
-import { readdir, stat } from 'node:fs/promises';
-import { dirname, relative, resolve, sep } from 'node:path';
+import { readdir, realpath, stat } from 'node:fs/promises';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 import { sanitizeRelativePath } from './memory-hub';
 
@@ -50,22 +50,32 @@ export async function browseDirectory(options: {
 	queryKey: string;
 }): Promise<DirectoryBrowser> {
 	const { label, rootPath, currentPath, url, queryKey } = options;
-	const normalizedCurrentPath = currentPath ? sanitizeRelativePath(currentPath) : '';
-	const browsingPath = normalizedCurrentPath === '.' ? '' : normalizedCurrentPath;
-	const rootAbsolute = resolve(rootPath);
-	const targetPath = browsingPath ? resolve(rootPath, browsingPath) : rootAbsolute;
+	let browsingPath = '';
 
 	try {
-		const targetRelative = relative(rootAbsolute, targetPath);
-		if (targetRelative.startsWith(`..${sep}`) || targetRelative === '..') {
+		const normalizedCurrentPath = currentPath ? sanitizeRelativePath(currentPath) : '';
+		browsingPath = normalizedCurrentPath === '.' ? '' : normalizedCurrentPath;
+		const rootAbsolute = resolve(rootPath);
+		const targetPath = browsingPath ? resolve(rootAbsolute, browsingPath) : rootAbsolute;
+
+		const lexicalRelative = relative(rootAbsolute, targetPath);
+		if (lexicalRelative === '..' || lexicalRelative.startsWith(`..${sep}`) || isAbsolute(lexicalRelative)) {
 			throw new Error('Path must stay inside the mounted source root.');
 		}
-		const targetStat = await stat(targetPath);
+
+		const realRoot = await realpath(rootAbsolute);
+		const realTarget = await realpath(targetPath);
+		const targetRelative = relative(realRoot, realTarget);
+		if (targetRelative === '..' || targetRelative.startsWith(`..${sep}`) || isAbsolute(targetRelative)) {
+			throw new Error('Path must stay inside the mounted source root.');
+		}
+
+		const targetStat = await stat(realTarget);
 		if (!targetStat.isDirectory()) {
 			throw new Error('Selected path is not a directory.');
 		}
 
-		const entries = (await readdir(targetPath, { withFileTypes: true }))
+		const entries = (await readdir(realTarget, { withFileTypes: true }))
 			.filter((entry) => entry.isDirectory())
 			.map((entry) => {
 				const childPath = browsingPath ? `${browsingPath}/${entry.name}` : entry.name;
