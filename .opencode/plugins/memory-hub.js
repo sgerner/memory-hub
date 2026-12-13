@@ -474,20 +474,28 @@ function memoryTools(worktree) {
         kind: tool.schema.string().optional(),
         sourceAgent: tool.schema.string().optional(),
         reason: tool.schema.string().optional(),
+        metadata: tool.schema.string().optional(),
+        inheritProjectScope: tool.schema.boolean().optional(),
       },
       async execute(args) {
+        const metadata = parseJsonValue(args.metadata || "", {});
+        const body = {
+          previous_category: args.previousCategory,
+          previous_id: args.previousId,
+          content: args.content,
+          category: args.category || "agent",
+          kind: args.kind || "fact",
+          source_agent: args.sourceAgent || gatewayConfig().agent,
+          reason: args.reason || "Superseded by a corrected or newer memory",
+          metadata,
+        };
+        if (args.inheritProjectScope !== undefined) {
+          body.inherit_project_scope = args.inheritProjectScope;
+        }
         return memoryOutput(
           await gatewayRequest("/v1/memories/supersede", {
             method: "POST",
-            body: {
-              previous_category: args.previousCategory,
-              previous_id: args.previousId,
-              content: args.content,
-              category: args.category || "agent",
-              kind: args.kind || "fact",
-              source_agent: args.sourceAgent || gatewayConfig().agent,
-              reason: args.reason || "Superseded by a corrected or newer memory",
-            },
+            body,
           })
         );
       },

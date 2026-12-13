@@ -97,9 +97,24 @@ for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
     assert.equal(calls[1].compact, false);
     await call({ content: "convention" }, "memory_store");
     assert.equal(calls[2].metadata.project, "demo");
+    await call({ previousCategory: "agent", previousId: "7", content: "corrected repo-b fact" }, "memory_supersede");
+    assert.deepEqual(calls[3].metadata, {});
+    assert.equal("inherit_project_scope" in calls[3], false);
+    await call(
+      {
+        previousCategory: "documents",
+        previousId: "9",
+        content: "moved fact",
+        metadata: { project: "other-repo" },
+        inheritProjectScope: false,
+      },
+      "memory_supersede",
+    );
+    assert.deepEqual(calls[4].metadata, { project: "other-repo" });
+    assert.equal(calls[4].inherit_project_scope, false);
     assert.ok((await call({ query: "wrong" })).isError);
     assert.ok((await call({ query: "a".repeat(1001) })).isError);
-    assert.equal(calls.length, 4);
+    assert.equal(calls.length, 6);
   });
 }
 

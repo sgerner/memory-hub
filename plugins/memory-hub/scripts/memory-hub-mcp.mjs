@@ -206,9 +206,13 @@ function validateCategories(categories) {
   return categories;
 }
 
-function storeMetadata(category, value) {
+function objectMetadata(value) {
   const parsed = parseJson(value, {});
-  const result = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { ...parsed } : {};
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { ...parsed } : {};
+}
+
+function storeMetadata(category, value) {
+  const result = objectMetadata(value);
   if (category === "agent" && DEFAULT_PROFILE === "coding" && result.project === undefined) {
     const project = configuredProject();
     if (project) result.project = project;
@@ -594,24 +598,30 @@ server.registerTool(
       sourceAgent: z.string().default(DEFAULT_AGENT),
       reason: z.string().default("Superseded by a corrected or newer memory"),
       metadata: z.any().optional(),
+      inheritProjectScope: z.boolean().optional(),
     }),
   },
-  async ({ previousCategory, previousId, content, category, kind, sourceAgent, reason, metadata }) =>
-    textResult(
+  async ({ previousCategory, previousId, content, category, kind, sourceAgent, reason, metadata, inheritProjectScope }) => {
+    const body = {
+      previous_category: previousCategory,
+      previous_id: previousId,
+      content,
+      category,
+      kind,
+      source_agent: sourceAgent,
+      reason,
+      metadata: objectMetadata(metadata),
+    };
+    if (inheritProjectScope !== undefined) {
+      body.inherit_project_scope = inheritProjectScope;
+    }
+    return textResult(
       await gatewayRequest("/v1/memories/supersede", {
         method: "POST",
-        body: {
-          previous_category: previousCategory,
-          previous_id: previousId,
-          content,
-          category,
-          kind,
-          source_agent: sourceAgent,
-          reason,
-          metadata: storeMetadata(category, metadata),
-        },
+        body,
       })
-    )
+    );
+  }
 );
 
 server.registerTool(

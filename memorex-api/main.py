@@ -619,6 +619,7 @@ class MemorySupersede(BaseModel):
     previous_metadata: Optional[Dict[str, Any]] = None
     embedding_text: Optional[str] = None
     related_to: Optional[List[str]] = None
+    inherit_project_scope: bool = True
 
 class MemoryDelete(BaseModel):
     id: str
@@ -2282,12 +2283,43 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
         metadata.update(supersedes_category=data.previous_category, supersedes_id=str(previous_id))
         previous_metadata.update(superseded_by_category=data.category, superseded_by_id="")
 
+        explicit_scope_keys = ("project", "repo", "repository")
+        all_scope_keys = ("project", "repo", "repository", "enrichment_project")
+        has_explicit_scope = any(
+            safe_metadata_key(k) in explicit_scope_keys and v is not None and str(v).strip() != ""
+            for k, v in metadata.items()
+        )
+
         # Ensure schema columns before the write transaction because _ensure_table commits.
         with get_db_connection() as ddl_conn:
             with ddl_conn.cursor() as cur:
                 cur.execute("SELECT to_regclass(%s)", (prev_table_name,))
                 if not cur.fetchone()['to_regclass']:
                     raise HTTPException(status_code=404, detail="Memory not found")
+                if data.inherit_project_scope and not has_explicit_scope:
+                    prev_cols = existing_columns(cur, prev_table_name)
+                    scope_cols = [col for col in all_scope_keys if col in prev_cols]
+                    if scope_cols:
+                        cur.execute(
+                            f"SELECT {', '.join(scope_cols)} FROM {prev_table_name} WHERE id = %s",
+                            (previous_id,),
+                        )
+                        prev_row = cur.fetchone()
+                        if prev_row:
+                            inherited_scope: dict[str, str] = {}
+                            for key in explicit_scope_keys:
+                                if key in prev_row and prev_row[key] is not None:
+                                    cleaned = sanitize(str(prev_row[key])).strip()
+                                    if cleaned:
+                                        inherited_scope[key] = cleaned
+                            if not inherited_scope and "enrichment_project" in prev_row and prev_row["enrichment_project"] is not None:
+                                cleaned = sanitize(str(prev_row["enrichment_project"])).strip()
+                                if cleaned:
+                                    inherited_scope["project"] = cleaned
+                            for scope_key, scope_val in inherited_scope.items():
+                                for existing_key in [k for k in list(metadata.keys()) if safe_metadata_key(k) == scope_key]:
+                                    del metadata[existing_key]
+                                metadata[scope_key] = scope_val
             if data.previous_category == data.category:
                 _ensure_table(ddl_conn, data.category, {**previous_metadata, **metadata})
             else:

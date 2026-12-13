@@ -349,6 +349,7 @@ class MemorySupersede(MemoryStore):
     previous_category: str
     previous_id: str
     reason: str = Field(default="Superseded by a corrected or newer memory", max_length=500)
+    inherit_project_scope: bool = True
 
     @field_validator("previous_category")
     @classmethod
@@ -721,6 +722,7 @@ class MemoryService:
             "category": item.category,
             "metadata": metadata,
             "previous_metadata": previous_metadata,
+            "inherit_project_scope": item.inherit_project_scope,
         }
         if item.related_to:
             payload["related_to"] = item.related_to
@@ -903,6 +905,8 @@ async def memory_supersede(
     kind: str = "fact",
     source_agent: str = "unknown",
     reason: str = "Superseded by a corrected or newer memory",
+    metadata: dict[str, Any] | None = None,
+    inherit_project_scope: bool = True,
 ) -> dict[str, Any]:
     """Replace an obsolete memory while preserving history and linking the new version."""
     return await service.supersede(
@@ -914,6 +918,8 @@ async def memory_supersede(
             kind=kind,
             source_agent=source_agent,
             reason=reason,
+            metadata=metadata or {},
+            inherit_project_scope=inherit_project_scope,
         )
     )
 

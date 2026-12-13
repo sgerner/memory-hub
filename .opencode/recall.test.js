@@ -71,3 +71,37 @@ test("refuses unrelated content from a legacy gateway", async (t) => {
   const { tool } = await MemoryHubPlugin({});
   await assert.rejects(tool.memory_recall.execute({ query: "build", profile: "coding" }), /Unexpected/);
 });
+
+test("OpenCode memory_supersede forwards metadata and inheritProjectScope without injecting cwd project", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  delete process.env.MEMORY_HUB_PROFILE;
+  delete process.env.MEMORY_HUB_PROJECT;
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push({ url: String(url), body: JSON.parse(init.body) });
+    return Response.json({ memory: { id: 42 }, previous: { id: "7", status: "archived" } });
+  });
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/repo-a" });
+
+  // Without explicit metadata, cwd project ("repo-a") must NOT be injected so backend inherits original scope.
+  await tool.memory_supersede.execute({
+    previousCategory: "agent",
+    previousId: "7",
+    content: "corrected repo-b fact",
+  });
+  assert.deepEqual(requests[0].body.metadata, {});
+  assert.equal("inherit_project_scope" in requests[0].body, false);
+
+  // Explicit metadata and inheritProjectScope are forwarded cleanly.
+  await tool.memory_supersede.execute({
+    previousCategory: "documents",
+    previousId: "9",
+    content: "moved fact",
+    category: "agent",
+    metadata: JSON.stringify({ project: "other-repo", topic: "infra" }),
+    inheritProjectScope: false,
+  });
+  assert.deepEqual(requests[1].body.metadata, { project: "other-repo", topic: "infra" });
+  assert.equal(requests[1].body.inherit_project_scope, false);
+});
+

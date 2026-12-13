@@ -30,7 +30,7 @@ function usage() {
   memorex open <category> <id>
   memorex store <content> [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--related-to <id1,id2>]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
-  memorex supersede <category> <id> <content> [--new-category agent] [--kind fact] [--reason <text>] [--agent <name>]
+  memorex supersede <category> <id> <content> [--new-category agent] [--kind fact] [--reason <text>] [--agent <name>] [--meta key=value]
   memorex archive <category> <id> --reason <text> [--agent <name>]
   memorex forget <category> <id> --reason <text> [--agent <name>]
   memorex restore <category> <id> --reason <text> [--agent <name>]
@@ -600,7 +600,7 @@ async function main() {
           kind: options.kind,
           reason: options.reason,
           source_agent: options.agent,
-          metadata: storeMetadata(targetCategory, options.meta),
+          metadata: metadata(options.meta),
         }, config);
       }
       break;

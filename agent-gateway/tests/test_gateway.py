@@ -1526,3 +1526,96 @@ def test_mail_proxy_is_opt_in_and_rejects_memory_tokens(monkeypatch):
         monkeypatch.setattr(httpx.AsyncClient, "post", post)
         result = client.post("/v1/mail/list", json={}, headers=headers)
         assert result.status_code == 403 and result.headers["cache-control"] == "private, no-store"
+
+
+def test_supersede_rest_and_mcp_forward_metadata_and_inherit_project_scope(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    mcp_headers = {
+        "Authorization": "Bearer gateway-test",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    with TestClient(module.app) as client:
+        rest_resp = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "agent",
+                "previous_id": "12",
+                "content": "Unscoped replacement",
+                "category": "agent",
+                "inherit_project_scope": False,
+            },
+        )
+        assert rest_resp.status_code == 200
+
+        mcp_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_supersede",
+                    "arguments": {
+                        "previous_category": "documents",
+                        "previous_id": "15",
+                        "content": "Re-scoped fact",
+                        "category": "agent",
+                        "metadata": {"project": "other-repo", "topic": "deploy"},
+                        "inherit_project_scope": False,
+                    },
+                },
+            },
+        )
+        assert mcp_resp.status_code == 200
+        assert not mcp_resp.json()["result"].get("isError")
+
+        mcp_default_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_supersede",
+                    "arguments": {
+                        "previous_category": "agent",
+                        "previous_id": "16",
+                        "content": "Inherited fact",
+                    },
+                },
+            },
+        )
+        assert mcp_default_resp.status_code == 200
+        assert not mcp_default_resp.json()["result"].get("isError")
+
+    # Zero extra HTTP round trips: exactly 1 backend /supersede call per request.
+    assert len(module.service.backend.calls) == 3
+
+    path0, payload0 = module.service.backend.calls[0]
+    assert path0 == "/supersede"
+    assert payload0["inherit_project_scope"] is False
+    assert "project" not in payload0["metadata"]
+
+    path1, payload1 = module.service.backend.calls[1]
+    assert path1 == "/supersede"
+    assert payload1["metadata"]["project"] == "other-repo"
+    assert payload1["metadata"]["topic"] == "deploy"
+    assert payload1["inherit_project_scope"] is False
+
+    path2, payload2 = module.service.backend.calls[2]
+    assert path2 == "/supersede"
+    assert payload2["inherit_project_scope"] is True
+    assert "project" not in payload2["metadata"]
+
+    # Verify matches_project works for all inherited scope shapes.
+    assert module.matches_project({"metadata": {"project": "memory-hub"}}, "memory-hub")
+    assert module.matches_project({"metadata": {"repo": "sgerner/memory-hub"}}, "memory-hub")
+    assert module.matches_project({"metadata": {"repository": "sgerner/memory-hub"}}, "memory-hub")
+    assert module.matches_project({"metadata": {"enrichment_project": "memory-hub"}}, "memory-hub")
+
