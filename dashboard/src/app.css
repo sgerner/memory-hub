@@ -430,6 +430,109 @@ body::after {
 	margin-bottom: 0.4rem;
 }
 
+.hub-checkbox {
+	appearance: none;
+	-webkit-appearance: none;
+	width: 0.9rem;
+	height: 0.9rem;
+	border: 1px solid rgba(255, 255, 255, 0.22);
+	background: rgba(255, 255, 255, 0.03);
+	border-radius: 0;
+	display: inline-grid;
+	place-content: center;
+	cursor: pointer;
+	flex-shrink: 0;
+	transition: background 0.15s, border-color 0.15s;
+}
+.hub-checkbox:hover {
+	border-color: rgba(255, 255, 255, 0.4);
+}
+.hub-checkbox:checked {
+	background: var(--color-primary-500);
+	border-color: var(--color-primary-500);
+}
+.hub-checkbox:checked::before {
+	content: '';
+	width: 0.5rem;
+	height: 0.5rem;
+	background: #ffffff;
+	clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
+}
+.hub-checkbox:focus-visible {
+	outline: 2px solid var(--color-primary-300);
+	outline-offset: 2px;
+}
+
+/* ─── Recall explain diagnostics & breakdown ────────────────────────────── */
+.explain-badge {
+	display: inline-flex;
+	align-items: center;
+	font-family: var(--font-mono);
+	font-size: 0.6rem;
+	font-weight: 600;
+	letter-spacing: 0.12em;
+	text-transform: uppercase;
+	padding: 0.12rem 0.42rem;
+	border: 1px solid rgba(255, 255, 255, 0.16);
+	background: rgba(255, 255, 255, 0.05);
+	color: var(--color-surface-300);
+	border-radius: 0;
+}
+.explain-badge.hybrid {
+	border-color: color-mix(in srgb, var(--color-primary-400) 40%, transparent);
+	background: color-mix(in srgb, var(--color-primary-500) 14%, transparent);
+	color: var(--color-primary-300);
+}
+.explain-badge.warn {
+	border-color: color-mix(in srgb, var(--color-warning-400) 35%, transparent);
+	background: color-mix(in srgb, var(--color-warning-500) 12%, transparent);
+	color: var(--color-warning-400);
+	text-transform: none;
+	letter-spacing: 0.06em;
+}
+
+.explain-toggle {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.4rem;
+	margin-top: 0.6rem;
+	padding: 0;
+	background: transparent;
+	border: none;
+	font-family: var(--font-mono);
+	font-size: 0.68rem;
+	color: var(--text-subtle);
+	cursor: pointer;
+	transition: color 0.15s;
+}
+.explain-toggle:hover {
+	color: var(--color-surface-200);
+}
+.explain-toggle[aria-expanded='true'] {
+	color: var(--color-primary-300);
+}
+.explain-toggle:focus-visible {
+	outline: 2px solid var(--color-primary-300);
+	outline-offset: 2px;
+}
+
+.explain-breakdown {
+	margin-top: 0.6rem;
+	padding: 0.75rem 0.9rem;
+	background: rgba(6, 9, 15, 0.72);
+	border: 1px solid var(--border);
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 0.75rem;
+	font-family: var(--font-mono);
+	font-variant-numeric: tabular-nums;
+}
+@media (min-width: 640px) {
+	.explain-breakdown {
+		grid-template-columns: repeat(5, minmax(0, 1fr));
+	}
+}
+
 /* ─── Loading shimmer ────────────────────────────────────────────────────── */
 .shimmer {
 	position: relative;

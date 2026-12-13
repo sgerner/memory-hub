@@ -244,7 +244,11 @@ function compactHit(row) {
   const flattened = text.replace(/\s+/gu, " ").trim();
   const chars = [...flattened];
   const summary = chars.length > 260 ? `${chars.slice(0, 259).join("")}…` : flattened;
-  return { category, id, summary };
+  const hit = { category, id, summary };
+  if (row.explanation && typeof row.explanation === "object") {
+    hit.explanation = row.explanation;
+  }
+  return hit;
 }
 
 function compactRecall(response, allowedCategories) {
@@ -252,7 +256,7 @@ function compactRecall(response, allowedCategories) {
   if (Array.isArray(response)) return results;
 
   const compact = { results };
-  for (const key of ["success", "partial", "failed_categories", "timed_out_categories", "searched_categories"]) {
+  for (const key of ["success", "partial", "failed_categories", "timed_out_categories", "searched_categories", "explanation"]) {
     if (Object.hasOwn(response, key)) compact[key] = response[key];
   }
   return compact;
@@ -320,10 +324,11 @@ server.registerTool(
       limit: z.number().int().min(1).max(50).optional(),
       full: z.boolean().optional(),
       includeInactive: z.boolean().optional(),
+      explain: z.boolean().optional(),
       metadata: z.any().optional(),
     }),
   },
-  async ({ query, profile, project, categories, limit, full, includeInactive, metadata }) => {
+  async ({ query, profile, project, categories, limit, full, includeInactive, explain, metadata }) => {
     const selectedProfile = profile || DEFAULT_PROFILE;
     const requestedCategories = validateCategories(categories ?? PROFILE_CATEGORIES[selectedProfile]);
     const selectedProject = project !== undefined
@@ -339,6 +344,7 @@ server.registerTool(
         categories: requestedCategories,
         limit: limit ?? 3,
         include_inactive: includeInactive ?? false,
+        ...(explain ? { explain: true } : {}),
         metadata: parseJson(metadata, {}),
       },
     });

@@ -4,15 +4,35 @@
 	import { fade, fly } from 'svelte/transition';
 	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
 	import { memoryHref } from '$lib/memory-reader';
+	import {
+		formatRecallDiagnostics,
+		formatScoreBreakdown,
+		resolveRowScore
+	} from '$lib/recall-explain';
 
 	let { data, form } = $props();
 
 	let pendingAction = $state<string | null>(null);
+	let expandedBreakdowns = $state<Record<string, boolean>>({});
 	const loadingRows = [0, 1, 2];
+
+	const recallDiagnostics = $derived(formatRecallDiagnostics(form?.recallExplanation));
+
+	const breakdownKey = (memory: { category: string; id: string }) => `${memory.category}:${memory.id}`;
+
+	const toggleBreakdown = (key: string) => {
+		expandedBreakdowns = {
+			...expandedBreakdowns,
+			[key]: !expandedBreakdowns[key]
+		};
+	};
 
 	const makeEnhancer = (action: string) => {
 		return () => {
 			pendingAction = action;
+			if (action === 'recall') {
+				expandedBreakdowns = {};
+			}
 			return async ({ update }: { update: () => Promise<void> }) => {
 				try { await update(); } finally { pendingAction = null; }
 			};
@@ -152,16 +172,32 @@
 					</div>
 				</div>
 
-				<div class="flex flex-wrap items-center gap-4 mt-5">
-					<div class="flex-1 min-w-36">
+				<div class="flex flex-wrap items-center justify-between gap-4 mt-5">
+					<div class="flex-1 min-w-36 max-w-xs">
 						<label class="sr-only" for="query-category">Category</label>
-						<select id="query-category" class="field-select" name="category">
+						<select
+							id="query-category"
+							class="field-select"
+							name="category"
+							value={form?.operation === 'recall' ? (form.category ?? '') : ''}
+						>
 							<option value="">All categories</option>
 							{#each data.categories as cat}
 								<option value={cat}>{cat}</option>
 							{/each}
 						</select>
 					</div>
+					<label class="inline-flex items-center gap-2.5 cursor-pointer select-none font-mono text-xs text-surface-300">
+						<input
+							id="query-explain"
+							type="checkbox"
+							name="explain"
+							value="true"
+							class="hub-checkbox"
+							checked={form?.operation === 'recall' ? Boolean(form.explain) : false}
+						/>
+						<span>Explain ranking</span>
+					</label>
 					<button class="btn-primary" type="submit" disabled={actionBusy('recall')}>
 						{#if actionBusy('recall')}
 							<span class="pulse-dot mr-2"></span>searching
@@ -233,7 +269,7 @@
 	     ══════════════════════════════════════════════════════════════════ -->
 	{#if form?.recallResults || (actionBusy('recall') && !form?.recallResults)}
 		<section class="mb-16" aria-labelledby="recall-results-heading" transition:fly={{ y: 16, duration: 240 }}>
-			<div class="flex items-center justify-between mb-6">
+			<div class="flex flex-wrap items-center justify-between gap-3 mb-6">
 				<div class="flex items-center gap-3">
 					<h2 id="recall-results-heading" class="section-label">Results</h2>
 					{#if form?.recallResults}
@@ -242,6 +278,14 @@
 						</span>
 					{/if}
 				</div>
+				{#if recallDiagnostics}
+					<div class="flex flex-wrap items-center gap-2.5 font-mono text-[0.68rem] text-muted" data-testid="recall-diagnostics">
+						<span>{recallDiagnostics.summary}</span>
+						{#each recallDiagnostics.warnings as warning}
+							<span class="explain-badge warn">{warning}</span>
+						{/each}
+					</div>
+				{/if}
 				{#if form?.recallResults}
 					<a href="/" class="ghost-btn">dismiss</a>
 				{/if}
@@ -261,6 +305,9 @@
 						{#each form.recallResults as memory (memory.id)}
 							{@const provenance = formatProvenance(memory)}
 							{@const date = dateLabel(memory)}
+							{@const scoreSummary = resolveRowScore(memory)}
+							{@const rowKey = breakdownKey(memory)}
+							{@const breakdownOpen = Boolean(expandedBreakdowns[rowKey])}
 							<div class="memory-row" transition:fly={{ y: 8, duration: 160 }}>
 								<div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
 									<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
@@ -277,19 +324,24 @@
 											</span>
 										{/if}
 									</div>
-									{#if typeof memory.distance === "number" && Number.isFinite(memory.distance)}
-										<div class="flex items-center gap-2 shrink-0">
-											<span class="font-mono text-[0.6rem] text-surface-400">
-												sim {(1 - memory.distance).toFixed(3)}
+									<div class="flex items-center gap-2.5 shrink-0">
+										{#if scoreSummary.badge}
+											<span class="explain-badge {scoreSummary.badgeTone === 'hybrid' ? 'hybrid' : ''}">
+												{scoreSummary.badge}
 											</span>
+										{/if}
+										<span class="font-mono text-[0.62rem] text-surface-300 tabular-nums">
+											{scoreSummary.label}
+										</span>
+										{#if scoreSummary.barWidth !== null}
 											<div class="w-16 h-1 bg-white/10 overflow-hidden">
 												<div
-													class="h-full bg-primary-500"
-													style="width: {Math.max(8, Math.min(100, (1 - memory.distance) * 100))}%"
+													class="h-full {scoreSummary.barTone === 'primary' ? 'bg-primary-500' : 'bg-surface-400'}"
+													style="width: {scoreSummary.barWidth}%"
 												></div>
 											</div>
-										</div>
-									{/if}
+										{/if}
+									</div>
 								</div>
 								{#if provenance}
 									<p class="memory-provenance" title={provenance}>{provenance}</p>
@@ -299,6 +351,35 @@
 									href={memoryHref(memory.category, memory.id)}
 									aria-label={`Read source: ${String(memory.document).replace(/\s+/g, ' ').trim().slice(0, 120)}`}
 								>{memory.document}</a>
+								{#if memory.explanation}
+									{@const breakdownId = `breakdown-${memory.category}-${memory.id}`}
+									<div>
+										<button
+											type="button"
+											class="explain-toggle"
+											aria-expanded={breakdownOpen}
+											aria-controls={breakdownId}
+											onclick={() => toggleBreakdown(rowKey)}
+										>
+											<span aria-hidden="true">{breakdownOpen ? '▾' : '▸'}</span>
+											<span>Score breakdown</span>
+										</button>
+										{#if breakdownOpen}
+											<div id={breakdownId} class="explain-breakdown">
+												{#each formatScoreBreakdown(memory.explanation) as metric}
+													<div class="flex flex-col gap-0.5">
+														<span class="text-[0.6rem] uppercase tracking-[0.08em] text-subtle">
+															{metric.label}
+														</span>
+														<span class="text-xs {metric.highlight ? 'text-primary-300 font-semibold' : 'text-surface-200'}">
+															{metric.value}
+														</span>
+													</div>
+												{/each}
+											</div>
+										{/if}
+									</div>
+								{/if}
 							</div>
 						{/each}
 					</div>

@@ -71,3 +71,51 @@ test("refuses unrelated content from a legacy gateway", async (t) => {
   const { tool } = await MemoryHubPlugin({});
   await assert.rejects(tool.memory_recall.execute({ query: "build", profile: "coding" }), /Unexpected/);
 });
+
+test("OpenCode memory_recall forwards opt-in explain and preserves explanation in compact mode", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  delete process.env.MEMORY_HUB_PROFILE;
+  delete process.env.MEMORY_HUB_PROJECT;
+  const requests = [];
+  const hitExplanation = {
+    matched_via: "lexical",
+    vector_score: 0,
+    text_score: 0.64,
+    recency_multiplier: 1,
+    hybrid_score: 0.64,
+    cross_encoder_score: null,
+    ranked_by: "hybrid",
+  };
+  const topExplanation = {
+    reranker_applied: false,
+    lexical_timed_out: false,
+    budget_timed_out: false,
+    cache_hit: false,
+    latency_ms: 48,
+  };
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    const body = JSON.parse(init.body);
+    requests.push(body);
+    if (body.explain) {
+      return Response.json({
+        results: [{ category: "code", id: "mem-2", summary: "Traefik forwardAuth", explanation: hitExplanation }],
+        explanation: topExplanation,
+      });
+    }
+    return Response.json({
+      results: [{ category: "code", id: "mem-2", summary: "Traefik forwardAuth" }],
+    });
+  });
+
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+  const defaultOut = JSON.parse(await tool.memory_recall.execute({ query: "forwardAuth" }));
+  assert.equal("explain" in requests[0], false);
+  assert.equal("explanation" in defaultOut, false);
+  assert.equal("explanation" in defaultOut.results[0], false);
+
+  const explainOut = JSON.parse(await tool.memory_recall.execute({ query: "forwardAuth", explain: true }));
+  assert.equal(requests[1].explain, true);
+  assert.equal(requests[1].compact, true);
+  assert.deepEqual(explainOut.explanation, topExplanation);
+  assert.deepEqual(explainOut.results[0].explanation, hitExplanation);
+});

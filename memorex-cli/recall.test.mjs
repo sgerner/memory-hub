@@ -169,3 +169,79 @@ test("explicit recall project overrides the environment and rejects blank scope"
   await assert.rejects(recall(" "), /nonblank/);
   assert.equal(calls.length, 1);
 });
+
+for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
+  test(plugin + " MCP forwards opt-in explain and preserves explanation in compact mode", async t => {
+    const calls = [];
+    const hitExplanation = {
+      matched_via: "hybrid",
+      vector_score: 0.842,
+      text_score: 0.61,
+      recency_multiplier: 0.96,
+      hybrid_score: 0.781,
+      cross_encoder_score: 0.914,
+      ranked_by: "cross_encoder",
+    };
+    const topExplanation = {
+      reranker_applied: true,
+      lexical_timed_out: true,
+      budget_timed_out: false,
+      cache_hit: false,
+      latency_ms: 142,
+    };
+    const server = createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      calls.push(body);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (body.explain) {
+        res.end(JSON.stringify({
+          results: [{
+            category: "agent",
+            id: "mem-1",
+            summary: "Prefer Authentik forward auth.",
+            explanation: hitExplanation,
+          }],
+          searched_categories: body.categories,
+          explanation: topExplanation,
+        }));
+        return;
+      }
+      res.end(JSON.stringify({
+        results: [{ category: "agent", id: "mem-1", summary: "Prefer Authentik forward auth." }],
+        searched_categories: body.categories,
+      }));
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+
+    const url = "http://127.0.0.1:" + server.address().port;
+    const env = { PATH: process.env.PATH, MEMORY_GATEWAY_URL: url, MEMORY_GATEWAY_TOKEN: "test" };
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    t.after(() => client.close());
+
+    const defaultRes = await client.callTool({ name: "memory_recall", arguments: { query: "forward auth" } });
+    assert.ok(!defaultRes.isError, defaultRes.content[0].text);
+    assert.equal("explain" in calls[0], false, "explain must be omitted by default");
+    const defaultPayload = JSON.parse(defaultRes.content[0].text);
+    assert.equal("explanation" in defaultPayload, false);
+    assert.deepEqual(Object.keys(defaultPayload.results[0]).sort(), ["category", "id", "summary"]);
+
+    const explainRes = await client.callTool({
+      name: "memory_recall",
+      arguments: { query: "forward auth", explain: true },
+    });
+    assert.ok(!explainRes.isError, explainRes.content[0].text);
+    assert.equal(calls[1].explain, true);
+    assert.equal(calls[1].compact, true);
+    const explainPayload = JSON.parse(explainRes.content[0].text);
+    assert.deepEqual(explainPayload.explanation, topExplanation);
+    assert.deepEqual(explainPayload.results[0].explanation, hitExplanation);
+  });
+}

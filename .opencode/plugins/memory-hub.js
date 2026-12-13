@@ -258,6 +258,7 @@ function memoryTools(worktree) {
         full: tool.schema.boolean().optional(),
         limit: tool.schema.number().int().min(1).max(50).optional(),
         includeInactive: tool.schema.boolean().optional(),
+        explain: tool.schema.boolean().optional(),
         metadata: tool.schema.string().optional(),
       },
       async execute(args) {
@@ -274,6 +275,7 @@ function memoryTools(worktree) {
             query, profile, categories, project: scope || undefined,
             compact: !args.full, limit: args.limit ?? 3,
             include_inactive: args.includeInactive ?? false,
+            ...(args.explain ? { explain: true } : {}),
             metadata: parseJsonValue(args.metadata, {}),
           },
         });
