@@ -127,3 +127,17 @@ def test_forget_removes_derived_history_and_orphan_entities(tmp_path):
     assert atlas.run(path, "one", "facts", {})["items"] == []
     assert atlas.run(path, "one", "people", {})["items"] == []
     assert atlas.run(path, "one", "projects", {})["items"] == []
+
+
+def test_bulk_replay_and_rollback(tmp_path):
+    import atlas
+    import pytest
+
+    path = tmp_path / "test.sqlite"
+    item = dict(
+        category="documents", id="42", title="Memo", text="Test", projects=["Core"]
+    )
+    atlas.ingest_batch(path, "operator", [item, item])
+    with pytest.raises(ValueError):
+        atlas.ingest_batch(path, "operator", [dict(item, id="43"), {}])
+    assert len(atlas.run(path, "operator", "sources", {})["items"]) == 1

@@ -29,3 +29,9 @@ to .env and preserves existing settings. Recreate the dashboard to load it.
 The dashboard, operator and Hermes use the shared personal dataset. Keep
 restricted agents on the original knowledge tools. The registry stores just
 the first 420 characters of each indexed body with the link to its original.
+
+For large histories, add `--history-batches 10`. Each round handles up to
+1,000 active records per category in one local transaction per category
+under the same pump lock. Run on the personal bridge host with HUB_HOME
+set to its state parent. The ordinary path handles any remaining deletions.
+Repeat without --seed to resume. No history scan creates reminders.

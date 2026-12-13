@@ -66,6 +66,8 @@ def _schema(db):
         record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
         type TEXT NOT NULL, entity_id INTEGER NOT NULL REFERENCES entities(id),
         PRIMARY KEY(record_id,type,entity_id));
+      CREATE INDEX IF NOT EXISTS alias_entity ON aliases(entity_id);
+      CREATE INDEX IF NOT EXISTS linked_entity ON source_entities(entity_id,type);
       CREATE INDEX IF NOT EXISTS sources_time ON sources(occurred_at);
       CREATE INDEX IF NOT EXISTS records_time ON records(occurred_at);
     """)
@@ -218,10 +220,10 @@ def _record_rows(db, where="", params=(), limit=50):
     return result
 
 
-def _list_entities(db, kind):
+def _list_entities(db, kind, limit):
     rows = db.execute(
-        "SELECT id,name FROM entities WHERE type=? AND merged_into IS NULL ORDER BY name COLLATE NOCASE",
-        (kind,),
+        "SELECT id,name FROM entities WHERE type=? AND merged_into IS NULL ORDER BY name COLLATE NOCASE LIMIT ?",
+        (kind, limit),
     ).fetchall()
     items = []
     for entity_id, name in rows:
@@ -242,6 +244,49 @@ def _list_entities(db, kind):
     return items
 
 
+def _ingest(db, actor, args):
+    category, sid = args.get("category"), args.get("id")
+    title, content = args.get("title"), args.get("text")
+    if not all(isinstance(v, str) and v.strip() for v in (category, sid, title)):
+        raise ValueError("category, id, and title are required strings")
+    if not isinstance(content, str):
+        raise ValueError("text is required as a string")
+    occurred = _time(args.get("occurred_at"))
+    existing = db.execute(
+        "SELECT occurred_at,ingested_by FROM sources WHERE category=? AND id=?",
+        (category, sid),
+    ).fetchone()
+    if existing and "occurred_at" not in args:
+        occurred = existing[0]
+    db.execute(
+        """INSERT INTO sources(category,id,title,text,url,occurred_at,ingested_by,ingested_at)
+      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(category,id) DO UPDATE SET title=excluded.title,text=excluded.text,
+      url=excluded.url,occurred_at=excluded.occurred_at""",
+        (
+            category,
+            sid,
+            title.strip(),
+            content,
+            args.get("url"),
+            occurred,
+            actor,
+            _now(),
+        ),
+    )
+    _attach_names(db, "source_entities", category, sid, "person", args.get("people"))
+    _attach_names(db, "source_entities", category, sid, "project", args.get("projects"))
+    return category, sid, existing
+
+
+def ingest_batch(path, actor, items):
+    """Apply a bounded local snapshot as one transaction without returning bodies."""
+    with closing(sqlite3.connect(path, timeout=15)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        _schema(db)
+        for item in items:
+            _ingest(db, actor, item)
+
+
 def run(path, actor, action, args):
     """Run an Atlas operation. Data is shared by all actors using the same DB path."""
     if not isinstance(args, dict):
@@ -250,42 +295,7 @@ def run(path, actor, action, args):
         db.execute("PRAGMA foreign_keys=ON")
         _schema(db)
         if action == "ingest":
-            category, sid = args.get("category"), args.get("id")
-            title, content = args.get("title"), args.get("text")
-            if not all(
-                isinstance(v, str) and v.strip() for v in (category, sid, title)
-            ):
-                raise ValueError("category, id, and title are required strings")
-            if not isinstance(content, str):
-                raise ValueError("text is required as a string")
-            occurred = _time(args.get("occurred_at"))
-            existing = db.execute(
-                "SELECT occurred_at,ingested_by FROM sources WHERE category=? AND id=?",
-                (category, sid),
-            ).fetchone()
-            if existing and "occurred_at" not in args:
-                occurred = existing[0]
-            db.execute(
-                """INSERT INTO sources(category,id,title,text,url,occurred_at,ingested_by,ingested_at)
-              VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(category,id) DO UPDATE SET title=excluded.title,text=excluded.text,
-              url=excluded.url,occurred_at=excluded.occurred_at""",
-                (
-                    category,
-                    sid,
-                    title.strip(),
-                    content,
-                    args.get("url"),
-                    occurred,
-                    actor,
-                    _now(),
-                ),
-            )
-            _attach_names(
-                db, "source_entities", category, sid, "person", args.get("people")
-            )
-            _attach_names(
-                db, "source_entities", category, sid, "project", args.get("projects")
-            )
+            category, sid, existing = _ingest(db, actor, args)
             return {
                 "source": _source_rows(
                     db, "WHERE category=? AND id=?", (category, sid), 1
@@ -365,7 +375,9 @@ def run(path, actor, action, args):
         if action in ("people", "projects"):
             return {
                 "items": _list_entities(
-                    db, "person" if action == "people" else "project"
+                    db,
+                    "person" if action == "people" else "project",
+                    _limit(args.get("limit")),
                 )
             }
         if action == "merge":

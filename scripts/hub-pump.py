@@ -96,6 +96,14 @@ def deliver(event):
         for tool in ("radar", "atlas"):
             call(tool, "forget", **ref)
         return
+    source, item = normalize(row, ref)
+    call("atlas", "ingest", **source)
+    if not event.get("historical"):
+        call("radar", "scan", items=[item])
+
+
+def normalize(row, ref):
+    cat, mid = ref["category"], ref["id"]
     meta = row["meta"]
     body = row["body"] or ""
     title = meta.get("subject") or meta.get("title") or body.strip().partition("\n")[0]
@@ -112,9 +120,41 @@ def deliver(event):
     )
     if meta["created_at"]:
         source["occurred_at"] = meta["created_at"]
-    call("atlas", "ingest", **source)
-    if not event.get("historical"):
-        call("radar", "scan", items=[item])
+    return source, item
+
+
+def history(home, size):
+    # Host-local import uses the same SQLite writer under the pump lock.
+    sys.path.insert(0, str(ROOT.parent / "agent-gateway"))
+    import atlas
+
+    total = 0
+    for cat in CATEGORIES:
+        if sql(f"SELECT 1 FROM hub_pending WHERE category='{cat}' AND historical LIMIT 1") != ["1"]:
+            continue
+        rows = sql(f"""SELECT json_build_object('revision',p.revision,'id',t.id,
+            'body',left(t.document,420),'meta',
+            (SELECT row_to_json(m) FROM (SELECT {columns(cat)}) m))
+            FROM hub_pending p JOIN memory_{cat} t ON t.id=p.source_id
+            WHERE p.category='{cat}' AND p.historical AND p.due<=now()
+            ORDER BY p.revision LIMIT {size}""")
+        items, revisions = [], []
+        for line in rows:
+            row = json.loads(line)
+            if row["meta"]["lifecycle_status"] not in (None, "active"):
+                continue
+            ref = dict(category=cat, id=str(row["id"]))
+            items.append(normalize(row, ref)[0])
+            revisions.append(str(int(row["revision"])))
+        if items:
+            atlas.ingest_batch(home / "state/atlas.sqlite", "operator", items)
+            sql(
+                "DELETE FROM hub_pending WHERE historical AND revision IN ("
+                + ",".join(revisions)
+                + ")"
+            )
+            total += len(items)
+    return total
 
 
 def process(limit):
@@ -164,6 +204,7 @@ def main():
         "--seed", type=int, default=0, help="Queue latest N per source for history only"
     )
     cli.add_argument("--limit", type=int, default=100)
+    cli.add_argument("--history-batches", type=int, default=0)
     args = cli.parse_args()
     if not 0 <= args.limit <= 10000 or args.seed < 0:
         cli.error("Invalid count")
@@ -177,9 +218,15 @@ def main():
             sql((ROOT / "outbox.sql").read_text())
         if args.seed:
             for cat in CATEGORIES:
+                active = "WHERE lifecycle_status IS NULL OR lifecycle_status='active'" if "t.lifecycle_status" in columns(cat) else ""
                 sql(f"""INSERT INTO hub_pending(category,source_id,historical)
-                    SELECT '{cat}',id,true FROM memory_{cat} ORDER BY id DESC LIMIT {args.seed}
+                    SELECT '{cat}',id,true FROM memory_{cat} {active} ORDER BY id DESC LIMIT {args.seed}
                     ON CONFLICT DO NOTHING""")
+        for _ in range(args.history_batches):
+            count = history(home, 1000)
+            print("Indexed", count, flush=True)
+            if not count:
+                break
         if args.limit:
             os.environ["HUB_AGENT_TOKEN"] = (
                 (home / "clients/operator").read_text().strip()
