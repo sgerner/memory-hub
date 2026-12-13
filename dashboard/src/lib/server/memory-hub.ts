@@ -20,11 +20,35 @@ const RELATIVE_PATH = /^[a-zA-Z0-9._/-]+$/;
 export type JsonRecord = Record<string, unknown>;
 
 export async function readJson<T>(path: string, fallback: T): Promise<T> {
+	// Only a missing file may use the fallback. Permission and parse
+	// failures must surface: returning defaults would let the next save
+	// silently overwrite unreadable or corrupt settings with empty ones.
+	let raw: string;
 	try {
-		const raw = await readFile(path, 'utf-8');
+		raw = await readFile(path, 'utf-8');
+	} catch (error) {
+		const code =
+			typeof error === 'object' && error !== null && 'code' in error
+				? (error as NodeJS.ErrnoException).code
+				: undefined;
+		if (code === 'ENOENT') {
+			return fallback;
+		}
+		if (code === 'EACCES' || code === 'EPERM') {
+			console.error(`Permission denied reading ${path}:`, error);
+		} else {
+			console.error(`Failed reading ${path}:`, error);
+		}
+		throw error;
+	}
+
+	try {
 		return JSON.parse(raw) as T;
 	} catch {
-		return fallback;
+		// Parse exceptions can include a fragment of a credential.
+		const message = `Invalid JSON in ${path}`;
+		console.error(message);
+		throw new SyntaxError(message);
 	}
 }
 

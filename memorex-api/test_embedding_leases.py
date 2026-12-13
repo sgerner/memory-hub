@@ -537,7 +537,7 @@ class EmbeddingLeaseTests(unittest.TestCase):
             sleep_durations.append(seconds)
             raise _StopLoop()
 
-        async def fake_migrate_table(category):
+        async def fake_migrate_table(category, conn=None):
             return 0
 
         async def fake_connect():
@@ -566,6 +566,210 @@ class EmbeddingLeaseTests(unittest.TestCase):
                 asyncio.run(migrate_vectors.main())
 
         self.assertEqual(sleep_durations, [5])
+
+    def test_ten_minute_ollama_outage_recovers_without_stranding_and_empty_text_stays_failed(self):
+        self.db.insert_row(
+            id=50,
+            document="first valid memory",
+            embedding=None,
+            embedding_status="pending",
+            embedding_available_at=str(self.now - 1),
+        )
+        self.db.insert_row(
+            id=51,
+            document="second valid memory",
+            embedding=None,
+            embedding_status="pending",
+            embedding_available_at=str(self.now - 1),
+        )
+        self.db.insert_row(
+            id=52,
+            document="   ",
+            embedding=None,
+            embedding_status="pending",
+            embedding_available_at=str(self.now - 1),
+        )
+
+        ollama_healthy = False
+
+        class _OutageResponse:
+            def __init__(self, healthy):
+                self.status = 200 if healthy else 503
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def json(self):
+                return {"embedding": [0.2, 0.8]}
+
+            async def text(self):
+                return "service unavailable"
+
+        class _OutageSession:
+            def post(self, url, json=None, timeout=None):
+                return _OutageResponse(ollama_healthy)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        async def fake_connect():
+            return self.db
+
+        with self._patch_env(), \
+             patch.object(migrate_vectors, "EMBEDDING_BACKOFF_JITTER_RATIO", 0.0), \
+             patch.object(migrate_vectors, "connect_db_with_retry", side_effect=fake_connect), \
+             patch.object(migrate_vectors.aiohttp, "ClientSession", return_value=_OutageSession()), \
+             patch.object(migrate_vectors.time, "time", side_effect=lambda: self.now):
+            # Simulate a 10-minute (600s) Ollama outage in 30s ticks
+            for _ in range(21):
+                asyncio.run(migrate_vectors.migrate_table("agent"))
+                self.now += 30.0
+
+            # Empty text row failed on attempt 1 with NULL embedding_available_at and was never re-claimed
+            empty_row = self.db.get_row(52)
+            self.assertEqual(empty_row["embedding_status"], "failed")
+            self.assertIsNone(empty_row["embedding_available_at"])
+            self.assertEqual(empty_row["embedding_attempts"], 1)
+
+            # Valid rows are still in retry (not stranded in permanent failed)
+            for row_id in (50, 51):
+                row = self.db.get_row(row_id)
+                self.assertEqual(row["embedding_status"], "retry")
+                self.assertIsNotNone(row["embedding_available_at"])
+
+            # Ollama recovers -> advance past next backoff window and run worker
+            ollama_healthy = True
+            max_avail = max(
+                float(self.db.get_row(50)["embedding_available_at"]),
+                float(self.db.get_row(51)["embedding_available_at"]),
+            )
+            self.now = max_avail + 1.0
+            processed = asyncio.run(migrate_vectors.migrate_table("agent"))
+
+        self.assertEqual(processed, 2)
+        for row_id in (50, 51):
+            row = self.db.get_row(row_id)
+            self.assertEqual(row["embedding_status"], "done")
+            self.assertEqual(row["embedding"], "[0.2,0.8]")
+            self.assertIsNone(row["embedding_available_at"])
+        # Empty text row still never re-claimed
+        self.assertEqual(self.db.get_row(52)["embedding_attempts"], 1)
+
+    def test_cooldown_self_healing_reclaims_transient_failed_row_and_reports_degraded(self):
+        self.db.insert_row(
+            id=60,
+            document="transiently failing doc",
+            embedding=None,
+            embedding_status="pending",
+            embedding_available_at=str(self.now - 1),
+        )
+
+        ollama_healthy = False
+
+        class _ToggleResponse:
+            def __init__(self, healthy):
+                self.status = 200 if healthy else 503
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def json(self):
+                return {"embedding": [0.6, 0.4]}
+
+            async def text(self):
+                return "upstream 503"
+
+        class _ToggleSession:
+            def post(self, url, json=None, timeout=None):
+                return _ToggleResponse(ollama_healthy)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        async def fake_connect():
+            return self.db
+
+        saved_statuses = []
+
+        class _StopLoop(Exception):
+            pass
+
+        async def fake_sleep(seconds):
+            raise _StopLoop()
+
+        with self._patch_env(), \
+             patch.object(migrate_vectors, "EMBEDDING_MAX_ATTEMPTS", 2), \
+             patch.object(migrate_vectors, "EMBEDDING_BACKOFF_JITTER_RATIO", 0.0), \
+             patch.object(migrate_vectors, "EMBEDDING_FAILED_COOLDOWN_SECONDS", 1800.0), \
+             patch.object(migrate_vectors, "connect_db_with_retry", side_effect=fake_connect), \
+             patch.object(migrate_vectors.aiohttp, "ClientSession", return_value=_ToggleSession()), \
+             patch.object(migrate_vectors.time, "time", side_effect=lambda: self.now):
+            # Attempt 1 -> retry
+            asyncio.run(migrate_vectors.migrate_table("agent"))
+            row = self.db.get_row(60)
+            self.assertEqual(row["embedding_status"], "retry")
+            self.assertEqual(row["embedding_attempts"], 1)
+
+            # Attempt 2 -> failed with 1800s cooldown scheduled
+            self.now = float(row["embedding_available_at"]) + 1.0
+            asyncio.run(migrate_vectors.migrate_table("agent"))
+            row = self.db.get_row(60)
+            self.assertEqual(row["embedding_status"], "failed")
+            self.assertEqual(row["embedding_attempts"], 2)
+            self.assertIsNotNone(row["embedding_available_at"])
+            cooldown_until = float(row["embedding_available_at"])
+            self.assertAlmostEqual(cooldown_until, self.now + 1800.0, delta=1.0)
+
+            # Before cooldown expires: not claimed, and main() reports degraded with failed_items=1
+            self.now += 600.0
+            self.assertEqual(asyncio.run(migrate_vectors.migrate_table("agent")), 0)
+            self.assertEqual(self.db.get_row(60)["embedding_attempts"], 2)
+
+            with patch.dict(os.environ, {"MEMORY_CATEGORIES": "agent"}), \
+                 patch.object(migrate_vectors, "save_status", side_effect=saved_statuses.append), \
+                 patch.object(migrate_vectors.asyncio, "sleep", side_effect=fake_sleep):
+                with self.assertRaises(_StopLoop):
+                    asyncio.run(migrate_vectors.main())
+
+            self.assertEqual(saved_statuses[-1]["status"], "degraded")
+            self.assertEqual(saved_statuses[-1]["details"]["failed_items"], 1)
+
+            # After cooldown expires and Ollama recovers: row self-heals to done
+            ollama_healthy = True
+            self.now = cooldown_until + 1.0
+            any_left, due_left, failed_count = migrate_vectors._check_remaining_work(self.db, ["agent"])
+            self.assertTrue(any_left)
+            self.assertTrue(due_left)
+            self.assertEqual(failed_count, 1)
+
+            processed = asyncio.run(migrate_vectors.migrate_table("agent"))
+            self.assertEqual(processed, 1)
+            healed = self.db.get_row(60)
+            self.assertEqual(healed["embedding_status"], "done")
+            self.assertEqual(healed["embedding"], "[0.6,0.4]")
+            self.assertIsNone(healed["embedding_available_at"])
+            self.assertEqual(healed["embedding_attempts"], 3)
+
+            # Once healed, main() reports idle again
+            saved_statuses.clear()
+            with patch.dict(os.environ, {"MEMORY_CATEGORIES": "agent"}), \
+                 patch.object(migrate_vectors, "save_status", side_effect=saved_statuses.append), \
+                 patch.object(migrate_vectors.asyncio, "sleep", side_effect=fake_sleep):
+                with self.assertRaises(_StopLoop):
+                    asyncio.run(migrate_vectors.main())
+            self.assertEqual(saved_statuses[-1]["status"], "idle")
 
 
 if __name__ == "__main__":

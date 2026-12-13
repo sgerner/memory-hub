@@ -1,14 +1,32 @@
+import base64
+import concurrent.futures
 import json
+import sqlite3
+import threading
+import time
+
+
+import os
+import shutil
+import sqlite3
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
 from unittest.mock import Mock
 
 import pytest
 import mail_actions as mail
+import mail_drafts
 
 TOKEN = "t" * 40
 ADMIN = "z" * 40
-POLICY = {"accounts": {"one": {}, "two": {}}, "agents": {
+POLICY = {"accounts": {"one": {}, "two": {}, "g": {"provider": "gmail"}}, "agents": {
     "agent": {"sha256": mail.digest(TOKEN), "accounts": {"one": list(mail.READS | mail.WRITES)}}}}
 ID = dict(account="one", folder="INBOX", uid=1, uidvalidity="2", message_id="a@b")
+DRAFT_ID = mail_drafts._encode_draft_id("a" * 32, "Drafts", "222", 1)
+OTHER_DRAFT_ID = mail_drafts._encode_draft_id("b" * 32, "Drafts", "222", 2)
 
 
 @pytest.fixture
@@ -83,17 +101,17 @@ def test_uncertain_no_automatic_retry(client):
 def test_dashboard_review_and_duplicate_send(client):
     client.preview.side_effect = lambda draft: dict(version="v1", draft_id=draft, body="private")
     client.send.return_value = {}
-    for version in ["v1", call("preview", draft_id="d")["version"],
-                    call("preview", ADMIN, draft_id="other")["version"]]:
+    for version in ["v1", call("preview", draft_id=DRAFT_ID)["version"],
+                    call("preview", ADMIN, draft_id=OTHER_DRAFT_ID)["version"]]:
         with pytest.raises(mail.Error):
-            call("send", ADMIN, request_id="s", draft_id="d", version=version)
-    preview = call("preview", ADMIN, draft_id="d")
-    req = dict(request_id="send", draft_id="d", version=preview["version"])
+            call("send", ADMIN, request_id="s", draft_id=DRAFT_ID, version=version)
+    preview = call("preview", ADMIN, draft_id=DRAFT_ID)
+    req = dict(request_id="send", draft_id=DRAFT_ID, version=preview["version"])
     for _ in range(2):
         call("send", ADMIN, **req)
     with pytest.raises(mail.Error):
         call("send", ADMIN, **dict(req, request_id="new"))
-    client.send.assert_called_once_with("d", "v1")
+    client.send.assert_called_once_with(DRAFT_ID, "v1")
     assert "private" not in json.dumps(call("history", ADMIN))
     assert call("history")["actions"] == []
 
@@ -121,24 +139,24 @@ def test_lost_relocate_response_retries_only_index(client, monkeypatch):
 def test_rejected_send_allows_new_review(client, reason):
     from mail_drafts import DraftConflict, SubmissionNotStarted
     failure = DraftConflict("changed") if reason == "stale" else SubmissionNotStarted("auth failed")
-    client.preview.side_effect = [dict(version=version, draft_id="d") for version in ("v1", "v2")]
+    client.preview.side_effect = [dict(version=version, draft_id=DRAFT_ID) for version in ("v1", "v2")]
     client.send.side_effect = [failure, {}]
-    first = call("preview", ADMIN, draft_id="d")
+    first = call("preview", ADMIN, draft_id=DRAFT_ID)
     with pytest.raises(mail.Error):
-        call("send", ADMIN, request_id="1", draft_id="d", version=first["version"])
+        call("send", ADMIN, request_id="1", draft_id=DRAFT_ID, version=first["version"])
     assert call("history", ADMIN)["actions"][0]["status"] == "rejected"
-    second = call("preview", ADMIN, draft_id="d")
-    call("send", ADMIN, request_id="2", draft_id="d", version=second["version"])
-    client.send.assert_called_with("d", "v2")
+    second = call("preview", ADMIN, draft_id=DRAFT_ID)
+    call("send", ADMIN, request_id="2", draft_id=DRAFT_ID, version=second["version"])
+    client.send.assert_called_with(DRAFT_ID, "v2")
 
 
 def test_timeout_blocks_even_a_fresh_send(client):
     client.preview.side_effect = lambda did: dict(version="v1", draft_id=did)
     client.send.side_effect = TimeoutError()
     for key in ("a", "b"):
-        preview = call("preview", ADMIN, draft_id="d")
+        preview = call("preview", ADMIN, draft_id=DRAFT_ID)
         with pytest.raises(mail.Error):
-            call("send", ADMIN, request_id=key, draft_id="d", version=preview["version"])
+            call("send", ADMIN, request_id=key, draft_id=DRAFT_ID, version=preview["version"])
     client.send.assert_called_once()
 
 
@@ -152,3 +170,820 @@ def test_conflicting_relocation_does_not_block_other_moves(client, monkeypatch):
     assert backend.call_args.kwargs["memory_id"] == "5"
     assert all(item["status"] == "completed" for item in call("history")["actions"])
     assert client.archive.call_count == 2
+
+
+def _journal_targets():
+    with sqlite3.connect(mail.JOURNAL) as db:
+        return [row[0] for row in db.execute("SELECT target FROM actions ORDER BY rowid")]
+
+
+def test_gmail_draft_id_canonicalization_blocks_whitespace_duplicate_send(client):
+    client.preview.side_effect = lambda draft: dict(version="v1", draft_id=draft)
+    client.send.return_value = {"draft_deleted": False}
+
+    preview = call("preview", ADMIN, account="g", draft_id="draft-canary-1")
+    sent = call("send", ADMIN, account="g", request_id="send-1",
+                draft_id="draft-canary-1", version=preview["version"])
+    assert sent["status"] == "completed"
+    assert client.send.call_count == 1
+
+    # Control retry with identical canonical draft_id and new request_id -> 409
+    with pytest.raises(mail.Error) as exc:
+        call("send", ADMIN, account="g", request_id="send-2",
+             draft_id="draft-canary-1", version=preview["version"])
+    assert exc.value.status == 409
+
+    # Trailing/leading whitespace variant must map to the same canonical target and be rejected
+    preview_variant = call("preview", ADMIN, account="g", draft_id=" draft-canary-1 ")
+    with pytest.raises(mail.Error) as exc:
+        call("send", ADMIN, account="g", request_id="send-3",
+             draft_id="draft-canary-1 ", version=preview_variant["version"])
+    assert exc.value.status == 409
+    assert client.send.call_count == 1
+    client.send.assert_called_once_with("draft-canary-1", "v1")
+    assert client.preview.call_args_list[-1].args == ("draft-canary-1",)
+    assert _journal_targets() == ["draft:draft-canary-1"]
+
+
+def test_imap_draft_id_canonicalization_blocks_alternate_encodings(client):
+    client.preview.side_effect = lambda draft: dict(version="v1", draft_id=draft)
+    client.send.return_value = {"draft_deleted": False}
+
+    canonical = mail_drafts._encode_draft_id("a" * 32, "Drafts", "222", 7)
+    # Build alternate encodings: base64 padding, whitespace, and non-canonical JSON
+    raw_token = canonical[len(mail_drafts._DRAFT_ID_PREFIX):]
+    padded = mail_drafts._DRAFT_ID_PREFIX + raw_token + ("=" * (-len(raw_token) % 4))
+    spaced = f"  {canonical}  "
+    alt_json = json.dumps({
+        "uid": "7",
+        "folder": " Drafts ",
+        "uidvalidity": 222,
+        "id": "a" * 32,
+        "v": 1,
+        "extra": "ignored",
+    }, indent=2).encode("utf-8")
+    alt_encoded = mail_drafts._DRAFT_ID_PREFIX + base64.urlsafe_b64encode(alt_json).decode("ascii")
+
+    preview = call("preview", ADMIN, draft_id=canonical)
+    call("send", ADMIN, request_id="imap-1", draft_id=canonical, version=preview["version"])
+    assert client.send.call_count == 1
+
+    for idx, variant in enumerate([padded, spaced, alt_encoded], start=2):
+        var_preview = call("preview", ADMIN, draft_id=variant)
+        assert client.preview.call_args.args == (canonical,)
+        with pytest.raises(mail.Error) as exc:
+            call("send", ADMIN, request_id=f"imap-{idx}", draft_id=variant, version=var_preview["version"])
+        assert exc.value.status == 409
+
+    assert client.send.call_count == 1
+    client.send.assert_called_once_with(canonical, "v1")
+    assert _journal_targets() == ["draft:" + canonical]
+
+
+def test_invalid_draft_id_rejected_with_400_before_provider(client):
+    for bad in ("not-a-token", "mh-draft-v1.!!!", "mh-draft-v1.e30"):
+        with pytest.raises(mail.Error) as exc:
+            call("preview", ADMIN, draft_id=bad)
+        assert exc.value.status == 400
+        with pytest.raises(mail.Error) as exc:
+            call("send", ADMIN, request_id="bad-" + bad, draft_id=bad, version="v1")
+        assert exc.value.status == 400
+        with pytest.raises(mail.Error) as exc:
+            call("draft", request_id="draft-" + bad, to="a@example.org", subject="s", body="b", draft_id=bad)
+        assert exc.value.status == 400
+
+    with pytest.raises(mail.Error) as exc:
+        call("preview", ADMIN, account="g", draft_id="bad/id")
+    assert exc.value.status == 400
+    assert client.mock_calls == []
+
+
+def test_draft_action_canonicalizes_draft_id_and_preserves_none_target(client):
+    client.draft.return_value = {"draft_id": DRAFT_ID, "version": "v1"}
+    call("draft", request_id="new-draft", to="a@example.org", subject="s", body="b")
+    assert client.draft.call_args.args[-1] is None
+
+    call("draft", request_id="edit-imap", to="a@example.org", subject="s", body="b",
+         draft_id=f" {DRAFT_ID} ")
+    assert client.draft.call_args.args[-1] == DRAFT_ID
+
+    call("draft", ADMIN, account="g", request_id="edit-gmail", to="a@example.org", subject="s", body="b",
+         draft_id=" draft-canary-1 ")
+    assert client.draft.call_args.args[-1] == "draft-canary-1"
+
+    assert _journal_targets() == [None, "draft:" + DRAFT_ID, "draft:draft-canary-1"]
+
+
+def _http_error(status_code):
+    import requests
+    response = requests.Response()
+    response.status_code = status_code
+    return requests.HTTPError(f"{status_code} error", response=response)
+
+
+@pytest.mark.parametrize("status_code", [404, 409])
+def test_permanent_relocate_http_error_clears_lock_and_raises_409(client, monkeypatch, status_code):
+    moved = dict(ID, uid=9, folder="Archive")
+    client.archive.return_value = {"identity": moved, "undo": {"folder": "INBOX"}}
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    backend = Mock(side_effect=_http_error(status_code))
+    monkeypatch.setattr(mail, "backend", backend)
+
+    with pytest.raises(mail.Error) as exc:
+        call("archive", request_id="perm-1", memory_id="4")
+    assert exc.value.status == 409
+
+    with mail.closing(mail.journal()) as db:
+        row = db.execute("SELECT status, relocation, reversal, sync_attempts FROM actions WHERE request_id='perm-1'").fetchone()
+        assert row["status"] == "sync_failed"
+        assert row["relocation"] is None
+        assert row["reversal"] is None
+        assert row["sync_attempts"] == 1
+
+    # Email is no longer blocked by a permanent relocation lock.
+    res = call("flag", request_id="perm-2", memory_id="4", flag="seen", enabled=True)
+    assert res["status"] == "completed"
+
+
+def test_history_clears_permanent_errors_and_drains_bounded_batch(client, monkeypatch):
+    monkeypatch.setattr(mail, "RECONCILE_BATCH_SIZE", 3)
+    moved = dict(ID, uid=9, folder="Archive")
+    client.archive.return_value = {"identity": moved, "undo": {"folder": "INBOX"}}
+
+    # Seed 4 sync_pending rows via initial transient failures.
+    monkeypatch.setattr(mail, "backend", Mock(side_effect=_http_error(503)))
+    for i in range(4):
+        with pytest.raises(mail.Error) as exc:
+            call("archive", request_id=f"batch-{i}", memory_id=str(10 + i))
+        assert exc.value.status == 503
+
+    # First history pass drains 3 rows (404 -> sync_failed, 409 -> sync_failed, ok -> completed).
+    backend = Mock(side_effect=[_http_error(404), _http_error(409), {}, {}])
+    monkeypatch.setattr(mail, "backend", backend)
+    actions = {a["memory_id"]: a for a in call("history")["actions"]}
+    assert backend.call_count == 3
+    assert actions["10"]["status"] == "sync_failed"
+    assert actions["10"]["undoable"] is False
+    assert actions["11"]["status"] == "sync_failed"
+    assert actions["11"]["undoable"] is False
+    assert actions["12"]["status"] == "completed"
+    assert actions["13"]["status"] == "sync_pending"
+
+    # Second history pass drains the 4th row.
+    actions = {a["memory_id"]: a for a in call("history")["actions"]}
+    assert backend.call_count == 4
+    assert actions["13"]["status"] == "completed"
+
+
+@pytest.mark.parametrize("exc_factory", [
+    lambda: _http_error(401),
+    lambda: _http_error(403),
+    lambda: _http_error(429),
+    lambda: _http_error(500),
+    lambda: _http_error(503),
+    lambda: __import__("requests").ConnectionError("network down"),
+])
+def test_transient_relocate_errors_preserve_sync_pending_and_stop_pass(client, monkeypatch, exc_factory):
+    moved = dict(ID, uid=9, folder="Archive")
+    client.archive.return_value = {"identity": moved, "undo": {"folder": "INBOX"}}
+    monkeypatch.setattr(mail, "backend", Mock(side_effect=_http_error(503)))
+    for i in range(2):
+        with pytest.raises(mail.Error):
+            call("archive", request_id=f"tr-{i}", memory_id=str(20 + i))
+
+    backend = Mock(side_effect=exc_factory())
+    monkeypatch.setattr(mail, "backend", backend)
+    actions = call("history")["actions"]
+    # Stopped on the first transient failure instead of attempting the second row.
+    assert backend.call_count == 1
+    assert all(a["status"] == "sync_pending" for a in actions)
+    with mail.closing(mail.journal()) as db:
+        rows = db.execute("SELECT relocation, sync_attempts FROM actions ORDER BY rowid").fetchall()
+        assert all(r["relocation"] is not None for r in rows)
+        assert [r["sync_attempts"] for r in rows] == [2, 1]
+
+
+def test_reconcile_pending_accounts_drains_multi_account_without_holding_journal_lock(client, monkeypatch):
+    with mail.closing(mail.journal()) as db, db:
+        for idx, acct in enumerate(["one", "one", "two"]):
+            reloc = json.dumps(dict(memory_id=str(30 + idx), previous=ID, **dict(ID, account=acct, uid=10 + idx)))
+            db.execute(
+                """INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status,relocation)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                (f"act-{idx}", "agent", acct, "archive", f"req-{idx}", f"fp-{idx}",
+                 f"memory:{30 + idx}", "sync_pending", reloc),
+            )
+
+    journal_locked_during_backend = []
+
+    def tracking_backend(route, **kwargs):
+        journal_locked_during_backend.append(mail.JOURNAL_LOCK.locked())
+        return {}
+
+    backend = Mock(side_effect=tracking_backend)
+    monkeypatch.setattr(mail, "backend", backend)
+
+    mail.reconcile_pending_accounts(limit=5)
+    assert backend.call_count == 3
+    # The journal lock is never held across backend I/O.
+    assert journal_locked_during_backend == [False, False, False]
+    with mail.closing(mail.journal()) as db:
+        statuses = [r[0] for r in db.execute("SELECT status FROM actions ORDER BY rowid")]
+        assert statuses == ["completed", "completed", "completed"]
+
+
+def test_startup_and_background_reconciler_drain_pending(client, monkeypatch):
+    import threading
+    with mail.closing(mail.journal()) as db, db:
+        db.execute(
+            """INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status)
+               VALUES('p1','agent','one','archive','r-p1','fp-p1','memory:40','pending')""")
+        reloc = json.dumps(dict(memory_id="41", previous=ID, **dict(ID, uid=11)))
+        db.execute(
+            """INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status,relocation)
+               VALUES('s1','agent','one','archive','r-s1','fp-s1','memory:41','sync_pending',?)""",
+            (reloc,),
+        )
+
+    backend = Mock(return_value={})
+    monkeypatch.setattr(mail, "backend", backend)
+    stop_event = threading.Event()
+    monkeypatch.setattr(mail, "start_reconciler",
+                        lambda: mail.threading.Thread(
+                            target=mail._reconcile_loop,
+                            kwargs={"interval": 0.02, "stop_event": stop_event},
+                            daemon=True))
+    thread = mail.startup()
+    assert thread.daemon is True
+    try:
+        with mail.closing(mail.journal()) as db:
+            rows = dict(db.execute("SELECT action_id, status FROM actions").fetchall())
+            assert rows == {"p1": "uncertain", "s1": "completed"}
+
+        # Insert another sync_pending row and let the background thread drain it.
+        reloc2 = json.dumps(dict(memory_id="42", previous=ID, **dict(ID, uid=12)))
+        with mail.closing(mail.journal()) as db, db:
+            db.execute(
+                """INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status,relocation)
+                   VALUES('s2','agent','one','archive','r-s2','fp-s2','memory:42','sync_pending',?)""",
+                (reloc2,),
+            )
+        thread.start()
+        deadline = mail.time.monotonic() + 2.0
+        status = "sync_pending"
+        while mail.time.monotonic() < deadline:
+            with mail.closing(mail.journal()) as db:
+                status = db.execute("SELECT status FROM actions WHERE action_id='s2'").fetchone()[0]
+            if status == "completed":
+                break
+            mail.time.sleep(0.02)
+        assert status == "completed"
+    finally:
+        stop_event.set()
+        if thread.is_alive():
+            thread.join(timeout=1.0)
+
+
+@pytest.mark.parametrize("exc_factory,expected_status", [
+    (lambda: __import__("gmail_actions").GmailSubmissionNotStarted("read failed"), 409),
+    (lambda: __import__("mail_drafts").DraftNotFound("missing"), 404),
+    (lambda: __import__("gmail_actions").GmailNotFoundError("missing"), 404),
+    (lambda: __import__("mail_drafts").DraftValidationError("bad draft"), 400),
+    (lambda: __import__("gmail_actions").GmailValidationError("bad draft"), 400),
+    (lambda: __import__("gmail_actions").GmailConfigError("bad oauth"), 409),
+    (lambda: __import__("gmail_actions").GmailIdentityMismatchError("wrong account"), 409),
+])
+def test_presend_errors_recorded_as_rejected_and_allow_retry(client, exc_factory, expected_status):
+    client.preview.side_effect = [dict(version="v1", draft_id=DRAFT_ID), dict(version="v2", draft_id=DRAFT_ID)]
+    client.send.side_effect = [exc_factory(), {}]
+    first = call("preview", ADMIN, draft_id=DRAFT_ID)
+    with pytest.raises(mail.Error) as exc:
+        call("send", ADMIN, request_id="send-1", draft_id=DRAFT_ID, version=first["version"])
+    assert exc.value.status == expected_status
+    assert call("history", ADMIN)["actions"][0]["status"] == "rejected"
+
+    second = call("preview", ADMIN, draft_id=DRAFT_ID)
+    res = call("send", ADMIN, request_id="send-2", draft_id=DRAFT_ID, version=second["version"])
+    assert res["status"] == "completed"
+    assert client.send.call_count == 2
+
+
+@pytest.mark.parametrize("exc_factory", [
+    lambda: __import__("mail_drafts").DraftUpstreamError("smtp timeout after DATA"),
+    lambda: __import__("gmail_actions").GmailUpstreamError("gmail send timeout"),
+])
+def test_post_submission_upstream_errors_record_uncertain_and_block_retry(client, exc_factory):
+    client.preview.side_effect = lambda did: dict(version="v1", draft_id=did)
+    client.send.side_effect = exc_factory()
+    first = call("preview", ADMIN, draft_id=DRAFT_ID)
+    with pytest.raises(mail.Error) as exc:
+        call("send", ADMIN, request_id="u-1", draft_id=DRAFT_ID, version=first["version"])
+    assert exc.value.status == 409
+    assert call("history", ADMIN)["actions"][0]["status"] == "uncertain"
+
+    second = call("preview", ADMIN, draft_id=DRAFT_ID)
+    with pytest.raises(mail.Error, match="Send already attempted"):
+        call("send", ADMIN, request_id="u-2", draft_id=DRAFT_ID, version=second["version"])
+    client.send.assert_called_once()
+
+
+def test_gmail_provider_cache_reuses_and_invalidates_on_config_change(monkeypatch):
+    mail._GMAIL_CACHE.clear()
+    account_entry = {"name": "acct", "user": "you@gmail.com"}
+    monkeypatch.setattr(mail.worker, "load_accounts", lambda: [dict(account_entry)])
+    base_cfg = {
+        "provider": "gmail",
+        "client_id": "cid-1",
+        "client_secret": "csec-1",
+        "refresh_token": "rtok-1",
+    }
+
+    first = mail.provider("acct", dict(base_cfg), False)
+    second = mail.provider("acct", dict(base_cfg), False)
+    third = mail.provider("acct", dict(base_cfg), True)
+    assert first is second
+    assert first is third
+
+    # Changing refresh_token invalidates and replaces the cached Gmail client.
+    rotated_rt = mail.provider("acct", dict(base_cfg, refresh_token="rtok-2"), False)
+    assert rotated_rt is not first
+    assert mail.provider("acct", dict(base_cfg, refresh_token="rtok-2"), False) is rotated_rt
+
+    # Changing client_secret invalidates and replaces the cached Gmail client.
+    rotated_secret = mail.provider(
+        "acct", dict(base_cfg, refresh_token="rtok-2", client_secret="csec-2"), False
+    )
+    assert rotated_secret is not rotated_rt
+
+    # Changing user invalidates and replaces the cached Gmail client.
+    account_entry["user"] = "other@gmail.com"
+    rotated_user = mail.provider(
+        "acct", dict(base_cfg, refresh_token="rtok-2", client_secret="csec-2"), False
+    )
+    assert rotated_user is not rotated_secret
+    assert rotated_user.user == "other@gmail.com"
+    mail._GMAIL_CACHE.clear()
+
+
+def _multi_account_policy(accounts):
+    return {
+        "accounts": {name: {} for name in accounts},
+        "agents": {
+            "agent": {
+                "sha256": mail.digest(TOKEN),
+                "accounts": {name: list(mail.READS | mail.WRITES) for name in accounts},
+            }
+        },
+    }
+
+
+def test_concurrent_archive_writes_across_accounts(monkeypatch, tmp_path):
+    accounts = ["a1", "a2", "a3", "a4"]
+    policy = _multi_account_policy(accounts)
+    monkeypatch.setenv("MEMORY_MAIL_ADMIN_TOKEN", ADMIN)
+    monkeypatch.setattr(mail, "JOURNAL", str(tmp_path / "journal"))
+    monkeypatch.setattr(
+        mail.worker,
+        "fetch_backend_memory",
+        lambda mid: {
+            "id": mid,
+            "metadata": {
+                "account": f"a{mid}",
+                "folder": "INBOX",
+                "uid": int(mid),
+                "uidvalidity": "1",
+                "message_id": f"{mid}@example.org",
+            },
+        },
+    )
+
+    in_flight = 0
+    max_in_flight = 0
+    guard = threading.Lock()
+
+    def make_provider(account, config, drafts):
+        prov = Mock(spec=["archive"])
+
+        def archive(current):
+            nonlocal in_flight, max_in_flight
+            with guard:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+            try:
+                time.sleep(0.2)
+            finally:
+                with guard:
+                    in_flight -= 1
+            return {"identity": current, "undo": {"folder": "INBOX"}}
+
+        prov.archive.side_effect = archive
+        return prov
+
+    monkeypatch.setattr(mail, "provider", make_provider)
+    actor, rules = mail.authenticate("Bearer " + TOKEN, policy)
+
+    start = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [
+            executor.submit(
+                mail.dispatch,
+                "archive",
+                {"account": f"a{i}", "memory_id": str(i), "request_id": f"req-{i}"},
+                actor,
+                rules,
+                policy,
+            )
+            for i in range(1, 5)
+        ]
+        results = [future.result() for future in futures]
+    elapsed = time.perf_counter() - start
+
+    assert all(res["status"] == "completed" for res in results)
+    assert max_in_flight >= 2
+    assert elapsed < 0.5
+
+
+def test_concurrent_history_reconcile_across_accounts(monkeypatch, tmp_path):
+    accounts = ["a1", "a2", "a3", "a4"]
+    policy = _multi_account_policy(accounts)
+    monkeypatch.setenv("MEMORY_MAIL_ADMIN_TOKEN", ADMIN)
+    monkeypatch.setattr(mail, "JOURNAL", str(tmp_path / "journal"))
+    monkeypatch.setattr(
+        mail.worker,
+        "fetch_backend_memory",
+        lambda mid: {
+            "id": mid,
+            "metadata": {
+                "account": f"a{mid}",
+                "folder": "INBOX",
+                "uid": int(mid),
+                "uidvalidity": "1",
+                "message_id": f"{mid}@example.org",
+            },
+        },
+    )
+
+    def make_moving_provider(account, config, drafts):
+        prov = Mock(spec=["archive"])
+        prov.archive.side_effect = lambda cur: {
+            "identity": dict(cur, folder="Archive", uid=cur["uid"] + 100)
+        }
+        return prov
+
+    monkeypatch.setattr(mail, "provider", make_moving_provider)
+    monkeypatch.setattr(mail, "backend", Mock(side_effect=RuntimeError("offline")))
+    actor, rules = mail.authenticate("Bearer " + TOKEN, policy)
+
+    for i in range(1, 5):
+        with pytest.raises(mail.Error, match="Index update pending"):
+            mail.dispatch(
+                "archive",
+                {"account": f"a{i}", "memory_id": str(i), "request_id": f"seed-{i}"},
+                actor,
+                rules,
+                policy,
+            )
+
+    in_flight = 0
+    max_in_flight = 0
+    guard = threading.Lock()
+
+    def slow_relocate(route, **kwargs):
+        nonlocal in_flight, max_in_flight
+        assert route == "relocate"
+        with guard:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        try:
+            time.sleep(0.2)
+        finally:
+            with guard:
+                in_flight -= 1
+        return {}
+
+    monkeypatch.setattr(mail, "backend", slow_relocate)
+
+    start = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [
+            executor.submit(
+                mail.dispatch,
+                "history",
+                {"account": f"a{i}"},
+                actor,
+                rules,
+                policy,
+            )
+            for i in range(1, 5)
+        ]
+        results = [future.result() for future in futures]
+    elapsed = time.perf_counter() - start
+
+    assert all(len(res["actions"]) == 1 and res["actions"][0]["status"] == "completed" for res in results)
+    assert max_in_flight >= 2
+    assert elapsed < 0.5
+
+
+def test_concurrent_same_account_duplicate_request_id_replay(client):
+    def slow_flag(current, flag, enabled):
+        time.sleep(0.05)
+        return {"identity": current, "undo": {"flag": flag, "enabled": not enabled}}
+
+    client.flag.side_effect = slow_flag
+    args = dict(memory_id="4", request_id="same-req", flag="seen", enabled=True)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(call, "flag", **args) for _ in range(4)]
+        results = [future.result() for future in futures]
+
+    assert all(res == results[0] for res in results)
+    assert results[0]["status"] == "completed"
+    assert client.flag.call_count == 1
+
+
+def test_concurrent_same_account_send_different_request_ids(client):
+    client.preview.return_value = {"version": "v1", "draft_id": DRAFT_ID, "body": "hello"}
+
+    def slow_send(draft_id, version):
+        time.sleep(0.05)
+        return {}
+
+    client.send.side_effect = slow_send
+    preview = call("preview", ADMIN, draft_id=DRAFT_ID)
+
+    def run_send(req_id):
+        return call("send", ADMIN, request_id=req_id, draft_id=DRAFT_ID, version=preview["version"])
+
+    successes = []
+    errors = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(run_send, f"send-{i}") for i in range(2)]
+        for future in futures:
+            try:
+                successes.append(future.result())
+            except mail.Error as exc:
+                errors.append(exc)
+
+    assert len(successes) == 1
+    assert successes[0]["status"] == "completed"
+    assert len(errors) == 1
+    assert errors[0].status == 409
+    assert "Send already attempted" in str(errors[0])
+    assert client.send.call_count == 1
+
+
+def test_concurrent_same_account_undo(client):
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    first = call("flag", memory_id="4", request_id="orig", flag="seen", enabled=True)
+
+    def slow_undo(current, flag, enabled):
+        time.sleep(0.05)
+        return {"identity": current}
+
+    client.flag.side_effect = slow_undo
+
+    def run_undo(req_id):
+        return call("undo", request_id=req_id, action_id=first["action_id"])
+
+    successes = []
+    errors = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(run_undo, f"undo-{i}") for i in range(2)]
+        for future in futures:
+            try:
+                successes.append(future.result())
+            except mail.Error as exc:
+                errors.append(exc)
+
+    assert len(successes) == 1
+    assert successes[0]["status"] == "completed"
+    assert len(errors) == 1
+    assert errors[0].status == 409
+    assert "Action cannot be undone" in str(errors[0])
+    assert client.flag.call_count == 2
+
+
+def test_concurrent_cross_account_duplicate_request_id_rejected(monkeypatch, tmp_path):
+    accounts = ["one", "two"]
+    policy = _multi_account_policy(accounts)
+    monkeypatch.setenv("MEMORY_MAIL_ADMIN_TOKEN", ADMIN)
+    monkeypatch.setattr(mail, "JOURNAL", str(tmp_path / "journal"))
+
+    barrier = threading.Barrier(2, timeout=5)
+
+    def fetch_with_barrier(mid):
+        barrier.wait()
+        account = "one" if mid == "1" else "two"
+        return {
+            "id": mid,
+            "metadata": {
+                "account": account,
+                "folder": "INBOX",
+                "uid": int(mid),
+                "uidvalidity": "1",
+                "message_id": f"{mid}@example.org",
+            },
+        }
+
+    monkeypatch.setattr(mail.worker, "fetch_backend_memory", fetch_with_barrier)
+
+    archive_calls = []
+    guard = threading.Lock()
+
+    def make_provider(account, config, drafts):
+        prov = Mock(spec=["archive"])
+
+        def archive(current):
+            with guard:
+                archive_calls.append(account)
+            return {"identity": current}
+
+        prov.archive.side_effect = archive
+        return prov
+
+    monkeypatch.setattr(mail, "provider", make_provider)
+    actor, rules = mail.authenticate("Bearer " + TOKEN, policy)
+
+    successes = []
+    errors = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(
+                mail.dispatch,
+                "archive",
+                {"account": "one", "memory_id": "1", "request_id": "shared-req"},
+                actor,
+                rules,
+                policy,
+            ),
+            executor.submit(
+                mail.dispatch,
+                "archive",
+                {"account": "two", "memory_id": "2", "request_id": "shared-req"},
+                actor,
+                rules,
+                policy,
+            ),
+        ]
+        for future in futures:
+            try:
+                successes.append(future.result())
+            except mail.Error as exc:
+                errors.append(exc)
+
+    assert len(successes) == 1
+    assert successes[0]["status"] == "completed"
+    assert len(errors) == 1
+    assert errors[0].status == 409
+    assert "Request already recorded" in str(errors[0])
+    assert len(archive_calls) == 1
+
+
+
+
+def test_backup_endpoint_auth_integrity_and_cleanup(client, monkeypatch, tmp_path):
+    policy_path = tmp_path / "mail-actions.json"
+    policy_path.write_text(json.dumps(POLICY))
+    monkeypatch.setattr(mail, "POLICY", str(policy_path))
+
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    call("flag", request_id="snap-1", memory_id="4", flag="seen", enabled=True)
+
+    before_tmp = set(os.listdir(tempfile.gettempdir()))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), mail.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/backup"
+    try:
+        # Missing credential -> 401
+        with pytest.raises(urllib.error.HTTPError) as missing_exc:
+            urllib.request.urlopen(urllib.request.Request(url, method="POST"))
+        assert missing_exc.value.code == 401
+
+        # Invalid credential -> 401
+        bad_req = urllib.request.Request(url, method="POST", headers={"Authorization": "Bearer " + "x" * 40})
+        with pytest.raises(urllib.error.HTTPError) as invalid_exc:
+            urllib.request.urlopen(bad_req)
+        assert invalid_exc.value.code == 401
+
+        # Agent bearer token -> 403
+        agent_req = urllib.request.Request(url, method="POST", headers={"Authorization": "Bearer " + TOKEN})
+        with pytest.raises(urllib.error.HTTPError) as agent_exc:
+            urllib.request.urlopen(agent_req)
+        assert agent_exc.value.code == 403
+
+        # Admin token -> 200 with valid SQLite snapshot
+        admin_req = urllib.request.Request(url, method="POST", headers={"Authorization": "Bearer " + ADMIN})
+        with urllib.request.urlopen(admin_req) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Type") == "application/octet-stream"
+            assert resp.headers.get("Cache-Control") == "private, no-store"
+            payload = resp.read()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert payload.startswith(b"SQLite format 3\x00")
+    restored = tmp_path / "restored.sqlite"
+    restored.write_bytes(payload)
+    conn = sqlite3.connect(str(restored))
+    try:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        rows = conn.execute("SELECT request_id, action, status FROM actions").fetchall()
+        assert rows == [("snap-1", "flag", "completed")]
+    finally:
+        conn.close()
+
+    after_tmp = set(os.listdir(tempfile.gettempdir()))
+    leftovers = [name for name in after_tmp - before_tmp if name.startswith("mail-journal-backup-")]
+    assert leftovers == []
+
+
+def test_backup_serializes_concurrent_writes(client):
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    call("flag", request_id="init-1", memory_id="4", flag="seen", enabled=True)
+
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+    backup_done = threading.Event()
+    snapshot_holder = {}
+
+    def hold_lock():
+        with mail.JOURNAL_LOCK:
+            lock_acquired.set()
+            release_lock.wait(timeout=5)
+
+    def run_backup():
+        snapshot_holder["path"] = mail.backup_journal()
+        backup_done.set()
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert lock_acquired.wait(timeout=5)
+
+    worker_thread = threading.Thread(target=run_backup)
+    worker_thread.start()
+    # Backup must wait while LOCK is held
+    assert not backup_done.wait(timeout=0.1)
+
+    release_lock.set()
+    holder.join(timeout=5)
+    worker_thread.join(timeout=5)
+    assert backup_done.is_set()
+
+    path = snapshot_holder["path"]
+    try:
+        conn = sqlite3.connect(path)
+        try:
+            assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        finally:
+            conn.close()
+    finally:
+        os.unlink(path)
+
+
+def test_restored_journal_preserves_send_guard_undo_and_reconcile(client, monkeypatch, tmp_path):
+    # 1. Record a send (for duplicate-send guard)
+    client.preview.side_effect = lambda draft: dict(version="v1", draft_id=draft)
+    client.send.return_value = {}
+    preview = call("preview", ADMIN, draft_id=DRAFT_ID)
+    call("send", ADMIN, request_id="send-1", draft_id=DRAFT_ID, version=preview["version"])
+
+    # 2. Record a reversible flag action (for undo)
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    flagged = call("flag", request_id="flag-1", memory_id="4", flag="seen", enabled=True)
+
+    # 3. Record an archive whose backend relocation fails (sync_pending)
+    moved = dict(ID, uid=9, folder="Archive")
+    client.archive.return_value = {"identity": moved, "undo": {"folder": "INBOX"}}
+    backend = Mock(side_effect=[TimeoutError(), {}])
+    monkeypatch.setattr(mail, "backend", backend)
+    with pytest.raises(mail.Error, match="Index update pending"):
+        call("archive", request_id="move-1", memory_id="5")
+
+    # Take a backup snapshot and restore it to a fresh journal path
+    snap = mail.backup_journal()
+    restored_journal = tmp_path / "fresh-volume" / "actions.sqlite"
+    restored_journal.parent.mkdir()
+    try:
+        shutil.copyfile(snap, restored_journal)
+    finally:
+        os.unlink(snap)
+    monkeypatch.setattr(mail, "JOURNAL", str(restored_journal))
+
+    # Duplicate send guard still blocks repeat send for draft-1
+    preview2 = call("preview", ADMIN, draft_id=DRAFT_ID)
+    with pytest.raises(mail.Error, match="Send already attempted"):
+        call("send", ADMIN, request_id="send-2", draft_id=DRAFT_ID, version=preview2["version"])
+    assert client.send.call_count == 1
+
+    # Undo state for flag-1 is preserved
+    call("undo", request_id="undo-1", action_id=flagged["action_id"])
+    client.flag.assert_called_with(ID, "seen", False)
+
+    # Pending relocation is reconciled on history refresh
+    actions = call("history")["actions"]
+    archive_row = next(a for a in actions if a["action"] == "archive")
+    assert archive_row["status"] == "completed"
+    assert backend.call_count == 2

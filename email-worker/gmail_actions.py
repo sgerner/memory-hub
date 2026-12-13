@@ -54,6 +54,7 @@ owns those. Method results mirror the IMAP providers:
   ``send(draft_id, version)`` -> ``{draft_id, version, status: "sent"}``.
 """
 import base64
+import concurrent.futures
 import email
 import email.policy
 import email.utils
@@ -81,6 +82,7 @@ __all__ = [
     "GmailConflictError",
     "GmailNotFoundError",
     "GmailUpstreamError",
+    "GmailSubmissionNotStarted",
     "normalize_message_id",
     "normalize_message_ids",
     "is_canonical_all_mail_folder",
@@ -93,6 +95,7 @@ API_BASE = "https://gmail.googleapis.com/gmail/v1"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 
 _MAX_LIST_LIMIT = 50
+_LIST_FETCH_WORKERS = 10
 _TOKEN_EXPIRY_MARGIN_SECONDS = 60
 _MESSAGE_ID_ANGLE_RE = re.compile(r"<([^<>\s]+)>")
 _BARE_ADDRESS_RE = re.compile(r"[^\s@<>,;]+@[^\s@<>,;]+")
@@ -178,6 +181,10 @@ class GmailUpstreamError(GmailError):
     """Gmail (or the token endpoint) returned an unusable response."""
 
     status = 502
+
+
+class GmailSubmissionNotStarted(GmailUpstreamError):
+    """Gmail failed before message submission was attempted."""
 
 
 # -- small standalone helpers (no ingest_emails import: keep this module
@@ -380,7 +387,8 @@ class Gmail:
 
     @session.setter
     def session(self, value):
-        self._session = value
+        with self._lock:
+            self._session = value
 
     def _account_names(self):
         return {value for value in (self._name, self._user) if value}
@@ -388,9 +396,21 @@ class Gmail:
     # -- transport -----------------------------------------------------------
 
     def _get_session(self):
-        if self._session is None:
-            self._session = requests.Session()
-        return self._session
+        with self._lock:
+            if self._session is None:
+                session = requests.Session()
+                adapters = getattr(requests, "adapters", None)
+                adapter_cls = getattr(adapters, "HTTPAdapter", None) if adapters is not None else None
+                mount = getattr(session, "mount", None)
+                if adapter_cls is not None and callable(mount):
+                    adapter = adapter_cls(
+                        pool_connections=_LIST_FETCH_WORKERS,
+                        pool_maxsize=_LIST_FETCH_WORKERS,
+                    )
+                    mount("https://", adapter)
+                    mount("http://", adapter)
+                self._session = session
+            return self._session
 
     def _transport_call(self, method, url, headers=None, params=None,
                         json_body=None, data=None):
@@ -425,9 +445,11 @@ class Gmail:
     # -- OAuth + profile -----------------------------------------------------
 
     def _auth_headers(self):
+        with self._lock:
+            token = self._access_token
         return {
             "Accept": "application/json",
-            "Authorization": f"Bearer {self._access_token}",
+            "Authorization": f"Bearer {token}",
         }
 
     def _ensure_ready(self):
@@ -647,20 +669,25 @@ class Gmail:
 
     # -- folder / label resolution ---------------------------------------------
 
-    def _list_labels(self):
-        if self._label_ids_by_name is None:
-            payload = self._api_request("GET", "/users/me/labels")
-            mapping = {}
-            for entry in payload.get("labels") or []:
-                if not isinstance(entry, dict):
-                    continue
-                label_id = entry.get("id")
-                name = entry.get("name")
-                if isinstance(label_id, str) and label_id and isinstance(name, str):
-                    mapping[name.strip().lower()] = label_id
-                    mapping.setdefault(label_id.lower(), label_id)
+    def _list_labels(self, refresh=False):
+        if not refresh:
+            with self._lock:
+                cached = self._label_ids_by_name
+            if cached is not None:
+                return cached
+        payload = self._api_request("GET", "/users/me/labels")
+        mapping = {}
+        for entry in payload.get("labels") or []:
+            if not isinstance(entry, dict):
+                continue
+            label_id = entry.get("id")
+            name = entry.get("name")
+            if isinstance(label_id, str) and label_id and isinstance(name, str):
+                mapping[name.strip().lower()] = label_id
+                mapping.setdefault(label_id.lower(), label_id)
+        with self._lock:
             self._label_ids_by_name = mapping
-        return self._label_ids_by_name
+            return self._label_ids_by_name
 
     def _resolve_user_label(self, folder):
         wanted = folder.strip().lower()
@@ -669,20 +696,25 @@ class Gmail:
             if bare.startswith(prefix):
                 bare = bare[len(prefix):]
                 break
-        try:
-            mapping = self._list_labels()
-        except GmailError:
-            # Best effort for minimally-implemented transports: fall back to
-            # the folder name as the label id; a real Gmail then rejects it
-            # at modify/list time with an upstream error.
-            return folder.strip()
-        for key in (wanted, bare):
-            if key in mapping:
-                label_id = mapping[key]
-                if label_id in _FORBIDDEN_ANY_LABELS:
-                    raise GmailValidationError(
-                        "destination folder is not a normal folder")
-                return label_id
+        with self._lock:
+            had_cache = self._label_ids_by_name is not None
+        for attempt in range(2):
+            try:
+                mapping = self._list_labels(refresh=attempt > 0)
+            except GmailError:
+                # Best effort for minimally-implemented transports: fall back to
+                # the folder name as the label id; a real Gmail then rejects it
+                # at modify/list time with an upstream error.
+                return folder.strip()
+            for key in (wanted, bare):
+                if key in mapping:
+                    label_id = mapping[key]
+                    if label_id in _FORBIDDEN_ANY_LABELS:
+                        raise GmailValidationError(
+                            "destination folder is not a normal folder")
+                    return label_id
+            if not had_cache:
+                break
         raise GmailValidationError(f"folder not found: {folder.strip()}")
 
     def _resolve_folder_label(self, folder):
@@ -743,17 +775,47 @@ class Gmail:
         next_token = payload.get("nextPageToken")
         next_token = str(next_token) if next_token else None
 
-        messages = []
-        for entry in payload.get("messages") or []:
-            if not isinstance(entry, dict) or not entry.get("id"):
-                continue
+        entries = [
+            entry for entry in (payload.get("messages") or [])
+            if isinstance(entry, dict) and entry.get("id")
+        ]
+        resources = [None] * len(entries)
+        stubs = []
+        for idx, entry in enumerate(entries):
             if "payload" in entry or "labelIds" in entry:
-                resource = entry
+                resources[idx] = entry
             else:
-                try:
-                    resource = self._get_message(str(entry["id"]), fmt="metadata")
-                except GmailNotFoundError:
-                    continue
+                stubs.append((idx, str(entry["id"])))
+
+        if len(stubs) == 1:
+            idx, gid = stubs[0]
+            try:
+                resources[idx] = self._get_message(gid, fmt="metadata")
+            except GmailNotFoundError:
+                pass
+        elif len(stubs) > 1:
+            workers = min(len(stubs), _LIST_FETCH_WORKERS)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [
+                    (idx, pool.submit(self._get_message, gid, fmt="metadata"))
+                    for idx, gid in stubs
+                ]
+                first_error = None
+                for idx, future in futures:
+                    try:
+                        resources[idx] = future.result()
+                    except GmailNotFoundError:
+                        continue
+                    except Exception as exc:
+                        if first_error is None:
+                            first_error = exc
+                if first_error is not None:
+                    raise first_error
+
+        messages = []
+        for resource in resources:
+            if resource is None:
+                continue
             headers = self._headers_of(resource)
             date = _collapse(_decode_header_value(headers.get("date")))
             if not date:
@@ -1141,7 +1203,12 @@ class Gmail:
             raise GmailValidationError("version is required")
         version = version.strip()
 
-        raw, thread_id, _mid = self._fetch_draft_raw(draft_id)
+        try:
+            raw, thread_id, _mid = self._fetch_draft_raw(draft_id)
+        except GmailSubmissionNotStarted:
+            raise
+        except GmailUpstreamError as exc:
+            raise GmailSubmissionNotStarted(exc.detail, status=exc.status) from None
         self._parse_reviewed_raw(raw)
         digest = _sha256_hex(raw)
         if not hmac.compare_digest(digest, version):

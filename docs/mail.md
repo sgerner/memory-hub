@@ -64,7 +64,36 @@ Set `MEMORY_HUB_PROFILE=email` (or personal/all) and `MEMORY_MAIL_TOKEN` in the 
 
 Each write requires a unique request ID. Reuse the same ID and identical payload on retry. The dashboard records actor, status and time. It can undo the latest reversible change for a message. Agents can undo their own changes only when granted both undo and the original action. There is no bulk or delete action. Sending requires a dashboard preview, a matching version and explicit confirmation within ten minutes. Never give an agent the dashboard credentials.
 
-Run one mail service instance. Preserve the `mail-journal` Docker volume, including across restores. It contains request fingerprints, action results, draft references and mailbox identities, without draft bodies. Back it up separately from the worker data directory using a consistent SQLite snapshot. Losing this volume loses replay protection.
+Run one mail service instance. Preserve the `mail-journal` Docker volume, including across restores. It contains request fingerprints, action results, draft references and mailbox identities, without draft bodies. Losing this volume loses replay protection, undo state, and pending index relocations.
+
+When `compose.mail.yml` is enabled alongside the local backend, `backup-stager` calls `POST http://mail-actions:3121/backup` (authenticated with `MEMORY_MAIL_ADMIN_TOKEN`) during its daily cycle, verifies the SQLite snapshot, publishes it to `MEMORY_DATA_DIR/backups/mail-journal/actions.sqlite` with mode `0600` owned by `BACKUP_OWNER_UID:BACKUP_OWNER_GID` (default `1000:1000`), and records its metadata in `backups/manifest.json` and `status/backup.json`. The snapshot is taken through the SQLite backup API under the journal lock, never by copying the live journal file. Include `${MEMORY_MAIL_CONFIG}` (kept outside `MEMORY_DATA_DIR` and out of `memory-hub-settings.tar.gz`, mode `0600`) in your host-level Kopia backup checklist.
+
+In attach-mode deployments (`LOCAL_BACKEND=0`), `backup-stager` does not run locally. Invoke a manual snapshot (or configure a host timer) against `mail-actions` to stage a consistent SQLite copy with mode `0600`:
+
+```bash
+mkdir -p "$MEMORY_DATA_DIR/backups/mail-journal"
+umask 077
+docker compose exec -T mail-actions python -c '
+import os, urllib.request
+req = urllib.request.Request("http://127.0.0.1:3121/backup", method="POST",
+                             headers={"Authorization": "Bearer " + os.environ["MEMORY_MAIL_ADMIN_TOKEN"]})
+with urllib.request.urlopen(req, timeout=60) as resp:
+    open("/tmp/actions.sqlite.tmp", "wb").write(resp.read())
+' && docker compose cp mail-actions:/tmp/actions.sqlite.tmp "$MEMORY_DATA_DIR/backups/mail-journal/.actions.sqlite.tmp" \
+  && chmod 0600 "$MEMORY_DATA_DIR/backups/mail-journal/.actions.sqlite.tmp" \
+  && mv "$MEMORY_DATA_DIR/backups/mail-journal/.actions.sqlite.tmp" "$MEMORY_DATA_DIR/backups/mail-journal/actions.sqlite" \
+  && docker compose exec -T mail-actions rm -f /tmp/actions.sqlite.tmp
+```
+
+To restore mailbox actions on a fresh host, restore `${MEMORY_MAIL_CONFIG}` with mode `0600` before starting `mail-actions` (required because the bind mount uses `create_host_path: false`). Use a fresh journal volume or preserve the existing journal and its WAL sidecars together before restoring. Stop `mail-actions` first so no live process owns the journal, then copy `backups/mail-journal/actions.sqlite` into the `mail-journal` volume (restart `mail-actions` afterwards if it was running):
+
+```bash
+install -m 0600 /path/to/restored/mail-actions.json "$MEMORY_MAIL_CONFIG"
+docker compose stop mail-actions
+docker compose run --rm --no-deps --entrypoint /bin/sh \
+  -v "$MEMORY_DATA_DIR/backups/mail-journal:/restore:ro" mail-actions -c \
+  'umask 077 && test ! -e /journal/actions.sqlite-wal && test ! -e /journal/actions.sqlite-shm && install -m 0600 /restore/actions.sqlite /journal/actions.sqlite'
+```
 
 - **sync_pending** means a verified move awaits index reconciliation. Refresh history to retry the metadata update without moving again.
 - **uncertain** means completion could not be established. Check the provider before taking further action. A send with uncertain delivery blocks another send for the same draft ID, even after a timeout.

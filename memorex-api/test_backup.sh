@@ -7,12 +7,18 @@ BACKUP_SCRIPT="$SCRIPT_DIR/backup.sh"
 umask 0022
 
 RUN_DIR=$(mktemp -d)
+chmod 755 "$RUN_DIR"
 backup_pid=""
+stub_pid=""
 
 cleanup() {
   if [ -n "$backup_pid" ]; then
     kill -KILL "$backup_pid" 2>/dev/null || true
     wait "$backup_pid" 2>/dev/null || true
+  fi
+  if [ -n "$stub_pid" ]; then
+    kill -KILL "$stub_pid" 2>/dev/null || true
+    wait "$stub_pid" 2>/dev/null || true
   fi
   rm -rf "$RUN_DIR"
 }
@@ -29,6 +35,14 @@ file_mode() {
   fi
 }
 
+file_owner() {
+  if stat -c '%u:%g' "$1" >/dev/null 2>&1; then
+    stat -c '%u:%g' "$1"
+  else
+    stat -f '%u:%g' "$1"
+  fi
+}
+
 assert_mode() {
   path="$1"
   expected="$2"
@@ -39,11 +53,66 @@ assert_mode() {
   fi
 }
 
-mkdir -p "$RUN_DIR/bin" "$RUN_DIR/backups" "$RUN_DIR/settings"
-chmod 755 "$RUN_DIR/backups"
+assert_owner() {
+  path="$1"
+  expected="$2"
+  actual=$(file_owner "$path")
+  if [ "$actual" != "$expected" ]; then
+    printf 'FAIL: expected owner %s on %s, got %s\n' "$expected" "$path" "$actual" >&2
+    exit 1
+  fi
+}
+
+list_tar_entries_numeric() {
+  archive="$1"
+  if tar --numeric-owner -tvzf "$archive" 2>/dev/null; then
+    return 0
+  fi
+  tar -tvzf "$archive"
+}
+
+assert_archive_owner() {
+  archive="$1"
+  expected_owner="$2"
+  listing=$(list_tar_entries_numeric "$archive")
+  if [ -z "$listing" ]; then
+    printf 'FAIL: archive %s is empty\n' "$archive" >&2
+    exit 1
+  fi
+  bad_entries=$(printf '%s\n' "$listing" | awk -v expected="$expected_owner" '$2 != expected { print }')
+  if [ -n "$bad_entries" ]; then
+    printf 'FAIL: expected all entries in %s to be owned by %s, got:\n%s\n' "$archive" "$expected_owner" "$bad_entries" >&2
+    exit 1
+  fi
+}
+
+run_as_uid_gid() {
+  target_uid="$1"
+  target_gid="$2"
+  shift 2
+  if command -v setpriv >/dev/null 2>&1; then
+    setpriv --reuid="$target_uid" --regid="$target_gid" --clear-groups -- "$@"
+  elif command -v su-exec >/dev/null 2>&1; then
+    su-exec "$target_uid:$target_gid" "$@"
+  elif command -v gosu >/dev/null 2>&1; then
+    gosu "$target_uid:$target_gid" "$@"
+  elif command -v chroot >/dev/null 2>&1; then
+    chroot --userspec="$target_uid:$target_gid" / "$@"
+  else
+    printf 'FAIL: no helper available to switch to %s:%s\n' "$target_uid" "$target_gid" >&2
+    exit 1
+  fi
+}
+
+mkdir -p "$RUN_DIR/bin" "$RUN_DIR/backups" "$RUN_DIR/settings" "$RUN_DIR/email-worker"
+chmod 755 "$RUN_DIR/backups" "$RUN_DIR/settings" "$RUN_DIR/email-worker"
 
 printf '{"api_key":"canary-secret"}\n' > "$RUN_DIR/settings/secrets.json"
 chmod 600 "$RUN_DIR/settings/secrets.json"
+printf '{"sources":["docs"]}\n' > "$RUN_DIR/settings/documents.json"
+chmod 644 "$RUN_DIR/settings/documents.json"
+printf '[{"id":"acct-1"}]\n' > "$RUN_DIR/email-worker/accounts.json"
+chmod 644 "$RUN_DIR/email-worker/accounts.json"
 
 cat > "$RUN_DIR/bin/pg_isready" <<'EOF'
 #!/bin/sh
@@ -100,12 +169,34 @@ chmod +x \
   "$RUN_DIR/bin/pg_restore" \
   "$RUN_DIR/bin/sleep"
 
-echo "{}" > "$RUN_DIR/settings/accounts.json"
+IS_ROOT=0
+if [ "$(id -u)" -eq 0 ]; then
+  IS_ROOT=1
+fi
+
+if [ "$IS_ROOT" -eq 1 ]; then
+  # Pre-populate legacy root-owned artifacts to verify upgrade handoff
+  mkdir -p "$RUN_DIR/backups/agentmemory-db"
+  printf 'legacy-root-dump\n' > "$RUN_DIR/backups/agentmemory-db/legacy.dat"
+  chmod 700 "$RUN_DIR/backups/agentmemory-db"
+  chmod 600 "$RUN_DIR/backups/agentmemory-db/legacy.dat"
+  printf 'legacy-root-archive\n' > "$RUN_DIR/backups/memory-hub-settings.tar.gz"
+  chmod 600 "$RUN_DIR/backups/memory-hub-settings.tar.gz"
+  chown -R 0:0 "$RUN_DIR/backups/agentmemory-db" "$RUN_DIR/backups/memory-hub-settings.tar.gz"
+  TEST_OWNER_UID=1000
+  TEST_OWNER_GID=1000
+else
+  TEST_OWNER_UID=$(id -u)
+  TEST_OWNER_GID=$(id -g)
+fi
+
 PATH="$RUN_DIR/bin:$PATH" \
   BACKUP_ROOT="$RUN_DIR/backups" \
   SETTINGS_SOURCE="$RUN_DIR/settings" \
-  EMAIL_WORKER_SOURCE="$RUN_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
   STATUS_PATH="$RUN_DIR/status/backup.json" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
   PGPASSWORD="inert-test-password" \
   /bin/sh "$BACKUP_SCRIPT" &
 backup_pid=$!
@@ -125,14 +216,26 @@ wait "$backup_pid" 2>/dev/null || true
 backup_pid=""
 
 assert_mode "$RUN_DIR/backups" "711"
+assert_owner "$RUN_DIR/backups" "$TEST_OWNER_UID:$TEST_OWNER_GID"
 assert_mode "$RUN_DIR/backups/memory-hub-settings.tar.gz" "600"
+assert_owner "$RUN_DIR/backups/memory-hub-settings.tar.gz" "$TEST_OWNER_UID:$TEST_OWNER_GID"
 assert_mode "$RUN_DIR/backups/agentmemory-db" "700"
+assert_owner "$RUN_DIR/backups/agentmemory-db" "$TEST_OWNER_UID:$TEST_OWNER_GID"
 assert_mode "$RUN_DIR/backups/agentmemory-db/toc.dat" "600"
+assert_owner "$RUN_DIR/backups/agentmemory-db/toc.dat" "$TEST_OWNER_UID:$TEST_OWNER_GID"
 assert_mode "$RUN_DIR/backups/agentmemory-db/1234.dat.gz" "600"
+assert_owner "$RUN_DIR/backups/agentmemory-db/1234.dat.gz" "$TEST_OWNER_UID:$TEST_OWNER_GID"
 assert_mode "$RUN_DIR/backups/manifest.json" "644"
+assert_owner "$RUN_DIR/backups/manifest.json" "$TEST_OWNER_UID:$TEST_OWNER_GID"
 tar -tzf "$RUN_DIR/backups/memory-hub-settings.tar.gz" | grep -qx email-worker/accounts.json
 assert_mode "$RUN_DIR/status" "755"
 assert_mode "$RUN_DIR/status/backup.json" "644"
+assert_owner "$RUN_DIR/status/backup.json" "$TEST_OWNER_UID:$TEST_OWNER_GID"
+
+if [ -e "$RUN_DIR/backups/agentmemory-db/legacy.dat" ]; then
+  printf 'FAIL: legacy root-owned dump file was not replaced\n' >&2
+  exit 1
+fi
 
 if ! grep -q '"status": "idle"' "$RUN_DIR/status/backup.json"; then
   printf 'FAIL: expected idle status in %s\n' "$RUN_DIR/status/backup.json" >&2
@@ -145,4 +248,295 @@ if ! tar -tzf "$RUN_DIR/backups/memory-hub-settings.tar.gz" | grep -q 'secrets.j
   exit 1
 fi
 
-printf 'PASS: backup permissions verified\n'
+if [ "$IS_ROOT" -eq 1 ]; then
+  assert_archive_owner "$RUN_DIR/backups/memory-hub-settings.tar.gz" "1000/1000"
+
+  # Verify invalid BACKUP_OWNER_UID/GID warn and fall back to 1000:1000
+  invalid_err="$RUN_DIR/invalid-owner.err"
+  PATH="$RUN_DIR/bin:$PATH" \
+    BACKUP_ROOT="$RUN_DIR/backups-invalid" \
+    SETTINGS_SOURCE="$RUN_DIR/settings" \
+    EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+    STATUS_PATH="$RUN_DIR/status/backup-invalid.json" \
+    BACKUP_OWNER_UID="not-a-uid" \
+    BACKUP_OWNER_GID="-5" \
+    BACKUP_RUN_ONCE=1 \
+    PGPASSWORD="inert-test-password" \
+    /bin/sh "$BACKUP_SCRIPT" 2>"$invalid_err"
+
+  grep -q 'Warning: BACKUP_OWNER_UID=not-a-uid is invalid; defaulting to 1000' "$invalid_err"
+  grep -q 'Warning: BACKUP_OWNER_GID=-5 is invalid; defaulting to 1000' "$invalid_err"
+  assert_owner "$RUN_DIR/backups-invalid/agentmemory-db" "1000:1000"
+  assert_owner "$RUN_DIR/backups-invalid/memory-hub-settings.tar.gz" "1000:1000"
+  assert_archive_owner "$RUN_DIR/backups-invalid/memory-hub-settings.tar.gz" "1000/1000"
+
+  # Non-root operator (UID 1000) can list backups/, traverse agentmemory-db/, and extract settings archive
+  run_as_uid_gid 1000 1000 ls "$RUN_DIR/backups" >/dev/null
+  run_as_uid_gid 1000 1000 find "$RUN_DIR/backups/agentmemory-db" -type f >/dev/null
+  run_as_uid_gid 1000 1000 cat "$RUN_DIR/backups/agentmemory-db/toc.dat" >/dev/null
+
+  RESTORE_NONROOT="$RUN_DIR/restore-nonroot"
+  mkdir -p "$RESTORE_NONROOT"
+  chown 1000:1000 "$RESTORE_NONROOT"
+  chmod 755 "$RESTORE_NONROOT"
+
+  run_as_uid_gid 1000 1000 tar -xzf "$RUN_DIR/backups/memory-hub-settings.tar.gz" -C "$RESTORE_NONROOT"
+  run_as_uid_gid 1000 1000 cat "$RESTORE_NONROOT/settings/documents.json" >/dev/null
+  run_as_uid_gid 1000 1000 cat "$RESTORE_NONROOT/email-worker/accounts.json" >/dev/null
+  run_as_uid_gid 1000 1000 /bin/sh -c "printf '{}' > '$RESTORE_NONROOT/settings/documents.json.tmp'"
+  run_as_uid_gid 1000 1000 /bin/sh -c "printf '[]' > '$RESTORE_NONROOT/email-worker/accounts.json.tmp'"
+
+  # Root extraction preserves 1000:1000 ownership so memory-dashboard (UID 1000) can read and write
+  RESTORE_ROOT="$RUN_DIR/restore-root"
+  mkdir -p "$RESTORE_ROOT"
+  chmod 755 "$RESTORE_ROOT"
+  tar -xzf "$RUN_DIR/backups/memory-hub-settings.tar.gz" -C "$RESTORE_ROOT"
+  assert_owner "$RESTORE_ROOT/settings" "1000:1000"
+  assert_owner "$RESTORE_ROOT/settings/documents.json" "1000:1000"
+  assert_owner "$RESTORE_ROOT/email-worker" "1000:1000"
+  assert_owner "$RESTORE_ROOT/email-worker/accounts.json" "1000:1000"
+  run_as_uid_gid 1000 1000 cat "$RESTORE_ROOT/settings/documents.json" >/dev/null
+  run_as_uid_gid 1000 1000 cat "$RESTORE_ROOT/email-worker/accounts.json" >/dev/null
+  run_as_uid_gid 1000 1000 /bin/sh -c "printf '{}' > '$RESTORE_ROOT/settings/documents.json.tmp'"
+  run_as_uid_gid 1000 1000 /bin/sh -c "printf '[]' > '$RESTORE_ROOT/email-worker/accounts.json.tmp'"
+
+  # Unrelated non-root UID (65534) is denied access to agentmemory-db/ and settings archive,
+  # while still able to traverse backups/ (0711) to read manifest.json (0644)
+  if run_as_uid_gid 65534 65534 ls "$RUN_DIR/backups/agentmemory-db" >/dev/null 2>&1; then
+    printf 'FAIL: unrelated UID 65534 should not be able to list agentmemory-db/\n' >&2
+    exit 1
+  fi
+  if run_as_uid_gid 65534 65534 cat "$RUN_DIR/backups/agentmemory-db/toc.dat" >/dev/null 2>&1; then
+    printf 'FAIL: unrelated UID 65534 should not be able to read agentmemory-db/toc.dat\n' >&2
+    exit 1
+  fi
+  if run_as_uid_gid 65534 65534 cat "$RUN_DIR/backups/memory-hub-settings.tar.gz" >/dev/null 2>&1; then
+    printf 'FAIL: unrelated UID 65534 should not be able to read memory-hub-settings.tar.gz\n' >&2
+    exit 1
+  fi
+  run_as_uid_gid 65534 65534 cat "$RUN_DIR/backups/manifest.json" >/dev/null
+
+  # Custom BACKUP_OWNER_UID/GID (2000:2000) keeps manifest.json readable by dashboard UID 1000
+  PATH="$RUN_DIR/bin:$PATH" \
+    BACKUP_ROOT="$RUN_DIR/backups-custom" \
+    SETTINGS_SOURCE="$RUN_DIR/settings" \
+    EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+    STATUS_PATH="$RUN_DIR/status/backup-custom.json" \
+    BACKUP_OWNER_UID=2000 \
+    BACKUP_OWNER_GID=2000 \
+    BACKUP_RUN_ONCE=1 \
+    PGPASSWORD="inert-test-password" \
+    /bin/sh "$BACKUP_SCRIPT"
+
+  assert_mode "$RUN_DIR/backups-custom" "711"
+  assert_owner "$RUN_DIR/backups-custom" "2000:2000"
+  assert_owner "$RUN_DIR/backups-custom/agentmemory-db" "2000:2000"
+  assert_owner "$RUN_DIR/backups-custom/memory-hub-settings.tar.gz" "2000:2000"
+  assert_owner "$RUN_DIR/backups-custom/manifest.json" "2000:2000"
+  assert_archive_owner "$RUN_DIR/backups-custom/memory-hub-settings.tar.gz" "2000/2000"
+  run_as_uid_gid 1000 1000 cat "$RUN_DIR/backups-custom/manifest.json" >/dev/null
+  if run_as_uid_gid 1000 1000 cat "$RUN_DIR/backups-custom/memory-hub-settings.tar.gz" >/dev/null 2>&1; then
+    printf 'FAIL: UID 1000 should not read archive owned by UID 2000\n' >&2
+    exit 1
+  fi
+
+fi
+
+if [ -e "$RUN_DIR/backups/mail-journal" ]; then
+  printf 'FAIL: unexpected mail-journal directory when MAIL_ACTIONS_URL is unset\n' >&2
+  exit 1
+fi
+
+if grep -q '"mail_journal"' "$RUN_DIR/backups/manifest.json" || grep -q '"mail_journal_dump"' "$RUN_DIR/status/backup.json"; then
+  printf 'FAIL: unexpected mail_journal metadata when MAIL_ACTIONS_URL is unset\n' >&2
+  exit 1
+fi
+
+# Verify mail-journal snapshot integration when MAIL_ACTIONS_URL is set
+MAIL_RUN_DIR="$RUN_DIR/with-mail"
+mkdir -p "$MAIL_RUN_DIR/backups" "$MAIL_RUN_DIR/status"
+MAIL_ADMIN_TOKEN="test-mail-admin-token-0123456789abcdef"
+STUB_MODE_FILE="$MAIL_RUN_DIR/stub-mode"
+STUB_PORT_FILE="$MAIL_RUN_DIR/stub-port"
+STUB_DB_FILE="$MAIL_RUN_DIR/source.sqlite"
+
+printf 'ok\n' > "$STUB_MODE_FILE"
+
+python3 - "$STUB_DB_FILE" "$STUB_MODE_FILE" "$STUB_PORT_FILE" "$MAIL_ADMIN_TOKEN" <<'PY' &
+import sqlite3
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+db_path, mode_path, port_path, expected_token = sys.argv[1:5]
+
+conn = sqlite3.connect(db_path)
+conn.execute("CREATE TABLE actions (action_id TEXT PRIMARY KEY, status TEXT)")
+conn.execute("INSERT INTO actions (action_id, status) VALUES ('act-1', 'completed')")
+conn.commit()
+conn.close()
+
+with open(db_path, "rb") as fh:
+    sqlite_bytes = fh.read()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        if self.path != "/backup":
+            self.send_response(404)
+            self.end_headers()
+            return
+        if self.headers.get("Authorization") != f"Bearer {expected_token}":
+            self.send_response(403)
+            self.end_headers()
+            return
+        mode = open(mode_path, "r", encoding="utf-8").read().strip()
+        if mode == "fail":
+            body = b'{"detail":"mail-actions unavailable"}'
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "corrupt":
+            body = b"not-a-valid-sqlite-database"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(sqlite_bytes)))
+        self.end_headers()
+        self.wfile.write(sqlite_bytes)
+
+
+server = HTTPServer(("127.0.0.1", 0), Handler)
+with open(port_path, "w", encoding="utf-8") as fh:
+    fh.write(str(server.server_address[1]))
+server.serve_forever()
+PY
+stub_pid=$!
+
+attempts=0
+while [ ! -s "$STUB_PORT_FILE" ]; do
+  attempts=$((attempts + 1))
+  if [ "$attempts" -ge 100 ]; then
+    printf 'FAIL: timed out waiting for stub mail-actions server\n' >&2
+    exit 1
+  fi
+  /bin/sleep 0.1
+done
+STUB_PORT=$(cat "$STUB_PORT_FILE")
+
+PATH="$RUN_DIR/bin:$PATH" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$MAIL_RUN_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$RUN_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+  STATUS_PATH="$MAIL_RUN_DIR/status/backup.json" \
+  PGPASSWORD="inert-test-password" \
+  MAIL_ACTIONS_URL="http://127.0.0.1:$STUB_PORT" \
+  MEMORY_MAIL_ADMIN_TOKEN="$MAIL_ADMIN_TOKEN" \
+  /bin/sh "$BACKUP_SCRIPT"
+
+assert_mode "$MAIL_RUN_DIR/backups/mail-journal" "700"
+assert_mode "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite" "600"
+assert_owner "$MAIL_RUN_DIR/backups/mail-journal" "$TEST_OWNER_UID:$TEST_OWNER_GID"
+assert_owner "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite" "$TEST_OWNER_UID:$TEST_OWNER_GID"
+if ! cmp -s "$STUB_DB_FILE" "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite"; then
+  printf 'FAIL: mail-journal snapshot does not match stub database (retained copy expected on failure runs)\n' >&2
+  exit 1
+fi
+
+python3 - "$MAIL_RUN_DIR/backups/manifest.json" "$MAIL_RUN_DIR/status/backup.json" "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite" <<'PY'
+import hashlib
+import json
+import sys
+
+manifest_path, status_path, sqlite_path = sys.argv[1:4]
+manifest = json.load(open(manifest_path, "r", encoding="utf-8"))
+status = json.load(open(status_path, "r", encoding="utf-8"))
+expected_sha = hashlib.sha256(open(sqlite_path, "rb").read()).hexdigest()
+
+mj = manifest.get("mail_journal")
+assert isinstance(mj, dict), f"missing mail_journal in manifest: {manifest}"
+assert mj.get("file") == "mail-journal/actions.sqlite", mj
+assert isinstance(mj.get("captured_at"), str) and mj["captured_at"], mj
+assert mj.get("sha256") == expected_sha, (mj.get("sha256"), expected_sha)
+
+assert status.get("status") == "idle", status
+assert status.get("details", {}).get("mail_journal_dump") == "mail-journal/actions.sqlite", status
+PY
+
+# Failure retention: HTTP 503 retains previous actions.sqlite and records actionable error
+printf 'fail\n' > "$STUB_MODE_FILE"
+if PATH="$RUN_DIR/bin:$PATH" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$MAIL_RUN_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$RUN_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+  STATUS_PATH="$MAIL_RUN_DIR/status/backup.json" \
+  PGPASSWORD="inert-test-password" \
+  MAIL_ACTIONS_URL="http://127.0.0.1:$STUB_PORT" \
+  MEMORY_MAIL_ADMIN_TOKEN="$MAIL_ADMIN_TOKEN" \
+  /bin/sh "$BACKUP_SCRIPT" >/dev/null 2>&1; then
+  printf 'FAIL: expected backup.sh to fail when mail-actions returns 503\n' >&2
+  exit 1
+fi
+
+assert_mode "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite" "600"
+if ! cmp -s "$STUB_DB_FILE" "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite"; then
+  printf 'FAIL: mail-journal snapshot does not match stub database (retained copy expected on failure runs)\n' >&2
+  exit 1
+fi
+
+python3 - "$MAIL_RUN_DIR/status/backup.json" <<'PY'
+import json
+import sys
+
+status = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+assert status.get("status") == "error", status
+err = status.get("last_error") or ""
+assert "mail-actions" in err and "retained" in err, err
+assert status.get("details", {}).get("mail_journal_dump") == "mail-journal/actions.sqlite", status
+PY
+
+# Failure retention: corrupt non-SQLite response retains previous actions.sqlite
+printf 'corrupt\n' > "$STUB_MODE_FILE"
+if PATH="$RUN_DIR/bin:$PATH" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$MAIL_RUN_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$RUN_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+  STATUS_PATH="$MAIL_RUN_DIR/status/backup.json" \
+  PGPASSWORD="inert-test-password" \
+  MAIL_ACTIONS_URL="http://127.0.0.1:$STUB_PORT" \
+  MEMORY_MAIL_ADMIN_TOKEN="$MAIL_ADMIN_TOKEN" \
+  /bin/sh "$BACKUP_SCRIPT" >/dev/null 2>&1; then
+  printf 'FAIL: expected backup.sh to fail on non-SQLite payload\n' >&2
+  exit 1
+fi
+
+assert_mode "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite" "600"
+if ! cmp -s "$STUB_DB_FILE" "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite"; then
+  printf 'FAIL: mail-journal snapshot does not match stub database (retained copy expected on failure runs)\n' >&2
+  exit 1
+fi
+
+kill -KILL "$stub_pid" 2>/dev/null || true
+wait "$stub_pid" 2>/dev/null || true
+stub_pid=""
+
+printf 'PASS: backup permissions, ownership handoff, and mail-journal integration verified\n'
