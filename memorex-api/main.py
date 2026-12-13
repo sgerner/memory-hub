@@ -507,6 +507,97 @@ def existing_columns(cur, table_name: str) -> set[str]:
         schema_cache[table_name] = (columns, False)
     return columns
 
+
+def existing_tables_columns(cur, table_names: List[str]) -> dict[str, set[str]]:
+    resolved: dict[str, set[str]] = {}
+    uncached: list[str] = []
+    seen: set[str] = set()
+    with schema_cache_lock:
+        for table_name in table_names:
+            if table_name in seen:
+                continue
+            seen.add(table_name)
+            cached = schema_cache.get(table_name)
+            if cached is not None:
+                resolved[table_name] = cached[0]
+            else:
+                uncached.append(table_name)
+
+    if not uncached:
+        return resolved
+
+    cur.execute(
+        """
+        SELECT c.relname AS table_name, a.attname AS column_name
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        LEFT JOIN pg_attribute a
+          ON a.attrelid = c.oid
+         AND a.attnum > 0
+         AND NOT a.attisdropped
+        WHERE n.nspname = 'public'
+          AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+          AND c.relname = ANY(%s)
+        """,
+        (uncached,),
+    )
+    fetched: dict[str, set[str]] = {}
+    for row in cur.fetchall():
+        tname = row["table_name"]
+        cols = fetched.setdefault(tname, set())
+        col_name = row.get("column_name")
+        if col_name:
+            cols.add(col_name)
+
+    if fetched:
+        with schema_cache_lock:
+            for tname, cols in fetched.items():
+                existing = schema_cache.get(tname)
+                has_lexical_idx = existing[1] if existing else False
+                schema_cache[tname] = (cols, has_lexical_idx)
+        resolved.update(fetched)
+
+    return resolved
+
+
+def build_queue_status_query(
+    category_tables: List[tuple[str, str]],
+    tables_columns: dict[str, set[str]],
+) -> tuple[Optional[str], list[str]]:
+    branches: list[str] = []
+    params: list[str] = []
+    for category, table_name in category_tables:
+        if table_name not in tables_columns:
+            continue
+        existing_cols = tables_columns[table_name]
+
+        if "embedding" in existing_cols:
+            embedding_conditions = ["embedding IS NULL"]
+            if "embedding_status" in existing_cols:
+                embedding_conditions.append(
+                    "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL)"
+                )
+            embedding_expr = f"(SELECT COUNT(*) FROM {table_name} WHERE {' OR '.join(embedding_conditions)})"
+        else:
+            embedding_expr = "0"
+
+        if "needs_enrichment" in existing_cols:
+            enrichment_expr = (
+                f"(SELECT COUNT(*) FROM {table_name} "
+                f"WHERE LOWER(needs_enrichment) IN ('true', '1', 'yes'))"
+            )
+        else:
+            enrichment_expr = "0"
+
+        branches.append(
+            f"SELECT %s AS category, {embedding_expr} AS embedding_pending, {enrichment_expr} AS enrichment_pending"
+        )
+        params.append(category)
+
+    if not branches:
+        return None, []
+    return " UNION ALL ".join(branches), params
+
 def table_search_metadata(cur, table_name: str) -> tuple[set[str], bool]:
     with schema_cache_lock:
         cached = schema_cache.get(table_name)
@@ -1107,39 +1198,37 @@ def queue_status(token: str = Depends(verify_token)):
     try:
         totals = {"embedding_pending": 0, "enrichment_pending": 0}
         categories: dict[str, dict[str, int]] = {}
+        category_tables = [(category, table_for(category)) for category in sorted(ALLOWED_CATEGORIES)]
+        candidate_tables = [table_name for _, table_name in category_tables]
+
         with get_db_connection() as conn:
             with conn.cursor() as cur:
-                for category in sorted(ALLOWED_CATEGORIES):
-                    table_name = table_for(category)
-                    cur.execute("SELECT to_regclass(%s)", (table_name,))
-                    if not cur.fetchone()["to_regclass"]:
+                rows_by_category: dict[str, Dict[str, Any]] = {}
+                for attempt in range(2):
+                    tables_columns = existing_tables_columns(cur, candidate_tables)
+                    query, params = build_queue_status_query(category_tables, tables_columns)
+                    if not query:
+                        rows_by_category = {}
+                        break
+                    try:
+                        cur.execute(query, params)
+                        rows_by_category = {row["category"]: row for row in cur.fetchall()}
+                        break
+                    except psycopg2.errors.UndefinedTable:
+                        conn.rollback()
+                        with schema_cache_lock:
+                            for table_name in candidate_tables:
+                                schema_cache.pop(table_name, None)
+                        if attempt == 0:
+                            continue
+                        raise
+
+                for category, _ in category_tables:
+                    row = rows_by_category.get(category)
+                    if row is None:
                         continue
-
-                    existing_cols = existing_columns(cur, table_name)
-                    embedding_pending = 0
-                    enrichment_pending = 0
-
-                    if "embedding" in existing_cols:
-                        embedding_conditions = ["embedding IS NULL"]
-                        if "embedding_status" in existing_cols:
-                            embedding_conditions.append(
-                                "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL)"
-                            )
-                        cur.execute(
-                            f"SELECT COUNT(*) AS count FROM {table_name} WHERE {' OR '.join(embedding_conditions)}"
-                        )
-                        embedding_pending = int(cur.fetchone()["count"])
-
-                    if "needs_enrichment" in existing_cols:
-                        cur.execute(
-                            f"""
-                            SELECT COUNT(*) AS count
-                            FROM {table_name}
-                            WHERE LOWER(needs_enrichment) IN ('true', '1', 'yes')
-                            """
-                        )
-                        enrichment_pending = int(cur.fetchone()["count"])
-
+                    embedding_pending = int(row["embedding_pending"])
+                    enrichment_pending = int(row["enrichment_pending"])
                     categories[category] = {
                         "embedding_pending": embedding_pending,
                         "enrichment_pending": enrichment_pending,
