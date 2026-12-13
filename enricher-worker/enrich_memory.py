@@ -1124,6 +1124,7 @@ def get_pending_memories(settings):
                 params = {
                     "limit": page_size,
                     "needs_enrichment": "true",
+                    "include_inactive": "false",
                 }
                 if before_id is not None:
                     params["before_id"] = before_id

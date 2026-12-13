@@ -392,6 +392,7 @@ def _legacy_ensure_table(conn, category: str, metadata):
 
 
 class _CountingCursor:
+    rowcount = 1
     def __init__(self, columns):
         self._columns = columns
         self.execute_count = 0

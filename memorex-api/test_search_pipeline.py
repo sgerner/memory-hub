@@ -168,7 +168,7 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertEqual(response["memories"], rows)
 
         expected_projection = main.metadata_projection_for_columns(columns, "t")
-        select_queries = [q for q, _ in cursor.executed if q.strip().startswith("SELECT id, document,")]
+        select_queries = [q for q, _ in cursor.executed if q.strip().startswith("SELECT t.id, t.document,")]
         self.assertEqual(len(select_queries), 1)
         sql = select_queries[0]
         self.assertIn(expected_projection, sql)

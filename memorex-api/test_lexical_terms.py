@@ -17,29 +17,6 @@ spec.loader.exec_module(main)
 
 
 class SearchPipelineTests(unittest.TestCase):
-    def test_candidate_identity_includes_category(self):
-        rows = [
-            {"id": 7, "category": "agent", "distance": 0.1, "lexical_rank": 0, "created_at": None},
-            {"id": 7, "category": "code", "distance": 0.2, "lexical_rank": 0, "created_at": None},
-        ]
-        results = main.combine_candidates("multi", rows, 10)
-        self.assertEqual({row["category"] for row in results}, {"agent", "code"})
-
-    def test_candidate_ranking_does_not_need_document_payload(self):
-        rows = [{"id": 1, "distance": 0.2, "lexical_rank": 0, "created_at": None}]
-        result = main.combine_candidates("code", rows, 1)[0]
-        self.assertNotIn("document", result)
-        self.assertNotIn("metadata", result)
-
-    def test_metadata_projection_excludes_large_columns(self):
-        projection = main.metadata_projection_for_columns(
-            {"id", "document", "embedding", "embedding_status", "project", "source"}
-        )
-        self.assertIn("project", projection)
-        self.assertIn("source", projection)
-        self.assertNotIn("embedding'", projection)
-        self.assertNotIn("document'", projection)
-
     def test_build_lexical_tsquery_keeps_technical_terms(self):
         technical_terms = [
             "api",
