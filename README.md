@@ -325,7 +325,8 @@ The included backup stager captures:
 
 - a PostgreSQL directory-format dump at `backups/agentmemory-db/`
 - a settings and worker-state archive at `backups/memory-hub-settings.tar.gz` containing `settings/`, `email-worker/accounts.json`, and any present worker `state.json` files (preserving relative paths under `MEMORY_DATA_DIR`)
-- a manifest JSON at `backups/manifest.json` with filenames, archive format version, included paths, and timestamps
+- when `compose.mail.yml` is enabled, a verified SQLite snapshot of the `mail-journal` volume at `backups/mail-journal/actions.sqlite` (mode `0600`), fetched over the internal `POST /backup` endpoint on `mail-actions`
+- a manifest JSON at `backups/manifest.json` with filenames, archive format version, included paths, mail journal checksum (when enabled), and timestamps
 
 The backup output lands under `MEMORY_DATA_DIR/backups`. The database dump uses stable table-level filenames and is published only after `pg_dump` and `pg_restore --list` validation succeeds. This allows content-addressed host backups such as Kopia to reuse unchanged table data instead of seeing a new multi-gigabyte compressed stream every day. A failed database connection or validation leaves the previous backup in place and records an error in `status/backup.json`.
 
@@ -342,10 +343,13 @@ tar -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_
 If you use Kopia as host-level backup storage, include at least:
 
 - `MEMORY_DATA_DIR`
+- `${MEMORY_MAIL_CONFIG}` (mode `0600`, kept outside `MEMORY_DATA_DIR` and out of `memory-hub-settings.tar.gz`) if `compose.mail.yml` is enabled
 - any local source subtrees under `MEMORY_INGEST_DIR` that are not recreated from remote mounts
 - `/etc/docker/daemon.json`
 - `/etc/fuse.conf` if you use FUSE-backed remote mounts such as rclone
 - any edge configuration you keep outside the repo, such as reverse proxy or SSO files
+
+In attach-mode deployments (`LOCAL_BACKEND=0`), `backup-stager` does not run locally; if `compose.mail.yml` is enabled, invoke a manual snapshot (or host timer) against `mail-actions` (`POST /backup`) as documented in [docs/mail.md](docs/mail.md).
 
 Run `make init` after checkout to install the tracked `.kopiaignore` policy directly inside `MEMORY_DATA_DIR` (`$(MEMORY_DATA_DIR)/.kopiaignore`). Because Kopia discovers `.kopiaignore` files recursively in subdirectories, these rules apply whether Kopia snapshots `MEMORY_DATA_DIR` directly or an ancestor directory such as `/appdata`. It excludes the live PostgreSQL data directory (`/postgres/**`), re-downloadable Ollama model blobs (`/ollama/**`), generated caches (`**/.cache/**`, `**/.pytest_cache/**`, `**/.venv/**`), and legacy timestamped dump files (`/backups/agentmemory-db-*.sql.gz`, `/backups/memory-hub-settings-*.tar.gz`). The validated logical database dump (`backups/agentmemory-db/`), settings archive (`backups/memory-hub-settings.tar.gz`), and `backups/manifest.json` remain included.
 
@@ -363,6 +367,7 @@ What you still need outside the repo:
 
 - the backup repository or storage target itself
 - the live `.env` values or an equivalent secrets restore path
+- `${MEMORY_MAIL_CONFIG}` (if `compose.mail.yml` is enabled)
 - any reverse proxy, SSO, DNS, or DDNS configuration you used outside this repo
 - any local source trees under `MEMORY_INGEST_DIR` if those are not re-created from remote systems
 - the Obsidian vault or its own upstream backup if you want that data restored separately
@@ -382,8 +387,15 @@ Restore order:
    ```bash
    tar -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
    ```
-6. Restore or reconnect any remote source-mount services such as rclone or OneDrive, restore `/etc/fuse.conf` if you use FUSE-backed mounts, then run the restore helper to recreate the Docker networks and bring the stack up.
-7. Confirm the backend, gateway, dashboard, and workers are healthy.
+6. If mailbox actions (`compose.mail.yml`) are enabled, restore `${MEMORY_MAIL_CONFIG}` with mode `0600` before starting `mail-actions` (required by `create_host_path: false`), then copy `backups/mail-journal/actions.sqlite` into the `mail-journal` volume so replay protection, undo state, and pending relocations are preserved:
+   ```bash
+   install -m 0600 /path/to/restored/mail-actions.json "$MEMORY_MAIL_CONFIG"
+   docker compose run --rm --no-deps --entrypoint /bin/sh \
+     -v "$MEMORY_DATA_DIR/backups/mail-journal:/restore:ro" mail-actions -c \
+     'umask 077 && install -m 0600 /restore/actions.sqlite /journal/actions.sqlite'
+   ```
+7. Restore or reconnect any remote source-mount services such as rclone or OneDrive, restore `/etc/fuse.conf` if you use FUSE-backed mounts, then run the restore helper to recreate the Docker networks and bring the stack up.
+8. Confirm the backend, gateway, dashboard, and workers are healthy.
 
 If your sources are remote, like Gmail, GitHub, or Google Drive, the repo plus the backups are usually enough to get the service back on its feet and let the workers resync. If your documents or Obsidian vault are only local, those trees need to be part of your backup plan as well.
 

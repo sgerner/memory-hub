@@ -67,5 +67,14 @@ export function getBackupErrorSuggestion(error?: string): string {
 		return 'Verify the settings directory mount exists and is readable by backup-stager, and check container logs for tar errors.';
 	}
 
+	if (
+		err.includes('mail-actions') ||
+		err.includes('mail journal') ||
+		err.includes('mail_journal') ||
+		err.includes('actions.sqlite')
+	) {
+		return 'Verify the mail-actions container is running and MEMORY_MAIL_ADMIN_TOKEN matches across compose.mail.yml, then inspect backup-stager logs; the previous valid snapshot was retained.';
+	}
+
 	return 'Ensure the backup destination directory is writable and the filesystem has sufficient space, then inspect backup-stager logs.';
 }

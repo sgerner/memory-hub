@@ -1,4 +1,12 @@
 import json
+import os
+import shutil
+import sqlite3
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
 from unittest.mock import Mock
 
 import pytest
@@ -152,3 +160,152 @@ def test_conflicting_relocation_does_not_block_other_moves(client, monkeypatch):
     assert backend.call_args.kwargs["memory_id"] == "5"
     assert all(item["status"] == "completed" for item in call("history")["actions"])
     assert client.archive.call_count == 2
+
+
+def test_backup_endpoint_auth_integrity_and_cleanup(client, monkeypatch, tmp_path):
+    policy_path = tmp_path / "mail-actions.json"
+    policy_path.write_text(json.dumps(POLICY))
+    monkeypatch.setattr(mail, "POLICY", str(policy_path))
+
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    call("flag", request_id="snap-1", memory_id="4", flag="seen", enabled=True)
+
+    before_tmp = set(os.listdir(tempfile.gettempdir()))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), mail.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/backup"
+    try:
+        # Missing credential -> 401
+        with pytest.raises(urllib.error.HTTPError) as missing_exc:
+            urllib.request.urlopen(urllib.request.Request(url, method="POST"))
+        assert missing_exc.value.code == 401
+
+        # Invalid credential -> 401
+        bad_req = urllib.request.Request(url, method="POST", headers={"Authorization": "Bearer " + "x" * 40})
+        with pytest.raises(urllib.error.HTTPError) as invalid_exc:
+            urllib.request.urlopen(bad_req)
+        assert invalid_exc.value.code == 401
+
+        # Agent bearer token -> 403
+        agent_req = urllib.request.Request(url, method="POST", headers={"Authorization": "Bearer " + TOKEN})
+        with pytest.raises(urllib.error.HTTPError) as agent_exc:
+            urllib.request.urlopen(agent_req)
+        assert agent_exc.value.code == 403
+
+        # Admin token -> 200 with valid SQLite snapshot
+        admin_req = urllib.request.Request(url, method="POST", headers={"Authorization": "Bearer " + ADMIN})
+        with urllib.request.urlopen(admin_req) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Type") == "application/octet-stream"
+            assert resp.headers.get("Cache-Control") == "private, no-store"
+            payload = resp.read()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert payload.startswith(b"SQLite format 3\x00")
+    restored = tmp_path / "restored.sqlite"
+    restored.write_bytes(payload)
+    conn = sqlite3.connect(str(restored))
+    try:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        rows = conn.execute("SELECT request_id, action, status FROM actions").fetchall()
+        assert rows == [("snap-1", "flag", "completed")]
+    finally:
+        conn.close()
+
+    after_tmp = set(os.listdir(tempfile.gettempdir()))
+    leftovers = [name for name in after_tmp - before_tmp if name.startswith("mail-journal-backup-")]
+    assert leftovers == []
+
+
+def test_backup_serializes_concurrent_writes(client):
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    call("flag", request_id="init-1", memory_id="4", flag="seen", enabled=True)
+
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+    backup_done = threading.Event()
+    snapshot_holder = {}
+
+    def hold_lock():
+        with mail.LOCK:
+            lock_acquired.set()
+            release_lock.wait(timeout=5)
+
+    def run_backup():
+        snapshot_holder["path"] = mail.backup_journal()
+        backup_done.set()
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert lock_acquired.wait(timeout=5)
+
+    worker_thread = threading.Thread(target=run_backup)
+    worker_thread.start()
+    # Backup must wait while LOCK is held
+    assert not backup_done.wait(timeout=0.1)
+
+    release_lock.set()
+    holder.join(timeout=5)
+    worker_thread.join(timeout=5)
+    assert backup_done.is_set()
+
+    path = snapshot_holder["path"]
+    try:
+        conn = sqlite3.connect(path)
+        try:
+            assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        finally:
+            conn.close()
+    finally:
+        os.unlink(path)
+
+
+def test_restored_journal_preserves_send_guard_undo_and_reconcile(client, monkeypatch, tmp_path):
+    # 1. Record a send (for duplicate-send guard)
+    client.preview.side_effect = lambda draft: dict(version="v1", draft_id=draft)
+    client.send.return_value = {}
+    preview = call("preview", ADMIN, draft_id="draft-1")
+    call("send", ADMIN, request_id="send-1", draft_id="draft-1", version=preview["version"])
+
+    # 2. Record a reversible flag action (for undo)
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    flagged = call("flag", request_id="flag-1", memory_id="4", flag="seen", enabled=True)
+
+    # 3. Record an archive whose backend relocation fails (sync_pending)
+    moved = dict(ID, uid=9, folder="Archive")
+    client.archive.return_value = {"identity": moved, "undo": {"folder": "INBOX"}}
+    backend = Mock(side_effect=[TimeoutError(), {}])
+    monkeypatch.setattr(mail, "backend", backend)
+    with pytest.raises(mail.Error, match="Index update pending"):
+        call("archive", request_id="move-1", memory_id="5")
+
+    # Take a backup snapshot and restore it to a fresh journal path
+    snap = mail.backup_journal()
+    restored_journal = tmp_path / "fresh-volume" / "actions.sqlite"
+    restored_journal.parent.mkdir()
+    try:
+        shutil.copyfile(snap, restored_journal)
+    finally:
+        os.unlink(snap)
+    monkeypatch.setattr(mail, "JOURNAL", str(restored_journal))
+
+    # Duplicate send guard still blocks repeat send for draft-1
+    preview2 = call("preview", ADMIN, draft_id="draft-1")
+    with pytest.raises(mail.Error, match="Send already attempted"):
+        call("send", ADMIN, request_id="send-2", draft_id="draft-1", version=preview2["version"])
+    assert client.send.call_count == 1
+
+    # Undo state for flag-1 is preserved
+    call("undo", request_id="undo-1", action_id=flagged["action_id"])
+    client.flag.assert_called_with(ID, "seen", False)
+
+    # Pending relocation is reconciled on history refresh
+    actions = call("history")["actions"]
+    archive_row = next(a for a in actions if a["action"] == "archive")
+    assert archive_row["status"] == "completed"
+    assert backend.call_count == 2
+

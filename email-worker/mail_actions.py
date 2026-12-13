@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
@@ -134,6 +135,25 @@ def journal():
         fingerprint TEXT, target TEXT, status TEXT, result TEXT, reversal TEXT, relocation TEXT, sync_attempts INTEGER DEFAULT 0,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(actor, request_id))""")
     return db
+
+
+def backup_journal():
+    fd, tmp_path = tempfile.mkstemp(prefix="mail-journal-backup-", suffix=".sqlite")
+    os.close(fd)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with LOCK, closing(journal()) as src, closing(sqlite3.connect(tmp_path)) as dst:
+            src.backup(dst)
+            check = dst.execute("PRAGMA integrity_check").fetchall()
+            if check != [("ok",)]:
+                raise Error(500, "Journal backup integrity check failed")
+        return tmp_path
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def reconcile(db, account, action_id=None):
@@ -345,6 +365,34 @@ class Handler(BaseHTTPRequestHandler):
             policy = json.loads(Path(POLICY).read_text())
             actor, grants = authenticate(self.headers.get("Authorization", ""), policy)
             length = int(self.headers.get("Content-Length", "0"))
+            if self.path == "/backup":
+                if actor != "dashboard":
+                    raise Error(403, "Access denied")
+                if not 0 <= length <= 262144:
+                    raise Error(413, "Invalid request size")
+                if length:
+                    self.connection.settimeout(10)
+                    self.rfile.read(length)
+                tmp_path = backup_journal()
+                try:
+                    size = os.path.getsize(tmp_path)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Cache-Control", "private, no-store")
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
+                    with open(tmp_path, "rb") as snapshot:
+                        while True:
+                            chunk = snapshot.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                finally:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                return
             if not 0 < length <= 262144:
                 raise Error(413, "Invalid request size")
             self.connection.settimeout(10)
