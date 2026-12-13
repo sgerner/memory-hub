@@ -44,11 +44,14 @@ async function waitForServer(baseUrl, proc) {
 	throw new Error('Timed out waiting for dashboard server');
 }
 
+const fullTailMarker = 'FULL_DOCUMENT_TAIL_BEYOND_PREVIEW_LIMIT';
 const agentMemory = {
 	category: 'agent',
 	id: 'mem-1',
 	document:
-		'# Decision\n\n<script>alert(1)</script> **bold** [bad](javascript:alert(1)) [ok](https://example.com/page)',
+		'# Decision\n\n<script>alert(1)</script> **bold** [bad](javascript:alert(1)) [ok](https://example.com/page)\n\n' +
+		'Detail line for preview truncation check. '.repeat(50) +
+		`\n\n${fullTailMarker}`,
 	metadata: { memory_kind: 'decision', source: 'test', recorded_at: '2026-12-09T18:30:00Z' }
 };
 const emailMemory = {
@@ -75,7 +78,15 @@ function startFakeGateway(port) {
 		}
 		if (pathname === '/v1/recall') return send(200, { results: [agentMemory] });
 		if (pathname === '/v1/memories/agent/mem-1') return send(200, agentMemory);
-		if (pathname === '/v1/memories/agent') return send(200, { memories: [agentMemory] });
+		if (pathname === '/v1/memories/agent') {
+			const maxCharsRaw = url.searchParams.get('document_max_chars');
+			const maxChars = maxCharsRaw ? Number.parseInt(maxCharsRaw, 10) : null;
+			const previewMemory =
+				maxChars && Number.isFinite(maxChars)
+					? { ...agentMemory, document: agentMemory.document.slice(0, maxChars) }
+					: agentMemory;
+			return send(200, { memories: [previewMemory] });
+		}
 		if (pathname === '/v1/memories/emails/e1/thread') {
 			return send(200, {
 				total: 25,
@@ -125,11 +136,15 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 	try {
 		await waitForServer(baseUrl, proc);
 
-		// Records list links to the reader.
+		// Records list links to the reader and only renders truncated previews.
 		const homeRes = await fetch(`${baseUrl}/`);
 		assert.equal(homeRes.status, 200, stderr);
 		const home = await homeRes.text();
 		assert.ok(home.includes('href="/memories/agent/mem-1"'), 'list should link to the reader');
+		assert.ok(
+			!home.includes(fullTailMarker),
+			'overview list should request truncated preview via document_max_chars=1500'
+		);
 
 		// Recall results link to the reader too.
 		const form = new URLSearchParams({ query: 'decision', category: '' });
@@ -158,6 +173,7 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(!reader.includes('href="javascript:'), 'unsafe link schemes must be dropped');
 		assert.ok(reader.includes('href="https://example.com/page"'), 'safe links kept');
 		assert.ok(reader.includes('<strong>bold</strong>'), 'markdown bold rendered');
+		assert.ok(reader.includes(fullTailMarker), 'reader route must render the full untruncated document');
 		assert.ok(reader.includes('decision'), 'provenance shown');
 		assert.ok(reader.includes('copy link'), 'copy link action shown');
 		assert.ok(!reader.includes('href="/memories/agent/mem-1/original"'), 'no original for agent notes');

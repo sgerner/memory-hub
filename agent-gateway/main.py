@@ -559,11 +559,23 @@ class MemoryService:
         return response
 
     async def list_memories(
-        self, category: str, limit: int, include_inactive: bool = False, offset: int = 0
+        self,
+        category: str,
+        limit: int,
+        include_inactive: bool = False,
+        offset: int = 0,
+        document_max_chars: int | None = None,
     ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "limit": limit,
+            "offset": offset,
+            "include_inactive": include_inactive,
+        }
+        if document_max_chars is not None:
+            params["document_max_chars"] = document_max_chars
         result = await self.backend.get(
             f"/memories/{category}",
-            {"limit": limit, "offset": offset, "include_inactive": include_inactive},
+            params,
         )
         memories = []
         for memory in result.get("memories", []):
@@ -1117,7 +1129,11 @@ async def queue_status() -> dict[str, Any]:
 
 @app.get("/v1/memories/{category}", dependencies=[Depends(require_gateway_token)])
 async def list_memories(
-    category: str, limit: int = 25, include_inactive: bool = False, offset: int = 0
+    category: str,
+    limit: int = 25,
+    include_inactive: bool = False,
+    offset: int = 0,
+    document_max_chars: int | None = None,
 ) -> dict[str, Any]:
     require_category(category)
     if limit < 1 or limit > 250:
@@ -1130,7 +1146,14 @@ async def list_memories(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="offset must be zero or greater",
         )
-    return await service.list_memories(category, limit, include_inactive, offset)
+    if document_max_chars is not None and (document_max_chars < 1 or document_max_chars > 500000):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="document_max_chars must be between 1 and 500000",
+        )
+    return await service.list_memories(
+        category, limit, include_inactive, offset, document_max_chars=document_max_chars
+    )
 
 
 @app.get("/v1/memories/{category}/{memory_id}", dependencies=[Depends(require_gateway_token)])

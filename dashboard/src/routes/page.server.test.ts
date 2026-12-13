@@ -76,7 +76,7 @@ describe('home route +page.server.ts load', () => {
 		const data = await load({ url: new URL('http://localhost/') });
 
 		assert.deepEqual(requestedUrls.sort(), [
-			'http://gateway.test/v1/memories/agent?limit=30&include_inactive=false',
+			'http://gateway.test/v1/memories/agent?limit=30&include_inactive=false&document_max_chars=1500',
 			'http://gateway.test/v1/queue-status'
 		]);
 		assert.equal(
@@ -121,7 +121,9 @@ describe('home route +page.server.ts load', () => {
 		assert.equal(validData.category, 'emails');
 		assert.equal(validData.includeInactive, true);
 		assert.ok(
-			requestedUrls.includes('http://gateway.test/v1/memories/emails?limit=30&include_inactive=true')
+			requestedUrls.includes(
+				'http://gateway.test/v1/memories/emails?limit=30&include_inactive=true&document_max_chars=1500'
+			)
 		);
 
 		requestedUrls.length = 0;
@@ -129,7 +131,9 @@ describe('home route +page.server.ts load', () => {
 		assert.equal(fallbackData.category, 'agent');
 		assert.equal(fallbackData.includeInactive, false);
 		assert.ok(
-			requestedUrls.includes('http://gateway.test/v1/memories/agent?limit=30&include_inactive=false')
+			requestedUrls.includes(
+				'http://gateway.test/v1/memories/agent?limit=30&include_inactive=false&document_max_chars=1500'
+			)
 		);
 	});
 

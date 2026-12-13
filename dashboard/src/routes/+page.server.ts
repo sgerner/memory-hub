@@ -16,6 +16,7 @@ type QueueStatus = {
 };
 
 const categories = ['agent', 'emails', 'obsidian', 'documents', 'code'];
+const OVERVIEW_DOCUMENT_MAX_CHARS = 1500;
 
 export const load: PageServerLoad = async ({ url }) => {
 	const category = categories.includes(url.searchParams.get('category') ?? '')
@@ -24,7 +25,9 @@ export const load: PageServerLoad = async ({ url }) => {
 	const includeInactive = url.searchParams.get('inactive') === 'true';
 	try {
 		const [listed, observability, queueStatus] = await Promise.all([
-			gateway<{ memories: Memory[] }>(`/v1/memories/${category}?limit=30&include_inactive=${includeInactive}`),
+			gateway<{ memories: Memory[] }>(
+				`/v1/memories/${category}?limit=30&include_inactive=${includeInactive}&document_max_chars=${OVERVIEW_DOCUMENT_MAX_CHARS}`
+			),
 			loadObservability(),
 			gateway<QueueStatus>('/v1/queue-status')
 		]);

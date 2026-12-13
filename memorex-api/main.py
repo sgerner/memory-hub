@@ -1996,9 +1996,20 @@ def get_memories_endpoint(
     email_strategy: Optional[str] = None,
     email_max_chars: int = 1500,
     email_require_no_attachments: bool = True,
+    document_max_chars: Optional[int] = None,
     token: str = Depends(verify_token),
 ):
     try:
+        if document_max_chars is not None:
+            if (
+                isinstance(document_max_chars, bool)
+                or document_max_chars < 1
+                or document_max_chars > 500000
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="document_max_chars must be between 1 and 500000",
+                )
         limit = max(1, min(int(limit), 250))
         offset = max(0, int(offset))
         table_name = table_for(category)
@@ -2040,16 +2051,23 @@ def get_memories_endpoint(
 
                 where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
+                if document_max_chars is not None:
+                    document_select = "LEFT(t.document::text, %s) AS document"
+                    select_vals: list[Any] = [int(document_max_chars)]
+                else:
+                    document_select = "t.document"
+                    select_vals = []
+
                 if before_id is not None:
-                    query = f"""SELECT t.id, t.document,
+                    query = f"""SELECT t.id, {document_select},
                                  {metadata_projection_for_columns(existing_cols, 't')}
                                  FROM {table_name} t {join_sql} {where_sql} ORDER BY t.id DESC LIMIT %s"""
-                    params = where_vals + [limit]
+                    params = select_vals + where_vals + [limit]
                 else:
-                    query = f"""SELECT t.id, t.document,
+                    query = f"""SELECT t.id, {document_select},
                                  {metadata_projection_for_columns(existing_cols, 't')}
                                  FROM {table_name} t {join_sql} {where_sql} ORDER BY id DESC LIMIT %s OFFSET %s"""
-                    params = where_vals + [limit, offset]
+                    params = select_vals + where_vals + [limit, offset]
 
                 cur.execute(query, params)
                 rows = cur.fetchall()

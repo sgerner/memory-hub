@@ -1526,3 +1526,53 @@ def test_mail_proxy_is_opt_in_and_rejects_memory_tokens(monkeypatch):
         monkeypatch.setattr(httpx.AsyncClient, "post", post)
         result = client.post("/v1/mail/list", json={}, headers=headers)
         assert result.status_code == 403 and result.headers["cache-control"] == "private, no-store"
+
+
+def test_list_memories_document_max_chars_forwarding_and_validation(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        res_with_limit = client.get(
+            "/v1/memories/documents?limit=30&offset=0&include_inactive=false&document_max_chars=1500",
+            headers=headers,
+        )
+        assert res_with_limit.status_code == 200
+        path, params = module.service.backend.calls[-1]
+        assert path == "/memories/documents"
+        assert params == {
+            "limit": 30,
+            "offset": 0,
+            "include_inactive": False,
+            "document_max_chars": 1500,
+        }
+
+        res_without_limit = client.get(
+            "/v1/memories/documents?limit=30&offset=0&include_inactive=false",
+            headers=headers,
+        )
+        assert res_without_limit.status_code == 200
+        path_omitted, params_omitted = module.service.backend.calls[-1]
+        assert path_omitted == "/memories/documents"
+        assert "document_max_chars" not in params_omitted
+        assert params_omitted == {
+            "limit": 30,
+            "offset": 0,
+            "include_inactive": False,
+        }
+
+        for boundary in (1, 500000):
+            res_ok = client.get(
+                f"/v1/memories/documents?document_max_chars={boundary}",
+                headers=headers,
+            )
+            assert res_ok.status_code == 200
+            assert module.service.backend.calls[-1][1]["document_max_chars"] == boundary
+
+        for invalid in (0, -5, 500001):
+            res_bad = client.get(
+                f"/v1/memories/documents?document_max_chars={invalid}",
+                headers=headers,
+            )
+            assert res_bad.status_code == 422
+
