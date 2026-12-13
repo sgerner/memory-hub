@@ -533,11 +533,6 @@ def table_search_metadata(cur, table_name: str) -> tuple[set[str], bool]:
         schema_cache[table_name] = value
     return value
 
-def metadata_projection(alias: str = "t") -> str:
-    excluded = ["id", "document", "embedding", *INTERNAL_METADATA_KEYS]
-    quoted = ", ".join(f"'{item}'" for item in excluded)
-    return f"to_jsonb({alias}) - ARRAY[{quoted}] AS metadata"
-
 def metadata_projection_for_columns(columns: set[str], alias: str = "t") -> str:
     excluded = {"id", "document", "embedding", *INTERNAL_METADATA_KEYS}
     included = sorted(column for column in columns if column not in excluded)
@@ -1235,21 +1230,20 @@ def get_memories_endpoint(
                 cur.execute("SELECT to_regclass(%s)", (table_name,))
                 if not cur.fetchone()['to_regclass']:
                     return {"success": True, "memories": []}
+                columns = existing_columns(cur, table_name)
                 
                 where_clauses = []
                 where_vals = []
-                if needs_enrichment is not None or not include_inactive:
-                    existing_cols = existing_columns(cur, table_name)
-                    if needs_enrichment is not None and "needs_enrichment" in existing_cols:
-                        where_clauses.append("LOWER(t.needs_enrichment) = LOWER(%s)")
-                        where_vals.append(needs_enrichment)
-                    lifecycle_clause = active_lifecycle_clause(existing_cols, include_inactive, alias="t")
-                    if lifecycle_clause:
-                        where_clauses.append(lifecycle_clause)
+                if needs_enrichment is not None and "needs_enrichment" in columns:
+                    where_clauses.append("LOWER(t.needs_enrichment) = LOWER(%s)")
+                    where_vals.append(needs_enrichment)
+                lifecycle_clause = active_lifecycle_clause(columns, include_inactive, alias="t")
+                if lifecycle_clause:
+                    where_clauses.append(lifecycle_clause)
                 where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
                 
                 query = f"""SELECT id, document,
-                             {metadata_projection('t')}
+                             {metadata_projection_for_columns(columns, 't')}
                              FROM {table_name} t {where_sql} ORDER BY id DESC LIMIT %s OFFSET %s"""
                 cur.execute(query, where_vals + [limit, offset])
                 rows = cur.fetchall()
@@ -1280,9 +1274,10 @@ def get_memory_endpoint(
                 cur.execute("SELECT to_regclass(%s)", (table_name,))
                 if not cur.fetchone()['to_regclass']:
                     raise HTTPException(status_code=404, detail="Memory not found")
+                columns = existing_columns(cur, table_name)
 
                 query = f"""SELECT id, document,
-                             {metadata_projection('t')}
+                             {metadata_projection_for_columns(columns, 't')}
                              FROM {table_name} t WHERE id = %s LIMIT 1"""
                 cur.execute(query, (memory_id,))
                 row = cur.fetchone()
