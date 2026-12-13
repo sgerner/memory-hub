@@ -694,6 +694,39 @@ class DraftsTests(unittest.TestCase):
         with self.assertRaises(DraftConfigError):
             self.create_simple()
 
+    def test_send_presmtp_imap_errors_raise_submission_not_started(self):
+        created = self.create_simple()
+
+        # 1. IMAP login failure before reading draft.
+        self.mailbox.login_error = LoginError("AUTHENTICATIONFAILED")
+        try:
+            with self.assertRaises(mail_drafts.SubmissionNotStarted):
+                self.drafts.send(created["draft_id"], created["version"])
+        finally:
+            self.mailbox.login_error = None
+        self.assertEqual(self.smtp_clients, [])
+
+        # 2. Missing UIDVALIDITY on folder selection.
+        with patch.object(FakeIMAPClient, "select_folder", return_value={}):
+            with self.assertRaises(mail_drafts.SubmissionNotStarted):
+                self.drafts.send(created["draft_id"], created["version"])
+        self.assertEqual(self.smtp_clients, [])
+
+        # 3. IMAP fetch error during _fetch_managed.
+        with patch.object(FakeIMAPClient, "fetch", side_effect=IMAPClientError("fetch timeout")):
+            with self.assertRaises(mail_drafts.SubmissionNotStarted):
+                self.drafts.send(created["draft_id"], created["version"])
+        self.assertEqual(self.smtp_clients, [])
+
+    def test_send_post_submission_smtp_error_stays_draft_upstream_error(self):
+        created = self.create_simple()
+        with patch.object(FakeSMTPServer, "send_message", side_effect=TimeoutError("read timed out")):
+            with self.assertRaises(DraftUpstreamError) as caught:
+                self.drafts.send(created["draft_id"], created["version"])
+        self.assertNotIsInstance(caught.exception, mail_drafts.SubmissionNotStarted)
+        self.assertEqual(len(self.mailbox.messages["Drafts"]), 1)
+
+
 
 if __name__ == "__main__":
     unittest.main()

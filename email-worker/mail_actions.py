@@ -12,6 +12,8 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import requests
+
 import ingest_emails as worker
 
 JOURNAL = "/journal/actions.sqlite"
@@ -19,6 +21,9 @@ POLICY = "/etc/mail-actions.json"
 LOCK = threading.Lock()
 READS = {"accounts", "list", "history", "preview"}
 WRITES = {"archive", "move", "flag", "draft", "undo", "send"}
+PERMANENT_RELOCATE_STATUSES = {404, 409}
+RECONCILE_BATCH_SIZE = 20
+RECONCILE_INTERVAL = 30.0
 
 
 class Error(Exception):
@@ -136,26 +141,92 @@ def journal():
     return db
 
 
-def reconcile(db, account, action_id=None):
-    # A new move syncs its own row. History rotates through failed updates,
-    # so an identity conflict cannot starve subsequent messages.
+def _is_permanent_relocate_error(exc):
+    response = getattr(exc, "response", None)
+    return (isinstance(exc, requests.HTTPError)
+            and getattr(response, "status_code", None) in PERMANENT_RELOCATE_STATUSES)
+
+
+def _reconcile_one(db, account, action_id=None):
     row = db.execute("""SELECT action_id, relocation FROM actions
                         WHERE account=? AND relocation IS NOT NULL
                         AND (? IS NULL OR action_id=?)
                         ORDER BY sync_attempts, rowid LIMIT 1""",
                      (account, action_id, action_id)).fetchone()
     if not row:
-        return
+        return "empty"
     with db:
         db.execute("UPDATE actions SET sync_attempts=sync_attempts+1 WHERE action_id=?",
                    (row["action_id"],))
     try:
         backend("relocate", **json.loads(row["relocation"]))
-    except Exception:
-        return
+    except Exception as exc:
+        if _is_permanent_relocate_error(exc):
+            with db:
+                db.execute(
+                    "UPDATE actions SET status='sync_failed', relocation=NULL, reversal=NULL WHERE action_id=?",
+                    (row["action_id"],))
+            return "sync_failed"
+        return "transient"
     with db:
         db.execute("UPDATE actions SET status='completed', relocation=NULL WHERE action_id=?",
                    (row["action_id"],))
+    return "completed"
+
+
+def reconcile(db, account, action_id=None, limit=None):
+    # A new move syncs its own row. History and background passes drain a
+    # bounded batch, clearing permanent failures and stopping on transient errors.
+    batch_limit = RECONCILE_BATCH_SIZE if limit is None else limit
+    max_rows = 1 if action_id is not None else max(1, int(batch_limit))
+    for _ in range(max_rows):
+        outcome = _reconcile_one(db, account, action_id=action_id)
+        if outcome == "transient":
+            return "transient"
+        if outcome == "empty":
+            break
+    return None
+
+
+def reconcile_pending_accounts(limit=None):
+    with LOCK, closing(journal()) as db:
+        accounts = [row[0] for row in db.execute(
+            "SELECT DISTINCT account FROM actions WHERE relocation IS NOT NULL ORDER BY account")]
+    batch_limit = RECONCILE_BATCH_SIZE if limit is None else limit
+    max_rows = max(1, int(batch_limit))
+    for account in accounts:
+        for _ in range(max_rows):
+            with LOCK, closing(journal()) as db:
+                outcome = _reconcile_one(db, account)
+            if outcome == "transient":
+                return
+            if outcome == "empty":
+                break
+
+
+def _reconcile_loop(interval=None, stop_event=None):
+    sleep_seconds = RECONCILE_INTERVAL if interval is None else interval
+    while True:
+        if stop_event is not None:
+            if stop_event.wait(sleep_seconds):
+                return
+        else:
+            time.sleep(sleep_seconds)
+        try:
+            reconcile_pending_accounts()
+        except Exception:
+            pass
+
+
+def start_reconciler(interval=None, stop_event=None):
+    thread = threading.Thread(
+        target=_reconcile_loop,
+        kwargs={"interval": interval, "stop_event": stop_event},
+        name="mail-reconciler",
+        daemon=True,
+    )
+    thread.start()
+    return thread
 
 
 def history(db, actor, accounts, limit):
@@ -184,14 +255,30 @@ def mutate(client, action, data, account, current, reversal):
                             field(data, "body", 120000), current,
                             field(data, "draft_id", 1024) if "draft_id" in data else None)
     if action == "send":
-        from mail_drafts import DraftConfigError, DraftConflict, SubmissionNotStarted
-        from gmail_actions import GmailConflictError
+        from mail_drafts import (
+            DraftConfigError,
+            DraftConflict,
+            DraftNotFound,
+            DraftValidationError,
+            SubmissionNotStarted,
+        )
+        from gmail_actions import (
+            GmailConfigError,
+            GmailConflictError,
+            GmailNotFoundError,
+            GmailSubmissionNotStarted,
+            GmailValidationError,
+        )
         try:
             return client.send(field(data, "draft_id", 1024), field(data, "version", 1024))
         except (DraftConflict, GmailConflictError):
             raise Error(409, "Draft changed. Review it again before sending.") from None
-        except (DraftConfigError, SubmissionNotStarted):
-            raise Error(409, "Submission did not start. Check SMTP settings and preview again.") from None
+        except (DraftNotFound, GmailNotFoundError):
+            raise Error(404, "Draft not found.") from None
+        except (DraftValidationError, GmailValidationError):
+            raise Error(400, "Invalid draft send request.") from None
+        except (DraftConfigError, GmailConfigError, SubmissionNotStarted, GmailSubmissionNotStarted):
+            raise Error(409, "Submission did not start. Check mail settings and preview again.") from None
     if action == "undo":
         if reversal.get("restore_inbox"):
             return client.restore_inbox(current)
@@ -281,7 +368,10 @@ def write(db, actor, allowed, account, config, action, data):
 
     if relocation:
         reconcile(db, account, key)
-        if db.execute("SELECT relocation FROM actions WHERE action_id=?", (key,)).fetchone()[0]:
+        row = db.execute("SELECT status, relocation FROM actions WHERE action_id=?", (key,)).fetchone()
+        if row["status"] == "sync_failed":
+            raise Error(409, "Mailbox changed, but the index could not be updated due to an identity conflict.")
+        if row["relocation"]:
             raise Error(503, "Mailbox changed. Index update pending. Refresh history to retry sync.")
     return result
 
@@ -316,7 +406,8 @@ def dispatch(action, data, actor, grants, policy):
             raise Error(403, "Access denied")
         with LOCK, closing(journal()) as db:
             for name in names:
-                reconcile(db, name)
+                if reconcile(db, name) == "transient":
+                    break
             return history(db, actor, names, limit)
     account = field(data, "account")
     if action not in grants.get(account, ()) or (action == "send" and actor != "dashboard"):
@@ -366,8 +457,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def startup():
+    with LOCK, closing(journal()) as db, db:
+        db.execute("UPDATE actions SET status='uncertain' WHERE status='pending'")
+    reconcile_pending_accounts()
+    return start_reconciler()
+
+
 if __name__ == "__main__":
     os.umask(0o077)
-    with closing(journal()) as db, db:
-        db.execute("UPDATE actions SET status='uncertain' WHERE status='pending'")
+    startup()
     ThreadingHTTPServer(("0.0.0.0", 3121), Handler).serve_forever()

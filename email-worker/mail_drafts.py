@@ -130,6 +130,7 @@ __all__ = [
     "DraftConflict",
     "DraftConfigError",
     "DraftUpstreamError",
+    "SubmissionNotStarted",
 ]
 
 _DRAFT_ID_PREFIX = "mh-draft-v1."
@@ -1118,39 +1119,48 @@ class Drafts:
             raise DraftValidationError("version must be a non-empty string")
         supplied_version = version.strip()
         decoded = _decode_draft_id(draft_id)
-        with self._imap() as client:
-            drafts_folder = self._discover_drafts_folder(client)
-            if decoded["folder"] != drafts_folder:
-                raise DraftConflict("draft_id does not refer to the drafts folder")
-            uidvalidity = self._select_drafts_folder(client, drafts_folder, readonly=False)
-            if not _same_uidvalidity(uidvalidity, decoded["uidvalidity"]):
-                raise DraftConflict("draft_id UIDVALIDITY does not match the drafts folder")
-            fetched = self._fetch_managed(client, decoded)
-            if not hmac.compare_digest(supplied_version, fetched["version"]):
-                raise DraftConflict("draft version does not match the stored draft")
+        smtp_started = False
+        try:
+            with self._imap() as client:
+                drafts_folder = self._discover_drafts_folder(client)
+                if decoded["folder"] != drafts_folder:
+                    raise DraftConflict("draft_id does not refer to the drafts folder")
+                uidvalidity = self._select_drafts_folder(client, drafts_folder, readonly=False)
+                if not _same_uidvalidity(uidvalidity, decoded["uidvalidity"]):
+                    raise DraftConflict("draft_id UIDVALIDITY does not match the drafts folder")
+                fetched = self._fetch_managed(client, decoded)
+                if not hmac.compare_digest(supplied_version, fetched["version"]):
+                    raise DraftConflict("draft version does not match the stored draft")
 
-            sender = self._sender_address(required=True)
-            message, _message_id = self._build_message(
-                to_addr=fetched["to"], subject=fetched["subject"],
-                body=fetched["body"], sender=sender,
-                reply_message_id=fetched["reply_message_id"])
-            self._send_via_smtp(message, sender, fetched["to"])
+                sender = self._sender_address(required=True)
+                message, _message_id = self._build_message(
+                    to_addr=fetched["to"], subject=fetched["subject"],
+                    body=fetched["body"], sender=sender,
+                    reply_message_id=fetched["reply_message_id"])
+                smtp_started = True
+                self._send_via_smtp(message, sender, fetched["to"])
 
-            draft_deleted = True
-            try:
-                self._delete_draft_uid(client, decoded["uid"])
-            except Exception as exc:
-                draft_deleted = False
-                logger.warning("sent draft cleanup failed for account %s (%s)",
-                               self._account_name, type(exc).__name__)
-                self._restore_deleted_flag(client, decoded["uid"])
+                draft_deleted = True
+                try:
+                    self._delete_draft_uid(client, decoded["uid"])
+                except Exception as exc:
+                    draft_deleted = False
+                    logger.warning("sent draft cleanup failed for account %s (%s)",
+                                   self._account_name, type(exc).__name__)
+                    self._restore_deleted_flag(client, decoded["uid"])
 
-            result = {
-                "status": "sent",
-                "draft_id": _encode_draft_id(decoded["id"], drafts_folder,
-                                             uidvalidity, decoded["uid"]),
-                "version": fetched["version"],
-            }
-            if not draft_deleted:
-                result["draft_deleted"] = False
-            return result
+                result = {
+                    "status": "sent",
+                    "draft_id": _encode_draft_id(decoded["id"], drafts_folder,
+                                                 uidvalidity, decoded["uid"]),
+                    "version": fetched["version"],
+                }
+                if not draft_deleted:
+                    result["draft_deleted"] = False
+                return result
+        except SubmissionNotStarted:
+            raise
+        except DraftUpstreamError as exc:
+            if not smtp_started:
+                raise SubmissionNotStarted(exc.detail, status=exc.status) from None
+            raise

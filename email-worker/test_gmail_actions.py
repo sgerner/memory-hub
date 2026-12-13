@@ -757,6 +757,39 @@ class GmailDraftTests(GmailTestCase):
         self.assertEqual(self.session.sent, [])
         self.assertIn(created["draft_id"], self.session.drafts)
 
+    def test_send_presend_fetch_errors_raise_gmail_submission_not_started(self):
+        created = self.gmail.draft("rcpt@example.test", "s", "b")
+        preview = self.gmail.preview(created["draft_id"])
+
+        # 1. GET draft fails with 503 before POST /messages/send.
+        orig_drafts = self.session._drafts
+        self.session._drafts = lambda *args, **kwargs: FakeResponse(503, {"error": "unavailable"})
+        try:
+            with self.assertRaises(ga.GmailSubmissionNotStarted):
+                self.gmail.send(created["draft_id"], preview["version"])
+        finally:
+            self.session._drafts = orig_drafts
+        self.assertEqual(self.session.sent, [])
+        self.assertEqual(self.session.calls_to("POST", "/users/me/messages/send"), [])
+
+        # 2. Token refresh fails before draft fetch on a fresh client.
+        fresh_session = FakeGmailSession()
+        fresh_session.token_status = 503
+        fresh_gmail = ga.Gmail(dict(ACCOUNT), session=fresh_session)
+        with self.assertRaises(ga.GmailSubmissionNotStarted):
+            fresh_gmail.send(created["draft_id"], preview["version"])
+        self.assertEqual(fresh_session.calls_to("POST", "/users/me/messages/send"), [])
+
+    def test_send_post_submission_error_stays_gmail_upstream_error(self):
+        created = self.gmail.draft("rcpt@example.test", "s", "b")
+        preview = self.gmail.preview(created["draft_id"])
+        self.session._send = lambda _body: FakeResponse(503, {"error": "backend timeout"})
+        with self.assertRaises(ga.GmailUpstreamError) as caught:
+            self.gmail.send(created["draft_id"], preview["version"])
+        self.assertNotIsInstance(caught.exception, ga.GmailSubmissionNotStarted)
+        self.assertEqual(len(self.session.calls_to("POST", "/users/me/messages/send")), 1)
+
+
 
 class GmailHelperTests(unittest.TestCase):
     def test_normalize_message_id(self):

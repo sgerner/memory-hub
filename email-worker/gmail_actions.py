@@ -81,6 +81,7 @@ __all__ = [
     "GmailConflictError",
     "GmailNotFoundError",
     "GmailUpstreamError",
+    "GmailSubmissionNotStarted",
     "normalize_message_id",
     "normalize_message_ids",
     "is_canonical_all_mail_folder",
@@ -178,6 +179,10 @@ class GmailUpstreamError(GmailError):
     """Gmail (or the token endpoint) returned an unusable response."""
 
     status = 502
+
+
+class GmailSubmissionNotStarted(GmailUpstreamError):
+    """Gmail failed before message submission was attempted."""
 
 
 # -- small standalone helpers (no ingest_emails import: keep this module
@@ -1141,7 +1146,12 @@ class Gmail:
             raise GmailValidationError("version is required")
         version = version.strip()
 
-        raw, thread_id, _mid = self._fetch_draft_raw(draft_id)
+        try:
+            raw, thread_id, _mid = self._fetch_draft_raw(draft_id)
+        except GmailSubmissionNotStarted:
+            raise
+        except GmailUpstreamError as exc:
+            raise GmailSubmissionNotStarted(exc.detail, status=exc.status) from None
         self._parse_reviewed_raw(raw)
         digest = _sha256_hex(raw)
         if not hmac.compare_digest(digest, version):
