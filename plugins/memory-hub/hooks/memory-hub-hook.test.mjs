@@ -7,7 +7,7 @@ test('formatRecallResults handles empty results', () => {
 });
 
 test('formatRecallResults formats category-aware provenance across all five categories', () => {
-  const output = formatRecallResults([
+  const firstBatch = formatRecallResults([
     {
       category: 'agent',
       id: 'a4f91c2b8e01',
@@ -42,6 +42,9 @@ test('formatRecallResults formats category-aware provenance across all five cate
         recorded_at: '2026-11-28T09:15:00Z',
       },
     },
+  ]);
+
+  const secondBatch = formatRecallResults([
     {
       category: 'documents',
       id: 'doc01',
@@ -63,20 +66,29 @@ test('formatRecallResults formats category-aware provenance across all five cate
         recorded_at: '2026-12-05T10:00:00Z',
       },
     },
+    {
+      category: 'code',
+      id: 'cd02',
+      summary: 'Compact gateway recall summary.',
+    },
   ]);
 
-  const lines = output.split('\n');
-  assert.equal(lines.length, 7);
+  const firstLines = firstBatch.split('\n');
+  assert.equal(firstLines.length, 5);
   assert.match(
-    lines[1],
+    firstLines[1],
     /^1\. \[agent\/decision#a4f91c2b8e01 source=codex-hook by=codex date=2026-12-09 supersedes=#8c20b1\]/
   );
-  assert.match(lines[2], /^2\. \[emails\/memory#em01 from=billing@example\.com date=2026-12-01\]/);
-  assert.ok(!lines[2].includes('source=email'));
-  assert.match(lines[3], /^3\. \[obsidian\/note#ob01 file=vault\/architecture\/auth-notes\.md date=2026-11-28\]/);
-  assert.ok(!lines[3].includes('source=obsidian'));
-  assert.match(lines[4], /^4\. \[documents\/memory#doc01 file=\/ingest\/docs\/network-topology\.pdf source=onedrive date=2024-11-14\]/);
-  assert.match(lines[5], /^5\. \[code\/memory#cd01 repo=sgerner\/memory-hub:agent-gateway\/main\.py date=2026-12-05\]/);
+  assert.match(firstLines[2], /^2\. \[emails\/memory#em01 from=billing@example\.com date=2026-12-01\]/);
+  assert.ok(!firstLines[2].includes('source=email'));
+  assert.match(firstLines[3], /^3\. \[obsidian\/note#ob01 file=vault\/architecture\/auth-notes\.md date=2026-11-28\]/);
+  assert.ok(!firstLines[3].includes('source=obsidian'));
+
+  const secondLines = secondBatch.split('\n');
+  assert.equal(secondLines.length, 5);
+  assert.match(secondLines[1], /^1\. \[documents\/memory#doc01 file=\/ingest\/docs\/network-topology\.pdf source=onedrive date=2024-11-14\]/);
+  assert.match(secondLines[2], /^2\. \[code\/memory#cd01 repo=sgerner\/memory-hub:agent-gateway\/main\.py date=2026-12-05\]/);
+  assert.equal(secondLines[3], '3. [code/memory#cd02] Compact gateway recall summary.');
 });
 
 test('formatRecallResults omits empty/duplicate values, ignores invalid dates, and clips long paths', () => {

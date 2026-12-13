@@ -8,7 +8,7 @@ test('recallSummary handles empty results', () => {
 });
 
 test('recallSummary matches Codex hook provenance formatting across all five categories', () => {
-  const fixtures = [
+  const batchOne = [
     {
       category: 'agent',
       id: 'a4f91c2b8e01',
@@ -42,6 +42,9 @@ test('recallSummary matches Codex hook provenance formatting across all five cat
         source: 'obsidian',
       },
     },
+  ];
+
+  const batchTwo = [
     {
       category: 'documents',
       id: 'doc01',
@@ -63,13 +66,16 @@ test('recallSummary matches Codex hook provenance formatting across all five cat
     },
   ];
 
-  const antigravityOutput = recallSummary(fixtures);
-  const codexOutput = formatRecallResults(fixtures);
+  const antigravityOne = recallSummary(batchOne);
+  const codexOne = formatRecallResults(batchOne);
+  assert.equal(antigravityOne, codexOne);
+  assert.ok(antigravityOne.includes('supersedes=#8c20b1'));
+  assert.ok(!antigravityOne.includes('supersedes=##'));
 
-  assert.equal(antigravityOutput, codexOutput);
-  assert.ok(antigravityOutput.includes('supersedes=#8c20b1'));
-  assert.ok(!antigravityOutput.includes('supersedes=##'));
-  assert.ok(!antigravityOutput.includes('date=invalid'));
+  const antigravityTwo = recallSummary(batchTwo);
+  const codexTwo = formatRecallResults(batchTwo);
+  assert.equal(antigravityTwo, codexTwo);
+  assert.ok(!antigravityTwo.includes('date=invalid'));
 });
 
 test('recallSummary clips long metadata values and handles missing metadata safely', () => {
