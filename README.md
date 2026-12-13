@@ -476,6 +476,9 @@ The [CLI and Node MCP clients](memorex-cli/README.md) return compact results by 
 
 ### Host configuration and updater recovery
 
+For Docker socket deployments, set MEMORY_HUB_HOST_DIR in .env to the absolute
+checkout path on the Docker host so bind mounts resolve during automatic rebuilds.
+
 The updater inherits the host Compose project name. It tracks main by default and
 keeps a pending marker in Git until the selected services build and start.
 Set MEMORY_HUB_UPDATE_COMMAND_TIMEOUT_SECONDS to bound each command (default 1800).

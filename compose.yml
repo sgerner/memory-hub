@@ -227,7 +227,7 @@ services:
       BACKUP_FILE_MODE: ${BACKUP_FILE_MODE:-0600}
     command: ["/bin/sh", "/backup.sh"]
     volumes:
-      - ./memorex-api/backup.sh:/backup.sh:ro
+      - ${MEMORY_HUB_HOST_DIR:-.}/memorex-api/backup.sh:/backup.sh:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/backups:/backups
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings:/settings:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/email-worker:/email-worker:ro
@@ -387,7 +387,7 @@ services:
     command: ["/bin/sh", "/app/scripts/watch-stack-updates.sh"]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - .:/app
+      - ${MEMORY_HUB_HOST_DIR:-.}:/app
     networks:
       - memory-internal
     labels:
