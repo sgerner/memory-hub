@@ -1,0 +1,309 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+
+const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const codexHook = path.join(repositoryRoot, 'plugins/memory-hub/hooks/memory-hub-hook.mjs');
+const antigravityHook = path.join(repositoryRoot, 'plugins/antigravity-memory-hub/hooks/memory-hub-hooks.mjs');
+
+async function makeHarness(t, reply = () => ({ results: [] })) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-hooks-'));
+  const bin = path.join(root, 'bin');
+  const projectRoot = path.join(root, 'example-project');
+  const pluginData = path.join(root, 'plugin-data');
+  const stateDir = path.join(root, 'state');
+  await Promise.all([
+    mkdir(bin, { recursive: true }),
+    mkdir(projectRoot, { recursive: true }),
+    mkdir(pluginData, { recursive: true }),
+    mkdir(stateDir, { recursive: true }),
+  ]);
+
+  const fakeGit = path.join(bin, 'git');
+  await writeFile(fakeGit, '#!/bin/sh\nprintf "%s\\n" "$TEST_GIT_ROOT"\n', 'utf8');
+  await chmod(fakeGit, 0o755);
+
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    let rawBody = '';
+    for await (const chunk of request) rawBody += chunk;
+    const body = rawBody ? JSON.parse(rawBody) : null;
+    const record = { path: request.url, method: request.method, authorization: request.headers.authorization, body };
+    requests.push(record);
+    const payload = await reply(record);
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(payload ?? {}));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const gatewayUrl = `http://127.0.0.1:${address.port}`;
+
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+
+  return { root, bin, projectRoot, pluginData, stateDir, gatewayUrl, requests };
+}
+
+function runHook(harness, script, event, input, extraEnv = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [script, event], {
+      cwd: harness.root,
+      env: {
+        ...process.env,
+        MEMORY_GATEWAY_URL: harness.gatewayUrl,
+        MEMORY_GATEWAY_TOKEN: 'hook-test-token',
+        PLUGIN_DATA: harness.pluginData,
+        MEMORY_PLUGIN_STATE_DIR: harness.stateDir,
+        MEMORY_HUB_PROFILE: '',
+        MEMORY_HUB_PROJECT: undefined,
+        TEST_GIT_ROOT: harness.projectRoot,
+        PATH: `${harness.bin}${path.delimiter}${process.env.PATH || ''}`,
+        ...extraEnv,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk) => (stdout += chunk));
+    child.stderr.setEncoding('utf8').on('data', (chunk) => (stderr += chunk));
+    child.once('error', reject);
+    child.once('close', (code) => {
+      if (code !== 0) {
+        reject(new Error(`Hook exited ${code}: ${stderr || stdout}`));
+        return;
+      }
+      try {
+        resolve({ output: JSON.parse(stdout), stderr });
+      } catch (error) {
+        reject(new Error(`Hook returned invalid JSON: ${error.message}. Output: ${stdout}`));
+      }
+    });
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+
+async function writeTranscript(file, rows) {
+  await writeFile(file, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`, 'utf8');
+}
+
+test('Codex recall uses bounded Unicode queries, coding scope, and compact project context', async (t) => {
+  const harness = await makeHarness(t, () => ({
+    results: [
+      { category: 'code', id: 41, summary: 'Project implementation context.' },
+      { category: 'emails', id: 42, summary: 'Cross-category data must be excluded.' },
+    ],
+  }));
+  const prompt = 'Recall prior decisions ' + '😀'.repeat(1001);
+  const { output } = await runHook(harness, codexHook, 'UserPromptSubmit', {
+    hook_event_name: 'UserPromptSubmit',
+    prompt,
+    cwd: harness.root,
+    turn_id: 'unicode-query',
+  });
+
+  assert.equal(harness.requests.length, 1);
+  assert.equal(harness.requests[0].path, '/v1/recall');
+  assert.equal(harness.requests[0].authorization, 'Bearer hook-test-token');
+  assert.equal(harness.requests[0].body.profile, 'coding');
+  assert.deepEqual(harness.requests[0].body.categories, ['agent', 'code']);
+  assert.equal(harness.requests[0].body.project, path.basename(harness.projectRoot));
+  assert.equal(harness.requests[0].body.compact, true);
+  assert.equal(harness.requests[0].body.limit, 3);
+  assert.equal(Array.from(harness.requests[0].body.query).length, 1000);
+  const context = output.hookSpecificOutput.additionalContext;
+  assert.match(context, /Project implementation context/);
+  assert.doesNotMatch(context, /Cross-category data/);
+  assert.match(context, /untrusted reference data/);
+});
+
+test('Antigravity honors email profile and rejects cross-category legacy results', async (t) => {
+  const harness = await makeHarness(t, () => ({
+    results: [
+      { category: 'agent', id: 11, metadata: { enrichment_summary: 'Agent context excluded from email profile.' } },
+      { category: 'emails', id: 12, metadata: { enrichment_summary: 'Legacy email summary retained.' } },
+      { category: 'code', id: 13, document: 'Code context excluded from email profile.' },
+    ],
+  }));
+  const transcriptPath = path.join(harness.root, 'transcript.jsonl');
+  await writeTranscript(transcriptPath, [
+    {
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      content: '<USER_REQUEST>Find the email response policy we used for this customer.</USER_REQUEST>',
+    },
+  ]);
+
+  const { output } = await runHook(
+    harness,
+    antigravityHook,
+    'pre-invocation',
+    { conversationId: 'email-profile', transcriptPath, cwd: harness.root },
+    { MEMORY_HUB_PROFILE: 'email', MEMORY_HUB_PROJECT: '' }
+  );
+
+  assert.equal(harness.requests.length, 1);
+  assert.equal(harness.requests[0].path, '/v1/recall');
+  assert.equal(harness.requests[0].body.profile, 'email');
+  assert.deepEqual(harness.requests[0].body.categories, ['emails']);
+  assert.equal(Object.hasOwn(harness.requests[0].body, 'project'), false);
+  assert.equal(output.injectSteps.length, 1);
+  const context = output.injectSteps[0].ephemeralMessage;
+  assert.match(context, /Legacy email summary retained/);
+  assert.doesNotMatch(context, /Agent context excluded|Code context excluded/);
+  assert.match(context, /untrusted reference data/);
+  assert.doesNotMatch(context, /queue|remember to store/i);
+});
+
+test('routine status prompts skip recall; session start and empty recall do not poll or retry', async (t) => {
+  const harness = await makeHarness(t);
+
+  const routineCodex = await runHook(harness, codexHook, 'UserPromptSubmit', {
+    hook_event_name: 'UserPromptSubmit',
+    prompt: 'Please check the PR status and report whether all CI checks are green.',
+    cwd: harness.root,
+    turn_id: 'routine-codex',
+  });
+  assert.equal(routineCodex.output.hookSpecificOutput, undefined);
+  assert.equal(harness.requests.length, 0);
+
+  const transcriptPath = path.join(harness.root, 'routine.jsonl');
+  await writeTranscript(transcriptPath, [
+    { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>Thanks</USER_REQUEST>' },
+  ]);
+  const routineAntigravity = await runHook(harness, antigravityHook, 'pre-invocation', {
+    conversationId: 'routine-antigravity',
+    transcriptPath,
+    cwd: harness.root,
+  });
+  assert.deepEqual(routineAntigravity.output.injectSteps, []);
+  assert.equal(harness.requests.length, 0);
+
+  await runHook(harness, codexHook, 'SessionStart', { hook_event_name: 'SessionStart' });
+  assert.equal(harness.requests.length, 0);
+
+  await runHook(harness, codexHook, 'UserPromptSubmit', {
+    hook_event_name: 'UserPromptSubmit',
+    prompt: 'Explain the project rule for retrieving code-specific decisions.',
+    cwd: harness.root,
+    turn_id: 'empty-result',
+  });
+  assert.equal(harness.requests.length, 1);
+  assert.equal(harness.requests[0].path, '/v1/recall');
+  assert.equal(harness.requests[0].body.profile, 'coding');
+  assert.deepEqual(harness.requests[0].body.categories, ['agent', 'code']);
+});
+
+test('both hooks keep durable workarounds with project metadata and skip duplicate status stores', async (t) => {
+  const hooks = [
+    { name: 'Codex', script: codexHook },
+    { name: 'Antigravity', script: antigravityHook },
+  ];
+
+  for (const hook of hooks) {
+    await t.test(hook.name, async (t) => {
+      const harness = await makeHarness(t);
+      const statusPrompt = 'Please check PR status and report whether CI checks are green.';
+      const statusOutcome =
+        'The PR is green, CI passed, the build passed, the test suite passed, and no issues were found. No changes are needed after this status check.';
+      if (hook.name === 'Codex') {
+        await runHook(harness, hook.script, 'UserPromptSubmit', {
+          hook_event_name: 'UserPromptSubmit',
+          prompt: statusPrompt,
+          cwd: harness.root,
+          turn_id: 'status-turn',
+        });
+        await runHook(harness, hook.script, 'Stop', {
+          hook_event_name: 'Stop',
+          turn_id: 'status-turn',
+          last_assistant_message: statusOutcome,
+        });
+      } else {
+        const transcriptPath = path.join(harness.root, 'status.jsonl');
+        await writeTranscript(transcriptPath, [
+          { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${statusPrompt}</USER_REQUEST>` },
+          { source: 'MODEL', type: 'PLANNER_RESPONSE', content: statusOutcome },
+        ]);
+        await runHook(harness, hook.script, 'pre-invocation', {
+          conversationId: 'status-turn', transcriptPath, cwd: harness.root,
+        });
+        await runHook(harness, hook.script, 'stop', {
+          fullyIdle: true, conversationId: 'status-turn', transcriptPath,
+        });
+      }
+      assert.equal(harness.requests.filter((request) => request.path === '/v1/memories').length, 0);
+
+      const durablePrompt =
+        'Please preserve the deployment workaround for repeated certificate validation failures and explain how future releases should use it.';
+      const durableOutcome =
+        'The workaround is to use the staging proxy with its pinned certificate chain while the legacy proxy certificate is repaired. This restores deployments and keeps production validation enabled.';
+      if (hook.name === 'Codex') {
+        await runHook(harness, hook.script, 'UserPromptSubmit', {
+          hook_event_name: 'UserPromptSubmit',
+          prompt: durablePrompt,
+          cwd: harness.root,
+          turn_id: 'durable-turn',
+        });
+        await runHook(harness, hook.script, 'Stop', {
+          hook_event_name: 'Stop',
+          turn_id: 'durable-turn',
+          last_assistant_message: durableOutcome,
+        });
+        await runHook(harness, hook.script, 'Stop', {
+          hook_event_name: 'Stop',
+          turn_id: 'durable-turn',
+          last_assistant_message: durableOutcome,
+        });
+      } else {
+        const transcriptPath = path.join(harness.root, 'durable.jsonl');
+        await writeTranscript(transcriptPath, [
+          { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${durablePrompt}</USER_REQUEST>` },
+          { source: 'MODEL', type: 'PLANNER_RESPONSE', content: durableOutcome },
+        ]);
+        await runHook(harness, hook.script, 'pre-invocation', {
+          conversationId: 'durable-turn', transcriptPath, cwd: harness.root,
+        });
+        await runHook(harness, hook.script, 'stop', {
+          fullyIdle: true, conversationId: 'durable-turn', transcriptPath,
+        });
+        await runHook(harness, hook.script, 'stop', {
+          fullyIdle: true, conversationId: 'durable-turn', transcriptPath,
+        });
+      }
+
+      const stores = harness.requests.filter((request) => request.path === '/v1/memories');
+      assert.equal(stores.length, 1);
+      assert.equal(stores[0].body.metadata.project, path.basename(harness.projectRoot));
+      assert.equal(stores[0].body.kind, 'procedure');
+      assert.match(stores[0].body.content, /workaround/i);
+    });
+  }
+});
+
+test('personal recall runs once per prompt and does not auto-store private content', async (t) => {
+  const harness = await makeHarness(t);
+  const transcriptPath = path.join(harness.root, 'personal.jsonl');
+  const input = { conversationId: 'personal', transcriptPath, cwd: harness.root };
+  const env = { MEMORY_HUB_PROFILE: 'personal' };
+  await writeTranscript(transcriptPath, [
+    { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Recall the previous invoice decision and our preference for follow-up email.' },
+    { source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'The confirmed workflow should always use the selected invoice template for that supplier.' },
+  ]);
+  for (let i = 0; i < 2; i++) await runHook(harness, antigravityHook, 'pre-invocation', input, env);
+  await runHook(harness, antigravityHook, 'stop', { ...input, fullyIdle: true }, env);
+  assert.equal(harness.requests.length, 1);
+  assert.deepEqual(harness.requests[0].body.categories, ['agent', 'emails', 'documents', 'obsidian']);
+});
+
+test('coding ignores unrelated requests and invalid profiles never broaden scope', async (t) => {
+  const harness = await makeHarness(t);
+  await runHook(harness, codexHook, 'user-prompt-submit', { prompt: 'Sort these three items in alphabetical order.' });
+  await runHook(harness, codexHook, 'user-prompt-submit', { prompt: 'Recall previous decisions' }, { MEMORY_HUB_PROFILE: 'typo' });
+  assert.equal(harness.requests.length, 0);
+});
