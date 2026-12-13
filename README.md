@@ -473,3 +473,18 @@ To enforce a category boundary, set `MEMORY_GATEWAY_CATEGORIES=agent,code` on a 
 ### Agent configuration
 
 The [CLI and Node MCP clients](memorex-cli/README.md) return compact results by default. OpenCode exposes recall as an explicit tool and avoids idle queue polling. For coding, use `MEMORY_HUB_PROJECT=owner/repo` when a directory basename is ambiguous. Use an email-only gateway and `MEMORY_HUB_PROFILE=email` for a mail agent. Clear any inherited coding project when switching contexts. Update the gateway before clients, then reinstall clients from the merged source.
+
+### Host configuration and updater recovery
+
+The updater inherits the host Compose project name. It tracks main by default and
+keeps a pending marker in Git until the selected services build and start.
+Set MEMORY_HUB_UPDATE_COMMAND_TIMEOUT_SECONDS to bound each command (default 1800).
+Set MEMORY_WATCHTOWER_ENABLED=false when the updater owns image rebuilds.
+
+For hosts with an NVIDIA CDI specification, set COMPOSE_FILE=compose.yml:compose.cdi.yml
+in .env on Linux. The optional systemd units in deploy/systemd target the Skynet
+installation. Check the working directory and project name before installing elsewhere.
+
+DOCS_REQUIRED_MOUNTS accepts colon-separated mount paths inside the docs container.
+Missing required mounts defer scanning. If over 20 tracked files and over 10 percent
+of the index disappear together, the worker suspends deletion for that scan.

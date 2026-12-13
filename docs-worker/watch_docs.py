@@ -280,6 +280,12 @@ def delete_from_memory(file_path, memory_id=None):
 def scan_directory(settings):
     logger.info("Scanning Documents folder...")
     cycle_started_at = utc_now()
+    for mount in filter(None, os.environ.get("DOCS_REQUIRED_MOUNTS", "").split(os.pathsep)):
+        if not os.path.ismount(mount):
+            logger.warning("Required document mount %s unavailable, skipping scan", mount)
+            save_status({"service": "docs-worker", "status": "waiting", "updated_at": utc_now(),
+                         "last_error": f"Required mount unavailable: {mount}"})
+            return
     state = load_state()
     current_files = set()
     protected_roots = {}
@@ -417,7 +423,12 @@ def scan_directory(settings):
 
     deleted_count = 0
     protected_count = 0
-    for missing_file in set(state) - current_files:
+    missing = set(state) - current_files
+    if len(missing) > 20 and len(missing) > len(state) * 0.1:
+        logger.warning("Protecting %d documents after unusually large disappearance", len(missing))
+        protected_count = len(missing)
+        missing.clear()
+    for missing_file in missing:
         if any(is_path_under_root(missing_file, root) for root in protected_roots):
             protected_count += 1
             continue
