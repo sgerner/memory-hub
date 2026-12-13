@@ -931,6 +931,39 @@ def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, ali
         return None
     return f"({alias}.lifecycle_status IS NULL OR {alias}.lifecycle_status = 'active')"
 
+NUMERIC_METADATA_REGEX = r"^-?(0|[1-9][0-9]*)([.][0-9]+)?$"
+NUMERIC_METADATA_PATTERN = re.compile(NUMERIC_METADATA_REGEX)
+
+def parse_numeric_filter_value(value: Any) -> Optional[str]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return str(value) if math.isfinite(value) else None
+    if isinstance(value, str):
+        trimmed = value.strip()
+        if trimmed and NUMERIC_METADATA_PATTERN.fullmatch(trimmed):
+            return trimmed
+    return None
+
+def _numeric_guarded_predicate(col_expr: str, op: str) -> str:
+    trimmed_col = f"btrim({col_expr})"
+    if op == "!=":
+        return (
+            f"(CASE WHEN {trimmed_col} ~ '{NUMERIC_METADATA_REGEX}' "
+            f"THEN {trimmed_col}::numeric IS DISTINCT FROM %s::numeric ELSE TRUE END)"
+        )
+    if op == "in":
+        return (
+            f"(CASE WHEN {trimmed_col} ~ '{NUMERIC_METADATA_REGEX}' "
+            f"THEN {trimmed_col}::numeric = ANY(%s::numeric[]) ELSE FALSE END)"
+        )
+    return (
+        f"(CASE WHEN {trimmed_col} ~ '{NUMERIC_METADATA_REGEX}' "
+        f"THEN {trimmed_col}::numeric {op} %s::numeric ELSE FALSE END)"
+    )
+
 def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t", include_inactive: bool = True, project: Optional[str] = None) -> tuple[str, list[Any]]:
     where_clauses: list[str] = []
     where_vals: list[Any] = []
@@ -959,8 +992,13 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
             if value is None:
                 where_clauses.append(f"{alias}.{safe_key} IS NULL")
             else:
-                where_clauses.append(f"{alias}.{safe_key} = %s")
-                where_vals.append(str(value))
+                numeric_val = parse_numeric_filter_value(value)
+                if numeric_val is not None:
+                    where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "="))
+                    where_vals.append(numeric_val)
+                else:
+                    where_clauses.append(f"{alias}.{safe_key} = %s")
+                    where_vals.append(str(value))
 
     if filters:
         for f in filters:
@@ -971,8 +1009,13 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                 if safe_key not in existing_cols:
                     unsatisfiable = True
                     continue
-                where_clauses.append(f"{alias}.{safe_key} = ANY(%s)")
-                where_vals.append(in_vals)
+                numeric_in_vals = [parse_numeric_filter_value(item) for item in in_vals]
+                if all(item is not None for item in numeric_in_vals):
+                    where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "in"))
+                    where_vals.append(numeric_in_vals)
+                else:
+                    where_clauses.append(f"{alias}.{safe_key} = ANY(%s)")
+                    where_vals.append(in_vals)
             elif op == "!=":
                 if f.value is not None and not isinstance(f.value, (str, int, float, bool)):
                     raise ValueError("Filter operator '!=' requires a scalar or null value")
@@ -980,8 +1023,13 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                     if f.value is None:
                         unsatisfiable = True
                     continue
-                where_clauses.append(f"{alias}.{safe_key} IS DISTINCT FROM %s")
-                where_vals.append(None if f.value is None else str(f.value))
+                numeric_val = parse_numeric_filter_value(f.value)
+                if numeric_val is not None:
+                    where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "!="))
+                    where_vals.append(numeric_val)
+                else:
+                    where_clauses.append(f"{alias}.{safe_key} IS DISTINCT FROM %s")
+                    where_vals.append(None if f.value is None else str(f.value))
             elif op == "contains":
                 if f.value is None or not isinstance(f.value, (str, int, float, bool)):
                     raise ValueError("Filter operator 'contains' requires a non-null scalar value")
@@ -999,16 +1047,26 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                 if f.value is None:
                     where_clauses.append(f"{alias}.{safe_key} IS NULL")
                 else:
-                    where_clauses.append(f"{alias}.{safe_key} = %s")
-                    where_vals.append(str(f.value))
+                    numeric_val = parse_numeric_filter_value(f.value)
+                    if numeric_val is not None:
+                        where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "="))
+                        where_vals.append(numeric_val)
+                    else:
+                        where_clauses.append(f"{alias}.{safe_key} = %s")
+                        where_vals.append(str(f.value))
             else:
                 if f.value is None or not isinstance(f.value, (str, int, float, bool)):
                     raise ValueError(f"Filter operator '{op}' requires a non-null scalar value")
                 if safe_key not in existing_cols:
                     unsatisfiable = True
                     continue
-                where_clauses.append(f"{alias}.{safe_key} {op} %s")
-                where_vals.append(str(f.value))
+                numeric_val = parse_numeric_filter_value(f.value)
+                if numeric_val is not None:
+                    where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", op))
+                    where_vals.append(numeric_val)
+                else:
+                    where_clauses.append(f"{alias}.{safe_key} {op} %s")
+                    where_vals.append(str(f.value))
 
     if unsatisfiable:
         return ("WHERE FALSE", [])

@@ -434,6 +434,194 @@ class SearchPipelineTests(unittest.TestCase):
                 existing,
             )
 
+    def test_build_metadata_where_numeric_equality_ranges_and_in(self):
+        existing = {"id", "document", "embedding", "importance", "score", "delta"}
+        regex = main.NUMERIC_METADATA_REGEX
+
+        # metadata equality with int, float, trimmed numeric string, trailing zeros
+        for raw, expected in [(1, "1"), (1.0, "1.0"), ("1", "1"), (" 1.50 ", "1.50"), (-0.5, "-0.5")]:
+            where_sql, where_vals = main.build_metadata_where({"importance": raw}, None, existing)
+            self.assertEqual(
+                where_sql,
+                f"WHERE (CASE WHEN btrim(t.importance) ~ '{regex}' "
+                "THEN btrim(t.importance)::numeric = %s::numeric ELSE FALSE END)",
+            )
+            self.assertEqual(where_vals, [expected])
+
+        # filters '=' and range operators with positive, decimal, and negative numbers
+        for op, raw, expected in [
+            ("=", 1, "1"),
+            ("=", "1.0", "1.0"),
+            (">", 2, "2"),
+            (">=", "0.80", "0.80"),
+            ("<", -2, "-2"),
+            ("<=", "-10.25", "-10.25"),
+        ]:
+            where_sql, where_vals = main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="score", op=op, value=raw)],
+                existing,
+            )
+            self.assertEqual(
+                where_sql,
+                f"WHERE (CASE WHEN btrim(t.score) ~ '{regex}' "
+                f"THEN btrim(t.score)::numeric {op} %s::numeric ELSE FALSE END)",
+            )
+            self.assertEqual(where_vals, [expected])
+
+        # filters '!=' uses IS DISTINCT FROM ::numeric and returns TRUE for NULL / non-numeric rows
+        where_sql, where_vals = main.build_metadata_where(
+            None,
+            [main.FilterCriteria(key="importance", op="!=", value=1)],
+            existing,
+        )
+        self.assertEqual(
+            where_sql,
+            f"WHERE (CASE WHEN btrim(t.importance) ~ '{regex}' "
+            "THEN btrim(t.importance)::numeric IS DISTINCT FROM %s::numeric ELSE TRUE END)",
+        )
+        self.assertEqual(where_vals, ["1"])
+
+        # Missing column with numeric '!=' still treats all rows as NULL (distinct from 1)
+        self.assertEqual(
+            main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="missing_num", op="!=", value=1)],
+                existing,
+            ),
+            ("", []),
+        )
+
+        # filters 'in' with all-numeric list or CSV uses ANY(%s::numeric[])
+        for raw, expected in [([1, 2.5, -3], ["1", "2.5", "-3"]), ("1, 1.50, -2", ["1", "1.50", "-2"])]:
+            where_sql, where_vals = main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="delta", op="in", value=raw)],
+                existing,
+            )
+            self.assertEqual(
+                where_sql,
+                f"WHERE (CASE WHEN btrim(t.delta) ~ '{regex}' "
+                "THEN btrim(t.delta)::numeric = ANY(%s::numeric[]) ELSE FALSE END)",
+            )
+            self.assertEqual(where_vals, [expected])
+
+        # Mixed numeric + non-numeric 'in' falls back to text ANY(%s)
+        for mixed in ([1, "high"], ["007", "7"], [True, 1]):
+            where_sql, where_vals = main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="delta", op="in", value=mixed)],
+                existing,
+            )
+            self.assertEqual(where_sql, "WHERE t.delta = ANY(%s)")
+            self.assertEqual(where_vals, [main.normalize_in_values(mixed)])
+
+    def test_build_metadata_where_preserves_text_for_non_numeric_edge_cases(self):
+        existing = {"id", "document", "embedding", "flag", "code", "date", "score"}
+
+        # Booleans must never be treated as numeric (isinstance(True, int) is True)
+        for flag in (True, False):
+            self.assertEqual(
+                main.build_metadata_where({"flag": flag}, None, existing),
+                ("WHERE t.flag = %s", [str(flag)]),
+            )
+            self.assertEqual(
+                main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="flag", op="!=", value=flag)],
+                    existing,
+                ),
+                ("WHERE t.flag IS DISTINCT FROM %s", [str(flag)]),
+            )
+
+        # Non-finite floats stay text predicates
+        for bad_float in (float("nan"), float("inf"), float("-inf")):
+            self.assertEqual(
+                main.build_metadata_where({"score": bad_float}, None, existing),
+                ("WHERE t.score = %s", [str(bad_float)]),
+            )
+
+        # Leading-zero strings and ISO dates stay text predicates
+        for text_val in ("007", "00", "-01", "01.5", "2026-01-01", "1.2.3"):
+            self.assertEqual(
+                main.build_metadata_where({"code": text_val}, None, existing),
+                ("WHERE t.code = %s", [text_val]),
+            )
+            self.assertEqual(
+                main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="date", op=">=", value=text_val)],
+                    existing,
+                ),
+                ("WHERE t.date >= %s", [text_val]),
+            )
+
+        # contains stays ILIKE even for numeric values
+        self.assertEqual(
+            main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="score", op="contains", value=10)],
+                existing,
+            ),
+            ("WHERE t.score ILIKE %s", ["%10%"]),
+        )
+
+    def test_numeric_metadata_guard_semantics_on_mixed_rows(self):
+        from decimal import Decimal
+
+        def eval_numeric_predicate(row_val, op, filter_val):
+            parsed = main.parse_numeric_filter_value(filter_val)
+            self.assertIsNotNone(parsed)
+            if row_val is None:
+                return op == "!="
+            trimmed = row_val.strip()
+            if not main.NUMERIC_METADATA_PATTERN.fullmatch(trimmed):
+                return op == "!="
+            lhs = Decimal(trimmed)
+            if op == "in":
+                rhs_set = {Decimal(v) for v in filter_val}
+                return lhs in rhs_set
+            rhs = Decimal(parsed)
+            if op == "=":
+                return lhs == rhs
+            if op == "!=":
+                return lhs != rhs
+            if op == ">":
+                return lhs > rhs
+            if op == ">=":
+                return lhs >= rhs
+            if op == "<":
+                return lhs < rhs
+            if op == "<=":
+                return lhs <= rhs
+            raise AssertionError(op)
+
+        rows = ["1.0", "1", "1.50", "2", "10", "-2", "-10", " 1.0 ", "high", "007", "2026-01-01", None]
+        self.assertEqual(
+            [r for r in rows if eval_numeric_predicate(r, "=", 1)],
+            ["1.0", "1", " 1.0 "],
+        )
+        self.assertEqual(
+            [r for r in rows if eval_numeric_predicate(r, "=", "1.5")],
+            ["1.50"],
+        )
+        self.assertEqual(
+            [r for r in rows if eval_numeric_predicate(r, ">", 2)],
+            ["10"],
+        )
+        self.assertEqual(
+            [r for r in rows if eval_numeric_predicate(r, "<=", 1)],
+            ["1.0", "1", "-2", "-10", " 1.0 "],
+        )
+        self.assertEqual(
+            [r for r in rows if eval_numeric_predicate(r, "<", -2)],
+            ["-10"],
+        )
+        self.assertEqual(
+            [r for r in rows if eval_numeric_predicate(r, "!=", 1)],
+            ["1.50", "2", "10", "-2", "-10", "high", "007", "2026-01-01", None],
+        )
+
     def test_search_category_skips_queries_when_filter_column_absent(self):
         cur = FakeCursor([[{"id": 1, "created_at": None, "distance": 0.1, "lexical_rank": 0.0}]])
         with patch.object(
@@ -929,7 +1117,10 @@ class SearchPipelineTests(unittest.TestCase):
         )
         self.assertEqual(
             where_sql,
-            "WHERE t.project = %s AND t.priority >= %s AND (t.lifecycle_status IS NULL OR t.lifecycle_status = 'active')",
+            "WHERE t.project = %s AND "
+            f"(CASE WHEN btrim(t.priority) ~ '{main.NUMERIC_METADATA_REGEX}' "
+            "THEN btrim(t.priority)::numeric >= %s::numeric ELSE FALSE END) "
+            "AND (t.lifecycle_status IS NULL OR t.lifecycle_status = 'active')",
         )
         self.assertEqual(where_vals, ["hub", "2"])
 
