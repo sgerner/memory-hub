@@ -458,6 +458,7 @@ class SearchQuery(BaseModel):
     filters: Optional[List[FilterCriteria]] = None
     recency_decay: Optional[float] = None
     include_inactive: bool = True
+    project: Optional[str] = None
 
 class MultiSearchQuery(BaseModel):
     query: str
@@ -468,6 +469,7 @@ class MultiSearchQuery(BaseModel):
     filters: Optional[List[FilterCriteria]] = None
     recency_decay: Optional[float] = None
     include_inactive: bool = True
+    project: Optional[str] = None
 
 class MemoryUpdate(BaseModel):
     id: str
@@ -598,9 +600,21 @@ def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, ali
         return None
     return f"({alias}.lifecycle_status IS NULL OR {alias}.lifecycle_status = 'active')"
 
-def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t", include_inactive: bool = True) -> tuple[str, list[str]]:
+def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t", include_inactive: bool = True, project: Optional[str] = None) -> tuple[str, list[str]]:
     where_clauses = []
     where_vals = []
+    if project is not None:
+        # Prefer explicit scope over inferred enrichment. Never drop a filter
+        # simply because this category has no matching metadata columns.
+        fields = [f"NULLIF(btrim({alias}.{key}), '')" for key in
+                  ("project", "repo", "repository", "enrichment_project") if key in existing_cols]
+        if not fields:
+            return "WHERE FALSE", []
+        scope = f"lower(coalesce({', '.join(fields)}))"
+        if "/" not in project:
+            scope = f"regexp_replace({scope}, '^.*/', '')"
+        where_clauses.append(f"{scope} = lower(%s)")
+        where_vals.append(project)
     if metadata:
         for key, value in metadata.items():
             safe_key = safe_metadata_key(key)
@@ -715,13 +729,13 @@ def combine_candidates(category: str, rows: list[Dict[str, Any]], limit: int, re
     results.sort(key=lambda item: (-float(item.get("score") or 0), float(item["distance"]) if item.get("distance") is not None else math.inf, -float(item.get("lexical_rank") or 0)))
     return results[:limit]
 
-def search_category(cur, category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, include_inactive: bool = True) -> list[Dict[str, Any]]:
+def search_category(cur, category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, include_inactive: bool = True, project: Optional[str] = None) -> list[Dict[str, Any]]:
     table_name = table_for(category)
     existing_cols, lexical_ready = table_search_metadata(cur, table_name)
     if not existing_cols:
         return []
 
-    where_sql, where_vals = build_metadata_where(metadata, filters, existing_cols, include_inactive=include_inactive)
+    where_sql, where_vals = build_metadata_where(metadata, filters, existing_cols, include_inactive=include_inactive, project=project)
     vector_limit = max(limit * 3, 20)
     lexical_limit = max(limit * SEARCH_LEXICAL_MULTIPLIER, 20)
 
@@ -764,7 +778,7 @@ def search_category(cur, category: str, query_text: str, emb_str: str, limit: in
     except psycopg2.errors.QueryCanceled:
         cur.execute("ROLLBACK TO SAVEPOINT lexical_search")
         cur.execute("RELEASE SAVEPOINT lexical_search")
-        logger.warning("Lexical search timed out for category=%s query=%r", category, query_text[:120])
+        logger.warning("Lexical search timed out for category=%s", category)
     return combine_candidates(category, rows, limit, recency_decay)
 
 def hydrate_candidates(candidates: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
@@ -795,14 +809,14 @@ def hydrate_candidates(candidates: list[Dict[str, Any]]) -> list[Dict[str, Any]]
             results.append(candidate)
     return results
 
-def search_category_parallel(category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, ef_search: Optional[int] = None, include_inactive: bool = True) -> list[Dict[str, Any]]:
+def search_category_parallel(category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, ef_search: Optional[int] = None, include_inactive: bool = True, project: Optional[str] = None) -> list[Dict[str, Any]]:
     started_at = time.time()
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(f"SET statement_timeout = {SEARCH_TOTAL_BUDGET_MS}")
             if ef_search is not None:
                 cur.execute(f"SET hnsw.ef_search = {ef_search}")
-            results = search_category(cur, category, query_text, emb_str, limit, metadata, filters, recency_decay, include_inactive=include_inactive)
+            results = search_category(cur, category, query_text, emb_str, limit, metadata, filters, recency_decay, include_inactive=include_inactive, project=project)
     logger.info("Search category %s completed in %.2f ms", category, (time.time() - started_at) * 1000)
     return results
 
@@ -1032,6 +1046,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                     data.filters,
                     data.recency_decay,
                     include_inactive=data.include_inactive,
+                    project=data.project,
                 )
                 results = hydrate_candidates(results)
                 results = rerank_candidates(data.query, results, max(1, min(int(data.limit or 10), 100)))
@@ -1087,6 +1102,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                     data.recency_decay,
                     ef_search,
                     data.include_inactive,
+                    data.project,
                 ): category
                 for category in categories
         }

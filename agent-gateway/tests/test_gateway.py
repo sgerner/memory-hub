@@ -509,3 +509,42 @@ def test_rank_partial_and_outage(monkeypatch):
         result.clear()
         for categories in (["agent"], ["agent", "code"]):
             assert recall(categories).status_code == 503
+
+
+def test_profiles_project_and_compact_budget(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class Mixed(FakeBackend):
+        async def post(self, path, payload):
+            self.calls.append((path, payload))
+            return {"results": [
+                {"id": 1, "category": "agent", "metadata": {"project": "other", "enrichment_project": "demo"}},
+                {"id": 2, "category": "emails", "metadata": {"project": "demo"}, "document": "private"},
+                *[{"id": i, "category": "agent", "metadata": {"repo": "Owner/Demo", "summary": "a" * 900},
+                   "document": "raw" * 4000} for i in (3, 4)],
+                {"id": 5, "category": "agent", "metadata": {"enrichment_project": "demo"}, "document": "helpful"},
+            ]}
+
+    backend = module.service.backend = Mixed()
+    with TestClient(module.app) as client:
+        def recall(**options):
+            return client.post("/v1/recall", json={"query": "test", **options}, headers=headers)
+        result = recall(profile="coding", project="demo", compact=True)
+        assert result.status_code == 200
+        assert backend.calls[-1][1]["project"] == "demo"
+        assert backend.calls[-1][1]["categories"] == ["agent", "code"]
+        assert result.json()["results"] == [
+            {"id": 3, "category": "agent", "summary": "a" * 259 + "…"},
+            {"id": 5, "category": "agent", "summary": "helpful"},
+        ]
+        assert len(result.content) < 500
+        assert recall(profile="coding", project="different/demo").json()["results"] == []
+        assert recall(profile="email").json()["searched_categories"] == ["emails"]
+        assert recall(profile="personal").json()["searched_categories"] == ["agent", "emails", "documents", "obsidian"]
+        assert recall(profile="personal", categories=["code"]).json()["searched_categories"] == ["code"]
+        for bad in ({"categories": []}, {"profile": "typo"}, {"project": " "}):
+            assert recall(**bad).status_code == 422
+        monkeypatch.setattr(module, "DEFAULT_CATEGORIES", ["agent"])
+        assert recall(profile="email").status_code == 422
+        assert recall(profile="personal").json()["searched_categories"] == ["agent"]
