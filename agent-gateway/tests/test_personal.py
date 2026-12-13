@@ -90,3 +90,13 @@ def test_mail_scoped(client, monkeypatch):
     monkeypatch.setattr(p, "upstream", upstream)
     assert client.post("/tools/mail",json={"action":"send"}).status_code == 404
     assert client.post("/tools/mail",json={"action":"draft"}).json()["draft_id"] == "saved"
+
+
+def test_context(client, monkeypatch):
+    p.POLICY.write_text(json.dumps({"one": dict(GRANT, allow=["knowledge.search", "focus.context"])}))
+    async def search(path, body):
+        assert body["categories"] == ["agent"]
+        return {"partial": True, "results": [{"id": 4, "summary": "migration notes"}]}
+    monkeypatch.setattr(p, "upstream", search)
+    response = client.post("/tools/focus", json={"action":"context","args":{"query":"migration"}})
+    assert response.json()["partial"] and response.json()["results"][0]["id"] == 4
