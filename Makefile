@@ -26,8 +26,7 @@ OBSIDIAN_DIR := $(MEMORY_OBSIDIAN_DIR)
 DEFAULTS_DIR := $(CURDIR)/defaults
 MEMORY_NETWORK ?= $(if $(MEMORY_NETWORK_NAME),$(MEMORY_NETWORK_NAME),memory-internal)
 KOPIA_IGNORE_FILE := $(CURDIR)/kopia/appdata.kopiaignore
-KOPIA_SOURCE_ROOT ?= $(abspath $(DATA_DIR)/..)
-KOPIA_IGNORE_TARGET := $(KOPIA_SOURCE_ROOT)/.kopiaignore
+KOPIA_IGNORE_TARGET := $(DATA_DIR)/.kopiaignore
 
 .PHONY: init up down logs ps rebuild
 
@@ -52,6 +51,13 @@ init:
 		"$(OBSIDIAN_DIR)"
 	@if [ ! -e "$(KOPIA_IGNORE_TARGET)" ] || ! cmp -s "$(KOPIA_IGNORE_FILE)" "$(KOPIA_IGNORE_TARGET)"; then \
 		cp "$(KOPIA_IGNORE_FILE)" "$(KOPIA_IGNORE_TARGET)"; \
+	fi
+	@data_dir_abs="$$(cd "$(DATA_DIR)" && pwd)"; \
+	legacy_parent="$$(dirname "$$data_dir_abs")/.kopiaignore"; \
+	current_target="$$data_dir_abs/.kopiaignore"; \
+	if [ -f "$$legacy_parent" ] && [ "$$legacy_parent" != "$$current_target" ] && grep -Fq "memory-hub/postgres/**" "$$legacy_parent"; then \
+		printf 'Notice: legacy parent Kopia ignore file detected at %s (left untouched).\n' "$$legacy_parent"; \
+		printf 'Memory Hub now manages its Kopia ignore rules in %s; you may remove obsolete memory-hub/* rules from %s manually.\n' "$(KOPIA_IGNORE_TARGET)" "$$legacy_parent"; \
 	fi
 	@for file in documents email obsidian github enrichment secrets; do \
 		src="$(DEFAULTS_DIR)/settings/$$file.json"; \

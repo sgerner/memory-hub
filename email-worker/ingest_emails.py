@@ -1,10 +1,16 @@
 import os
+import re
+import ssl
 import time
 import json
+import socket
+import imaplib
 import logging
+import ipaddress
 import email
 from email.header import decode_header
 from imapclient import IMAPClient
+from imapclient.exceptions import IMAPClientError, LoginError
 from bs4 import BeautifulSoup
 import html2text
 import requests
@@ -25,6 +31,7 @@ AGENTMEMORY_URL = os.getenv("AGENTMEMORY_URL", "http://agentmemory:3111")
 AGENTMEMORY_TOKEN = os.getenv("AGENTMEMORY_TOKEN")
 DEFAULT_BATCH_SIZE = int(os.getenv("BATCH_SIZE", os.getenv("INGEST_BATCH_SIZE", "200")))
 DEFAULT_SLEEP_INTERVAL = int(os.getenv("SLEEP_INTERVAL", os.getenv("INGEST_SLEEP_INTERVAL", "900")))
+IMAP_TIMEOUT_SECONDS = float(os.getenv("IMAP_TIMEOUT_SECONDS", "30"))
 STATE_PATH = "/app/config/state.json"
 ACCOUNTS_PATH = "/app/config/accounts.json"
 SETTINGS_PATH = "/app/config/settings.json"
@@ -34,9 +41,98 @@ QUARANTINE_NAMES = {'spam', 'junk', 'junk e-mail', 'trash', 'deleted', 'deleted 
 DRAFT_FLAGS = {'\\drafts'}
 DRAFT_NAMES = {'draft', 'drafts'}
 HEADER_FETCH_ITEMS = ['RFC822.HEADER', 'INTERNALDATE']
+BODY_FETCH_ITEMS = ['RFC822', 'INTERNALDATE']
+DEFAULT_BODY_FETCH_CHUNK_SIZE = 20
 
 session = requests.Session()
 session.headers.update({"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"})
+
+
+class DisallowedIMAPHostError(ValueError):
+    """Raised when an IMAP host resolves to a non-global address without allowlisting."""
+
+
+def _normalize_host_token(raw_host):
+    text = str(raw_host or "").strip().lower()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+    return text.rstrip(".")
+
+
+def get_allowed_internal_hosts():
+    raw = os.getenv("EMAIL_ALLOWED_INTERNAL_HOSTS", "")
+    if not raw.strip():
+        return set()
+    return {
+        _normalize_host_token(entry)
+        for entry in re.split(r"[\s,]+", raw)
+        if _normalize_host_token(entry)
+    }
+
+
+def _is_disallowed_ip(ip_obj):
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return (
+        ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_private
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    )
+
+
+def validate_imap_host(host, port):
+    raw_host = str(host or "").strip()
+    if not raw_host or any(ch.isspace() for ch in raw_host) or "://" in raw_host:
+        raise DisallowedIMAPHostError("Invalid IMAP host format")
+
+    unwrapped = raw_host[1:-1].strip() if raw_host.startswith("[") and raw_host.endswith("]") else raw_host
+    normalized = _normalize_host_token(raw_host)
+    if not unwrapped or not normalized:
+        raise DisallowedIMAPHostError("IMAP host is empty")
+
+    if normalized in get_allowed_internal_hosts():
+        return unwrapped
+
+    addrinfo = socket.getaddrinfo(unwrapped, port, type=socket.SOCK_STREAM)
+    if not addrinfo:
+        raise socket.gaierror(f"No addresses returned for {unwrapped}")
+
+    for _family, _socktype, _proto, _canonname, sockaddr in addrinfo:
+        ip_str = sockaddr[0].split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if _is_disallowed_ip(ip_obj):
+            raise DisallowedIMAPHostError(
+                f"Resolved address {ip_obj} for IMAP host {unwrapped} is not globally routable"
+            )
+
+    return unwrapped
+
+
+def sanitize_worker_error(account_name, error):
+    error_str = str(error)
+    upper_error = error_str.upper()
+    if isinstance(error, DisallowedIMAPHostError):
+        return (
+            f"IMAP host is not allowed for account: {account_name}. "
+            "Use a public IMAP server or allowlist it via EMAIL_ALLOWED_INTERNAL_HOSTS."
+        )
+    if isinstance(error, LoginError) or "AUTHENTICATIONFAILED" in upper_error or "INVALID CREDENTIALS" in upper_error:
+        return f"Invalid password for account: {account_name}"
+    if isinstance(error, (TimeoutError, socket.timeout)):
+        return f"IMAP connection timed out for account: {account_name}."
+    if isinstance(error, socket.gaierror):
+        return f"Could not resolve IMAP host for account: {account_name}."
+    if isinstance(error, ssl.SSLError):
+        return f"IMAP TLS/SSL handshake failed for account: {account_name}."
+    if isinstance(error, (ConnectionError, OSError)):
+        return f"Could not connect to IMAP server for account: {account_name}."
+    if isinstance(error, (IMAPClientError, imaplib.IMAP4.error)):
+        return f"IMAP server error for account: {account_name}."
+    return f"IMAP sync failed for account: {account_name}."
 
 
 def utc_now():
@@ -157,6 +253,13 @@ def fetch_message_headers(client, uids):
         uid: parse_message_headers(uid, msg_data)
         for uid, msg_data in fetched.items()
     }
+
+
+def fetch_message_bodies(client, uids):
+    """Fetch full RFC822 message bodies for a bounded group of UIDs."""
+    if not uids:
+        return {}
+    return client.fetch(uids, BODY_FETCH_ITEMS)
 
 
 def message_dedupe_key(summary):
@@ -312,7 +415,8 @@ def process_account(account, settings):
         account_state = {}
 
     try:
-        with IMAPClient(host, port=port, ssl=use_ssl) as client:
+        validated_host = validate_imap_host(host, port)
+        with IMAPClient(validated_host, port=port, ssl=use_ssl, timeout=IMAP_TIMEOUT_SECONDS) as client:
             client.login(user, password)
             folders = client.list_folders()
             special_use_flags = {
@@ -334,6 +438,8 @@ def process_account(account, settings):
                 )
 
             candidates = []
+            blocked_folders = {}
+            blocked_from_uid = {}
             for flags, delimiter, folder_name in folders:
                 if b'\\Noselect' in flags:
                     continue
@@ -396,13 +502,21 @@ def process_account(account, settings):
 
                 for uid in uids_to_process:
                     summary = header_map.get(uid)
-                    if summary is not None:
-                        candidates.append({
-                            "folder": folder_name,
-                            "kind": folder_kind,
-                            "uidvalidity": uidvalidity,
-                            "summary": summary,
-                        })
+                    if summary is None:
+                        logger.warning(
+                            "Missing header for UID %s in %s; halting folder cursor advancement",
+                            uid,
+                            folder_name,
+                        )
+                        blocked_folders[folder_name] = f"missing header for UID {uid}"
+                        blocked_from_uid[folder_name] = uid
+                        break
+                    candidates.append({
+                        "folder": folder_name,
+                        "kind": folder_kind,
+                        "uidvalidity": uidvalidity,
+                        "summary": summary,
+                    })
 
             quarantine_keys = {
                 message_dedupe_key(candidate["summary"])
@@ -412,6 +526,8 @@ def process_account(account, settings):
             seen_message_ids = set()
             purged_message_ids = set()
             selected_folder = None
+            body_cache = {}
+            batch_disabled = set()
 
             # Process quarantine headers first so a message that exists in both a
             # quarantine folder and a normal folder is not re-added to memory.
@@ -419,12 +535,14 @@ def process_account(account, settings):
                 candidates,
                 key=lambda candidate: candidate["kind"] != "quarantine",
             )
-            for candidate in ordered_candidates:
+            for candidate_index, candidate in enumerate(ordered_candidates):
                 folder_name = candidate["folder"]
                 folder_kind = candidate["kind"]
                 summary = candidate["summary"]
                 uid = summary["uid"]
                 uidvalidity = candidate["uidvalidity"]
+                if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
+                    continue
                 key = message_dedupe_key(summary)
 
                 if folder_kind == "quarantine":
@@ -468,9 +586,49 @@ def process_account(account, settings):
                         )
                         return True
                     selected_folder = folder_name
+                    body_cache.clear()
+
+                if uid not in body_cache and folder_name not in batch_disabled:
+                    chunk_uids = []
+                    planned_keys = set()
+                    for upcoming in ordered_candidates[candidate_index:]:
+                        if upcoming["kind"] != "normal" or upcoming["folder"] != folder_name:
+                            break
+                        upcoming_summary = upcoming["summary"]
+                        upcoming_uid = upcoming_summary["uid"]
+                        upcoming_key = message_dedupe_key(upcoming_summary)
+                        if upcoming_key and (
+                            upcoming_key in seen_message_ids
+                            or upcoming_key in quarantine_keys
+                            or upcoming_key in planned_keys
+                        ):
+                            continue
+                        if upcoming_uid in body_cache:
+                            continue
+                        chunk_uids.append(upcoming_uid)
+                        if upcoming_key:
+                            planned_keys.add(upcoming_key)
+                        if len(chunk_uids) >= DEFAULT_BODY_FETCH_CHUNK_SIZE:
+                            break
+
+                    if len(chunk_uids) > 1:
+                        try:
+                            fetched_bodies = fetch_message_bodies(client, chunk_uids)
+                            if isinstance(fetched_bodies, dict):
+                                body_cache.update(fetched_bodies)
+                        except Exception as error:
+                            batch_disabled.add(folder_name)
+                            logger.warning(
+                                "Batched body fetch failed for %s UIDs in %s; falling back to per-UID fetch: %s",
+                                len(chunk_uids),
+                                folder_name,
+                                type(error).__name__,
+                            )
 
                 try:
-                    msg_data = client.fetch([uid], ['RFC822', 'INTERNALDATE'])[uid]
+                    msg_data = body_cache.pop(uid, None)
+                    if msg_data is None:
+                        msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
                     raw_email = msg_data[b'RFC822']
                     msg = email.message_from_bytes(raw_email)
                     subject = decode_header_value(msg.get("Subject", "No Subject"))
@@ -555,16 +713,13 @@ def process_account(account, settings):
                         deferred_status(name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated)
                         return True
                 except Exception as error:
-                    logger.error("Error processing email UID %s in %s: %s", uid, folder_name, error)
+                    logger.error("Error processing email UID %s in %s: %s", uid, folder_name, type(error).__name__)
+                    blocked_folders[folder_name] = f"UID {uid}: {sanitize_worker_error(name, error)}"
+                    blocked_from_uid[folder_name] = uid
 
     except Exception as error:
-        error_str = str(error)
-        if "AUTHENTICATIONFAILED" in error_str or "Invalid credentials" in error_str:
-            human_error = f"Invalid password for account: {name}"
-        else:
-            human_error = error_str
-
-        logger.error(f"Error connecting to account {name}: {error_str}")
+        human_error = sanitize_worker_error(name, error)
+        logger.error("Error connecting to account %s: %s", name, error)
         save_status({
             "service": "email-worker",
             "status": "error",
@@ -581,6 +736,21 @@ def process_account(account, settings):
             "updated_at": utc_now(),
         })
         return False
+
+    if blocked_folders:
+        summary_text = "; ".join(
+            f"{folder} ({reason})" for folder, reason in blocked_folders.items()
+        )
+        deferred_status(
+            name,
+            started_at,
+            folders_seen,
+            messages_processed,
+            headers_fetched,
+            deduplicated,
+            f"Halted folder cursor advancement due to per-UID errors: {summary_text}",
+        )
+        return True
 
     save_status({
         "service": "email-worker",
