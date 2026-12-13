@@ -65,7 +65,7 @@
 									<div class="flex flex-wrap items-center justify-between gap-2 mb-4">
 										<div>
 											<p class="text-sm font-semibold text-surface-100">{secret.label}</p>
-											<p class="font-mono text-[0.65rem] text-surface-500 mt-0.5">{secret.description}</p>
+											<p class="font-mono text-[0.65rem] text-muted mt-0.5">{secret.description}</p>
 										</div>
 										<span class="status-pill {secret.configured ? 'active' : 'archived'}">
 											{secret.configured ? 'active' : 'missing'}
@@ -183,7 +183,7 @@
 							<summary class="flex cursor-pointer list-none items-center justify-between gap-4 py-4 [&::-webkit-details-marker]:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300">
 								<div>
 											<p class="text-sm font-semibold text-surface-100">{account.name}</p>
-											<p class="font-mono text-[0.62rem] text-surface-500 mt-0.5">
+											<p class="font-mono text-[0.62rem] text-muted mt-0.5">
 												{account.host}:{account.port ?? 993} · {account.ssl === false ? 'plain' : 'ssl/tls'} · {account.user}
 											</p>
 										</div>
@@ -307,7 +307,7 @@
 					<div class="border-t pt-6" style="border-color: var(--border-dim)">
 						<div class="flex items-center justify-between mb-3">
 							<p class="field-label">Documents Ingestion</p>
-							<span class="font-mono text-[0.6rem] text-surface-500">{data.documentSettings.source_paths.length} paths</span>
+							<span class="font-mono text-[0.6rem] text-muted">{data.documentSettings.source_paths.length} paths</span>
 						</div>
 						{#if data.documentSettings.source_paths.length > 0}
 							<div class="mb-4">
@@ -335,7 +335,7 @@
 							<div class="flex items-center justify-between px-4 py-3 border-b" style="border-color: var(--border-dim)">
 								<div>
 									<p class="font-mono text-[0.6rem] font-bold tracking-widest uppercase text-surface-400">File Explorer</p>
-									<p class="font-mono text-[0.58rem] text-surface-600 mt-0.5">{data.documentBrowser.rootPath}</p>
+									<p class="font-mono text-[0.58rem] text-subtle mt-0.5">{data.documentBrowser.rootPath}</p>
 								</div>
 								<a class="ghost-btn" href={data.documentBrowser.rootHref}>root</a>
 							</div>
@@ -383,7 +383,7 @@
 					<div class="border-t pt-6" style="border-color: var(--border-dim)">
 						<div class="flex items-center justify-between mb-3">
 							<p class="field-label">Obsidian Integration</p>
-							<span class="font-mono text-[0.6rem] text-surface-500 truncate max-w-40">{data.obsidianSettings.vault_path || 'root'}</span>
+							<span class="font-mono text-[0.6rem] text-muted truncate max-w-40">{data.obsidianSettings.vault_path || 'root'}</span>
 						</div>
 
 						<div class="flex items-center justify-between py-3 border-b mb-4" style="border-color: var(--border-dim)">
@@ -399,7 +399,7 @@
 							<div class="flex items-center justify-between px-4 py-3 border-b" style="border-color: var(--border-dim)">
 								<div>
 									<p class="font-mono text-[0.6rem] font-bold tracking-widest uppercase text-surface-400">Vault Explorer</p>
-									<p class="font-mono text-[0.58rem] text-surface-600 mt-0.5">{data.obsidianBrowser.rootPath}</p>
+									<p class="font-mono text-[0.58rem] text-subtle mt-0.5">{data.obsidianBrowser.rootPath}</p>
 								</div>
 								<a class="ghost-btn" href={data.obsidianBrowser.rootHref}>root</a>
 							</div>
@@ -464,13 +464,13 @@
 						<div class="divide-y" style="border-color: var(--border-dim)">
 							{#each Object.entries(data.backupManifest) as [key, value]}
 								<div class="flex items-center justify-between py-3 gap-4">
-									<span class="font-mono text-[0.65rem] text-surface-500">{key}</span>
+									<span class="font-mono text-[0.65rem] text-muted">{key}</span>
 									<span class="font-mono text-[0.65rem] text-surface-200 truncate max-w-64">{String(value)}</span>
 								</div>
 							{/each}
 						</div>
 					{:else}
-						<p class="font-mono text-xs text-surface-600 py-10 text-center">No system backups recorded yet.</p>
+						<p class="font-mono text-xs text-subtle py-10 text-center">No system backups recorded yet.</p>
 					{/if}
 				</div>
 			</Accordion.ItemContent>

@@ -202,7 +202,7 @@
 				<div class="flex items-center gap-3">
 					<h2 id="recall-results-heading" class="section-label">Results</h2>
 					{#if form?.recallResults}
-						<span class="font-mono text-[0.6rem] text-surface-500">
+						<span class="font-mono text-[0.6rem] text-muted">
 							{form.recallResults.length} match{form.recallResults.length === 1 ? '' : 'es'}
 						</span>
 					{/if}
@@ -220,7 +220,7 @@
 				</div>
 			{:else if form?.recallResults}
 				{#if form.recallResults.length === 0}
-					<p class="font-mono text-sm text-surface-500 py-8">No matches found.</p>
+					<p class="font-mono text-sm text-subtle py-8">No matches found.</p>
 				{:else}
 					<div>
 						{#each form.recallResults as memory (memory.id)}
@@ -302,8 +302,8 @@
 		{/if}
 
 		{#if data.memories.length === 0}
-			<p class="font-mono text-xs text-surface-600 py-16 text-center">
-				No records in <em class="not-italic text-surface-500">{data.category}</em>
+			<p class="font-mono text-xs text-subtle py-16 text-center">
+				No records in <em class="not-italic text-muted">{data.category}</em>
 				{#if !data.includeInactive} — try enabling inactive{/if}
 			</p>
 		{:else}

@@ -118,7 +118,7 @@
 							<span class="text-error-400 font-bold shrink-0 mt-0.5">[ERROR] {entry.label.toUpperCase()}{entry.data.current_account ? ` (${entry.data.current_account})` : ''}:</span>
 							<div class="min-w-0">
 								<p class="text-surface-100 font-medium break-words">{entry.data.last_error || 'An unexpected error was reported.'}</p>
-								<p class="text-surface-400 text-[10px] mt-1"><span class="text-surface-500 font-bold">REMEDY:</span> {getWorkerSuggestion(entry.label, entry.data.last_error)}</p>
+								<p class="text-surface-400 text-[10px] mt-1"><span class="text-muted font-bold">REMEDY:</span> {getWorkerSuggestion(entry.label, entry.data.last_error)}</p>
 							</div>
 					</div>
 					<a href="/settings" class="ghost-btn danger shrink-0 self-start md:self-center text-center">Update settings</a>

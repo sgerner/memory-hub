@@ -128,7 +128,7 @@ Available tools:
 			<h1 class="text-4xl font-bold text-surface-50 mt-2 leading-tight tracking-tight">
 				Connection &amp; Integration
 			</h1>
-			<p class="font-mono text-sm text-surface-500 mt-3 max-w-xl leading-relaxed">
+			<p class="font-mono text-sm text-muted mt-3 max-w-xl leading-relaxed">
 				Operator quick-start and agent configuration parameters for CLI tools, MCP clients, and instructions.
 			</p>
 		</div>
@@ -155,7 +155,7 @@ Available tools:
 			<div>
 				<span class="section-label">Gateway Token</span>
 				<h2 class="text-xl font-semibold text-surface-100 mt-1">Authentication Credentials</h2>
-				<p class="font-mono text-sm text-surface-500 mt-1 max-w-xl leading-relaxed">
+				<p class="font-mono text-sm text-muted mt-1 max-w-xl leading-relaxed">
 					Pass this bearer token via request authorization headers to access gateway endpoints from remote clients.
 				</p>
 			</div>
@@ -196,14 +196,14 @@ Available tools:
 		{#each integrations as intg, i}
 			<div class="access-intg-card access-intg-{intg.accent}" in:fly={{ y: 10, duration: 200, delay: 100 + i * 50 }}>
 				<div class="flex items-baseline justify-between mb-5">
-					<span class="font-mono text-3xl font-bold text-white/[0.06] select-none leading-none">{intg.num}</span>
+					<span aria-hidden="true" class="font-mono text-3xl font-bold text-white/[0.06] select-none leading-none">{intg.num}</span>
 					<span class="status-pill {intg.accent === 'primary' ? 'active' : intg.accent === 'secondary' ? 'running' : 'archived'}">{intg.badge}</span>
 				</div>
 				<div class="mb-2">
 					<span class="section-label">{intg.label}</span>
 				</div>
 				<h3 class="text-lg font-bold text-surface-50 mb-2">{intg.title}</h3>
-				<p class="font-mono text-sm text-surface-500 leading-relaxed mb-5">{intg.desc}</p>
+				<p class="font-mono text-sm text-muted leading-relaxed mb-5">{intg.desc}</p>
 				<div class="relative group">
 					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 					<pre
@@ -278,7 +278,7 @@ Available tools:
 						<span class="absolute -left-[5px] top-1 w-[9px] h-[9px] rounded-full border border-white/20 bg-surface-900"></span>
 						<span class="font-mono text-[0.65rem] font-bold tracking-[0.2em] text-primary-400 uppercase">{rule.n}</span>
 						<p class="text-sm font-semibold text-surface-100 mt-0.5 mb-1">{rule.head}</p>
-						<p class="font-mono text-sm text-surface-500 leading-relaxed">{rule.body}</p>
+						<p class="font-mono text-sm text-muted leading-relaxed">{rule.body}</p>
 					</li>
 				{/each}
 			</ol>
@@ -350,7 +350,7 @@ Available tools:
 		font-weight: 700;
 		letter-spacing: 0.2em;
 		text-transform: uppercase;
-		color: var(--color-surface-500);
+		color: var(--text-muted);
 		display: block;
 	}
 
