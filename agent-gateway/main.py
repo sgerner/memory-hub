@@ -250,14 +250,20 @@ PROFILES = {
 }
 
 
-def compact_hit(row: dict[str, Any]) -> dict[str, Any]:
+def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[str, Any]:
     meta = row.get("metadata") or {}
     title = meta.get("enrichment_title") or meta.get("title") or ""
     body = meta.get("enrichment_summary") or meta.get("summary") or row.get("document") or ""
     text = f"{str(title)[:90]}: {body}" if title and title != body else str(body)
     summary = " ".join(text.split())
-    return {"category": row["category"], "id": row["id"],
-            "summary": summary if len(summary) <= 260 else summary[:259] + "…"}
+    hit: dict[str, Any] = {
+        "category": row["category"],
+        "id": row["id"],
+        "summary": summary if len(summary) <= 260 else summary[:259] + "…",
+    }
+    if include_explanation and isinstance(row.get("explanation"), dict):
+        hit["explanation"] = row["explanation"]
+    return hit
 
 
 def matches_project(row: dict[str, Any], project: str) -> bool:
@@ -281,6 +287,7 @@ class MemoryRecall(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     filters: list[FilterCriteria] | None = None
     recency_decay: float | None = None
+    explain: bool = False
 
     @field_validator("categories")
     @classmethod
@@ -406,23 +413,33 @@ class MemoryService:
         payload = request.model_dump(exclude={"categories", "profile", "compact"})
         if request.project is None:
             payload.pop("project")
+        if not request.explain:
+            payload.pop("explain", None)
         payload["metadata"] = request.metadata or None
         payload["limit"] = candidate_limit
 
-        async def single(category: str) -> list[dict[str, Any]]:
+        async def single(category: str) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
             result = await self.backend.post("/search", {**payload, "category": category})
-            return [{**row, "category": category} for row in result["results"]]
+            explanation = (
+                dict(result["explanation"])
+                if request.explain and isinstance(result.get("explanation"), dict)
+                else None
+            )
+            return [{**row, "category": category} for row in result["results"]], explanation
 
         failed = []
         timed_out = []
+        top_explanation: dict[str, Any] | None = None
         try:
             if len(categories) == 1:
-                rows = await single(categories[0])
+                rows, top_explanation = await single(categories[0])
             else:
                 result = await self.backend.post("/search-multi", {**payload, "categories": categories})
                 rows = result["results"]
                 failed = result.get("failed_categories", [])
                 timed_out = result.get("timed_out_categories", [])
+                if request.explain and isinstance(result.get("explanation"), dict):
+                    top_explanation = dict(result["explanation"])
         except (HTTPException, httpx.HTTPError, KeyError, ValueError) as exc:
             # Only a legacy backend without /search-multi needs fan-out.
             code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else getattr(exc, "status_code", None)
@@ -432,13 +449,28 @@ class MemoryService:
                 raise HTTPException(503, "Memory search unavailable") from exc
             batches = await asyncio.gather(*(single(c) for c in categories), return_exceptions=True)
             rows = []
+            fallback_explanations: list[dict[str, Any]] = []
             for category, batch in zip(categories, batches):
                 if isinstance(batch, HTTPException) and 400 <= batch.status_code < 500:
                     raise batch
                 if isinstance(batch, BaseException):
                     failed.append(category)
                 else:
-                    rows.extend(batch)
+                    batch_rows, batch_explanation = batch
+                    rows.extend(batch_rows)
+                    if request.explain and batch_explanation is not None:
+                        fallback_explanations.append(batch_explanation)
+            if request.explain and fallback_explanations:
+                top_explanation = {
+                    "reranker_applied": any(bool(exp.get("reranker_applied")) for exp in fallback_explanations),
+                    "lexical_timed_out": any(bool(exp.get("lexical_timed_out")) for exp in fallback_explanations),
+                    "budget_timed_out": any(bool(exp.get("budget_timed_out")) for exp in fallback_explanations),
+                    "cache_hit": all(bool(exp.get("cache_hit")) for exp in fallback_explanations),
+                    "latency_ms": round(
+                        max((float(exp.get("latency_ms") or 0) for exp in fallback_explanations), default=0.0),
+                        2,
+                    ),
+                }
             rows.sort(key=lambda row: (
                 row.get("cross_encoder_score") is not None,
                 row.get("cross_encoder_score") or 0,
@@ -461,19 +493,24 @@ class MemoryService:
             if request.compact:
                 # Different emails and files can share an identical introduction.
                 meta = row.get("metadata") or {}
-                row = compact_hit(row)
+                row = compact_hit(row, include_explanation=request.explain)
                 if row["category"] == "agent" and row["summary"]:
                     key = (meta.get("project") or meta.get("repo") or meta.get("repository")
                            or meta.get("enrichment_project"), row["summary"])
                     if key in seen:
                         continue
                     seen.add(key)
+            elif not request.explain and "explanation" in row:
+                row = dict(row)
+                row.pop("explanation", None)
             hits.append(row)
             if len(hits) == request.limit:
                 break
-        response = {"results": hits, "searched_categories": searched}
+        response: dict[str, Any] = {"results": hits, "searched_categories": searched}
         if failed or timed_out:
             response.update(partial=True, failed_categories=failed, timed_out_categories=timed_out)
+        if request.explain and top_explanation is not None:
+            response["explanation"] = top_explanation
         if logger.isEnabledFor(logging.INFO):
             logger.info("recall profile=%s compact=%s hits=%d partial=%s chars=%d latency_ms=%d",
                         request.profile, request.compact, len(hits), bool(failed or timed_out),
@@ -637,6 +674,7 @@ async def memory_recall(
     limit: int = 3,
     include_inactive: bool = False,
     metadata: dict[str, Any] | None = None,
+    explain: bool = False,
 ) -> dict[str, Any]:
     """Search compact, untrusted memory snippets. Choose coding, personal, email or all. Explicit categories override the profile. Use memory_get for details."""
     return await service.recall(
@@ -647,6 +685,7 @@ async def memory_recall(
             limit=limit,
             include_inactive=include_inactive,
             metadata=metadata or {},
+            explain=explain,
         )
     )
 

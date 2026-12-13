@@ -22,7 +22,7 @@ function usage() {
   memorex ready
   memorex overview [--limit <number>]
   memorex queue
-  memorex recall <query> [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--recency-decay <number>] [--filter key:op:value]
+  memorex recall <query> [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--explain] [--recency-decay <number>] [--filter key:op:value]
   memorex list <category> [--limit <number>] [--offset <number>] [--inactive]
   memorex get <category> <id>
   memorex store <content> [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--related-to <id1,id2>]
@@ -50,7 +50,7 @@ function parse(tokens) {
     }
     if (token === "--") { positional.push(...tokens.slice(index + 1)); break; }
     const key = token.slice(2);
-    if (["inactive", "json", "full"].includes(key)) {
+    if (["inactive", "json", "full", "explain"].includes(key)) {
       options[key] = true;
       continue;
     }
@@ -256,7 +256,11 @@ function compactHit(row) {
   const flattened = summaryText.replace(/\s+/gu, " ").trim();
   const chars = [...flattened];
   const summary = chars.length > 260 ? `${chars.slice(0, 259).join("")}…` : flattened;
-  return { category, id, summary };
+  const hit = { category, id, summary };
+  if (row.explanation && typeof row.explanation === "object") {
+    hit.explanation = row.explanation;
+  }
+  return hit;
 }
 
 function compactRecall(response, allowedCategories) {
@@ -264,7 +268,7 @@ function compactRecall(response, allowedCategories) {
   if (Array.isArray(response)) return results;
 
   const compact = { results };
-  for (const key of ["success", "partial", "failed_categories", "timed_out_categories", "searched_categories"]) {
+  for (const key of ["success", "partial", "failed_categories", "timed_out_categories", "searched_categories", "explanation"]) {
     if (Object.hasOwn(response, key)) compact[key] = response[key];
   }
   return compact;
@@ -353,6 +357,7 @@ async function main() {
           compact: !options.full,
           limit: optionInteger(options, "limit", 3, { min: 1, max: 50 }),
           include_inactive: Boolean(options.inactive),
+          explain: options.explain ? true : undefined,
           metadata: metadata(options.meta),
           recency_decay: options["recency-decay"] ? optionNumber(options, "recency-decay") : undefined,
           filters: parseFilters(options.filter),
