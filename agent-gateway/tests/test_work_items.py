@@ -316,3 +316,15 @@ def test_agent_contract(db):
         call("update", id=item["id"], status="done", idempotency_key="second")
     call("update", id=item["id"], expected_version=1, status="done", idempotency_key="second")
     assert len(call("history", id=item["id"])["history"]) == 2
+
+
+def test_brief(db):
+    from work_items import for_agent
+    create(db, title="done", status="done")
+    create(db, title="blocked", status="blocked", due_date=None)
+    create(db, title="overdue", due_date="2000-01-01")
+    result = for_agent(db, "bob", "brief", {"limit":1})
+    assert result["unresolved"] == 2
+    assert [i["title"] for i in result["items"]] == ["overdue"]
+    assert "description" not in result["items"][0]
+    assert not for_agent(db, "bob", "brief", {"owner":"unknown"})["items"]

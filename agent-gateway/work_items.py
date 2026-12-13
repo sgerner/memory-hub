@@ -1369,6 +1369,8 @@ def run(db: str, actor: str, action: str, args: dict) -> dict:
 
 def for_agent(db, actor, action, args):
     """Expose one compact representation per record, with mandatory write guards."""
+    if action == "brief":
+        return brief(db, args)
     if action in ("create", "update") and not args.get("idempotency_key"):
         raise ValueError("idempotency_key required")
     if action == "update" and type(args.get("expected_version")) is not int:
@@ -1386,3 +1388,30 @@ def for_agent(db, actor, action, args):
                 "total": result["total"], "offset": result["offset"], "has_more": result["offset"] + len(result[key]) < result["total"]}
     fields = (*CANONICAL_FIELDS, "id", "version", "created_by", "updated_by", "created_at", "updated_at")
     return {k: result[k] for k in fields if result.get(k) not in (None, "", [], {})}
+
+
+def brief(db, args):
+    """A bounded view of unresolved work without reading source material."""
+    limit = args.get("limit", 8)
+    if type(limit) is not int or not 1 <= limit <= 20 or set(args) - {"limit", "owner"}:
+        raise ValueError("Expected optional owner and limit 1-20")
+    owner = _normalize_owner(args["owner"]) if "owner" in args else None
+    today = datetime.now(timezone.utc).date().isoformat()
+    terminal = (*_TERMINAL_STATUSES, "accepted", "decided", "rejected")
+    placeholders = ",".join("?" for _ in terminal)
+    conn = _connect(db)
+    try:
+        rows = conn.execute(f"""
+            SELECT id, title, kind, version, owner, due_date, status, next_step,
+                   count(*) OVER () AS total
+            FROM work_items
+            WHERE status NOT IN ({placeholders}) AND (? IS NULL OR owner=?)
+            ORDER BY CASE WHEN substr(due_date,1,10) <= ? THEN 0
+                          WHEN status='blocked' THEN 1
+                          WHEN due_date IS NOT NULL THEN 2 ELSE 3 END,
+                     due_date, updated_at DESC, id
+            LIMIT ?""", (*terminal, owner, owner, today, limit)).fetchall()
+        return {"as_of_utc":today, "unresolved": rows[0]["total"] if rows else 0,
+                "items":[{k: row[k] for k in row.keys() if k != "total" and row[k]} for row in rows]}
+    finally:
+        conn.close()
