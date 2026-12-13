@@ -1,10 +1,16 @@
 import os
+import re
+import ssl
 import time
 import json
+import socket
+import imaplib
 import logging
+import ipaddress
 import email
 from email.header import decode_header
 from imapclient import IMAPClient
+from imapclient.exceptions import IMAPClientError, LoginError
 from bs4 import BeautifulSoup
 import html2text
 import requests
@@ -25,6 +31,7 @@ AGENTMEMORY_URL = os.getenv("AGENTMEMORY_URL", "http://agentmemory:3111")
 AGENTMEMORY_TOKEN = os.getenv("AGENTMEMORY_TOKEN")
 DEFAULT_BATCH_SIZE = int(os.getenv("BATCH_SIZE", os.getenv("INGEST_BATCH_SIZE", "200")))
 DEFAULT_SLEEP_INTERVAL = int(os.getenv("SLEEP_INTERVAL", os.getenv("INGEST_SLEEP_INTERVAL", "900")))
+IMAP_TIMEOUT_SECONDS = float(os.getenv("IMAP_TIMEOUT_SECONDS", "30"))
 STATE_PATH = "/app/config/state.json"
 ACCOUNTS_PATH = "/app/config/accounts.json"
 SETTINGS_PATH = "/app/config/settings.json"
@@ -37,6 +44,93 @@ HEADER_FETCH_ITEMS = ['RFC822.HEADER', 'INTERNALDATE']
 
 session = requests.Session()
 session.headers.update({"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"})
+
+
+class DisallowedIMAPHostError(ValueError):
+    """Raised when an IMAP host resolves to a non-global address without allowlisting."""
+
+
+def _normalize_host_token(raw_host):
+    text = str(raw_host or "").strip().lower()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+    return text.rstrip(".")
+
+
+def get_allowed_internal_hosts():
+    raw = os.getenv("EMAIL_ALLOWED_INTERNAL_HOSTS", "")
+    if not raw.strip():
+        return set()
+    return {
+        _normalize_host_token(entry)
+        for entry in re.split(r"[\s,]+", raw)
+        if _normalize_host_token(entry)
+    }
+
+
+def _is_disallowed_ip(ip_obj):
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return (
+        ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_private
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    )
+
+
+def validate_imap_host(host, port):
+    raw_host = str(host or "").strip()
+    if not raw_host or any(ch.isspace() for ch in raw_host) or "://" in raw_host:
+        raise DisallowedIMAPHostError("Invalid IMAP host format")
+
+    unwrapped = raw_host[1:-1].strip() if raw_host.startswith("[") and raw_host.endswith("]") else raw_host
+    normalized = _normalize_host_token(raw_host)
+    if not unwrapped or not normalized:
+        raise DisallowedIMAPHostError("IMAP host is empty")
+
+    if normalized in get_allowed_internal_hosts():
+        return unwrapped
+
+    addrinfo = socket.getaddrinfo(unwrapped, port, type=socket.SOCK_STREAM)
+    if not addrinfo:
+        raise socket.gaierror(f"No addresses returned for {unwrapped}")
+
+    for _family, _socktype, _proto, _canonname, sockaddr in addrinfo:
+        ip_str = sockaddr[0].split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if _is_disallowed_ip(ip_obj):
+            raise DisallowedIMAPHostError(
+                f"Resolved address {ip_obj} for IMAP host {unwrapped} is not globally routable"
+            )
+
+    return unwrapped
+
+
+def sanitize_worker_error(account_name, error):
+    error_str = str(error)
+    upper_error = error_str.upper()
+    if isinstance(error, DisallowedIMAPHostError):
+        return (
+            f"IMAP host is not allowed for account: {account_name}. "
+            "Use a public IMAP server or allowlist it via EMAIL_ALLOWED_INTERNAL_HOSTS."
+        )
+    if isinstance(error, LoginError) or "AUTHENTICATIONFAILED" in upper_error or "INVALID CREDENTIALS" in upper_error:
+        return f"Invalid password for account: {account_name}"
+    if isinstance(error, (TimeoutError, socket.timeout)):
+        return f"IMAP connection timed out for account: {account_name}."
+    if isinstance(error, socket.gaierror):
+        return f"Could not resolve IMAP host for account: {account_name}."
+    if isinstance(error, ssl.SSLError):
+        return f"IMAP TLS/SSL handshake failed for account: {account_name}."
+    if isinstance(error, (ConnectionError, OSError)):
+        return f"Could not connect to IMAP server for account: {account_name}."
+    if isinstance(error, (IMAPClientError, imaplib.IMAP4.error)):
+        return f"IMAP server error for account: {account_name}."
+    return f"IMAP sync failed for account: {account_name}."
 
 
 def utc_now():
@@ -312,7 +406,8 @@ def process_account(account, settings):
         account_state = {}
 
     try:
-        with IMAPClient(host, port=port, ssl=use_ssl) as client:
+        validated_host = validate_imap_host(host, port)
+        with IMAPClient(validated_host, port=port, ssl=use_ssl, timeout=IMAP_TIMEOUT_SECONDS) as client:
             client.login(user, password)
             folders = client.list_folders()
             special_use_flags = {
@@ -558,13 +653,8 @@ def process_account(account, settings):
                     logger.error("Error processing email UID %s in %s: %s", uid, folder_name, error)
 
     except Exception as error:
-        error_str = str(error)
-        if "AUTHENTICATIONFAILED" in error_str or "Invalid credentials" in error_str:
-            human_error = f"Invalid password for account: {name}"
-        else:
-            human_error = error_str
-
-        logger.error(f"Error connecting to account {name}: {error_str}")
+        human_error = sanitize_worker_error(name, error)
+        logger.error("Error connecting to account %s: %s", name, error)
         save_status({
             "service": "email-worker",
             "status": "error",
