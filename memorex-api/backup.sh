@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+umask 077
 
 BACKUP_ROOT="${BACKUP_ROOT:-/backups}"
 DB_BACKUP_DIR="${DB_BACKUP_DIR:-$BACKUP_ROOT/agentmemory-db}"
@@ -16,8 +17,8 @@ INTERVAL_SECONDS="${BACKUP_INTERVAL_SECONDS:-86400}"
 BACKUP_RUN_ONCE="${BACKUP_RUN_ONCE:-0}"
 DB_READY_TIMEOUT_SECONDS="${BACKUP_DB_READY_TIMEOUT_SECONDS:-300}"
 DB_DUMP_JOBS="${BACKUP_DB_DUMP_JOBS:-1}"
-BACKUP_DIR_MODE="${BACKUP_DIR_MODE:-0755}"
-BACKUP_FILE_MODE="${BACKUP_FILE_MODE:-0644}"
+BACKUP_DIR_MODE="${BACKUP_DIR_MODE:-0700}"
+BACKUP_FILE_MODE="${BACKUP_FILE_MODE:-0600}"
 PGHOST="${PGHOST:-memory-db}"
 PGPORT="${PGPORT:-5432}"
 PGDATABASE="${PGDATABASE:-agentmemory}"
@@ -53,8 +54,8 @@ case "$BACKUP_DIR_MODE" in
   [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7])
     ;;
   *)
-    printf 'Warning: BACKUP_DIR_MODE=%s is invalid; defaulting to 0755\n' "$BACKUP_DIR_MODE" >&2
-    BACKUP_DIR_MODE=0755
+    printf 'Warning: BACKUP_DIR_MODE=%s is invalid; defaulting to 0700\n' "$BACKUP_DIR_MODE" >&2
+    BACKUP_DIR_MODE=0700
     ;;
 esac
 
@@ -62,12 +63,14 @@ case "$BACKUP_FILE_MODE" in
   [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7])
     ;;
   *)
-    printf 'Warning: BACKUP_FILE_MODE=%s is invalid; defaulting to 0644\n' "$BACKUP_FILE_MODE" >&2
-    BACKUP_FILE_MODE=0644
+    printf 'Warning: BACKUP_FILE_MODE=%s is invalid; defaulting to 0600\n' "$BACKUP_FILE_MODE" >&2
+    BACKUP_FILE_MODE=0600
     ;;
 esac
 
-mkdir -p "$BACKUP_ROOT" "$(dirname "$STATUS_PATH")"
+mkdir -p "$BACKUP_ROOT"
+chmod 711 "$BACKUP_ROOT"
+(umask 022 && mkdir -p "$(dirname "$STATUS_PATH")")
 
 tmp_db_dir=""
 tmp_settings_file=""
@@ -154,7 +157,7 @@ write_status() {
   }
 }
 EOF
-  chmod "$BACKUP_FILE_MODE" "$tmp_status"
+  chmod 644 "$tmp_status"
   mv "$tmp_status" "$STATUS_PATH"
 }
 
@@ -180,8 +183,8 @@ copy_optional_file() {
   rel_path="$3"
 
   [ -f "$src_file" ] || return 0
-  mkdir -p "$stage_dir/$(dirname "$rel_path")"
-  cp "$src_file" "$stage_dir/$rel_path"
+  mkdir -p "$stage_dir/$(dirname "$rel_path")" || return 1
+  cp "$src_file" "$stage_dir/$rel_path" || return 1
 }
 
 stage_settings_archive() {
@@ -192,16 +195,16 @@ stage_settings_archive() {
   [ -d "$SETTINGS_SOURCE" ] || return 1
 
   remove_dir_safe "$stage_dir"
-  mkdir -p "$stage_dir/settings"
-  cp -R "$SETTINGS_SOURCE/." "$stage_dir/settings/"
+  mkdir -p "$stage_dir/settings" || return 1
+  cp -R "$SETTINGS_SOURCE/." "$stage_dir/settings/" || return 1
 
-  copy_optional_file "$EMAIL_WORKER_SOURCE/accounts.json" "$stage_dir" "email-worker/accounts.json"
-  copy_optional_file "$EMAIL_WORKER_SOURCE/state.json" "$stage_dir" "email-worker/state.json"
-  copy_optional_file "$DOCS_WORKER_SOURCE/state.json" "$stage_dir" "docs-worker/state.json"
-  copy_optional_file "$OBSIDIAN_WORKER_SOURCE/state.json" "$stage_dir" "obsidian-worker/state.json"
-  copy_optional_file "$GITHUB_WORKER_SOURCE/state.json" "$stage_dir" "github-worker/state.json"
+  copy_optional_file "$EMAIL_WORKER_SOURCE/accounts.json" "$stage_dir" "email-worker/accounts.json" || return 1
+  copy_optional_file "$EMAIL_WORKER_SOURCE/state.json" "$stage_dir" "email-worker/state.json" || return 1
+  copy_optional_file "$DOCS_WORKER_SOURCE/state.json" "$stage_dir" "docs-worker/state.json" || return 1
+  copy_optional_file "$OBSIDIAN_WORKER_SOURCE/state.json" "$stage_dir" "obsidian-worker/state.json" || return 1
+  copy_optional_file "$GITHUB_WORKER_SOURCE/state.json" "$stage_dir" "github-worker/state.json" || return 1
 
-  (cd "$stage_dir" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$paths_file"
+  (cd "$stage_dir" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$paths_file" || return 1
 
   set --
   for top_dir in settings docs-worker email-worker github-worker obsidian-worker; do
@@ -296,7 +299,7 @@ EOF
     return 1
   fi
 
-  if ! chmod "$BACKUP_FILE_MODE" "$tmp_manifest_file" || ! mv "$tmp_manifest_file" "$MANIFEST_PATH"; then
+  if ! chmod 644 "$tmp_manifest_file" || ! mv "$tmp_manifest_file" "$MANIFEST_PATH"; then
     rm -f "$tmp_manifest_file" || true
     tmp_manifest_file=""
     return 1

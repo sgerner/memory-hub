@@ -100,9 +100,11 @@ chmod +x \
   "$RUN_DIR/bin/pg_restore" \
   "$RUN_DIR/bin/sleep"
 
+echo "{}" > "$RUN_DIR/settings/accounts.json"
 PATH="$RUN_DIR/bin:$PATH" \
   BACKUP_ROOT="$RUN_DIR/backups" \
   SETTINGS_SOURCE="$RUN_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/settings" \
   STATUS_PATH="$RUN_DIR/status/backup.json" \
   PGPASSWORD="inert-test-password" \
   /bin/sh "$BACKUP_SCRIPT" &
@@ -122,12 +124,13 @@ kill -KILL "$backup_pid" 2>/dev/null || true
 wait "$backup_pid" 2>/dev/null || true
 backup_pid=""
 
-assert_mode "$RUN_DIR/backups" "700"
+assert_mode "$RUN_DIR/backups" "711"
 assert_mode "$RUN_DIR/backups/memory-hub-settings.tar.gz" "600"
 assert_mode "$RUN_DIR/backups/agentmemory-db" "700"
 assert_mode "$RUN_DIR/backups/agentmemory-db/toc.dat" "600"
 assert_mode "$RUN_DIR/backups/agentmemory-db/1234.dat.gz" "600"
-assert_mode "$RUN_DIR/backups/manifest.json" "600"
+assert_mode "$RUN_DIR/backups/manifest.json" "644"
+tar -tzf "$RUN_DIR/backups/memory-hub-settings.tar.gz" | grep -qx email-worker/accounts.json
 assert_mode "$RUN_DIR/status" "755"
 assert_mode "$RUN_DIR/status/backup.json" "644"
 
