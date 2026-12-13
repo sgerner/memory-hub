@@ -172,7 +172,7 @@ class QueueStatusTests(unittest.TestCase):
         self.assertIn("UNION ALL", sql)
         self.assertEqual(params, sorted(categories))
         self.assertIn(
-            "embedding IS NULL OR (LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL)",
+            "(embedding IS NULL AND COALESCE(LOWER(embedding_status), 'pending') != 'failed') OR (LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL)",
             sql,
         )
         self.assertIn("LOWER(needs_enrichment) IN ('true', '1', 'yes')", sql)

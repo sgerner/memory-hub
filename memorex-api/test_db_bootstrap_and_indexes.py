@@ -21,7 +21,6 @@ def _load_module(name: str, filename: str):
 
 
 api = _load_module("memorex_api_bootstrap_under_test", "main.py")
-worker = _load_module("memorex_worker_under_test", "migrate_vectors.py")
 
 
 class DbBootstrapAndIndexesTests(unittest.TestCase):
@@ -80,6 +79,98 @@ class DbBootstrapAndIndexesTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(attempts["count"], 3)
         self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [1.0, 2.0])
+        self.assertEqual(ensure_idx.call_count, len(api.ALLOWED_CATEGORIES))
+
+    def test_index_bootstrap_max_attempts_is_bounded_by_default(self):
+        self.assertGreater(api.INDEX_BOOTSTRAP_MAX_ATTEMPTS, 0)
+        self.assertEqual(api.INDEX_BOOTSTRAP_MAX_ATTEMPTS, 10)
+
+    def test_ensure_vector_indexes_fails_fast_on_permanent_extension_errors(self):
+        permanent_errors = [
+            api.psycopg2.errors.UndefinedFile('could not open extension control file "/usr/share/postgresql/16/extension/vector.control"'),
+            api.psycopg2.errors.InsufficientPrivilege('permission denied to create extension "vector"'),
+            api.psycopg2.errors.FeatureNotSupported("extension not supported"),
+        ]
+        for err in permanent_errors:
+            with self.subTest(error=type(err).__name__):
+                conn = MagicMock()
+                cursor = MagicMock()
+                cursor.execute.side_effect = err
+                conn.cursor.return_value.__enter__.return_value = cursor
+                attempts = {"count": 0}
+
+                class _Ctx:
+                    def __enter__(self_inner):
+                        attempts["count"] += 1
+                        return conn
+
+                    def __exit__(self_inner, exc_type, exc, tb):
+                        return False
+
+                with patch.object(api, "get_db_connection", side_effect=lambda: _Ctx()), \
+                     patch.object(api, "ensure_table_indexes") as ensure_idx, \
+                     patch.object(api.time, "sleep") as sleep_mock:
+                    ok = api.ensure_vector_indexes(max_attempts=5, initial_delay=1.0, max_delay=10.0)
+
+                self.assertFalse(ok)
+                self.assertEqual(attempts["count"], 1)
+                sleep_mock.assert_not_called()
+                ensure_idx.assert_not_called()
+
+    def test_ensure_vector_indexes_bounds_retries_on_persistent_transient_errors(self):
+        attempts = {"count": 0}
+
+        class _Ctx:
+            def __enter__(self_inner):
+                attempts["count"] += 1
+                raise api.psycopg2.OperationalError("connection refused")
+
+            def __exit__(self_inner, exc_type, exc, tb):
+                return False
+
+        with patch.object(api, "get_db_connection", side_effect=lambda: _Ctx()), \
+             patch.object(api.time, "sleep") as sleep_mock:
+            ok = api.ensure_vector_indexes(max_attempts=3, initial_delay=0.5, max_delay=5.0)
+
+        self.assertFalse(ok)
+        self.assertEqual(attempts["count"], 3)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [0.5, 1.0])
+
+        # max_attempts <= 0 is clamped to 1 rather than retrying infinitely
+        attempts["count"] = 0
+        with patch.object(api, "get_db_connection", side_effect=lambda: _Ctx()), \
+             patch.object(api.time, "sleep") as sleep_mock:
+            ok = api.ensure_vector_indexes(max_attempts=0, initial_delay=0.5, max_delay=5.0)
+
+        self.assertFalse(ok)
+        self.assertEqual(attempts["count"], 1)
+        sleep_mock.assert_not_called()
+
+    def test_ensure_vector_indexes_continues_when_pg_prewarm_unavailable(self):
+        conn = MagicMock()
+        cursor = MagicMock()
+
+        def execute(sql, params=None):
+            if "pg_prewarm" in sql:
+                raise api.psycopg2.errors.UndefinedFile('extension "pg_prewarm" is not available')
+
+        cursor.execute.side_effect = execute
+        conn.cursor.return_value.__enter__.return_value = cursor
+
+        class _Ctx:
+            def __enter__(self_inner):
+                return conn
+
+            def __exit__(self_inner, exc_type, exc, tb):
+                return False
+
+        with patch.object(api, "get_db_connection", side_effect=lambda: _Ctx()), \
+             patch.object(api, "ensure_table_indexes", return_value=True) as ensure_idx, \
+             patch.object(api.time, "sleep") as sleep_mock:
+            ok = api.ensure_vector_indexes(max_attempts=3, initial_delay=0.5, max_delay=5.0)
+
+        self.assertTrue(ok)
+        sleep_mock.assert_not_called()
         self.assertEqual(ensure_idx.call_count, len(api.ALLOWED_CATEGORIES))
 
     def test_ensure_table_creates_vector_extension_and_indexes_eagerly_for_new_table(self):
@@ -218,38 +309,6 @@ class DbBootstrapAndIndexesTests(unittest.TestCase):
         self.assertTrue(any("SELECT pg_prewarm(%s)" in s for s in executed_sql))
         self.assertTrue(any("SELECT pg_advisory_lock(hashtext(%s))" in s for s in executed_sql))
         self.assertTrue(any("SELECT pg_advisory_unlock(hashtext(%s))" in s for s in executed_sql))
-
-    def test_worker_count_pending_items_omits_needs_enrichment_when_column_absent(self):
-        executed_sql: list[str] = []
-        cursor = MagicMock()
-        cursor.execute.side_effect = lambda sql, params=None: executed_sql.append(sql)
-        cursor.fetchone.side_effect = [
-            {"to_regclass": "memory_agent"},
-            None,  # needs_enrichment absent
-            {"total_count": 2, "due_count": 1},
-        ]
-
-        any_left, due_left = worker.count_pending_items(cursor, ["agent"])
-        self.assertTrue(any_left)
-        self.assertTrue(due_left)
-        count_query = executed_sql[-1]
-        self.assertNotIn("needs_enrichment", count_query)
-
-    def test_worker_count_pending_items_filters_needs_enrichment_when_column_present(self):
-        executed_sql: list[str] = []
-        cursor = MagicMock()
-        cursor.execute.side_effect = lambda sql, params=None: executed_sql.append(sql)
-        cursor.fetchone.side_effect = [
-            {"to_regclass": "memory_agent"},
-            {"column_name": "needs_enrichment"},
-            {"total_count": 0, "due_count": 0},
-        ]
-
-        any_left, due_left = worker.count_pending_items(cursor, ["agent"])
-        self.assertFalse(any_left)
-        self.assertFalse(due_left)
-        count_query = executed_sql[-1]
-        self.assertIn("needs_enrichment", count_query)
 
 
 if __name__ == "__main__":

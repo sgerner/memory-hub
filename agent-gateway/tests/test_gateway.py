@@ -8,8 +8,9 @@ from fastapi.testclient import TestClient
 
 
 class FakeBackend:
-    def __init__(self) -> None:
+    def __init__(self, *, missing_ids: set[str] | None = None) -> None:
         self.calls: list[tuple[str, dict]] = []
+        self.missing_ids = missing_ids or set()
 
     async def post(self, path: str, payload: dict) -> dict:
         self.calls.append((path, payload))
@@ -21,6 +22,29 @@ class FakeBackend:
                     "metadata": payload["metadata"],
                 }
             }
+        if path == "/supersede":
+            if payload.get("previous_id") in self.missing_ids:
+                raise HTTPException(status_code=404, detail="Memory not found")
+            return {
+                "success": True,
+                "memory": {
+                    "id": 42,
+                    "category": payload["category"],
+                    "document": payload["content"],
+                    "metadata": payload["metadata"],
+                },
+                "previous": {
+                    "id": payload["previous_id"],
+                    "category": payload["previous_category"],
+                    "status": "archived",
+                    "success": True,
+                    "embedding_queued": False,
+                },
+            }
+        if path == "/update":
+            if payload.get("id") in self.missing_ids:
+                raise HTTPException(status_code=404, detail="Memory not found")
+            return {"success": True, "embedding_queued": False}
         if path == "/search":
             return {
                 "results": [
@@ -56,6 +80,8 @@ class FakeBackend:
 
     async def get(self, path: str, params: dict | None = None) -> dict:
         self.calls.append((path, params or {}))
+        if path == "/memories/agent/42":
+            return {"memory": {"id": "42", "document": "numeric memory details", "metadata": {"lifecycle_status": "active"}}}
         if path == "/memories/agent/recent-1":
             return {
                 "memory": {
@@ -133,6 +159,42 @@ def test_rest_lifecycle_and_auth(monkeypatch):
         assert fetched["category"] == "agent"
         assert fetched["document"] == "recent details"
 
+        assert (
+            client.post(
+                "/v1/memories/agent/archived-1/restore",
+                json={"reason": "needed again"},
+            ).status_code
+            == 401
+        )
+
+        restored = client.post(
+            "/v1/memories/agent/archived-1/restore",
+            headers=headers,
+            json={"reason": "needed again", "source_agent": "dashboard"},
+        )
+        assert restored.status_code == 200
+        restored_body = restored.json()
+        assert restored_body["category"] == "agent"
+        assert restored_body["id"] == "archived-1"
+        assert restored_body["status"] == "active"
+
+        update_path, update_payload = module.service.backend.calls[-1]
+        assert update_path == "/update"
+        assert update_payload["category"] == "agent"
+        assert update_payload["id"] == "archived-1"
+        assert update_payload["metadata"]["lifecycle_status"] == "active"
+        assert update_payload["metadata"]["restore_reason"] == "needed again"
+        assert update_payload["metadata"]["modified_by"] == "dashboard"
+        assert update_payload["metadata"]["restored_at"]
+
+        for protected_key in ("archive_reason", "restore_reason", "restored_at", "modified_at"):
+            rejected = client.patch(
+                "/v1/memories/agent/recent-1",
+                headers=headers,
+                json={"metadata": {protected_key: "tampered"}},
+            )
+            assert rejected.status_code == 422
+
 
 def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
     module = app(monkeypatch)
@@ -172,6 +234,7 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
+        assert "memory_restore" in tools.text
 
 
 def test_overview_fetches_categories_concurrently_with_bounded_semaphore(monkeypatch):
@@ -289,6 +352,299 @@ def test_overview_empty_categories_and_unexpected_errors(monkeypatch):
     module.service.backend = UnexpectedErrorBackend()
     with pytest.raises(RuntimeError, match="unexpected failure"):
         asyncio.run(module.service.overview(sample_limit=5))
+class ExplainBackend(FakeBackend):
+    def __init__(self, fail_multi: bool = False) -> None:
+        super().__init__()
+        self.fail_multi = fail_multi
+
+    async def post(self, path: str, payload: dict) -> dict:
+        self.calls.append((path, payload))
+        if path == "/search-multi":
+            if self.fail_multi:
+                from fastapi import HTTPException
+
+                raise HTTPException(404, "Not found")
+            item = {
+                "id": "active-1",
+                "category": "agent",
+                "document": "active",
+                "metadata": {},
+                "score": 0.9,
+                "distance": 0.2,
+                "explanation": {
+                    "matched_via": "hybrid",
+                    "vector_score": 0.86,
+                    "text_score": 1.0,
+                    "recency_multiplier": 1.0,
+                    "hybrid_score": 0.9,
+                    "cross_encoder_score": None,
+                    "ranked_by": "hybrid",
+                },
+            }
+            response = {"results": [item]}
+            if payload.get("explain"):
+                response["explanation"] = {
+                    "reranker_applied": False,
+                    "lexical_timed_out": False,
+                    "budget_timed_out": True,
+                    "cache_hit": False,
+                    "latency_ms": 14.2,
+                }
+            return response
+
+        if path == "/search":
+            category = payload["category"]
+            item = {
+                "id": f"{category}-1",
+                "document": f"doc-{category}",
+                "metadata": {},
+                "score": 0.8 if category == "agent" else 0.7,
+                "distance": 0.2,
+                "explanation": {
+                    "matched_via": "vector",
+                    "vector_score": 0.86,
+                    "text_score": 0.0,
+                    "recency_multiplier": 1.0,
+                    "hybrid_score": 0.62,
+                    "cross_encoder_score": None,
+                    "ranked_by": "hybrid",
+                },
+            }
+            response = {"results": [item]}
+            if payload.get("explain"):
+                response["explanation"] = {
+                    "reranker_applied": category == "agent",
+                    "lexical_timed_out": category == "code",
+                    "budget_timed_out": False,
+                    "cache_hit": category == "agent",
+                    "latency_ms": 12.5 if category == "agent" else 24.8,
+                }
+            return response
+
+        return await super().post(path, payload)
+
+
+def test_recall_explain_single_and_multi_category(monkeypatch):
+    module = app(monkeypatch)
+    backend = ExplainBackend()
+    module.service.backend = backend
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        default_single = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent"]},
+        ).json()
+        assert "explanation" not in default_single
+        assert "explanation" not in default_single["results"][0]
+        assert not backend.calls[-1][1].get("explain")
+
+        explained_single = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent"], "explain": True},
+        ).json()
+        assert explained_single["explanation"]["reranker_applied"] is True
+        assert explained_single["explanation"]["latency_ms"] == 12.5
+        assert explained_single["results"][0]["explanation"]["matched_via"] == "vector"
+        assert backend.calls[-1][1]["explain"] is True
+
+        default_multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"]},
+        ).json()
+        assert "explanation" not in default_multi
+        assert "explanation" not in default_multi["results"][0]
+
+        explained_multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"], "explain": True},
+        ).json()
+        assert explained_multi["explanation"]["budget_timed_out"] is True
+        assert explained_multi["results"][0]["explanation"]["matched_via"] == "hybrid"
+
+
+def test_recall_fallback_aggregates_explanations(monkeypatch):
+    module = app(monkeypatch)
+    module.service.backend = ExplainBackend(fail_multi=True)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        explained = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"], "explain": True},
+        ).json()
+        assert explained["explanation"] == {
+            "reranker_applied": True,
+            "lexical_timed_out": True,
+            "budget_timed_out": False,
+            "cache_hit": False,
+            "latency_ms": 24.8,
+        }
+        assert len(explained["results"]) == 2
+        assert all("explanation" in item for item in explained["results"])
+
+        default = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"], "explain": False},
+        ).json()
+        assert "explanation" not in default
+        assert all("explanation" not in item for item in default["results"])
+
+
+def test_mcp_memory_recall_explain(monkeypatch):
+    module = app(monkeypatch)
+    module.service.backend = ExplainBackend()
+
+    with TestClient(module.app) as client:
+        headers = {
+            "Authorization": "Bearer gateway-test",
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+        res_explain = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_recall",
+                    "arguments": {"query": "auth", "categories": ["agent", "code"], "explain": True},
+                },
+            },
+        )
+        assert res_explain.status_code == 200
+        body = res_explain.json()
+        structured = body["result"]["structuredContent"]
+        assert structured["explanation"]["budget_timed_out"] is True
+        assert structured["results"][0]["explanation"]["matched_via"] == "hybrid"
+
+        res_default = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_recall",
+                    "arguments": {"query": "auth", "categories": ["agent", "code"]},
+                },
+            },
+        )
+        assert res_default.status_code == 200
+        default_structured = res_default.json()["result"]["structuredContent"]
+        assert "explanation" not in default_structured
+        assert "explanation" not in default_structured["results"][0]
+
+
+def test_supersede_delegates_to_single_backend_call(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        response = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "documents",
+                "previous_id": "12",
+                "content": "Updated fact",
+                "category": "agent",
+                "kind": "fact",
+                "source_agent": "tester",
+                "reason": "Corrected value",
+                "metadata": {"topic": "billing"},
+            },
+        )
+        assert response.status_code == 200
+        body = response.json()
+
+    assert len(module.service.backend.calls) == 1
+    path, payload = module.service.backend.calls[0]
+    assert path == "/supersede"
+    assert payload["previous_category"] == "documents"
+    assert payload["previous_id"] == "12"
+    assert payload["category"] == "agent"
+    assert payload["content"] == "Updated fact"
+    assert payload["metadata"]["lifecycle_status"] == "active"
+    assert payload["metadata"]["supersedes_id"] == "12"
+    assert payload["metadata"]["created_by"] == "tester"
+    assert payload["metadata"]["topic"] == "billing"
+    assert payload["previous_metadata"]["lifecycle_status"] == "archived"
+    assert payload["previous_metadata"]["archive_reason"] == "Corrected value"
+    assert payload["previous_metadata"]["modified_by"] == "tester"
+    assert "archived_at" in payload["previous_metadata"]
+
+    assert body["memory"]["id"] == 42
+    assert body["memory"]["category"] == "agent"
+    assert body["memory"]["document"] == "Updated fact"
+    assert body["previous"]["id"] == "12"
+    assert body["previous"]["category"] == "documents"
+    assert body["previous"]["status"] == "archived"
+    assert body["previous"]["success"] is True
+
+
+def test_backend_response_maps_404_and_502(monkeypatch):
+    module = app(monkeypatch)
+
+    not_found_json = httpx.Response(404, json={"detail": "Memory not found"})
+    with pytest.raises(HTTPException) as exc_info:
+        module.Backend._response(not_found_json)
+    assert exc_info.value.status_code == 404
+    assert exc_info.value.detail == "Memory not found"
+
+    not_found_text = httpx.Response(404, text="not found")
+    with pytest.raises(HTTPException) as exc_info:
+        module.Backend._response(not_found_text)
+    assert exc_info.value.status_code == 404
+    assert exc_info.value.detail == "Memory not found"
+
+    server_error = httpx.Response(500, json={"detail": "boom"})
+    with pytest.raises(HTTPException) as exc_info:
+        module.Backend._response(server_error)
+    assert exc_info.value.status_code == 502
+
+
+def test_supersede_and_update_propagate_404(monkeypatch):
+    module = app(monkeypatch)
+    module.service.backend = FakeBackend(missing_ids={"999"})
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        supersede_resp = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "agent",
+                "previous_id": "999",
+                "content": "Replacement",
+                "category": "agent",
+            },
+        )
+        assert supersede_resp.status_code == 404
+        assert supersede_resp.json()["detail"] == "Memory not found"
+
+        patch_resp = client.patch(
+            "/v1/memories/agent/999",
+            headers=headers,
+            json={"content": "Updated"},
+        )
+        assert patch_resp.status_code == 404
+
+        archive_resp = client.post(
+            "/v1/memories/agent/999/archive",
+            headers=headers,
+            json={"reason": "stale"},
+        )
+        assert archive_resp.status_code == 404
 
 
 class StarvationBackend:
@@ -346,8 +702,6 @@ class StarvationBackend:
     async def post(self, path: str, payload: dict) -> dict:
         self.calls.append((path, payload))
         if path == "/search-multi" and self.fail_multi:
-            from fastapi import HTTPException
-
             raise HTTPException(status_code=404, detail="Legacy backend")
 
         include_inactive = payload.get("include_inactive", True)
@@ -392,7 +746,7 @@ def test_recall_and_list_forward_include_inactive_and_avoid_starvation(monkeypat
             {
                 "query": "deployment",
                 "category": "agent",
-                "limit": 9,
+                "limit": 8,
                 "include_inactive": False,
                 "metadata": None,
                 "filters": None,
@@ -723,3 +1077,372 @@ def test_httpx_legacy_fallback_and_memory_id_validation(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         asyncio.run(module.memory_get("code", "invalid/id"))
     assert exc.value.status_code == 422
+
+
+def test_recall_rejects_invalid_filters_and_disallowed_keys(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # Unknown operator -> 422
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "filters": [{"key": "tag", "op": "eq", "value": "prod"}]},
+        )
+        assert resp.status_code == 422
+
+        # Malformed filter object (missing value) -> 422
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "filters": [{"key": "tag", "op": "="}]},
+        )
+        assert resp.status_code == 422
+
+        # Disallowed core/internal keys in filters -> 422
+        for bad_key in ("id", "document", "embedding", "embedding_status", ""):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "x", "filters": [{"key": bad_key, "op": "=", "value": "foo"}]},
+            )
+            assert resp.status_code == 422
+
+        # Disallowed keys in metadata -> 422
+        for bad_key in ("id", "document", "embedding", "embedding_status"):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "x", "metadata": {bad_key: "foo"}},
+            )
+            assert resp.status_code == 422
+
+        # Empty `in` value set -> 422
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "filters": [{"key": "tag", "op": "in", "value": []}]},
+        )
+        assert resp.status_code == 422
+
+        # Valid filters including lifecycle_status != and CSV/list `in` succeed and serialize cleanly
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "x",
+                "categories": ["agent"],
+                "filters": [
+                    {"key": "lifecycle_status", "op": "!=", "value": "archived"},
+                    {"key": "tag", "op": "in", "value": "prod,staging"},
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search"
+        assert payload["filters"] == [
+            {"key": "lifecycle_status", "op": "!=", "value": "archived"},
+            {"key": "tag", "op": "in", "value": ["prod", "staging"]},
+        ]
+
+def test_recall_preserves_backend_4xx_instead_of_swallowing(monkeypatch):
+    import httpx
+    from fastapi import HTTPException
+
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    # Verify Backend._response forwards 4xx status and detail (and keeps 5xx as 502)
+    req = httpx.Request("POST", "http://backend/search")
+    resp_422 = httpx.Response(422, json={"detail": "Invalid metadata filter key"}, request=req)
+    try:
+        module.Backend._response(resp_422)
+        assert False, "Expected HTTPException for 422"
+    except HTTPException as exc:
+        assert exc.status_code == 422
+        assert exc.detail == "Invalid metadata filter key"
+
+    resp_500 = httpx.Response(500, json={"detail": "boom"}, request=req)
+    try:
+        module.Backend._response(resp_500)
+        assert False, "Expected HTTPException for 500"
+    except HTTPException as exc:
+        assert exc.status_code == 502
+
+    # Verify MemoryService.recall does not swallow backend 4xx into empty 200 (single & multi)
+    class ValidationErrorBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            raise HTTPException(status_code=422, detail="Backend rejected filter")
+
+    module.service.backend = ValidationErrorBackend()
+    with TestClient(module.app) as client:
+        single = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "categories": ["agent"]},
+        )
+        assert single.status_code == 422
+        assert single.json()["detail"] == "Backend rejected filter"
+
+        multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "categories": ["agent", "emails"]},
+        )
+        assert multi.status_code == 422
+        assert multi.json()["detail"] == "Backend rejected filter"
+
+
+def test_recall_bounds_candidate_limit(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # include_inactive=False, limit=5 -> 5 + max(5, 2) = 10
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 5, "include_inactive": False},
+        )
+        assert resp.status_code == 200
+        assert [row["id"] for row in resp.json()["results"]] == ["active-1"]
+
+        # include_inactive=True, limit=5 -> 5
+        resp_inactive = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 5, "include_inactive": True},
+        )
+        assert resp_inactive.status_code == 200
+        assert {row["id"] for row in resp_inactive.json()["results"]} == {"active-1", "hidden-1"}
+
+        # include_inactive=False, limit=50 -> min(100, 50 + max(5, 25)) = 75
+        resp_50 = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 50, "include_inactive": False},
+        )
+        assert resp_50.status_code == 200
+
+        # include_inactive=True, limit=50 -> 50
+        resp_50_inactive = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 50, "include_inactive": True},
+        )
+        assert resp_50_inactive.status_code == 200
+
+    search_multi_calls = [payload for path, payload in module.service.backend.calls if path == "/search-multi"]
+    assert [payload["limit"] for payload in search_multi_calls] == [10, 5, 75, 50]
+
+
+@pytest.mark.parametrize(
+    "valid_id",
+    ["42", "recent-1", "mem_123", "A", "a" * 128],
+)
+def test_validate_memory_id_accepts_valid_ids(monkeypatch, valid_id):
+    module = app(monkeypatch)
+    assert module.validate_memory_id(valid_id) == valid_id
+    assert module.require_memory_id(valid_id) == valid_id
+
+@pytest.mark.parametrize(
+    "invalid_id",
+    [
+        "",
+        ".",
+        "..",
+        "../emails/42",
+        "../../health",
+        "42?limit=1",
+        "42#frag",
+        "42%2f43",
+        "%2f",
+        "a\\b",
+        "42 bad",
+        "42\n",
+        "a" * 129,
+    ],
+)
+def test_validate_memory_id_rejects_malformed_ids(monkeypatch, invalid_id):
+    module = app(monkeypatch)
+    with pytest.raises(ValueError):
+        module.validate_memory_id(invalid_id)
+    with pytest.raises(HTTPException) as exc_info:
+        module.require_memory_id(invalid_id)
+    assert exc_info.value.status_code == 422
+
+def test_rest_get_memory_rejects_traversal_and_allows_valid_ids(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        for encoded_id in [
+            "42%3Flimit=1",
+            "42%23frag",
+            "42%25",
+            "42%20bad",
+            "..%5Cemails%5C42",
+        ]:
+            resp = client.get(f"/v1/memories/agent/{encoded_id}", headers=headers)
+            assert resp.status_code == 422, f"Expected 422 for {encoded_id}, got {resp.status_code}"
+
+        for encoded_slash_id in [
+            "..%2Femails%2F42",
+            "..%2F..%2Fhealth",
+            "%252f",
+            "%2e%2e",
+            "%2e",
+        ]:
+            resp = client.get(f"/v1/memories/agent/{encoded_slash_id}", headers=headers)
+            assert resp.status_code in (404, 422), (
+                f"Expected 404 or 422 for {encoded_slash_id}, got {resp.status_code}"
+            )
+
+        assert module.service.backend.calls == []
+
+        numeric = client.get("/v1/memories/agent/42", headers=headers)
+        assert numeric.status_code == 200
+        assert numeric.json()["id"] == "42"
+        assert numeric.json()["document"] == "numeric memory details"
+
+        slug = client.get("/v1/memories/agent/recent-1", headers=headers)
+        assert slug.status_code == 200
+        assert slug.json()["id"] == "recent-1"
+        assert slug.json()["document"] == "recent details"
+
+        assert [path for path, _ in module.service.backend.calls] == [
+            "/memories/agent/42",
+            "/memories/agent/recent-1",
+        ]
+
+def test_mcp_memory_get_rejects_traversal_and_allows_valid_ids(monkeypatch):
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent")
+    module = app(monkeypatch)
+    headers = {
+        "Authorization": "Bearer gateway-test",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    with TestClient(module.app) as client:
+        for idx, bad_id in enumerate(
+            [
+                "../emails/42",
+                "../../health",
+                "42?limit=1",
+                "42#frag",
+                ".",
+                "..",
+                "%2f",
+                "",
+            ],
+            start=10,
+        ):
+            resp = client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": idx,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "memory_get",
+                        "arguments": {"category": "agent", "memory_id": bad_id},
+                    },
+                },
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["result"]["isError"] is True
+            assert "422" in body["result"]["content"][0]["text"]
+
+        assert module.service.backend.calls == []
+
+        for idx, (valid_id, expected_doc) in enumerate(
+            [("42", "numeric memory details"), ("recent-1", "recent details")],
+            start=50,
+        ):
+            resp = client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": idx,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "memory_get",
+                        "arguments": {"category": "agent", "memory_id": valid_id},
+                    },
+                },
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["result"].get("isError") is not True
+            assert expected_doc in body["result"]["content"][0]["text"]
+
+        assert [path for path, _ in module.service.backend.calls] == [
+            "/memories/agent/42",
+            "/memories/agent/recent-1",
+        ]
+
+def test_other_endpoints_reject_invalid_memory_id(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    admin_headers = {"Authorization": "Bearer admin-test"}
+
+    with TestClient(module.app) as client:
+        assert (
+            client.patch(
+                "/v1/memories/agent/42%3Flimit=1",
+                headers=headers,
+                json={"content": "updated"},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/v1/memories/agent/42%3Flimit=1/archive",
+                headers=headers,
+                json={"reason": "stale"},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/v1/memories/agent/42%23frag/forget",
+                headers=headers,
+                json={"reason": "wrong"},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/v1/memories/supersede",
+                headers=headers,
+                json={
+                    "previous_category": "agent",
+                    "previous_id": "../emails/42",
+                    "content": "new",
+                },
+            ).status_code
+            == 422
+        )
+        assert (
+            client.delete(
+                "/v1/memories/agent/42%23frag",
+                headers=admin_headers,
+            ).status_code
+            == 422
+        )
+
+    assert module.service.backend.calls == []
+
+def test_service_get_memory_validates_directly(monkeypatch):
+    module = app(monkeypatch)
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(module.service.get_memory("agent", "../emails/42"))
+    assert exc_info.value.status_code == 422
+    assert module.service.backend.calls == []

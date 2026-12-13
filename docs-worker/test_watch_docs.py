@@ -58,6 +58,14 @@ class _FakeResponse:
 
 
 class DocsWorkerTests(unittest.TestCase):
+    def test_missing_required_mount_defers_scan_before_state_changes(self):
+        with patch.dict(os.environ, {"DOCS_REQUIRED_MOUNTS": "/data/ingest/remote"}), \
+             patch.object(worker.os.path, "ismount", return_value=False), \
+             patch.object(worker, "load_state") as load, patch.object(worker, "save_status") as save:
+            worker.scan_directory({})
+        load.assert_not_called()
+        self.assertEqual(save.call_args.args[0]["status"], "waiting")
+
     def test_crash_after_three_writes_persists_all_three_memory_ids(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             docs_dir = Path(tmpdir) / "ingest"

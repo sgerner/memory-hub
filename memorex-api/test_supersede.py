@@ -1,0 +1,447 @@
+from contextlib import contextmanager
+import copy
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault("POSTGRES_PASSWORD", "test")
+os.environ.setdefault("AGENTMEMORY_TOKEN", "test")
+os.environ["RERANKER_ENABLED"] = "false"
+os.environ["REDIS_URL"] = ""
+
+spec = importlib.util.spec_from_file_location("api_supersede_under_test", Path(__file__).with_name("main.py"))
+api = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = api
+spec.loader.exec_module(api)
+
+
+class FakeTransactionalDB:
+    """In-memory transactional store emulating get_db_connection() commit/rollback."""
+
+    def __init__(self, tables: dict[str, dict[int, dict]], fail_on: str | None = None):
+        self.committed_tables = copy.deepcopy(tables)
+        self.next_id = 100
+        self.fail_on = fail_on
+        self.connections: list["FakeConnection"] = []
+        self.ensured_tables: list[tuple[str, dict]] = []
+
+    @contextmanager
+    def connection(self):
+        conn = FakeConnection(self)
+        self.connections.append(conn)
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    def ensure_table(self, conn, category: str, metadata: dict):
+        table_name = api.table_for(category)
+        self.ensured_tables.append((category, dict(metadata)))
+        conn.working_tables.setdefault(table_name, {})
+        conn.commit()
+
+
+class FakeConnection:
+    def __init__(self, db: FakeTransactionalDB):
+        self.db = db
+        self.working_tables = copy.deepcopy(db.committed_tables)
+        self.working_next_id = db.next_id
+        self.statements: list[tuple[str, list]] = []
+        self.commit_count = 0
+        self.rollback_count = 0
+
+    def cursor(self):
+        return FakeCursor(self)
+
+    def commit(self):
+        self.commit_count += 1
+        self.db.committed_tables = copy.deepcopy(self.working_tables)
+        self.db.next_id = self.working_next_id
+
+    def rollback(self):
+        self.rollback_count += 1
+        self.working_tables = copy.deepcopy(self.db.committed_tables)
+        self.working_next_id = self.db.next_id
+
+
+class FakeCursor:
+    def __init__(self, conn: FakeConnection):
+        self.conn = conn
+        self.rowcount = 0
+        self._result = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, sql: str, params=None):
+        normalized = " ".join(sql.split())
+        values = list(params) if params is not None else []
+        self.conn.statements.append((normalized, values))
+        self.rowcount = 0
+        self._result = None
+
+        if normalized.startswith("SELECT to_regclass"):
+            table_name = values[0]
+            exists = table_name if table_name in self.conn.working_tables else None
+            self._result = {"to_regclass": exists}
+            return
+
+        if normalized.startswith("UPDATE "):
+            if self.conn.db.fail_on == "UPDATE":
+                raise RuntimeError("Simulated UPDATE failure")
+            table_name = normalized.split()[1]
+            set_part = normalized.split(" SET ", 1)[1].split(" WHERE ", 1)[0]
+            columns = [clause.split(" = ")[0].strip() for clause in set_part.split(",")]
+            row_id = values[-1]
+            table = self.conn.working_tables.get(table_name, {})
+            if row_id in table:
+                for col, val in zip(columns, values[:-1]):
+                    table[row_id][col] = val
+                self.rowcount = 1
+            else:
+                self.rowcount = 0
+            return
+
+        if normalized.startswith("INSERT INTO "):
+            if self.conn.db.fail_on == "INSERT":
+                raise RuntimeError("Simulated INSERT failure")
+            table_name = normalized.split()[2]
+            col_str = normalized.split("(", 1)[1].split(")", 1)[0]
+            columns = [c.strip() for c in col_str.split(",")]
+            row = dict(zip(columns, values))
+            new_id = self.conn.working_next_id
+            self.conn.working_next_id += 1
+            row["id"] = new_id
+            self.conn.working_tables.setdefault(table_name, {})[new_id] = row
+            self.rowcount = 1
+            self._result = {"id": new_id}
+            return
+
+        raise AssertionError(f"Unexpected SQL: {normalized}")
+
+    def fetchone(self):
+        return self._result
+
+
+class UpdateRowCountTests(unittest.TestCase):
+    def test_update_returns_404_when_table_missing(self):
+        db = FakeTransactionalDB(tables={})
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.update(
+                    api.MemoryUpdate(
+                        id="1",
+                        category="agent",
+                        metadata={"lifecycle_status": "archived"},
+                    ),
+                    token="test",
+                )
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(db.ensured_tables, [])
+        self.assertEqual(db.committed_tables, {})
+        invalidate.assert_not_called()
+
+    def test_update_returns_404_when_zero_rows_matched(self):
+        db = FakeTransactionalDB(
+            tables={"memory_agent": {1: {"id": 1, "document": "existing", "lifecycle_status": "active"}}}
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.update(
+                    api.MemoryUpdate(
+                        id="999",
+                        category="agent",
+                        metadata={"lifecycle_status": "archived"},
+                    ),
+                    token="test",
+                )
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(db.committed_tables["memory_agent"][1]["lifecycle_status"], "active")
+        self.assertEqual(db.connections[0].rollback_count, 1)
+        invalidate.assert_not_called()
+
+    def test_update_returns_404_on_non_numeric_id(self):
+        db = FakeTransactionalDB(
+            tables={"memory_agent": {1: {"id": 1, "document": "existing", "lifecycle_status": "active"}}}
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.update(
+                    api.MemoryUpdate(
+                        id="not-a-number",
+                        category="agent",
+                        metadata={"lifecycle_status": "archived"},
+                    ),
+                    token="test",
+                )
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(len(db.connections), 0)
+        invalidate.assert_not_called()
+
+    def test_update_succeeds_when_row_matched(self):
+        db = FakeTransactionalDB(
+            tables={"memory_agent": {1: {"id": 1, "document": "existing", "lifecycle_status": "active"}}}
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.update(
+                api.MemoryUpdate(
+                    id="1",
+                    category="agent",
+                    metadata={"lifecycle_status": "archived"},
+                ),
+                token="test",
+            )
+        self.assertEqual(result, {"success": True, "embedding_queued": False})
+        self.assertEqual(db.committed_tables["memory_agent"][1]["lifecycle_status"], "archived")
+        invalidate.assert_called_once()
+
+
+class SupersedeTests(unittest.TestCase):
+    def test_supersede_atomic_commit_same_category(self):
+        db = FakeTransactionalDB(
+            tables={"memory_agent": {7: {"id": 7, "document": "old fact", "lifecycle_status": "active"}}}
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.supersede(
+                api.MemorySupersede(
+                    previous_category="agent",
+                    previous_id="7",
+                    content="new corrected fact",
+                    category="agent",
+                    metadata={"lifecycle_status": "active", "supersedes_id": "7"},
+                    previous_metadata={
+                        "lifecycle_status": "archived",
+                        "archive_reason": "outdated",
+                        "modified_by": "tester",
+                    },
+                ),
+                token="test",
+            )
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["memory"]["id"], 100)
+        self.assertEqual(result["memory"]["category"], "agent")
+        self.assertEqual(result["memory"]["document"], "new corrected fact")
+        self.assertEqual(result["previous"]["id"], "7")
+        self.assertEqual(result["previous"]["category"], "agent")
+        self.assertEqual(result["previous"]["status"], "archived")
+        self.assertTrue(result["previous"]["success"])
+
+        # Committed state has old row archived and new row active.
+        self.assertEqual(db.committed_tables["memory_agent"][7]["lifecycle_status"], "archived")
+        self.assertEqual(db.committed_tables["memory_agent"][7]["archive_reason"], "outdated")
+        self.assertEqual(db.committed_tables["memory_agent"][100]["document"], "new corrected fact")
+        self.assertEqual(db.committed_tables["memory_agent"][100]["supersedes_id"], "7")
+        self.assertEqual(db.committed_tables["memory_agent"][7]["superseded_by_id"], "100")
+
+        # Write transaction ran UPDATE and INSERT in one connection after DDL prep.
+        self.assertEqual(len(db.connections), 2)
+        write_conn = db.connections[1]
+        sql_ops = [stmt.split()[0] for stmt, _ in write_conn.statements]
+        self.assertEqual(sql_ops, ["SELECT", "UPDATE", "INSERT", "UPDATE"])
+        self.assertEqual(write_conn.rollback_count, 0)
+        invalidate.assert_called_once()
+
+    def test_supersede_cross_category_ensures_target_and_commits(self):
+        db = FakeTransactionalDB(
+            tables={"memory_documents": {5: {"id": 5, "document": "old doc", "lifecycle_status": "active"}}}
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.supersede(
+                api.MemorySupersede(
+                    previous_category="documents",
+                    previous_id="5",
+                    content="agent summary",
+                    category="agent",
+                    metadata={"lifecycle_status": "active", "supersedes_id": "5"},
+                    previous_metadata={"lifecycle_status": "archived"},
+                ),
+                token="test",
+            )
+
+        self.assertTrue(result["success"])
+        self.assertEqual([cat for cat, _ in db.ensured_tables], ["documents", "agent"])
+        self.assertEqual(db.committed_tables["memory_documents"][5]["lifecycle_status"], "archived")
+        self.assertEqual(db.committed_tables["memory_agent"][100]["document"], "agent summary")
+        invalidate.assert_called_once()
+
+    def test_supersede_cross_category_missing_previous_table_returns_404_without_creating_tables(self):
+        db = FakeTransactionalDB(tables={})
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.supersede(
+                    api.MemorySupersede(
+                        previous_category="documents",
+                        previous_id="5",
+                        content="agent summary",
+                        category="agent",
+                        metadata={"lifecycle_status": "active"},
+                        previous_metadata={"lifecycle_status": "archived"},
+                    ),
+                    token="test",
+                )
+
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(db.ensured_tables, [])
+        self.assertEqual(db.committed_tables, {})
+        invalidate.assert_not_called()
+
+    def test_supersede_missing_target_row_returns_404_and_skips_insert(self):
+        db = FakeTransactionalDB(
+            tables={"memory_agent": {1: {"id": 1, "document": "existing", "lifecycle_status": "active"}}}
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.supersede(
+                    api.MemorySupersede(
+                        previous_category="agent",
+                        previous_id="999",
+                        content="replacement",
+                        category="agent",
+                        metadata={"lifecycle_status": "active"},
+                        previous_metadata={"lifecycle_status": "archived"},
+                    ),
+                    token="test",
+                )
+
+        self.assertEqual(ctx.exception.status_code, 404)
+        write_conn = db.connections[1]
+        sql_ops = [stmt.split()[0] for stmt, _ in write_conn.statements]
+        self.assertEqual(sql_ops, ["SELECT", "UPDATE"])
+        self.assertEqual(write_conn.commit_count, 0)
+        self.assertEqual(write_conn.rollback_count, 1)
+        self.assertEqual(set(db.committed_tables["memory_agent"].keys()), {1})
+        invalidate.assert_not_called()
+
+    def test_supersede_rolls_back_update_when_insert_fails(self):
+        db = FakeTransactionalDB(
+            tables={"memory_agent": {7: {"id": 7, "document": "old fact", "lifecycle_status": "active"}}},
+            fail_on="INSERT",
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.supersede(
+                    api.MemorySupersede(
+                        previous_category="agent",
+                        previous_id="7",
+                        content="new fact",
+                        category="agent",
+                        metadata={"lifecycle_status": "active"},
+                        previous_metadata={"lifecycle_status": "archived"},
+                    ),
+                    token="test",
+                )
+
+        self.assertEqual(ctx.exception.status_code, 500)
+        write_conn = db.connections[1]
+        self.assertEqual(write_conn.commit_count, 0)
+        self.assertEqual(write_conn.rollback_count, 1)
+        # Old row must remain active and no new row committed.
+        self.assertEqual(db.committed_tables["memory_agent"][7]["lifecycle_status"], "active")
+        self.assertEqual(set(db.committed_tables["memory_agent"].keys()), {7})
+        invalidate.assert_not_called()
+
+    def test_supersede_rolls_back_when_update_fails(self):
+        db = FakeTransactionalDB(
+            tables={"memory_agent": {7: {"id": 7, "document": "old fact", "lifecycle_status": "active"}}},
+            fail_on="UPDATE",
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.supersede(
+                    api.MemorySupersede(
+                        previous_category="agent",
+                        previous_id="7",
+                        content="new fact",
+                        category="agent",
+                        metadata={"lifecycle_status": "active"},
+                        previous_metadata={"lifecycle_status": "archived"},
+                    ),
+                    token="test",
+                )
+
+        self.assertEqual(ctx.exception.status_code, 500)
+        write_conn = db.connections[1]
+        sql_ops = [stmt.split()[0] for stmt, _ in write_conn.statements]
+        self.assertEqual(sql_ops, ["SELECT", "UPDATE"])
+        self.assertEqual(write_conn.commit_count, 0)
+        self.assertEqual(write_conn.rollback_count, 1)
+        self.assertEqual(db.committed_tables["memory_agent"][7]["lifecycle_status"], "active")
+        invalidate.assert_not_called()
+
+    def test_supersede_non_numeric_previous_id_returns_404_without_writes(self):
+        db = FakeTransactionalDB(
+            tables={"memory_agent": {7: {"id": 7, "document": "old fact", "lifecycle_status": "active"}}}
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.supersede(
+                    api.MemorySupersede(
+                        previous_category="agent",
+                        previous_id="abc",
+                        content="new fact",
+                        category="agent",
+                    ),
+                    token="test",
+                )
+
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(len(db.connections), 0)
+        self.assertEqual(db.committed_tables["memory_agent"][7]["lifecycle_status"], "active")
+        invalidate.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
