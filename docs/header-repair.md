@@ -57,3 +57,18 @@ folder, UID, sender, subject, internal date and the entire stored document
 must match exactly. It adopts the verified identifiers in place without
 replacing the body or requesting an embedding. Differing bodies remain
 separate for review. Incoming replays take a transaction-scoped identity lock.
+
+For duplicates created by older clients, run scripts/legacy-copies.sql through
+psql for a count-only transaction. Set the psql variable apply=1 to archive
+one-to-one identical legacy copies, retaining the copy with both identifiers.
+No source body or provider message is removed. The hub_legacy_copies table
+tracks original and retained IDs and the prior lifecycle. Run
+`python3 scripts/retire-copies.py` on the personal host to drain these changes.
+Sources with user evidence use normal event delivery. To reverse a specific
+archive, restore its previous lifecycle only after checking its current state.
+
+```sql
+UPDATE memory_emails e SET lifecycle_status=c.previous
+FROM hub_legacy_copies c
+WHERE e.id=c.original AND e.id=:original_id AND e.lifecycle_status='archived';
+```
