@@ -30,6 +30,6 @@ For a client that cannot run local stdio commands, use its supported remote Stre
 
 ## Authentik and OAuth
 
-The existing Authentik forward-auth setup protects the operator dashboard. The MCP gateway still requires its own bearer token. A browser login cookie or a client-supplied identity header is not an MCP credential, and `hub-connect.py` does not exchange OAuth tokens.
+The existing Authentik forward-auth setup protects the operator dashboard. The MCP gateway still requires its own bearer token. A browser login cookie or a client-supplied identity header is not an MCP credential, and `hub-connect.py` does not exchange OAuth tokens. See [the optional OAuth bridge](oauth-bridge.md) for remote clients.
 
 The repository does not currently configure an OAuth-protected MCP resource endpoint or map verified Authentik identities to separate actor grants. A generic forward-auth proxy in front of `/mcp` cannot safely provide that mapping by itself. Keep using a distinct limited bearer grant for each local agent. For hosted clients, add an MCP-compatible OAuth gateway only when it can validate Authentik-issued tokens, publish the protected-resource metadata the client expects, and map each verified identity to its own allowlisted grant. Until that exists, use a private reviewed handoff for hosted clients instead of sharing one proxy credential.

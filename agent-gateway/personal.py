@@ -21,6 +21,7 @@ import atlas
 import radar
 import focus
 import insights
+import oauth_bridge
 import work_items
 import workspace_files
 
@@ -50,6 +51,9 @@ def identity(request):
     try:
         config = json.loads(POLICY.read_text())
         matches = [(k, v) for k, v in config.items() if v["sha256"] == digest]
+        mapped = getattr(request.state, "oauth_actor", None)
+        if not matches and mapped and mapped in config:
+            matches = [(mapped, config[mapped])]
         if len(matches) == 1:
             name, grant = matches[0]
             if (re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name)
@@ -255,10 +259,25 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 
 @app.middleware("http")
 async def protect(request: Request, call_next):
+    metadata = oauth_bridge.metadata()
+    if request.method == "GET" and request.url.path in (
+        "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"
+    ):
+        return JSONResponse(metadata or {}, status_code=200 if metadata else 404)
+    auth = request.headers.get("authorization", "")
+    if metadata and auth.startswith("Bearer ") and auth.count(".") == 2:
+        request.state.oauth_actor = await asyncio.to_thread(oauth_bridge.actor, auth[7:])
     try:
         identity(request)
     except HTTPException as exc:
-        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+        headers = {}
+        if exc.status_code == 401 and metadata:
+            from urllib.parse import urlsplit
+            resource = urlsplit(metadata["resource"])
+            if resource.scheme == "https" and resource.netloc:
+                origin = "https://" + resource.netloc
+                headers["WWW-Authenticate"] = f'Bearer resource_metadata="{origin}/.well-known/oauth-protected-resource"'
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=headers)
     if request.method == "POST":
         length = request.headers.get("content-length", "")
         if not length.isdigit() or int(length) > 512 * 1024:
