@@ -1434,3 +1434,13 @@ class _TrackingPool:
 
     def putconn(self, conn):
         self.active -= 1
+
+
+def test_parallel_search_settings_end_with_the_transaction():
+    with patch.object(main, "get_db_connection") as db, patch.object(main, "search_category", return_value=[]):
+        cursor = db.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+        main.search_category_parallel("agent", "query", "[0]", 3, None, ef_search=42)
+        assert cursor.execute.call_args_list == [
+            mock.call(f"SET LOCAL statement_timeout = {main.SEARCH_TOTAL_BUDGET_MS}"),
+            mock.call("SET LOCAL hnsw.ef_search = 42"),
+        ]
