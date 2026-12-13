@@ -12,10 +12,10 @@ import secrets
 
 install = runpy.run_path(str(Path(__file__).with_name("hub-grant.py")))["install"]
 
-READ = """focus.context focus.rate focus.metrics focus.preferences
+READ = """chronicle.asof chronicle.history focus.context focus.rate focus.metrics focus.preferences
 atlas.sources atlas.people atlas.projects atlas.timeline atlas.facts atlas.opportunities
 radar.digest radar.inbox radar.subscriptions radar.subscribe radar.unsubscribe"""
-PROPOSE = "changes.read changes.list changes.propose atlas.record"
+PROPOSE = "chronicle.assert changes.read changes.list changes.propose atlas.record"
 REVIEW = "changes.pending changes.history changes.review radar.review work.create"
 PUMP = "atlas.merge atlas.ingest atlas.forget radar.scan radar.forget radar.research"
 
