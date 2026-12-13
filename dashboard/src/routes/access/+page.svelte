@@ -337,13 +337,24 @@ Available tools:
 		border-radius: 0;
 	}
 	:global(.group:hover) .access-copy-btn,
-	.access-code-block:hover .access-copy-btn {
+	:global(.group:focus-within) .access-copy-btn,
+	.access-code-block:hover .access-copy-btn,
+	.access-code-block:focus-within .access-copy-btn,
+	.access-copy-btn:focus,
+	.access-copy-btn:focus-visible {
 		opacity: 1;
 	}
 	.access-copy-btn:hover {
 		background: rgba(255,255,255,0.09);
 		border-color: rgba(255,255,255,0.16);
 		color: var(--color-surface-100);
+	}
+	.access-copy-btn:focus-visible {
+		background: rgba(255,255,255,0.12);
+		border-color: rgba(255,255,255,0.2);
+		color: var(--color-primary-300);
+		outline: 2px solid var(--color-primary-300);
+		outline-offset: 2px;
 	}
 
 	/* running pill (not defined globally, add here) */
