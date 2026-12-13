@@ -986,6 +986,54 @@ def test_rank_partial_and_outage(monkeypatch):
             assert recall(categories).status_code == 503
 
 
+def test_recall_forwards_backend_partial_with_empty_failure_lists(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    rows = [
+        {"id": "1", "category": "agent", "document": "agent hit", "metadata": {}, "score": 0.8},
+        {"id": "2", "category": "code", "document": "code vector hit", "metadata": {}, "score": 0.7},
+    ]
+    backend_response = {
+        "results": rows,
+        "partial": True,
+        "failed_categories": [],
+        "timed_out_categories": [],
+    }
+
+    class PartialBackend(FakeBackend):
+        async def post(self, path, payload):
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                return dict(backend_response)
+            return await super().post(path, payload)
+
+    module.service.backend = PartialBackend()
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"]},
+        )
+        assert recalled.status_code == 200
+        body = recalled.json()
+        assert body["partial"] is True
+        assert body["searched_categories"] == ["agent", "code"]
+        assert body["failed_categories"] == []
+        assert body["timed_out_categories"] == []
+        assert [row["id"] for row in body["results"]] == ["1", "2"]
+
+        backend_response["partial"] = False
+        healthy = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"]},
+        )
+        assert healthy.status_code == 200
+        healthy_body = healthy.json()
+        assert "partial" not in healthy_body
+        assert healthy_body["searched_categories"] == ["agent", "code"]
+
+
 def test_profiles_project_and_compact_budget(monkeypatch):
     module = app(monkeypatch)
     headers = {"Authorization": "Bearer gateway-test"}
@@ -1055,6 +1103,52 @@ def test_compact_dedup_uses_visible_summary_and_project(monkeypatch):
         for compact, expected in ((True, [0, 1, 3]), (False, [0, 1, 2, 3])):
             result = client.post("/v1/recall", json={"query": "x", "compact": compact, "categories": ["agent"]})
             assert [row["id"] for row in result.json()["results"]] == expected
+
+
+def test_compact_dedup_uses_full_normalized_summary_before_truncation(monkeypatch):
+    module = app(monkeypatch)
+    shared_prefix = "shared-prefix-" + ("x" * 260)
+    shared_long_title = "T" * 95
+
+    class LongSummaries(FakeBackend):
+        async def post(self, path, payload):
+            return {"results": [
+                # Distinct memories sharing >260-char prefix
+                {"id": 101, "category": "agent", "metadata": {"project": "alpha"}, "document": f"{shared_prefix} ending one"},
+                {"id": 102, "category": "agent", "metadata": {"project": "alpha"}, "document": f"{shared_prefix} ending two"},
+                # Exact duplicate of 101 with different whitespace (>260 chars) -> should collapse
+                {"id": 103, "category": "agent", "metadata": {"project": "alpha"}, "document": f"  {shared_prefix}\n\tending   one  "},
+                # Distinct memories sharing >90-char title prefix with identical body -> both kept
+                {"id": 104, "category": "agent", "metadata": {"repo": "org/beta", "title": f"{shared_long_title} part A"}, "document": "same body"},
+                {"id": 105, "category": "agent", "metadata": {"repo": "org/beta", "title": f"{shared_long_title} part B"}, "document": "same body"},
+                # Duplicate of 104 with whitespace difference in title -> should collapse
+                {"id": 106, "category": "agent", "metadata": {"repo": "org/beta", "title": f" {shared_long_title}  part   A "}, "document": "same body"},
+                # Empty / whitespace-only agent summaries -> should not deduplicate
+                {"id": 107, "category": "agent", "metadata": {"project": "alpha"}, "document": "   "},
+                {"id": 108, "category": "agent", "metadata": {"project": "alpha"}, "document": ""},
+                # Non-agent category with identical long summaries -> should not deduplicate
+                {"id": 109, "category": "code", "metadata": {"project": "alpha"}, "document": f"{shared_prefix} same"},
+                {"id": 110, "category": "code", "metadata": {"project": "alpha"}, "document": f"{shared_prefix} same"},
+            ]}
+
+    module.service.backend = LongSummaries()
+    with TestClient(module.app, headers={"Authorization": "Bearer gateway-test"}) as client:
+        resp = client.post(
+            "/v1/recall",
+            json={"query": "x", "compact": True, "categories": ["agent", "code"], "limit": 20},
+        )
+        assert resp.status_code == 200
+        results = resp.json()["results"]
+        assert [row["id"] for row in results] == [101, 102, 104, 105, 107, 108, 109, 110]
+        # Compact display payload still truncates summary to 260 chars and title to 90 chars
+        by_id = {row["id"]: row for row in results}
+        assert len(by_id[101]["summary"]) == 260
+        assert by_id[101]["summary"].endswith("…")
+        assert by_id[101]["summary"] == by_id[102]["summary"]
+        assert by_id[104]["summary"] == f"{'T' * 90}: same body"
+        assert by_id[104]["summary"] == by_id[105]["summary"]
+        assert by_id[107]["summary"] == ""
+        assert by_id[108]["summary"] == ""
 
 
 def test_httpx_legacy_fallback_and_memory_id_validation(monkeypatch):
@@ -1526,3 +1620,588 @@ def test_mail_proxy_is_opt_in_and_rejects_memory_tokens(monkeypatch):
         monkeypatch.setattr(httpx.AsyncClient, "post", post)
         result = client.post("/v1/mail/list", json={}, headers=headers)
         assert result.status_code == 403 and result.headers["cache-control"] == "private, no-store"
+
+
+def test_patch_marks_needs_enrichment_only_when_content_changes(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        resp_content = client.patch(
+            "/v1/memories/agent/42",
+            headers=headers,
+            json={"content": "Updated fact after correction", "source_agent": "tester"},
+        )
+        assert resp_content.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/update"
+        assert payload["content"] == "Updated fact after correction"
+        assert payload["metadata"]["needs_enrichment"] is True
+
+        resp_override = client.patch(
+            "/v1/memories/agent/42",
+            headers=headers,
+            json={
+                "content": "Another update",
+                "metadata": {"needs_enrichment": False},
+                "source_agent": "tester",
+            },
+        )
+        assert resp_override.status_code == 200
+        _, override_payload = module.service.backend.calls[-1]
+        assert override_payload["metadata"]["needs_enrichment"] is True
+
+        resp_meta_only = client.patch(
+            "/v1/memories/agent/42",
+            headers=headers,
+            json={"metadata": {"project": "demo"}, "source_agent": "tester"},
+        )
+        assert resp_meta_only.status_code == 200
+        _, meta_payload = module.service.backend.calls[-1]
+        assert "content" not in meta_payload
+        assert "needs_enrichment" not in meta_payload["metadata"]
+
+
+def test_compact_hit_skips_stale_enrichment_when_pending(monkeypatch):
+    module = app(monkeypatch)
+
+    for truthy in (True, "true", "TRUE", "1", "yes", " Yes "):
+        row = {
+            "category": "agent",
+            "id": "42",
+            "document": "Updated document text",
+            "metadata": {
+                "needs_enrichment": truthy,
+                "enrichment_title": "Stale Title",
+                "enrichment_summary": "Stale pre-patch summary",
+            },
+        }
+        hit = module.compact_hit(row)
+        assert hit["summary"] == "Updated document text"
+        assert "Stale" not in hit["summary"]
+
+    row_with_meta_title_summary = {
+        "category": "agent",
+        "id": "43",
+        "document": "Raw body",
+        "metadata": {
+            "needs_enrichment": "true",
+            "title": "Explicit Title",
+            "summary": "Explicit Summary",
+            "enrichment_title": "Stale Title",
+            "enrichment_summary": "Stale Summary",
+        },
+    }
+    assert module.compact_hit(row_with_meta_title_summary)["summary"] == "Explicit Title: Explicit Summary"
+
+    for falsy in (False, "False", "false", "0", "no", "", None):
+        meta = {
+            "enrichment_title": "Fresh Title",
+            "enrichment_summary": "Fresh post-enrichment summary",
+        }
+        if falsy is not None:
+            meta["needs_enrichment"] = falsy
+        row = {
+            "category": "agent",
+            "id": "44",
+            "document": "Updated document text",
+            "metadata": meta,
+        }
+        hit = module.compact_hit(row)
+        assert hit["summary"] == "Fresh Title: Fresh post-enrichment summary"
+
+
+
+def test_recall_recency_decay_preserves_multi_order_and_legacy_fallback_prefers_rerank_score(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class RecencyBackend(FakeBackend):
+        def __init__(self, *, fail_multi: bool = False) -> None:
+            super().__init__()
+            self.fail_multi = fail_multi
+
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                if self.fail_multi:
+                    raise HTTPException(404, "Not found")
+                return {
+                    "results": [
+                        {
+                            "id": "fresh-2h",
+                            "category": "agent",
+                            "document": "fresh memory",
+                            "metadata": {},
+                            "score": 0.71,
+                            "cross_encoder_score": 4.0,
+                            "rerank_score": 0.974,
+                            "explanation": {
+                                "matched_via": "vector",
+                                "vector_score": 0.85,
+                                "text_score": 0.0,
+                                "recency_multiplier": 0.9918,
+                                "hybrid_score": 0.71,
+                                "cross_encoder_score": 4.0,
+                                "rerank_score": 0.974,
+                                "ranked_by": "cross_encoder_recency",
+                            },
+                        },
+                        {
+                            "id": "stale-90d",
+                            "category": "code",
+                            "document": "stale memory",
+                            "metadata": {},
+                            "score": 0.0001,
+                            "cross_encoder_score": 4.8,
+                            "rerank_score": 0.00013,
+                            "explanation": {
+                                "matched_via": "vector",
+                                "vector_score": 0.9,
+                                "text_score": 0.0,
+                                "recency_multiplier": 0.000135,
+                                "hybrid_score": 0.0001,
+                                "cross_encoder_score": 4.8,
+                                "rerank_score": 0.00013,
+                                "ranked_by": "cross_encoder_recency",
+                            },
+                        },
+                    ],
+                    "explanation": {
+                        "reranker_applied": True,
+                        "lexical_timed_out": False,
+                        "budget_timed_out": False,
+                        "cache_hit": False,
+                        "latency_ms": 11.2,
+                    },
+                }
+
+            if path == "/search":
+                category = payload["category"]
+                if category == "agent":
+                    return {
+                        "results": [
+                            {
+                                "id": "fresh-2h",
+                                "document": "fresh memory",
+                                "metadata": {},
+                                "score": 0.71,
+                                "cross_encoder_score": 4.0,
+                                "rerank_score": 0.974,
+                            }
+                        ]
+                    }
+                return {
+                    "results": [
+                        {
+                            "id": "stale-90d",
+                            "document": "stale memory",
+                            "metadata": {},
+                            "score": 0.0001,
+                            "cross_encoder_score": 4.8,
+                            "rerank_score": 0.00013,
+                        }
+                    ]
+                }
+            return await super().post(path, payload)
+
+    backend = RecencyBackend(fail_multi=False)
+    module.service.backend = backend
+    with TestClient(module.app) as client:
+        multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "recent deploy",
+                "categories": ["agent", "code"],
+                "recency_decay": 7.0,
+                "explain": True,
+            },
+        )
+        assert multi.status_code == 200
+        multi_body = multi.json()
+        assert [r["id"] for r in multi_body["results"]] == ["fresh-2h", "stale-90d"]
+        assert multi_body["results"][0]["explanation"]["ranked_by"] == "cross_encoder_recency"
+        assert multi_body["results"][0]["explanation"]["rerank_score"] == 0.974
+        assert backend.calls[-1][1]["recency_decay"] == 7.0
+
+        # Legacy 404 fallback fan-out must sort by rerank_score before raw cross_encoder_score.
+        module.service.backend = RecencyBackend(fail_multi=True)
+        fallback = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "recent deploy",
+                "categories": ["agent", "code"],
+                "recency_decay": 7.0,
+            },
+        )
+        assert fallback.status_code == 200
+        assert [r["id"] for r in fallback.json()["results"]] == ["fresh-2h", "stale-90d"]
+
+
+def test_recall_legacy_fallback_without_rerank_score_uses_cross_encoder_then_score(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class LegacyBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/search-multi":
+                raise HTTPException(404, "Not found")
+            if path == "/search":
+                if payload["category"] == "agent":
+                    return {
+                        "results": [
+                            {"id": "ce-neg-low", "document": "a", "metadata": {}, "score": 0.9, "cross_encoder_score": -2.0},
+                            {"id": "hybrid-only", "document": "b", "metadata": {}, "score": 0.95},
+                        ]
+                    }
+                return {
+                    "results": [
+                        {"id": "ce-neg-high", "document": "c", "metadata": {}, "score": 0.1, "cross_encoder_score": -0.5},
+                    ]
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = LegacyBackend()
+    with TestClient(module.app) as client:
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "legacy", "categories": ["agent", "code"]},
+        )
+        assert resp.status_code == 200
+        assert [r["id"] for r in resp.json()["results"]] == ["ce-neg-high", "ce-neg-low", "hybrid-only"]
+
+
+
+def test_supersede_rest_and_mcp_forward_metadata_and_inherit_project_scope(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    mcp_headers = {
+        "Authorization": "Bearer gateway-test",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    with TestClient(module.app) as client:
+        rest_resp = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "agent",
+                "previous_id": "12",
+                "content": "Unscoped replacement",
+                "category": "agent",
+                "inherit_project_scope": False,
+            },
+        )
+        assert rest_resp.status_code == 200
+
+        mcp_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_supersede",
+                    "arguments": {
+                        "previous_category": "documents",
+                        "previous_id": "15",
+                        "content": "Re-scoped fact",
+                        "category": "agent",
+                        "metadata": {"project": "other-repo", "topic": "deploy"},
+                        "inherit_project_scope": False,
+                    },
+                },
+            },
+        )
+        assert mcp_resp.status_code == 200
+        assert not mcp_resp.json()["result"].get("isError")
+
+        mcp_default_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_supersede",
+                    "arguments": {
+                        "previous_category": "agent",
+                        "previous_id": "16",
+                        "content": "Inherited fact",
+                    },
+                },
+            },
+        )
+        assert mcp_default_resp.status_code == 200
+        assert not mcp_default_resp.json()["result"].get("isError")
+
+    # Zero extra HTTP round trips: exactly 1 backend /supersede call per request.
+    assert len(module.service.backend.calls) == 3
+
+    path0, payload0 = module.service.backend.calls[0]
+    assert path0 == "/supersede"
+    assert payload0["inherit_project_scope"] is False
+    assert "project" not in payload0["metadata"]
+
+    path1, payload1 = module.service.backend.calls[1]
+    assert path1 == "/supersede"
+    assert payload1["metadata"]["project"] == "other-repo"
+    assert payload1["metadata"]["topic"] == "deploy"
+    assert payload1["inherit_project_scope"] is False
+
+    path2, payload2 = module.service.backend.calls[2]
+    assert path2 == "/supersede"
+    assert payload2["inherit_project_scope"] is True
+    assert "project" not in payload2["metadata"]
+
+    # Verify matches_project works for all inherited scope shapes.
+    assert module.matches_project({"metadata": {"project": "memory-hub"}}, "memory-hub")
+    assert module.matches_project({"metadata": {"repo": "sgerner/memory-hub"}}, "memory-hub")
+    assert module.matches_project({"metadata": {"repository": "sgerner/memory-hub"}}, "memory-hub")
+    assert module.matches_project({"metadata": {"enrichment_project": "memory-hub"}}, "memory-hub")
+
+
+
+
+
+def test_list_memories_document_max_chars_forwarding_and_validation(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        res_with_limit = client.get(
+            "/v1/memories/documents?limit=30&offset=0&include_inactive=false&document_max_chars=1500",
+            headers=headers,
+        )
+        assert res_with_limit.status_code == 200
+        path, params = module.service.backend.calls[-1]
+        assert path == "/memories/documents"
+        assert params == {
+            "limit": 30,
+            "offset": 0,
+            "include_inactive": False,
+            "document_max_chars": 1500,
+        }
+
+        res_without_limit = client.get(
+            "/v1/memories/documents?limit=30&offset=0&include_inactive=false",
+            headers=headers,
+        )
+        assert res_without_limit.status_code == 200
+        path_omitted, params_omitted = module.service.backend.calls[-1]
+        assert path_omitted == "/memories/documents"
+        assert "document_max_chars" not in params_omitted
+        assert params_omitted == {
+            "limit": 30,
+            "offset": 0,
+            "include_inactive": False,
+        }
+
+        for boundary in (1, 500000):
+            res_ok = client.get(
+                f"/v1/memories/documents?document_max_chars={boundary}",
+                headers=headers,
+            )
+            assert res_ok.status_code == 200
+            assert module.service.backend.calls[-1][1]["document_max_chars"] == boundary
+
+        for invalid in (0, -5, 500001):
+            res_bad = client.get(
+                f"/v1/memories/documents?document_max_chars={invalid}",
+                headers=headers,
+            )
+            assert res_bad.status_code == 422
+
+
+
+def test_memory_read_uses_backend_slicing_and_preserves_pagination_math(monkeypatch):
+    module = app(monkeypatch)
+    utf8_doc = "héllo 🌍 world 🚀!"  # 16 Unicode characters
+    calls: list[tuple[str, dict | None]] = []
+
+    async def sliced_get(path: str, params: dict | None = None):
+        calls.append((path, params))
+        assert params is not None
+        assert "document_offset" in params and "document_limit" in params
+        offset = params["document_offset"]
+        limit = params["document_limit"]
+        return {
+            "memory": {
+                "id": "u1",
+                "document": utf8_doc[offset : offset + limit],
+                "document_length": len(utf8_doc),
+                "metadata": {"lifecycle_status": "active"},
+            }
+        }
+
+    monkeypatch.setattr(module.service.backend, "get", sliced_get)
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app) as client:
+        # First page
+        p1 = client.get("/v1/memories/agent/u1/read?offset=0&limit=6", headers=headers).json()
+        assert p1 == {
+            "category": "agent",
+            "id": "u1",
+            "offset": 0,
+            "total": 16,
+            "text": "héllo ",
+            "next_offset": 6,
+        }
+        # Middle page (includes multi-byte emoji)
+        p2 = client.get("/v1/memories/agent/u1/read?offset=6&limit=6", headers=headers).json()
+        assert p2 == {
+            "category": "agent",
+            "id": "u1",
+            "offset": 6,
+            "total": 16,
+            "text": "🌍 worl",
+            "next_offset": 12,
+        }
+        # Last page (exact boundary)
+        p3 = client.get("/v1/memories/agent/u1/read?offset=12&limit=4", headers=headers).json()
+        assert p3 == {
+            "category": "agent",
+            "id": "u1",
+            "offset": 12,
+            "total": 16,
+            "text": "d 🚀!",
+            "next_offset": None,
+        }
+        # Last page (partial)
+        p4 = client.get("/v1/memories/agent/u1/read?offset=14&limit=10", headers=headers).json()
+        assert p4 == {
+            "category": "agent",
+            "id": "u1",
+            "offset": 14,
+            "total": 16,
+            "text": "🚀!",
+            "next_offset": None,
+        }
+        # Out-of-range page
+        p5 = client.get("/v1/memories/agent/u1/read?offset=50&limit=5", headers=headers).json()
+        assert p5 == {
+            "category": "agent",
+            "id": "u1",
+            "offset": 50,
+            "total": 16,
+            "text": "",
+            "next_offset": None,
+        }
+
+    assert p1["text"] + p2["text"] + p3["text"] == utf8_doc
+    assert calls == [
+        ("/memories/agent/u1", {"document_offset": 0, "document_limit": 6}),
+        ("/memories/agent/u1", {"document_offset": 6, "document_limit": 6}),
+        ("/memories/agent/u1", {"document_offset": 12, "document_limit": 4}),
+        ("/memories/agent/u1", {"document_offset": 14, "document_limit": 10}),
+        ("/memories/agent/u1", {"document_offset": 50, "document_limit": 5}),
+    ]
+
+
+def test_memory_read_falls_back_when_backend_omits_document_length(monkeypatch):
+    module = app(monkeypatch)
+    full_doc = "abcdefghij"
+    calls: list[tuple[str, dict | None]] = []
+
+    async def legacy_get(path: str, params: dict | None = None):
+        calls.append((path, params))
+        return {
+            "memory": {
+                "id": "legacy-1",
+                "document": full_doc,
+                "metadata": {"lifecycle_status": "active"},
+            }
+        }
+
+    monkeypatch.setattr(module.service.backend, "get", legacy_get)
+    first = asyncio.run(module.memory_read("agent", "legacy-1", offset=0, limit=4))
+    middle = asyncio.run(module.memory_read("agent", "legacy-1", offset=4, limit=4))
+    last = asyncio.run(module.memory_read("agent", "legacy-1", offset=8, limit=4))
+    oob = asyncio.run(module.memory_read("agent", "legacy-1", offset=20, limit=4))
+
+    assert first == {"category": "agent", "id": "legacy-1", "offset": 0, "total": 10, "text": "abcd", "next_offset": 4}
+    assert middle == {"category": "agent", "id": "legacy-1", "offset": 4, "total": 10, "text": "efgh", "next_offset": 8}
+    assert last == {"category": "agent", "id": "legacy-1", "offset": 8, "total": 10, "text": "ij", "next_offset": None}
+    assert oob == {"category": "agent", "id": "legacy-1", "offset": 20, "total": 10, "text": "", "next_offset": None}
+    assert calls == [
+        ("/memories/agent/legacy-1", {"document_offset": 0, "document_limit": 4}),
+        ("/memories/agent/legacy-1", {"document_offset": 4, "document_limit": 4}),
+        ("/memories/agent/legacy-1", {"document_offset": 8, "document_limit": 4}),
+        ("/memories/agent/legacy-1", {"document_offset": 20, "document_limit": 4}),
+    ]
+
+
+def test_metadata_only_routes_pass_include_document_false_and_enforce_active_lifecycle(tmp_path, monkeypatch):
+    import json
+    import sources
+
+    module = app(monkeypatch)
+    monkeypatch.setenv("MEMORY_DASHBOARD_ORIGIN", "https://reader.example")
+    monkeypatch.setenv("EMAIL_SOURCE_URL", "http://mail-source.local")
+    monkeypatch.setenv("MEMORY_FILE_SOURCES", "obsidian")
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    state = tmp_path / "obsidian"
+    state.mkdir()
+    note = root / "note.md"
+    note.write_text("hello")
+    (state / "state.json").write_text(json.dumps({str(note): {"id": "7"}}))
+    monkeypatch.setattr(sources, "STATE", tmp_path)
+    monkeypatch.setitem(sources.ROOTS, "obsidian", root)
+
+    statuses = {"active": "active", "archived": "archived", "forgotten": "forgotten"}
+    calls: list[tuple[str, dict | None]] = []
+
+    async def metadata_only_get(path: str, params: dict | None = None):
+        calls.append((path, params))
+        assert params == {"include_document": False}, f"Expected include_document=False for {path}, got {params}"
+        mem_id = path.rsplit("/", 1)[-1]
+        status_val = statuses.get(mem_id, "active")
+        return {"memory": {"id": mem_id, "metadata": {"lifecycle_status": status_val}}}
+
+    async def fake_mail_get(self, url, headers=None):
+        return httpx.Response(200, json={"attachments": []})
+
+    monkeypatch.setattr(module.service.backend, "get", metadata_only_get)
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_mail_get)
+
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app) as client:
+        # Active routes succeed and forward include_document=False
+        assert client.get("/v1/memories/agent/active/open", headers=headers).status_code == 200
+        assert asyncio.run(module.memory_open("agent", "active"))["url"] == "https://reader.example/memories/agent/active"
+        assert client.get("/v1/memories/emails/active/attachments", headers=headers).status_code == 200
+        assert client.get("/v1/memories/obsidian/7/original", headers=headers).status_code == 200
+
+        # Archived and forgotten memories still return 404 on all metadata-only routes
+        for inactive_id in ("archived", "forgotten"):
+            assert client.get(f"/v1/memories/agent/{inactive_id}/open", headers=headers).status_code == 404
+            assert client.get(f"/v1/memories/emails/{inactive_id}/attachments", headers=headers).status_code == 404
+            assert client.get(f"/v1/memories/obsidian/{inactive_id}/original", headers=headers).status_code == 404
+            with pytest.raises(HTTPException) as exc:
+                asyncio.run(module.memory_open("agent", inactive_id))
+            assert exc.value.status_code == 404
+
+    assert len(calls) == 12
+    assert all(params == {"include_document": False} for _, params in calls)
+
+
+def test_memory_get_forwards_no_projection_or_slicing_params(monkeypatch):
+    module = app(monkeypatch)
+    seen: list[tuple[str, dict | None]] = []
+
+    async def spy_get(path: str, params: dict | None = None):
+        seen.append((path, params))
+        return {"memory": {"id": "42", "document": "full body", "metadata": {"lifecycle_status": "active"}}}
+
+    monkeypatch.setattr(module.service.backend, "get", spy_get)
+    result = asyncio.run(module.memory_get("agent", "42"))
+    assert result["document"] == "full body"
+    assert seen == [("/memories/agent/42", None)]

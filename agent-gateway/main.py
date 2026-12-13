@@ -3,6 +3,7 @@ import logging
 import json
 import time
 import contextlib
+import hashlib
 import hmac
 import os
 import re
@@ -275,10 +276,30 @@ PROFILES = {
 }
 
 
-def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[str, Any]:
+def is_enrichment_pending(meta: dict[str, Any]) -> bool:
+    value = meta.get("needs_enrichment")
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"true", "1", "yes"}
+
+
+def summary_parts(row: dict[str, Any]) -> tuple[str, str]:
     meta = row.get("metadata") or {}
-    title = meta.get("enrichment_title") or meta.get("title") or ""
-    body = meta.get("enrichment_summary") or meta.get("summary") or row.get("document") or ""
+    pending = is_enrichment_pending(meta)
+    title = (None if pending else meta.get("enrichment_title")) or meta.get("title") or ""
+    body = (None if pending else meta.get("enrichment_summary")) or meta.get("summary") or row.get("document") or ""
+    return " ".join(str(title).split()), " ".join(str(body).split())
+
+
+def full_normalized_summary(row: dict[str, Any]) -> str:
+    title, body = summary_parts(row)
+    return f"{title}: {body}".strip() if title and title != body else body
+
+
+def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[str, Any]:
+    title, body = summary_parts(row)
     text = f"{str(title)[:90]}: {body}" if title and title != body else str(body)
     summary = " ".join(text.split())
     hit: dict[str, Any] = {
@@ -349,6 +370,7 @@ class MemorySupersede(MemoryStore):
     previous_category: str
     previous_id: str
     reason: str = Field(default="Superseded by a corrected or newer memory", max_length=500)
+    inherit_project_scope: bool = True
 
     @field_validator("previous_category")
     @classmethod
@@ -469,6 +491,7 @@ class MemoryService:
 
         failed = []
         timed_out = []
+        backend_partial = False
         top_explanation: dict[str, Any] | None = None
         try:
             if len(categories) == 1:
@@ -478,6 +501,7 @@ class MemoryService:
                 rows = result["results"]
                 failed = result.get("failed_categories", [])
                 timed_out = result.get("timed_out_categories", [])
+                backend_partial = bool(result.get("partial", False))
                 if request.explain and isinstance(result.get("explanation"), dict):
                     top_explanation = dict(result["explanation"])
         except (HTTPException, httpx.HTTPError, KeyError, ValueError) as exc:
@@ -512,9 +536,11 @@ class MemoryService:
                     ),
                 }
             rows.sort(key=lambda row: (
+                row.get("rerank_score") is not None,
+                0.0 if row.get("rerank_score") is None else row["rerank_score"],
                 row.get("cross_encoder_score") is not None,
-                row.get("cross_encoder_score") or 0,
-                row.get("score") or 0,
+                0.0 if row.get("cross_encoder_score") is None else row["cross_encoder_score"],
+                0.0 if row.get("score") is None else row["score"],
             ), reverse=True)
 
         searched = [c for c in categories if c not in failed and c not in timed_out]
@@ -533,37 +559,55 @@ class MemoryService:
             if request.compact:
                 # Different emails and files can share an identical introduction.
                 meta = row.get("metadata") or {}
+                if row.get("category") == "agent":
+                    full_summary = full_normalized_summary(row)
+                    if full_summary:
+                        key = (
+                            meta.get("project") or meta.get("repo") or meta.get("repository")
+                            or meta.get("enrichment_project"),
+                            hashlib.sha256(full_summary.encode("utf-8")).digest(),
+                        )
+                        if key in seen:
+                            continue
+                        seen.add(key)
                 row = compact_hit(row, include_explanation=request.explain)
-                if row["category"] == "agent" and row["summary"]:
-                    key = (meta.get("project") or meta.get("repo") or meta.get("repository")
-                           or meta.get("enrichment_project"), row["summary"])
-                    if key in seen:
-                        continue
-                    seen.add(key)
             elif not request.explain and "explanation" in row:
                 row = dict(row)
                 row.pop("explanation", None)
             hits.append(row)
             if len(hits) == request.limit:
                 break
+        partial = bool(backend_partial or failed or timed_out)
         response: dict[str, Any] = {"results": hits, "searched_categories": searched}
-        if failed or timed_out:
+        if partial:
             response.update(partial=True, failed_categories=failed, timed_out_categories=timed_out)
         if request.explain and top_explanation is not None:
             response["explanation"] = top_explanation
         if logger.isEnabledFor(logging.INFO):
             logger.info("recall profile=%s compact=%s hits=%d partial=%s chars=%d latency_ms=%d",
-                        request.profile, request.compact, len(hits), bool(failed or timed_out),
+                        request.profile, request.compact, len(hits), partial,
                         len(json.dumps(response, ensure_ascii=False, separators=(",", ":"))),
                         (time.monotonic() - started) * 1000)
         return response
 
     async def list_memories(
-        self, category: str, limit: int, include_inactive: bool = False, offset: int = 0
+        self,
+        category: str,
+        limit: int,
+        include_inactive: bool = False,
+        offset: int = 0,
+        document_max_chars: int | None = None,
     ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "limit": limit,
+            "offset": offset,
+            "include_inactive": include_inactive,
+        }
+        if document_max_chars is not None:
+            params["document_max_chars"] = document_max_chars
         result = await self.backend.get(
             f"/memories/{category}",
-            {"limit": limit, "offset": offset, "include_inactive": include_inactive},
+            params,
         )
         memories = []
         for memory in result.get("memories", []):
@@ -578,12 +622,33 @@ class MemoryService:
             "include_inactive": include_inactive,
         }
 
-    async def get_memory(self, category: str, memory_id: str) -> dict[str, Any]:
+    async def get_memory(
+        self,
+        category: str,
+        memory_id: str,
+        *,
+        include_document: bool = True,
+        document_offset: int | None = None,
+        document_limit: int | None = None,
+    ) -> dict[str, Any]:
         category = require_category(category)
         memory_id = require_memory_id(memory_id)
         encoded_category = quote(category, safe="")
         encoded_memory_id = quote(memory_id, safe="")
-        result = await self.backend.get(f"/memories/{encoded_category}/{encoded_memory_id}")
+        params: dict[str, Any] = {}
+        if not include_document:
+            params["include_document"] = False
+        if document_offset is not None:
+            params["document_offset"] = document_offset
+        if document_limit is not None:
+            params["document_limit"] = document_limit
+        if params:
+            result = await self.backend.get(
+                f"/memories/{encoded_category}/{encoded_memory_id}",
+                params,
+            )
+        else:
+            result = await self.backend.get(f"/memories/{encoded_category}/{encoded_memory_id}")
         memory = result.get("memory") or {}
         return {"category": category, **memory}
 
@@ -636,6 +701,7 @@ class MemoryService:
             "metadata": metadata,
         }
         if patch.content is not None:
+            metadata["needs_enrichment"] = True
             payload["content"] = patch.content
         if patch.related_to:
             payload["related_to"] = patch.related_to
@@ -721,6 +787,7 @@ class MemoryService:
             "category": item.category,
             "metadata": metadata,
             "previous_metadata": previous_metadata,
+            "inherit_project_scope": item.inherit_project_scope,
         }
         if item.related_to:
             payload["related_to"] = item.related_to
@@ -843,8 +910,21 @@ async def memory_get(category: str, memory_id: str) -> dict[str, Any]:
     return await service.get_memory(category, memory_id)
 
 
-async def active_memory(category: str, memory_id: str):
-    memory = await service.get_memory(category, memory_id)
+async def active_memory(
+    category: str,
+    memory_id: str,
+    *,
+    include_document: bool = True,
+    document_offset: int | None = None,
+    document_limit: int | None = None,
+):
+    memory = await service.get_memory(
+        category,
+        memory_id,
+        include_document=include_document,
+        document_offset=document_offset,
+        document_limit=document_limit,
+    )
     if lifecycle_status_for(memory) != "active" or str(memory.get("id")) != memory_id:
         raise HTTPException(404, "Memory not found")
     return memory
@@ -855,17 +935,30 @@ async def memory_read(category: str, memory_id: str, offset: int = 0, limit: int
     """Read a bounded character range of untrusted stored text. Continue at next_offset."""
     if offset < 0 or not 1 <= limit <= 16000:
         raise HTTPException(422, "Expected offset >= 0 and limit 1–16000")
-    memory = await active_memory(category, memory_id)
+    memory = await active_memory(
+        category,
+        memory_id,
+        document_offset=offset,
+        document_limit=limit,
+    )
     document = memory.get("document") or ""
-    end = min(offset + limit, len(document))
-    return {"category": category, "id": memory_id, "offset": offset, "total": len(document),
-            "text": document[offset:end], "next_offset": end if end < len(document) else None}
+    raw_total = memory.get("document_length")
+    if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0:
+        total = raw_total
+        end = min(offset + limit, total)
+        text = document
+    else:
+        total = len(document)
+        end = min(offset + limit, total)
+        text = document[offset:end]
+    return {"category": category, "id": memory_id, "offset": offset, "total": total,
+            "text": text, "next_offset": end if end < total else None}
 
 
 @mcp.tool()
 async def memory_open(category: str, memory_id: str) -> dict[str, str]:
     """Return the dashboard reader URL for an active source. No access credentials are embedded."""
-    await active_memory(category, memory_id)
+    await active_memory(category, memory_id, include_document=False)
     origin = os.getenv("MEMORY_DASHBOARD_ORIGIN", "").rstrip("/")
     return {"category": category, "id": memory_id, "url": f"{origin}/memories/{category}/{memory_id}"}
 
@@ -903,6 +996,8 @@ async def memory_supersede(
     kind: str = "fact",
     source_agent: str = "unknown",
     reason: str = "Superseded by a corrected or newer memory",
+    metadata: dict[str, Any] | None = None,
+    inherit_project_scope: bool = True,
 ) -> dict[str, Any]:
     """Replace an obsolete memory while preserving history and linking the new version."""
     return await service.supersede(
@@ -914,6 +1009,8 @@ async def memory_supersede(
             kind=kind,
             source_agent=source_agent,
             reason=reason,
+            metadata=metadata or {},
+            inherit_project_scope=inherit_project_scope,
         )
     )
 
@@ -1014,7 +1111,7 @@ async def read_thread(memory_id: str, offset: int = 0, limit: int = 10):
 
 
 async def mail_source(memory_id: str, suffix: str):
-    await active_memory("emails", memory_id)
+    await active_memory("emails", memory_id, include_document=False)
     origin = os.getenv("EMAIL_SOURCE_URL", "").rstrip("/")
     if not origin:
         raise HTTPException(404, "Mail originals disabled")
@@ -1057,7 +1154,7 @@ async def original_source(category: str, memory_id: str):
         return await mail_source(memory_id, "original")
     if category not in sources.ROOTS or category not in os.getenv("MEMORY_FILE_SOURCES", "").split(","):
         raise HTTPException(404, "File source disabled")
-    await active_memory(category, memory_id)
+    await active_memory(category, memory_id, include_document=False)
     handle, name, size = await asyncio.to_thread(sources.open_original, category, memory_id)
 
     def chunks():
@@ -1117,7 +1214,11 @@ async def queue_status() -> dict[str, Any]:
 
 @app.get("/v1/memories/{category}", dependencies=[Depends(require_gateway_token)])
 async def list_memories(
-    category: str, limit: int = 25, include_inactive: bool = False, offset: int = 0
+    category: str,
+    limit: int = 25,
+    include_inactive: bool = False,
+    offset: int = 0,
+    document_max_chars: int | None = None,
 ) -> dict[str, Any]:
     require_category(category)
     if limit < 1 or limit > 250:
@@ -1130,7 +1231,14 @@ async def list_memories(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="offset must be zero or greater",
         )
-    return await service.list_memories(category, limit, include_inactive, offset)
+    if document_max_chars is not None and (document_max_chars < 1 or document_max_chars > 500000):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="document_max_chars must be between 1 and 500000",
+        )
+    return await service.list_memories(
+        category, limit, include_inactive, offset, document_max_chars=document_max_chars
+    )
 
 
 @app.get("/v1/memories/{category}/{memory_id}", dependencies=[Depends(require_gateway_token)])

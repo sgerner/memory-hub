@@ -97,9 +97,24 @@ for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
     assert.equal(calls[1].compact, false);
     await call({ content: "convention" }, "memory_store");
     assert.equal(calls[2].metadata.project, "demo");
+    await call({ previousCategory: "agent", previousId: "7", content: "corrected repo-b fact" }, "memory_supersede");
+    assert.deepEqual(calls[3].metadata, {});
+    assert.equal("inherit_project_scope" in calls[3], false);
+    await call(
+      {
+        previousCategory: "documents",
+        previousId: "9",
+        content: "moved fact",
+        metadata: { project: "other-repo" },
+        inheritProjectScope: false,
+      },
+      "memory_supersede",
+    );
+    assert.deepEqual(calls[4].metadata, { project: "other-repo" });
+    assert.equal(calls[4].inherit_project_scope, false);
     assert.ok((await call({ query: "wrong" })).isError);
     assert.ok((await call({ query: "a".repeat(1001) })).isError);
-    assert.equal(calls.length, 4);
+    assert.equal(calls.length, 6);
   });
 }
 
@@ -168,4 +183,100 @@ test("explicit recall project overrides the environment and rejects blank scope"
   assert.equal(calls[0].project, "owner/repo");
   await assert.rejects(recall(" "), /nonblank/);
   assert.equal(calls.length, 1);
+});
+
+test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment is truthy", async t => {
+  const rows = [
+    {
+      category: "agent",
+      id: 1,
+      document: "Updated fact for true string",
+      metadata: {
+        needs_enrichment: "true",
+        enrichment_title: "Stale Title 1",
+        enrichment_summary: "Stale summary 1",
+      },
+    },
+    {
+      category: "agent",
+      id: 2,
+      document: "Updated fact for 1 and yes",
+      metadata: {
+        needs_enrichment: "1",
+        enrichment_title: "Stale Title 2",
+        enrichment_summary: "Stale summary 2",
+      },
+    },
+    {
+      category: "agent",
+      id: 3,
+      document: "Updated fact for YES",
+      metadata: {
+        needs_enrichment: "YES",
+        enrichment_title: "Stale Title 3",
+        enrichment_summary: "Stale summary 3",
+      },
+    },
+    {
+      category: "agent",
+      id: 4,
+      document: "Updated fact for boolean true",
+      metadata: {
+        needs_enrichment: true,
+        enrichment_title: "Stale Title 4",
+        enrichment_summary: "Stale summary 4",
+      },
+    },
+    {
+      category: "agent",
+      id: 5,
+      document: "Re-enriched document text",
+      metadata: {
+        needs_enrichment: "False",
+        enrichment_title: "Fresh Title",
+        enrichment_summary: "Fresh enrichment summary",
+      },
+    },
+  ];
+  const server = createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ results: rows, searched_categories: ["agent", "code"] }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const url = "http://127.0.0.1:" + server.address().port;
+  const env = {
+    PATH: process.env.PATH,
+    MEMORY_GATEWAY_URL: url,
+    MEMORY_GATEWAY_TOKEN: "test",
+    MEMOREX_URL: url,
+    MEMOREX_TOKEN: "test",
+  };
+
+  const expected = [
+    "Updated fact for true string",
+    "Updated fact for 1 and yes",
+    "Updated fact for YES",
+    "Updated fact for boolean true",
+    "Fresh Title: Fresh enrichment summary",
+  ];
+
+  const { stdout } = await run(process.execPath, [cli, "recall", "patched", "--limit", "5"], { env });
+  assert.deepEqual(JSON.parse(stdout).results.map(hit => hit.summary), expected);
+
+  for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    try {
+      const result = await client.callTool({ name: "memory_recall", arguments: { query: "patched", limit: 5 } });
+      assert.ok(!result.isError, result.content[0].text);
+      assert.deepEqual(JSON.parse(result.content[0].text).results.map(hit => hit.summary), expected);
+    } finally {
+      await client.close();
+    }
+  }
 });

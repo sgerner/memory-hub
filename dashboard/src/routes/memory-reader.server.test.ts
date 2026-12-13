@@ -117,4 +117,46 @@ describe('memory reader route +page.server.ts load', () => {
 			(cause: unknown) => (cause as { status?: number }).status === 404
 		);
 	});
+
+	it('returns 400 instead of 502 for invalid category or id without calling fetch', async () => {
+		let fetchCalls = 0;
+		globalThis.fetch = (async () => {
+			fetchCalls += 1;
+			return json({ detail: 'should not be called' }, 500);
+		}) as typeof fetch;
+
+		for (const params of [
+			{ category: 'agent', id: '..' },
+			{ category: 'agent', id: '.' },
+			{ category: 'agent', id: '%2e%2e' },
+			{ category: 'agent', id: 'a'.repeat(129) },
+			{ category: 'unknown', id: 'mem-1' },
+			{ category: '..', id: 'mem-1' }
+		]) {
+			await assert.rejects(
+				load({ params, url: new URL(`http://localhost/memories/${encodeURIComponent(params.category)}/${encodeURIComponent(params.id)}`) }),
+				(cause: unknown) => (cause as { status?: number }).status === 400
+			);
+		}
+		assert.equal(fetchCalls, 0);
+	});
+
+	it('rejects dot-segment and backslash paths inside gateway() before calling fetch', async () => {
+		const { gateway } = (await vite.ssrLoadModule('/src/lib/server/gateway.ts')) as {
+			gateway: <T>(path: string, options?: RequestInit) => Promise<T>;
+		};
+		let fetchCalls = 0;
+		globalThis.fetch = (async () => {
+			fetchCalls += 1;
+			return json({ ok: true });
+		}) as typeof fetch;
+
+		for (const badPath of ['/v1/memories/agent/..', '/v1/memories/agent/.', '/v1/memories/agent/a\\b']) {
+			await assert.rejects(
+				gateway(badPath),
+				(cause: unknown) => (cause as { status?: number }).status === 400
+			);
+		}
+		assert.equal(fetchCalls, 0);
+	});
 });

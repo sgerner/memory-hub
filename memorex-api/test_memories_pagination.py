@@ -171,6 +171,91 @@ class GetMemoriesEndpointTests(unittest.TestCase):
         self.assertEqual(unknown_clauses, ["stripped.body <> ''"])
         self.assertEqual(unknown_vals, [])
 
+    def test_document_max_chars_uses_sql_left_for_offset_and_before_id_queries(self):
+        conn, cursor = self._mock_db(
+            rows=[{"id": 42, "document": "truncated preview", "metadata": {}}]
+        )
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document"}
+        ):
+            db.return_value.__enter__.return_value = conn
+            result = api.get_memories_endpoint(
+                category="documents",
+                limit=30,
+                offset=10,
+                document_max_chars=1500,
+                token="test",
+            )
+
+        self.assertTrue(result["success"])
+        select_calls = [
+            call for call in cursor.execute.call_args_list if "FROM memory_documents" in call.args[0]
+        ]
+        self.assertEqual(len(select_calls), 1)
+        sql, params = select_calls[0].args
+        self.assertIn("LEFT(t.document::text, %s) AS document", sql)
+        self.assertIn("LIMIT %s OFFSET %s", sql)
+        self.assertEqual(params, [1500, 30, 10])
+
+        conn2, cursor2 = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document", "needs_enrichment"}
+        ):
+            db.return_value.__enter__.return_value = conn2
+            api.get_memories_endpoint(
+                category="emails",
+                limit=25,
+                needs_enrichment="true",
+                before_id=100,
+                document_max_chars=500000,
+                token="test",
+            )
+
+        select_calls2 = [
+            call for call in cursor2.execute.call_args_list if "FROM memory_emails" in call.args[0]
+        ]
+        self.assertEqual(len(select_calls2), 1)
+        sql2, params2 = select_calls2[0].args
+        self.assertIn("LEFT(t.document::text, %s) AS document", sql2)
+        self.assertIn("t.id < %s", sql2)
+        self.assertEqual(params2, [500000, "true", 100, 25])
+
+    def test_document_max_chars_omitted_selects_full_document(self):
+        conn, cursor = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document"}
+        ):
+            db.return_value.__enter__.return_value = conn
+            api.get_memories_endpoint(
+                category="documents",
+                limit=30,
+                offset=0,
+                token="test",
+            )
+
+        select_calls = [
+            call for call in cursor.execute.call_args_list if "FROM memory_documents" in call.args[0]
+        ]
+        self.assertEqual(len(select_calls), 1)
+        sql, params = select_calls[0].args
+        self.assertIn("SELECT t.id, t.document,", sql)
+        self.assertNotIn("LEFT(", sql)
+        self.assertEqual(params, [30, 0])
+
+    def test_document_max_chars_rejects_out_of_range_values_with_422(self):
+        with patch.object(api, "get_db_connection") as db:
+            for invalid in (0, -1, 500001):
+                with self.subTest(document_max_chars=invalid):
+                    with self.assertRaises(api.HTTPException) as ctx:
+                        api.get_memories_endpoint(
+                            category="documents",
+                            limit=30,
+                            document_max_chars=invalid,
+                            token="test",
+                        )
+                    self.assertEqual(ctx.exception.status_code, 422)
+        db.assert_not_called()
+
 
 class EmailStrategySqlParityTests(unittest.TestCase):
     MAX_CHARS = 100

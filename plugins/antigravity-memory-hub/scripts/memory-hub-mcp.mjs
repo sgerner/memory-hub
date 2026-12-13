@@ -206,9 +206,13 @@ function validateCategories(categories) {
   return categories;
 }
 
-function storeMetadata(category, value) {
+function objectMetadata(value) {
   const parsed = parseJson(value, {});
-  const result = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { ...parsed } : {};
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { ...parsed } : {};
+}
+
+function storeMetadata(category, value) {
+  const result = objectMetadata(value);
   if (category === "agent" && DEFAULT_PROFILE === "coding" && result.project === undefined) {
     const project = configuredProject();
     if (project) result.project = project;
@@ -233,13 +237,22 @@ function validateRecallScope(response, allowedCategories) {
   return rows;
 }
 
+function isEnrichmentPending(metadata) {
+  const value = metadata?.needs_enrichment;
+  if (typeof value === "boolean") return value;
+  if (value == null) return false;
+  const normalized = String(value).trim().toLowerCase();
+  return normalized === "true" || normalized === "1" || normalized === "yes";
+}
+
 function compactHit(row) {
   const category = row.category;
   const id = row?.id ?? row?.memory_id;
 
   const metadata = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
-  const title = String(metadata.enrichment_title || metadata.title || "").trim();
-  const body = String(row.summary ?? metadata.enrichment_summary ?? metadata.summary ?? row.document ?? row.content ?? "");
+  const pending = isEnrichmentPending(metadata);
+  const title = String((pending ? null : metadata.enrichment_title) || metadata.title || "").trim();
+  const body = String(row.summary ?? (pending ? null : metadata.enrichment_summary) ?? metadata.summary ?? row.document ?? row.content ?? "");
   const text = title && title !== body ? `${title}: ${body}` : body;
   const flattened = text.replace(/\s+/gu, " ").trim();
   const chars = [...flattened];
@@ -594,30 +607,36 @@ server.registerTool(
       sourceAgent: z.string().default(DEFAULT_AGENT),
       reason: z.string().default("updated memory"),
       metadata: z.any().optional(),
+      inheritProjectScope: z.boolean().optional(),
       importance: z.number().min(0).max(1).optional(),
       confidence: z.number().min(0).max(1).optional(),
       retention: z.string().default("normal"),
     }),
   },
-  async ({ previousCategory, previousId, content, category, kind, sourceAgent, reason, metadata, importance, confidence, retention }) =>
-    textResult(
+  async ({ previousCategory, previousId, content, category, kind, sourceAgent, reason, metadata, inheritProjectScope, importance, confidence, retention }) => {
+    const body = {
+      previous_category: previousCategory,
+      previous_id: previousId,
+      content,
+      category,
+      kind,
+      source_agent: sourceAgent,
+      reason,
+      metadata: objectMetadata(metadata),
+      importance: importance ?? 0.5,
+      confidence: confidence ?? 0.8,
+      retention,
+    };
+    if (inheritProjectScope !== undefined) {
+      body.inherit_project_scope = inheritProjectScope;
+    }
+    return textResult(
       await gatewayRequest("/v1/memories/supersede", {
         method: "POST",
-        body: {
-          previous_category: previousCategory,
-          previous_id: previousId,
-          content,
-          category,
-          kind,
-          source_agent: sourceAgent,
-          reason,
-          metadata: storeMetadata(category, metadata),
-          importance: importance ?? 0.5,
-          confidence: confidence ?? 0.8,
-          retention,
-        },
+        body,
       })
-    )
+    );
+  }
 );
 
 server.registerTool(
