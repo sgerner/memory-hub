@@ -109,3 +109,15 @@ def test_registry(client):
     assert call("ingest", category="calendar", id="meeting", title="Planning", text="Meet Lee").is_success
     assert call("sources", query="Lee").json()["items"][0]["id"] == "meeting"
     assert call("forget", category="calendar", id="meeting").status_code == 403
+
+
+def test_accept_once(client):
+    p.POLICY.write_text(json.dumps({"one": dict(GRANT, allow=[
+        "radar.scan","radar.inbox","radar.review","work.create","work.list"])}))
+    def call(action, **args):
+        return client.post("/tools/radar", json={"action":action,"args":args})
+    assert call("scan",items=[dict(category="emails",id="23",title="Meeting",text="I'll send the plan.")]).is_success
+    ref = call("inbox").json()["items"][0]["id"]
+    assert call("review",id=ref,decision="accept").is_success
+    assert call("review",id=ref,decision="accept").status_code == 422
+    assert client.post("/tools/work",json={"action":"list"}).json()["total"] == 1
