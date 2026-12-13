@@ -1118,14 +1118,35 @@ def get_pending_memories(settings):
         page_size = max(1, min(250, batch_target))
         for category in categories:
             category_pending = []
-            offset = 0
-            # Keep paging until we either fill the batch with matching rows or exhaust the category.
+            before_id = None
+            # Keep paging with keyset cursor until we fill the batch with matching rows or exhaust the category.
             while len(category_pending) < batch_target:
-                url = (
-                    f"{AGENTMEMORY_URL}/memories/{category}"
-                    f"?limit={page_size}&offset={offset}&needs_enrichment=true"
-                )
-                response = memory_session.get(url, timeout=15)
+                params = {
+                    "limit": page_size,
+                    "needs_enrichment": "true",
+                    "include_inactive": "false",
+                }
+                if before_id is not None:
+                    params["before_id"] = before_id
+                if category == "emails":
+                    params["email_strategy"] = normalize_text(
+                        settings.get("email_strategy", ENRICH_EMAIL_STRATEGY)
+                    ).lower()
+                    params["email_max_chars"] = int(
+                        settings.get("email_max_chars", ENRICH_EMAIL_MAX_CHARS)
+                    )
+                    params["email_require_no_attachments"] = (
+                        "true"
+                        if normalize_bool(
+                            settings.get(
+                                "email_require_no_attachments",
+                                ENRICH_EMAIL_REQUIRE_NO_ATTACHMENTS,
+                            )
+                        )
+                        else "false"
+                    )
+                url = f"{AGENTMEMORY_URL}/memories/{category}"
+                response = memory_session.get(url, params=params, timeout=15)
                 if response.status_code != 200:
                     break
                 memories = response.json().get("memories", [])
@@ -1148,7 +1169,14 @@ def get_pending_memories(settings):
                         break
                 if len(memories) < page_size:
                     break
-                offset += page_size
+                raw_last_id = memories[-1].get("id")
+                try:
+                    next_before_id = int(raw_last_id)
+                except (TypeError, ValueError):
+                    break
+                if before_id is not None and next_before_id >= before_id:
+                    break
+                before_id = next_before_id
             pending.extend(category_pending)
         return pending
     except Exception as exc:
