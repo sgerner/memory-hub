@@ -22,7 +22,7 @@ function usage() {
   memorex ready
   memorex overview [--limit <number>]
   memorex queue
-  memorex recall <query> [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--explain] [--recency-decay <number>] [--filter key:op:value]
+  memorex recall <query> [--project <name>] [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--explain] [--recency-decay <number>] [--filter key:op:value]
   memorex list <category> [--limit <number>] [--offset <number>] [--inactive]
   memorex get <category> <id>
   memorex store <content> [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--related-to <id1,id2>]
@@ -188,8 +188,7 @@ function validateCategories(categories) {
   return categories;
 }
 
-function configuredProject() {
-  const project = process.env.MEMORY_HUB_PROJECT;
+function configuredProject(project = process.env.MEMORY_HUB_PROJECT) {
   if (project === undefined) return undefined;
   const trimmed = project.trim();
   if (!trimmed) return null;
@@ -212,8 +211,9 @@ function inferredProject() {
   }
 }
 
-function recallProject(profile, hasExplicitCategories) {
-  const project = configuredProject();
+function recallProject(profile, hasExplicitCategories, override) {
+  if (override !== undefined && !override.trim()) throw new Error("--project requires a nonblank name");
+  const project = configuredProject(override);
   if (project !== undefined) return project || undefined;
   if (profile !== "coding" || hasExplicitCategories) return undefined;
   return inferredProject() || undefined;
@@ -354,7 +354,7 @@ async function main() {
           query,
           profile,
           categories,
-          project: recallProject(profile, explicitCategories.length > 0),
+          project: recallProject(profile, explicitCategories.length > 0, options.project),
           compact: !options.full,
           limit: optionInteger(options, "limit", 3, { min: 1, max: 50 }),
           include_inactive: Boolean(options.inactive),

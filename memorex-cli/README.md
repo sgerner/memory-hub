@@ -41,7 +41,7 @@ available npm name before publishing.
 
 ## Scoped recall
 
-The CLI defaults to three compact hits from agent notes and code. It uses the Git root basename for coding recall and new agent notes. Set `MEMORY_HUB_PROJECT=owner/repo` to distinguish same-name repositories, or set it to an empty string to disable inference. Explicit categories and non-coding profiles skip Git inference. A configured project remains in force until cleared.
+The CLI defaults to three compact hits from agent notes and code. It uses the Git root basename for coding recall and new agent notes. Pass `--project owner/repo` to override the scope for one recall. Set `MEMORY_HUB_PROJECT=owner/repo` to distinguish same-name repositories, or set it to an empty string to disable inference. Explicit categories and non-coding profiles skip Git inference. A configured project remains in force until cleared.
 
 ```bash
 memorex ready
