@@ -29,6 +29,12 @@ DEFAULT_CATEGORIES = [
     ).split(",")
     if value.strip()
 ]
+if "MEMORY_GATEWAY_CATEGORIES" in os.environ:
+    allowed = {name.strip() for name in os.environ["MEMORY_GATEWAY_CATEGORIES"].split(",")}
+    DEFAULT_CATEGORIES = [name for name in DEFAULT_CATEGORIES if name in allowed]
+    if not DEFAULT_CATEGORIES:
+        raise RuntimeError("MEMORY_GATEWAY_CATEGORIES enables no configured categories")
+
 MCP_ALLOWED_HOSTS = [
     value.strip()
     for value in os.getenv(
@@ -319,7 +325,8 @@ class MemoryService:
                 timed_out = result.get("timed_out_categories", [])
         except (HTTPException, httpx.HTTPError, KeyError, ValueError) as exc:
             # Only a legacy backend without /search-multi needs fan-out.
-            if len(categories) == 1 or getattr(exc, "status_code", None) != 404:
+            code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else getattr(exc, "status_code", None)
+            if len(categories) == 1 or code != 404:
                 raise HTTPException(503, "Memory search unavailable") from exc
             batches = await asyncio.gather(*(single(c) for c in categories), return_exceptions=True)
             rows = []
@@ -349,12 +356,14 @@ class MemoryService:
                 continue
             if request.compact:
                 # Different emails and files can share an identical introduction.
-                if row["category"] == "agent" and row.get("document"):
-                    key = row["document"].strip()
+                meta = row.get("metadata") or {}
+                row = compact_hit(row)
+                if row["category"] == "agent" and row["summary"]:
+                    key = (meta.get("project") or meta.get("repo") or meta.get("repository")
+                           or meta.get("enrichment_project"), row["summary"])
                     if key in seen:
                         continue
                     seen.add(key)
-                row = compact_hit(row)
             hits.append(row)
             if len(hits) == request.limit:
                 break
@@ -389,6 +398,9 @@ class MemoryService:
         }
 
     async def get_memory(self, category: str, memory_id: str) -> dict[str, Any]:
+        require_category(category)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", memory_id):
+            raise HTTPException(422, "Invalid memory ID")
         result = await self.backend.get(f"/memories/{category}/{memory_id}")
         memory = result.get("memory") or {}
         return {"category": category, **memory}
