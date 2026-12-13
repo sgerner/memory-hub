@@ -14,7 +14,17 @@
 	--border-dim: rgba(255,255,255,0.04);
 	--scan-line:  rgba(255,255,255,0.015);
 
+	--text-muted: #9ca3af;
+	--text-subtle: #858e9b;
+	--text-accent-secondary: #b78bfa;
+
 	--font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', ui-monospace, monospace;
+}
+
+@theme inline {
+	--color-muted: var(--text-muted);
+	--color-subtle: var(--text-subtle);
+	--color-accent-secondary: var(--text-accent-secondary);
 }
 
 /* ─── Base ───────────────────────────────────────────────────────────────── */
@@ -58,6 +68,47 @@ body::after {
 }
 
 /* ─── Utilities ──────────────────────────────────────────────────────────── */
+.skip-link {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	padding: 0;
+	margin: -1px;
+	overflow: hidden;
+	clip: rect(0, 0, 0, 0);
+	white-space: nowrap;
+	border: 0;
+}
+.skip-link:focus,
+.skip-link:focus-visible {
+	position: fixed;
+	top: 0.5rem;
+	left: 0.75rem;
+	z-index: 110;
+	width: auto;
+	height: auto;
+	margin: 0;
+	overflow: visible;
+	clip: auto;
+	padding: 0.5rem 0.875rem;
+	background: var(--color-primary-500);
+	color: #ffffff;
+	font-family: var(--font-mono);
+	font-size: 0.68rem;
+	font-weight: 700;
+	letter-spacing: 0.14em;
+	text-transform: uppercase;
+	text-decoration: none;
+	border-radius: 0;
+	outline: 2px solid #ffffff;
+	outline-offset: 2px;
+	box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-primary-500) 45%, transparent), 0 4px 14px rgba(0, 0, 0, 0.6);
+}
+.skip-link:focus:hover,
+.skip-link:focus-visible:hover {
+	background: var(--color-primary-400);
+}
+
 .font-mono { font-family: var(--font-mono); }
 
 .no-scrollbar {
@@ -68,6 +119,17 @@ body::after {
 	display: none !important;
 	width: 0 !important;
 	height: 0 !important;
+}
+
+.memory-provenance {
+	font-family: var(--font-mono);
+	font-size: 0.72rem;
+	line-height: 1.4;
+	color: var(--color-surface-500);
+	margin-bottom: 0.35rem;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .memory-body {
@@ -178,7 +240,6 @@ body::after {
 	flex: 1;
 	background: transparent;
 	border: none;
-	outline: none;
 	resize: none;
 	font-family: var(--font-mono);
 	font-size: 1.1rem;
@@ -187,6 +248,10 @@ body::after {
 	color: var(--color-surface-50);
 	padding: 0.6rem 0;
 	caret-color: var(--color-primary-400);
+}
+.command-textarea:focus-visible {
+	outline: 2px solid var(--color-primary-300);
+	outline-offset: 2px;
 }
 .command-textarea::placeholder {
 	color: color-mix(in srgb, var(--color-surface-400) 60%, transparent);
@@ -229,9 +294,10 @@ body::after {
 	border: 1px solid;
 	border-radius: 0;
 }
-.status-pill.active   { color: var(--color-success-400); border-color: color-mix(in srgb, var(--color-success-400) 35%, transparent); }
-.status-pill.archived { color: var(--color-warning-400); border-color: color-mix(in srgb, var(--color-warning-400) 35%, transparent); }
-.status-pill.forgotten{ color: var(--color-error-400);   border-color: color-mix(in srgb, var(--color-error-400) 35%, transparent); }
+.status-pill.active   { color: var(--color-success-400);     border-color: color-mix(in srgb, var(--color-success-400) 35%, transparent); }
+.status-pill.running  { color: var(--text-accent-secondary); border-color: color-mix(in srgb, var(--text-accent-secondary) 35%, transparent); }
+.status-pill.archived { color: var(--color-warning-400);     border-color: color-mix(in srgb, var(--color-warning-400) 35%, transparent); }
+.status-pill.forgotten{ color: var(--color-error-400);       border-color: color-mix(in srgb, var(--color-error-400) 35%, transparent); }
 
 /* ─── Action buttons (minimal ghost) ────────────────────────────────────── */
 .ghost-btn {
@@ -249,6 +315,12 @@ body::after {
 	border-radius: 0;
 }
 .ghost-btn:hover { border-color: rgba(255,255,255,0.2); color: var(--color-surface-100); background: rgba(255,255,255,0.04); }
+.ghost-btn:focus-visible {
+	outline: 2px solid var(--color-primary-300);
+	outline-offset: 2px;
+	border-color: rgba(255,255,255,0.2);
+	color: var(--color-surface-100);
+}
 .ghost-btn.danger:hover { border-color: color-mix(in srgb, var(--color-error-400) 50%, transparent); color: var(--color-error-400); }
 .ghost-btn.warn:hover   { border-color: color-mix(in srgb, var(--color-warning-400) 50%, transparent); color: var(--color-warning-400); }
 .ghost-btn.restore      { border-color: color-mix(in srgb, var(--color-secondary-400) 55%, transparent); color: var(--color-secondary-400); }
@@ -275,6 +347,11 @@ body::after {
 	margin-bottom: -1px;
 }
 .cat-tab:hover { color: var(--color-surface-100); }
+.cat-tab:focus-visible {
+	outline: 2px solid var(--color-primary-300);
+	outline-offset: -2px;
+	color: var(--color-surface-100);
+}
 .cat-tab.active { color: var(--color-primary-300); border-bottom-color: var(--color-primary-400); }
 
 /* ─── Primary action button ──────────────────────────────────────────────── */
@@ -293,6 +370,10 @@ body::after {
 	border-radius: 0;
 }
 .btn-primary:hover  { background: var(--color-primary-400); }
+.btn-primary:focus-visible {
+	outline: 2px solid var(--color-primary-300);
+	outline-offset: 2px;
+}
 .btn-primary:active { transform: scale(0.98); }
 .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
 
@@ -305,11 +386,15 @@ body::after {
 	color: var(--color-surface-100);
 	padding: 0.5rem 0.75rem;
 	border-radius: 0;
-	outline: none;
 	transition: border-color 0.15s;
 	width: 100%;
 }
 .field-input:focus, .field-select:focus { border-color: color-mix(in srgb, var(--color-primary-400) 60%, transparent); }
+.field-input:focus-visible, .field-select:focus-visible {
+	outline: 2px solid var(--color-primary-300);
+	outline-offset: 2px;
+	border-color: var(--color-primary-300);
+}
 .field-select option { background: #0a0d12; }
 .field-label {
 	font-family: var(--font-mono);
@@ -384,6 +469,10 @@ body::after {
 	gap: 1rem;
 }
 .settings-trigger:hover .settings-title { color: var(--color-surface-50); }
+.settings-trigger:focus-visible {
+	outline: 2px solid var(--color-primary-300);
+	outline-offset: 2px;
+}
 
 .settings-tag {
 	font-family: var(--font-mono);
@@ -402,6 +491,6 @@ body::after {
 .settings-meta {
 	font-family: var(--font-mono);
 	font-size: 0.72rem;
-	color: var(--color-surface-500);
+	color: var(--text-muted);
 	margin-top: 0.2rem;
 }

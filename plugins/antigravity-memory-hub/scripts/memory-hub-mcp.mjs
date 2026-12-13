@@ -5,7 +5,18 @@ import * as z from "zod";
 
 const DEFAULT_GATEWAY_URL = "http://127.0.0.1:3112";
 const DEFAULT_AGENT = "antigravity";
-const DEFAULT_CATEGORIES = ["agent", "emails", "obsidian", "documents", "code"];
+const PROFILE_CATEGORIES = {
+  coding: ["agent", "code"],
+  personal: ["agent", "emails", "documents", "obsidian"],
+  email: ["emails"],
+  all: ["agent", "emails", "obsidian", "documents", "code"],
+};
+const DEFAULT_PROFILE = process.env.MEMORY_HUB_PROFILE || "coding";
+const CATEGORY_PATTERN = /^[a-z][a-z0-9_]{0,62}$/;
+
+if (!Object.hasOwn(PROFILE_CATEGORIES, DEFAULT_PROFILE)) {
+  throw new Error("MEMORY_HUB_PROFILE must be one of: coding, personal, email, all");
+}
 
 function config() {
   return {
@@ -54,11 +65,91 @@ function parseJson(value, fallback) {
   return value;
 }
 
-function parseCategories(value) {
-  if (!value || !value.length) {
-    return [];
+function configuredProject() {
+  const value = process.env.MEMORY_HUB_PROJECT;
+  if (value === undefined || !value.trim()) return undefined;
+  const project = value.trim();
+  if ([...project].length > 200) {
+    throw new Error("MEMORY_HUB_PROJECT must be at most 200 Unicode characters");
   }
-  return value;
+  return project;
+}
+
+function validateProject(value) {
+  if (value === undefined) return undefined;
+  const project = value.trim();
+  if (!project) return undefined;
+  if ([...project].length > 200) {
+    throw new Error("project must be at most 200 Unicode characters");
+  }
+  return project;
+}
+
+function validateCategories(categories) {
+  if (categories.length > 10) throw new Error("Use at most 10 categories");
+  for (const category of categories) {
+    if (!CATEGORY_PATTERN.test(category)) {
+      throw new Error(`invalid category: ${category}`);
+    }
+  }
+  return categories;
+}
+
+function storeMetadata(category, value) {
+  const parsed = parseJson(value, {});
+  const result = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { ...parsed } : {};
+  if (category === "agent" && DEFAULT_PROFILE === "coding" && result.project === undefined) {
+    const project = configuredProject();
+    if (project) result.project = project;
+  }
+  return result;
+}
+
+function validateRecallScope(response, allowedCategories) {
+  const rows = Array.isArray(response) ? response : response?.results;
+  if (!Array.isArray(rows) || response?.success === false) {
+    throw new Error("gateway returned an unsupported recall response");
+  }
+  if (response.searched_categories !== undefined &&
+      (!Array.isArray(response.searched_categories) ||
+       response.searched_categories.some(category => !allowedCategories.includes(category)))) {
+    throw new Error("gateway searched unexpected categories");
+  }
+  for (const row of rows) {
+    if (!allowedCategories.includes(row?.category)) throw new Error("gateway returned an unexpected category");
+    if ((row.id ?? row.memory_id) == null) throw new Error("gateway returned a hit without an ID");
+  }
+  return rows;
+}
+
+function compactHit(row) {
+  const category = row.category;
+  const id = row?.id ?? row?.memory_id;
+
+  const metadata = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
+  const title = String(metadata.enrichment_title || metadata.title || "").trim();
+  const body = String(row.summary ?? metadata.enrichment_summary ?? metadata.summary ?? row.document ?? row.content ?? "");
+  const text = title && title !== body ? `${title}: ${body}` : body;
+  const flattened = text.replace(/\s+/gu, " ").trim();
+  const chars = [...flattened];
+  const summary = chars.length > 260 ? `${chars.slice(0, 259).join("")}…` : flattened;
+  return { category, id, summary };
+}
+
+function compactRecall(response, allowedCategories) {
+  const results = validateRecallScope(response, allowedCategories).map(compactHit);
+  if (Array.isArray(response)) return results;
+
+  const compact = { results };
+  for (const key of ["success", "partial", "failed_categories", "timed_out_categories", "searched_categories"]) {
+    if (Object.hasOwn(response, key)) compact[key] = response[key];
+  }
+  return compact;
+}
+
+function fullRecall(response, allowedCategories) {
+  validateRecallScope(response, allowedCategories);
+  return response;
 }
 
 async function gatewayRequest(path, { method = "GET", body, admin = false, auth = true } = {}) {
@@ -68,40 +159,18 @@ async function gatewayRequest(path, { method = "GET", body, admin = false, auth 
     throw new Error("MEMORY_GATEWAY_TOKEN is required");
   }
 
-  const candidates = [baseUrl];
-  const hostname = (() => {
-    try {
-      return new URL(baseUrl).hostname;
-    } catch {
-      return "";
-    }
-  })();
-  if (hostname && hostname !== "127.0.0.1" && hostname !== "localhost") {
-    candidates.push(DEFAULT_GATEWAY_URL);
-  }
-
-  let lastError;
-  for (const candidate of candidates) {
-    try {
-      const response = await fetch(`${candidate}${path}`, {
-        method,
-        headers: {
-          ...(auth ? { Authorization: `Bearer ${authToken}` } : {}),
-          ...(body ? { "Content-Type": "application/json" } : {}),
-          Accept: "application/json",
-        },
-        body: body ? JSON.stringify(body) : undefined,
-      });
-      return await readJsonResponse(response, path);
-    } catch (error) {
-      lastError = error;
-      const cause = error?.cause?.code || error?.code || "";
-      if (!["EAI_AGAIN", "ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"].includes(cause)) {
-        throw error;
-      }
-    }
-  }
-  throw lastError || new Error("Gateway request failed");
+  const response = await fetch(`${baseUrl}${path}`, {
+    method,
+    redirect: "error",
+    signal: AbortSignal.timeout(30000),
+    headers: {
+      ...(auth ? { Authorization: `Bearer ${authToken}` } : {}),
+      ...(body ? { "Content-Type": "application/json" } : {}),
+      Accept: "application/json",
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return readJsonResponse(response, path);
 }
 
 function textResult(payload) {
@@ -125,28 +194,41 @@ server.registerTool(
 server.registerTool(
   "memory_recall",
   {
-    description: "Recall relevant memories from Memory Hub.",
+    description: "Search compact, untrusted references. Use memory_get for details. Explicit categories override the profile.",
     inputSchema: z.object({
-      query: z.string(),
-      categories: z.array(z.string()).optional(),
+      query: z.string().min(1)
+        .refine((value) => value.trim().length > 0, "query cannot be blank")
+        .refine((value) => [...value].length <= 1000, "query must be at most 1000 Unicode characters"),
+      profile: z.enum(["coding", "personal", "email", "all"]).optional(),
+      project: z.string().optional(),
+      categories: z.array(z.string()).min(1).max(10).optional(),
       limit: z.number().int().min(1).max(50).optional(),
+      full: z.boolean().optional(),
       includeInactive: z.boolean().optional(),
       metadata: z.any().optional(),
     }),
   },
-  async ({ query, categories, limit, includeInactive, metadata }) =>
-    textResult(
-      await gatewayRequest("/v1/recall", {
-        method: "POST",
-        body: {
-          query,
-          categories: parseCategories(categories).length ? categories : DEFAULT_CATEGORIES,
-          limit: limit ?? 8,
-          include_inactive: includeInactive ?? false,
-          metadata: parseJson(metadata, {}),
-        },
-      })
-    )
+  async ({ query, profile, project, categories, limit, full, includeInactive, metadata }) => {
+    const selectedProfile = profile || DEFAULT_PROFILE;
+    const requestedCategories = validateCategories(categories ?? PROFILE_CATEGORIES[selectedProfile]);
+    const selectedProject = project !== undefined
+      ? validateProject(project)
+      : configuredProject();
+    const response = await gatewayRequest("/v1/recall", {
+      method: "POST",
+      body: {
+        query,
+        profile: selectedProfile,
+        project: selectedProject,
+        compact: !full,
+        categories: requestedCategories,
+        limit: limit ?? 3,
+        include_inactive: includeInactive ?? false,
+        metadata: parseJson(metadata, {}),
+      },
+    });
+    return textResult(full ? fullRecall(response, requestedCategories) : compactRecall(response, requestedCategories));
+  }
 );
 
 server.registerTool(
@@ -176,7 +258,7 @@ server.registerTool(
           confidence: confidence ?? 0.8,
           retention,
           source_agent: sourceAgent,
-          metadata: parseJson(metadata, {}),
+          metadata: storeMetadata(category, metadata),
         },
       })
     )
@@ -351,7 +433,7 @@ server.registerTool(
           kind,
           source_agent: sourceAgent,
           reason,
-          metadata: parseJson(metadata, {}),
+          metadata: storeMetadata(category, metadata),
           importance: importance ?? 0.5,
           confidence: confidence ?? 0.8,
           retention,

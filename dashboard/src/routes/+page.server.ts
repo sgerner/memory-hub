@@ -5,13 +5,6 @@ import type { Actions, PageServerLoad } from './$types';
 
 type Metadata = Record<string, string | number | boolean | null>;
 type Memory = { category: string; id: string; document: string; metadata: Metadata; distance?: number };
-type Overview = {
-	categories: Array<{ category: string; loaded: number; active: number; sample_limit: number }>;
-	loaded_statuses: Record<string, number>;
-	recent: Memory[];
-	sample_limit: number;
-	generated_at: string;
-};
 
 type QueueStatus = {
 	totals: {
@@ -30,14 +23,12 @@ export const load: PageServerLoad = async ({ url }) => {
 		: 'agent';
 	const includeInactive = url.searchParams.get('inactive') === 'true';
 	try {
-		const [overview, listed, observability, queueStatus] = await Promise.all([
-			gateway<Overview>('/v1/overview?sample_limit=20'),
+		const [listed, observability, queueStatus] = await Promise.all([
 			gateway<{ memories: Memory[] }>(`/v1/memories/${category}?limit=30&include_inactive=${includeInactive}`),
 			loadObservability(),
 			gateway<QueueStatus>('/v1/queue-status')
 		]);
 		return {
-			overview,
 			memories: listed.memories,
 			categories,
 			category,
@@ -47,20 +38,12 @@ export const load: PageServerLoad = async ({ url }) => {
 			backendError: null
 		};
 	} catch {
-		const overview: Overview = {
-			categories: [],
-			loaded_statuses: {},
-			recent: [],
-			sample_limit: 20,
-			generated_at: new Date().toISOString()
-		};
 		const queueStatus: QueueStatus = {
 			totals: { embedding_pending: 0, enrichment_pending: 0 },
 			categories: {},
 			generated_at: new Date().toISOString()
 		};
 		return {
-			overview,
 			memories: [],
 			categories,
 			category,
