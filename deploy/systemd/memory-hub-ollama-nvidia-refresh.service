@@ -1,0 +1,10 @@
+[Unit]
+Description=Recreate Ollama with the current NVIDIA CDI specification
+Requires=docker.service
+After=docker.service nvidia-cdi-refresh.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/skynet/opt/stacks/memory-hub
+ExecStart=/usr/bin/docker compose --project-name memory-hub --profile local-ollama up -d --force-recreate ollama
+TimeoutStartSec=10min

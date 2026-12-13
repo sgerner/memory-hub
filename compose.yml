@@ -47,7 +47,7 @@ services:
     networks:
       - memory-internal
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   ollama:
     image: ollama/ollama:latest
@@ -69,7 +69,7 @@ services:
     networks:
       - memory-internal
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   agentmemory:
     build: ./memorex-api
@@ -92,7 +92,7 @@ services:
       EMBEDDING_DIMS: ${EMBEDDING_DIMS:-2560}
       EMBEDDING_PROCESSING_TIMEOUT_SECONDS: ${EMBEDDING_PROCESSING_TIMEOUT_SECONDS:-900}
       VECTOR_INDEX_EF_SEARCH: ${VECTOR_INDEX_EF_SEARCH:-100}
-      LEXICAL_INDEX_CATEGORIES: ${LEXICAL_INDEX_CATEGORIES:-agent,emails,obsidian,documents}
+      LEXICAL_INDEX_CATEGORIES: ${LEXICAL_INDEX_CATEGORIES:-agent,emails,obsidian,documents,code}
       SEARCH_LEXICAL_TIMEOUT_MS: ${SEARCH_LEXICAL_TIMEOUT_MS:-400}
       SEARCH_LEXICAL_MAX_CHARS: ${SEARCH_LEXICAL_MAX_CHARS:-50000}
       EMBED_CACHE_TTL_SECONDS: ${EMBED_CACHE_TTL_SECONDS:-3600}
@@ -117,7 +117,7 @@ services:
       - memory-internal
       - proxy
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   embedding-worker:
     build: ./memorex-api
@@ -141,6 +141,7 @@ services:
       EMBEDDING_DIMS: ${EMBEDDING_DIMS:-2560}
       MIGRATION_BATCH_SIZE: ${MIGRATION_BATCH_SIZE:-1000}
       MIGRATION_CONCURRENCY: ${MIGRATION_CONCURRENCY:-1}
+      MIGRATION_STATUS_UPDATE_EVERY: ${MIGRATION_STATUS_UPDATE_EVERY:-25}
       GEMINI_CONCURRENCY: ${GEMINI_CONCURRENCY:-4}
       REQUEST_TIMEOUT_SECONDS: ${REQUEST_TIMEOUT_SECONDS:-120}
       GEMINI_RETRY_SLEEP_SECONDS: ${GEMINI_RETRY_SLEEP_SECONDS:-2}
@@ -158,7 +159,7 @@ services:
       - memory-internal
       - proxy
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   embedding-worker-remote:
     build: ./memorex-api
@@ -183,6 +184,7 @@ services:
       EMBEDDING_PROCESSING_TIMEOUT_SECONDS: ${EMBEDDING_PROCESSING_TIMEOUT_SECONDS:-900}
       MIGRATION_BATCH_SIZE: ${REMOTE_MIGRATION_BATCH_SIZE:-200}
       MIGRATION_CONCURRENCY: ${REMOTE_MIGRATION_CONCURRENCY:-1}
+      MIGRATION_STATUS_UPDATE_EVERY: ${MIGRATION_STATUS_UPDATE_EVERY:-25}
       GEMINI_CONCURRENCY: ${GEMINI_CONCURRENCY:-4}
       REQUEST_TIMEOUT_SECONDS: ${REQUEST_TIMEOUT_SECONDS:-120}
       GEMINI_RETRY_SLEEP_SECONDS: ${GEMINI_RETRY_SLEEP_SECONDS:-2}
@@ -198,7 +200,7 @@ services:
       - memory-internal
       - proxy
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   backup-stager:
     image: pgvector/pgvector:pg16
@@ -213,22 +215,32 @@ services:
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       BACKUP_ROOT: /backups
       SETTINGS_SOURCE: /settings
+      EMAIL_WORKER_SOURCE: /email-worker
+      DOCS_WORKER_SOURCE: /docs-worker
+      OBSIDIAN_WORKER_SOURCE: /obsidian-worker
+      GITHUB_WORKER_SOURCE: /github-worker
       STATUS_PATH: /app/status/backup.json
       BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
       BACKUP_DB_READY_TIMEOUT_SECONDS: ${BACKUP_DB_READY_TIMEOUT_SECONDS:-300}
       BACKUP_DB_DUMP_JOBS: ${BACKUP_DB_DUMP_JOBS:-1}
+      BACKUP_DIR_MODE: ${BACKUP_DIR_MODE:-0700}
+      BACKUP_FILE_MODE: ${BACKUP_FILE_MODE:-0600}
     command: ["/bin/sh", "/backup.sh"]
     volumes:
       - ./memorex-api/backup.sh:/backup.sh:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/backups:/backups
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings:/settings:ro
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/email-worker:/email-worker:ro
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/docs-worker:/docs-worker:ro
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/obsidian-worker:/obsidian-worker:ro
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/github-worker:/github-worker:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
     depends_on:
       - memory-db
     networks:
       - memory-internal
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   memory-agent-gateway:
     build: ./agent-gateway
@@ -250,7 +262,7 @@ services:
       - memory-internal
       - proxy
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   memory-dashboard:
     build: ./dashboard
@@ -264,6 +276,7 @@ services:
       MEMORY_HUB_DATA_DIR: /app/data/memory-hub
       MEMORY_INGEST_DIR: ${MEMORY_INGEST_DIR:?Set MEMORY_INGEST_DIR in .env}
       MEMORY_OBSIDIAN_DIR: ${MEMORY_OBSIDIAN_DIR:?Set MEMORY_OBSIDIAN_DIR in .env}
+      EMAIL_ALLOWED_INTERNAL_HOSTS: ${EMAIL_ALLOWED_INTERNAL_HOSTS:-}
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}:/app/data/memory-hub
       - ${MEMORY_INGEST_DIR:?Set MEMORY_INGEST_DIR in .env}:${MEMORY_INGEST_DIR:?Set MEMORY_INGEST_DIR in .env}:ro,rslave
@@ -276,7 +289,7 @@ services:
       - memory-internal
       - proxy
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   docs-worker:
     build: ./docs-worker
@@ -285,6 +298,7 @@ services:
     environment:
       AGENTMEMORY_URL: ${AGENTMEMORY_URL:-http://agentmemory:3111}
       AGENTMEMORY_TOKEN: ${AGENTMEMORY_TOKEN:?Set AGENTMEMORY_TOKEN in .env}
+      DOCS_REQUIRED_MOUNTS: ${DOCS_REQUIRED_MOUNTS:-}
       SLEEP_INTERVAL: ${DOCS_SLEEP_INTERVAL:-300}
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/docs-worker:/app/config
@@ -294,7 +308,7 @@ services:
     networks:
       - memory-internal
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   email-worker:
     build: ./email-worker
@@ -308,6 +322,7 @@ services:
       # the same Gmail message once per label.
       BATCH_SIZE: ${EMAIL_BATCH_SIZE:-200}
       SLEEP_INTERVAL: ${EMAIL_SLEEP_INTERVAL:-900}
+      EMAIL_ALLOWED_INTERNAL_HOSTS: ${EMAIL_ALLOWED_INTERNAL_HOSTS:-}
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/email-worker:/app/config
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings/email.json:/app/config/settings.json:ro
@@ -315,7 +330,7 @@ services:
     networks:
       - memory-internal
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   obsidian-worker:
     build: ./obsidian-worker
@@ -333,7 +348,7 @@ services:
     networks:
       - memory-internal
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   github-worker:
     build: ./github-worker
@@ -354,7 +369,7 @@ services:
     networks:
       - memory-internal
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   memory-hub-updater:
     image: docker:cli
@@ -362,6 +377,8 @@ services:
     profiles: ["remote-update"]
     restart: unless-stopped
     environment:
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME}
+      MEMORY_HUB_UPDATE_COMMAND_TIMEOUT_SECONDS: ${MEMORY_HUB_UPDATE_COMMAND_TIMEOUT_SECONDS:-1800}
       MEMORY_HUB_UPDATE_BRANCH: ${MEMORY_HUB_UPDATE_BRANCH:-main}
       MEMORY_HUB_UPDATE_INTERVAL_SECONDS: ${MEMORY_HUB_UPDATE_INTERVAL_SECONDS:-900}
       MEMORY_HUB_UPDATE_REPO_URL: ${MEMORY_HUB_UPDATE_REPO_URL:-https://github.com/sgerner/memory-hub.git}
@@ -374,7 +391,7 @@ services:
     networks:
       - memory-internal
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   enricher-worker:
     build: ./enricher-worker
@@ -424,7 +441,7 @@ services:
     networks:
       - memory-internal
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   enricher-worker-opencode:
     build: ./enricher-worker
@@ -476,7 +493,7 @@ services:
     networks:
       - memory-internal
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   enricher-worker-email-remote:
     build: ./enricher-worker
@@ -512,14 +529,21 @@ services:
     networks:
       - memory-internal
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   reflection-worker:
     build: ./enricher-worker
     container_name: reflection-worker
     profiles: ["local-backend"]
     restart: unless-stopped
-    command: python reflection_worker.py
+    command:
+      - sh
+      - -ceu
+      - |
+        until python -c 'import urllib.request; urllib.request.urlopen("http://agentmemory:3111/health", timeout=3)'; do
+          sleep 5
+        done
+        exec python reflection_worker.py
     environment:
       PYTHONUNBUFFERED: "1"
       AGENTMEMORY_URL: "http://agentmemory:3111"
@@ -527,10 +551,16 @@ services:
       NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
       NVIDIA_BASE_URL: ${NVIDIA_BASE_URL:-https://integrate.api.nvidia.com/v1}
       NVIDIA_MODEL: ${NVIDIA_MODEL:-nvidia/nemotron-3-super-120b-a12b}
+      SECRETS_PATH: /app/shared-settings/secrets.json
+    volumes:
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings:/app/shared-settings:ro
+    depends_on:
+      agentmemory:
+        condition: service_started
     networks:
       - memory-internal
     labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
 networks:
   memory-internal:

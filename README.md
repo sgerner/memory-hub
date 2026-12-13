@@ -292,14 +292,20 @@ The gateway also supports MCP host and origin allowlists for browser-based clien
 The included backup stager captures:
 
 - a PostgreSQL directory-format dump at `backups/agentmemory-db/`
-- a snapshot of the settings directory
-- a manifest JSON with filenames and timestamps
+- a settings and worker-state archive at `backups/memory-hub-settings.tar.gz` containing `settings/`, `email-worker/accounts.json`, and any present worker `state.json` files (preserving relative paths under `MEMORY_DATA_DIR`)
+- a manifest JSON at `backups/manifest.json` with filenames, archive format version, included paths, and timestamps
 
 The backup output lands under `MEMORY_DATA_DIR/backups`. The database dump uses stable table-level filenames and is published only after `pg_dump` and `pg_restore --list` validation succeeds. This allows content-addressed host backups such as Kopia to reuse unchanged table data instead of seeing a new multi-gigabyte compressed stream every day. A failed database connection or validation leaves the previous backup in place and records an error in `status/backup.json`.
 
 The backup stager runs daily by default. Historical versions are retained by Kopia snapshots; the local backup directory contains only the current database dump and settings archive. Existing timestamped `.sql.gz` files are legacy artifacts and are ignored by the checked-in Kopia policy. They can be removed separately after confirming the new backup is valid.
 
-To restore the database dump, use `pg_restore --format=directory --clean --if-exists --no-owner --no-privileges backups/agentmemory-db` against an empty or disposable target database, then restore the settings archive.
+To restore the database dump against an empty or disposable target database, run `pg_restore` with `--dbname` through the `backup-stager` container (which already has the PostgreSQL connection variables and `/backups` mount configured), then extract `backups/memory-hub-settings.tar.gz` directly into `MEMORY_DATA_DIR`:
+
+```bash
+docker compose --profile local-backend run --rm --no-deps --entrypoint /bin/sh backup-stager -c \
+  'pg_restore --dbname="$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges /backups/agentmemory-db'
+tar -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
+```
 
 If you use Kopia as host-level backup storage, include at least:
 
@@ -309,7 +315,9 @@ If you use Kopia as host-level backup storage, include at least:
 - `/etc/fuse.conf` if you use FUSE-backed remote mounts such as rclone
 - any edge configuration you keep outside the repo, such as reverse proxy or SSO files
 
-Run `make init` after checkout to install the tracked `.kopiaignore` policy at the root of the host data tree that the Kopia stack mounts as `/appdata`. It excludes the live PostgreSQL data directory, re-downloadable Ollama model blobs, generated caches, and legacy timestamped dump files. The validated logical database dump remains included.
+Run `make init` after checkout to install the tracked `.kopiaignore` policy directly inside `MEMORY_DATA_DIR` (`$(MEMORY_DATA_DIR)/.kopiaignore`). Because Kopia discovers `.kopiaignore` files recursively in subdirectories, these rules apply whether Kopia snapshots `MEMORY_DATA_DIR` directly or an ancestor directory such as `/appdata`. It excludes the live PostgreSQL data directory (`/postgres/**`), re-downloadable Ollama model blobs (`/ollama/**`), generated caches (`**/.cache/**`, `**/.pytest_cache/**`, `**/.venv/**`), and legacy timestamped dump files (`/backups/agentmemory-db-*.sql.gz`, `/backups/memory-hub-settings-*.tar.gz`). The validated logical database dump (`backups/agentmemory-db/`), settings archive (`backups/memory-hub-settings.tar.gz`), and `backups/manifest.json` remain included.
+
+`make init` never creates, modifies, or deletes `.kopiaignore` files in parent directories. If you are upgrading from an earlier installation that wrote a legacy `.kopiaignore` in the parent directory of `MEMORY_DATA_DIR` (containing `memory-hub/postgres/**`), `make init` leaves that parent file untouched and prints an informational notice so you can review or remove obsolete `memory-hub/*` entries manually. Ignore rules for sibling services (such as `jellyfin/.nv/**`) must be managed in your own parent or service `.kopiaignore` files.
 
 The remote source-mount configs for `docs/` and `gdrive/` live under `MEMORY_DATA_DIR`, so the backup above already preserves the settings needed to remount them after a rebuild. The data behind those mounts, plus the Obsidian vault, are treated as external source data and are not part of this host backup.
 
@@ -326,15 +334,22 @@ What you still need outside the repo:
 - any reverse proxy, SSO, DNS, or DDNS configuration you used outside this repo
 - any local source trees under `MEMORY_INGEST_DIR` if those are not re-created from remote systems
 - the Obsidian vault or its own upstream backup if you want that data restored separately
-- any worker state files you want to preserve for a clean resume, especially IMAP cursors and file state
+- any additional local worker state not present when `backups/memory-hub-settings.tar.gz` was staged (current archives include `settings/`, `email-worker/accounts.json`, and each worker's `state.json` when present)
 
 Restore order:
 
-1. Restore the runtime data and any local source trees.
+1. Restore the runtime data (including `MEMORY_DATA_DIR/backups/`) and any local source trees.
 2. Restore or recreate `.env`.
 3. Restore `/etc/docker/daemon.json` if you use a custom Docker daemon config.
-4. Restore the PostgreSQL dump into the backend database if you are using the local backend.
-5. Restore `settings/`, `status/`, and `email-worker/accounts.json`.
+4. Start `memory-db` (if using the local backend) and restore the PostgreSQL dump with `--dbname`:
+   ```bash
+   docker compose --profile local-backend run --rm --no-deps --entrypoint /bin/sh backup-stager -c \
+     'pg_restore --dbname="$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges /backups/agentmemory-db'
+   ```
+5. Extract `backups/memory-hub-settings.tar.gz` into `MEMORY_DATA_DIR` to restore `settings/`, `email-worker/accounts.json`, and present worker `state.json` files with their relative paths intact (and restore `status/` if present from host backups):
+   ```bash
+   tar -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
+   ```
 6. Restore or reconnect any remote source-mount services such as rclone or OneDrive, restore `/etc/fuse.conf` if you use FUSE-backed mounts, then run the restore helper to recreate the Docker networks and bring the stack up.
 7. Confirm the backend, gateway, dashboard, and workers are healthy.
 
@@ -458,3 +473,18 @@ To enforce a category boundary, set `MEMORY_GATEWAY_CATEGORIES=agent,code` on a 
 ### Agent configuration
 
 The [CLI and Node MCP clients](memorex-cli/README.md) return compact results by default. OpenCode exposes recall as an explicit tool and avoids idle queue polling. For coding, use `MEMORY_HUB_PROJECT=owner/repo` when a directory basename is ambiguous. Use an email-only gateway and `MEMORY_HUB_PROFILE=email` for a mail agent. Clear any inherited coding project when switching contexts. Update the gateway before clients, then reinstall clients from the merged source.
+
+### Host configuration and updater recovery
+
+The updater inherits the host Compose project name. It tracks main by default and
+keeps a pending marker in Git until the selected services build and start.
+Set MEMORY_HUB_UPDATE_COMMAND_TIMEOUT_SECONDS to bound each command (default 1800).
+Set MEMORY_WATCHTOWER_ENABLED=false when the updater owns image rebuilds.
+
+For hosts with an NVIDIA CDI specification, set COMPOSE_FILE=compose.yml:compose.cdi.yml
+in .env on Linux. The optional systemd units in deploy/systemd target the Skynet
+installation. Check the working directory and project name before installing elsewhere.
+
+DOCS_REQUIRED_MOUNTS accepts colon-separated mount paths inside the docs container.
+Missing required mounts defer scanning. If over 20 tracked files and over 10 percent
+of the index disappear together, the worker suspends deletion for that scan.

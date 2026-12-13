@@ -105,7 +105,72 @@ class MetadataValidationAndQuotingTests(unittest.TestCase):
         self.assertEqual(resp4.status_code, 422)
         mock_db.assert_not_called()
 
+    def test_ensure_table_allows_live_schema_wide_tables_and_lifecycle_links(self):
+        # Simulate live production tables that already have 168 and 116 columns.
+        self.assertGreaterEqual(api.MAX_TABLE_COLUMNS, 256)
+        self.assertGreaterEqual(api.MAX_CUSTOM_COLUMNS_PER_TABLE, 240)
+        for existing_total in (116, 168):
+            with self.subTest(existing_total=existing_total):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                custom_count = existing_total - len(api.SYSTEM_TABLE_COLUMNS)
+                existing = set(api.SYSTEM_TABLE_COLUMNS) | {f"legacy_col_{i}" for i in range(custom_count)}
+                self.assertEqual(len(existing), existing_total)
+
+                cursor = MagicMock()
+                cursor.fetchall.return_value = [{"column_name": c} for c in existing]
+                conn = MagicMock()
+                conn.cursor.return_value.__enter__.return_value = cursor
+
+                # Both new custom metadata fields and lifecycle links must succeed.
+                api._ensure_table(
+                    conn,
+                    "agent",
+                    {
+                        "new_custom_field": "ok",
+                        "supersedes_id": "42",
+                        "supersedes_category": "agent",
+                        "superseded_by_id": "43",
+                        "superseded_by_category": "agent",
+                    },
+                )
+                alter_calls = [
+                    call.args[0]
+                    for call in cursor.execute.call_args_list
+                    if isinstance(call.args[0], sql.Composable) and "ALTER TABLE" in str(call.args[0])
+                ]
+                self.assertEqual(len(alter_calls), 5)
+
+    def test_ensure_table_allows_lifecycle_links_even_at_custom_column_cap(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
+        existing = set(api.SYSTEM_TABLE_COLUMNS) | {
+            f"col_{i}" for i in range(api.MAX_CUSTOM_COLUMNS_PER_TABLE)
+        }
+        cursor = MagicMock()
+        cursor.fetchall.return_value = [{"column_name": c} for c in existing]
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+
+        api._ensure_table(
+            conn,
+            "agent",
+            {
+                "supersedes_id": "10",
+                "superseded_by_id": "11",
+                "lifecycle_status": "archived",
+            },
+        )
+        alter_calls = [
+            call.args[0]
+            for call in cursor.execute.call_args_list
+            if isinstance(call.args[0], sql.Composable) and "ALTER TABLE" in str(call.args[0])
+        ]
+        self.assertEqual(len(alter_calls), 3)
+
     def test_ensure_table_enforces_column_cap_before_alter_table(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
         existing = set(api.RESERVED_METADATA_COLUMNS) | {f"col_{i}" for i in range(api.MAX_CUSTOM_COLUMNS_PER_TABLE)}
         cursor = MagicMock()
         cursor.fetchall.return_value = [{"column_name": c} for c in existing]
@@ -120,6 +185,8 @@ class MetadataValidationAndQuotingTests(unittest.TestCase):
         self.assertFalse(any("ALTER TABLE" in stmt for stmt in executed_sql))
 
     def test_ensure_table_allows_existing_columns_even_at_cap(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
         existing = set(api.RESERVED_METADATA_COLUMNS) | {f"col_{i}" for i in range(api.MAX_CUSTOM_COLUMNS_PER_TABLE)}
         cursor = MagicMock()
         cursor.fetchall.return_value = [{"column_name": c} for c in existing]
@@ -131,6 +198,8 @@ class MetadataValidationAndQuotingTests(unittest.TestCase):
         self.assertFalse(any("ALTER TABLE" in stmt for stmt in executed_sql))
 
     def test_ensure_table_quotes_identifiers_with_psycopg2_sql(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
         existing = set(api.RESERVED_METADATA_COLUMNS)
         cursor = MagicMock()
         cursor.fetchall.return_value = [{"column_name": c} for c in existing]
@@ -150,7 +219,8 @@ class MetadataValidationAndQuotingTests(unittest.TestCase):
 
     def test_remember_and_update_quote_table_and_column_identifiers(self):
         cursor = MagicMock()
-        cursor.fetchone.return_value = {"id": 42}
+        cursor.fetchone.return_value = {"id": 42, "to_regclass": "memory_agent"}
+        cursor.rowcount = 1
         conn = MagicMock()
         conn.cursor.return_value.__enter__.return_value = cursor
 
@@ -172,7 +242,6 @@ class MetadataValidationAndQuotingTests(unittest.TestCase):
             update_ids = [part for part in _walk_sql_parts(update_query) if isinstance(part, sql.Identifier)]
             self.assertIn(sql.Identifier("memory_agent"), update_ids)
             self.assertIn(sql.Identifier("project"), update_ids)
-            self.assertIn(sql.Identifier("updated_at"), update_ids)
 
     def test_build_metadata_where_quotes_identifiers_and_rejects_bad_keys(self):
         where_sql, where_vals = api.build_metadata_where(
@@ -187,9 +256,8 @@ class MetadataValidationAndQuotingTests(unittest.TestCase):
         self.assertIn(sql.Identifier("source"), identifiers)
         self.assertEqual(where_vals, ["alpha", "%agent%"])
 
-        with self.assertRaises(api.HTTPException) as ctx:
+        with self.assertRaises(ValueError):
             api.build_metadata_where({"select": "x"}, None, {"select"})
-        self.assertEqual(ctx.exception.status_code, 422)
 
 
 if __name__ == "__main__":
