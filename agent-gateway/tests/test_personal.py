@@ -134,3 +134,10 @@ def test_optional_oauth(client, monkeypatch):
     p.POLICY.write_text("{}")
     denied = client.get("/capabilities",headers=headers)
     assert denied.status_code == 401 and path in denied.headers["WWW-Authenticate"]
+
+
+def test_audit_failure_preserves_result(client, monkeypatch):
+    def unavailable(*args):
+        raise OSError
+    monkeypatch.setattr(p,"audit",unavailable)
+    assert client.post("/tools/operations",json={"action":"feedback","args":{"rating":"helpful"}}).json() == {"recorded":True}

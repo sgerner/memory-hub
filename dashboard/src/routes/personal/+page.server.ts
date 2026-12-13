@@ -62,7 +62,7 @@ export const actions:Actions = {
 			switch(get('intent')){
 				case 'ask':
 					if(!query || query.length>500) return fail(400,{message:'Enter a shorter search.'});
-					return {answer:await call('focus','context',{query,depth:3}), query};
+					return {answer:await call('focus','context',{query,semantic:true}), query};
 				case 'rate':
 					await call('focus','rate',{id,rating:get('rating')});
 					return {message:'Feedback recorded.'};

@@ -22,3 +22,11 @@ def test_focus(tmp_path):
     call("preferences", depth=0)
     assert not call(**dict(args, session="u"))["results"]
     assert b"penguin" not in path.read_bytes()
+
+
+def test_explicit_semantic_search_respects_preferences(tmp_path):
+    path = tmp_path/"focus.sqlite"
+    args = dict(query="automobile",semantic=True,results=[{"summary":"car"}],ms=1)
+    assert focus.run(path,"me","context",args)["results"]
+    focus.run(path,"me","preferences",dict(depth=0))
+    assert not focus.run(path,"me","context",args)["results"]

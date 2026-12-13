@@ -6,6 +6,8 @@ import fcntl
 import json
 from functools import cache
 import os
+import re
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -104,14 +106,18 @@ def deliver(event):
         call("radar", "scan", items=[item])
 
 
+def clean(value):
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", value)
+
+
 def normalize(row, ref):
     cat, mid = ref["category"], ref["id"]
     meta = row["meta"]
-    body = row["body"] or ""
+    body = clean(row["body"] or "")
     title = meta.get("subject") or meta.get("title") or body.strip().partition("\n")[0]
     item = dict(
         **ref,
-        title=(title.strip() or f"{cat} {mid}")[:160],
+        title=(clean(title).strip() or f"{cat} {mid}")[:160],
         text=body,
         url=f"/memories/{cat}/{mid}",
     )
@@ -132,24 +138,37 @@ def history(home, size):
 
     total = 0
     for cat in CATEGORIES:
-        if sql(f"SELECT 1 FROM hub_pending WHERE category='{cat}' AND historical LIMIT 1") != ["1"]:
+        if sql(
+            f"SELECT 1 FROM hub_pending WHERE category='{cat}' AND historical LIMIT 1"
+        ) != ["1"]:
             continue
         rows = sql(f"""SELECT json_build_object('revision',p.revision,'id',t.id,
             'body',left(t.document,420),'meta',
             (SELECT row_to_json(m) FROM (SELECT {columns(cat)}) m))
-            FROM hub_pending p JOIN memory_{cat} t ON t.id=p.source_id
+            FROM hub_pending p LEFT JOIN memory_{cat} t ON t.id=p.source_id
             WHERE p.category='{cat}' AND p.historical AND p.due<=now()
             ORDER BY p.revision LIMIT {size}""")
         items, revisions = [], []
         for line in rows:
             row = json.loads(line)
-            if row["meta"]["lifecycle_status"] not in (None, "active"):
+            if row["id"] is None or row["meta"]["lifecycle_status"] not in (
+                None,
+                "active",
+            ):
+                sql(
+                    f"UPDATE hub_pending SET historical=false WHERE revision={int(row['revision'])}"
+                )
                 continue
             ref = dict(category=cat, id=str(row["id"]))
             items.append(normalize(row, ref)[0])
             revisions.append(str(int(row["revision"])))
         if items:
-            atlas.ingest_batch(home / "state/atlas.sqlite", "operator", items)
+            try:
+                atlas.ingest_batch(home / "state/atlas.sqlite", "operator", items)
+            except (ValueError, OverflowError, sqlite3.Error, OSError):
+                # Fall back to per-row delivery with independent backoff.
+                print("Batch deferred for individual delivery", file=sys.stderr)
+                continue
             sql(
                 "DELETE FROM hub_pending WHERE historical AND revision IN ("
                 + ",".join(revisions)
@@ -181,21 +200,24 @@ def process(limit):
 def research():
     count = 0
     for monitor in call("radar", "research")["due"][:10]:
-        response = call("knowledge", "search", query=monitor["query"], limit=10)
-        if response.get("partial"):
-            continue
-        items = [
-            dict(
-                category=r["category"],
-                id=str(r["id"]),
-                title=r["summary"][:120],
-                text=r["summary"],
-                url=f"/memories/{r['category']}/{r['id']}",
-            )
-            for r in response["results"]
-        ]
-        call("radar", "scan", items=items, subscription_id=monitor["id"])
-        count += 1
+        try:
+            response = call("knowledge", "search", query=monitor["query"], limit=10)
+            if response.get("partial"):
+                continue
+            items = [
+                dict(
+                    category=r["category"],
+                    id=str(r["id"]),
+                    title=clean(r["summary"]).strip()[:120] or r["category"],
+                    text=clean(r["summary"]),
+                    url=f"/memories/{r['category']}/{r['id']}",
+                )
+                for r in response["results"]
+            ]
+            call("radar", "scan", items=items, subscription_id=monitor["id"])
+            count += 1
+        except (ValueError, KeyError, subprocess.SubprocessError, OSError):
+            print("Research monitor deferred", file=sys.stderr)
     return count
 
 
@@ -220,7 +242,11 @@ def main():
             sql((ROOT / "outbox.sql").read_text())
         if args.seed:
             for cat in CATEGORIES:
-                active = "WHERE lifecycle_status IS NULL OR lifecycle_status='active'" if "t.lifecycle_status" in columns(cat) else ""
+                active = (
+                    "WHERE lifecycle_status IS NULL OR lifecycle_status='active'"
+                    if "t.lifecycle_status" in columns(cat)
+                    else ""
+                )
                 sql(f"""INSERT INTO hub_pending(category,source_id,historical)
                     SELECT '{cat}',id,true FROM memory_{cat} {active} ORDER BY id DESC LIMIT {args.seed}
                     ON CONFLICT DO NOTHING""")

@@ -69,7 +69,7 @@ def run(path, actor, action, args):
         for hit in args["results"]:
             if len(picks) >= (0, 1, 3, 6, 10)[depth]:
                 break
-            if not query.intersection(words(hit["summary"])):
+            if args.get("semantic") is not True and not query.intersection(words(hit["summary"])):
                 continue
             item = fingerprint(hit)
             cost = len(json.dumps(hit, ensure_ascii=False).encode()) + 2
