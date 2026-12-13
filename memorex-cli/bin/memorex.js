@@ -25,6 +25,9 @@ function usage() {
   memorex recall <query> [--project <name>] [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--explain] [--recency-decay <number>] [--filter key:op:value]
   memorex list <category> [--limit <number>] [--offset <number>] [--inactive]
   memorex get <category> <id>
+  memorex read <category> <id> [--offset <number>] [--limit <number>]
+  memorex thread <category> <id> [--offset <number>] [--limit <number>]
+  memorex open <category> <id>
   memorex store <content> [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--related-to <id1,id2>]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex supersede <category> <id> <content> [--new-category agent] [--kind fact] [--reason <text>] [--agent <name>]
@@ -153,6 +156,24 @@ function optionInteger(options, key, fallback, { min = 1, max = Number.MAX_SAFE_
     throw new Error(`--${key} must be an integer between ${min} and ${max}`);
   }
   return value;
+}
+
+const READ_DEFAULT_LIMIT = 4000;
+const READ_MAX_LIMIT = 16000;
+const THREAD_DEFAULT_LIMIT = 10;
+const THREAD_MAX_LIMIT = 30;
+
+function memoryTarget(positional, command) {
+  const [category, id] = positional;
+  if (!category?.trim() || !id?.trim()) {
+    throw new Error(`${command} requires category and id`);
+  }
+  return { category, id };
+}
+
+function memoryPath(category, id, suffix = "", params) {
+  const base = `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(id)}${suffix}`;
+  return params ? `${base}?${new URLSearchParams(params)}` : base;
 }
 
 function categoryOption(options) {
@@ -385,6 +406,36 @@ async function main() {
         config,
       );
       break;
+    case "read": {
+      const { category, id } = memoryTarget(positional, command);
+      const offset = optionInteger(options, "offset", 0, { min: 0 });
+      const limit = optionInteger(options, "limit", READ_DEFAULT_LIMIT, { min: 1, max: READ_MAX_LIMIT });
+      result = await request(
+        memoryPath(category, id, "/read", { offset: String(offset), limit: String(limit) }),
+        "GET",
+        undefined,
+        config,
+      );
+      break;
+    }
+    case "thread": {
+      const { category, id } = memoryTarget(positional, command);
+      if (category !== "emails") throw new Error("thread is only available for the emails category");
+      const offset = optionInteger(options, "offset", 0, { min: 0 });
+      const limit = optionInteger(options, "limit", THREAD_DEFAULT_LIMIT, { min: 1, max: THREAD_MAX_LIMIT });
+      result = await request(
+        memoryPath(category, id, "/thread", { offset: String(offset), limit: String(limit) }),
+        "GET",
+        undefined,
+        config,
+      );
+      break;
+    }
+    case "open": {
+      const { category, id } = memoryTarget(positional, command);
+      result = await request(memoryPath(category, id, "/open"), "GET", undefined, config);
+      break;
+    }
     case "store":
       if (!positional[0]) throw new Error("store requires content");
       {
@@ -447,7 +498,8 @@ async function main() {
     default:
       throw new Error(`unknown command: ${command}`);
   }
-  console.log(JSON.stringify(result, null, command === "recall" && !options.full ? 0 : 2));
+  const compactOutput = ["read", "thread", "open"].includes(command) || (command === "recall" && !options.full);
+  console.log(JSON.stringify(result, null, compactOutput ? 0 : 2));
 }
 
 main().catch((error) => fail(error.message));

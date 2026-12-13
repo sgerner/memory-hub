@@ -9,6 +9,7 @@ import threading
 import hashlib
 import hmac
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Optional, List, Dict, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from fastapi import FastAPI, Header, HTTPException, Depends
@@ -97,6 +98,10 @@ INTERNAL_METADATA_KEYS = [
 ALLOWED_FILTER_OPERATORS = ("=", "!=", ">", ">=", "<", "<=", "in", "contains")
 DISALLOWED_FILTER_KEYS = {"id", "document", "embedding", *INTERNAL_METADATA_KEYS}
 SAFE_METADATA_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+EMAIL_THREAD_MAX_LIMIT = 100
+EMAIL_THREAD_MAX_NODES = 250
+EMAIL_THREAD_PREVIEW_CHARS = 1500
+EMAIL_THREAD_REQUIRED_COLUMNS = {"account", "message_id", "in_reply_to", "references_ids"}
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -1269,10 +1274,132 @@ def normalize_message_id(value: Optional[str]) -> Optional[str]:
     message_id = sanitize(value)
     if not message_id:
         return None
+    if not isinstance(message_id, str):
+        message_id = str(message_id)
     message_id = message_id.strip()
     if message_id.startswith("<") and message_id.endswith(">") and len(message_id) > 2:
         message_id = message_id[1:-1].strip()
     return message_id or None
+
+
+def normalize_thread_message_id(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    normalized = normalize_message_id(str(value))
+    return normalized.lower() if normalized else None
+
+
+def thread_reference_tokens(value: Any) -> List[str]:
+    if value is None:
+        return []
+    tokens: List[str] = []
+    for raw in str(value).split():
+        token = normalize_thread_message_id(raw)
+        if token and token not in tokens:
+            tokens.append(token)
+    return tokens
+
+
+def build_email_thread_sql(table_name: str, columns: set[str]) -> str:
+    # Each ID enters the frontier once, even if every reply references all
+    # earlier messages. A path-based UNION ALL would enumerate every route.
+    active = active_lifecycle_clause(columns, False, alias="e")
+    fields = columns & {"message_id", "in_reply_to", "references_ids", "date", "sent_at_epoch",
+                        "created_at", "sender", "receiver", "subject", "thread_headers_version"}
+    return f"""
+WITH RECURSIVE mailbox AS MATERIALIZED (
+    SELECT e.id, lower(btrim(e.message_id, ' <>')) AS msg,
+           regexp_split_to_array(translate(lower(concat_ws(' ', e.in_reply_to, e.references_ids)),
+                                            '<>', '  '), '\\s+') AS parents
+    FROM {table_name} e
+    JOIN {table_name} seed ON seed.id = %s AND seed.account = e.account
+    WHERE btrim(e.account) <> '' AND btrim(e.message_id, ' <>') <> ''
+          {f"AND {active}" if active else ""}
+), thread AS (
+    SELECT * FROM mailbox WHERE id = %s
+    UNION
+    SELECT m.* FROM thread t JOIN mailbox m
+      ON m.msg = ANY(t.parents) OR t.msg = ANY(m.parents)
+), bounded AS MATERIALIZED (
+    SELECT id FROM thread LIMIT %s
+)
+SELECT m.id, LEFT(m.document::text, %s) AS document,
+       {metadata_projection_for_columns(fields, 'm')}
+FROM bounded JOIN {table_name} m USING (id)
+"""
+
+
+def _parse_thread_timestamp(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if re.fullmatch(r"-?\d+(\.\d+)?", text):
+        try:
+            num = float(text)
+        except ValueError:
+            return None
+        magnitude = abs(num)
+        if magnitude >= 1_000_000_000_000_000:
+            return num / 1_000_000.0
+        if magnitude >= 100_000_000_000:
+            return num / 1000.0
+        return num
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00") if text.endswith("Z") else text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(text)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def _thread_chrono_sort_key(row: Any) -> tuple[bool, float]:
+    metadata = row.get("metadata") if hasattr(row, "get") else None
+    if not isinstance(metadata, dict):
+        metadata = {}
+    timestamp = None
+    for key in ("sent_at_epoch", "date", "created_at"):
+        timestamp = _parse_thread_timestamp(metadata.get(key))
+        if timestamp is not None:
+            break
+    # Stable sort: rows with equal/missing timestamps keep database order
+    # (which already falls back to id order in SQL).
+    return (timestamp is None, timestamp if timestamp is not None else 0.0)
+
+
+def _thread_message_from_row(row: Any) -> Dict[str, Any]:
+    document = row.get("document") if hasattr(row, "get") else None
+    if isinstance(document, str):
+        document = document[:EMAIL_THREAD_PREVIEW_CHARS]
+    elif document is not None:
+        document = str(document)[:EMAIL_THREAD_PREVIEW_CHARS]
+    metadata = row.get("metadata") if hasattr(row, "get") else None
+    if metadata is None:
+        metadata = {}
+    return {"id": row.get("id") if hasattr(row, "get") else None, "metadata": metadata, "document": document}
+
+
+def _fetch_single_active_email(cur, table_name: str, columns: set[str], memory_id: int):
+    active = active_lifecycle_clause(columns, False, alias="t")
+    active_sql = f" AND {active}" if active else ""
+    query = (
+        f"SELECT t.id, LEFT(t.document::text, %s) AS document, "
+        f"{metadata_projection_for_columns(columns, 't')} "
+        f"FROM {table_name} t WHERE t.id = %s{active_sql} LIMIT 1"
+    )
+    cur.execute(query, (EMAIL_THREAD_PREVIEW_CHARS, memory_id))
+    return cur.fetchone()
 
 def resolve_embedding_source(content: Optional[str], embedding_text: Optional[str]) -> Optional[str]:
     if embedding_text is not None:
@@ -1882,6 +2009,68 @@ def get_memory_endpoint(
         logger.error(f"Error in /memories/{category}/{memory_id}: {e}")
         logger.error(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/memories/emails/{memory_id}/thread")
+def get_email_thread_endpoint(
+    memory_id: str,
+    limit: int = 20,
+    offset: int = 0,
+    token: str = Depends(verify_token),
+):
+    try:
+        parsed_id = parse_memory_id(memory_id)
+        try:
+            limit_value = max(1, min(int(limit), EMAIL_THREAD_MAX_LIMIT))
+            offset_value = max(0, int(offset))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="Invalid limit or offset")
+        with get_db_connection() as conn:
+            table_name = table_for("emails")
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass(%s)", (table_name,))
+                regclass_row = cur.fetchone()
+                regclass_value = regclass_row.get("to_regclass") if hasattr(regclass_row, "get") else None
+                if not regclass_value:
+                    raise HTTPException(status_code=404, detail="Memory not found")
+                columns = existing_columns(cur, table_name)
+
+                rows = []
+                if EMAIL_THREAD_REQUIRED_COLUMNS.issubset(columns):
+                    cur.execute("SET LOCAL statement_timeout = '4s'")
+                    cur.execute(build_email_thread_sql(table_name, columns),
+                                (parsed_id, parsed_id, EMAIL_THREAD_MAX_NODES + 1, EMAIL_THREAD_PREVIEW_CHARS))
+                    rows = cur.fetchall()
+                if not rows:
+                    anchor = _fetch_single_active_email(cur, table_name, columns, parsed_id)
+                    if not anchor:
+                        raise HTTPException(404, "Memory not found")
+                    return {"messages": [] if offset_value else [_thread_message_from_row(anchor)],
+                            "total": 1, "partial": True}
+
+        partial = len(rows) > EMAIL_THREAD_MAX_NODES
+        rows = sorted(rows[:EMAIL_THREAD_MAX_NODES], key=_thread_chrono_sort_key)
+        headers = [row["metadata"] or {} for row in rows]
+        known = {normalize_thread_message_id(h.get("message_id")) for h in headers}
+        for header in headers:
+            parents = thread_reference_tokens(header.get("references_ids"))
+            parent = normalize_thread_message_id(header.get("in_reply_to"))
+            if parent:
+                parents.append(parent)
+            if any(p not in known for p in parents) or (
+                "thread_headers_version" in columns and not header.get("thread_headers_version")
+            ):
+                partial = True
+        page = rows[offset_value:offset_value + limit_value]
+        return {"messages": [_thread_message_from_row(row) for row in page],
+                "total": len(rows), "partial": partial}
+    except HTTPException:
+        raise
+    except psycopg2.errors.QueryCanceled as exc:
+        raise HTTPException(503, "Thread lookup timed out") from exc
+    except Exception as exc:
+        logger.exception("Email thread lookup failed")
+        raise HTTPException(500, "Thread lookup failed") from exc
+
 
 @app.post("/update")
 @app.post("/cascade-update")

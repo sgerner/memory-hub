@@ -1446,3 +1446,61 @@ def test_service_get_memory_validates_directly(monkeypatch):
         asyncio.run(module.service.get_memory("agent", "../emails/42"))
     assert exc_info.value.status_code == 422
     assert module.service.backend.calls == []
+
+
+def test_reader_ranges_links_and_thread_scope(monkeypatch):
+    module = app(monkeypatch)
+    monkeypatch.setenv("MEMORY_DASHBOARD_ORIGIN", "https://reader.example/")
+    headers = {"Authorization": "Bearer gateway-test"}
+    path = "/v1/memories/agent/recent-1"
+    with TestClient(module.app) as client:
+        assert client.get(path + "/read").status_code == 401
+        page = client.get(path + "/read?offset=1&limit=3", headers=headers).json()
+        assert page["text"] == "ece" and page["next_offset"] == 4
+        assert client.get(path + "/read?limit=16001", headers=headers).status_code == 422
+        assert client.get(path + "/open", headers=headers).json()["url"] == "https://reader.example/memories/agent/recent-1"
+        monkeypatch.setattr(module, "DEFAULT_CATEGORIES", ["agent"])
+        for suffix in ("read", "open", "thread", "attachments"):
+            assert client.get("/v1/memories/emails/42/" + suffix, headers=headers).status_code == 422
+
+
+def test_original_requires_worker_binding_and_rejects_symlink(tmp_path, monkeypatch):
+    import json
+    import sources
+
+    module = app(monkeypatch)
+    root = tmp_path / "vault"
+    root.mkdir()
+    state = tmp_path / "obsidian"
+    state.mkdir()
+    note = root / "note.md"
+    note.write_text("hello")
+    monkeypatch.setattr(sources, "STATE", tmp_path)
+    monkeypatch.setitem(sources.ROOTS, "obsidian", root)
+    monkeypatch.setenv("MEMORY_FILE_SOURCES", "obsidian")
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    async def fetch(*args, **kwargs):
+        return {"memory": {"id": 7, "metadata": {"file_path": "/etc/passwd"}}}
+
+    monkeypatch.setattr(module.service.backend, "get", fetch)
+    path = "/v1/memories/obsidian/7/original"
+    with TestClient(module.app) as client:
+        assert client.get(path, headers=headers).status_code == 404
+        (state / "state.json").write_text(json.dumps({str(note): {"id": "7"}}))
+        result = client.get(path, headers=headers)
+        assert result.content == b"hello"
+        assert "attachment" in result.headers["content-disposition"]
+        note.unlink()
+        note.symlink_to(state / "state.json")
+        assert client.get(path, headers=headers).status_code == 404
+
+
+@pytest.mark.parametrize("field", ["account", "folder", "UID", "uidvalidity", "message_id"])
+def test_mail_identity_reserved_for_ingestion(monkeypatch, field):
+    module = app(monkeypatch)
+    with pytest.raises(HTTPException) as error:
+        module.protect_mail_identity("emails", {field: "redirect"})
+    assert error.value.status_code == 403
+    module.protect_mail_identity("agent", {field: "allowed"})
+    module.protect_mail_identity("emails", {"label": "allowed"})

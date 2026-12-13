@@ -100,6 +100,27 @@ function memoryOutput(payload) {
   return compactJson(payload);
 }
 
+function memoryTarget(args) {
+  const category = String(args?.category ?? "");
+  const memoryId = String(args?.memoryId ?? "");
+  if (!category.trim() || !memoryId.trim()) {
+    throw new Error("category and memoryId are required");
+  }
+  return { category, memoryId };
+}
+
+function pageArgs(args, defaultLimit, maxLimit) {
+  const offset = args?.offset ?? 0;
+  const limit = args?.limit ?? defaultLimit;
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw new Error("offset must be a non-negative integer");
+  }
+  if (!Number.isInteger(limit) || limit < 1 || limit > maxLimit) {
+    throw new Error(`limit must be an integer between 1 and ${maxLimit}`);
+  }
+  return { offset, limit };
+}
+
 function memoryTools(worktree) {
   const defaultProfile = process.env.MEMORY_HUB_PROFILE || "coding";
   const configuredProject = process.env.MEMORY_HUB_PROJECT;
@@ -208,6 +229,54 @@ function memoryTools(worktree) {
       async execute(args) {
         return memoryOutput(
           await gatewayRequest(`/v1/memories/${encodeURIComponent(args.category)}/${encodeURIComponent(args.memoryId)}`)
+        );
+      },
+    }),
+    memory_read: tool({
+      description: "Read a bounded character slice of one memory. Page with offset/limit (limit is characters, max 16000) instead of memory_get when content may be long.",
+      args: {
+        category: tool.schema.string(),
+        memoryId: tool.schema.string(),
+        offset: tool.schema.number().int().min(0).optional(),
+        limit: tool.schema.number().int().min(1).max(16000).optional(),
+      },
+      async execute(args) {
+        const { category, memoryId } = memoryTarget(args);
+        const { offset, limit } = pageArgs(args, 4000, 16000);
+        const params = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+        return memoryOutput(
+          await gatewayRequest(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/read?${params}`)
+        );
+      },
+    }),
+    memory_thread: tool({
+      description: "Read a bounded page of an email thread (emails category only). Page with offset/limit (limit is messages, max 30).",
+      args: {
+        category: tool.schema.string(),
+        memoryId: tool.schema.string(),
+        offset: tool.schema.number().int().min(0).optional(),
+        limit: tool.schema.number().int().min(1).max(30).optional(),
+      },
+      async execute(args) {
+        const { category, memoryId } = memoryTarget(args);
+        if (category !== "emails") throw new Error("memory_thread is only available for the emails category");
+        const { offset, limit } = pageArgs(args, 10, 30);
+        const params = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+        return memoryOutput(
+          await gatewayRequest(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/thread?${params}`)
+        );
+      },
+    }),
+    memory_open: tool({
+      description: "Get the dashboard URL ({url, ...}) for one memory, to share with the user.",
+      args: {
+        category: tool.schema.string(),
+        memoryId: tool.schema.string(),
+      },
+      async execute(args) {
+        const { category, memoryId } = memoryTarget(args);
+        return memoryOutput(
+          await gatewayRequest(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/open`)
         );
       },
     }),

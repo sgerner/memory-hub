@@ -1,0 +1,25 @@
+# Optional read-only source access. Keep the email resolver on the private network.
+services:
+  memory-agent-gateway:
+    environment:
+      MEMORY_FILE_SOURCES: ${MEMORY_FILE_SOURCES-documents,obsidian}
+      EMAIL_SOURCE_URL: http://email-sources:3120
+    volumes:
+      - ${MEMORY_INGEST_DIR:?Set MEMORY_INGEST_DIR}:/data/ingest:ro,rslave
+      - ${MEMORY_OBSIDIAN_DIR:?Set MEMORY_OBSIDIAN_DIR}:/data/obsidian:ro
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR}/docs-worker:/source-state/documents:ro
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR}/obsidian-worker:/source-state/obsidian:ro
+  email-sources:
+    build: ./email-worker
+    command: ["python", "source_server.py"]
+    restart: unless-stopped
+    environment:
+      AGENTMEMORY_URL: ${AGENTMEMORY_URL:-http://agentmemory:3111}
+      AGENTMEMORY_TOKEN: ${AGENTMEMORY_TOKEN:?Set AGENTMEMORY_TOKEN}
+      EMAIL_ALLOWED_INTERNAL_HOSTS: ${EMAIL_ALLOWED_INTERNAL_HOSTS:-}
+    volumes:
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR}/email-worker:/app/config:ro
+    networks: [memory-internal]
+  memory-dashboard:
+    environment:
+      MEMORY_ORIGINAL_CATEGORIES: emails,${MEMORY_FILE_SOURCES-documents,obsidian}

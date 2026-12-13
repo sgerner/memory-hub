@@ -49,7 +49,12 @@ memorex recall "Why do tests use the pinned runner?"
 MEMORY_HUB_PROJECT='' memorex recall "Invoice due dates" --profile email
 memorex recall "Release decisions" --category agent --category code --limit 2
 memorex get agent 123
+memorex read agent 123 --offset 4000 --limit 4000
+memorex thread emails 456 --limit 10
+memorex open agent 123
 ```
+
+`read` returns a bounded character slice of one memory (default `--offset 0 --limit 4000`, max limit 16000); page with `--offset` instead of fetching the full record when content may be long. `thread` pages an email thread (emails category only, default `--offset 0 --limit 10`, max limit 30 messages). `open` prints the dashboard link (`{url, ...}`) for a memory. Category and id are URL-encoded; invalid offsets/limits are rejected before any request.
 
 Use `MEMORY_HUB_PROFILE` or `--profile` to select coding, email, personal or all. Use `--full` only when full records are needed. The bundled Node MCP adapters use `full: true` and accept an explicit project. They do not infer a project from the server directory. The hosted Python MCP server uses `compact: false` for full results. Keep queries within 1,000 Unicode characters. A partial response names incomplete categories. A failed request exits nonzero.
 

@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { fade, fly } from 'svelte/transition';
 	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
+	import { memoryHref } from '$lib/memory-reader';
 
 	let { data, form } = $props();
 
@@ -293,7 +294,11 @@
 								{#if provenance}
 									<p class="memory-provenance" title={provenance}>{provenance}</p>
 								{/if}
-								<p class="memory-body text-surface-200">{memory.document}</p>
+								<a
+									class="memory-body memory-source-link text-surface-200"
+									href={memoryHref(memory.category, memory.id)}
+									aria-label={`Read source: ${String(memory.document).replace(/\s+/g, ' ').trim().slice(0, 120)}`}
+								>{memory.document}</a>
 							</div>
 						{/each}
 					</div>
@@ -365,7 +370,11 @@
 								{#if provenance}
 									<p class="memory-provenance" title={provenance}>{provenance}</p>
 								{/if}
-								<p class="memory-body text-surface-200">{memory.document}</p>
+								<a
+									class="memory-body memory-source-link text-surface-200"
+									href={memoryHref(memory.category, memory.id)}
+									aria-label={`Read source: ${String(memory.document).replace(/\s+/g, ' ').trim().slice(0, 120)}`}
+								>{memory.document}</a>
 								{#if auditSummary(memory)}
 									<p class="font-mono text-[0.65rem] text-surface-500 mt-1.5">
 										{auditSummary(memory)}

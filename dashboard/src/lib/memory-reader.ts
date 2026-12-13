@@ -1,0 +1,283 @@
+import { formatMemoryDate, parseMemoryDate } from './provenance.ts';
+
+export type ReaderMemory = {
+	category: string;
+	id: string;
+	document: string;
+	metadata: Record<string, unknown>;
+};
+
+export type ThreadMessage = {
+	id: string;
+	document: string;
+	metadata: Record<string, unknown>;
+	subject: string | null;
+	sender: string | null;
+	dateLabel: string | null;
+	snippet: string;
+	isCurrent: boolean;
+	href: string | null;
+};
+
+export type ThreadPage = {
+	messages: ThreadMessage[];
+	total: number;
+	partial: boolean;
+	offset: number;
+	limit: number;
+	hasPrev: boolean;
+	hasNext: boolean;
+	prevOffset: number;
+	nextOffset: number;
+	/** 1-based bounds for "Showing X–Y of Z"; 0 when there are no messages. */
+	rangeStart: number;
+	rangeEnd: number;
+};
+
+export type Attachment = {
+	index: number;
+	name: string;
+	size: number | null;
+	sizeLabel: string | null;
+	href: string;
+};
+
+export type ProvenanceDetail = { label: string; value: string };
+
+export const THREAD_LIMIT = 10;
+
+const enc = (value: string): string => encodeURIComponent(value);
+
+export function memoryHref(category: string, id: string): string {
+	return `/memories/${enc(category)}/${enc(id)}`;
+}
+
+export function originalHref(category: string, id: string): string {
+	return `${memoryHref(category, id)}/original`;
+}
+
+export function attachmentHref(id: string, index: number): string {
+	return `/memories/emails/${enc(id)}/attachments/${enc(String(index))}`;
+}
+
+/** Parse/pagination offset from ?thread_offset= (preferred) or ?offset=. */
+export function parseThreadOffset(params: { get(name: string): string | null }): number {
+	const raw = params.get('thread_offset') ?? params.get('offset');
+	const value = Number(raw);
+	if (raw === null || raw === '' || !Number.isFinite(value)) return 0;
+	return Math.max(0, Math.floor(value));
+}
+
+export function formatBytes(size: number | null | undefined): string | null {
+	if (size === null || size === undefined || !Number.isFinite(size) || size < 0) return null;
+	if (size < 1024) return `${Math.floor(size)} B`;
+	const units = ['KB', 'MB', 'GB', 'TB'];
+	let value = size;
+	let unit = 'B';
+	for (const next of units) {
+		value /= 1024;
+		unit = next;
+		if (value < 1024) break;
+	}
+	return `${value >= 10 ? value.toFixed(1) : value.toFixed(2).replace(/0$/, '')} ${unit}`;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === 'object' && value !== null && !Array.isArray(value);
+
+export function asRecord(value: unknown): Record<string, unknown> {
+	return isRecord(value) ? value : {};
+}
+
+export function asString(value: unknown): string {
+	return typeof value === 'string' ? value : value === null || value === undefined ? '' : String(value);
+}
+
+function scalarText(value: unknown): string | null {
+	if (typeof value === 'string') return value.trim() || null;
+	if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+	if (typeof value === 'boolean') return value ? 'yes' : 'no';
+	if (Array.isArray(value)) {
+		const parts = value.map((item) => scalarText(item)).filter(Boolean);
+		return parts.length ? parts.join(', ') : null;
+	}
+	return null;
+}
+
+export function clip(value: string, limit = 240): string {
+	const text = value.replace(/\s+/g, ' ').trim();
+	return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+function metaText(metadata: Record<string, unknown>, ...keys: string[]): string | null {
+	for (const key of keys) {
+		const text = scalarText(metadata[key]);
+		if (text) return text;
+	}
+	return null;
+}
+
+export function memoryTitle(memory: { category: string; id: string; metadata?: Record<string, unknown> | null }): string {
+	const metadata = asRecord(memory.metadata);
+	const subject = metaText(metadata, 'subject', 'title');
+	if (subject) return clip(subject, 200);
+	const label = memory.category === 'emails' ? 'Email' : 'Memory';
+	return `${label} ${memory.id.slice(0, 8)}`;
+}
+
+const SENSITIVE_KEY = /password|secret|token|credential|api[_-]?key|authorization|cookie|session/i;
+
+const KNOWN_FIELDS: Array<{ keys: string[]; label: string; date?: boolean }> = [
+	{ keys: ['subject'], label: 'Subject' },
+	{ keys: ['sender', 'from'], label: 'Sender' },
+	{ keys: ['recipients', 'to', 'cc'], label: 'Recipients' },
+	{ keys: ['source', 'plugin'], label: 'Source' },
+	{ keys: ['file_path', 'filepath'], label: 'File path' },
+	{ keys: ['repo', 'repository'], label: 'Repository' },
+	{ keys: ['path'], label: 'Path' },
+	{ keys: ['memory_kind', 'kind'], label: 'Kind' },
+	{ keys: ['created_by'], label: 'Created by' },
+	{ keys: ['modified_by'], label: 'Modified by' },
+	{ keys: ['recorded_at', 'created_at', 'date', 'timestamp'], label: 'Recorded', date: true },
+	{ keys: ['updated_at'], label: 'Updated', date: true },
+	{ keys: ['lifecycle_status', 'status'], label: 'Status' },
+	{ keys: ['supersedes_id'], label: 'Supersedes' }
+];
+
+function formatDateValue(value: unknown): string | null {
+	const date = parseMemoryDate(value);
+	if (!date) return scalarText(value);
+	return date.toLocaleDateString('en-US', {
+		month: 'short',
+		day: 'numeric',
+		year: 'numeric',
+		hour: 'numeric',
+		minute: '2-digit',
+		timeZone: 'UTC'
+	});
+}
+
+/** Curated, developer-safe provenance rows for the reader sidebar. */
+export function buildProvenanceDetails(memory: ReaderMemory): ProvenanceDetail[] {
+	const metadata = asRecord(memory.metadata);
+	const details: ProvenanceDetail[] = [
+		{ label: 'Category', value: memory.category },
+		{ label: 'ID', value: memory.id }
+	];
+	const usedKeys = new Set<string>();
+
+	for (const field of KNOWN_FIELDS) {
+		for (const key of field.keys) {
+			if (!(key in metadata)) continue;
+			const value = field.date ? formatDateValue(metadata[key]) : scalarText(metadata[key]);
+			usedKeys.add(key);
+			if (!value) continue;
+			details.push({ label: field.label, value: clip(value, 240) });
+			break;
+		}
+	}
+
+	const extras = Object.keys(metadata)
+		.filter((key) => !usedKeys.has(key) && !SENSITIVE_KEY.test(key))
+		.sort()
+		.slice(0, 12);
+	for (const key of extras) {
+		const value = scalarText(metadata[key]);
+		if (!value) continue;
+		details.push({ label: key.replace(/_/g, ' '), value: clip(value, 240) });
+	}
+	return details;
+}
+
+export function threadSnippet(document: string, limit = 280): string {
+	return clip(document, limit);
+}
+
+export function normalizeThreadMessage(
+	raw: unknown,
+	currentId: string
+): ThreadMessage | null {
+	const record = asRecord(raw);
+	const id = asString(record.id).trim();
+	const document = asString(record.document);
+	const metadata = asRecord(record.metadata);
+	if (!id && !document.trim()) return null;
+	const subject = metaText(metadata, 'subject', 'title');
+	const sender = metaText(metadata, 'sender', 'from');
+	return {
+		id,
+		document,
+		metadata,
+		subject: subject ? clip(subject, 160) : null,
+		sender: sender ? clip(sender, 120) : null,
+		dateLabel: formatMemoryDate({ metadata }),
+		snippet: threadSnippet(document),
+		isCurrent: Boolean(id) && id === currentId,
+		href: id ? memoryHref('emails', id) : null
+	};
+}
+
+export function normalizeThread(
+	raw: unknown,
+	offset: number,
+	limit: number,
+	currentId: string
+): ThreadPage {
+	const record = asRecord(raw);
+	const messages = (Array.isArray(record.messages) ? record.messages : [])
+		.map((message) => normalizeThreadMessage(message, currentId))
+		.filter((message): message is ThreadMessage => message !== null);
+	const rawTotal = Number(record.total);
+	const total = Number.isFinite(rawTotal) && rawTotal >= 0 ? Math.floor(rawTotal) : offset + messages.length;
+	const hasPrev = offset > 0;
+	const hasNext = offset + limit < total;
+	return {
+		messages,
+		total,
+		partial: record.partial === true,
+		offset,
+		limit,
+		hasPrev,
+		hasNext,
+		prevOffset: Math.max(0, offset - limit),
+		nextOffset: offset + limit,
+		rangeStart: messages.length ? offset + 1 : 0,
+		rangeEnd: offset + messages.length
+	};
+}
+
+export function normalizeAttachments(raw: unknown, emailId: string): Attachment[] {
+	const record = asRecord(raw);
+	const list = Array.isArray(record.attachments) ? record.attachments : [];
+	const seen = new Set<number>();
+	const attachments: Attachment[] = [];
+	for (const item of list) {
+		const entry = asRecord(item);
+		const indexRaw = Number(entry.index);
+		if (!Number.isFinite(indexRaw) || indexRaw < 0) continue;
+		const index = Math.floor(indexRaw);
+		if (seen.has(index)) continue;
+		seen.add(index);
+		const sizeRaw = Number(entry.size);
+		const size = Number.isFinite(sizeRaw) && sizeRaw >= 0 ? sizeRaw : null;
+		const name = asString(entry.name).trim() || `Attachment ${index + 1}`;
+		attachments.push({
+			index,
+			name: clip(name, 160),
+			size,
+			sizeLabel: formatBytes(size),
+			href: attachmentHref(emailId, index)
+		});
+	}
+	return attachments.sort((a, b) => a.index - b.index);
+}
+
+export function normalizeMemory(raw: unknown, fallbackCategory: string, fallbackId: string): ReaderMemory {
+	const record = asRecord(raw);
+	return {
+		category: asString(record.category).trim() || fallbackCategory,
+		id: asString(record.id).trim() || fallbackId,
+		document: asString(record.document),
+		metadata: asRecord(record.metadata)
+	};
+}

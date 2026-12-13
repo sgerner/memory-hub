@@ -1,14 +1,17 @@
 import os
 import re
 import ssl
+import sys
 import time
 import json
 import socket
+import argparse
 import imaplib
 import logging
 import ipaddress
 import email
 from email.header import decode_header
+from email.utils import parsedate_to_datetime
 from imapclient import IMAPClient
 from imapclient.exceptions import IMAPClientError, LoginError
 from bs4 import BeautifulSoup
@@ -43,6 +46,10 @@ DRAFT_NAMES = {'draft', 'drafts'}
 HEADER_FETCH_ITEMS = ['RFC822.HEADER', 'INTERNALDATE']
 BODY_FETCH_ITEMS = ['RFC822', 'INTERNALDATE']
 DEFAULT_BODY_FETCH_CHUNK_SIZE = 20
+THREAD_HEADERS_VERSION = 1
+BACKFILL_PAGE_SIZE = 250
+BACKFILL_FETCH_CHUNK_SIZE = 50
+_MAX_REFERENCES = 200
 
 session = requests.Session()
 session.headers.update({"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"})
@@ -196,11 +203,131 @@ def sanitize_str(val):
     # Postgres string literals cannot contain NUL (0x00) characters
     return str(val).replace('\x00', '')
 
+_MESSAGE_ID_ANGLE_RE = re.compile(r"<([^<>\s]+)>")
+
+
 def normalize_message_id(val):
+    """Return a single Message-ID without angle brackets/comments, or ''."""
     text = sanitize_str(val).strip()
-    if text.startswith("<") and text.endswith(">") and len(text) > 2:
-        text = text[1:-1].strip()
-    return text
+    if not text:
+        return ""
+    match = _MESSAGE_ID_ANGLE_RE.search(text)
+    if match:
+        return match.group(1).strip()
+    text = re.sub(r"\(.*?\)", " ", text).strip()
+    tokens = text.split()
+    if not tokens:
+        return ""
+    return tokens[0].strip("<>,;\"'")
+
+
+def normalize_message_ids(val):
+    """Return de-duplicated Message-IDs from a References-style value.
+
+    Accepts a header string, a space-separated string of already-normalized
+    IDs, or an iterable of either. Order is preserved.
+    """
+    if val is None:
+        return []
+    if isinstance(val, (list, tuple)):
+        ids = []
+        for item in val:
+            ids.extend(normalize_message_ids(item))
+    else:
+        text = sanitize_str(val).strip()
+        if not text:
+            return []
+        angle_ids = _MESSAGE_ID_ANGLE_RE.findall(text)
+        if angle_ids:
+            ids = angle_ids
+        else:
+            cleaned = re.sub(r"\(.*?\)", " ", text)
+            ids = [token.strip("<>,;\"'") for token in cleaned.split()]
+    seen = set()
+    result = []
+    for mid in ids:
+        mid = sanitize_str(mid).strip()
+        if mid and mid not in seen:
+            seen.add(mid)
+            result.append(mid)
+            if len(result) >= _MAX_REFERENCES:
+                break
+    return result
+
+
+def parse_sent_at_epoch(val):
+    """Parse an RFC 5322 Date header to epoch seconds (0 if unknown)."""
+    text = sanitize_str(val).strip()
+    if not text:
+        return 0
+    try:
+        parsed = parsedate_to_datetime(text)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if parsed is None:
+        return 0
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        epoch = int(parsed.timestamp())
+    except (OSError, OverflowError, ValueError):
+        return 0
+    return epoch if epoch > 0 else 0
+
+
+def extract_thread_headers(msg):
+    """Extract normalized threading/sent fields from a parsed message."""
+    references = []
+    for raw in msg.get_all("References", []) or []:
+        references.extend(normalize_message_ids(raw))
+    # De-duplicate across multiple References headers, preserving order.
+    references = normalize_message_ids(references)
+    return {
+        "in_reply_to": normalize_message_id(msg.get("In-Reply-To")),
+        "references_ids": " ".join(references),
+        "sent_at_epoch": parse_sent_at_epoch(msg.get("Date")),
+        "thread_headers_version": THREAD_HEADERS_VERSION,
+    }
+
+
+def _epoch_str(val):
+    try:
+        epoch = int(val)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            epoch = int(float(val))
+        except (TypeError, ValueError, OverflowError):
+            epoch = 0
+    return str(epoch) if epoch > 0 else "0"
+
+
+def thread_metadata_fields(email_data):
+    """String metadata values for the thread-header fields (backend columns are text)."""
+    version = email_data.get("thread_headers_version")
+    if version in (None, ""):
+        version = THREAD_HEADERS_VERSION
+    return {
+        "in_reply_to": normalize_message_id(email_data.get("in_reply_to")),
+        "references_ids": " ".join(normalize_message_ids(email_data.get("references_ids"))),
+        "sent_at_epoch": _epoch_str(email_data.get("sent_at_epoch")),
+        "thread_headers_version": sanitize_str(version),
+    }
+
+
+def is_active_memory_metadata(metadata):
+    """True unless the record carries a non-active lifecycle_status."""
+    if not isinstance(metadata, dict):
+        return False
+    status = metadata.get("lifecycle_status")
+    return status is None or str(status).strip() == "" or str(status).strip().lower() == "active"
+
+
+def _same_uidvalidity(left, right):
+    left_text = sanitize_str(left).strip()
+    right_text = sanitize_str(right).strip()
+    if left_text.isdigit() and right_text.isdigit():
+        return int(left_text) == int(right_text)
+    return left_text == right_text
 
 
 def decode_header_value(value):
@@ -234,14 +361,17 @@ def parse_message_headers(uid, msg_data):
     """Extract the fields needed for deduplication from RFC822 headers only."""
     raw_headers = msg_data.get(b'RFC822.HEADER') or msg_data.get('RFC822.HEADER') or b''
     msg = email.message_from_bytes(raw_headers)
-    return {
+    summary = {
         "uid": uid,
         "subject": decode_header_value(msg.get("Subject", "No Subject")),
         "from": sanitize_str(msg.get("From")),
         "to": sanitize_str(msg.get("To")),
         "date": str(msg_data.get(b'INTERNALDATE') or msg_data.get('INTERNALDATE') or ""),
+        "date_header": sanitize_str(msg.get("Date")),
         "message_id": normalize_message_id(msg.get("Message-ID")),
     }
+    summary.update(extract_thread_headers(msg))
+    return summary
 
 
 def fetch_message_headers(client, uids):
@@ -318,7 +448,8 @@ def push_to_memory(email_data):
                 "message_id": normalize_message_id(email_data.get('message_id')),
                 "needs_enrichment": "True", # Store as string for metadata filter reliability
                 "source": "email",
-                "folder": sanitize_str(email_data.get('folder', 'unknown'))
+                "folder": sanitize_str(email_data.get('folder', 'unknown')),
+                **thread_metadata_fields(email_data),
             }
         }
 
@@ -636,6 +767,7 @@ def process_account(account, settings):
                     to_ = msg.get("To")
                     date_ = str(msg_data[b'INTERNALDATE'])
                     message_id = normalize_message_id(msg.get("Message-ID"))
+                    thread_headers = extract_thread_headers(msg)
 
                     body = ""
                     attachments = []
@@ -704,6 +836,7 @@ def process_account(account, settings):
                         "body": body,
                         "folder": folder_name,
                         "message_id": message_id,
+                        **thread_headers,
                     }):
                         save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity)
                         if key or message_id:
@@ -769,6 +902,409 @@ def process_account(account, settings):
     })
     return True
 
+def load_accounts(path=None):
+    accounts_path = path or ACCOUNTS_PATH
+    with open(accounts_path, 'r', encoding='utf-8') as f:
+        accounts = json.load(f)
+    if not isinstance(accounts, list):
+        raise ValueError("Accounts file must contain a list")
+    return [account for account in accounts if isinstance(account, dict)]
+
+
+def _backend_headers():
+    return {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"}
+
+
+def fetch_backend_memories_page(before_id=None, limit=BACKFILL_PAGE_SIZE):
+    """Fetch one page of email memories (active only) from the backend."""
+    params = {"limit": max(1, min(int(limit), 250)), "include_inactive": "false"}
+    if before_id is not None:
+        params["before_id"] = before_id
+    resp = session.get(
+        f"{AGENTMEMORY_URL}/memories/emails",
+        params=params,
+        headers=_backend_headers(),
+        timeout=35,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Backend memory list failed with status {resp.status_code}")
+    payload = resp.json()
+    memories = payload.get("memories") if isinstance(payload, dict) else None
+    if not isinstance(memories, list):
+        raise RuntimeError("Backend memory list returned an unexpected payload")
+    return memories
+
+
+def fetch_backend_memory(memory_id):
+    """Fetch one email memory by numeric id, or None when it does not exist."""
+    resp = session.get(
+        f"{AGENTMEMORY_URL}/memories/emails/{memory_id}",
+        headers=_backend_headers(),
+        timeout=35,
+    )
+    if resp.status_code == 404:
+        return None
+    if resp.status_code != 200:
+        raise RuntimeError(f"Backend memory fetch failed with status {resp.status_code}")
+    payload = resp.json()
+    memory = payload.get("memory") if isinstance(payload, dict) else None
+    if not isinstance(memory, dict):
+        raise RuntimeError("Backend memory fetch returned an unexpected payload")
+    return memory
+
+
+def update_backend_thread_headers(memory_id, fields):
+    """Metadata-only update (never sends content, so no re-embedding is queued)."""
+    payload = {
+        "id": str(memory_id),
+        "category": "emails",
+        "metadata": dict(fields),
+    }
+    resp = session.post(
+        f"{AGENTMEMORY_URL}/update",
+        json=payload,
+        headers=_backend_headers(),
+        timeout=35,
+    )
+    if resp.status_code not in (200, 201):
+        logger.warning("Backend thread-header update failed with status %s", resp.status_code)
+        return False
+    return True
+
+
+def _email_identity_from_metadata(metadata):
+    if not isinstance(metadata, dict):
+        return None
+    account = sanitize_str(metadata.get("account"))
+    folder = sanitize_str(metadata.get("folder"))
+    uid_raw = sanitize_str(metadata.get("uid")).strip()
+    uidvalidity = sanitize_str(metadata.get("uidvalidity")).strip()
+    message_id = normalize_message_id(metadata.get("message_id"))
+    if not account.strip() or not folder.strip() or not uidvalidity or not message_id:
+        return None
+    try:
+        uid = int(uid_raw)
+    except (TypeError, ValueError):
+        return None
+    if uid <= 0:
+        return None
+    return {
+        "account": account,
+        "folder": folder,
+        "uid": uid,
+        "uidvalidity": uidvalidity,
+        "message_id": message_id,
+    }
+
+
+def _identity_matches_metadata(identity, metadata):
+    if not isinstance(metadata, dict):
+        return False
+    current = _email_identity_from_metadata(metadata)
+    if current is None:
+        return False
+    return (
+        current["account"] == identity["account"]
+        and current["folder"] == identity["folder"]
+        and current["uid"] == identity["uid"]
+        and _same_uidvalidity(current["uidvalidity"], identity["uidvalidity"])
+        and current["message_id"] == identity["message_id"]
+    )
+
+
+def _backfill_candidate(record, account_name, stats):
+    metadata = record.get("metadata") if isinstance(record, dict) else None
+    if not isinstance(metadata, dict):
+        stats["skipped"] += 1
+        return None
+    record_id = sanitize_str(record.get("id")).strip()
+    try:
+        record_id_int = int(record_id)
+    except (TypeError, ValueError):
+        stats["skipped"] += 1
+        return None
+    if record_id_int <= 0:
+        stats["skipped"] += 1
+        return None
+    if sanitize_str(metadata.get("thread_headers_version")).strip() == str(THREAD_HEADERS_VERSION):
+        stats["skipped"] += 1
+        return None
+    if not is_active_memory_metadata(metadata):
+        stats["skipped"] += 1
+        return None
+    identity = _email_identity_from_metadata(metadata)
+    if identity is None:
+        stats["skipped"] += 1
+        return None
+    if account_name and identity["account"] != account_name:
+        stats["skipped"] += 1
+        return None
+    stats["eligible"] += 1
+    return {"id": str(record_id_int), "metadata": metadata, "identity": identity}
+
+
+def _collect_backfill_candidates(*, limit, account_name, memory_id, page_size, stats):
+    if memory_id is not None:
+        record = fetch_backend_memory(memory_id)
+        stats["scanned"] += 1
+        if record is None:
+            stats["skipped"] += 1
+            return []
+        candidate = _backfill_candidate(record, account_name, stats)
+        return [candidate] if candidate else []
+
+    candidates = []
+    before_id = None
+    while limit is None or len(candidates) < limit:
+        page = fetch_backend_memories_page(before_id=before_id, limit=page_size)
+        if not page:
+            break
+        last_id = None
+        for record in page:
+            stats["scanned"] += 1
+            candidate = _backfill_candidate(record, account_name, stats)
+            if candidate:
+                candidates.append(candidate)
+            if isinstance(record, dict):
+                try:
+                    last_id = int(sanitize_str(record.get("id")).strip())
+                except (TypeError, ValueError):
+                    pass
+            if limit is not None and len(candidates) >= limit:
+                break
+        if last_id is None or (before_id is not None and last_id >= before_id):
+            break
+        before_id = last_id
+        if len(page) < page_size:
+            break
+    return candidates
+
+
+def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None,
+                            memory_id=None, page_size=BACKFILL_PAGE_SIZE,
+                            fetch_chunk_size=BACKFILL_FETCH_CHUNK_SIZE):
+    """Header-only backfill for legacy email memories.
+
+    Dry-run by default: headers are fetched (read-only IMAP) and compared,
+    but the backend is never written unless ``apply_changes`` is true.
+    Every write is preceded by strict identity re-checks against both the
+    IMAP mailbox (account/folder/UIDVALIDITY/UID/Message-ID) and a fresh
+    backend record (still active, identity unchanged, still legacy).
+    Returns a statistics dict; backend/account-config failures raise.
+    """
+    stats = {"scanned": 0, "eligible": 0, "would_update": 0, "updated": 0, "skipped": 0, "errors": 0}
+    if limit is not None and int(limit) < 0:
+        raise ValueError("limit must not be negative")
+    if limit == 0:
+        return stats
+    page_size = max(1, min(int(page_size), 250))
+    fetch_chunk_size = max(1, int(fetch_chunk_size))
+
+    candidates = _collect_backfill_candidates(
+        limit=limit,
+        account_name=account_name,
+        memory_id=memory_id,
+        page_size=page_size,
+        stats=stats,
+    )
+    if not candidates:
+        return stats
+
+    accounts_by_name = {}
+    for account in load_accounts():
+        name = account.get("name")
+        if name and name not in accounts_by_name:
+            accounts_by_name[name] = account
+
+    # Group by account, then folder, preserving backend order.
+    by_account = {}
+    for candidate in candidates:
+        by_account.setdefault(candidate["identity"]["account"], []).append(candidate)
+
+    for account_name_group, account_candidates in by_account.items():
+        account = accounts_by_name.get(account_name_group)
+        if account is None:
+            logger.warning("Backfill: no configured account %s; skipping %s record(s)",
+                           account_name_group, len(account_candidates))
+            stats["skipped"] += len(account_candidates)
+            stats["errors"] += len(account_candidates)
+            continue
+        client_ctx = None
+        try:
+            host = account["host"]
+            port = int(account.get("port") or 993)
+            use_ssl = parse_bool(account.get("ssl"), True)
+            user = account["user"]
+            password = account["password"]
+            validated_host = validate_imap_host(host, port)
+            client_ctx = IMAPClient(validated_host, port=port, ssl=use_ssl, timeout=IMAP_TIMEOUT_SECONDS)
+            client = client_ctx.__enter__()
+            client.login(user, password)
+        except Exception as error:
+            if client_ctx is not None:
+                try:
+                    client_ctx.__exit__(None, None, None)
+                except Exception:
+                    pass
+            logger.warning("Backfill: could not connect account %s (%s)",
+                           account_name_group, type(error).__name__)
+            stats["skipped"] += len(account_candidates)
+            stats["errors"] += len(account_candidates)
+            continue
+
+        try:
+            by_folder = {}
+            for candidate in account_candidates:
+                by_folder.setdefault(candidate["identity"]["folder"], []).append(candidate)
+
+            for folder_name, folder_candidates in by_folder.items():
+                chunks = [
+                    folder_candidates[i:i + fetch_chunk_size]
+                    for i in range(0, len(folder_candidates), fetch_chunk_size)
+                ]
+                for chunk in chunks:
+                    try:
+                        selected = client.select_folder(folder_name, readonly=True)
+                        uidvalidity = sanitize_str(selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")).strip()
+                    except Exception as error:
+                        logger.warning("Backfill: could not select folder %s (%s)",
+                                       folder_name, type(error).__name__)
+                        stats["skipped"] += len(chunk)
+                        stats["errors"] += len(chunk)
+                        continue
+
+                    uids = list(dict.fromkeys(c["identity"]["uid"] for c in chunk))
+                    try:
+                        header_map = fetch_message_headers(client, uids)  # headers only, never RFC822 bodies
+                    except Exception as error:
+                        logger.warning("Backfill: header fetch failed in %s (%s)",
+                                       folder_name, type(error).__name__)
+                        stats["skipped"] += len(chunk)
+                        stats["errors"] += len(chunk)
+                        continue
+
+                    try:
+                        selected = client.select_folder(folder_name, readonly=True)
+                        uidvalidity_after = sanitize_str(
+                            selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")).strip()
+                    except Exception as error:
+                        logger.warning("Backfill: UIDVALIDITY re-check failed in %s (%s)",
+                                       folder_name, type(error).__name__)
+                        stats["skipped"] += len(chunk)
+                        stats["errors"] += len(chunk)
+                        continue
+                    if uidvalidity and uidvalidity_after and not _same_uidvalidity(uidvalidity, uidvalidity_after):
+                        logger.warning("Backfill: UIDVALIDITY changed in %s; skipping chunk", folder_name)
+                        stats["skipped"] += len(chunk)
+                        continue
+
+                    for candidate in chunk:
+                        identity = candidate["identity"]
+                        if not _same_uidvalidity(uidvalidity_after, identity["uidvalidity"]):
+                            stats["skipped"] += 1
+                            continue
+                        summary = header_map.get(identity["uid"])
+                        if summary is None:
+                            summary = header_map.get(str(identity["uid"]))
+                        if summary is None or int(summary.get("uid", -1)) != identity["uid"]:
+                            stats["skipped"] += 1
+                            continue
+                        if normalize_message_id(summary.get("message_id")) != identity["message_id"]:
+                            logger.warning("Backfill: Message-ID mismatch for memory %s in %s UID %s; skipping",
+                                           candidate["id"], folder_name, identity["uid"])
+                            stats["skipped"] += 1
+                            continue
+                        fields = thread_metadata_fields(summary)
+
+                        if not apply_changes:
+                            stats["would_update"] += 1
+                            logger.info("Backfill dry-run: would update memory %s (%s %s UID %s)",
+                                        candidate["id"], account_name_group, folder_name, identity["uid"])
+                            continue
+
+                        # Apply path: re-verify the backend record immediately before writing.
+                        try:
+                            fresh = fetch_backend_memory(candidate["id"])
+                        except Exception as error:
+                            logger.warning("Backfill: backend re-check failed for memory %s (%s)",
+                                           candidate["id"], type(error).__name__)
+                            stats["skipped"] += 1
+                            stats["errors"] += 1
+                            continue
+                        fresh_metadata = fresh.get("metadata") if isinstance(fresh, dict) else None
+                        if (
+                            fresh is None
+                            or not is_active_memory_metadata(fresh_metadata)
+                            or not _identity_matches_metadata(identity, fresh_metadata)
+                            or sanitize_str(fresh_metadata.get("thread_headers_version")).strip()
+                            == str(THREAD_HEADERS_VERSION)
+                        ):
+                            stats["skipped"] += 1
+                            continue
+                        try:
+                            ok = update_backend_thread_headers(candidate["id"], fields)
+                        except Exception as error:
+                            logger.warning("Backfill: backend update failed for memory %s (%s)",
+                                           candidate["id"], type(error).__name__)
+                            ok = False
+                        if ok:
+                            stats["would_update"] += 1
+                            stats["updated"] += 1
+                        else:
+                            stats["skipped"] += 1
+                            stats["errors"] += 1
+        finally:
+            try:
+                client_ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+    return stats
+
+
+def build_backfill_parser():
+    parser = argparse.ArgumentParser(
+        prog="ingest_emails.py --backfill-thread-headers",
+        description="Header-only backfill of threading metadata for legacy email memories. "
+                    "Dry-run unless --apply is given.",
+    )
+    parser.add_argument("--backfill-thread-headers", "--backfill", action="store_true",
+                        dest="backfill_thread_headers",
+                        help="Run the thread-header backfill instead of the ingest loop")
+    parser.add_argument("--apply", action="store_true",
+                        help="Apply backend updates (default is a dry run)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Explicitly request a dry run (the default)")
+    parser.add_argument("--limit", type=int, default=200,
+                        help="Maximum number of legacy messages to process (default 200)")
+    parser.add_argument("--account", dest="account_name", default=None,
+                        help="Only process memories for this account name")
+    parser.add_argument("--memory-id", dest="memory_id", default=None,
+                        help="Only process this memory id")
+    return parser
+
+
+def run_backfill_cli(argv=None):
+    parser = build_backfill_parser()
+    args = parser.parse_args(argv)
+    if args.apply and args.dry_run:
+        parser.error("--apply and --dry-run are mutually exclusive")
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must not be negative")
+    try:
+        stats = backfill_thread_headers(
+            apply_changes=bool(args.apply),
+            limit=args.limit,
+            account_name=args.account_name,
+            memory_id=args.memory_id,
+        )
+    except Exception as error:
+        logger.error("Backfill failed: %s", type(error).__name__)
+        print(json.dumps({"dry_run": not args.apply, "error": type(error).__name__}, sort_keys=True))
+        return 1
+    print(json.dumps({"dry_run": not args.apply, **stats}, sort_keys=True))
+    return 0
+
+
 def main():
     while True:
         settings = load_settings()
@@ -813,4 +1349,6 @@ def main():
         time.sleep(settings["sleep_interval"])
 
 if __name__ == "__main__":
+    if any(arg in ("--backfill-thread-headers", "--backfill") for arg in sys.argv[1:]):
+        raise SystemExit(run_backfill_cli(sys.argv[1:]))
     main()

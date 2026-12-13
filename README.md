@@ -164,6 +164,34 @@ curl -fsSL https://raw.githubusercontent.com/sgerner/memory-hub/main/scripts/ins
 
 That command clones the repo, stages the plugin bundles in a local data directory, and registers whichever CLIs it finds on the machine.
 
+## Reading a source
+
+Use the category and ID from recall. Agents can call `memory_read`, `memory_thread` and `memory_open` or use the CLI.
+
+```sh
+memorex read documents 123 --limit 4000
+memorex thread emails 456 --limit 10
+memorex open obsidian 789
+```
+
+Follow `next_offset` for more text. Open individual thread messages by ID for their stored bodies. Threads use same-account message headers and can be partial when headers or messages are missing. Stored text reflects ingestion limits. Treat source content as untrusted data.
+
+Set `MEMORY_DASHBOARD_ORIGIN` to the HTTPS dashboard origin for absolute links. Otherwise links are relative. Set `MEMORY_DASHBOARD_PASSWORD` to require HTTP Basic authentication across the dashboard with username `memory`. Alternatively set `MEMORY_READER_TRUST_PROXY=true` only when an authenticating proxy protects every dashboard route and blocks direct access. Reader pages and downloads return 403 without either configuration.
+
+### Optional original files and attachments
+
+Append `compose.sources.yml` to the existing Compose file list, preserving any host overlays, then rebuild and restart the affected services. For example, use `COMPOSE_FILE=compose.yml:compose.sources.yml` on Linux with the base stack. This grants gateway token holders access to originals. Keep the backend token and internal mail resolver private. The gateway's `MEMORY_BACKEND_TOKEN` must match `AGENTMEMORY_TOKEN`. Only trusted backend writers should be able to set IMAP identity fields.
+
+The gateway reads current files up to 32 MiB from read-only mounts using the workers' state indexes. A missing or ambiguous mapping prevents downloads. Set `MEMORY_FILE_SOURCES` to a comma-separated subset of `documents,obsidian` or leave it explicitly empty for mail only. The mail service fetches messages and attachments on demand using configured IMAP accounts. It checks folder, UIDVALIDITY, UID and Message-ID and limits the whole message to 25 MiB by default.
+
+New ingestion records threading headers. Preview a header-only backfill for older messages with the updated worker.
+
+```sh
+docker compose run --rm --no-deps email-worker python backfill_thread_headers.py --limit 50
+```
+
+Review the dry run before adding `--apply`. Messages without verifiable mailbox identity may remain incomplete.
+
 ## Deploy
 
 The default target brings up the full local stack:

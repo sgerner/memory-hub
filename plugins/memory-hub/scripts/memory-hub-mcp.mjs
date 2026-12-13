@@ -301,6 +301,69 @@ server.registerTool(
 );
 
 server.registerTool(
+  "memory_read",
+  {
+    description: "Read a bounded character slice of one memory. Page with offset/limit (limit is characters, max 16000) instead of memory_get when content may be long.",
+    inputSchema: z.object({
+      category: z.string().min(1),
+      memoryId: z.string().min(1),
+      offset: z.number().int().min(0).optional(),
+      limit: z.number().int().min(1).max(16000).optional(),
+    }),
+  },
+  async ({ category, memoryId, offset, limit }) =>
+    textResult(
+      await gatewayRequest(
+        `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/read?${new URLSearchParams({
+          offset: String(offset ?? 0),
+          limit: String(limit ?? 4000),
+        })}`
+      )
+    )
+);
+
+server.registerTool(
+  "memory_thread",
+  {
+    description: "Read a bounded page of an email thread (emails category only). Page with offset/limit (limit is messages, max 30).",
+    inputSchema: z.object({
+      category: z.string().min(1),
+      memoryId: z.string().min(1),
+      offset: z.number().int().min(0).optional(),
+      limit: z.number().int().min(1).max(30).optional(),
+    }),
+  },
+  async ({ category, memoryId, offset, limit }) => {
+    if (category !== "emails") {
+      throw new Error("memory_thread is only available for the emails category");
+    }
+    return textResult(
+      await gatewayRequest(
+        `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/thread?${new URLSearchParams({
+          offset: String(offset ?? 0),
+          limit: String(limit ?? 10),
+        })}`
+      )
+    );
+  }
+);
+
+server.registerTool(
+  "memory_open",
+  {
+    description: "Get the dashboard URL ({url, ...}) for one memory, to share with the user.",
+    inputSchema: z.object({
+      category: z.string().min(1),
+      memoryId: z.string().min(1),
+    }),
+  },
+  async ({ category, memoryId }) =>
+    textResult(
+      await gatewayRequest(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/open`)
+    )
+);
+
+server.registerTool(
   "memory_patch",
   {
     description: "Patch memory content or metadata.",

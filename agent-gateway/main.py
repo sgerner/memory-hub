@@ -11,6 +11,9 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
+import sources
+from starlette.background import BackgroundTask
+from starlette.responses import StreamingResponse, Response
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -403,11 +406,19 @@ def lifecycle_status_for(memory: dict[str, Any]) -> str:
     return (memory.get("metadata") or {}).get("lifecycle_status") or "active"
 
 
+def protect_mail_identity(category: str, metadata: dict[str, Any]) -> None:
+    # Only the trusted ingestion backend may bind a record to an IMAP message.
+    identity = {"account", "folder", "uid", "uidvalidity", "message_id"}
+    if category == "emails" and any(key.lower() in identity for key in metadata):
+        raise HTTPException(403, "Mailbox identity is managed by ingestion")
+
+
 class MemoryService:
     def __init__(self, backend: Backend) -> None:
         self.backend = backend
 
     async def store(self, item: MemoryStore, supersedes_id: str | None = None) -> dict[str, Any]:
+        protect_mail_identity(item.category, item.metadata)
         metadata = {
             **item.metadata,
             "source": item.metadata.get("source", "agent"),
@@ -613,6 +624,7 @@ class MemoryService:
         return await self.backend.get("/queue-status")
 
     async def patch(self, category: str, memory_id: str, patch: MemoryPatch) -> dict[str, Any]:
+        protect_mail_identity(category, patch.metadata)
         metadata = {
             **patch.metadata,
             "modified_by": patch.source_agent,
@@ -681,6 +693,7 @@ class MemoryService:
         return {"category": category, "id": memory_id, "status": status_value, **result}
 
     async def supersede(self, item: MemorySupersede) -> dict[str, Any]:
+        protect_mail_identity(item.category, item.metadata)
         now = utc_now()
         metadata = {
             **item.metadata,
@@ -830,6 +843,43 @@ async def memory_get(category: str, memory_id: str) -> dict[str, Any]:
     return await service.get_memory(category, memory_id)
 
 
+async def active_memory(category: str, memory_id: str):
+    memory = await service.get_memory(category, memory_id)
+    if lifecycle_status_for(memory) != "active" or str(memory.get("id")) != memory_id:
+        raise HTTPException(404, "Memory not found")
+    return memory
+
+
+@mcp.tool()
+async def memory_read(category: str, memory_id: str, offset: int = 0, limit: int = 4000) -> dict[str, Any]:
+    """Read a bounded character range of untrusted stored text. Continue at next_offset."""
+    if offset < 0 or not 1 <= limit <= 16000:
+        raise HTTPException(422, "Expected offset >= 0 and limit 1–16000")
+    memory = await active_memory(category, memory_id)
+    document = memory.get("document") or ""
+    end = min(offset + limit, len(document))
+    return {"category": category, "id": memory_id, "offset": offset, "total": len(document),
+            "text": document[offset:end], "next_offset": end if end < len(document) else None}
+
+
+@mcp.tool()
+async def memory_open(category: str, memory_id: str) -> dict[str, str]:
+    """Return the dashboard reader URL for an active source. No access credentials are embedded."""
+    await active_memory(category, memory_id)
+    origin = os.getenv("MEMORY_DASHBOARD_ORIGIN", "").rstrip("/")
+    return {"category": category, "id": memory_id, "url": f"{origin}/memories/{category}/{memory_id}"}
+
+
+@mcp.tool()
+async def memory_thread(memory_id: str, offset: int = 0, limit: int = 10) -> dict[str, Any]:
+    """Read email conversation previews. Use memory_read for individual untrusted messages."""
+    require_category("emails")
+    require_memory_id(memory_id)
+    if offset < 0 or not 1 <= limit <= 30:
+        raise HTTPException(422, "Expected offset >= 0 and limit 1–30")
+    return await service.backend.get(f"/memories/emails/{memory_id}/thread", {"limit": limit, "offset": offset})
+
+
 @mcp.tool()
 async def memory_overview(sample_limit: int = 10) -> dict[str, Any]:
     """Return a compact category overview and recent memory sample."""
@@ -920,6 +970,82 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Personal Memory Hub Gateway", version="0.1.0", lifespan=lifespan)
+
+
+@app.get("/v1/memories/{category}/{memory_id}/read", dependencies=[Depends(require_gateway_token)])
+async def read_source(category: str, memory_id: str, offset: int = 0, limit: int = 4000):
+    return await memory_read(category, memory_id, offset, limit)
+
+
+@app.get("/v1/memories/{category}/{memory_id}/open", dependencies=[Depends(require_gateway_token)])
+async def open_source(category: str, memory_id: str):
+    return await memory_open(category, memory_id)
+
+
+@app.get("/v1/memories/emails/{memory_id}/thread", dependencies=[Depends(require_gateway_token)])
+async def read_thread(memory_id: str, offset: int = 0, limit: int = 10):
+    return await memory_thread(memory_id, offset, limit)
+
+
+async def mail_source(memory_id: str, suffix: str):
+    await active_memory("emails", memory_id)
+    origin = os.getenv("EMAIL_SOURCE_URL", "").rstrip("/")
+    if not origin:
+        raise HTTPException(404, "Mail originals disabled")
+    try:
+        async with httpx.AsyncClient(timeout=40, trust_env=False) as client:
+            response = await client.get(f"{origin}/emails/{memory_id}/{suffix}",
+                                        headers={"Authorization": f"Bearer {BACKEND_TOKEN}"})
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, "Mailbox unreachable") from exc
+    if response.status_code != 200:
+        code = response.status_code if response.status_code in (404, 409, 413, 422) else 503
+        raise HTTPException(code, "Mail source unavailable")
+    if suffix == "attachments":
+        return response.json()
+    if len(response.content) > sources.MAX_BYTES:
+        raise HTTPException(413, "Download too large")
+    from email.message import Message
+    headers = Message()
+    headers["Content-Disposition"] = response.headers.get("content-disposition", "")
+    name = headers.get_filename() or ("message.eml" if suffix == "original" else "attachment")
+    return Response(response.content, media_type="application/octet-stream",
+                    headers=sources.download_headers(name))
+
+
+@app.get("/v1/memories/emails/{memory_id}/attachments", dependencies=[Depends(require_gateway_token)])
+async def mail_attachments(memory_id: str):
+    return await mail_source(memory_id, "attachments")
+
+
+@app.get("/v1/memories/emails/{memory_id}/attachments/{index}", dependencies=[Depends(require_gateway_token)])
+async def mail_attachment(memory_id: str, index: int):
+    if index < 0:
+        raise HTTPException(422, "Invalid attachment index")
+    return await mail_source(memory_id, f"attachments/{index}")
+
+
+@app.get("/v1/memories/{category}/{memory_id}/original", dependencies=[Depends(require_gateway_token)])
+async def original_source(category: str, memory_id: str):
+    if category == "emails":
+        return await mail_source(memory_id, "original")
+    if category not in sources.ROOTS or category not in os.getenv("MEMORY_FILE_SOURCES", "").split(","):
+        raise HTTPException(404, "File source disabled")
+    await active_memory(category, memory_id)
+    handle, name, size = await asyncio.to_thread(sources.open_original, category, memory_id)
+
+    def chunks():
+        with handle:
+            remaining = size
+            while remaining:
+                block = handle.read(min(65536, remaining))
+                if not block:
+                    break
+                remaining -= len(block)
+                yield block
+
+    return StreamingResponse(chunks(), media_type="application/octet-stream",
+                             headers=sources.download_headers(name), background=BackgroundTask(handle.close))
 
 
 @app.get("/health")

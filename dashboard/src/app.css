@@ -144,6 +144,29 @@ body::after {
 	letter-spacing: 0.01em;
 }
 
+.memory-source-link {
+	text-decoration: none;
+}
+.memory-source-link::after {
+	content: ' — read source →';
+	font-family: var(--font-mono);
+	font-size: 0.62rem;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
+	color: var(--color-primary-300);
+	white-space: nowrap;
+}
+.memory-source-link:hover {
+	color: var(--color-surface-50);
+	text-decoration: underline;
+	text-decoration-color: color-mix(in srgb, var(--color-primary-400) 60%, transparent);
+	text-underline-offset: 4px;
+}
+.memory-source-link:focus-visible {
+	outline: 2px solid var(--color-primary-300);
+	outline-offset: 3px;
+}
+
 /* ─── Layout ─────────────────────────────────────────────────────────────── */
 .shell {
 	max-width: 88rem;

@@ -31,3 +31,26 @@ export async function gateway<T>(
 	}
 	return response.json() as Promise<T>;
 }
+
+export async function download(category: string, id: string, index?: string): Promise<Response> {
+	if (!['emails', 'documents', 'obsidian'].includes(category) || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)
+		|| (index !== undefined && (category !== 'emails' || !/^\d{1,6}$/.test(index)))) {
+		error(404, 'Unknown source');
+	}
+	const token = env.MEMORY_GATEWAY_TOKEN;
+	if (!token) error(503, 'Gateway unavailable');
+	const suffix = index === undefined ? 'original' : 'attachments/' + index;
+	const response = await fetch(`${gatewayUrl}/v1/memories/${category}/${id}/${suffix}`, {
+		headers: { Authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(60000)
+	});
+	if (!response.ok) {
+		await response.body?.cancel();
+		error(response.status, 'Source unavailable. The original may have moved or access may be disabled.');
+	}
+	return new Response(response.body, { headers: {
+		'Content-Type': 'application/octet-stream',
+		'Content-Disposition': response.headers.get('content-disposition') ?? 'attachment',
+		'Content-Security-Policy': "default-src 'none'; sandbox",
+		'Cache-Control': 'private, no-store'
+	} });
+}

@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY ingest_emails.py .
+COPY ingest_emails.py source_server.py backfill_thread_headers.py .
 
 # Run every hour (simulated by script loop or cron)
 CMD ["python", "ingest_emails.py"]

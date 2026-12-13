@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+	attachmentHref,
+	buildProvenanceDetails,
+	formatBytes,
+	memoryHref,
+	memoryTitle,
+	normalizeAttachments,
+	normalizeMemory,
+	normalizeThread,
+	originalHref,
+	parseThreadOffset
+} from './memory-reader.ts';
+
+test('builds encoded reader, original and attachment hrefs', () => {
+	assert.equal(memoryHref('emails', 'a/b c#1'), '/memories/emails/a%2Fb%20c%231');
+	assert.equal(originalHref('code', 'id 1'), '/memories/code/id%201/original');
+	assert.equal(attachmentHref('e/1', 2), '/memories/emails/e%2F1/attachments/2');
+});
+
+test('parses thread offset with thread_offset preferred and clamping', () => {
+	const params = (value: string) => ({ get: (name: string) => new URLSearchParams(value).get(name) });
+	assert.equal(parseThreadOffset(params('thread_offset=20&offset=5')), 20);
+	assert.equal(parseThreadOffset(params('offset=7')), 7);
+	assert.equal(parseThreadOffset(params('thread_offset=-3')), 0);
+	assert.equal(parseThreadOffset(params('thread_offset=nope')), 0);
+	assert.equal(parseThreadOffset(params('')), 0);
+	assert.equal(parseThreadOffset(params('thread_offset=2.9')), 2);
+});
+
+test('formats byte sizes', () => {
+	assert.equal(formatBytes(0), '0 B');
+	assert.equal(formatBytes(512), '512 B');
+	assert.equal(formatBytes(2048), '2.0 KB');
+	assert.equal(formatBytes(5 * 1024 * 1024), '5.0 MB');
+	assert.equal(formatBytes(null), null);
+	assert.equal(formatBytes(-1), null);
+});
+
+test('title prefers subject/title and falls back to short id', () => {
+	assert.equal(memoryTitle({ category: 'emails', id: 'abcdef123456', metadata: { subject: 'Hi there' } }), 'Hi there');
+	assert.equal(memoryTitle({ category: 'emails', id: 'abcdef123456', metadata: {} }), 'Email abcdef12');
+	assert.equal(memoryTitle({ category: 'agent', id: 'abcdef123456', metadata: {} }), 'Memory abcdef12');
+});
+
+test('provenance details are curated, dated and secret-free', () => {
+	const details = buildProvenanceDetails({
+		category: 'emails',
+		id: 'e1',
+		document: 'x',
+		metadata: {
+			subject: 'Deploy Friday',
+			sender: 'Alice <alice@example.com>',
+			source: 'email',
+			github_token: 'CANARY_SECRET',
+			api_key: 'CANARY_KEY',
+			recorded_at: '2026-12-09T18:30:00Z',
+			custom_flag: true,
+			nested: { secret: 'nope' }
+		}
+	});
+	const rendered = JSON.stringify(details);
+	assert.ok(!rendered.includes('CANARY_SECRET'));
+	assert.ok(!rendered.includes('CANARY_KEY'));
+	assert.ok(details.some((d) => d.label === 'Subject' && d.value === 'Deploy Friday'));
+	assert.ok(details.some((d) => d.label === 'Sender'));
+	assert.ok(details.some((d) => d.label === 'Recorded' && d.value.includes('Dec 9, 2026')));
+	assert.ok(details.some((d) => d.label === 'custom flag' && d.value === 'yes'));
+	assert.ok(!details.some((d) => d.label === 'nested'));
+});
+
+test('normalizeMemory tolerates missing fields', () => {
+	assert.deepEqual(normalizeMemory(null, 'agent', 'x1'), {
+		category: 'agent',
+		id: 'x1',
+		document: '',
+		metadata: {}
+	});
+	assert.deepEqual(normalizeMemory({ id: 42, document: 7 }, 'agent', 'x1'), {
+		category: 'agent',
+		id: '42',
+		document: '7',
+		metadata: {}
+	});
+});
+
+test('normalizeThread computes pagination and previews', () => {
+	const page = normalizeThread(
+		{
+			total: 25,
+			partial: true,
+			messages: [
+				{
+					id: 'm2',
+					document: 'second message body',
+					metadata: { subject: 'Re: Hi', sender: 'Bob <bob@example.com>', recorded_at: '2026-12-10T00:00:00Z' }
+				},
+				{ nonsense: true },
+				{ id: 'm1', document: 'current body', metadata: {} }
+			]
+		},
+		10,
+		10,
+		'm1'
+	);
+	assert.equal(page.messages.length, 2);
+	assert.equal(page.total, 25);
+	assert.equal(page.partial, true);
+	assert.equal(page.hasPrev, true);
+	assert.equal(page.prevOffset, 0);
+	assert.equal(page.hasNext, true);
+	assert.equal(page.nextOffset, 20);
+	assert.equal(page.rangeStart, 11);
+	assert.equal(page.rangeEnd, 12);
+	assert.equal(page.messages[0].subject, 'Re: Hi');
+	assert.equal(page.messages[0].href, '/memories/emails/m2');
+	assert.equal(page.messages[1].isCurrent, true);
+	assert.equal(page.messages[1].href, '/memories/emails/m1');
+
+	const last = normalizeThread({ messages: [], total: 25 }, 20, 10, 'm1');
+	assert.equal(last.hasNext, false);
+	assert.equal(last.hasPrev, true);
+	assert.equal(last.rangeStart, 0);
+
+	const unknownTotal = normalizeThread({ messages: [{ id: 'a', document: 'x', metadata: {} }] }, 0, 10, 'z');
+	assert.equal(unknownTotal.total, 1);
+	assert.equal(unknownTotal.hasNext, false);
+});
+
+test('normalizeAttachments filters junk, dedupes and formats', () => {
+	const attachments = normalizeAttachments(
+		{
+			attachments: [
+				{ index: 1, name: 'report.pdf', size: 2048 },
+				{ index: '0', name: '', size: 'nope' },
+				{ index: 1, name: 'dup.pdf', size: 1 },
+				{ index: -2, name: 'bad.pdf' },
+				{ name: 'no-index.pdf', size: 10 },
+				'garbage'
+			]
+		},
+		'e/1'
+	);
+	assert.equal(attachments.length, 2);
+	assert.equal(attachments[0].index, 0);
+	assert.equal(attachments[0].name, 'Attachment 1');
+	assert.equal(attachments[0].href, '/memories/emails/e%2F1/attachments/0');
+	assert.equal(attachments[1].name, 'report.pdf');
+	assert.equal(attachments[1].sizeLabel, '2.0 KB');
+	assert.deepEqual(normalizeAttachments(null, 'e1'), []);
+});

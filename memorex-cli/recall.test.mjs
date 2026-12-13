@@ -103,6 +103,64 @@ for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
   });
 }
 
+test("both MCP adapters expose bounded memory_read/memory_thread/memory_open alongside memory_get", async t => {
+  const paths = [];
+  const server = createServer((req, res) => {
+    paths.push(req.url);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.url.includes("/read?")) res.end(JSON.stringify({ text: "slice", total_chars: 9000 }));
+    else if (req.url.includes("/thread?")) res.end(JSON.stringify({ messages: [{ id: "9" }], total: 12 }));
+    else if (req.url.endsWith("/open")) res.end(JSON.stringify({ url: "https://dashboard.example/m/1", category: "agent", id: "1" }));
+    else res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const url = "http://127.0.0.1:" + server.address().port;
+  const env = { PATH: process.env.PATH, MEMORY_GATEWAY_URL: url, MEMORY_GATEWAY_TOKEN: "test" };
+
+  for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    try {
+      const tools = (await client.listTools()).tools.map(tool => tool.name);
+      for (const name of ["memory_get", "memory_read", "memory_thread", "memory_open"]) {
+        assert.ok(tools.includes(name), plugin + " missing " + name);
+      }
+      const call = (args, name) => client.callTool({ name, arguments: args });
+      const before = paths.length;
+      const read = await call({ category: "agent", memoryId: "a/b", offset: 4000, limit: 100 }, "memory_read");
+      assert.ok(!read.isError, read.content[0].text);
+      assert.equal(JSON.parse(read.content[0].text).text, "slice");
+      assert.equal(paths[before], "/v1/memories/agent/a%2Fb/read?offset=4000&limit=100");
+
+      await call({ category: "agent", memoryId: "1" }, "memory_read");
+      assert.equal(paths.at(-1), "/v1/memories/agent/1/read?offset=0&limit=4000");
+
+      const thread = await call({ category: "emails", memoryId: "9" }, "memory_thread");
+      assert.ok(!thread.isError, thread.content[0].text);
+      assert.equal(paths.at(-1), "/v1/memories/emails/9/thread?offset=0&limit=10");
+
+      const open = await call({ category: "agent", memoryId: "1" }, "memory_open");
+      assert.equal(JSON.parse(open.content[0].text).url, "https://dashboard.example/m/1");
+      assert.equal(paths.at(-1), "/v1/memories/agent/1/open");
+
+      const sent = paths.length;
+      assert.ok((await call({ category: "agent", memoryId: "1" }, "memory_thread")).isError);
+      assert.ok((await call({ category: "emails", memoryId: "1", limit: 31 }, "memory_thread")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "1", limit: 16001 }, "memory_read")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "1", offset: -1 }, "memory_read")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "" }, "memory_open")).isError);
+      assert.equal(paths.length, sent);
+    } finally {
+      await client.close();
+    }
+  }
+});
+
 test("explicit recall project overrides the environment and rejects blank scope", async t => {
   const { calls, env } = await fixture(t);
   const recall = project => run(process.execPath, [cli, "recall", "query", "--project", project], { env });
