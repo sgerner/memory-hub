@@ -97,6 +97,14 @@ ALLOWED_CATEGORIES = {
     if item.strip()
 }
 SAFE_CATEGORY = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+ENRICHMENT_CONTROL_COLUMNS = {
+    "enrichment_status": "TEXT",
+    "enrichment_claimed_by": "TEXT",
+    "enrichment_started_at": "TEXT",
+    "enrichment_available_at": "TEXT",
+    "enrichment_attempts": "INTEGER DEFAULT 0",
+    "enrichment_error": "TEXT",
+}
 INTERNAL_METADATA_KEYS = [
     "embedding_source_text",
     "embedding_status",
@@ -106,6 +114,7 @@ INTERNAL_METADATA_KEYS = [
     "embedding_available_at",
     "embedding_attempts",
     "embedding_error",
+    *ENRICHMENT_CONTROL_COLUMNS.keys(),
 ]
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -117,6 +126,9 @@ EMBED_CHUNK_SIZE = int(os.getenv("EMBED_CHUNK_SIZE", "1500"))
 EMBED_CHUNK_OVERLAP = int(os.getenv("EMBED_CHUNK_OVERLAP", "150"))
 EMBED_RETRY_MIN_CHUNK = int(os.getenv("EMBED_RETRY_MIN_CHUNK", "256"))
 OLLAMA_EMBED_TIMEOUT = int(os.getenv("OLLAMA_EMBED_TIMEOUT", "120"))
+ENRICHMENT_LEASE_SECONDS = int(os.getenv("ENRICHMENT_LEASE_SECONDS", "900"))
+ENRICHMENT_BACKOFF_BASE_SECONDS = int(os.getenv("ENRICHMENT_BACKOFF_BASE_SECONDS", "60"))
+ENRICHMENT_BACKOFF_MAX_SECONDS = int(os.getenv("ENRICHMENT_BACKOFF_MAX_SECONDS", "3600"))
 embedding_cache_lock = threading.Lock()
 embedding_cache: dict[str, tuple[float, List[float]]] = {}
 search_cache_lock = threading.Lock()
@@ -166,7 +178,7 @@ def ensure_vector_indexes():
                     if not cur.fetchone()["to_regclass"]:
                         continue
 
-                    existing_cols = existing_columns(cur, table_name)
+                    existing_cols = _ensure_enrichment_columns(cur, table_name)
 
                     if category == "emails" and {"account", "folder", "uid"}.issubset(existing_cols):
                         email_index_name = f"{table_name}_account_folder_uid_idx"
@@ -204,6 +216,13 @@ def ensure_vector_indexes():
                             (
                                 f"{table_name}_needs_enrichment_id_idx",
                                 f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (LOWER(needs_enrichment), id DESC)",
+                            )
+                        )
+                    if {"needs_enrichment", "enrichment_status", "enrichment_available_at"}.issubset(existing_cols):
+                        operational_indexes.append(
+                            (
+                                f"{table_name}_enrichment_claim_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (LOWER(needs_enrichment), LOWER(enrichment_status), enrichment_available_at, id DESC)",
                             )
                         )
                     if "lifecycle_status" in existing_cols:
@@ -490,6 +509,21 @@ class EmailDelete(BaseModel):
     receiver: Optional[str] = None
     date: Optional[str] = None
     reason: Optional[str] = None
+
+class EnrichmentClaimRequest(BaseModel):
+    category: str
+    worker_name: str
+    limit: int = 50
+    lease_seconds: Optional[int] = None
+
+class EnrichmentReleaseRequest(BaseModel):
+    category: str
+    ids: List[str]
+    worker_name: Optional[str] = None
+    retry: bool = False
+    error: Optional[str] = None
+    backoff_base_seconds: Optional[int] = None
+    backoff_max_seconds: Optional[int] = None
 
 def table_for(category: str) -> str:
     if not SAFE_CATEGORY.fullmatch(category) or category not in ALLOWED_CATEGORIES:
@@ -822,6 +856,7 @@ def _ensure_table(conn, category: str, metadata: Dict[str, Any]):
             "embedding_available_at": "TEXT",
             "embedding_attempts": "INTEGER DEFAULT 0",
             "embedding_error": "TEXT",
+            **ENRICHMENT_CONTROL_COLUMNS,
         }
         for column_name, column_type in control_columns.items():
             if column_name not in existing_cols:
@@ -837,6 +872,29 @@ def _ensure_table(conn, category: str, metadata: Dict[str, Any]):
     conn.commit()
     with schema_cache_lock:
         schema_cache.pop(table_name, None)
+
+def _ensure_enrichment_columns(cur, table_name: str) -> set[str]:
+    existing_cols = set(existing_columns(cur, table_name))
+    added = False
+    for column_name, column_type in ENRICHMENT_CONTROL_COLUMNS.items():
+        if column_name not in existing_cols:
+            cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {column_name} {column_type}")
+            existing_cols.add(column_name)
+            added = True
+    if added:
+        with schema_cache_lock:
+            schema_cache.pop(table_name, None)
+    return existing_cols
+
+def _is_truthy_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"true", "1", "yes"}
+
+def _is_falsy_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return not value
+    return str(value or "").strip().lower() in {"false", "0", "no"}
 
 def sanitize(val):
     if val is None: return None
@@ -945,6 +1003,7 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                                 },
                             }
             
+            needs_enrichment_requested = _is_truthy_flag(metadata.get("needs_enrichment"))
             cols = [
                 "document",
                 "embedding",
@@ -958,6 +1017,12 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                 "embedding_available_at",
                 "embedding_attempts",
                 "embedding_error",
+                "enrichment_status",
+                "enrichment_claimed_by",
+                "enrichment_started_at",
+                "enrichment_available_at",
+                "enrichment_attempts",
+                "enrichment_error",
             ]
             vals = [
                 clean_content,
@@ -970,6 +1035,12 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                 None,
                 None,
                 now_str,
+                0,
+                None,
+                "pending" if needs_enrichment_requested else None,
+                None,
+                None,
+                now_str if needs_enrichment_requested else None,
                 0,
                 None,
             ]
@@ -1158,6 +1229,159 @@ def queue_status(token: str = Depends(verify_token)):
         logger.error(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.post("/enrichment/claim")
+def claim_enrichment_endpoint(data: EnrichmentClaimRequest, token: str = Depends(verify_token)):
+    try:
+        worker_name = sanitize(data.worker_name)
+        if not worker_name or not worker_name.strip():
+            raise HTTPException(status_code=422, detail="worker_name is required")
+        worker_name = worker_name.strip()
+        limit = max(1, min(int(data.limit or 50), 250))
+        lease_seconds = max(1, int(data.lease_seconds if data.lease_seconds is not None else ENRICHMENT_LEASE_SECONDS))
+        now_ts = time.time()
+        stale_cutoff = now_ts - lease_seconds
+        started_at = str(now_ts)
+
+        with get_db_connection() as conn:
+            table_name = table_for(data.category)
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass(%s)", (table_name,))
+                if not cur.fetchone()["to_regclass"]:
+                    return {"success": True, "memories": []}
+
+                existing_cols = _ensure_enrichment_columns(cur, table_name)
+                if "needs_enrichment" not in existing_cols:
+                    return {"success": True, "memories": []}
+
+                cur.execute(
+                    f"""
+                    WITH claimed AS (
+                        SELECT id
+                        FROM {table_name}
+                        WHERE LOWER(COALESCE(needs_enrichment, 'false')) IN ('true', '1', 'yes')
+                          AND (
+                              COALESCE(LOWER(enrichment_status), 'pending') IN ('pending', 'retry')
+                              OR (
+                                  LOWER(enrichment_status) = 'processing'
+                                  AND CAST(COALESCE(NULLIF(enrichment_started_at, ''), '0') AS DOUBLE PRECISION) < %s
+                              )
+                          )
+                          AND CAST(COALESCE(NULLIF(enrichment_available_at, ''), '0') AS DOUBLE PRECISION) <= %s
+                        ORDER BY id DESC
+                        FOR UPDATE SKIP LOCKED
+                        LIMIT %s
+                    )
+                    UPDATE {table_name} t
+                    SET enrichment_status = 'processing',
+                        enrichment_claimed_by = %s,
+                        enrichment_started_at = %s,
+                        enrichment_error = NULL
+                    FROM claimed
+                    WHERE t.id = claimed.id
+                    RETURNING t.id,
+                              t.document,
+                              {metadata_projection('t')},
+                              COALESCE(t.enrichment_attempts, 0) AS enrichment_attempts
+                    """,
+                    (stale_cutoff, now_ts, limit, worker_name, started_at),
+                )
+                rows = cur.fetchall()
+            conn.commit()
+
+        results = [
+            {
+                "id": row["id"],
+                "document": row["document"],
+                "metadata": row["metadata"],
+                "enrichment_attempts": int(row.get("enrichment_attempts") or 0),
+            }
+            for row in rows
+        ]
+        return {"success": True, "memories": results}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error in /enrichment/claim: {e}")
+        logger.error(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/enrichment/release")
+def release_enrichment_endpoint(data: EnrichmentReleaseRequest, token: str = Depends(verify_token)):
+    try:
+        ids = [sanitize(str(item)).strip() for item in (data.ids or []) if sanitize(str(item)).strip()]
+        if not ids:
+            return {"success": True, "released_count": 0, "released_ids": []}
+
+        worker_name = sanitize(data.worker_name).strip() if data.worker_name else None
+        base_backoff = max(1, int(data.backoff_base_seconds if data.backoff_base_seconds is not None else ENRICHMENT_BACKOFF_BASE_SECONDS))
+        max_backoff = max(base_backoff, int(data.backoff_max_seconds if data.backoff_max_seconds is not None else ENRICHMENT_BACKOFF_MAX_SECONDS))
+        now_ts = time.time()
+
+        with get_db_connection() as conn:
+            table_name = table_for(data.category)
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass(%s)", (table_name,))
+                if not cur.fetchone()["to_regclass"]:
+                    return {"success": True, "released_count": 0, "released_ids": []}
+
+                _ensure_enrichment_columns(cur, table_name)
+                placeholders = ", ".join(["%s"] * len(ids))
+                owner_clause = ""
+                owner_params: list[Any] = []
+                if worker_name:
+                    owner_clause = " AND (enrichment_claimed_by = %s OR enrichment_claimed_by IS NULL)"
+                    owner_params.append(worker_name)
+
+                if data.retry:
+                    error_text = (sanitize(data.error) or "Enrichment failed")[:1000]
+                    cur.execute(
+                        f"""
+                        UPDATE {table_name}
+                        SET enrichment_status = 'retry',
+                            enrichment_claimed_by = NULL,
+                            enrichment_started_at = NULL,
+                            enrichment_attempts = COALESCE(enrichment_attempts, 0) + 1,
+                            enrichment_error = %s,
+                            enrichment_available_at = CAST(
+                                %s + LEAST(
+                                    %s,
+                                    %s * POWER(2, LEAST(COALESCE(enrichment_attempts, 0), 20))
+                                ) AS TEXT
+                            )
+                        WHERE id IN ({placeholders}){owner_clause}
+                        RETURNING id
+                        """,
+                        [error_text, now_ts, max_backoff, base_backoff, *ids, *owner_params],
+                    )
+                else:
+                    cur.execute(
+                        f"""
+                        UPDATE {table_name}
+                        SET enrichment_status = CASE
+                                WHEN COALESCE(enrichment_attempts, 0) > 0 THEN 'retry'
+                                ELSE 'pending'
+                            END,
+                            enrichment_claimed_by = NULL,
+                            enrichment_started_at = NULL,
+                            enrichment_available_at = NULL
+                        WHERE id IN ({placeholders})
+                          AND LOWER(COALESCE(enrichment_status, '')) = 'processing'{owner_clause}
+                        RETURNING id
+                        """,
+                        [*ids, *owner_params],
+                    )
+                rows = cur.fetchall()
+            conn.commit()
+
+        released_ids = [row["id"] for row in rows]
+        return {"success": True, "released_count": len(released_ids), "released_ids": released_ids}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error in /enrichment/release: {e}")
+        logger.error(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
+
 @app.get("/memories/{category}")
 def get_memories_endpoint(
     category: str,
@@ -1287,6 +1511,33 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                 if safe_key:
                     set_clauses.append(f"{safe_key} = %s")
                     set_vals.append(sanitize(str(v)))
+
+            if "needs_enrichment" in metadata:
+                needs_enrichment_val = metadata.get("needs_enrichment")
+                if _is_falsy_flag(needs_enrichment_val):
+                    set_clauses.extend(
+                        [
+                            "enrichment_status = %s",
+                            "enrichment_claimed_by = %s",
+                            "enrichment_started_at = %s",
+                            "enrichment_available_at = %s",
+                            "enrichment_error = %s",
+                        ]
+                    )
+                    set_vals.extend(["done", None, None, None, None])
+                elif _is_truthy_flag(needs_enrichment_val):
+                    now_str = str(time.time())
+                    set_clauses.extend(
+                        [
+                            "enrichment_status = %s",
+                            "enrichment_claimed_by = %s",
+                            "enrichment_started_at = %s",
+                            "enrichment_available_at = %s",
+                            "enrichment_attempts = %s",
+                            "enrichment_error = %s",
+                        ]
+                    )
+                    set_vals.extend(["pending", None, None, now_str, 0, None])
                 
             set_vals.append(data.id)
             set_sql = ", ".join(set_clauses)

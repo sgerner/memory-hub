@@ -66,6 +66,7 @@ FALLBACK_COOLDOWN_STATE_PATH = os.getenv(
 BATCH_SIZE = int(os.getenv("ENRICH_BATCH_SIZE", "100"))
 SLEEP_INTERVAL = int(os.getenv("ENRICH_SLEEP_INTERVAL", "10"))
 CONCURRENCY = int(os.getenv("ENRICH_CONCURRENCY", "50"))
+ENRICH_LEASE_SECONDS = int(os.getenv("ENRICH_LEASE_SECONDS", "900"))
 ENRICHMENT_VERSION = "2"
 CATEGORY_LABELS = {
     "emails": "email message",
@@ -132,6 +133,7 @@ def load_settings():
         "batch_size": BATCH_SIZE,
         "sleep_interval": SLEEP_INTERVAL,
         "concurrency": CONCURRENCY,
+        "lease_seconds": ENRICH_LEASE_SECONDS,
         "gemini_concurrency": GEMINI_CONCURRENCY,
         "text_limit": 8000,
         "gemini_model": GEMINI_MODEL,
@@ -168,7 +170,7 @@ def load_settings():
         "fallback_requests_per_minute": 4,
     }
     configured = load_json(SETTINGS_PATH, {})
-    for key in ("batch_size", "sleep_interval", "concurrency", "gemini_concurrency", "text_limit", "fallback_requests_per_minute", "remote_ollama_timeout_seconds", "remote_ollama_text_limit", "remote_ollama_num_predict", "remote_ollama_temperature", "remote_ollama_concurrency", "email_max_chars", "nvidia_request_timeout_seconds", "nvidia_requests_per_minute", "nvidia_concurrency", "nvidia_max_tokens", "nvidia_temperature"):
+    for key in ("batch_size", "sleep_interval", "concurrency", "lease_seconds", "gemini_concurrency", "text_limit", "fallback_requests_per_minute", "remote_ollama_timeout_seconds", "remote_ollama_text_limit", "remote_ollama_num_predict", "remote_ollama_temperature", "remote_ollama_concurrency", "email_max_chars", "nvidia_request_timeout_seconds", "nvidia_requests_per_minute", "nvidia_concurrency", "nvidia_max_tokens", "nvidia_temperature"):
         if key in configured:
             settings[key] = float(configured[key]) if key in {"remote_ollama_temperature", "nvidia_temperature"} else int(configured[key])
     for key in ("remote_ollama_host", "remote_ollama_model", "email_primary_provider", "email_model", "email_fallback_provider", "email_fallback_model", "knowledge_model", "knowledge_fallback_model", "knowledge_primary_provider", "knowledge_fallback_provider", "email_strategy", "nvidia_base_url", "nvidia_model"):
@@ -188,6 +190,7 @@ def load_settings():
         "batch_size": os.getenv("ENRICH_BATCH_SIZE"),
         "sleep_interval": os.getenv("ENRICH_SLEEP_INTERVAL"),
         "concurrency": os.getenv("ENRICH_CONCURRENCY"),
+        "lease_seconds": os.getenv("ENRICH_LEASE_SECONDS"),
         "gemini_concurrency": os.getenv("GEMINI_CONCURRENCY"),
         "text_limit": os.getenv("ENRICH_TEXT_LIMIT"),
         "remote_ollama_host": os.getenv("REMOTE_OLLAMA_HOST"),
@@ -566,6 +569,26 @@ def parse_category_selection(value) -> list[str]:
     if isinstance(value, str):
         return [item.strip() for item in value.split(",") if item.strip()]
     return ["emails", "obsidian", "documents", "code"]
+
+
+def is_empty_email_body(text: str) -> bool:
+    return not normalize_text(strip_existing_enrichment(text))
+
+
+def build_empty_email_enrichment(source_metadata: dict) -> dict:
+    enrichment = heuristic_enrichment("emails", "", source_metadata or {})
+    sender = enrichment.get("sender") or pick_metadata_value(source_metadata or {}, ["sender", "from", "author"])
+    title = normalize_text(enrichment.get("title"))
+    if not title:
+        title = f"Email from {sender}" if sender else "Empty-body email"
+    summary = normalize_text(enrichment.get("summary"))
+    if not summary:
+        summary = f"Empty-body email: {title}" if title != "Empty-body email" else "Empty-body email"
+    enrichment["title"] = title
+    enrichment["summary"] = summary
+    if not normalize_text(enrichment.get("thread_focus")):
+        enrichment["thread_focus"] = title
+    return enrichment
 
 
 def email_matches_strategy(text: str, source_metadata: dict, settings: dict) -> bool:
@@ -1110,49 +1133,125 @@ def should_use_remote_email_ollama(category: str, text: str, source_metadata: di
     return email_matches_strategy(text, source_metadata, settings)
 
 
+def release_enrichment_leases_sync(category: str, memory_ids: list, retry: bool = False, error: str = None) -> bool:
+    ids = [str(item_id) for item_id in (memory_ids or []) if item_id is not None]
+    if not ids:
+        return True
+    try:
+        payload = {
+            "category": category,
+            "ids": ids,
+            "worker_name": WORKER_NAME,
+            "retry": bool(retry),
+        }
+        if error:
+            payload["error"] = str(error)[:1000]
+        response = memory_session.post(f"{AGENTMEMORY_URL}/enrichment/release", json=payload, timeout=15)
+        if response.status_code != 200:
+            logger.warning(
+                "Failed to release %d enrichment leases in %s (status %s): %s",
+                len(ids),
+                category,
+                response.status_code,
+                response.text[:300],
+            )
+            return False
+        return True
+    except Exception as exc:
+        logger.warning("Failed to release enrichment leases in %s: %s", category, exc)
+        return False
+
+
+async def release_enrichment_leases(session, category: str, memory_ids: list, retry: bool = False, error: str = None) -> bool:
+    ids = [str(item_id) for item_id in (memory_ids or []) if item_id is not None]
+    if not ids:
+        return True
+    try:
+        headers = {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"} if AGENTMEMORY_TOKEN else {}
+        payload = {
+            "category": category,
+            "ids": ids,
+            "worker_name": WORKER_NAME,
+            "retry": bool(retry),
+        }
+        if error:
+            payload["error"] = str(error)[:1000]
+        timeout = aiohttp.ClientTimeout(total=30)
+        async with session.post(f"{AGENTMEMORY_URL}/enrichment/release", headers=headers, json=payload, timeout=timeout) as response:
+            if response.status != 200:
+                body = await response.text()
+                logger.warning(
+                    "Failed to release %d enrichment leases in %s (status %s): %s",
+                    len(ids),
+                    category,
+                    response.status,
+                    body[:300],
+                )
+                return False
+            return True
+    except Exception as exc:
+        logger.warning("Failed to release enrichment leases in %s: %r", category, exc)
+        return False
+
+
 def get_pending_memories(settings):
     try:
         pending = []
         categories = parse_category_selection(settings.get("enrich_categories", ENRICH_CATEGORIES))
         batch_target = max(1, int(settings["batch_size"]))
-        page_size = max(1, min(250, batch_target))
+        claim_limit = max(1, min(250, batch_target))
+        lease_seconds = max(1, int(settings.get("lease_seconds", ENRICH_LEASE_SECONDS)))
+        email_strategy = normalize_text(settings.get("email_strategy", ENRICH_EMAIL_STRATEGY)).lower()
+
         for category in categories:
-            category_pending = []
-            offset = 0
-            # Keep paging until we either fill the batch with matching rows or exhaust the category.
-            while len(category_pending) < batch_target:
-                url = (
-                    f"{AGENTMEMORY_URL}/memories/{category}"
-                    f"?limit={page_size}&offset={offset}&needs_enrichment=true"
-                )
-                response = memory_session.get(url, timeout=15)
-                if response.status_code != 200:
-                    break
-                memories = response.json().get("memories", [])
-                if not memories:
-                    break
-                for item in memories:
-                    content = item.get("document", item.get("content", ""))
-                    metadata = item.get("metadata") or {}
-                    if category == "emails" and not email_matches_strategy(content, metadata, settings):
+            if category == "emails" and email_strategy == "off":
+                continue
+
+            claim_payload = {
+                "category": category,
+                "worker_name": WORKER_NAME,
+                "limit": claim_limit,
+                "lease_seconds": lease_seconds,
+            }
+            response = memory_session.post(f"{AGENTMEMORY_URL}/enrichment/claim", json=claim_payload, timeout=15)
+            if response.status_code != 200:
+                logger.warning("Failed to claim pending memories for %s (status %s)", category, response.status_code)
+                continue
+
+            memories = response.json().get("memories", [])
+            if not memories:
+                continue
+
+            released_ids = []
+            for item in memories:
+                content = item.get("document", item.get("content", ""))
+                metadata = item.get("metadata") or {}
+                item_id = item.get("id")
+
+                if category == "emails":
+                    if is_empty_email_body(content):
+                        if email_strategy in {"off", "large_only"}:
+                            released_ids.append(item_id)
+                            continue
+                    elif not email_matches_strategy(content, metadata, settings):
+                        released_ids.append(item_id)
                         continue
-                    category_pending.append(
-                        {
-                            "id": item.get("id"),
-                            "category": category,
-                            "content": content,
-                            "metadata": metadata,
-                        }
-                    )
-                    if len(category_pending) >= batch_target:
-                        break
-                if len(memories) < page_size:
-                    break
-                offset += page_size
-            pending.extend(category_pending)
+
+                pending.append(
+                    {
+                        "id": item_id,
+                        "category": category,
+                        "content": content,
+                        "metadata": metadata,
+                    }
+                )
+
+            if released_ids:
+                release_enrichment_leases_sync(category, released_ids, retry=False)
+
         return pending
     except Exception as exc:
-        logger.error("Failed to fetch pending memories: %s", exc)
+        logger.error("Failed to claim pending memories: %s", exc)
         return []
 
 
@@ -1540,31 +1639,73 @@ async def process_item(
         category = item["category"]
         source_metadata = item.get("metadata") or {}
 
-        enrichment = await enrich_with_fallback(
-            session,
-            content,
-            category,
-            source_metadata,
-            settings,
-            secrets,
-            limiter,
-            nvidia_limiter,
-            primary_cooldown,
-            fallback_cooldown,
-            remote_ollama_semaphore,
-        )
-        if enrichment == "RATE_LIMIT":
-            return "RATE_LIMIT"
+        try:
+            if category == "emails" and is_empty_email_body(content):
+                enrichment = build_empty_email_enrichment(source_metadata)
+                success = await update_memory(session, memory_id, category, content, enrichment, source_metadata)
+                if success:
+                    logger.info("Completed empty-body email %s deterministically from headers", memory_id)
+                    return "SUCCESS"
+                logger.error("Failed to save empty-body email enrichment for %s", memory_id)
+                await release_enrichment_leases(
+                    session,
+                    category,
+                    [memory_id],
+                    retry=True,
+                    error="Failed to save empty-body email enrichment via /update",
+                )
+                return "FAILED"
 
-        if enrichment:
-            success = await update_memory(session, memory_id, category, content, enrichment, source_metadata)
-            if success:
-                logger.info("Successfully enriched memory %s in %s", memory_id, category)
-                return "SUCCESS"
-            logger.error("Failed to save enrichment for %s", memory_id)
+            enrichment = await enrich_with_fallback(
+                session,
+                content,
+                category,
+                source_metadata,
+                settings,
+                secrets,
+                limiter,
+                nvidia_limiter,
+                primary_cooldown,
+                fallback_cooldown,
+                remote_ollama_semaphore,
+            )
+            if enrichment == "RATE_LIMIT":
+                await release_enrichment_leases(session, category, [memory_id], retry=False)
+                return "RATE_LIMIT"
+
+            if enrichment:
+                success = await update_memory(session, memory_id, category, content, enrichment, source_metadata)
+                if success:
+                    logger.info("Successfully enriched memory %s in %s", memory_id, category)
+                    return "SUCCESS"
+                logger.error("Failed to save enrichment for %s", memory_id)
+                await release_enrichment_leases(
+                    session,
+                    category,
+                    [memory_id],
+                    retry=True,
+                    error="Failed to save enrichment via /update",
+                )
+                return "FAILED"
+
+            await release_enrichment_leases(
+                session,
+                category,
+                [memory_id],
+                retry=True,
+                error="LLM enrichment returned no result",
+            )
             return "FAILED"
-
-        return "SKIPPED"
+        except Exception as exc:
+            logger.error("Unexpected error enriching %s in %s: %r", memory_id, category, exc)
+            await release_enrichment_leases(
+                session,
+                category,
+                [memory_id],
+                retry=True,
+                error=f"Enrichment error: {exc}",
+            )
+            return "FAILED"
 
 
 async def enrich_batch():
@@ -1628,28 +1769,53 @@ async def enrich_batch():
 
     enriched_count = 0
     skipped_count = 0
+    failed_count = 0
 
     async with aiohttp.ClientSession(connector=connector) as session:
-        tasks = [
-            asyncio.create_task(
-                process_item(session, semaphore, item, settings, secrets, limiter, nvidia_limiter, primary_cooldown, fallback_cooldown, remote_ollama_semaphore)
+        async def run_item(item):
+            result = await process_item(
+                session,
+                semaphore,
+                item,
+                settings,
+                secrets,
+                limiter,
+                nvidia_limiter,
+                primary_cooldown,
+                fallback_cooldown,
+                remote_ollama_semaphore,
             )
-            for item in pending
-        ]
+            return item, result
+
+        tasks = [asyncio.create_task(run_item(item)) for item in pending]
+        handled_keys = set()
+
+        async def release_unhandled():
+            by_category: dict[str, list] = {}
+            for item in pending:
+                key = (item["category"], str(item["id"]))
+                if key not in handled_keys:
+                    by_category.setdefault(item["category"], []).append(item["id"])
+            for cat, ids in by_category.items():
+                await release_enrichment_leases(session, cat, ids, retry=False)
 
         try:
             for completed in asyncio.as_completed(tasks):
-                result = await completed
+                item, result = await completed
+                handled_keys.add((item["category"], str(item["id"])))
                 if result == "SUCCESS":
                     enriched_count += 1
                 elif result == "SKIPPED":
                     skipped_count += 1
+                elif result == "FAILED":
+                    failed_count += 1
                 elif result == "RATE_LIMIT":
                     logger.warning("Fallback provider saturated. Ending batch early.")
                     for task in tasks:
                         if not task.done():
                             task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
+                    await release_unhandled()
                     finished_at = utc_now()
                     save_status(
                         {
@@ -1658,7 +1824,7 @@ async def enrich_batch():
                             "last_cycle_started_at": started_at,
                             "last_cycle_finished_at": finished_at,
                             "items_processed": enriched_count,
-                            "items_remaining": max(0, len(pending) - enriched_count - skipped_count),
+                            "items_remaining": max(0, len(pending) - enriched_count - skipped_count - failed_count),
                             **provider_status_fields(settings, secrets, primary_cooldown, fallback_cooldown),
                             "concurrency": concurrency,
                             "batch_size": settings["batch_size"],
@@ -1676,6 +1842,7 @@ async def enrich_batch():
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            await release_unhandled()
             finished_at = utc_now()
             save_status(
                 {
@@ -1685,7 +1852,7 @@ async def enrich_batch():
                     "last_cycle_finished_at": finished_at,
                     "last_error": str(exc),
                     "items_processed": enriched_count,
-                    "items_remaining": max(0, len(pending) - enriched_count - skipped_count),
+                    "items_remaining": max(0, len(pending) - enriched_count - skipped_count - failed_count),
                     **provider_status_fields(settings, secrets, primary_cooldown, fallback_cooldown),
                     "concurrency": concurrency,
                     "batch_size": settings["batch_size"],
@@ -1696,7 +1863,7 @@ async def enrich_batch():
                     "updated_at": finished_at,
                 }
             )
-            return True
+            return False
 
     finished_at = utc_now()
     save_status(
@@ -1705,9 +1872,9 @@ async def enrich_batch():
             "status": "idle",
             "last_cycle_started_at": started_at,
             "last_cycle_finished_at": finished_at,
-            "last_success_at": finished_at,
+            "last_success_at": finished_at if enriched_count > 0 else None,
             "items_processed": enriched_count,
-            "items_remaining": max(0, len(pending) - enriched_count - skipped_count),
+            "items_remaining": max(0, len(pending) - enriched_count - skipped_count - failed_count),
             **provider_status_fields(settings, secrets, primary_cooldown, fallback_cooldown),
             "concurrency": concurrency,
             "batch_size": settings["batch_size"],
@@ -1718,7 +1885,7 @@ async def enrich_batch():
             "updated_at": finished_at,
         }
     )
-    return True
+    return enriched_count > 0
 
 
 def main():
