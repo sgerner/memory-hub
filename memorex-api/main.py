@@ -599,6 +599,16 @@ class MemoryUpdate(BaseModel):
     embedding_text: Optional[str] = None
     related_to: Optional[List[str]] = None
 
+class MemorySupersede(BaseModel):
+    previous_category: str
+    previous_id: str
+    content: str
+    category: str
+    metadata: Optional[Dict[str, Any]] = None
+    previous_metadata: Optional[Dict[str, Any]] = None
+    embedding_text: Optional[str] = None
+    related_to: Optional[List[str]] = None
+
 class MemoryDelete(BaseModel):
     id: str
     category: str
@@ -619,6 +629,18 @@ def table_for(category: str) -> str:
     if not SAFE_CATEGORY.fullmatch(category) or category not in ALLOWED_CATEGORIES:
         raise HTTPException(status_code=422, detail=f"Category is not enabled: {category}")
     return f"memory_{category}"
+
+
+def parse_memory_id(memory_id: Any) -> int:
+    if isinstance(memory_id, bool):
+        raise HTTPException(status_code=404, detail="Memory not found")
+    try:
+        parsed = int(str(memory_id).strip())
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=404, detail="Memory not found")
+    if parsed < -2147483648 or parsed > 2147483647:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return parsed
 
 def existing_columns(cur, table_name: str) -> set[str]:
     with schema_cache_lock:
@@ -1863,9 +1885,18 @@ def get_memory_endpoint(
 @app.post("/cascade-update")
 def update(data: MemoryUpdate, token: str = Depends(verify_token)):
     try:
+        table_name = table_for(data.category)
+        memory_id = parse_memory_id(data.id)
         with get_db_connection() as conn:
-            table_name = table_for(data.category)
-            metadata = data.metadata or {}
+            with schema_cache_lock:
+                known_table = table_name in schema_cache
+            if not known_table:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT to_regclass(%s)", (table_name,))
+                    if not cur.fetchone()['to_regclass']:
+                        raise HTTPException(status_code=404, detail="Memory not found")
+
+            metadata = dict(data.metadata or {})
             if data.related_to:
                 metadata["related_to"] = json.dumps(data.related_to)
             _ensure_table(conn, data.category, metadata)
@@ -1908,7 +1939,7 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                     set_clauses.append(f"{safe_key} = %s")
                     set_vals.append(sanitize(str(v)))
                 
-            set_vals.append(data.id)
+            set_vals.append(memory_id)
             set_sql = ", ".join(set_clauses)
             
             for attempt in range(2):
@@ -1931,6 +1962,139 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
         raise
     except Exception as e:
         logger.error(f"Error in /update: {e}")
+        logger.error(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/supersede")
+def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
+    try:
+        prev_table_name = table_for(data.previous_category)
+        table_name = table_for(data.category)
+        previous_id = parse_memory_id(data.previous_id)
+
+        clean_content = sanitize(data.content)
+        embedding_source = resolve_embedding_source(data.content, data.embedding_text)
+        if not embedding_source:
+            raise HTTPException(status_code=422, detail="No embedding source provided.")
+        embedding_source_override = sanitize(data.embedding_text) if data.embedding_text is not None else None
+        if embedding_source_override == clean_content:
+            embedding_source_override = None
+
+        now_str = str(time.time())
+        metadata = dict(data.metadata or {})
+        if data.related_to:
+            metadata["related_to"] = json.dumps(data.related_to)
+        previous_metadata = (
+            dict(data.previous_metadata)
+            if data.previous_metadata is not None
+            else {"lifecycle_status": "archived"}
+        )
+
+        metadata.update(supersedes_category=data.previous_category, supersedes_id=str(previous_id))
+        previous_metadata.update(superseded_by_category=data.category, superseded_by_id="")
+
+        # Ensure schema columns before the write transaction because _ensure_table commits.
+        with get_db_connection() as ddl_conn:
+            with ddl_conn.cursor() as cur:
+                cur.execute("SELECT to_regclass(%s)", (prev_table_name,))
+                if not cur.fetchone()['to_regclass']:
+                    raise HTTPException(status_code=404, detail="Memory not found")
+            if data.previous_category == data.category:
+                _ensure_table(ddl_conn, data.category, {**previous_metadata, **metadata})
+            else:
+                _ensure_table(ddl_conn, data.previous_category, previous_metadata)
+                _ensure_table(ddl_conn, data.category, metadata)
+
+        set_clauses = ["updated_at = %s"]
+        set_vals: list[Any] = [now_str]
+        for k, v in previous_metadata.items():
+            safe_key = safe_metadata_key(k)
+            if safe_key:
+                set_clauses.append(f"{safe_key} = %s")
+                set_vals.append(sanitize(str(v)))
+        set_vals.append(previous_id)
+        set_sql = ", ".join(set_clauses)
+
+        cols = [
+            "document",
+            "embedding",
+            "embedding_source_text",
+            "created_at",
+            "updated_at",
+            "embedding_status",
+            "embedding_queued_at",
+            "embedding_started_at",
+            "embedding_finished_at",
+            "embedding_available_at",
+            "embedding_attempts",
+            "embedding_error",
+        ]
+        vals: list[Any] = [
+            clean_content,
+            None,
+            embedding_source_override,
+            now_str,
+            now_str,
+            "pending",
+            now_str,
+            None,
+            None,
+            now_str,
+            0,
+            None,
+        ]
+        for k, v in metadata.items():
+            safe_key = safe_metadata_key(k)
+            if safe_key:
+                cols.append(safe_key)
+                vals.append(sanitize(str(v)))
+
+        placeholders = ", ".join(["%s"] * len(vals))
+        col_str = ", ".join(cols)
+
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass(%s)", (prev_table_name,))
+                if not cur.fetchone()['to_regclass']:
+                    raise HTTPException(status_code=404, detail="Memory not found")
+
+                cur.execute(f"UPDATE {prev_table_name} SET {set_sql} WHERE id = %s", set_vals)
+                if cur.rowcount == 0:
+                    raise HTTPException(status_code=404, detail="Memory not found")
+
+                cur.execute(
+                    f"INSERT INTO {table_name} ({col_str}) VALUES ({placeholders}) RETURNING id",
+                    vals,
+                )
+                mem_id = cur.fetchone()['id']
+                cur.execute(
+                    f"UPDATE {prev_table_name} SET superseded_by_id = %s WHERE id = %s",
+                    (str(mem_id), previous_id),
+                )
+            conn.commit()
+
+        invalidate_search_cache()
+        return {
+            "success": True,
+            "memory": {
+                "id": mem_id,
+                "category": data.category,
+                "document": data.content,
+                "metadata": metadata,
+            },
+            "previous": {
+                "id": data.previous_id,
+                "category": data.previous_category,
+                "status": previous_metadata.get("lifecycle_status", "archived"),
+                "success": True,
+                "embedding_queued": False,
+            },
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error in /supersede: {e}")
         logger.error(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
 
