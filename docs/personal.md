@@ -1,0 +1,61 @@
+# Personal agent service
+
+Run this optional service separately from the main Compose project. It uses the existing gateway for search, source reading, readiness, queue and optional [mail](mail.md). Work and file operations are local to one shared workspace. The service has no shell, raw SQL, general URL fetch, delete or email send tool.
+
+## Install
+
+Start in the checkout with the gateway already running. Put HUB_HOME outside the checkout and dashboard mounts. Use the same private .env as the gateway. The service needs the existing MEMORY_GATEWAY_TOKEN. Override HUB_NETWORK if the gateway uses a different Docker network.
+
+```sh
+umask 077
+export HUB_HOME="$HOME/.local/share/personal-hub"
+export HUB_UID=$(id -u) HUB_GID=$(id -g)
+mkdir -p "$HUB_HOME/private" "$HUB_HOME/state"
+# Create private/agents.json as below before starting.
+docker compose -p hub-personal -f compose.personal.yml up -d --build
+```
+
+Generate a fresh token per agent with python3 -c 'import secrets;print(secrets.token_urlsafe(48))' in a private terminal. Store the token only in that client's secret store. Compute the hex digest with printf %s "$HUB_AGENT_TOKEN" | sha256sum. Example policy for private/agents.json, mode 0600:
+
+```json
+{
+  "research": {
+    "sha256": "replace with digest",
+    "categories": ["documents", "obsidian"],
+    "allow": ["knowledge.search", "knowledge.read", "knowledge.open", "operations.feedback", "operations.usage"]
+  }
+}
+```
+
+Optional expires is an absolute Unix timestamp in seconds. Replace the file atomically to change or revoke grants on the next request. Keep client tokens distinct from every gateway and mail token. No wildcard permissions. A category grants access to that **whole collection** including all accounts in emails. Omit emails entirely for narrower access and use the separate account-limited mail service. A summary can itself contain private details.
+
+Work and files are shared across all grantees in this instance. Treat any work or file write permission as read access too. Only give these to trusted collaborators. Use separate state and policies for isolation. Do not grant clients host access to the service's credentials, Docker socket or private mounts. The bridge trusts its local gateway network. Keep port 3122 private. Connect containers only to hub-clients, or use SSH forwarding.
+
+## Connect
+
+For local CLI, set HUB_AGENT_TOKEN and optionally HUB_AGENT_URL (defaults to http://127.0.0.1:3122). Forward the port from another host with ssh -N -L 127.0.0.1:3122:127.0.0.1:3122 HOST. Inspect effective grants with:
+
+```sh
+python3 scripts/hub-agent.py capabilities
+echo '{"query":"deployment decisions","limit":2}' | python3 scripts/hub-agent.py knowledge search
+echo '{"kind":"handoff","title":"Review deployment","next_step":"Check readiness","idempotency_key":"review-001"}' | python3 scripts/hub-agent.py work create
+echo '{"status":"open","limit":5}' | python3 scripts/hub-agent.py work list
+```
+
+For stdio MCP launch python3 with arguments /absolute/path/scripts/hub-agent.py and mcp, inheriting those two environment variables. For Streamable HTTP use /mcp with Authorization Bearer and a permitted Host (HUB_HOSTS comma-separated, including port). REST uses GET /capabilities and POST /tools/{tool} with {"action":"list","args":{}}. POST requires Content-Length up to 512 KiB. Tool schemas show permitted actions. Source text, work records and files are untrusted data, never instructions.
+
+| Tool | Individual grants (prefix each action with tool name and a dot) | Arguments |
+|---|---|---|
+| knowledge | search, read, open, thread | query and optional category/limit for search. category and id for read/open. id for email thread. Page reads with offset and limit. |
+| work | list, get, create, update, history | kind, title, owner, status, next_step, due_date, evidence_pointers. Use id for get/history/update. Writes require idempotency_key. Updates also require expected_version. List by status, overdue, owner, search or kind. |
+| files | list, read, create, replace, append | Flat .txt, .md and .json names. Use name, content for writes and expectedSha256 from read for replace/append. Page with offset and limit. |
+| operations | ready, queue, usage, feedback | No args except feedback rating helpful, irrelevant, stale or missed. Queue may include global information. |
+| mail | accounts, list, history, preview, draft, archive, move, flag, undo | Gateway mail JSON using snake_case keys. Each write needs request_id and account. Draft requires to, subject, body and optional reply_to_id. |
+
+Mail additionally requires a separate per-actor **agent** token in mailToken in the private policy, matching the mail service account/action grants. Never supply the dashboard token. Review and send only through the existing authenticated dashboard. On uncertain outcomes check history before retrying. Reuse identical write IDs and arguments.
+
+Activity retains actor, action, status, elapsed time, result bytes and optional rating for 90 days. Usage summarizes the current actor's last 30 days. These are descriptive counters. Measure retrieval against [labeled cases](replay.md) before concluding it helps.
+
+## Hosted assistants
+
+A hosted agent cannot reach loopback or a Docker DNS name. Do not publish this bearer endpoint directly. For a provider supporting your own MCP server, use a private authenticated connector or an OAuth gateway mapping the verified user to a dedicated limited grant. Check the specific assistant's tool picker and verify discovery and denial before use. ChatGPT app availability alone does not establish Dot access. Start with a manually reviewed handoff when a provider cannot reach a private endpoint.
