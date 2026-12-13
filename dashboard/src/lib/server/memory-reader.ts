@@ -53,21 +53,37 @@ export async function loadMemoryReader(
 	searchParams: { get(name: string): string | null },
 	originals = true
 ): Promise<MemoryReaderData> {
-	const raw = await get<unknown>(`/v1/memories/${enc(category)}/${enc(id)}`);
+	const offset = parseThreadOffset(searchParams);
+	let raw: unknown;
+	let threadResult: PromiseSettledResult<unknown> | null = null;
+	let attachmentsResult: PromiseSettledResult<unknown> | null = null;
+
+	if (category === 'emails') {
+		const encodedId = enc(id);
+		const [memoryResult, settledThread, settledAttachments] = await Promise.allSettled([
+			get<unknown>(`/v1/memories/emails/${encodedId}`),
+			get<unknown>(`/v1/memories/emails/${encodedId}/thread?limit=${THREAD_LIMIT}&offset=${offset}`),
+			originals ? get<unknown>(`/v1/memories/emails/${encodedId}/attachments`) : Promise.resolve({ attachments: [] })
+		]);
+		if (memoryResult.status === 'rejected') {
+			throw memoryResult.reason;
+		}
+		raw = memoryResult.value;
+		threadResult = settledThread;
+		attachmentsResult = settledAttachments;
+	} else {
+		raw = await get<unknown>(`/v1/memories/${enc(category)}/${enc(id)}`);
+	}
+
 	const memory = normalizeMemory(raw, category, id);
 	const isEmail = memory.category === 'emails';
-	const offset = parseThreadOffset(searchParams);
 
 	let thread: ThreadPage | null = null;
 	let threadUnavailable = false;
 	let attachments: Attachment[] = [];
 	let attachmentsUnavailable = false;
 
-	if (isEmail) {
-		const [threadResult, attachmentsResult] = await Promise.allSettled([
-			get<unknown>(`/v1/memories/emails/${enc(memory.id)}/thread?limit=${THREAD_LIMIT}&offset=${offset}`),
-			originals ? get<unknown>(`/v1/memories/emails/${enc(memory.id)}/attachments`) : Promise.resolve({ attachments: [] })
-		]);
+	if (isEmail && threadResult && attachmentsResult) {
 		if (threadResult.status === 'fulfilled') {
 			thread = normalizeThread(threadResult.value, offset, THREAD_LIMIT, memory.id);
 		} else {

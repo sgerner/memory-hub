@@ -106,3 +106,129 @@ test('requested category/id are URL-encoded in gateway paths', async () => {
 	assert.deepEqual(requested, ['/v1/memories/agent/a%2Fb%20c']);
 	assert.equal(data.originalPath, '/memories/agent/a%2Fb%20c/original');
 });
+
+test('email load starts thread and attachments before primary memory resolves', async () => {
+	const started: string[] = [];
+	let releasePrimary!: () => void;
+	const primaryGate = new Promise<void>((resolve) => {
+		releasePrimary = resolve;
+	});
+
+	const get: GatewayGet = async <T>(path: string): Promise<T> => {
+		started.push(path);
+		if (path === '/v1/memories/emails/e1') {
+			await primaryGate;
+			return {
+				category: 'emails',
+				id: 'e1',
+				document: 'body',
+				metadata: { subject: 'Concurrent' }
+			} as T;
+		}
+		if (path.endsWith('/thread?limit=10&offset=0')) {
+			return { total: 1, partial: false, messages: [] } as T;
+		}
+		if (path.endsWith('/attachments')) {
+			return { attachments: [{ index: 0, name: 'doc.pdf', size: 42 }] } as T;
+		}
+		throw new Error(`Unexpected path: ${path}`);
+	};
+
+	const loadPromise = loadMemoryReader(get, 'emails', 'e1', params());
+	// Allow microtasks to execute so all requests in the initial wave are kicked off.
+	await Promise.resolve();
+
+	assert.deepEqual(started, [
+		'/v1/memories/emails/e1',
+		'/v1/memories/emails/e1/thread?limit=10&offset=0',
+		'/v1/memories/emails/e1/attachments'
+	]);
+
+	releasePrimary();
+	const data = await loadPromise;
+	assert.equal(data.title, 'Concurrent');
+	assert.equal(data.thread?.total, 1);
+	assert.equal(data.attachments.length, 1);
+	assert.equal(data.threadUnavailable, false);
+	assert.equal(data.attachmentsUnavailable, false);
+});
+
+test('email load with originals=false skips attachments request', async () => {
+	const requested: string[] = [];
+	const get: GatewayGet = async <T>(path: string): Promise<T> => {
+		requested.push(path);
+		if (path.includes('/thread')) {
+			return { total: 0, partial: false, messages: [] } as T;
+		}
+		return {
+			category: 'emails',
+			id: 'e1',
+			document: 'body',
+			metadata: { subject: 'No originals' }
+		} as T;
+	};
+
+	const data = await loadMemoryReader(get, 'emails', 'e1', params(), false);
+	assert.deepEqual(requested, [
+		'/v1/memories/emails/e1',
+		'/v1/memories/emails/e1/thread?limit=10&offset=0'
+	]);
+	assert.deepEqual(data.attachments, []);
+	assert.equal(data.attachmentsUnavailable, false);
+	assert.equal(data.threadUnavailable, false);
+});
+
+test('primary 404 on email route propagates without unhandled rejections', async () => {
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => {
+		unhandled.push(reason);
+	};
+	process.on('unhandledRejection', onUnhandled);
+
+	try {
+		const notFound = Object.assign(new Error('Not found'), { status: 404 });
+		const get: GatewayGet = async <T>(path: string): Promise<T> => {
+			if (path === '/v1/memories/emails/missing') {
+				throw notFound;
+			}
+			throw new Error(`secondary failure for ${path}`);
+		};
+
+		await assert.rejects(
+			loadMemoryReader(get, 'emails', 'missing', params()),
+			(err: unknown) => err === notFound && (err as { status?: number }).status === 404
+		);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.deepEqual(unhandled, []);
+	} finally {
+		process.off('unhandledRejection', onUnhandled);
+	}
+});
+
+test('email IDs are URL-encoded across all parallel gateway paths', async () => {
+	const requested: string[] = [];
+	const get: GatewayGet = async <T>(path: string): Promise<T> => {
+		requested.push(path);
+		if (path.includes('/thread')) {
+			return { total: 1, partial: false, messages: [] } as T;
+		}
+		if (path.includes('/attachments')) {
+			return { attachments: [{ index: 0, name: 'a.txt', size: 1 }] } as T;
+		}
+		return {
+			category: 'emails',
+			id: 'msg/1 2',
+			document: 'encoded',
+			metadata: { subject: 'Encoded' }
+		} as T;
+	};
+
+	const data = await loadMemoryReader(get, 'emails', 'msg/1 2', params('thread_offset=5'));
+	assert.deepEqual(requested, [
+		'/v1/memories/emails/msg%2F1%202',
+		'/v1/memories/emails/msg%2F1%202/thread?limit=10&offset=5',
+		'/v1/memories/emails/msg%2F1%202/attachments'
+	]);
+	assert.equal(data.originalPath, '/memories/emails/msg%2F1%202/original');
+	assert.equal(data.attachments[0].href, '/memories/emails/msg%2F1%202/attachments/0');
+});
