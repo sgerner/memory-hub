@@ -1197,9 +1197,10 @@ async def call_gemini(session, api_key, model, category, text, text_limit, sourc
                 "maxOutputTokens": 1024,
             },
         }
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        headers = {"x-goog-api-key": api_key}
 
-        async with session.post(url, json=payload, timeout=GEMINI_REQUEST_TIMEOUT_SECONDS) as response:
+        async with session.post(url, headers=headers, json=payload, timeout=GEMINI_REQUEST_TIMEOUT_SECONDS) as response:
             if response.status == 429:
                 return "RATE_LIMIT"
             response.raise_for_status()
@@ -1215,8 +1216,11 @@ async def call_gemini(session, api_key, model, category, text, text_limit, sourc
                 if texts:
                     return "\n".join(texts).strip()
             return ""
+    except aiohttp.ClientResponseError as exc:
+        logger.error("Gemini call to %s failed with HTTP %s: %s", model, exc.status, exc.message)
+        return None
     except Exception as exc:
-        logger.error("Gemini call to %s failed: %s", model, exc)
+        logger.error("Gemini call to %s failed: %s", model, str(exc) or type(exc).__name__)
         return None
 
 
