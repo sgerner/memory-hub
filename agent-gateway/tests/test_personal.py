@@ -121,3 +121,16 @@ def test_accept_once(client):
     assert call("review",id=ref,decision="accept").is_success
     assert call("review",id=ref,decision="accept").status_code == 422
     assert client.post("/tools/work",json={"action":"list"}).json()["total"] == 1
+
+
+def test_optional_oauth(client, monkeypatch):
+    path = "/.well-known/oauth-protected-resource"
+    assert client.get(path).status_code == 404
+    monkeypatch.setattr(p.oauth_bridge, "metadata", lambda: {"resource":"https://hub.example/mcp"})
+    monkeypatch.setattr(p.oauth_bridge, "actor", lambda token: "one")
+    headers = {"Authorization":"Bearer " + "x"*40+".abc.def"}
+    assert client.get(path, headers=headers).status_code == 200
+    assert client.get("/capabilities",headers=headers).json()["actor"] == "one"
+    p.POLICY.write_text("{}")
+    denied = client.get("/capabilities",headers=headers)
+    assert denied.status_code == 401 and path in denied.headers["WWW-Authenticate"]
