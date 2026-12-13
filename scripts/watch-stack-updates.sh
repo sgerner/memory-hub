@@ -186,9 +186,9 @@ sync_runtime_defaults() {
   fi
 
   log "Syncing runtime defaults into ${data_dir}..."
-  if ! SYNC_KOPIA_IGNORE=0 \
-    DATA_DIR="$data_dir" \
+  if ! DATA_DIR="$data_dir" \
     DEFAULTS_DIR="$repo_dir/defaults" \
+    KOPIA_IGNORE_FILE="$repo_dir/kopia/appdata.kopiaignore" \
     sh "$repo_dir/scripts/sync-runtime-defaults.sh" >"$tmp_error_log" 2>&1; then
     [ -s "$tmp_error_log" ] && cat "$tmp_error_log" >&2 || true
     err_detail="$(read_error_summary)"

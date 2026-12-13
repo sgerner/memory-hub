@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { page } from '$app/state';
+	import { getBackupErrorSuggestion } from '$lib/backup-ui';
 	import { fade } from 'svelte/transition';
 	import '../app.css';
 
@@ -31,7 +32,7 @@
 			return "Check your primary/fallback API tokens under 'Enrichment' in Settings, or verify model endpoints.";
 		}
 		if (l.includes('backup')) {
-			return "Ensure the backup destination directory is writable and the filesystem has sufficient space.";
+			return getBackupErrorSuggestion(error);
 		}
 		if (l.includes('updater')) {
 			if (err.includes('git') || err.includes('pull') || err.includes('ff-only') || err.includes('diverge') || err.includes('branch')) {
@@ -59,6 +60,7 @@
 
 <!-- Sticky header -->
 <header class="sticky top-0 z-50">
+	<a href="#main-content" class="skip-link">Skip to main content</a>
 	<!-- Nav bar -->
 	<div class="flex flex-col md:flex-row md:items-center justify-between gap-4 md:gap-6 px-6 py-3 border-b border-white/[0.06] bg-[#030508]/90 backdrop-blur-xl">
 		<div class="flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-8">
@@ -66,11 +68,12 @@
 				<div class="w-1.5 h-1.5 rounded-full bg-primary-400" style="box-shadow: 0 0 8px var(--color-primary-400)"></div>
 				<span class="font-mono text-[0.6rem] font-bold tracking-[0.4em] uppercase text-surface-300">Memory Hub</span>
 			</div>
-			<nav class="flex items-center gap-1 overflow-x-auto no-scrollbar">
+			<nav aria-label="Primary" class="flex items-center gap-1 overflow-x-auto no-scrollbar p-1 -m-1">
 				{#each nav as item}
 					<a
 						href={item.href}
-						class="font-mono text-[0.62rem] font-semibold tracking-[0.16em] uppercase px-3 py-1.5 transition-colors whitespace-nowrap {page.url.pathname === item.href ? 'text-primary-300 bg-primary-500/10' : 'text-surface-500 hover:text-surface-200'}"
+						aria-current={page.url.pathname === item.href ? 'page' : undefined}
+						class="font-mono text-[0.62rem] font-semibold tracking-[0.16em] uppercase px-3 py-1.5 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300 {page.url.pathname === item.href ? 'text-primary-300 bg-primary-500/10' : 'text-surface-500 hover:text-surface-200'}"
 					>
 						{item.label}
 					</a>
@@ -125,7 +128,7 @@
 							<span class="text-error-400 font-bold shrink-0 mt-0.5">[ERROR] {entry.label.toUpperCase()}{entry.data.current_account ? ` (${entry.data.current_account})` : ''}:</span>
 							<div class="min-w-0">
 								<p class="text-surface-100 font-medium break-words">{entry.data.last_error || 'An unexpected error was reported.'}</p>
-								<p class="text-surface-400 text-[10px] mt-1"><span class="text-surface-500 font-bold">REMEDY:</span> {getWorkerSuggestion(entry.label, entry.data.last_error)}</p>
+								<p class="text-surface-400 text-[10px] mt-1"><span class="text-muted font-bold">REMEDY:</span> {getWorkerSuggestion(entry.label, entry.data.last_error)}</p>
 							</div>
 					</div>
 					<a href="/settings" class="ghost-btn danger shrink-0 self-start md:self-center text-center">Update settings</a>

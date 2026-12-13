@@ -26,8 +26,7 @@ OBSIDIAN_DIR := $(MEMORY_OBSIDIAN_DIR)
 DEFAULTS_DIR := $(CURDIR)/defaults
 MEMORY_NETWORK ?= $(if $(MEMORY_NETWORK_NAME),$(MEMORY_NETWORK_NAME),memory-internal)
 KOPIA_IGNORE_FILE := $(CURDIR)/kopia/appdata.kopiaignore
-KOPIA_SOURCE_ROOT ?= $(abspath $(DATA_DIR)/..)
-KOPIA_IGNORE_TARGET := $(KOPIA_SOURCE_ROOT)/.kopiaignore
+KOPIA_IGNORE_TARGET := $(DATA_DIR)/.kopiaignore
 
 .PHONY: init up down logs ps rebuild
 
@@ -41,7 +40,7 @@ init:
 		OBSIDIAN_DIR="$(OBSIDIAN_DIR)" \
 		DEFAULTS_DIR="$(DEFAULTS_DIR)" \
 		KOPIA_IGNORE_FILE="$(KOPIA_IGNORE_FILE)" \
-		KOPIA_SOURCE_ROOT="$(KOPIA_SOURCE_ROOT)" \
+		KOPIA_IGNORE_TARGET="$(KOPIA_IGNORE_TARGET)" \
 		SYNC_KOPIA_IGNORE=1 \
 		sh "$(CURDIR)/scripts/sync-runtime-defaults.sh"
 

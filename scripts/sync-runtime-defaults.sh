@@ -40,7 +40,7 @@ fi
 
 sync_kopiaignore() {
   if [ "$SYNC_KOPIA_IGNORE" = "0" ] || [ "$SYNC_KOPIA_IGNORE" = "false" ]; then
-    printf 'Notice: Skipping .kopiaignore sync because the parent of MEMORY_DATA_DIR is not mounted inside the container.\n'
+    printf 'Notice: Skipping .kopiaignore sync because SYNC_KOPIA_IGNORE is disabled.\n'
     return 0
   fi
 
@@ -49,11 +49,11 @@ sync_kopiaignore() {
     return 0
   fi
 
-  kopia_root="${KOPIA_SOURCE_ROOT:-$(dirname "$DATA_DIR")}"
-  kopia_target="$kopia_root/.kopiaignore"
+  kopia_target="${KOPIA_IGNORE_TARGET:-$DATA_DIR/.kopiaignore}"
+  kopia_dir="$(dirname "$kopia_target")"
 
-  if [ ! -d "$kopia_root" ] || [ ! -w "$kopia_root" ]; then
-    printf 'Notice: Skipping .kopiaignore sync because %s is not mounted or writable.\n' "$kopia_root"
+  if [ ! -d "$kopia_dir" ] || [ ! -w "$kopia_dir" ]; then
+    printf 'Notice: Skipping .kopiaignore sync because %s is not mounted or writable.\n' "$kopia_dir"
     return 0
   fi
 
@@ -64,6 +64,14 @@ sync_kopiaignore() {
 
   if [ ! -e "$kopia_target" ] || ! cmp -s "$KOPIA_IGNORE_FILE" "$kopia_target"; then
     cp "$KOPIA_IGNORE_FILE" "$kopia_target"
+  fi
+
+  data_dir_abs="$(CDPATH= cd -- "$DATA_DIR" && pwd)"
+  legacy_parent="$(dirname "$data_dir_abs")/.kopiaignore"
+  current_target="$data_dir_abs/.kopiaignore"
+  if [ -f "$legacy_parent" ] && [ "$legacy_parent" != "$current_target" ] && grep -Fq "memory-hub/postgres/**" "$legacy_parent"; then
+    printf 'Notice: legacy parent Kopia ignore file detected at %s (left untouched).\n' "$legacy_parent"
+    printf 'Memory Hub now manages its Kopia ignore rules in %s; you may remove obsolete memory-hub/* rules from %s manually.\n' "$kopia_target" "$legacy_parent"
   fi
 }
 

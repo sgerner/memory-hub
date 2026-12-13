@@ -1,6 +1,8 @@
+import errno
 import json
 import logging
 import os
+import stat
 import time
 from datetime import datetime, timezone
 
@@ -62,6 +64,9 @@ def load_state():
 
 
 def save_state(state):
+    state_dir = os.path.dirname(STATE_PATH)
+    if state_dir:
+        os.makedirs(state_dir, exist_ok=True)
     temp_path = f"{STATE_PATH}.tmp"
     with open(temp_path, "w", encoding="utf-8") as handle:
         json.dump(state, handle)
@@ -84,17 +89,122 @@ def state_id(entry):
     return entry.get("id") if isinstance(entry, dict) else None
 
 
+def is_within_root(base_dir, target_path):
+    try:
+        base_real = os.path.realpath(base_dir)
+        target_real = os.path.realpath(target_path)
+        return os.path.commonpath([base_real, target_real]) == base_real
+    except (OSError, ValueError):
+        return False
+
+
+def has_symlink_component(base_dir, target_path):
+    try:
+        if os.path.islink(base_dir):
+            return True
+        base_abs = os.path.abspath(base_dir)
+        target_abs = os.path.abspath(target_path)
+        rel_path = os.path.relpath(target_abs, base_abs)
+        if rel_path == ".":
+            return False
+        if rel_path == ".." or rel_path.startswith(f"..{os.sep}") or os.path.isabs(rel_path):
+            return True
+        current = base_abs
+        for part in rel_path.split(os.sep):
+            if not part or part == ".":
+                continue
+            current = os.path.join(current, part)
+            if os.path.islink(current):
+                return True
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def resolve_configured_root(base_dir, configured_path):
+    if configured_path is None:
+        raw_path = ""
+    else:
+        raw_path = str(configured_path).strip()
+
+    if raw_path:
+        normalized_slashes = raw_path.replace("\\", "/")
+        if os.path.isabs(raw_path) or normalized_slashes.startswith("/"):
+            logger.warning("Rejecting absolute configured path %r outside %s", raw_path, base_dir)
+            return None
+        if any(part == ".." for part in normalized_slashes.split("/")):
+            logger.warning("Rejecting parent-traversing configured path %r outside %s", raw_path, base_dir)
+            return None
+        candidate = os.path.join(base_dir, raw_path)
+    else:
+        candidate = base_dir
+
+    if has_symlink_component(base_dir, candidate) or not is_within_root(base_dir, candidate):
+        logger.warning("Rejecting configured path %r that resolves outside or via symlink from %s", raw_path, base_dir)
+        return None
+    return candidate
+
+
+def is_safe_regular_file(base_dir, file_path):
+    try:
+        if os.path.islink(file_path) or has_symlink_component(base_dir, file_path):
+            return False
+        if not is_within_root(base_dir, file_path):
+            return False
+        st = os.lstat(file_path)
+        return stat.S_ISREG(st.st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def read_safe_text_file(base_dir, file_path):
+    if not is_safe_regular_file(base_dir, file_path):
+        logger.warning("Skipping unsafe or symlinked file %s", file_path)
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(file_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            logger.warning("Refusing to follow symlink %s", file_path)
+            return None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            logger.warning("Skipping non-regular file %s", file_path)
+            os.close(fd)
+            return None
+        handle = os.fdopen(fd, "r", encoding="utf-8", errors="ignore")
+    except Exception:
+        os.close(fd)
+        raise
+    with handle:
+        return handle.read()
+
+
+def is_path_under_root(path, root):
+    norm_root = os.path.normpath(root)
+    norm_path = os.path.normpath(path)
+    try:
+        return os.path.commonpath([norm_root, norm_path]) == norm_root
+    except ValueError:
+        return False
+
+
 def extract_text(file_path):
     try:
+        if not is_safe_regular_file(DOCS_DIR, file_path):
+            logger.warning("Rejecting unsafe file path in extract_text: %s", file_path)
+            return None
         ext = os.path.splitext(file_path)[1].lower()
         if ext == ".txt":
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as handle:
-                return handle.read()
+            return read_safe_text_file(DOCS_DIR, file_path)
         if ext == ".pdf":
             return "\n".join(page.extract_text() or "" for page in PdfReader(file_path).pages)
         if ext == ".docx":
-            return docx2txt.process(file_path)
-        return None
+            return docx2txt.process(file_path) or ""
+        return ""
     except Exception as exc:
         logger.error("Failed to extract text from %s: %s", file_path, exc)
         return None
@@ -115,14 +225,19 @@ def push_to_memory(file_path, content, mtime, content_limit, memory_id=None):
         },
     }
     try:
-        endpoint = "/update" if memory_id else "/remember"
         if memory_id:
-            payload["id"] = str(memory_id)
-        response = session.post(f"{AGENTMEMORY_URL}{endpoint}", json=payload, timeout=35)
+            update_payload = {**payload, "id": str(memory_id)}
+            response = session.post(f"{AGENTMEMORY_URL}/update", json=update_payload, timeout=35)
+            if response.status_code == 404:
+                logger.warning("Memory %s for %s not found; recreating via /remember", memory_id, filename)
+                memory_id = None
+            else:
+                response.raise_for_status()
+                logger.info("Updated document %s in memory", filename)
+                return str(memory_id)
+
+        response = session.post(f"{AGENTMEMORY_URL}/remember", json=payload, timeout=35)
         response.raise_for_status()
-        if memory_id:
-            logger.info("Updated document %s in memory", filename)
-            return str(memory_id)
         new_id = response.json()["memory"]["id"]
         logger.info("Stored document %s in memory", filename)
         return str(new_id)
@@ -164,89 +279,170 @@ def delete_from_memory(file_path, memory_id=None):
 
 def scan_directory(settings):
     logger.info("Scanning Documents folder...")
+    cycle_started_at = utc_now()
     state = load_state()
     current_files = set()
+    protected_roots = {}
     updated_count = 0
     supported_extensions = {".txt", ".pdf", ".docx", ".xls", ".xlsx"}
 
+    def skipped_roots_details():
+        return [
+            {"path": root, "reason": reason}
+            for root, reason in protected_roots.items()
+        ]
+
     source_paths = settings["source_paths"] or [""]
     for source_path in source_paths:
-        docs_root = os.path.join(DOCS_DIR, source_path) if source_path else DOCS_DIR
-        if not os.path.exists(docs_root):
-            logger.warning("Document source %s does not exist. Skipping...", docs_root)
+        docs_root = resolve_configured_root(DOCS_DIR, source_path)
+        if docs_root is None:
+            protected_roots[DOCS_DIR] = "invalid_source"
             continue
-        for root, _, files in os.walk(docs_root):
-            if any(part.startswith(".") for part in root.split(os.sep)):
-                continue
-            for filename in files:
-                ext = os.path.splitext(filename)[1].lower()
-                if ext not in supported_extensions:
+        if not os.path.exists(docs_root):
+            logger.warning(
+                "Document source %s does not exist. Skipping and protecting tracked files...",
+                docs_root,
+            )
+            protected_roots[docs_root] = "missing"
+            continue
+        try:
+            entries = os.listdir(docs_root)
+        except OSError as exc:
+            logger.warning(
+                "Document source %s is unreadable (%s). Skipping and protecting tracked files...",
+                docs_root,
+                exc,
+            )
+            protected_roots[docs_root] = "unreadable"
+            continue
+        if not entries and any(is_path_under_root(tracked_path, docs_root) for tracked_path in state):
+            logger.warning(
+                "Document source %s is empty while tracked files exist. Skipping and protecting tracked files...",
+                docs_root,
+            )
+            protected_roots[docs_root] = "empty"
+            continue
+
+        def handle_walk_error(exc, current_root=docs_root):
+            logger.warning(
+                "Error walking document source %s (%s). Protecting tracked files under this root.",
+                current_root,
+                exc,
+            )
+            protected_roots[current_root] = "walk_error"
+
+        try:
+            for root, dirs, files in os.walk(docs_root, onerror=handle_walk_error):
+                if any(part.startswith(".") for part in root.split(os.sep)):
+                    dirs[:] = []
                     continue
-                file_path = os.path.join(root, filename)
-                current_files.add(file_path)
-                try:
-                    mtime = os.path.getmtime(file_path)
-                    previous = state.get(file_path)
-                    if previous is not None and state_mtime(previous) >= mtime:
+                if os.path.islink(root) or not is_within_root(DOCS_DIR, root):
+                    logger.warning("Skipping symlinked or out-of-root directory %s", root)
+                    dirs[:] = []
+                    continue
+                safe_dirs = []
+                for dirname in dirs:
+                    dir_path = os.path.join(root, dirname)
+                    if os.path.islink(dir_path) or not is_within_root(DOCS_DIR, dir_path):
+                        logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)
                         continue
-                    content = (
-                        f"Spreadsheet Document: {filename}"
-                        if ext in {".xls", ".xlsx"}
-                        else extract_text(file_path)
-                    )
-                    if not content or not content.strip():
-                        state[file_path] = {"mtime": mtime, "id": state_id(previous)}
+                    safe_dirs.append(dirname)
+                dirs[:] = safe_dirs
+                for filename in files:
+                    ext = os.path.splitext(filename)[1].lower()
+                    if ext not in supported_extensions:
                         continue
-                    memory_id = push_to_memory(
-                        file_path,
-                        content,
-                        mtime,
-                        settings["content_limit"],
-                        state_id(previous),
-                    )
-                    if memory_id:
-                        state[file_path] = {"mtime": mtime, "id": memory_id}
-                        updated_count += 1
-                        if updated_count % 50 == 0:
+                    file_path = os.path.join(root, filename)
+                    if os.path.islink(file_path) or not is_safe_regular_file(DOCS_DIR, file_path):
+                        logger.warning("Skipping symlinked or out-of-root file %s", file_path)
+                        continue
+                    current_files.add(file_path)
+                    try:
+                        mtime = os.lstat(file_path).st_mtime
+                        previous = state.get(file_path)
+                        if previous is not None and state_mtime(previous) >= mtime:
+                            continue
+                        content = (
+                            f"Spreadsheet Document: {filename}"
+                            if ext in {".xls", ".xlsx"}
+                            else extract_text(file_path)
+                        )
+                        if content is None:
+                            continue
+                        if not content.strip():
+                            state[file_path] = {"mtime": mtime, "id": state_id(previous)}
                             save_state(state)
-                    else:
-                        save_state(state)
-                        logger.warning(
-                            "Memory backend is busy; deferring remaining documents until the next scan."
+                            continue
+                        memory_id = push_to_memory(
+                            file_path,
+                            content,
+                            mtime,
+                            settings["content_limit"],
+                            state_id(previous),
                         )
-                        save_status(
-                            {
-                                "service": "docs-worker",
-                                "status": "deferred",
-                                "last_cycle_started_at": utc_now(),
-                                "last_cycle_finished_at": utc_now(),
-                                "items_processed": updated_count,
-                                "source_paths": source_paths,
-                                "updated_at": utc_now(),
-                            }
-                        )
-                        return
-                except Exception as exc:
-                    logger.error("Error processing %s: %s", file_path, exc)
+                        if memory_id:
+                            state[file_path] = {"mtime": mtime, "id": memory_id}
+                            updated_count += 1
+                            save_state(state)
+                        else:
+                            save_state(state)
+                            logger.warning(
+                                "Memory backend is busy; deferring remaining documents until the next scan."
+                            )
+                            finished_at = utc_now()
+                            save_status(
+                                {
+                                    "service": "docs-worker",
+                                    "status": "deferred",
+                                    "last_cycle_started_at": cycle_started_at,
+                                    "last_cycle_finished_at": finished_at,
+                                    "items_processed": updated_count,
+                                    "source_paths": source_paths,
+                                    "details": {
+                                        "skipped_roots": skipped_roots_details(),
+                                    },
+                                    "updated_at": finished_at,
+                                }
+                            )
+                            return
+                    except Exception as exc:
+                        logger.error("Error processing %s: %s", file_path, exc)
+        except OSError as exc:
+            logger.warning(
+                "Error walking document source %s (%s). Protecting tracked files under this root.",
+                docs_root,
+                exc,
+            )
+            protected_roots[docs_root] = "walk_error"
 
     deleted_count = 0
+    protected_count = 0
     for missing_file in set(state) - current_files:
+        if any(is_path_under_root(missing_file, root) for root in protected_roots):
+            protected_count += 1
+            continue
         if delete_from_memory(missing_file, state_id(state[missing_file])):
             del state[missing_file]
             deleted_count += 1
+            save_state(state)
     save_state(state)
     logger.info("Scan complete. %s documents updated. %s deleted.", updated_count, deleted_count)
+    finished_at = utc_now()
     save_status(
         {
             "service": "docs-worker",
             "status": "idle",
-            "last_cycle_started_at": utc_now(),
-            "last_cycle_finished_at": utc_now(),
-            "last_success_at": utc_now(),
+            "last_cycle_started_at": cycle_started_at,
+            "last_cycle_finished_at": finished_at,
+            "last_success_at": finished_at,
             "items_processed": updated_count,
             "items_deleted": deleted_count,
             "source_paths": source_paths,
-            "updated_at": utc_now(),
+            "details": {
+                "skipped_roots": skipped_roots_details(),
+                "protected_files": protected_count,
+            },
+            "updated_at": finished_at,
         }
     )
 
