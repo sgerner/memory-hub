@@ -1526,3 +1526,191 @@ def test_mail_proxy_is_opt_in_and_rejects_memory_tokens(monkeypatch):
         monkeypatch.setattr(httpx.AsyncClient, "post", post)
         result = client.post("/v1/mail/list", json={}, headers=headers)
         assert result.status_code == 403 and result.headers["cache-control"] == "private, no-store"
+
+
+def test_memory_read_uses_backend_slicing_and_preserves_pagination_math(monkeypatch):
+    module = app(monkeypatch)
+    utf8_doc = "héllo 🌍 world 🚀!"  # 16 Unicode characters
+    calls: list[tuple[str, dict | None]] = []
+
+    async def sliced_get(path: str, params: dict | None = None):
+        calls.append((path, params))
+        assert params is not None
+        assert "document_offset" in params and "document_limit" in params
+        offset = params["document_offset"]
+        limit = params["document_limit"]
+        return {
+            "memory": {
+                "id": "u1",
+                "document": utf8_doc[offset : offset + limit],
+                "document_length": len(utf8_doc),
+                "metadata": {"lifecycle_status": "active"},
+            }
+        }
+
+    monkeypatch.setattr(module.service.backend, "get", sliced_get)
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app) as client:
+        # First page
+        p1 = client.get("/v1/memories/agent/u1/read?offset=0&limit=6", headers=headers).json()
+        assert p1 == {
+            "category": "agent",
+            "id": "u1",
+            "offset": 0,
+            "total": 16,
+            "text": "héllo ",
+            "next_offset": 6,
+        }
+        # Middle page (includes multi-byte emoji)
+        p2 = client.get("/v1/memories/agent/u1/read?offset=6&limit=6", headers=headers).json()
+        assert p2 == {
+            "category": "agent",
+            "id": "u1",
+            "offset": 6,
+            "total": 16,
+            "text": "🌍 worl",
+            "next_offset": 12,
+        }
+        # Last page (exact boundary)
+        p3 = client.get("/v1/memories/agent/u1/read?offset=12&limit=4", headers=headers).json()
+        assert p3 == {
+            "category": "agent",
+            "id": "u1",
+            "offset": 12,
+            "total": 16,
+            "text": "d 🚀!",
+            "next_offset": None,
+        }
+        # Last page (partial)
+        p4 = client.get("/v1/memories/agent/u1/read?offset=14&limit=10", headers=headers).json()
+        assert p4 == {
+            "category": "agent",
+            "id": "u1",
+            "offset": 14,
+            "total": 16,
+            "text": "🚀!",
+            "next_offset": None,
+        }
+        # Out-of-range page
+        p5 = client.get("/v1/memories/agent/u1/read?offset=50&limit=5", headers=headers).json()
+        assert p5 == {
+            "category": "agent",
+            "id": "u1",
+            "offset": 50,
+            "total": 16,
+            "text": "",
+            "next_offset": None,
+        }
+
+    assert p1["text"] + p2["text"] + p3["text"] == utf8_doc
+    assert calls == [
+        ("/memories/agent/u1", {"document_offset": 0, "document_limit": 6}),
+        ("/memories/agent/u1", {"document_offset": 6, "document_limit": 6}),
+        ("/memories/agent/u1", {"document_offset": 12, "document_limit": 4}),
+        ("/memories/agent/u1", {"document_offset": 14, "document_limit": 10}),
+        ("/memories/agent/u1", {"document_offset": 50, "document_limit": 5}),
+    ]
+
+
+def test_memory_read_falls_back_when_backend_omits_document_length(monkeypatch):
+    module = app(monkeypatch)
+    full_doc = "abcdefghij"
+    calls: list[tuple[str, dict | None]] = []
+
+    async def legacy_get(path: str, params: dict | None = None):
+        calls.append((path, params))
+        return {
+            "memory": {
+                "id": "legacy-1",
+                "document": full_doc,
+                "metadata": {"lifecycle_status": "active"},
+            }
+        }
+
+    monkeypatch.setattr(module.service.backend, "get", legacy_get)
+    first = asyncio.run(module.memory_read("agent", "legacy-1", offset=0, limit=4))
+    middle = asyncio.run(module.memory_read("agent", "legacy-1", offset=4, limit=4))
+    last = asyncio.run(module.memory_read("agent", "legacy-1", offset=8, limit=4))
+    oob = asyncio.run(module.memory_read("agent", "legacy-1", offset=20, limit=4))
+
+    assert first == {"category": "agent", "id": "legacy-1", "offset": 0, "total": 10, "text": "abcd", "next_offset": 4}
+    assert middle == {"category": "agent", "id": "legacy-1", "offset": 4, "total": 10, "text": "efgh", "next_offset": 8}
+    assert last == {"category": "agent", "id": "legacy-1", "offset": 8, "total": 10, "text": "ij", "next_offset": None}
+    assert oob == {"category": "agent", "id": "legacy-1", "offset": 20, "total": 10, "text": "", "next_offset": None}
+    assert calls == [
+        ("/memories/agent/legacy-1", {"document_offset": 0, "document_limit": 4}),
+        ("/memories/agent/legacy-1", {"document_offset": 4, "document_limit": 4}),
+        ("/memories/agent/legacy-1", {"document_offset": 8, "document_limit": 4}),
+        ("/memories/agent/legacy-1", {"document_offset": 20, "document_limit": 4}),
+    ]
+
+
+def test_metadata_only_routes_pass_include_document_false_and_enforce_active_lifecycle(tmp_path, monkeypatch):
+    import json
+    import sources
+
+    module = app(monkeypatch)
+    monkeypatch.setenv("MEMORY_DASHBOARD_ORIGIN", "https://reader.example")
+    monkeypatch.setenv("EMAIL_SOURCE_URL", "http://mail-source.local")
+    monkeypatch.setenv("MEMORY_FILE_SOURCES", "obsidian")
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    state = tmp_path / "obsidian"
+    state.mkdir()
+    note = root / "note.md"
+    note.write_text("hello")
+    (state / "state.json").write_text(json.dumps({str(note): {"id": "7"}}))
+    monkeypatch.setattr(sources, "STATE", tmp_path)
+    monkeypatch.setitem(sources.ROOTS, "obsidian", root)
+
+    statuses = {"active": "active", "archived": "archived", "forgotten": "forgotten"}
+    calls: list[tuple[str, dict | None]] = []
+
+    async def metadata_only_get(path: str, params: dict | None = None):
+        calls.append((path, params))
+        assert params == {"include_document": False}, f"Expected include_document=False for {path}, got {params}"
+        mem_id = path.rsplit("/", 1)[-1]
+        status_val = statuses.get(mem_id, "active")
+        return {"memory": {"id": mem_id, "metadata": {"lifecycle_status": status_val}}}
+
+    async def fake_mail_get(self, url, headers=None):
+        return httpx.Response(200, json={"attachments": []})
+
+    monkeypatch.setattr(module.service.backend, "get", metadata_only_get)
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_mail_get)
+
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app) as client:
+        # Active routes succeed and forward include_document=False
+        assert client.get("/v1/memories/agent/active/open", headers=headers).status_code == 200
+        assert asyncio.run(module.memory_open("agent", "active"))["url"] == "https://reader.example/memories/agent/active"
+        assert client.get("/v1/memories/emails/active/attachments", headers=headers).status_code == 200
+        assert client.get("/v1/memories/obsidian/7/original", headers=headers).status_code == 200
+
+        # Archived and forgotten memories still return 404 on all metadata-only routes
+        for inactive_id in ("archived", "forgotten"):
+            assert client.get(f"/v1/memories/agent/{inactive_id}/open", headers=headers).status_code == 404
+            assert client.get(f"/v1/memories/emails/{inactive_id}/attachments", headers=headers).status_code == 404
+            assert client.get(f"/v1/memories/obsidian/{inactive_id}/original", headers=headers).status_code == 404
+            with pytest.raises(HTTPException) as exc:
+                asyncio.run(module.memory_open("agent", inactive_id))
+            assert exc.value.status_code == 404
+
+    assert len(calls) == 12
+    assert all(params == {"include_document": False} for _, params in calls)
+
+
+def test_memory_get_forwards_no_projection_or_slicing_params(monkeypatch):
+    module = app(monkeypatch)
+    seen: list[tuple[str, dict | None]] = []
+
+    async def spy_get(path: str, params: dict | None = None):
+        seen.append((path, params))
+        return {"memory": {"id": "42", "document": "full body", "metadata": {"lifecycle_status": "active"}}}
+
+    monkeypatch.setattr(module.service.backend, "get", spy_get)
+    result = asyncio.run(module.memory_get("agent", "42"))
+    assert result["document"] == "full body"
+    assert seen == [("/memories/agent/42", None)]
+

@@ -664,6 +664,136 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertIn(expected_projection, sql)
         self.assertNotIn("to_jsonb(t)", sql)
         self.assertNotIn("t.embedding", sql)
+
+    def test_get_memory_endpoint_omits_document_when_include_document_false(self):
+        columns = {
+            "id",
+            "document",
+            "embedding",
+            "embedding_status",
+            "lifecycle_status",
+            "source",
+        }
+        rows = [
+            {
+                "id": 7,
+                "metadata": {"lifecycle_status": "active", "source": "api"},
+            }
+        ]
+        cursor = _FakeCursor(columns, rows)
+
+        @contextmanager
+        def fake_get_db_connection():
+            yield _FakeConnection(cursor)
+
+        main.schema_cache.clear()
+        with mock.patch.object(main, "get_db_connection", fake_get_db_connection):
+            response = main.get_memory_endpoint(
+                category="agent",
+                memory_id="7",
+                include_document=False,
+                token="test",
+            )
+
+        self.assertTrue(response["success"])
+        self.assertEqual(response["memory"], {"id": 7, "metadata": {"lifecycle_status": "active", "source": "api"}})
+        self.assertNotIn("document", response["memory"])
+        self.assertNotIn("document_length", response["memory"])
+
+        expected_projection = main.metadata_projection_for_columns(columns, "t")
+        select_queries = [
+            (q, p) for q, p in cursor.executed
+            if q.strip().startswith("SELECT id,") and "FROM " in q
+        ]
+        self.assertEqual(len(select_queries), 1)
+        sql, params = select_queries[0]
+        self.assertEqual(params, ("7",))
+        self.assertIn(expected_projection, sql)
+        self.assertNotIn("document", sql)
+
+    def test_get_memory_endpoint_slices_document_with_substring_and_char_length(self):
+        columns = {
+            "id",
+            "document",
+            "embedding",
+            "lifecycle_status",
+        }
+        rows = [
+            {
+                "id": 7,
+                "document": "hello",
+                "document_length": 42,
+                "metadata": {"lifecycle_status": "active"},
+            }
+        ]
+        cursor = _FakeCursor(columns, rows)
+
+        @contextmanager
+        def fake_get_db_connection():
+            yield _FakeConnection(cursor)
+
+        main.schema_cache.clear()
+        with mock.patch.object(main, "get_db_connection", fake_get_db_connection):
+            response = main.get_memory_endpoint(
+                category="agent",
+                memory_id="7",
+                document_offset=10,
+                document_limit=25,
+                token="test",
+            )
+
+        self.assertTrue(response["success"])
+        self.assertEqual(
+            response["memory"],
+            {
+                "id": 7,
+                "document": "hello",
+                "document_length": 42,
+                "metadata": {"lifecycle_status": "active"},
+            },
+        )
+
+        expected_projection = main.metadata_projection_for_columns(columns, "t")
+        select_queries = [
+            (q, p) for q, p in cursor.executed
+            if "SUBSTRING(" in q and "CHAR_LENGTH(" in q
+        ]
+        self.assertEqual(len(select_queries), 1)
+        sql, params = select_queries[0]
+        self.assertIn("SUBSTRING(COALESCE(document, '') FROM %s FOR %s) AS document", sql)
+        self.assertIn("CHAR_LENGTH(COALESCE(document, '')) AS document_length", sql)
+        self.assertIn(expected_projection, sql)
+        self.assertEqual(params, (11, 25, "7"))
+
+    def test_get_memory_endpoint_rejects_invalid_projection_and_slicing_params(self):
+        invalid_queries = [
+            "?include_document=false&document_offset=0",
+            "?include_document=false&document_limit=100",
+            "?include_document=false&document_offset=0&document_limit=100",
+            "?document_offset=0",
+            "?document_limit=100",
+            "?document_offset=-1&document_limit=100",
+            "?document_offset=0&document_limit=0",
+            "?document_offset=0&document_limit=-5",
+            "?document_offset=0&document_limit=16001",
+        ]
+        db_called = False
+
+        @contextmanager
+        def fail_if_db_called():
+            nonlocal db_called
+            db_called = True
+            raise AssertionError("DB should not be called on invalid query params")
+            yield
+
+        client = TestClient(main.app)
+        headers = {"Authorization": "Bearer test"}
+        with mock.patch.object(main, "get_db_connection", fail_if_db_called):
+            for qs in invalid_queries:
+                resp = client.get(f"/memories/agent/7{qs}", headers=headers)
+                self.assertEqual(resp.status_code, 422, f"Expected 422 for {qs}, got {resp.status_code}")
+        self.assertFalse(db_called)
+
     def test_combine_candidates_explain_and_default_ordering_parity(self):
         old_ts = str(time.time() - (7 * 86400))
         rows = [

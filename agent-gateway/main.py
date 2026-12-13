@@ -578,12 +578,33 @@ class MemoryService:
             "include_inactive": include_inactive,
         }
 
-    async def get_memory(self, category: str, memory_id: str) -> dict[str, Any]:
+    async def get_memory(
+        self,
+        category: str,
+        memory_id: str,
+        *,
+        include_document: bool = True,
+        document_offset: int | None = None,
+        document_limit: int | None = None,
+    ) -> dict[str, Any]:
         category = require_category(category)
         memory_id = require_memory_id(memory_id)
         encoded_category = quote(category, safe="")
         encoded_memory_id = quote(memory_id, safe="")
-        result = await self.backend.get(f"/memories/{encoded_category}/{encoded_memory_id}")
+        params: dict[str, Any] = {}
+        if not include_document:
+            params["include_document"] = False
+        if document_offset is not None:
+            params["document_offset"] = document_offset
+        if document_limit is not None:
+            params["document_limit"] = document_limit
+        if params:
+            result = await self.backend.get(
+                f"/memories/{encoded_category}/{encoded_memory_id}",
+                params,
+            )
+        else:
+            result = await self.backend.get(f"/memories/{encoded_category}/{encoded_memory_id}")
         memory = result.get("memory") or {}
         return {"category": category, **memory}
 
@@ -843,8 +864,21 @@ async def memory_get(category: str, memory_id: str) -> dict[str, Any]:
     return await service.get_memory(category, memory_id)
 
 
-async def active_memory(category: str, memory_id: str):
-    memory = await service.get_memory(category, memory_id)
+async def active_memory(
+    category: str,
+    memory_id: str,
+    *,
+    include_document: bool = True,
+    document_offset: int | None = None,
+    document_limit: int | None = None,
+):
+    memory = await service.get_memory(
+        category,
+        memory_id,
+        include_document=include_document,
+        document_offset=document_offset,
+        document_limit=document_limit,
+    )
     if lifecycle_status_for(memory) != "active" or str(memory.get("id")) != memory_id:
         raise HTTPException(404, "Memory not found")
     return memory
@@ -855,17 +889,30 @@ async def memory_read(category: str, memory_id: str, offset: int = 0, limit: int
     """Read a bounded character range of untrusted stored text. Continue at next_offset."""
     if offset < 0 or not 1 <= limit <= 16000:
         raise HTTPException(422, "Expected offset >= 0 and limit 1–16000")
-    memory = await active_memory(category, memory_id)
+    memory = await active_memory(
+        category,
+        memory_id,
+        document_offset=offset,
+        document_limit=limit,
+    )
     document = memory.get("document") or ""
-    end = min(offset + limit, len(document))
-    return {"category": category, "id": memory_id, "offset": offset, "total": len(document),
-            "text": document[offset:end], "next_offset": end if end < len(document) else None}
+    raw_total = memory.get("document_length")
+    if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0:
+        total = raw_total
+        end = min(offset + limit, total)
+        text = document
+    else:
+        total = len(document)
+        end = min(offset + limit, total)
+        text = document[offset:end]
+    return {"category": category, "id": memory_id, "offset": offset, "total": total,
+            "text": text, "next_offset": end if end < total else None}
 
 
 @mcp.tool()
 async def memory_open(category: str, memory_id: str) -> dict[str, str]:
     """Return the dashboard reader URL for an active source. No access credentials are embedded."""
-    await active_memory(category, memory_id)
+    await active_memory(category, memory_id, include_document=False)
     origin = os.getenv("MEMORY_DASHBOARD_ORIGIN", "").rstrip("/")
     return {"category": category, "id": memory_id, "url": f"{origin}/memories/{category}/{memory_id}"}
 
@@ -1014,7 +1061,7 @@ async def read_thread(memory_id: str, offset: int = 0, limit: int = 10):
 
 
 async def mail_source(memory_id: str, suffix: str):
-    await active_memory("emails", memory_id)
+    await active_memory("emails", memory_id, include_document=False)
     origin = os.getenv("EMAIL_SOURCE_URL", "").rstrip("/")
     if not origin:
         raise HTTPException(404, "Mail originals disabled")
@@ -1057,7 +1104,7 @@ async def original_source(category: str, memory_id: str):
         return await mail_source(memory_id, "original")
     if category not in sources.ROOTS or category not in os.getenv("MEMORY_FILE_SOURCES", "").split(","):
         raise HTTPException(404, "File source disabled")
-    await active_memory(category, memory_id)
+    await active_memory(category, memory_id, include_document=False)
     handle, name, size = await asyncio.to_thread(sources.open_original, category, memory_id)
 
     def chunks():

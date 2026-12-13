@@ -2073,8 +2073,27 @@ def get_memories_endpoint(
 def get_memory_endpoint(
     category: str,
     memory_id: str,
+    include_document: bool = True,
+    document_offset: Optional[int] = None,
+    document_limit: Optional[int] = None,
     token: str = Depends(verify_token),
 ):
+    if not include_document and (document_offset is not None or document_limit is not None):
+        raise HTTPException(
+            status_code=422,
+            detail="Cannot combine include_document=false with document_offset or document_limit",
+        )
+    if (document_offset is None) != (document_limit is None):
+        raise HTTPException(
+            status_code=422,
+            detail="document_offset and document_limit must both be provided together",
+        )
+    if document_offset is not None and document_limit is not None:
+        if document_offset < 0 or not 1 <= document_limit <= 16000:
+            raise HTTPException(
+                status_code=422,
+                detail="Expected document_offset >= 0 and document_limit 1-16000",
+            )
     try:
         with get_db_connection() as conn:
             table_name = table_for(category)
@@ -2083,22 +2102,51 @@ def get_memory_endpoint(
                 if not cur.fetchone()['to_regclass']:
                     raise HTTPException(status_code=404, detail="Memory not found")
                 columns = existing_columns(cur, table_name)
+                metadata_sql = metadata_projection_for_columns(columns, 't')
 
-                query = f"""SELECT id, document,
-                             {metadata_projection_for_columns(columns, 't')}
-                             FROM {table_name} t WHERE id = %s LIMIT 1"""
-                cur.execute(query, (memory_id,))
+                if not include_document:
+                    query = f"""SELECT id,
+                                 {metadata_sql}
+                                 FROM {table_name} t WHERE id = %s LIMIT 1"""
+                    cur.execute(query, (memory_id,))
+                elif document_offset is not None and document_limit is not None:
+                    query = f"""SELECT id,
+                                 SUBSTRING(COALESCE(document, '') FROM %s FOR %s) AS document,
+                                 CHAR_LENGTH(COALESCE(document, '')) AS document_length,
+                                 {metadata_sql}
+                                 FROM {table_name} t WHERE id = %s LIMIT 1"""
+                    cur.execute(query, (document_offset + 1, document_limit, memory_id))
+                else:
+                    query = f"""SELECT id, document,
+                                 {metadata_sql}
+                                 FROM {table_name} t WHERE id = %s LIMIT 1"""
+                    cur.execute(query, (memory_id,))
                 row = cur.fetchone()
                 if not row:
                     raise HTTPException(status_code=404, detail="Memory not found")
 
-                return {
-                    "success": True,
-                    "memory": {
+                if not include_document:
+                    memory_payload = {
+                        "id": row['id'],
+                        "metadata": row['metadata'],
+                    }
+                elif document_offset is not None and document_limit is not None:
+                    memory_payload = {
+                        "id": row['id'],
+                        "document": row['document'],
+                        "document_length": row['document_length'],
+                        "metadata": row['metadata'],
+                    }
+                else:
+                    memory_payload = {
                         "id": row['id'],
                         "document": row['document'],
                         "metadata": row['metadata'],
-                    },
+                    }
+
+                return {
+                    "success": True,
+                    "memory": memory_payload,
                 }
     except HTTPException:
         raise
