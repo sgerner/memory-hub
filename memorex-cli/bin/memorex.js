@@ -1,6 +1,15 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import path from "node:path";
 
 const args = process.argv.slice(2);
+const PROFILE_CATEGORIES = {
+  coding: ["agent", "code"],
+  personal: ["agent", "emails", "documents", "obsidian"],
+  email: ["emails"],
+  all: ["agent", "emails", "obsidian", "documents", "code"],
+};
+const CATEGORY_PATTERN = /^[a-z][a-z0-9_]{0,62}$/;
 
 function fail(message) {
   console.error(`memorex: ${message}`);
@@ -13,7 +22,7 @@ function usage() {
   memorex ready
   memorex overview [--limit <number>]
   memorex queue
-  memorex recall <query> [--category <name>] [--limit <number>] [--inactive] [--recency-decay <number>] [--filter key:op:value]
+  memorex recall <query> [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--recency-decay <number>] [--filter key:op:value]
   memorex list <category> [--limit <number>] [--offset <number>] [--inactive]
   memorex get <category> <id>
   memorex store <content> [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--related-to <id1,id2>]
@@ -25,6 +34,8 @@ function usage() {
 Configuration:
   MEMOREX_URL       Gateway base URL, for example https://your-memory-domain.example
   MEMOREX_TOKEN     Agent gateway bearer token
+  MEMORY_HUB_PROFILE  Default recall profile (coding, personal, email, or all)
+  MEMORY_HUB_PROJECT  Project scope; empty disables CLI inference
   --url / --token   Overrides the corresponding environment variable`);
 }
 
@@ -37,8 +48,9 @@ function parse(tokens) {
       positional.push(token);
       continue;
     }
+    if (token === "--") { positional.push(...tokens.slice(index + 1)); break; }
     const key = token.slice(2);
-    if (["inactive", "json"].includes(key)) {
+    if (["inactive", "json", "full"].includes(key)) {
       options[key] = true;
       continue;
     }
@@ -47,7 +59,7 @@ function parse(tokens) {
       throw new Error(`--${key} requires a value`);
     }
     index += 1;
-    if (key === "meta" || key === "filter") {
+    if (["category", "meta", "filter"].includes(key)) {
       options[key] ??= [];
       options[key].push(value);
     } else {
@@ -76,6 +88,135 @@ function optionNumber(options, key, fallback) {
   return value;
 }
 
+function optionInteger(options, key, fallback, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
+  const value = optionNumber(options, key, fallback);
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`--${key} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function categoryOption(options) {
+  const values = options.category ?? [];
+  return (Array.isArray(values) ? values : [values]).map((value) => value.trim());
+}
+
+function profileOption(value) {
+  const profile = value || "coding";
+  if (!Object.hasOwn(PROFILE_CATEGORIES, profile)) {
+    throw new Error("profile must be one of: coding, personal, email, all");
+  }
+  return profile;
+}
+
+function validateQuery(query) {
+  if (!query.trim()) {
+    throw new Error("recall requires a non-empty query");
+  }
+  if ([...query].length > 1000) {
+    throw new Error("recall query must be at most 1000 Unicode characters");
+  }
+  return query;
+}
+
+function validateCategories(categories) {
+  if (categories.length > 10) throw new Error("Use at most 10 categories");
+  for (const category of categories) {
+    if (!CATEGORY_PATTERN.test(category)) {
+      throw new Error(`invalid category: ${category}`);
+    }
+  }
+  return categories;
+}
+
+function configuredProject() {
+  const project = process.env.MEMORY_HUB_PROJECT;
+  if (project === undefined) return undefined;
+  const trimmed = project.trim();
+  if (!trimmed) return null;
+  if ([...trimmed].length > 200) {
+    throw new Error("MEMORY_HUB_PROJECT must be at most 200 Unicode characters");
+  }
+  return trimmed;
+}
+
+function inferredProject() {
+  try {
+    const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return root ? path.basename(root) : null;
+  } catch {
+    return null;
+  }
+}
+
+function recallProject(profile, hasExplicitCategories) {
+  const project = configuredProject();
+  if (project !== undefined) return project || undefined;
+  if (profile !== "coding" || hasExplicitCategories) return undefined;
+  return inferredProject() || undefined;
+}
+
+function storeMetadata(category, values) {
+  const result = metadata(values);
+  if (category === "agent" && profileOption(process.env.MEMORY_HUB_PROFILE) === "coding" && result.project === undefined) {
+    const project = configuredProject();
+    const resolved = project === undefined ? inferredProject() : project;
+    if (resolved) result.project = resolved;
+  }
+  return result;
+}
+
+function validateRecallScope(response, allowedCategories) {
+  const rows = Array.isArray(response) ? response : response?.results;
+  if (!Array.isArray(rows) || response?.success === false) {
+    throw new Error("gateway returned an unsupported recall response");
+  }
+  if (response.searched_categories !== undefined &&
+      (!Array.isArray(response.searched_categories) ||
+       response.searched_categories.some(category => !allowedCategories.includes(category)))) {
+    throw new Error("gateway searched unexpected categories");
+  }
+  for (const row of rows) {
+    if (!allowedCategories.includes(row?.category)) throw new Error("gateway returned an unexpected category");
+    if ((row.id ?? row.memory_id) == null) throw new Error("gateway returned a hit without an ID");
+  }
+  return rows;
+}
+
+function compactHit(row) {
+  const category = row.category;
+  const id = row?.id ?? row?.memory_id;
+
+  const meta = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
+  const title = String(meta.enrichment_title || meta.title || "").trim();
+  const body = String(row.summary ?? meta.enrichment_summary ?? meta.summary ?? row.document ?? row.content ?? "");
+  const summaryText = title && title !== body ? `${title}: ${body}` : body;
+  const flattened = summaryText.replace(/\s+/gu, " ").trim();
+  const chars = [...flattened];
+  const summary = chars.length > 260 ? `${chars.slice(0, 259).join("")}…` : flattened;
+  return { category, id, summary };
+}
+
+function compactRecall(response, allowedCategories) {
+  const results = validateRecallScope(response, allowedCategories).map(compactHit);
+  if (Array.isArray(response)) return results;
+
+  const compact = { results };
+  for (const key of ["success", "partial", "failed_categories", "timed_out_categories", "searched_categories"]) {
+    if (Object.hasOwn(response, key)) compact[key] = response[key];
+  }
+  return compact;
+}
+
+function fullRecall(response, allowedCategories) {
+  validateRecallScope(response, allowedCategories);
+  return response;
+}
+
 async function request(path, method, body, config) {
   const headers = { Accept: "application/json" };
   if (config.token) {
@@ -86,6 +227,8 @@ async function request(path, method, body, config) {
   }
   const response = await fetch(`${config.url}${path}`, {
     method,
+    signal: AbortSignal.timeout(30000),
+    redirect: "error",
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -138,19 +281,31 @@ async function main() {
       result = await request("/v1/queue-status", "GET", undefined, config);
       break;
     case "recall":
-      if (!positional[0]) throw new Error("recall requires a query");
-      result = await request("/v1/recall", "POST", {
-        query: positional[0],
-        categories: options.category ? [options.category] : undefined,
-        limit: options.limit ? optionNumber(options, "limit") : undefined,
-        include_inactive: Boolean(options.inactive),
-        metadata: metadata(options.meta),
-        recency_decay: options["recency-decay"] ? optionNumber(options, "recency-decay") : undefined,
-        filters: options.filter ? options.filter.map(f => {
-          const parts = f.split(':');
-          return { key: parts[0], op: parts[1], value: parts.slice(2).join(':') };
-        }) : undefined,
-      }, config);
+      if (!positional.length) throw new Error("recall requires a query");
+      {
+        const query = validateQuery(positional.join(" "));
+        const profile = profileOption(options.profile ?? process.env.MEMORY_HUB_PROFILE);
+        const explicitCategories = validateCategories(categoryOption(options));
+        const categories = explicitCategories.length ? explicitCategories : PROFILE_CATEGORIES[profile];
+        const requestBody = {
+          query,
+          profile,
+          categories,
+          project: recallProject(profile, explicitCategories.length > 0),
+          compact: !options.full,
+          limit: optionInteger(options, "limit", 3, { min: 1, max: 50 }),
+          include_inactive: Boolean(options.inactive),
+          metadata: metadata(options.meta),
+          recency_decay: options["recency-decay"] ? optionNumber(options, "recency-decay") : undefined,
+          filters: options.filter ? options.filter.map(f => {
+            const parts = f.split(":");
+            if (!parts[0] || !parts[1] || parts.length < 3) throw new Error("Use --filter key:op:value");
+            return { key: parts[0], op: parts[1], value: parts.slice(2).join(":") };
+          }) : undefined,
+        };
+        const response = await request("/v1/recall", "POST", requestBody, config);
+        result = options.full ? fullRecall(response, categories) : compactRecall(response, categories);
+      }
       break;
     case "list":
       if (!positional[0]) throw new Error("list requires a category");
@@ -172,17 +327,22 @@ async function main() {
       break;
     case "store":
       if (!positional[0]) throw new Error("store requires content");
-      result = await request("/v1/memories", "POST", {
-        content: positional[0],
-        category: options.category,
-        kind: options.kind,
-        importance: options.importance ? optionNumber(options, "importance") : undefined,
-        confidence: options.confidence ? optionNumber(options, "confidence") : undefined,
-        retention: options.retention,
-        source_agent: options.agent,
-        metadata: metadata(options.meta),
-        related_to: options["related-to"] ? options["related-to"].split(",") : undefined,
-      }, config);
+      {
+        const categoryValues = options.category ?? [];
+        const category = Array.isArray(categoryValues) ? categoryValues.at(-1) : categoryValues;
+        const targetCategory = category || "agent";
+        result = await request("/v1/memories", "POST", {
+          content: positional[0],
+          category: targetCategory,
+          kind: options.kind,
+          importance: options.importance ? optionNumber(options, "importance") : undefined,
+          confidence: options.confidence ? optionNumber(options, "confidence") : undefined,
+          retention: options.retention,
+          source_agent: options.agent,
+          metadata: storeMetadata(targetCategory, options.meta),
+          related_to: options["related-to"] ? options["related-to"].split(",") : undefined,
+        }, config);
+      }
       break;
     case "patch":
       if (!positional[0] || !positional[1]) throw new Error("patch requires category and id");
@@ -197,15 +357,19 @@ async function main() {
       if (!positional[0] || !positional[1] || !positional[2]) {
         throw new Error("supersede requires category, id, and new content");
       }
-      result = await request("/v1/memories/supersede", "POST", {
-        previous_category: positional[0],
-        previous_id: positional[1],
-        content: positional[2],
-        category: options["new-category"],
-        kind: options.kind,
-        reason: options.reason,
-        source_agent: options.agent,
-      }, config);
+      {
+        const targetCategory = options["new-category"] || "agent";
+        result = await request("/v1/memories/supersede", "POST", {
+          previous_category: positional[0],
+          previous_id: positional[1],
+          content: positional[2],
+          category: targetCategory,
+          kind: options.kind,
+          reason: options.reason,
+          source_agent: options.agent,
+          metadata: storeMetadata(targetCategory, options.meta),
+        }, config);
+      }
       break;
     case "archive":
     case "forget":
@@ -222,7 +386,7 @@ async function main() {
     default:
       throw new Error(`unknown command: ${command}`);
   }
-  console.log(JSON.stringify(result, null, 2));
+  console.log(JSON.stringify(result, null, command === "recall" && !options.full ? 0 : 2));
 }
 
 main().catch((error) => fail(error.message));
