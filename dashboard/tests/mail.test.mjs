@@ -244,7 +244,7 @@ test('mail page: auth, no-store, mail token, paging, actions, draft/preview/conf
 		await waitForServer(baseUrl, proc, { authorization: authHeader });
 
 		// Unauthenticated /mail and its data payload are both rejected, no-store.
-		for (const path of ['/mail', '/mail/__data.json']) {
+		for (const path of ['/mail', '/mail/__data.json', '/personal', '/personal/__data.json']) {
 			const res = await fetch(`${baseUrl}${path}`);
 			assert.equal(res.status, 401, `${path} unauthenticated should be 401; stderr=${stderr()}`);
 			assert.match(res.headers.get('cache-control') ?? '', /no-store/);
@@ -400,7 +400,7 @@ test('mail requires a configured dashboard password even when proxy trust is on'
 
 	try {
 		await waitForServer(baseUrl, proc);
-		for (const path of ['/mail', '/mail/__data.json']) {
+		for (const path of ['/mail', '/mail/__data.json', '/personal', '/personal/__data.json']) {
 			const res = await fetch(`${baseUrl}${path}`, {
 				headers: { authorization: authHeader }
 			});
