@@ -1,6 +1,8 @@
+import errno
 import json
 import logging
 import os
+import stat
 import time
 from datetime import datetime, timezone
 
@@ -87,12 +89,108 @@ def state_id(entry):
     return entry.get("id") if isinstance(entry, dict) else None
 
 
+def is_within_root(base_dir, target_path):
+    try:
+        base_real = os.path.realpath(base_dir)
+        target_real = os.path.realpath(target_path)
+        return os.path.commonpath([base_real, target_real]) == base_real
+    except (OSError, ValueError):
+        return False
+
+
+def has_symlink_component(base_dir, target_path):
+    try:
+        if os.path.islink(base_dir):
+            return True
+        base_abs = os.path.abspath(base_dir)
+        target_abs = os.path.abspath(target_path)
+        rel_path = os.path.relpath(target_abs, base_abs)
+        if rel_path == ".":
+            return False
+        if rel_path == ".." or rel_path.startswith(f"..{os.sep}") or os.path.isabs(rel_path):
+            return True
+        current = base_abs
+        for part in rel_path.split(os.sep):
+            if not part or part == ".":
+                continue
+            current = os.path.join(current, part)
+            if os.path.islink(current):
+                return True
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def resolve_configured_root(base_dir, configured_path):
+    if configured_path is None:
+        raw_path = ""
+    else:
+        raw_path = str(configured_path).strip()
+
+    if raw_path:
+        normalized_slashes = raw_path.replace("\\", "/")
+        if os.path.isabs(raw_path) or normalized_slashes.startswith("/"):
+            logger.warning("Rejecting absolute configured path %r outside %s", raw_path, base_dir)
+            return None
+        if any(part == ".." for part in normalized_slashes.split("/")):
+            logger.warning("Rejecting parent-traversing configured path %r outside %s", raw_path, base_dir)
+            return None
+        candidate = os.path.join(base_dir, raw_path)
+    else:
+        candidate = base_dir
+
+    if has_symlink_component(base_dir, candidate) or not is_within_root(base_dir, candidate):
+        logger.warning("Rejecting configured path %r that resolves outside or via symlink from %s", raw_path, base_dir)
+        return None
+    return candidate
+
+
+def is_safe_regular_file(base_dir, file_path):
+    try:
+        if os.path.islink(file_path) or has_symlink_component(base_dir, file_path):
+            return False
+        if not is_within_root(base_dir, file_path):
+            return False
+        st = os.lstat(file_path)
+        return stat.S_ISREG(st.st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def read_safe_text_file(base_dir, file_path):
+    if not is_safe_regular_file(base_dir, file_path):
+        logger.warning("Skipping unsafe or symlinked file %s", file_path)
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(file_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            logger.warning("Refusing to follow symlink %s", file_path)
+            return None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            logger.warning("Skipping non-regular file %s", file_path)
+            os.close(fd)
+            return None
+        handle = os.fdopen(fd, "r", encoding="utf-8", errors="ignore")
+    except Exception:
+        os.close(fd)
+        raise
+    with handle:
+        return handle.read()
+
+
 def extract_text(file_path):
     try:
+        if not is_safe_regular_file(DOCS_DIR, file_path):
+            logger.warning("Rejecting unsafe file path in extract_text: %s", file_path)
+            return None
         ext = os.path.splitext(file_path)[1].lower()
         if ext == ".txt":
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as handle:
-                return handle.read()
+            return read_safe_text_file(DOCS_DIR, file_path)
         if ext == ".pdf":
             return "\n".join(page.extract_text() or "" for page in PdfReader(file_path).pages)
         if ext == ".docx":
@@ -179,21 +277,39 @@ def scan_directory(settings):
 
     source_paths = settings["source_paths"] or [""]
     for source_path in source_paths:
-        docs_root = os.path.join(DOCS_DIR, source_path) if source_path else DOCS_DIR
+        docs_root = resolve_configured_root(DOCS_DIR, source_path)
+        if docs_root is None:
+            continue
         if not os.path.exists(docs_root):
             logger.warning("Document source %s does not exist. Skipping...", docs_root)
             continue
-        for root, _, files in os.walk(docs_root):
+        for root, dirs, files in os.walk(docs_root, followlinks=False):
             if any(part.startswith(".") for part in root.split(os.sep)):
+                dirs[:] = []
                 continue
+            if os.path.islink(root) or not is_within_root(DOCS_DIR, root):
+                logger.warning("Skipping symlinked or out-of-root directory %s", root)
+                dirs[:] = []
+                continue
+            safe_dirs = []
+            for dirname in dirs:
+                dir_path = os.path.join(root, dirname)
+                if os.path.islink(dir_path) or not is_within_root(DOCS_DIR, dir_path):
+                    logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)
+                    continue
+                safe_dirs.append(dirname)
+            dirs[:] = safe_dirs
             for filename in files:
                 ext = os.path.splitext(filename)[1].lower()
                 if ext not in supported_extensions:
                     continue
                 file_path = os.path.join(root, filename)
+                if os.path.islink(file_path) or not is_safe_regular_file(DOCS_DIR, file_path):
+                    logger.warning("Skipping symlinked or out-of-root file %s", file_path)
+                    continue
                 current_files.add(file_path)
                 try:
-                    mtime = os.path.getmtime(file_path)
+                    mtime = os.lstat(file_path).st_mtime
                     previous = state.get(file_path)
                     if previous is not None and state_mtime(previous) >= mtime:
                         continue
