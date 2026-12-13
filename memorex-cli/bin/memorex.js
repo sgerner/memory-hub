@@ -6,7 +6,13 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
 export const EXPORT_SCHEMA_VERSION = 1;
-export const DEFAULT_CATEGORIES = ["agent", "emails", "obsidian", "documents", "code"];
+export const PROFILE_CATEGORIES = {
+  coding: ["agent", "code"],
+  personal: ["agent", "emails", "documents", "obsidian"],
+  email: ["emails"],
+  all: ["agent", "emails", "obsidian", "documents", "code"],
+};
+export const DEFAULT_CATEGORIES = PROFILE_CATEGORIES.coding;
 export const EXPORT_FORMATS = ["ndjson", "json", "markdown"];
 export const EXPORT_PAGE_LIMIT = 250;
 export const INTERNAL_METADATA_KEYS = new Set([
@@ -20,12 +26,6 @@ export const INTERNAL_METADATA_KEYS = new Set([
   "embedding_attempts",
   "embedding_error",
 ]);
-const PROFILE_CATEGORIES = {
-  coding: ["agent", "code"],
-  personal: ["agent", "emails", "documents", "obsidian"],
-  email: ["emails"],
-  all: ["agent", "emails", "obsidian", "documents", "code"],
-};
 const CATEGORY_PATTERN = /^[a-z][a-z0-9_]{0,62}$/;
 
 function fail(message) {
@@ -41,7 +41,7 @@ function usage() {
   memorex queue
   memorex recall <query> [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--recency-decay <number>] [--filter key:op:value]
   memorex list <category> [--limit <number>] [--offset <number>] [--before-id <id>] [--inactive]
-  memorex export [--category <name>] [--format ndjson|json|markdown] [--inactive] [--out <path>]
+  memorex export [--profile coding|personal|email|all] [--category <name> ...] [--format ndjson|json|markdown] [--inactive] [--out <path>]
   memorex get <category> <id>
   memorex store <content> [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--related-to <id1,id2>]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
@@ -52,7 +52,7 @@ function usage() {
 Configuration:
   MEMOREX_URL       Gateway base URL, for example https://your-memory-domain.example
   MEMOREX_TOKEN     Agent gateway bearer token
-  MEMORY_HUB_PROFILE  Default recall profile (coding, personal, email, or all)
+  MEMORY_HUB_PROFILE  Default recall/export profile (coding, personal, email, or all)
   MEMORY_HUB_PROJECT  Project scope; empty disables CLI inference
   --url / --token   Overrides the corresponding environment variable`);
 }
@@ -306,8 +306,9 @@ export async function exportMemories(options, config, fetchPage = request) {
   if (!EXPORT_FORMATS.includes(format)) {
     throw new Error(`--format must be one of: ${EXPORT_FORMATS.join(", ")}`);
   }
-  const requestedCategories = categoryOption(options);
-  const categories = requestedCategories.length ? requestedCategories : DEFAULT_CATEGORIES;
+  const profile = profileOption(options.profile ?? process.env.MEMORY_HUB_PROFILE);
+  const requestedCategories = validateCategories(categoryOption(options));
+  const categories = requestedCategories.length ? requestedCategories : PROFILE_CATEGORIES[profile];
   const includeInactive = Boolean(options.inactive);
   const records = [];
 
@@ -327,16 +328,35 @@ export async function exportMemories(options, config, fetchPage = request) {
         undefined,
         config,
       );
-      for (const memory of page.memories ?? []) {
+      if (!page || !Array.isArray(page.memories)) {
+        throw new Error(`gateway returned an unsupported list response for category "${category}"`);
+      }
+      for (const memory of page.memories) {
         records.push(normalizeExportRecord(category, memory));
       }
-      if (!page.has_more || page.next_cursor === null || page.next_cursor === undefined) {
+      if (!page.has_more) {
         break;
       }
-      if (beforeId !== undefined && Number(page.next_cursor) >= Number(beforeId)) {
-        break;
+      if (page.next_cursor === null || page.next_cursor === undefined || page.next_cursor === "") {
+        throw new Error(
+          `export for category "${category}" failed: missing next_cursor despite has_more=true`,
+        );
       }
-      beforeId = page.next_cursor;
+      const nextCursor =
+        typeof page.next_cursor === "number" || typeof page.next_cursor === "string"
+          ? Number(page.next_cursor)
+          : Number.NaN;
+      if (!Number.isInteger(nextCursor)) {
+        throw new Error(
+          `export for category "${category}" failed: invalid next_cursor "${page.next_cursor}" despite has_more=true`,
+        );
+      }
+      if (beforeId !== undefined && nextCursor >= beforeId) {
+        throw new Error(
+          `export for category "${category}" failed: non-advancing cursor ${nextCursor} (previous before_id=${beforeId}) despite has_more=true`,
+        );
+      }
+      beforeId = nextCursor;
     }
   }
 

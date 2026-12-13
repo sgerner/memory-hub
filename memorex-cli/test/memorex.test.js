@@ -13,6 +13,7 @@ import {
   EXPORT_PAGE_LIMIT,
   EXPORT_SCHEMA_VERSION,
   INTERNAL_METADATA_KEYS,
+  PROFILE_CATEGORIES,
   exportMemories,
 } from "../bin/memorex.js";
 
@@ -149,27 +150,27 @@ const SYNTHETIC_FIXTURE = {
   ],
 };
 
-test("memorex export defaults to ndjson across all five categories using limit=250 and before_id", async () => {
+test("memorex export defaults to ndjson within the coding profile using limit=250 and before_id", async () => {
   await withGateway(SYNTHETIC_FIXTURE, { pageSizeOverride: 2 }, async ({ baseUrl, requests }) => {
+    const env = { ...process.env };
+    delete env.MEMORY_HUB_PROFILE;
     const { stdout } = await execFileAsync(
       process.execPath,
       [CLI_PATH, "export", "--url", baseUrl, "--token", "test-token"],
+      { env },
     );
 
     const lines = stdout.trim().split("\n");
     const records = lines.map((line) => JSON.parse(line));
 
-    // Active-only across all 5 categories: agent (10, 8, 6) + emails (2) + obsidian (3) + documents (4) + code (5)
-    assert.equal(records.length, 7);
+    // Active-only within default coding profile: agent (10, 8, 6) + code (5)
+    assert.equal(records.length, 4);
     assert.deepEqual(
       records.map((r) => [r.category, r.id]),
       [
         ["agent", 10],
         ["agent", 8],
         ["agent", 6],
-        ["emails", 2],
-        ["obsidian", 3],
-        ["documents", 4],
         ["code", 5],
       ],
     );
@@ -186,9 +187,10 @@ test("memorex export defaults to ndjson across all five categories using limit=2
       assert.equal(Object.hasOwn(record, "embedding"), false);
     }
 
-    // Verify all 5 categories were queried with limit=250 and include_inactive=false
+    // Verify only coding profile categories were queried with limit=250 and include_inactive=false
     const queriedCategories = [...new Set(requests.map((r) => r.pathname.replace("/v1/memories/", "")))];
     assert.deepEqual(queriedCategories, DEFAULT_CATEGORIES);
+    assert.deepEqual(queriedCategories, ["agent", "code"]);
     for (const req of requests) {
       assert.equal(req.params.limit, String(EXPORT_PAGE_LIMIT));
       assert.equal(req.params.include_inactive, "false");
@@ -199,6 +201,32 @@ test("memorex export defaults to ndjson across all five categories using limit=2
     assert.equal(agentRequests.length, 2);
     assert.equal(agentRequests[0].params.before_id, undefined);
     assert.equal(agentRequests[1].params.before_id, "8");
+  });
+});
+
+test("memorex export --profile all exports all five categories", async () => {
+  await withGateway(SYNTHETIC_FIXTURE, { pageSizeOverride: 2 }, async ({ baseUrl, requests }) => {
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "export", "--profile", "all", "--url", baseUrl, "--token", "test-token"],
+    );
+
+    const records = stdout.trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(
+      records.map((r) => [r.category, r.id]),
+      [
+        ["agent", 10],
+        ["agent", 8],
+        ["agent", 6],
+        ["emails", 2],
+        ["obsidian", 3],
+        ["documents", 4],
+        ["code", 5],
+      ],
+    );
+
+    const queriedCategories = [...new Set(requests.map((r) => r.pathname.replace("/v1/memories/", "")))];
+    assert.deepEqual(queriedCategories, PROFILE_CATEGORIES.all);
   });
 });
 
@@ -328,4 +356,130 @@ test("exportMemories rejects unsupported --format values", async () => {
     () => exportMemories({ format: "xml" }, { url: "http://127.0.0.1:1", token: "t" }),
     /--format must be one of/,
   );
+});
+
+test("exportMemories fails instead of truncating when has_more=true with missing or invalid next_cursor", async () => {
+  await assert.rejects(
+    () =>
+      exportMemories(
+        { category: ["agent"] },
+        { url: "http://127.0.0.1:1", token: "t" },
+        async () => ({
+          memories: [{ id: 10, document: "Fact 10", metadata: {} }],
+          has_more: true,
+          next_cursor: null,
+        }),
+      ),
+    /missing next_cursor despite has_more=true/,
+  );
+
+  await assert.rejects(
+    () =>
+      exportMemories(
+        { category: ["agent"] },
+        { url: "http://127.0.0.1:1", token: "t" },
+        async () => ({
+          memories: [{ id: 10, document: "Fact 10", metadata: {} }],
+          has_more: true,
+          next_cursor: "not-an-int",
+        }),
+      ),
+    /invalid next_cursor/,
+  );
+});
+
+test("exportMemories fails instead of truncating when has_more=true with non-advancing next_cursor", async () => {
+  let pageCount = 0;
+  await assert.rejects(
+    () =>
+      exportMemories(
+        { category: ["agent"] },
+        { url: "http://127.0.0.1:1", token: "t" },
+        async () => {
+          pageCount += 1;
+          if (pageCount === 1) {
+            return {
+              memories: [{ id: 10, document: "Fact 10", metadata: {} }],
+              has_more: true,
+              next_cursor: 10,
+            };
+          }
+          return {
+            memories: [{ id: 10, document: "Fact 10", metadata: {} }],
+            has_more: true,
+            next_cursor: 10,
+          };
+        },
+      ),
+    /non-advancing cursor 10 \(previous before_id=10\)/,
+  );
+
+  let increasingCount = 0;
+  await assert.rejects(
+    () =>
+      exportMemories(
+        { category: ["agent"] },
+        { url: "http://127.0.0.1:1", token: "t" },
+        async () => {
+          increasingCount += 1;
+          if (increasingCount === 1) {
+            return {
+              memories: [{ id: 10, document: "Fact 10", metadata: {} }],
+              has_more: true,
+              next_cursor: 8,
+            };
+          }
+          return {
+            memories: [{ id: 9, document: "Fact 9", metadata: {} }],
+            has_more: true,
+            next_cursor: 9,
+          };
+        },
+      ),
+    /non-advancing cursor 9 \(previous before_id=8\)/,
+  );
+});
+
+test("memorex export exits non-zero and does not write --out on missing cursor with remaining pages", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "memorex-export-err-"));
+  const outPath = path.join(tmpDir, "partial.ndjson");
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        memories: [{ id: 10, document: "Fact 10", metadata: {} }],
+        has_more: true,
+        next_cursor: null,
+      }),
+    );
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    await assert.rejects(
+      () =>
+        execFileAsync(process.execPath, [
+          CLI_PATH,
+          "export",
+          "--category",
+          "agent",
+          "--out",
+          outPath,
+          "--url",
+          baseUrl,
+          "--token",
+          "test-token",
+        ]),
+      (err) => {
+        assert.notEqual(err.code, 0);
+        assert.match(err.stderr, /missing next_cursor despite has_more=true/);
+        return true;
+      },
+    );
+    assert.equal(fs.existsSync(outPath), false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

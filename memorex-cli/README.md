@@ -18,6 +18,7 @@ memorex store "Prefer migration scripts to manual ALTER TABLE changes." \
 memorex list agent --limit 10 --inactive
 memorex list agent --limit 10 --before-id 42
 memorex export --format ndjson --out memories.ndjson
+memorex export --profile all --format ndjson --out all-memories.ndjson
 memorex export --category agent --format markdown
 memorex queue
 memorex overview --limit 5
