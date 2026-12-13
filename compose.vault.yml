@@ -1,0 +1,5 @@
+# Mount a dedicated directory in a vault, never the whole filesystem.
+services:
+  personal-hub:
+    volumes:
+      - ${HUB_VAULT:?Set HUB_VAULT to an existing notes directory}:/vault

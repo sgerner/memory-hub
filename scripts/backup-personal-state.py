@@ -11,7 +11,7 @@ import shutil
 import sqlite3
 import tempfile
 
-DATABASES = {"activity.sqlite", "focus.sqlite", "work.sqlite", "mail/actions.sqlite"}
+DATABASES = {"activity.sqlite", "changes.sqlite", "focus.sqlite", "work.sqlite", "mail/actions.sqlite"}
 
 
 def checksum(path):
@@ -76,7 +76,7 @@ def snapshot(root, stage, mail):
             (stage / "mail").mkdir()
         else:
             src = root / name
-            if name in {"work.sqlite", "focus.sqlite"} and not src.exists() and not src.is_symlink():
+            if name in {"work.sqlite", "changes.sqlite", "focus.sqlite"} and not src.exists() and not src.is_symlink():
                 continue
         with database(regular(src)) as source, contextlib.closing(sqlite3.connect(stage / name)) as dest:
             source.backup(dest)

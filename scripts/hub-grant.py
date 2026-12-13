@@ -13,7 +13,7 @@ import time
 
 PROFILES = {
     "reader": "focus.context focus.rate focus.metrics focus.preferences knowledge.search knowledge.read knowledge.open",
-    "collaborator": "work.brief work.list work.get work.history work.create work.update files.read files.list files.create files.replace files.append",
+    "collaborator": "changes.list changes.read changes.propose work.brief work.list work.get work.history work.create work.update files.read files.list files.create files.replace files.append",
     "monitor": "operations.ready operations.queue operations.usage operations.feedback",
 }
 PROFILES["assistant"] = " ".join(PROFILES.values())

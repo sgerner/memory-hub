@@ -121,3 +121,17 @@ matches without term overlap. Rate a response with focus rate and its id and rat
 adjusts depth by one for misses or noise. Focus metrics covers 90 days per client.
 Focus preferences accepts depth and budget (0–8000). Existing grants need the
 focus.context, focus.rate, focus.preferences and focus.metrics actions explicitly.
+
+### File proposals
+
+Add `-f compose.vault.yml` after the personal compose file and set HUB_VAULT to
+an existing, dedicated directory in the Obsidian vault. Back up that directory
+with the vault. Only top-level Markdown edits are supported there.
+
+Call changes propose with root (workspace or obsidian), operation (create,
+replace or append), name, content and a unique request_id. For replace or append
+include expectedSha256 from changes read. Review pending proposals with the
+operator client, then changes review with id and decision (approve or reject).
+Inspect history before retrying. A process crash can leave an applying record.
+Compare the target before creating a new request. Approval never retries writes.
+Existing direct workspace actions are unchanged. Mail sending remains in Mail.
