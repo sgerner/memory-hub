@@ -23,7 +23,7 @@ HEADER = (
 EXPECTED_EPOCH = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
 
 
-def make_record(**metadata_overrides):
+def make_record(memory_id=42, **metadata_overrides):
     metadata = {
         "account": "acct",
         "folder": "INBOX",
@@ -33,7 +33,7 @@ def make_record(**metadata_overrides):
         "source": "email",
     }
     metadata.update(metadata_overrides)
-    return {"id": 42, "document": "Subject: x", "metadata": metadata}
+    return {"id": memory_id, "document": "Subject: x", "metadata": metadata}
 
 
 class FakeResponse:
@@ -78,9 +78,10 @@ class FakeBackendSession:
 
 
 class FakeIMAPClient:
-    def __init__(self, validity=99, header=HEADER):
+    def __init__(self, validity=99, header=HEADER, search_uids=None):
         self.validity = validity
         self.header = header
+        self.search_uids = [7] if search_uids is None else list(search_uids)
         self.fetches = []
         self.selects = []
 
@@ -103,6 +104,9 @@ class FakeIMAPClient:
             uid: {b"RFC822.HEADER": self.header, b"INTERNALDATE": "2026-01-01 00:00:00+00:00"}
             for uid in uids
         }
+
+    def search(self, _criteria):
+        return list(self.search_uids)
 
 
 class BackfillThreadHeaderTests(unittest.TestCase):
@@ -164,11 +168,68 @@ class BackfillThreadHeaderTests(unittest.TestCase):
         self.assertGreaterEqual(stats["skipped"], 1)
         self.assertEqual(backend.posts, [])
 
-    def test_uidvalidity_mismatch_is_skipped(self):
+    def test_uidvalidity_mismatch_reconciles_by_unique_message_id(self):
         stats, backend, _imap = self.run_backfill(
             [make_record()], fake_imap=FakeIMAPClient(validity=100), apply_changes=True)
-        self.assertEqual(stats["would_update"], 0)
+        self.assertEqual(stats["updated"], 1)
+        self.assertEqual(backend.posts[0]["json"]["metadata"]["uidvalidity"], "100")
+
+    def test_changed_uidvalidity_reconciles_only_one_exact_message_id_match(self):
+        stats, backend, imap = self.run_backfill(
+            [make_record()],
+            fake_imap=FakeIMAPClient(validity=100, search_uids=[12]),
+            apply_changes=True,
+        )
+        self.assertEqual(stats["updated"], 1)
+        update = backend.posts[0]["json"]["metadata"]
+        self.assertEqual(str(update["uid"]), "12")
+        self.assertEqual(update["uidvalidity"], "100")
+        self.assertEqual(imap.fetches[-1][0], [12])
+
+    def test_missing_message_id_requires_exact_sender_subject_date_and_unique_match(self):
+        record = make_record(
+            uidvalidity="99", message_id="", subject="Weekly update",
+            sender="sender@example.test", date="2026-01-01 00:00:00+00:00",
+        )
+        stats, backend, _imap = self.run_backfill(
+            [record], fake_imap=FakeIMAPClient(validity=100, search_uids=[12]),
+            apply_changes=True,
+        )
+        self.assertEqual(stats["updated"], 1)
+        fields = backend.posts[0]["json"]["metadata"]
+        self.assertEqual(str(fields["uid"]), "12")
+        self.assertEqual(fields["uidvalidity"], "100")
+        self.assertEqual(fields["message_id"], "msg-1@example.test")
+
+        stats, backend, _imap = self.run_backfill(
+            [record], fake_imap=FakeIMAPClient(validity=100, search_uids=[12, 13]),
+            apply_changes=True,
+        )
+        self.assertEqual(stats["updated"], 0)
         self.assertEqual(backend.posts, [])
+
+    def test_resume_checkpoint_pages_past_previously_repaired_ids(self):
+        records = [make_record(memory_id=43), make_record(memory_id=42)]
+        backend = FakeBackendSession(records)
+        imap = FakeIMAPClient()
+        state_file = Path(self.temp_dir.name) / "repair-state.json"
+        with patch.object(worker, "session", backend), \
+             patch.object(worker, "IMAPClient", lambda *a, **k: imap), \
+             patch.object(worker, "validate_imap_host", lambda host, port: host), \
+             patch.object(worker, "ACCOUNTS_PATH", str(self.accounts_path)):
+            first = worker.backfill_thread_headers(
+                apply_changes=True, resume=True, state_file=str(state_file),
+                account_name="acct", limit=1,
+            )
+            self.assertEqual(first["updated"], 1)
+            self.assertEqual(json.loads(state_file.read_text())["before_id"], 43)
+            second = worker.backfill_thread_headers(
+                apply_changes=True, resume=True, state_file=str(state_file),
+                account_name="acct", limit=1,
+            )
+        self.assertEqual(second["scanned"], 1)
+        self.assertEqual(second["updated"], 1)
+        self.assertEqual(json.loads(state_file.read_text())["before_id"], 42)
 
     def test_inactive_and_current_records_are_skipped_without_imap(self):
         called = []

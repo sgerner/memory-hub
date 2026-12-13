@@ -139,6 +139,51 @@ class ThreadHeaderTests(unittest.TestCase):
         self.assertEqual(metadata["sent_at_epoch"], str(EXPECTED_EPOCH))
         self.assertEqual(metadata["thread_headers_version"], str(worker.THREAD_HEADERS_VERSION))
 
+    def test_deduplicated_remember_refreshes_only_metadata_after_identity_check(self):
+        calls = []
+
+        class Response:
+            status_code = 200
+            text = ""
+
+            def __init__(self, payload=None):
+                self.payload = payload or {}
+
+            def json(self):
+                return self.payload
+
+        class FakeSession:
+            def post(self, url, json=None, timeout=None, headers=None):
+                calls.append(("post", url, json))
+                if url.endswith("/remember"):
+                    return Response({"memory": {"id": 42, "deduplicated": True}})
+                return Response({"success": True})
+
+            def get(self, url, params=None, headers=None, timeout=None):
+                calls.append(("get", url, None))
+                return Response({"memory": {"id": 42, "metadata": {
+                    "account": "acct", "folder": "INBOX", "uid": "2",
+                    "uidvalidity": "9", "message_id": "msg-1@example.test",
+                    "thread_headers_version": "0",
+                }}})
+
+        with patch.object(worker, "session", FakeSession()):
+            ok = worker.push_to_memory({
+                "subject": "s", "from": "a@example.test", "to": "b@example.test",
+                "date": "2026-01-01", "body": "hello", "account_name": "acct",
+                "uid": 3, "uidvalidity": "10", "message_id": "msg-1@example.test",
+                "folder": "INBOX", "in_reply_to": "parent@example.test",
+                "references_ids": "root@example.test", "sent_at_epoch": 123,
+            })
+
+        self.assertTrue(ok)
+        self.assertEqual([call[0] for call in calls], ["post", "get", "post"])
+        update = calls[-1][2]
+        self.assertEqual(set(update), {"id", "category", "metadata"})
+        self.assertEqual(update["metadata"]["uidvalidity"], "10")
+        self.assertEqual(update["metadata"]["uid"], "3")
+        self.assertNotIn("content", update)
+
     def test_process_account_ingests_thread_fields(self):
         fake_client = FakeIMAPClient([("INBOX", [b"\\Inbox"])])
         pushed = []
