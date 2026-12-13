@@ -79,7 +79,7 @@ export function formatMemoryDate(memory: ProvenanceMemory): string | null {
 	const raw = metadata.recorded_at ?? metadata.updated_at ?? metadata.created_at;
 	const date = parseMemoryDate(raw);
 	if (!date) return null;
-	return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+	return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
 }
 
 function shortRef(value: unknown, length = 6): string {

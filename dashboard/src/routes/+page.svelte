@@ -79,7 +79,7 @@
 				type="button"
 				aria-pressed={activeView === 'query'}
 				onclick={() => { activeView = 'query'; }}
-				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300 {activeView === 'query' ? 'text-primary-300 border-primary-400' : 'text-surface-600 border-transparent hover:text-surface-400'}"
+				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300 {activeView === 'query' ? 'text-primary-300 border-primary-400' : 'text-subtle border-transparent hover:text-muted'}"
 			>
 				Query
 			</button>
@@ -87,7 +87,7 @@
 				type="button"
 				aria-pressed={activeView === 'store'}
 				onclick={() => { activeView = 'store'; }}
-				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300 {activeView === 'store' ? 'text-primary-300 border-primary-400' : 'text-surface-600 border-transparent hover:text-surface-400'}"
+				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300 {activeView === 'store' ? 'text-primary-300 border-primary-400' : 'text-subtle border-transparent hover:text-muted'}"
 			>
 				Record
 			</button>
@@ -242,7 +242,7 @@
 											</span>
 										{/if}
 									</div>
-									{#if memory.distance !== undefined}
+									{#if typeof memory.distance === "number" && Number.isFinite(memory.distance)}
 										<div class="flex items-center gap-2 shrink-0">
 											<span class="font-mono text-[0.6rem] text-surface-400">
 												sim {(1 - memory.distance).toFixed(3)}
