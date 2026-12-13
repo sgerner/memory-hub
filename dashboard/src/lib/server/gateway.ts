@@ -3,16 +3,14 @@ import { error } from '@sveltejs/kit';
 
 const gatewayUrl = (env.MEMORY_GATEWAY_URL ?? 'http://memory-agent-gateway:3112').replace(/\/$/, '');
 
-export async function gateway<T>(
+async function requestJson<T>(
 	path: string,
-	options: RequestInit = {}
+	options: RequestInit,
+	token: string
 ): Promise<T> {
-	const token = env.MEMORY_GATEWAY_TOKEN;
-	if (!token) {
-		throw error(500, 'Dashboard gateway token is not configured.');
-	}
 	const response = await fetch(`${gatewayUrl}${path}`, {
 		...options,
+		redirect: 'error',
 		headers: {
 			Authorization: `Bearer ${token}`,
 			'Content-Type': 'application/json',
@@ -30,6 +28,32 @@ export async function gateway<T>(
 		throw error(response.status, detail);
 	}
 	return response.json() as Promise<T>;
+}
+
+export async function gateway<T>(
+	path: string,
+	options: RequestInit = {}
+): Promise<T> {
+	const token = env.MEMORY_GATEWAY_TOKEN;
+	if (!token) {
+		throw error(500, 'Dashboard gateway token is not configured.');
+	}
+	return requestJson<T>(path, options, token);
+}
+
+/**
+ * Mail calls use a separate server-only admin token (never sent to the
+ * client) instead of the general dashboard gateway token.
+ */
+export async function mailGateway<T>(
+	path: string,
+	options: RequestInit = {}
+): Promise<T> {
+	const token = env.MEMORY_MAIL_ADMIN_TOKEN;
+	if (!token) {
+		throw error(500, 'Mail admin token is not configured.');
+	}
+	return requestJson<T>(path, options, token);
 }
 
 export async function download(category: string, id: string, index?: string): Promise<Response> {

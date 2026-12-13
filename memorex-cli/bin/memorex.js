@@ -34,10 +34,12 @@ function usage() {
   memorex archive <category> <id> --reason <text> [--agent <name>]
   memorex forget <category> <id> --reason <text> [--agent <name>]
   memorex restore <category> <id> --reason <text> [--agent <name>]
+  memorex mail <list|draft|archive|move|flag|history|undo|preview> [--profile personal|email|all] [--account <name>] [--request-id <id>] [--folder <name>] [--limit <number>] [--before-uid <positive-int|gmail:cursor>] [--to <one address>] [--subject <text>] [--body <text>] [--reply-to-id <memory id>] [--draft-id <id>] [--memory-id <id>] [--flag seen|flagged] [--enabled true|false] [--action-id <id>]
 
 Configuration:
   MEMOREX_URL       Gateway base URL, for example https://your-memory-domain.example
   MEMOREX_TOKEN     Agent gateway bearer token
+  MEMORY_MAIL_TOKEN Bearer token for mail requests only (separate from MEMOREX_TOKEN; mail is opt-in, env only)
   MEMORY_HUB_PROFILE  Default recall profile (coding, personal, email, or all)
   MEMORY_HUB_PROJECT  Project scope; empty disables CLI inference
   --url / --token   Overrides the corresponding environment variable`);
@@ -301,6 +303,122 @@ function fullRecall(response, allowedCategories) {
   return response;
 }
 
+// Mail is opt-in: only personal/email/all profiles, only MEMORY_MAIL_TOKEN.
+// send is dashboard-only and is never exposed here; there is no bulk or delete.
+const MAIL_ACTIONS = ["list", "draft", "archive", "move", "flag", "history", "undo", "preview"];
+const MAIL_WRITE_ACTIONS = new Set(["draft", "archive", "move", "flag", "undo"]);
+
+function mailRequiredString(value, field) {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`${field} is required`);
+  }
+  return value;
+}
+
+function mailOptionalString(value, field) {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`${field} must be a non-empty string`);
+  }
+  return value;
+}
+
+function mailLimit(value, { max = undefined } = {}) {
+  if (value === undefined) return undefined;
+  if (!Number.isInteger(value) || value < 1 || (max !== undefined && value > max)) {
+    throw new Error(max === undefined
+      ? "limit must be a positive integer"
+      : `limit must be an integer between 1 and ${max}`);
+  }
+  return value;
+}
+
+function mailBeforeUid(value) {
+  if (typeof value === "number") {
+    if (!Number.isInteger(value) || value < 1) {
+      throw new Error("before_uid must be a positive integer or a gmail: cursor");
+    }
+    return value;
+  }
+  if (
+    typeof value === "string" &&
+    value.length <= 1024 &&
+    value.startsWith("gmail:") &&
+    value.length > "gmail:".length &&
+    !/\s/.test(value)
+  ) {
+    return value;
+  }
+  throw new Error("before_uid must be a positive integer or a gmail: cursor");
+}
+
+function mailActionBody(action, input = {}) {
+  if (!MAIL_ACTIONS.includes(action)) {
+    throw new Error(`unsupported mail action: ${action} (send is dashboard-only and is not exposed)`);
+  }
+  const body = {};
+  if (action === "history") {
+    const account = mailOptionalString(input.account, "account");
+    if (account !== undefined) body.account = account;
+    const limit = mailLimit(input.limit);
+    if (limit !== undefined) body.limit = limit;
+    return body;
+  }
+  body.account = mailRequiredString(input.account, "account");
+  if (MAIL_WRITE_ACTIONS.has(action)) {
+    body.request_id = mailRequiredString(input.requestId, "request_id");
+  }
+  if (action === "list") {
+    body.folder = mailOptionalString(input.folder, "folder") ?? "INBOX";
+    body.limit = mailLimit(input.limit, { max: 50 }) ?? 20;
+    if (input.beforeUid !== undefined) {
+      body.before_uid = mailBeforeUid(input.beforeUid);
+    }
+  } else if (action === "draft") {
+    const to = mailRequiredString(input.to, "to");
+    if (!/^[^\s@,;]+@[^\s@,;]+$/.test(to)) {
+      throw new Error("to must be exactly one email address");
+    }
+    body.to = to;
+    if (typeof input.subject !== "string") throw new Error("subject is required");
+    if (typeof input.body !== "string") throw new Error("body is required");
+    body.subject = input.subject;
+    body.body = input.body;
+    const replyToId = mailOptionalString(input.replyToId, "reply_to_id");
+    if (replyToId !== undefined) body.reply_to_id = replyToId;
+    const draftId = mailOptionalString(input.draftId, "draft_id");
+    if (draftId !== undefined) body.draft_id = draftId;
+  } else if (action === "archive") {
+    body.memory_id = mailRequiredString(input.memoryId, "memory_id");
+  } else if (action === "move") {
+    body.memory_id = mailRequiredString(input.memoryId, "memory_id");
+    body.folder = mailRequiredString(input.folder, "folder");
+  } else if (action === "flag") {
+    body.memory_id = mailRequiredString(input.memoryId, "memory_id");
+    if (!["seen", "flagged"].includes(input.flag)) {
+      throw new Error("flag must be seen or flagged");
+    }
+    body.flag = input.flag;
+    if (typeof input.enabled !== "boolean") {
+      throw new Error("enabled must be a boolean");
+    }
+    body.enabled = input.enabled;
+  } else if (action === "undo") {
+    body.action_id = mailRequiredString(input.actionId, "action_id");
+  } else if (action === "preview") {
+    body.draft_id = mailRequiredString(input.draftId, "draft_id");
+  }
+  return body;
+}
+
+function mailEnabledProfile(options) {
+  const profile = profileOption(options.profile ?? process.env.MEMORY_HUB_PROFILE);
+  if (profile === "coding") {
+    throw new Error("mail requires --profile personal, email, or all (the coding profile has no mail tools)");
+  }
+  return profile;
+}
+
 async function request(path, method, body, config) {
   const headers = { Accept: "application/json" };
   if (config.token) {
@@ -337,11 +455,15 @@ async function main() {
 
   const command = args[0];
   const { positional, options } = parse(args.slice(1));
+  if (options["mail-token"] !== undefined) {
+    throw new Error("--mail-token is not accepted; set MEMORY_MAIL_TOKEN in the environment");
+  }
   const config = {
     url: (options.url ?? process.env.MEMOREX_URL ?? "http://127.0.0.1:3112").replace(/\/$/, ""),
     token: options.token ?? process.env.MEMOREX_TOKEN,
   };
-  if (command !== "health" && !config.token) {
+  const mailToken = process.env.MEMORY_MAIL_TOKEN;
+  if (command !== "health" && command !== "mail" && !config.token) {
     throw new Error("set MEMOREX_TOKEN or pass --token");
   }
 
@@ -495,6 +617,61 @@ async function main() {
         config,
       );
       break;
+    case "mail": {
+      // Opt-in only: personal/email/all profile plus the separate mail token.
+      // The gateway token is never used for mail requests.
+      mailEnabledProfile(options);
+      if (!mailToken) {
+        throw new Error("set MEMORY_MAIL_TOKEN in the environment for mail");
+      }
+      if (positional.length !== 1) {
+        throw new Error("mail requires exactly one action: list, draft, archive, move, flag, history, undo, or preview");
+      }
+      const action = positional[0];
+      let enabled;
+      if (options.enabled !== undefined) {
+        if (options.enabled === "true") enabled = true;
+        else if (options.enabled === "false") enabled = false;
+        else throw new Error("--enabled must be true or false");
+      }
+      const numberOption = (key) => {
+        if (options[key] === undefined) return undefined;
+        const value = Number(options[key]);
+        if (!Number.isFinite(value)) throw new Error(`--${key} must be a number`);
+        return value;
+      };
+      const beforeUidOption = () => {
+        const raw = options["before-uid"];
+        if (raw === undefined) return undefined;
+        if (raw.startsWith("gmail:")) return raw;
+        const value = Number(raw);
+        if (!Number.isFinite(value)) {
+          throw new Error("--before-uid must be a positive integer or a gmail: cursor");
+        }
+        return value;
+      };
+      const mailBody = mailActionBody(action, {
+        account: options.account,
+        requestId: options["request-id"],
+        folder: options.folder,
+        limit: numberOption("limit"),
+        beforeUid: beforeUidOption(),
+        to: options.to,
+        subject: options.subject,
+        body: options.body,
+        replyToId: options["reply-to-id"],
+        draftId: options["draft-id"],
+        memoryId: options["memory-id"],
+        flag: options.flag,
+        enabled,
+        actionId: options["action-id"],
+      });
+      result = await request(`/v1/mail/${encodeURIComponent(action)}`, "POST", mailBody, {
+        url: config.url,
+        token: mailToken,
+      });
+      break;
+    }
     default:
       throw new Error(`unknown command: ${command}`);
   }

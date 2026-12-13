@@ -1,0 +1,582 @@
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import imap_actions
+import ingest_emails as worker
+from imap_actions import Provider
+
+SECRET = "fixture-secret-not-real"
+
+
+def headers_bytes(message_id, subject="Hello", sender="sender@example.test",
+                  date="Thu, 01 Jan 2026 00:00:00 +0000"):
+    return (
+        f"Message-ID: <{message_id}>\r\n"
+        f"Subject: {subject}\r\n"
+        f"From: {sender}\r\n"
+        f"To: recipient@example.test\r\n"
+        f"Date: {date}\r\n"
+        f"Content-Type: text/plain\r\n\r\n"
+    ).encode("utf-8")
+
+
+def identity_for(folder="INBOX", uid=7, uidvalidity="99",
+                 message_id="msg-7@example.test", account="acct"):
+    return {
+        "account": account,
+        "folder": folder,
+        "uid": uid,
+        "uidvalidity": uidvalidity,
+        "message_id": message_id,
+    }
+
+
+class FakeIMAPClient:
+    """In-memory IMAPClient stand-in with real MOVE/COPY UID behaviour."""
+
+    def __init__(self, folders=None, move_capable=True, return_copyuid=True):
+        # folders: {name: (flags, uidvalidity)}
+        self.folders = {}
+        for name, (flags, validity) in (folders or {}).items():
+            self.folders[name] = {
+                "flags": list(flags),
+                "uidvalidity": validity,
+                "messages": {},  # uid -> {headers, flags, internaldate, next_uid}
+                "next_uid": 1000,
+            }
+        self.move_capable = move_capable
+        self.return_copyuid = return_copyuid
+        self.current = None
+        self.calls = []
+        self.extra_duplicate_on_move = False
+
+    # -- setup helpers -----------------------------------------------------
+    def add_message(self, folder, uid, message_id, subject="Hello",
+                    sender="sender@example.test",
+                    date="Thu, 01 Jan 2026 00:00:00 +0000", flags=()):
+        box = self.folders[folder]
+        box["messages"][uid] = {
+            "headers": headers_bytes(message_id, subject, sender, date),
+            "flags": list(flags),
+            "internaldate": "2026-01-01 00:00:00+00:00",
+        }
+        box["next_uid"] = max(box["next_uid"], uid + 1)
+
+    def has_message(self, folder, uid):
+        return uid in self.folders[folder]["messages"]
+
+    def message_flags(self, folder, uid):
+        return list(self.folders[folder]["messages"][uid]["flags"])
+
+    def calls_named(self, name):
+        return [call for call in self.calls if call[0] == name]
+
+    # -- IMAPClient surface --------------------------------------------------
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def login(self, _user, _password):
+        self.calls.append(("login",))
+        return None
+
+    def has_capability(self, capability):
+        return self.move_capable if capability == "MOVE" else True
+
+    def list_folders(self):
+        return [
+            (list(box["flags"]), b"/", name)
+            for name, box in self.folders.items()
+        ]
+
+    def select_folder(self, name, readonly=False):
+        if name not in self.folders:
+            raise Exception(f"no such folder {name}")
+        self.current = name
+        self.calls.append(("select_folder", name, readonly))
+        return {b"UIDVALIDITY": self.folders[name]["uidvalidity"]}
+
+    def search(self, criteria=("ALL",)):
+        box = self.folders[self.current]
+        uids = sorted(box["messages"])
+        if getattr(self, "static_all_search", False):
+            if criteria and criteria[0] == "HEADER":
+                needle = str(criteria[2]).strip("<>")
+                return [
+                    uid for uid in uids
+                    if needle.encode() in box["messages"][uid]["headers"]
+                ]
+            return [7]
+        if criteria and criteria[0] == "UID" and len(criteria) > 1:
+            text = str(criteria[1])
+            if ":" in text:
+                low, high = text.split(":", 1)
+                low_n = int(low) if low.isdigit() else 1
+                high_n = int(high) if high.isdigit() else max(uids, default=0)
+                return [uid for uid in uids if low_n <= uid <= high_n]
+        return uids
+
+    def fetch(self, uids, items):
+        self.calls.append(("fetch", list(uids), list(items)))
+        box = self.folders[self.current]
+        result = {}
+        for uid in uids:
+            message = box["messages"].get(uid)
+            if message is None:
+                continue
+            result[uid] = {
+                b"RFC822.HEADER": message["headers"],
+                b"FLAGS": list(message["flags"]),
+                b"INTERNALDATE": message["internaldate"],
+            }
+        return result
+
+    def add_flags(self, uids, flags):
+        self.calls.append(("add_flags", list(uids), list(flags)))
+        return self._set_flags(uids, flags, add=True)
+
+    def remove_flags(self, uids, flags):
+        self.calls.append(("remove_flags", list(uids), list(flags)))
+        return self._set_flags(uids, flags, add=False)
+
+    def _set_flags(self, uids, flags, add):
+        box = self.folders[self.current]
+        result = {}
+        for uid in uids:
+            message = box["messages"].get(uid)
+            if message is None:
+                continue
+            for flag in flags:
+                if add and flag not in message["flags"]:
+                    message["flags"].append(flag)
+                if not add and flag in message["flags"]:
+                    message["flags"].remove(flag)
+            result[uid] = tuple(message["flags"])
+        return result
+
+    def delete_messages(self, uids):
+        return self.add_flags(uids, ["\\Deleted"])
+
+    def uid_expunge(self, uids):
+        self.calls.append(("expunge", list(uids) if uids else None))
+        box = self.folders[self.current]
+        for uid in list(box["messages"]):
+            if uids and uid not in uids:
+                continue
+            if "\\Deleted" in box["messages"][uid]["flags"]:
+                del box["messages"][uid]
+
+    def move(self, uids, folder):
+        self.calls.append(("move", list(uids), folder))
+        return self._transfer(uids, folder, remove=True)
+
+    def copy(self, uids, folder):
+        self.calls.append(("copy", list(uids), folder))
+        return self._transfer(uids, folder, remove=False)
+
+    def _transfer(self, uids, folder, remove):
+        source = self.folders[self.current]
+        dest = self.folders[folder]
+        new_uids = []
+        for uid in uids:
+            message = source["messages"].get(uid)
+            if message is None:
+                continue
+            new_uid = dest["next_uid"]
+            dest["next_uid"] += 1
+            dest["messages"][new_uid] = {
+                "headers": message["headers"],
+                "flags": list(message["flags"]),
+                "internaldate": message["internaldate"],
+            }
+            new_uids.append(new_uid)
+            if remove:
+                del source["messages"][uid]
+            if self.extra_duplicate_on_move:
+                dup_uid = dest["next_uid"]
+                dest["next_uid"] += 1
+                dest["messages"][dup_uid] = dict(dest["messages"][new_uid])
+        if not self.return_copyuid or not new_uids:
+            return None
+        return (
+            f"[COPYUID {dest['uidvalidity']} {uids[0]} {new_uids[0]}]"
+        ).encode("utf-8")
+
+
+def account(**overrides):
+    value = {
+        "name": "acct",
+        "host": "imap.example.test",
+        "user": "u",
+        "password": SECRET,
+    }
+    value.update(overrides)
+    return value
+
+
+def standard_fake(**kwargs):
+    fake = FakeIMAPClient(
+        folders={
+            "INBOX": ([b"\\Inbox"], 99),
+            "Archive": ([], 55),
+            "Sent": ([b"\\Sent"], 56),
+            "Trash": ([b"\\Trash"], 57),
+            "Drafts": ([b"\\Drafts"], 58),
+            "NoSelect": ([b"\\Noselect"], 59),
+        },
+        **kwargs,
+    )
+    fake.add_message("INBOX", 7, "msg-7@example.test", subject="Seven")
+    return fake
+
+
+class ProviderTestCase(unittest.TestCase):
+    def make_provider(self, fake=None, acct=None, patch_worker_factory=False):
+        fake = fake if fake is not None else standard_fake()
+        factory_calls = []
+
+        def factory(*args, **_kwargs):
+            factory_calls.append(args)
+            return fake
+
+        patches = [
+            patch.object(worker, "validate_imap_host", lambda host, port: host),
+        ]
+        if patch_worker_factory:
+            patches.append(patch.object(worker, "IMAPClient", factory))
+        else:
+            patches.append(patch.object(imap_actions, "IMAPClient", factory))
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.fake = fake
+        self.factory_calls = factory_calls
+        return Provider(acct if acct is not None else account())
+
+
+class AccountValidationTests(ProviderTestCase):
+    def test_rejects_incomplete_accounts_without_connecting(self):
+        for bad in (
+            None,
+            {},
+            {"name": "acct"},
+            account(host=""),
+            account(user=""),
+            account(password=""),
+            account(port=0),
+            account(port=70000),
+            account(archive_folder="  "),
+        ):
+            with self.subTest(account=bad):
+                with self.assertRaises(imap_actions.InvalidAccountError):
+                    Provider(bad)
+
+    def test_repr_does_not_leak_password(self):
+        provider = Provider(account())
+        self.assertEqual(provider.name, "acct")
+        self.assertNotIn(SECRET, repr(provider))
+
+    def test_worker_imapclient_patch_point_is_honoured(self):
+        provider = self.make_provider(patch_worker_factory=True)
+        result = provider.flag(identity_for(), "seen", True)
+        self.assertEqual(result["identity"]["uid"], 7)
+        self.assertEqual(len(self.factory_calls), 1)
+
+
+class IdentityValidationTests(ProviderTestCase):
+    def test_account_mismatch_rejected_before_connecting(self):
+        provider = self.make_provider()
+        with self.assertRaises(imap_actions.IdentityMismatchError):
+            provider.flag(identity_for(account="other"), "seen", True)
+        self.assertEqual(self.factory_calls, [])
+        self.assertEqual(self.fake.calls_named("add_flags"), [])
+
+    def test_malformed_identities_rejected_before_connecting(self):
+        provider = self.make_provider()
+        bad_identities = [
+            None,
+            {},
+            identity_for(uid=0),
+            identity_for(uid="not-a-number"),
+            identity_for(uid=True),
+            identity_for(uidvalidity=""),
+            identity_for(message_id=""),
+            identity_for(message_id="<>"),
+            identity_for(folder=""),
+            identity_for(folder="INBOX\r\nINBOX"),
+        ]
+        for bad in bad_identities:
+            with self.subTest(identity=bad):
+                with self.assertRaises(ValueError):
+                    provider.move(bad, "Archive")
+        self.assertEqual(self.factory_calls, [])
+
+    def test_angle_bracket_and_digit_string_forms_are_normalised(self):
+        provider = self.make_provider()
+        result = provider.flag(
+            identity_for(uid="7", uidvalidity=99,
+                         message_id="<msg-7@example.test>"),
+            "seen", True,
+        )
+        self.assertEqual(result["identity"], identity_for())
+
+
+class ListTests(ProviderTestCase):
+    def setUp(self):
+        self.fake = standard_fake()
+        for uid in (10, 20, 30, 40, 50):
+            self.fake.add_message(
+                "INBOX", uid, f"msg-{uid}@example.test",
+                subject=f"Subject {uid}", flags=["\\Seen"] if uid == 50 else [])
+        self.provider = self.make_provider(fake=self.fake)
+
+    def test_newest_first_page_with_mapping_fields(self):
+        messages = self.provider.list("INBOX", 2)
+        self.assertEqual([m["uid"] for m in messages], [50, 40])
+        self.assertEqual(messages[0], {
+            "folder": "INBOX",
+            "uid": 50,
+            "uidvalidity": "99",
+            "message_id": "msg-50@example.test",
+            "subject": "Subject 50",
+            "sender": "sender@example.test",
+            "date": "Thu, 01 Jan 2026 00:00:00 +0000",
+            "flags": ["\\Seen"],
+        })
+
+    def test_before_uid_pages_strictly_below(self):
+        messages = self.provider.list("INBOX", 2, before_uid=40)
+        self.assertEqual([m["uid"] for m in messages], [30, 20])
+        self.assertEqual(self.provider.list("INBOX", 2, before_uid=1), [])
+
+    def test_limit_is_clamped_and_folder_case_canonicalised(self):
+        messages = self.provider.list("inbox", 999)
+        self.assertEqual(len(messages), 6)  # all INBOX fixtures; cap is 50
+        self.assertTrue(all(m["folder"] == "INBOX" for m in messages))
+
+    def test_invalid_limit_before_uid_and_folder(self):
+        with self.assertRaises(ValueError):
+            self.provider.list("INBOX", 0)
+        with self.assertRaises(ValueError):
+            self.provider.list("INBOX", 2, before_uid=0)
+        with self.assertRaises(imap_actions.FolderNotFoundError):
+            self.provider.list("Missing", 2)
+        with self.assertRaises(imap_actions.FolderNotFoundError):
+            self.provider.list("NoSelect", 2)
+
+
+class FlagTests(ProviderTestCase):
+    def test_enable_records_prior_state_for_undo(self):
+        provider = self.make_provider()
+        result = provider.flag(identity_for(), "seen", True)
+        self.assertEqual(result, {
+            "identity": identity_for(),
+            "undo": {"flag": "seen", "enabled": False},
+        })
+        self.assertEqual(self.fake.message_flags("INBOX", 7), ["\\Seen"])
+        self.assertEqual(
+            self.fake.calls_named("add_flags"),
+            [("add_flags", [7], ["\\Seen"])])
+
+        reversed_result = provider.flag(result["identity"], **result["undo"])
+        self.assertEqual(reversed_result["undo"], {"flag": "seen", "enabled": True})
+        self.assertEqual(self.fake.message_flags("INBOX", 7), [])
+
+    def test_disable_flagged_and_already_in_state_undo(self):
+        self.fake = standard_fake()
+        self.fake.folders["INBOX"]["messages"][7]["flags"] = ["\\Flagged", "\\Seen"]
+        provider = self.make_provider(fake=self.fake)
+        result = provider.flag(identity_for(), "flagged", False)
+        self.assertEqual(result["undo"], {"flag": "flagged", "enabled": True})
+        self.assertEqual(self.fake.message_flags("INBOX", 7), ["\\Seen"])
+
+        again = provider.flag(identity_for(), "seen", True)
+        self.assertEqual(again["undo"], {"flag": "seen", "enabled": True})
+
+    def test_invalid_flag_and_enabled_rejected_before_connecting(self):
+        provider = self.make_provider()
+        for flag, enabled in (("answered", True), ("seen", "yes"), ("seen", 1),
+                              (None, True)):
+            with self.subTest(flag=flag, enabled=enabled):
+                with self.assertRaises(ValueError):
+                    provider.flag(identity_for(), flag, enabled)
+        self.assertEqual(self.factory_calls, [])
+
+    def test_uidvalidity_message_id_and_missing_message_block_mutation(self):
+        cases = [
+            (identity_for(uidvalidity="100"),
+             imap_actions.IdentityMismatchError),
+            (identity_for(message_id="other@example.test"),
+             imap_actions.IdentityMismatchError),
+            (identity_for(uid=404), imap_actions.MessageNotFoundError),
+        ]
+        for identity, error_type in cases:
+            with self.subTest(identity=identity):
+                provider = self.make_provider(fake=standard_fake())
+                with self.assertRaises(error_type):
+                    provider.flag(identity, "seen", True)
+                self.assertEqual(self.fake.calls_named("add_flags"), [])
+                self.assertEqual(self.fake.calls_named("remove_flags"), [])
+                self.assertEqual(self.fake.message_flags("INBOX", 7), [])
+
+
+class MoveTests(ProviderTestCase):
+    def test_move_uses_copyuid_mapping_not_source_uid(self):
+        provider = self.make_provider()
+        result = provider.move(identity_for(), "Archive")
+        self.assertEqual(result["identity"], {
+            "account": "acct",
+            "folder": "Archive",
+            "uid": 1000,
+            "uidvalidity": "55",
+            "message_id": "msg-7@example.test",
+        })
+        self.assertEqual(result["undo"], {"folder": "INBOX"})
+        self.assertFalse(self.fake.has_message("INBOX", 7))
+        self.assertTrue(self.fake.has_message("Archive", 1000))
+
+        undone = provider.move(result["identity"], **result["undo"])
+        self.assertEqual(undone["identity"]["folder"], "INBOX")
+        self.assertEqual(undone["undo"], {"folder": "Archive"})
+
+    def test_move_without_copyuid_maps_by_snapshot_and_message_id(self):
+        provider = self.make_provider(fake=standard_fake(return_copyuid=False))
+        result = provider.move(identity_for(), "Archive")
+        self.assertEqual(result["identity"]["uid"], 1000)
+        self.assertEqual(result["identity"]["folder"], "Archive")
+
+    def test_move_mapping_falls_back_to_header_search(self):
+        fake = standard_fake(return_copyuid=False)
+        fake.static_all_search = True
+        provider = self.make_provider(fake=fake)
+        result = provider.move(identity_for(), "Archive")
+        self.assertEqual(result["identity"]["uid"], 1000)
+        self.assertEqual(result["identity"]["folder"], "Archive")
+
+    def test_move_without_move_capability_copies_then_expunges_source(self):
+        provider = self.make_provider(
+            fake=standard_fake(move_capable=False, return_copyuid=False))
+        result = provider.move(identity_for(), "Archive")
+        self.assertEqual(result["identity"]["uid"], 1000)
+        self.assertEqual(len(self.fake.calls_named("copy")), 1)
+        self.assertEqual(len(self.fake.calls_named("move")), 0)
+        self.assertEqual(len(self.fake.calls_named("expunge")), 1)
+        self.assertFalse(self.fake.has_message("INBOX", 7))
+        self.assertTrue(self.fake.has_message("Archive", 1000))
+
+    def test_refuses_move_before_copy_without_targeted_expunge(self):
+        fake = standard_fake(move_capable=False)
+        fake.has_capability = lambda capability: False
+        provider = self.make_provider(fake=fake)
+        with self.assertRaisesRegex(Exception, "UIDPLUS"):
+            provider.move(identity_for(), "Archive")
+        self.assertEqual(fake.calls_named("copy"), [])
+
+    def test_ambiguous_copy_mapping_leaves_source_intact(self):
+        fake = standard_fake(move_capable=False, return_copyuid=False)
+        fake.extra_duplicate_on_move = True
+        provider = self.make_provider(fake=fake)
+        with self.assertRaises(imap_actions.MoveMappingError):
+            provider.move(identity_for(), "Archive")
+        # The copy fallback must not delete the source when mapping failed.
+        self.assertTrue(fake.has_message("INBOX", 7))
+        self.assertEqual(fake.calls_named("expunge"), [])
+
+    def test_destination_validation_blocks_mutation(self):
+        provider = self.make_provider()
+        for dest, error_type in (
+            ("Missing", imap_actions.FolderNotFoundError),
+            ("NoSelect", imap_actions.FolderNotFoundError),
+            ("Trash", imap_actions.FolderNotFoundError),
+            ("Drafts", imap_actions.FolderNotFoundError),
+            ("inbox", ValueError),
+            ("INBOX", ValueError),
+        ):
+            with self.subTest(dest=dest):
+                with self.assertRaises(error_type):
+                    provider.move(identity_for(), dest)
+        self.assertEqual(self.fake.calls_named("move"), [])
+        self.assertEqual(self.fake.calls_named("copy"), [])
+        self.assertTrue(self.fake.has_message("INBOX", 7))
+
+    def test_move_uidvalidity_mismatch_blocks_mutation(self):
+        provider = self.make_provider()
+        with self.assertRaises(imap_actions.IdentityMismatchError):
+            provider.move(identity_for(uidvalidity="123"), "Archive")
+        self.assertEqual(self.fake.calls_named("move"), [])
+        self.assertTrue(self.fake.has_message("INBOX", 7))
+
+
+class ArchiveTests(ProviderTestCase):
+    def test_configured_archive_folder_is_used(self):
+        provider = self.make_provider(acct=account(archive_folder="Archive"))
+        result = provider.archive(identity_for())
+        self.assertEqual(result["identity"]["folder"], "Archive")
+        self.assertEqual(result["undo"], {"folder": "INBOX"})
+
+    def test_configured_archive_folder_must_exist(self):
+        provider = self.make_provider(acct=account(archive_folder="Missing"))
+        with self.assertRaises(imap_actions.FolderNotFoundError):
+            provider.archive(identity_for())
+        self.assertEqual(self.fake.calls_named("move"), [])
+        self.assertTrue(self.fake.has_message("INBOX", 7))
+
+    def test_gmail_archive_moves_to_all_mail(self):
+        fake = FakeIMAPClient(folders={
+            "INBOX": ([b"\\Inbox"], 99),
+            "[Gmail]/All Mail": ([b"\\All"], 77),
+            "[Gmail]/Sent Mail": ([b"\\Sent"], 78),
+        })
+        fake.add_message("INBOX", 7, "msg-7@example.test")
+        provider = self.make_provider(
+            fake=fake, acct=account(host="imap.gmail.com"))
+        result = provider.archive(identity_for())
+        self.assertEqual(result["identity"], {
+            "account": "acct",
+            "folder": "[Gmail]/All Mail",
+            "uid": 1000,
+            "uidvalidity": "77",
+            "message_id": "msg-7@example.test",
+        })
+        self.assertEqual(result["undo"], {"folder": "INBOX"})
+        self.assertEqual(
+            fake.calls_named("move"),
+            [("move", [7], "[Gmail]/All Mail")])
+
+    def test_gmail_already_in_all_mail_is_verified_noop(self):
+        fake = FakeIMAPClient(folders={
+            "INBOX": ([b"\\Inbox"], 99),
+            "[Gmail]/All Mail": ([b"\\All"], 77),
+        })
+        fake.add_message("[Gmail]/All Mail", 7, "msg-7@example.test")
+        provider = self.make_provider(
+            fake=fake, acct=account(host="imap.gmail.com"))
+        labels = {"\\Inbox"}
+        fake.get_gmail_labels = lambda uids: {7: labels}
+        fake.remove_gmail_labels = lambda uids, values: labels.difference_update(values)
+        fake.add_gmail_labels = lambda uids, values: labels.update(values)
+        result = provider.archive(identity_for(
+            folder="[Gmail]/All Mail", uidvalidity="77"))
+        self.assertEqual(result["undo"], {"restore_inbox": True})
+        self.assertFalse(labels)
+        provider.restore_inbox(result["identity"])
+        self.assertEqual(labels, {"\\Inbox"})
+        self.assertEqual(result["identity"]["folder"], "[Gmail]/All Mail")
+        self.assertEqual(fake.calls_named("move"), [])
+
+    def test_non_gmail_without_archive_folder_refuses(self):
+        provider = self.make_provider()
+        with self.assertRaises(imap_actions.ArchiveNotConfiguredError):
+            provider.archive(identity_for())
+        self.assertEqual(self.fake.calls_named("move"), [])
+        self.assertTrue(self.fake.has_message("INBOX", 7))
+
+
+if __name__ == "__main__":
+    unittest.main()

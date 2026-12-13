@@ -8,6 +8,10 @@ function digest(value: string) {
 
 export const handle: Handle = async ({ event, resolve }) => {
 	const reader = event.route.id?.startsWith('/memories/') ?? false;
+	const pathname = event.url.pathname;
+	// /mail (including its __data.json payloads) is never proxy-trusted:
+	// it requires a configured dashboard password on every request.
+	const mail = event.route.id === '/mail' || pathname === '/mail' || pathname.startsWith('/mail/');
 	const password = env.MEMORY_DASHBOARD_PASSWORD;
 	if (password) {
 		const expected = 'Basic ' + Buffer.from('memory:' + password).toString('base64');
@@ -17,11 +21,17 @@ export const handle: Handle = async ({ event, resolve }) => {
 				headers: { 'WWW-Authenticate': 'Basic realm="Memory Hub", charset="UTF-8"', 'Cache-Control': 'no-store' }
 			});
 		}
+	} else if (mail) {
+		return new Response('Mail requires dashboard authentication to be configured.', {
+			status: 403,
+			headers: { 'Cache-Control': 'no-store' }
+		});
 	} else if (reader && env.MEMORY_READER_TRUST_PROXY !== 'true') {
 		return new Response('Configure dashboard authentication to enable source links.', { status: 403 });
 	}
 	const response = await resolve(event);
-	if (reader) {
+	if (mail) response.headers.set('x-frame-options', 'DENY');
+	if (reader || mail) {
 		response.headers.set('cache-control', 'private, no-store');
 		response.headers.set('referrer-policy', 'no-referrer');
 		response.headers.set('x-content-type-options', 'nosniff');
