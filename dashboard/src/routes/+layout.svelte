@@ -6,6 +6,7 @@
 
 	const nav = [
 		{ href: '/', label: 'Overview', hint: 'Memory activity and recent records' },
+		{ href: '/mail', label: 'Mail', hint: 'Live mailbox, drafts, and confirmed sending' },
 		{ href: '/access', label: 'Access', hint: 'CLI, MCP, and agent instructions' },
 		{ href: '/settings', label: 'Settings', hint: 'Enrichment, sources, worker controls' }
 	];
@@ -60,7 +61,7 @@
 				<span class="font-mono text-[0.6rem] font-bold tracking-[0.4em] uppercase text-surface-300">Memory Hub</span>
 			</div>
 			<nav aria-label="Primary" class="flex items-center gap-1 overflow-x-auto no-scrollbar p-1 -m-1">
-				{#each nav as item}
+				{#each nav.filter((item) => item.href !== '/mail' || page.data.mailEnabled) as item}
 					<a
 						href={item.href}
 						aria-current={page.url.pathname === item.href ? 'page' : undefined}

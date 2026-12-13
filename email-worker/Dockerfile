@@ -13,3 +13,4 @@ COPY ingest_emails.py source_server.py backfill_thread_headers.py .
 
 # Run every hour (simulated by script loop or cron)
 CMD ["python", "ingest_emails.py"]
+COPY mail_actions.py imap_actions.py mail_drafts.py gmail_actions.py .

@@ -1,0 +1,228 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+	accountsPayload,
+	archivePayload,
+	draftPayload,
+	extractEmailAddress,
+	flagPayload,
+	firstPageHref,
+	historyPayload,
+	isSingleEmailAddress,
+	listPayload,
+	mailHref,
+	movePayload,
+	nextPageHref,
+	newMailRequestId,
+	normalizeAccounts,
+	normalizeFlags,
+	normalizeHistory,
+	normalizeList,
+	normalizePreview,
+	normalizeWriteResult,
+	parseMailParams,
+	previewPayload,
+	replyHrefForMessage,
+	replySubject,
+	sendPayload,
+	undoPayload,
+	validateDraftInput
+} from './mail.ts';
+
+const params = (value = '') => new URLSearchParams(value);
+
+test('parseMailParams defaults, clamps limit, and parses before_uid', () => {
+	assert.deepEqual(parseMailParams(params()), {
+		account: null,
+		folder: 'INBOX',
+		limit: 20,
+		before_uid: null,
+		draft_id: '',
+		reply_to_id: '',
+		to: '',
+		subject: ''
+	});
+	const parsed = parseMailParams(params('account=work&folder=Archive&limit=999&before_uid=41&draft_id=d1&reply_to_id=e1'));
+	assert.equal(parsed.account, 'work');
+	assert.equal(parsed.folder, 'Archive');
+	assert.equal(parsed.limit, 50);
+	assert.equal(parsed.before_uid, 41);
+	assert.equal(parsed.draft_id, 'd1');
+	assert.equal(parsed.reply_to_id, 'e1');
+	assert.equal(parseMailParams(params('limit=0')).limit, 1);
+	assert.equal(parseMailParams(params('before_uid=-3')).before_uid, null);
+	assert.equal(parseMailParams(params('before_uid=abc')).before_uid, null);
+});
+
+test('payload builders match the gateway contract and omit empty optionals', () => {
+	assert.deepEqual(accountsPayload(), {});
+	assert.deepEqual(listPayload({ account: 'work', folder: 'INBOX', limit: 20, before_uid: null }), {
+		account: 'work',
+		folder: 'INBOX',
+		limit: 20
+	});
+	assert.deepEqual(listPayload({ account: 'work', folder: 'INBOX', limit: 500, before_uid: 41 }), {
+		account: 'work',
+		folder: 'INBOX',
+		limit: 50,
+		before_uid: 41
+	});
+	assert.deepEqual(archivePayload({ account: 'w', request_id: 'r1', memory_id: 'e1' }), {
+		account: 'w',
+		request_id: 'r1',
+		memory_id: 'e1'
+	});
+	assert.deepEqual(movePayload({ account: 'w', request_id: 'r2', memory_id: 'e1', folder: 'Archive' }), {
+		account: 'w',
+		request_id: 'r2',
+		memory_id: 'e1',
+		folder: 'Archive'
+	});
+	assert.deepEqual(flagPayload({ account: 'w', request_id: 'r3', memory_id: 'e1', flag: 'seen', enabled: false }), {
+		account: 'w',
+		request_id: 'r3',
+		memory_id: 'e1',
+		flag: 'seen',
+		enabled: false
+	});
+	assert.deepEqual(historyPayload({ limit: 20 }), { limit: 20 });
+	assert.deepEqual(historyPayload({ account: 'w', limit: 5 }), { account: 'w', limit: 5 });
+	assert.deepEqual(undoPayload({ account: 'w', request_id: 'r4', action_id: 'a1' }), {
+		account: 'w',
+		request_id: 'r4',
+		action_id: 'a1'
+	});
+	assert.deepEqual(sendPayload({ account: 'w', request_id: 'r5', draft_id: 'd1', version: 'v2' }), {
+		account: 'w',
+		request_id: 'r5',
+		draft_id: 'd1',
+		version: 'v2'
+	});
+	assert.deepEqual(previewPayload({ account: 'w', draft_id: 'd1' }), { account: 'w', draft_id: 'd1' });
+	assert.deepEqual(
+		draftPayload({ account: 'w', request_id: 'r6', to: 'a@example.com', subject: 'Hi', body: 'Body' }),
+		{ account: 'w', request_id: 'r6', to: 'a@example.com', subject: 'Hi', body: 'Body' }
+	);
+	assert.deepEqual(
+		draftPayload({
+			account: 'w',
+			request_id: 'r6',
+			to: 'a@example.com',
+			subject: 'Hi',
+			body: 'Body',
+			reply_to_id: 'e1',
+			draft_id: 'd1'
+		}),
+		{
+			account: 'w',
+			request_id: 'r6',
+			to: 'a@example.com',
+			subject: 'Hi',
+			body: 'Body',
+			reply_to_id: 'e1',
+			draft_id: 'd1'
+		}
+	);
+});
+
+test('normalizers handle flags, indexed vs live messages, history, preview, writes', () => {
+	assert.deepEqual(normalizeFlags(['\\Seen', '\\Flagged', 'seen', 42]), ['seen', 'flagged', '42']);
+
+	const list = normalizeList({
+		messages: [
+			{
+				memory_id: 'e1',
+				uid: 42,
+				subject: 'Indexed',
+				sender: 'Alice <alice@example.com>',
+				date: '2026-12-12T10:00:00Z',
+				flags: ['\\Seen']
+			},
+			{ memory_id: null, uid: 41, subject: 'Live only', sender: 'Bob', date: 'not-a-date', flags: [] }
+		],
+		next_before_uid: 41
+	});
+	assert.equal(list.next_before_uid, 41);
+	assert.equal(list.messages[0].href, '/memories/emails/e1');
+	assert.equal(list.messages[0].isIndexed, true);
+	assert.deepEqual(list.messages[0].flags, ['seen']);
+	assert.equal(list.messages[1].href, null);
+	assert.equal(list.messages[1].isIndexed, false);
+	assert.equal(list.messages[1].memory_id, null);
+
+	assert.deepEqual(normalizeAccounts({ accounts: ['work', 'work', ' personal ', ''] }), ['work', 'personal']);
+	assert.deepEqual(normalizeAccounts(null), []);
+
+	const history = normalizeHistory({
+		actions: [
+			{
+				action_id: 'act-1',
+				action: 'archive',
+				account: 'work',
+				status: 'completed',
+				created_at: '2026-12-12T11:00:00Z',
+				undoable: true
+			},
+			{ action_id: '', action: 'send', account: 'work', status: 'sent', created_at: null, undoable: false }
+		]
+	});
+	assert.equal(history.length, 1);
+	assert.equal(history[0].undoable, true);
+	assert.ok(history[0].createdLabel?.includes('2026'));
+
+	assert.deepEqual(
+		normalizePreview({ to: 'a@example.com', subject: 'S', body: 'B', version: 'v3', draft_id: 'd9' }),
+		{ to: 'a@example.com', subject: 'S', body: 'B', version: 'v3', draft_id: 'd9' }
+	);
+	assert.deepEqual(normalizeWriteResult({ status: 'completed', action_id: 'a1', draft_id: 'd1', version: 'v1' }), {
+		status: 'completed',
+		action_id: 'a1',
+		draft_id: 'd1',
+		version: 'v1'
+	});
+	assert.deepEqual(normalizeWriteResult({}), { status: null, action_id: null, draft_id: null, version: null });
+});
+
+test('recipient validation, reply helpers, and hrefs', () => {
+	assert.equal(isSingleEmailAddress('alice@example.com'), true);
+	assert.equal(isSingleEmailAddress('alice@example.com, bob@example.com'), false);
+	assert.equal(isSingleEmailAddress('Alice <alice@example.com>'), false);
+	assert.equal(isSingleEmailAddress(''), false);
+	assert.equal(isSingleEmailAddress('not-an-email'), false);
+
+	assert.equal(validateDraftInput({ to: 'a@example.com', subject: 'Hi', body: 'Body' }), null);
+	assert.match(validateDraftInput({ to: 'a@b@c', subject: 'Hi', body: 'Body' }) ?? '', /exactly one/);
+	assert.match(validateDraftInput({ to: 'a@example.com', subject: ' ', body: 'Body' }) ?? '', /Subject/);
+	assert.match(validateDraftInput({ to: 'a@example.com', subject: 'Hi', body: ' ' }) ?? '', /body/);
+
+	assert.equal(extractEmailAddress('Alice <alice@example.com>'), 'alice@example.com');
+	assert.equal(extractEmailAddress('Bob'), '');
+	assert.equal(replySubject('Hello'), 'Re: Hello');
+	assert.equal(replySubject('Re: Hello'), 'Re: Hello');
+
+	const base = parseMailParams(params('account=work&folder=Archive&limit=10'));
+	assert.equal(nextPageHref(base, 41), '/mail?account=work&folder=Archive&limit=10&before_uid=41');
+	assert.equal(nextPageHref(base, null), null);
+	assert.equal(firstPageHref({ ...base, before_uid: 41 }), '/mail?account=work&folder=Archive&limit=10');
+	assert.equal(mailHref({ account: 'work' }), '/mail?account=work');
+
+	const list = normalizeList({
+		messages: [
+			{ memory_id: 'e1', uid: 1, subject: 'Hello', sender: 'Alice <alice@example.com>', date: null, flags: [] },
+			{ memory_id: null, uid: 2, subject: 'Live', sender: 'Bob <bob@example.com>', date: null, flags: [] }
+		],
+		next_before_uid: null
+	});
+	const reply = replyHrefForMessage(list.messages[0], base);
+	assert.ok(reply?.includes('reply_to_id=e1'));
+	assert.ok(reply?.includes('to=alice%40example.com'));
+	assert.ok(reply?.includes('subject=Re%3A+Hello'));
+	assert.equal(replyHrefForMessage(list.messages[1], base), null);
+});
+
+test('request IDs are unique strings', () => {
+	const a = newMailRequestId('mail-send');
+	const b = newMailRequestId('mail-send');
+	assert.ok(a.startsWith('mail-send-'));
+	assert.notEqual(a, b);
+});

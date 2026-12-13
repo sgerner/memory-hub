@@ -164,6 +164,10 @@ curl -fsSL https://raw.githubusercontent.com/sgerner/memory-hub/main/scripts/ins
 
 That command clones the repo, stages the plugin bundles in a local data directory, and registers whichever CLIs it finds on the machine.
 
+## Mailbox actions
+
+Use the optional [mail service and dashboard](docs/mail.md) to list live messages, create drafts, archive, flag, move and undo changes. Sending requires explicit dashboard confirmation. Mail access is disabled by default.
+
 ## Reading a source
 
 Use the category and ID from recall. Agents can call `memory_read`, `memory_thread` and `memory_open` or use the CLI.

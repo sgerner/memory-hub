@@ -972,6 +972,32 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Personal Memory Hub Gateway", version="0.1.0", lifespan=lifespan)
 
 
+@app.post("/v1/mail/{action}")
+async def mail_action(action: str, request: Request):
+    """Forward only scoped mail credentials. No general gateway or backend authority."""
+    origin = os.getenv("MAIL_ACTIONS_URL", "").rstrip("/")
+    if not origin or "emails" not in DEFAULT_CATEGORIES:
+        raise HTTPException(404, "Mail actions disabled")
+    if action not in {"accounts", "list", "history", "preview", "draft", "archive", "move", "flag", "undo", "send"}:
+        raise HTTPException(404, "Unknown mail action")
+    token = bearer_value(request.headers.get("Authorization"))
+    if not token or token in (GATEWAY_TOKEN, ADMIN_TOKEN, BACKEND_TOKEN):
+        raise HTTPException(401, "A separate mail credential is required")
+    body = bytearray()
+    async for part in request.stream():
+        if len(body) + len(part) > 256 * 1024:
+            raise HTTPException(413, "Mail request too large")
+        body.extend(part)
+    try:
+        async with httpx.AsyncClient(timeout=65, trust_env=False) as client:
+            result = await client.post(f"{origin}/{action}", content=bytes(body),
+                                       headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    except httpx.HTTPError:
+        raise HTTPException(503, "Mail service unavailable. Check history before retrying.") from None
+    return Response(result.content, status_code=result.status_code, media_type="application/json",
+                    headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
 @app.get("/v1/memories/{category}/{memory_id}/read", dependencies=[Depends(require_gateway_token)])
 async def read_source(category: str, memory_id: str, offset: int = 0, limit: int = 4000):
     return await memory_read(category, memory_id, offset, limit)

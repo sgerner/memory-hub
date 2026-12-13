@@ -1504,3 +1504,25 @@ def test_mail_identity_reserved_for_ingestion(monkeypatch, field):
     assert error.value.status_code == 403
     module.protect_mail_identity("agent", {field: "allowed"})
     module.protect_mail_identity("emails", {"label": "allowed"})
+
+
+def test_mail_proxy_is_opt_in_and_rejects_memory_tokens(monkeypatch):
+    module = app(monkeypatch)
+    monkeypatch.delenv("MAIL_ACTIONS_URL", raising=False)
+    with TestClient(module.app) as client:
+        assert client.post("/v1/mail/list", json={}).status_code == 404
+        monkeypatch.setenv("MAIL_ACTIONS_URL", "http://private")
+        for token in ("gateway-test", "backend-test", "admin-test", ""):
+            assert client.post("/v1/mail/list", json={}, headers={"Authorization": "Bearer " + token}).status_code == 401
+        headers = {"Authorization": "Bearer scoped"}
+        assert client.post("/v1/mail/delete", headers=headers).status_code == 404
+        assert client.post("/v1/mail/draft", headers=headers, content=b"x" * 262145).status_code == 413
+
+        async def post(self, url, *, content, headers):
+            assert url == "http://private/list"
+            assert headers["Authorization"] == "Bearer scoped"
+            return httpx.Response(403, json={"detail": "Access denied"})
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", post)
+        result = client.post("/v1/mail/list", json={}, headers=headers)
+        assert result.status_code == 403 and result.headers["cache-control"] == "private, no-store"

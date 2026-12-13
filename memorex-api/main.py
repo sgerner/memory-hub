@@ -13,7 +13,7 @@ from email.utils import parsedate_to_datetime
 from typing import Optional, List, Dict, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from fastapi import FastAPI, Header, HTTPException, Depends
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
@@ -201,6 +201,12 @@ def ensure_vector_indexes():
                             logger.info("Email message_id lookup index ready: %s", email_msg_index_name)
 
                     operational_indexes: list[tuple[str, str]] = []
+                    if category == "emails" and {"account", "message_id"}.issubset(existing_cols):
+                        operational_indexes.append((
+                            f"{table_name}_mail_lookup_idx",
+                            f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} "
+                            "(account, lower(btrim(coalesce(message_id, ''), ' <>')))",
+                        ))
                     if "embedding_status" in existing_cols:
                         operational_indexes.append(
                             (
@@ -629,6 +635,97 @@ class EmailDelete(BaseModel):
     receiver: Optional[str] = None
     date: Optional[str] = None
     reason: Optional[str] = None
+
+
+def _mail_text_before(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        raise ValueError("Value must be text")
+    return str(value).strip()
+
+
+def _mail_required_text(value: Any) -> str:
+    text = _mail_text_before(value)
+    if not text:
+        raise ValueError("Value must not be empty")
+    return text
+
+
+def _mail_uid_before(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError("UID must be an integer")
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError("UID must be an integer")
+        value = int(value)
+    if isinstance(value, str):
+        value = value.strip()
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("UID must be an integer") from exc
+
+
+class MailLookupMessage(BaseModel):
+    message_id: str
+    folder: str = ""
+    uid: int = 0
+    uidvalidity: str = ""
+
+    @field_validator("message_id", "folder", "uidvalidity", mode="before")
+    @classmethod
+    def _text_fields(cls, value: Any) -> str:
+        return _mail_text_before(value)
+
+    @field_validator("uid", mode="before")
+    @classmethod
+    def _uid_field(cls, value: Any) -> int:
+        if value is None or value == "":
+            return 0
+        return _mail_uid_before(value)
+
+
+class MailLookupRequest(BaseModel):
+    account: str
+    messages: List[MailLookupMessage] = Field(default_factory=list, max_length=50)
+
+    @field_validator("account", mode="before")
+    @classmethod
+    def _account_field(cls, value: Any) -> str:
+        return _mail_required_text(value)
+
+
+class MailRelocateRequest(BaseModel):
+    previous: Optional[MailLookupMessage] = None
+    account: str
+    memory_id: str
+    message_id: str
+    folder: str
+    uid: int
+    uidvalidity: str
+
+    @field_validator("account", "message_id", "folder", "uidvalidity", mode="before")
+    @classmethod
+    def _required_text_fields(cls, value: Any) -> str:
+        return _mail_required_text(value)
+
+    @field_validator("memory_id", mode="before")
+    @classmethod
+    def _memory_id_field(cls, value: Any) -> str:
+        text = _mail_required_text(value)
+        if text.lower().startswith("emails:"):
+            text = text[len("emails:"):].strip()
+        if not text:
+            raise ValueError("Value must not be empty")
+        return text
+
+    @field_validator("uid", mode="before")
+    @classmethod
+    def _uid_field(cls, value: Any) -> int:
+        return _mail_uid_before(value)
+
+
 
 def table_for(category: str) -> str:
     if not SAFE_CATEGORY.fullmatch(category) or category not in ALLOWED_CATEGORIES:
@@ -2375,6 +2472,108 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
         logger.error(f"Error in /delete-email: {e}")
         logger.error(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
+
+def _mail_message_key(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).replace("\x00", "").strip()
+    return text.strip("<> \t\r\n\f\v").lower()
+
+
+def _mail_columns(cur, table_name: str) -> set[str]:
+    cur.execute("SELECT to_regclass(%s) AS to_regclass", (table_name,))
+    if not cur.fetchone()["to_regclass"]:
+        return set()
+    return existing_columns(cur, table_name)
+
+
+_MAIL_MESSAGE_KEY_SQL = "lower(btrim(coalesce(t.message_id, ''), ' <>'))"
+
+
+@app.post("/mail/lookup")
+def mail_lookup(data: MailLookupRequest, token: str = Depends(verify_token)):
+    keys = [_mail_message_key(message.message_id) for message in (data.messages or [])]
+    ids: List[Optional[str]] = [None] * len(keys)
+    unique_keys = list(dict.fromkeys(key for key in keys if key))
+    if not unique_keys:
+        return {"ids": ids}
+    try:
+        table_name = table_for("emails")
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                columns = _mail_columns(cur, table_name)
+                if not {"account", "message_id"}.issubset(columns):
+                    return {"ids": ids}
+                active_clause = active_lifecycle_clause(columns, False)
+                active_sql = f" AND {active_clause}" if active_clause else ""
+                cur.execute(
+                    f"SELECT t.id, t.message_id, {_MAIL_MESSAGE_KEY_SQL} AS msg_key "
+                    f"FROM {table_name} t "
+                    f"WHERE t.account = %s AND {_MAIL_MESSAGE_KEY_SQL} = ANY(%s){active_sql}",
+                    (data.account, unique_keys),
+                )
+                rows = cur.fetchall() or []
+
+        by_key: dict[str, set[str]] = {}
+        for row in rows:
+            if not hasattr(row, "get"):
+                continue
+            row_id = row.get("id")
+            if row_id is None:
+                continue
+            key = row.get("msg_key") or _mail_message_key(row.get("message_id"))
+            if key:
+                by_key.setdefault(str(key).strip().lower(), set()).add(str(row_id))
+        for index, key in enumerate(keys):
+            matches = by_key.get(key) if key else None
+            if matches and len(matches) == 1:
+                ids[index] = next(iter(matches))
+        return {"ids": ids}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error in /mail/lookup: {e}")
+        logger.error(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/mail/relocate")
+def mail_relocate(data: MailRelocateRequest, token: str = Depends(verify_token)):
+    memory_id = parse_memory_id(data.memory_id)
+    table = table_for("emails")
+    msg_key = _mail_message_key(data.message_id)
+    destination = (data.folder, str(data.uid), data.uidvalidity)
+    with get_db_connection() as conn, conn.cursor() as cur:
+        columns = _mail_columns(cur, table)
+        if not {"account", "message_id", "folder", "uid", "uidvalidity"}.issubset(columns):
+            raise HTTPException(404, "Memory not found")
+        active = active_lifecycle_clause(columns, False) or "TRUE"
+        cur.execute(
+            f"SELECT t.account, t.message_id, t.folder, t.uid, t.uidvalidity FROM {table} t "
+            f"WHERE t.id = %s AND t.account = %s AND {active} FOR UPDATE",
+            (memory_id, data.account),
+        )
+        row = cur.fetchone()
+        if not row or not msg_key or _mail_message_key(row["message_id"]) != msg_key:
+            raise HTTPException(404, "Memory not found")
+        if data.previous:
+            # A delayed retry may acknowledge its own update, never overwrite a later move.
+            previous = (data.previous.folder, str(data.previous.uid), data.previous.uidvalidity)
+            if (row["folder"], str(row["uid"]), row["uidvalidity"]) not in (previous, destination):
+                raise HTTPException(409, "Mailbox location changed")
+        cur.execute(
+            f"SELECT t.id FROM {table} t WHERE t.account = %s AND t.id <> %s AND {active} "
+            f"AND ({_MAIL_MESSAGE_KEY_SQL} = %s OR "
+            "(t.folder = %s AND t.uid = %s AND t.uidvalidity = %s)) LIMIT 1",
+            (data.account, memory_id, msg_key, *destination),
+        )
+        if cur.fetchall():
+            raise HTTPException(409, "Conflicting email identity")
+        cur.execute(f"UPDATE {table} SET folder = %s, uid = %s, uidvalidity = %s WHERE id = %s",
+                    [*destination, memory_id])
+    invalidate_search_cache()
+    return {"status": "relocated", "memory_id": str(memory_id)}
+
 
 @app.get("/")
 async def root():

@@ -1,0 +1,29 @@
+# Opt-in mailbox actions. No published service port or access to the dashboard volume.
+services:
+  memory-agent-gateway:
+    environment:
+      MAIL_ACTIONS_URL: http://mail-actions:3121
+  memory-dashboard:
+    environment:
+      MEMORY_MAIL_ADMIN_TOKEN: ${MEMORY_MAIL_ADMIN_TOKEN:?Set a distinct dashboard-only mail token}
+  mail-actions:
+    build: ./email-worker
+    command: ["python", "mail_actions.py"]
+    restart: unless-stopped
+    environment:
+      AGENTMEMORY_URL: ${AGENTMEMORY_URL:-http://agentmemory:3111}
+      AGENTMEMORY_TOKEN: ${AGENTMEMORY_TOKEN:?Set AGENTMEMORY_TOKEN}
+      MEMORY_MAIL_ADMIN_TOKEN: ${MEMORY_MAIL_ADMIN_TOKEN:?Set a distinct dashboard-only mail token}
+      EMAIL_ALLOWED_INTERNAL_HOSTS: ${EMAIL_ALLOWED_INTERNAL_HOSTS:-}
+    volumes:
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR}/email-worker:/app/config:ro
+      - type: bind
+        source: ${MEMORY_MAIL_CONFIG:?Set MEMORY_MAIL_CONFIG to a private JSON file}
+        target: /etc/mail-actions.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - mail-journal:/journal
+    networks: [memory-internal]
+volumes:
+  mail-journal:
