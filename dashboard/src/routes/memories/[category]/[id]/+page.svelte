@@ -2,17 +2,25 @@
 	import Markdown from '$lib/Markdown.svelte';
 	import { parseMarkdown } from '$lib/markdown';
 	import { formatProvenance } from '$lib/provenance';
+	import { prefersReducedMotion } from 'svelte/motion';
+	import { fade, fly } from 'svelte/transition';
 
 	let { data } = $props();
 
 	const blocks = $derived(parseMarkdown(data.memory.document));
 	const provenance = $derived(formatProvenance(data.memory));
 	const lifecycle = $derived(String(data.memory.metadata.lifecycle_status ?? 'active'));
-	const statusClass = $derived(
-		lifecycle === 'active' ? 'active' : lifecycle === 'forgotten' ? 'forgotten' : 'archived'
+	const badgeClass = $derived(
+		lifecycle === 'active'
+			? 'badge preset-tonal-success'
+			: lifecycle === 'forgotten'
+				? 'badge preset-tonal-error'
+				: 'badge preset-tonal-warning'
 	);
 	const backHref = $derived(`/?category=${encodeURIComponent(data.memory.category)}#records`);
 	const threadOffsetParam = (offset: number) => `?thread_offset=${offset}`;
+
+	const reduceMotion = prefersReducedMotion.current;
 
 	let copyStatus = $state('');
 	let copying = $state(false);
@@ -30,8 +38,7 @@
 				const field = document.createElement('textarea');
 				field.value = url;
 				field.setAttribute('readonly', '');
-				field.style.position = 'absolute';
-				field.style.left = '-9999px';
+				field.className = 'fixed left-0 top-0 pointer-events-none opacity-0';
 				document.body.appendChild(field);
 				field.select();
 				try {
@@ -58,208 +65,162 @@
 	<meta name="description" content={provenance || `Source document from ${data.memory.category}`} />
 </svelte:head>
 
-<main id="main-content" tabindex="-1" class="shell pb-24 pt-8 md:pt-12 scroll-mt-24 outline-none">
-	<nav aria-label="Breadcrumb" class="reader-crumb font-mono">
-		<a class="reader-back" href={backHref}><span aria-hidden="true">←</span> Back to {data.memory.category} records</a>
-		<span aria-hidden="true" class="reader-crumb-sep">/</span>
-		<span aria-current="page" class="text-surface-200">{data.memory.id}</span>
-	</nav>
+<main id="main-content" tabindex="-1" class="mx-auto w-full max-w-5xl min-w-0">
+	<div class="py-8 md:py-12">
+		<nav aria-label="Breadcrumb" class="mb-8 flex flex-wrap items-center gap-2 text-sm">
+			<a class="text-surface-400 transition-colors hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={backHref}><span aria-hidden="true">←</span> Back to {data.memory.category} records</a>
+			<span aria-hidden="true" class="text-surface-600">/</span>
+			<span aria-current="page" class="font-mono text-surface-300 wrap-anywhere">{data.memory.id}</span>
+		</nav>
 
-	<header class="reader-header">
-		<div class="min-w-0">
-			<p class="flex flex-wrap items-center gap-2 mb-3">
-				<span class="status-pill {statusClass}">{lifecycle}</span>
-				<span class="font-mono text-[0.65rem] text-surface-300 font-medium">{data.memory.category}</span>
-				{#if data.dateLabel}
-					<time class="font-mono text-[0.65rem] text-surface-400" datetime={data.dateTime ?? undefined}>{data.dateLabel}</time>
+		<header class="flex flex-col gap-6 border-b border-surface-800 pb-8 lg:flex-row lg:items-start lg:justify-between" transition:fade={{ duration: reduceMotion ? 0 : 220 }}>
+			<div class="min-w-0 flex-1">
+				<p class="mb-4 flex flex-wrap items-center gap-2">
+					<span class={badgeClass}>{lifecycle}</span>
+					<span class="badge preset-tonal-surface">{data.memory.category}</span>
+					{#if data.dateLabel}
+						<time class="text-sm text-surface-400" datetime={data.dateTime ?? undefined}>{data.dateLabel}</time>
+					{/if}
+				</p>
+				<h1 class="text-3xl font-semibold leading-tight tracking-tight text-surface-100 wrap-anywhere">{data.title}</h1>
+				{#if provenance}
+					<p class="mt-3 text-sm leading-relaxed text-surface-400 wrap-anywhere">{provenance}</p>
 				{/if}
-			</p>
-			<h1 class="reader-title">{data.title}</h1>
-			{#if provenance}
-				<p class="memory-provenance reader-provenance">{provenance}</p>
-			{/if}
-			<p class="font-mono text-[0.62rem] text-surface-500 break-all">#{data.memory.id}</p>
-		</div>
+				<p class="mt-2 font-mono text-sm text-surface-500 wrap-anywhere">#{data.memory.id}</p>
+			</div>
 
-		<div class="reader-actions">
-			<button type="button" class="ghost-btn reader-btn" onclick={copyLink} disabled={copying} aria-describedby="copy-status">
-				{copying ? 'copying…' : 'copy link'}
-			</button>
-			{#if data.originals && lifecycle === 'active'}
-				<a class="ghost-btn reader-btn" href={data.originalPath} download>Download original ↓</a>
-				{#if data.memory.category === 'documents' && /[.]pdf$/i.test(String(data.memory.metadata.file_path))}
-					<a class="ghost-btn reader-btn" href={data.originalPath + '?preview=pdf'} target="_blank" rel="noopener noreferrer">View PDF</a>
+			<div class="flex flex-wrap items-center gap-2 lg:shrink-0 lg:justify-end">
+				<button type="button" class="btn preset-filled-primary-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" onclick={copyLink} disabled={copying} aria-describedby="copy-status">
+					{copying ? 'copying…' : 'copy link'}
+				</button>
+				{#if data.originals && lifecycle === 'active'}
+					<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath} download>Download original ↓</a>
+					{#if data.memory.category === 'documents' && /[.]pdf$/i.test(String(data.memory.metadata.file_path))}
+						<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath + '?preview=pdf'} target="_blank" rel="noopener noreferrer">View PDF</a>
+					{/if}
 				{/if}
-			{/if}
-			<span id="copy-status" role="status" aria-live="polite" class="copy-status">
-				{#if copyStatus}{copyStatus}{/if}
-			</span>
-		</div>
-	</header>
+				<span id="copy-status" role="status" aria-live="polite" class="min-h-5 w-full text-sm text-primary-300 lg:text-right">
+					{#if copyStatus}{copyStatus}{/if}
+				</span>
+			</div>
+		</header>
 
-	<div class="reader-grid">
-		<div class="min-w-0">
-			<article class="reader-doc" aria-label={`Source document: ${data.title}`}>
-				{#if data.isEmail || data.memory.category === 'documents'}
-					<div style="white-space: pre-wrap; overflow-wrap: anywhere">{data.memory.document}</div>
-				{:else if blocks.length}
-					<Markdown {blocks} />
-				{:else}
-					<p class="font-mono text-sm text-subtle">This memory has no readable content.</p>
-				{/if}
-			</article>
+		<div class="grid gap-12 pt-10 lg:grid-cols-3">
+			<div class="min-w-0 lg:col-span-2">
+				<article aria-label={`Source document: ${data.title}`} transition:fade={{ duration: reduceMotion ? 0 : 260, delay: reduceMotion ? 0 : 60 }}>
+					{#if data.isEmail || data.memory.category === 'documents'}
+						<div class="whitespace-pre-wrap text-base leading-7 text-surface-100 wrap-anywhere">{data.memory.document}</div>
+					{:else if blocks.length}
+						<Markdown {blocks} />
+					{:else}
+						<p class="text-sm text-surface-400">This memory has no readable content.</p>
+					{/if}
+				</article>
 
-			{#if data.isEmail}
-				<section class="reader-section" aria-labelledby="thread-heading">
-					<div class="flex flex-wrap items-baseline justify-between gap-2 mb-4">
-						<h2 id="thread-heading" class="section-label">Email thread</h2>
-						{#if data.thread}
-							<p class="font-mono text-[0.62rem] text-surface-400" aria-live="polite">
-								{#if data.thread.messages.length}
-									Showing {data.thread.rangeStart}–{data.thread.rangeEnd} of {data.thread.total}
-								{:else}
-									No thread messages
-								{/if}
-							</p>
-						{/if}
-					</div>
+				{#if data.isEmail}
+					<section class="mt-12 border-t border-surface-800 pt-8" aria-labelledby="thread-heading">
+						<div class="mb-5 flex flex-wrap items-baseline justify-between gap-2">
+							<h2 id="thread-heading" class="text-base font-semibold text-surface-100">Email thread</h2>
+							{#if data.thread}
+								<p class="text-sm text-surface-400" aria-live="polite">
+									{#if data.thread.messages.length}
+										Showing {data.thread.rangeStart}–{data.thread.rangeEnd} of {data.thread.total}
+									{:else}
+										No thread messages
+									{/if}
+								</p>
+							{/if}
+						</div>
 
-					{#if data.threadUnavailable}
-						<p class="reader-note" role="note">Thread preview is unavailable right now. The email above is unaffected.</p>
-					{:else if data.thread}
-						{#if data.thread.partial}
-							<p class="reader-note" role="note">This thread preview is partial — some messages may be missing.</p>
-						{/if}
-						{#if data.thread.messages.length === 0}
-							<p class="font-mono text-sm text-subtle py-4">No other messages were returned for this thread.</p>
-						{:else}
-							<ol class="thread-list">
-								{#each data.thread.messages as message (message.id || message.snippet)}
-									<li class="thread-item">
-										<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1 mb-1">
+						{#if data.threadUnavailable}
+							<p class="mb-4 border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">Thread preview is unavailable right now. The email above is unaffected.</p>
+						{:else if data.thread}
+							{#if data.thread.partial}
+								<p class="mb-4 border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">This thread preview is partial — some messages may be missing.</p>
+							{/if}
+							{#if data.thread.messages.length === 0}
+								<p class="py-2 text-sm text-surface-400">No other messages were returned for this thread.</p>
+							{:else}
+								<ol class="divide-y divide-surface-800">
+									{#each data.thread.messages as message, i (message.id || message.snippet)}
+										<li class="py-5 first:pt-0 last:pb-0" transition:fly={{ y: reduceMotion ? 0 : 8, duration: reduceMotion ? 0 : 200, delay: reduceMotion ? 0 : Math.min(i * 40, 160) }}>
+											<div class="mb-1 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+												{#if message.href && !message.isCurrent}
+													<a class="text-base font-semibold text-surface-100 wrap-anywhere transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={message.href}>{message.subject ?? 'Message'}</a>
+												{:else}
+													<span class="text-base font-semibold text-surface-100 wrap-anywhere">{message.subject ?? 'Message'}{#if message.isCurrent}<span class="sr-only">(current message)</span>{/if}</span>
+												{/if}
+												{#if message.isCurrent}<span class="badge preset-tonal-primary">this email</span>{/if}
+												{#if message.dateLabel}<span class="text-sm text-surface-400">{message.dateLabel}</span>{/if}
+											</div>
+											{#if message.sender}<p class="mb-1 text-sm text-surface-400 wrap-anywhere">from: {message.sender}</p>{/if}
+											<p class="line-clamp-4 text-sm leading-relaxed text-surface-300">{message.snippet || 'No preview text.'}</p>
 											{#if message.href && !message.isCurrent}
-												<a class="thread-subject" href={message.href}>{message.subject ?? 'Message'}</a>
-											{:else}
-												<span class="thread-subject">{message.subject ?? 'Message'}{#if message.isCurrent}<span class="sr-only">(current message)</span>{/if}</span>
+												<a class="mt-3 inline-flex items-center gap-1 text-sm font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={message.href}>read message <span aria-hidden="true">→</span></a>
 											{/if}
-											{#if message.isCurrent}<span class="status-pill active">this email</span>{/if}
-											{#if message.dateLabel}<span class="font-mono text-[0.6rem] text-surface-500">{message.dateLabel}</span>{/if}
-										</div>
-										{#if message.sender}<p class="font-mono text-[0.65rem] text-surface-400 mb-1">from: {message.sender}</p>{/if}
-										<p class="thread-snippet">{message.snippet || 'No preview text.'}</p>
-										{#if message.href && !message.isCurrent}
-											<a class="thread-read" href={message.href}>read message <span aria-hidden="true">→</span></a>
-										{/if}
+										</li>
+									{/each}
+								</ol>
+							{/if}
+
+							{#if data.thread.hasPrev || data.thread.hasNext}
+								<nav class="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-surface-800 pt-5" aria-label="Thread pages">
+									{#if data.thread.hasPrev}
+										<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={threadOffsetParam(data.thread.prevOffset)} rel="prev">← newer messages</a>
+									{:else}
+										<span class="btn preset-tonal-surface pointer-events-none opacity-50" aria-disabled="true">← newer messages</span>
+									{/if}
+									<span class="text-sm text-surface-400">
+										{data.thread.messages.length ? `Showing ${data.thread.rangeStart}–${data.thread.rangeEnd} of ${data.thread.total}` : 'No messages'}
+									</span>
+									{#if data.thread.hasNext}
+										<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={threadOffsetParam(data.thread.nextOffset)} rel="next">older messages →</a>
+									{:else}
+										<span class="btn preset-tonal-surface pointer-events-none opacity-50" aria-disabled="true">older messages →</span>
+									{/if}
+								</nav>
+							{/if}
+						{/if}
+					</section>
+				{/if}
+			</div>
+
+			<aside class="min-w-0" aria-labelledby="provenance-heading">
+				<section>
+					<h2 id="provenance-heading" class="mb-4 text-base font-semibold text-surface-100">Source provenance</h2>
+					<dl class="divide-y divide-surface-800 border-t border-surface-800">
+						{#each data.provenanceDetails as detail (detail.label)}
+							<div class="py-3">
+								<dt class="text-sm text-surface-500">{detail.label}</dt>
+								<dd class="mt-1 text-sm leading-relaxed text-surface-100 wrap-anywhere">{detail.value}</dd>
+							</div>
+						{/each}
+					</dl>
+				</section>
+
+				{#if data.isEmail && data.originals && lifecycle === 'active'}
+					<section class="mt-10 border-t border-surface-800 pt-8" aria-labelledby="attachments-heading">
+						<h2 id="attachments-heading" class="mb-4 text-base font-semibold text-surface-100">Attachments</h2>
+						{#if data.attachmentsUnavailable}
+							<p class="border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">Attachments are unavailable right now.</p>
+						{:else if data.attachments.length === 0}
+							<p class="text-sm text-surface-400">No attachments.</p>
+						{:else}
+							<ul class="divide-y divide-surface-800 border-t border-surface-800">
+								{#each data.attachments as attachment (attachment.index)}
+									<li>
+										<a class="flex items-baseline gap-3 py-3 text-sm text-surface-100 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={attachment.href} download>
+											<span class="min-w-0 flex-1 wrap-anywhere">{attachment.name}</span>
+											{#if attachment.sizeLabel}<span class="whitespace-nowrap text-surface-400">{attachment.sizeLabel}</span>{/if}
+											<span aria-hidden="true" class="text-surface-400">↓</span>
+										</a>
 									</li>
 								{/each}
-							</ol>
+							</ul>
 						{/if}
-
-						{#if data.thread.hasPrev || data.thread.hasNext}
-							<nav class="thread-nav" aria-label="Thread pages">
-								{#if data.thread.hasPrev}
-									<a class="ghost-btn reader-btn" href={threadOffsetParam(data.thread.prevOffset)} rel="prev">← newer messages</a>
-								{:else}
-									<span class="ghost-btn reader-btn is-disabled" aria-disabled="true">← newer messages</span>
-								{/if}
-								<span class="font-mono text-[0.62rem] text-surface-400">
-									{data.thread.messages.length ? `Showing ${data.thread.rangeStart}–${data.thread.rangeEnd} of ${data.thread.total}` : 'No messages'}
-								</span>
-								{#if data.thread.hasNext}
-									<a class="ghost-btn reader-btn" href={threadOffsetParam(data.thread.nextOffset)} rel="next">older messages →</a>
-								{:else}
-									<span class="ghost-btn reader-btn is-disabled" aria-disabled="true">older messages →</span>
-								{/if}
-							</nav>
-						{/if}
-					{/if}
-				</section>
-			{/if}
+					</section>
+				{/if}
+			</aside>
 		</div>
-
-		<aside class="reader-aside" aria-labelledby="provenance-heading">
-			<section class="reader-panel">
-				<h2 id="provenance-heading" class="section-label mb-4">Source provenance</h2>
-				<dl class="provenance-list">
-					{#each data.provenanceDetails as detail (detail.label)}
-						<div class="provenance-row">
-							<dt>{detail.label}</dt>
-							<dd>{detail.value}</dd>
-						</div>
-					{/each}
-				</dl>
-
-			</section>
-
-			{#if data.isEmail && data.originals && lifecycle === 'active'}
-				<section class="reader-panel" aria-labelledby="attachments-heading">
-					<h2 id="attachments-heading" class="section-label mb-4">Attachments</h2>
-					{#if data.attachmentsUnavailable}
-						<p class="reader-note" role="note">Attachments are unavailable right now.</p>
-					{:else if data.attachments.length === 0}
-						<p class="font-mono text-sm text-subtle">No attachments.</p>
-					{:else}
-						<ul class="attachment-list">
-							{#each data.attachments as attachment (attachment.index)}
-								<li>
-									<a class="attachment-link" href={attachment.href} download>
-										<span class="attachment-name">{attachment.name}</span>
-										{#if attachment.sizeLabel}<span class="attachment-size">{attachment.sizeLabel}</span>{/if}
-										<span aria-hidden="true">↓</span>
-									</a>
-								</li>
-							{/each}
-						</ul>
-					{/if}
-				</section>
-			{/if}
-		</aside>
 	</div>
 </main>
-
-<style>
-	.reader-crumb { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; font-size: 0.68rem; margin-bottom: 1.5rem; overflow-wrap: anywhere; }
-	.reader-back { color: var(--color-surface-400); text-decoration: none; }
-	.reader-back:hover { color: var(--color-surface-100); }
-	.reader-back:focus-visible, .reader-inline-link:focus-visible, .thread-subject:focus-visible, .thread-read:focus-visible, .attachment-link:focus-visible {
-		outline: 2px solid var(--color-primary-300); outline-offset: 2px;
-	}
-	.reader-crumb-sep { color: var(--color-surface-500); }
-	.reader-header { display: flex; flex-direction: column; gap: 1rem; padding-bottom: 1.5rem; border-bottom: 1px solid var(--border); margin-bottom: 1.75rem; }
-	.reader-title { font-size: clamp(1.5rem, 3.5vw, 2.25rem); font-weight: 700; line-height: 1.2; overflow-wrap: anywhere; margin-bottom: 0.6rem; }
-	.reader-provenance { white-space: normal; overflow: visible; text-overflow: clip; margin-bottom: 0.25rem; }
-	.reader-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
-	.reader-btn { display: inline-flex; align-items: center; text-decoration: none; min-height: 2rem; }
-	.reader-btn.is-disabled { opacity: 0.45; cursor: not-allowed; pointer-events: none; }
-	.copy-status { font-family: var(--font-mono); font-size: 0.65rem; color: var(--color-primary-300); min-height: 1em; }
-	.reader-grid { display: grid; gap: 2rem; align-items: start; }
-	@media (min-width: 64rem) {
-		.reader-header { flex-direction: row; align-items: flex-start; justify-content: space-between; }
-		.reader-actions { justify-content: flex-end; flex-shrink: 0; }
-		.reader-grid { grid-template-columns: minmax(0, 1fr) 19rem; }
-	}
-	.reader-doc { border: 1px solid var(--border); background: rgba(255,255,255,0.02); padding: clamp(1.25rem, 3vw, 2.25rem); font-size: 1rem; color: var(--color-surface-100); }
-	.reader-section { margin-top: 2.5rem; border-top: 1px solid var(--border-dim); padding-top: 1.5rem; }
-	.reader-note { font-family: var(--font-mono); font-size: 0.72rem; line-height: 1.5; color: var(--color-warning-300); border: 1px solid color-mix(in srgb, var(--color-warning-400) 30%, transparent); background: color-mix(in srgb, var(--color-warning-900) 25%, transparent); padding: 0.6rem 0.8rem; margin-bottom: 1rem; }
-	.thread-list { list-style: none; margin: 0; padding: 0; }
-	.thread-item { border-top: 1px solid var(--border-dim); padding: 1rem 0; }
-	.thread-item:first-child { border-top: 0; padding-top: 0.25rem; }
-	.thread-subject { font-weight: 600; color: var(--color-surface-50); text-decoration: none; overflow-wrap: anywhere; }
-	.thread-subject:hover { text-decoration: underline; text-underline-offset: 3px; }
-	.thread-snippet { font-family: var(--font-mono); font-size: 0.82rem; line-height: 1.65; color: var(--color-surface-200); display: -webkit-box; -webkit-line-clamp: 4; line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
-	.thread-read { display: inline-block; margin-top: 0.4rem; font-family: var(--font-mono); font-size: 0.65rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--color-primary-300); text-decoration: none; }
-	.thread-read:hover { text-decoration: underline; text-underline-offset: 3px; }
-	.thread-nav { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; border-top: 1px solid var(--border-dim); padding-top: 1rem; margin-top: 0.5rem; }
-	.reader-aside { display: grid; gap: 1rem; min-width: 0; }
-	.reader-panel { border: 1px solid var(--border); background: rgba(255,255,255,0.02); padding: 1.25rem; }
-	.provenance-list { margin: 0; display: grid; gap: 0.85rem; }
-	.provenance-row dt { font-family: var(--font-mono); font-size: 0.6rem; font-weight: 700; letter-spacing: 0.16em; text-transform: uppercase; color: var(--color-surface-400); margin-bottom: 0.15rem; }
-	.provenance-row dd { margin: 0; font-size: 0.85rem; line-height: 1.5; color: var(--color-surface-100); overflow-wrap: anywhere; }
-	.reader-panel-note { font-size: 0.8rem; line-height: 1.6; color: var(--color-surface-400); margin-top: 1rem; }
-	.reader-inline-link { color: var(--color-primary-300); text-decoration: underline; text-underline-offset: 3px; }
-	.attachment-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.5rem; }
-	.attachment-link { display: flex; align-items: baseline; gap: 0.6rem; font-family: var(--font-mono); font-size: 0.72rem; color: var(--color-surface-100); text-decoration: none; border: 1px solid var(--border); padding: 0.65rem 0.8rem; }
-	.attachment-link:hover { border-color: rgba(255,255,255,0.2); background: rgba(255,255,255,0.04); }
-	.attachment-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-	.attachment-size { color: var(--color-surface-400); white-space: nowrap; }
-</style>
