@@ -227,7 +227,7 @@ class StarvationBackend:
         if path == "/search-multi" and self.fail_multi:
             from fastapi import HTTPException
 
-            raise HTTPException(status_code=502, detail="Simulated multi-search failure")
+            raise HTTPException(status_code=404, detail="Legacy backend")
 
         include_inactive = payload.get("include_inactive", True)
         rows = self.rows
@@ -480,3 +480,32 @@ def test_mcp_recall_and_list_avoid_starvation(monkeypatch):
         ).json()
         list_inactive_ids = [m["id"] for m in list_inactive["result"]["structuredContent"]["memories"]]
         assert list_inactive_ids == ["inactive-1", "inactive-2"]
+
+
+def test_rank_partial_and_outage(monkeypatch):
+    from fastapi import HTTPException
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    rows = [{"id": str(i), "category": "agent", "score": i, "cross_encoder_score": -i} for i in (1, 2)]
+    result = {"results": rows}
+
+    class Backend(FakeBackend):
+        async def post(self, path, payload):
+            if result:
+                return result
+            raise HTTPException(502, "failed")
+
+    module.service.backend = Backend()
+    with TestClient(module.app) as client:
+        def recall(categories):
+            return client.post("/v1/recall", headers=headers, json={"query": "test", "categories": categories})
+        for categories in (["agent"], ["agent", "code"]):
+            assert recall(categories).json()["results"] == rows
+        result.update(failed_categories=["code"])
+        partial = recall(["agent", "code"]).json()
+        assert partial["partial"] and partial["searched_categories"] == ["agent"]
+        result.update(timed_out_categories=["agent"])
+        assert recall(["agent", "code"]).status_code == 503
+        result.clear()
+        for categories in (["agent"], ["agent", "code"]):
+            assert recall(categories).status_code == 503

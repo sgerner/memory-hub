@@ -221,7 +221,7 @@ class Backend:
     def _response(response: httpx.Response) -> dict[str, Any]:
         if response.is_error:
             raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
+                status_code=404 if response.status_code == 404 else status.HTTP_502_BAD_GATEWAY,
                 detail=f"Memory backend error ({response.status_code})",
             )
         return response.json()
@@ -257,82 +257,51 @@ class MemoryService:
         return {"category": item.category, **result["memory"]}
 
     async def recall(self, request: MemoryRecall) -> dict[str, Any]:
-        categories = request.categories or DEFAULT_CATEGORIES
-        candidate_limit = min(100, request.limit * 3)
+        categories = list(dict.fromkeys(request.categories or DEFAULT_CATEGORIES))
+        payload = request.model_dump(exclude={"categories"})
+        payload["metadata"] = request.metadata or None
+        payload["limit"] = min(100, request.limit * 3)
 
-        async def search_category(category: str) -> dict[str, Any]:
-            return await self.backend.post(
-                "/search",
-                {
-                    "query": request.query,
-                    "category": category,
-                    "limit": candidate_limit,
-                    "include_inactive": request.include_inactive,
-                    "metadata": request.metadata or None,
-                    "filters": request.filters,
-                    "recency_decay": request.recency_decay,
-                },
-            )
+        async def single(category: str) -> list[dict[str, Any]]:
+            result = await self.backend.post("/search", {**payload, "category": category})
+            return [{**row, "category": category} for row in result["results"]]
 
-        if len(categories) == 1:
-            combined: list[dict[str, Any]] = []
-            try:
-                result = await search_category(categories[0])
-                for memory in result.get("results", []):
-                    lifecycle = lifecycle_status_for(memory)
-                    if request.include_inactive or lifecycle == "active":
-                        combined.append({"category": categories[0], **memory})
-            except (HTTPException, httpx.HTTPError):
-                combined = []
-            combined.sort(
-                key=lambda row: (
-                    -float(row.get("score") or 0),
-                    float(row.get("distance") or 99),
-                    -float(row.get("lexical_rank") or 0),
-                )
-            )
-            return {"results": combined[: request.limit], "searched_categories": categories}
-
-        combined: list[dict[str, Any]] = []
+        failed = []
+        timed_out = []
         try:
-            result = await self.backend.post(
-                "/search-multi",
-                {
-                    "query": request.query,
-                    "categories": categories,
-                    "limit": candidate_limit,
-                    "include_inactive": request.include_inactive,
-                    "metadata": request.metadata or None,
-                    "filters": request.filters,
-                    "recency_decay": request.recency_decay,
-                },
-            )
-            for memory in result.get("results", []):
-                lifecycle = lifecycle_status_for(memory)
-                if request.include_inactive or lifecycle == "active":
-                    combined.append(memory)
-        except (HTTPException, httpx.HTTPError):
-            results = await asyncio.gather(
-                *(search_category(category) for category in categories),
-                return_exceptions=True,
-            )
-            for category, result in zip(categories, results):
-                if isinstance(result, Exception):
-                    logger.warning("Recall fallback search failed for category=%s query=%r: %s", category, request.query[:120], result)
-                    continue
-                for memory in result.get("results", []):
-                    lifecycle = lifecycle_status_for(memory)
-                    if request.include_inactive or lifecycle == "active":
-                        combined.append({"category": category, **memory})
+            if len(categories) == 1:
+                rows = await single(categories[0])
+            else:
+                result = await self.backend.post("/search-multi", {**payload, "categories": categories})
+                rows = result["results"]
+                failed = result.get("failed_categories", [])
+                timed_out = result.get("timed_out_categories", [])
+        except (HTTPException, httpx.HTTPError, KeyError, ValueError) as exc:
+            # Only a legacy backend without /search-multi needs fan-out.
+            if len(categories) == 1 or getattr(exc, "status_code", None) != 404:
+                raise HTTPException(503, "Memory search unavailable") from exc
+            batches = await asyncio.gather(*(single(c) for c in categories), return_exceptions=True)
+            rows = []
+            for category, batch in zip(categories, batches):
+                if isinstance(batch, BaseException):
+                    failed.append(category)
+                else:
+                    rows.extend(batch)
+            rows.sort(key=lambda row: (
+                row.get("cross_encoder_score") is not None,
+                row.get("cross_encoder_score") or 0,
+                row.get("score") or 0,
+            ), reverse=True)
 
-        combined.sort(
-            key=lambda row: (
-                -float(row.get("score") or 0),
-                float(row.get("distance") or 99),
-                -float(row.get("lexical_rank") or 0),
-            )
-        )
-        return {"results": combined[: request.limit], "searched_categories": categories}
+        searched = [c for c in categories if c not in failed and c not in timed_out]
+        if not searched:
+            raise HTTPException(503, "Memory search unavailable")
+        # The backend has already applied cross-encoder reranking.
+        hits = [row for row in rows if request.include_inactive or lifecycle_status_for(row) == "active"]
+        response = {"results": hits[:request.limit], "searched_categories": searched}
+        if failed or timed_out:
+            response.update(partial=True, failed_categories=failed, timed_out_categories=timed_out)
+        return response
 
     async def list_memories(
         self, category: str, limit: int, include_inactive: bool = False, offset: int = 0
@@ -636,6 +605,17 @@ app = FastAPI(title="Personal Memory Hub Gateway", version="0.1.0", lifespan=lif
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "healthy", "service": "memory-agent-gateway"}
+
+
+@app.get("/ready", dependencies=[Depends(require_gateway_token)])
+async def ready():
+    try:
+        result = await asyncio.wait_for(service.backend.get("/ready"), timeout=10)
+        if result.get("status") == "ready":
+            return result
+    except (TimeoutError, HTTPException, httpx.HTTPError, ValueError):
+        pass
+    raise HTTPException(503, "Memory search unavailable")
 
 
 @app.post("/v1/memories", dependencies=[Depends(require_gateway_token)])
