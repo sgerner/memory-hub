@@ -50,6 +50,7 @@
 
 <!-- Sticky header -->
 <header class="sticky top-0 z-50">
+	<a href="#main-content" class="skip-link">Skip to main content</a>
 	<!-- Nav bar -->
 	<div class="flex flex-col md:flex-row md:items-center justify-between gap-4 md:gap-6 px-6 py-3 border-b border-white/[0.06] bg-[#030508]/90 backdrop-blur-xl">
 		<div class="flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-8">
@@ -57,10 +58,11 @@
 				<div class="w-1.5 h-1.5 rounded-full bg-primary-400" style="box-shadow: 0 0 8px var(--color-primary-400)"></div>
 				<span class="font-mono text-[0.6rem] font-bold tracking-[0.4em] uppercase text-surface-300">Memory Hub</span>
 			</div>
-			<nav class="flex items-center gap-1 overflow-x-auto no-scrollbar">
+			<nav aria-label="Primary" class="flex items-center gap-1 overflow-x-auto no-scrollbar">
 				{#each nav as item}
 					<a
 						href={item.href}
+						aria-current={page.url.pathname === item.href ? 'page' : undefined}
 						class="font-mono text-[0.62rem] font-semibold tracking-[0.16em] uppercase px-3 py-1.5 transition-colors whitespace-nowrap {page.url.pathname === item.href ? 'text-primary-300 bg-primary-500/10' : 'text-surface-500 hover:text-surface-200'}"
 					>
 						{item.label}
