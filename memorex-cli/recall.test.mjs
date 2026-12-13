@@ -102,3 +102,12 @@ for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
     assert.equal(calls.length, 4);
   });
 }
+
+test("explicit recall project overrides the environment and rejects blank scope", async t => {
+  const { calls, env } = await fixture(t);
+  const recall = project => run(process.execPath, [cli, "recall", "query", "--project", project], { env });
+  await recall("owner/repo");
+  assert.equal(calls[0].project, "owner/repo");
+  await assert.rejects(recall(" "), /nonblank/);
+  assert.equal(calls.length, 1);
+});
