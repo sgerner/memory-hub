@@ -59,11 +59,12 @@ class WatchGitHubTests(unittest.TestCase):
         remember_resp = _make_response(200, {"success": True, "memory": {"id": 11}})
 
         with patch.object(watch_github, "github_api_get", side_effect=github_get_first), \
-             patch.object(watch_github.memory_session, "post", return_value=remember_resp) as post_mock:
+             patch.object(watch_github.memory_session, "post", return_value=remember_resp) as post_mock, \
+             patch.object(watch_github, "save_state"):
             count = watch_github.index_repo_content(self.repo, state, self.settings, "tok")
 
         self.assertEqual(count, 1)
-        self.assertEqual(state["file_101_a.py"], {"sha": "sha_a", "id": "11"})
+        self.assertEqual(state["file_101_a.py"], {"sha": "sha_a", "memory_id": "11"})
         self.assertNotIn("file_101_b.py", state)
         self.assertNotIn("repo_meta_101", state)
         self.assertEqual(post_mock.call_count, 1)
@@ -80,11 +81,12 @@ class WatchGitHubTests(unittest.TestCase):
 
         remember_resp_b = _make_response(200, {"success": True, "memory": {"id": 12}})
         with patch.object(watch_github, "github_api_get", side_effect=github_get_second), \
-             patch.object(watch_github.memory_session, "post", return_value=remember_resp_b) as post_mock:
+             patch.object(watch_github.memory_session, "post", return_value=remember_resp_b) as post_mock, \
+             patch.object(watch_github, "save_state"):
             count = watch_github.index_repo_content(self.repo, state, self.settings, "tok")
 
         self.assertEqual(count, 1)
-        self.assertEqual(state["file_101_b.py"], {"sha": "sha_b", "id": "12"})
+        self.assertEqual(state["file_101_b.py"], {"sha": "sha_b", "memory_id": "12"})
         self.assertEqual(state["repo_meta_101"], "2026-06-01T12:00:00Z")
         self.assertEqual(post_mock.call_count, 1)
 
@@ -102,11 +104,12 @@ class WatchGitHubTests(unittest.TestCase):
 
         remember_resp = _make_response(200, {"success": True, "memory": {"id": 21}})
         with patch.object(watch_github, "github_api_get", side_effect=github_get), \
-             patch.object(watch_github.memory_session, "post", return_value=remember_resp):
+             patch.object(watch_github.memory_session, "post", return_value=remember_resp), \
+             patch.object(watch_github, "save_state"):
             count = watch_github.index_repo_content(self.repo, state, self.settings, "tok")
 
         self.assertEqual(count, 1)
-        self.assertEqual(state["file_101_a.py"], {"sha": "sha_a", "id": "21"})
+        self.assertEqual(state["file_101_a.py"], {"sha": "sha_a", "memory_id": "21"})
         self.assertNotIn("repo_meta_101", state)
 
     def test_decode_or_push_failure_does_not_advance_checkpoint(self):
@@ -128,7 +131,8 @@ class WatchGitHubTests(unittest.TestCase):
 
         fail_resp = _make_response(500, text="server error")
         with patch.object(watch_github, "github_api_get", side_effect=github_get), \
-             patch.object(watch_github.memory_session, "post", return_value=fail_resp):
+             patch.object(watch_github.memory_session, "post", return_value=fail_resp), \
+             patch.object(watch_github, "save_state"):
             count = watch_github.index_repo_content(self.repo, state, self.settings, "tok")
 
         self.assertEqual(count, 0)
@@ -187,16 +191,17 @@ class WatchGitHubTests(unittest.TestCase):
             _make_response(200, {"success": True, "memory": {"id": 32}}),
         ]
         with patch.object(watch_github, "github_api_get", side_effect=github_get), \
-             patch.object(watch_github.memory_session, "post", side_effect=responses) as post_mock:
+             patch.object(watch_github.memory_session, "post", side_effect=responses) as post_mock, \
+             patch.object(watch_github, "save_state"):
             files_count = watch_github.index_repo_content(self.repo, state, self.settings, "tok")
             issues_count = watch_github.index_issues_and_prs(self.repo, state, self.settings, "tok")
 
         self.assertEqual(files_count, 1)
         self.assertEqual(issues_count, 1)
         self.assertEqual(state["file_101_unchanged.py"], "sha_same")
-        self.assertEqual(state["file_101_edited.py"], {"sha": "sha_new", "id": "31"})
+        self.assertEqual(state["file_101_edited.py"], {"sha": "sha_new", "memory_id": "31"})
         self.assertEqual(state["issue_500"], "2026-05-01T00:00:00Z")
-        self.assertEqual(state["issue_501"], {"updated_at": "2026-06-01T00:00:00Z", "id": "32"})
+        self.assertEqual(state["issue_501"], {"updated_at": "2026-06-01T00:00:00Z", "memory_id": "32"})
         # Legacy entries have no stored ID, so both post to /remember with stable UIDs.
         self.assertTrue(post_mock.call_args_list[0].args[0].endswith("/remember"))
         self.assertEqual(post_mock.call_args_list[0].kwargs["json"]["metadata"]["uid"], "file_101_edited.py")
@@ -237,14 +242,15 @@ class WatchGitHubTests(unittest.TestCase):
 
         update_resp = _make_response(200, {"success": True, "embedding_queued": True})
         with patch.object(watch_github, "github_api_get", side_effect=github_get), \
-             patch.object(watch_github.memory_session, "post", return_value=update_resp) as post_mock:
+             patch.object(watch_github.memory_session, "post", return_value=update_resp) as post_mock, \
+             patch.object(watch_github, "save_state"):
             files_count = watch_github.index_repo_content(self.repo, state, self.settings, "tok")
             issues_count = watch_github.index_issues_and_prs(self.repo, state, self.settings, "tok")
 
         self.assertEqual(files_count, 1)
         self.assertEqual(issues_count, 1)
-        self.assertEqual(state["file_101_app.py"], {"sha": "sha_v2", "id": "42"})
-        self.assertEqual(state["issue_700"], {"updated_at": "2026-06-02T00:00:00Z", "id": "99"})
+        self.assertEqual(state["file_101_app.py"], {"sha": "sha_v2", "memory_id": "42"})
+        self.assertEqual(state["issue_700"], {"updated_at": "2026-06-02T00:00:00Z", "memory_id": "99"})
         self.assertEqual(state["repo_meta_101"], "2026-06-01T12:00:00Z")
 
         file_call = post_mock.call_args_list[0]

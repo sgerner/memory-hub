@@ -73,10 +73,28 @@ def load_github_token():
 
 
 def save_state(state):
+    state_dir = os.path.dirname(STATE_PATH)
+    if state_dir:
+        os.makedirs(state_dir, exist_ok=True)
     temp_path = f"{STATE_PATH}.tmp"
     with open(temp_path, 'w', encoding='utf-8') as handle:
         json.dump(state, handle)
     os.replace(temp_path, STATE_PATH)
+
+
+def state_marker(entry, key):
+    if isinstance(entry, dict):
+        return entry.get(key)
+    if isinstance(entry, str):
+        return entry
+    return None
+
+
+def state_memory_id(entry):
+    if isinstance(entry, dict):
+        memory_id = entry.get("memory_id") or entry.get("id")
+        return str(memory_id) if memory_id else None
+    return None
 
 
 def github_api_get(url, token):
@@ -97,30 +115,6 @@ def github_api_get(url, token):
         return None
 
 
-def normalize_file_state(entry):
-    if isinstance(entry, dict):
-        memory_id = entry.get("id")
-        return {
-            "sha": entry.get("sha"),
-            "id": str(memory_id) if memory_id is not None else None,
-        }
-    if isinstance(entry, str):
-        return {"sha": entry, "id": None}
-    return {"sha": None, "id": None}
-
-
-def normalize_issue_state(entry):
-    if isinstance(entry, dict):
-        memory_id = entry.get("id")
-        return {
-            "updated_at": entry.get("updated_at"),
-            "id": str(memory_id) if memory_id is not None else None,
-        }
-    if isinstance(entry, str):
-        return {"updated_at": entry, "id": None}
-    return {"updated_at": None, "id": None}
-
-
 def push_to_memory(uid, title, content, category, metadata, content_limit, memory_id=None):
     try:
         payload = {
@@ -137,23 +131,23 @@ def push_to_memory(uid, title, content, category, metadata, content_limit, memor
         if memory_id:
             update_payload = {**payload, "id": str(memory_id)}
             response = memory_session.post(f"{AGENTMEMORY_URL}/update", json=update_payload, timeout=35)
-            if response.status_code in (200, 201):
-                return str(memory_id)
             if response.status_code == 404:
-                logger.warning("Stored memory ID %s not found during /update; falling back to /remember", memory_id)
-            else:
+                logger.warning("Memory %s for %s not found; recreating via /remember", memory_id, title)
+                memory_id = None
+            elif response.status_code not in (200, 201):
                 logger.error("Agentmemory /update error %s: %s", response.status_code, response.text)
                 return None
+            else:
+                return str(memory_id)
 
         response = memory_session.post(f"{AGENTMEMORY_URL}/remember", json=payload, timeout=35)
         if response.status_code not in (200, 201):
             logger.error("Agentmemory error %s: %s", response.status_code, response.text)
             return None
-
         body = response.json()
-        new_id = body.get("memory", {}).get("id") if isinstance(body, dict) else None
-        if new_id is None:
-            logger.error("Agentmemory /remember response missing memory.id: %s", body)
+        new_id = ((body.get("memory") or {}).get("id") or body.get("id")) if isinstance(body, dict) else None
+        if not new_id:
+            logger.error("Agentmemory response missing memory id for %s: %s", title, body)
             return None
         return str(new_id)
     except Exception as exc:
@@ -176,12 +170,11 @@ def index_repo_content(repo, state, settings, token):
     if not tree_data:
         return 0
 
-    scan_complete = True
     if tree_data.get("truncated"):
         logger.warning("Git tree for %s is truncated; checkpoint will not be advanced", repo_name)
-        scan_complete = False
 
     files_indexed = 0
+    scan_complete = not tree_data.get("truncated") and isinstance(tree_data.get("tree"), list)
     for item in tree_data.get('tree', []):
         if item['type'] != 'blob':
             continue
@@ -197,8 +190,8 @@ def index_repo_content(repo, state, settings, token):
 
         sha = item['sha']
         file_state_key = f"file_{repo_id}_{path}"
-        previous = normalize_file_state(state.get(file_state_key))
-        if previous["sha"] == sha:
+        previous = state.get(file_state_key)
+        if state_marker(previous, "sha") == sha:
             continue
 
         file_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/blobs/{sha}", token)
@@ -224,19 +217,21 @@ def index_repo_content(repo, state, settings, token):
                 "code",
                 metadata,
                 settings["content_limit"],
-                memory_id=previous["id"],
+                memory_id=state_memory_id(previous),
             )
             if memory_id:
-                state[file_state_key] = {"sha": sha, "id": memory_id}
+                state[file_state_key] = {"sha": sha, "memory_id": memory_id}
+                save_state(state)
                 files_indexed += 1
             else:
                 scan_complete = False
         except Exception as exc:
-            logger.error("Error decoding/pushing %s: %s", path, exc)
             scan_complete = False
+            logger.error("Error decoding/pushing %s: %s", path, exc)
 
     if scan_complete:
         state[f"repo_meta_{repo_id}"] = last_pushed
+    save_state(state)
     return files_indexed
 
 
@@ -255,8 +250,8 @@ def index_issues_and_prs(repo, state, settings, token):
     for issue in issues:
         issue_id = f"issue_{issue['id']}"
         updated_at = issue['updated_at']
-        previous = normalize_issue_state(state.get(issue_id))
-        if previous["updated_at"] == updated_at:
+        previous = state.get(issue_id)
+        if state_marker(previous, "updated_at") == updated_at:
             continue
 
         is_pr = 'pull_request' in issue
@@ -281,10 +276,11 @@ def index_issues_and_prs(repo, state, settings, token):
             "code",
             metadata,
             settings["content_limit"],
-            memory_id=previous["id"],
+            memory_id=state_memory_id(previous),
         )
         if memory_id:
-            state[issue_id] = {"updated_at": updated_at, "id": memory_id}
+            state[issue_id] = {"updated_at": updated_at, "memory_id": memory_id}
+            save_state(state)
             indexed += 1
 
     return indexed

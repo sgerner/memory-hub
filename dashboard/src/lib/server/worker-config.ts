@@ -1,5 +1,7 @@
+import { env } from '$env/dynamic/private';
 import { join } from 'node:path';
 
+import { validateImapHost as validateImapHostWithAllowlist } from './imap-host';
 import {
 	emailWorkerDir,
 	loadNamedJson,
@@ -10,6 +12,13 @@ import {
 	writeJson
 } from './memory-hub';
 
+export function validateImapHost(
+	host: string,
+	allowedInternalHosts = env.EMAIL_ALLOWED_INTERNAL_HOSTS
+): string {
+	return validateImapHostWithAllowlist(host, allowedInternalHosts);
+}
+
 export type EmailAccount = {
 	name: string;
 	host: string;
@@ -19,6 +28,22 @@ export type EmailAccount = {
 	password: string;
 	folder?: string | null;
 };
+
+export type PublicEmailAccount = Omit<EmailAccount, 'password'> & {
+	hasPassword: boolean;
+};
+
+export function redactEmailAccount(account: EmailAccount): PublicEmailAccount {
+	return {
+		name: account.name,
+		host: account.host,
+		port: account.port ?? null,
+		ssl: account.ssl ?? null,
+		user: account.user,
+		folder: account.folder ?? null,
+		hasPassword: Boolean(account.password)
+	};
+}
 
 export type DocumentSettings = {
 	sleep_interval: number;
@@ -38,6 +63,11 @@ const obsidianSettingsPath = join(settingsDir, 'obsidian.json');
 
 export async function loadEmailAccounts(): Promise<EmailAccount[]> {
 	return loadNamedJson<EmailAccount[]>(emailWorkerDir, 'accounts.json', []);
+}
+
+export async function loadPublicEmailAccounts(): Promise<PublicEmailAccount[]> {
+	const accounts = await loadEmailAccounts();
+	return accounts.map(redactEmailAccount);
 }
 
 export async function saveEmailAccounts(accounts: EmailAccount[]): Promise<void> {
