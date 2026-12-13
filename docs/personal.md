@@ -59,3 +59,5 @@ Activity retains actor, action, status, elapsed time, result bytes and optional 
 ## Hosted assistants
 
 A hosted agent cannot reach loopback or a Docker DNS name. Do not publish this bearer endpoint directly. For a provider supporting your own MCP server, use a private authenticated connector or an OAuth gateway mapping the verified user to a dedicated limited grant. Check the specific assistant's tool picker and verify discovery and denial before use. ChatGPT app availability alone does not establish Dot access. Start with a manually reviewed handoff when a provider cannot reach a private endpoint.
+
+See [offline handoffs for Dots and other assistants](handoff.md).
