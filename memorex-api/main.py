@@ -528,11 +528,6 @@ def table_search_metadata(cur, table_name: str) -> tuple[set[str], bool]:
         schema_cache[table_name] = value
     return value
 
-def metadata_projection(alias: str = "t") -> str:
-    excluded = ["id", "document", "embedding", *INTERNAL_METADATA_KEYS]
-    quoted = ", ".join(f"'{item}'" for item in excluded)
-    return f"to_jsonb({alias}) - ARRAY[{quoted}] AS metadata"
-
 def metadata_projection_for_columns(columns: set[str], alias: str = "t") -> str:
     excluded = {"id", "document", "embedding", *INTERNAL_METADATA_KEYS}
     included = sorted(column for column in columns if column not in excluded)
@@ -1175,17 +1170,16 @@ def get_memories_endpoint(
                 cur.execute("SELECT to_regclass(%s)", (table_name,))
                 if not cur.fetchone()['to_regclass']:
                     return {"success": True, "memories": []}
+                columns = existing_columns(cur, table_name)
                 
                 where_sql = ""
                 where_vals = []
-                if needs_enrichment is not None:
-                    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s AND column_name='needs_enrichment'", (table_name,))
-                    if cur.fetchone():
-                        where_sql = "WHERE LOWER(needs_enrichment) = LOWER(%s)"
-                        where_vals = [needs_enrichment]
+                if needs_enrichment is not None and "needs_enrichment" in columns:
+                    where_sql = "WHERE LOWER(needs_enrichment) = LOWER(%s)"
+                    where_vals = [needs_enrichment]
                 
                 query = f"""SELECT id, document,
-                             {metadata_projection('t')}
+                             {metadata_projection_for_columns(columns, 't')}
                              FROM {table_name} t {where_sql} ORDER BY id DESC LIMIT %s OFFSET %s"""
                 cur.execute(query, where_vals + [limit, offset])
                 rows = cur.fetchall()
@@ -1216,9 +1210,10 @@ def get_memory_endpoint(
                 cur.execute("SELECT to_regclass(%s)", (table_name,))
                 if not cur.fetchone()['to_regclass']:
                     raise HTTPException(status_code=404, detail="Memory not found")
+                columns = existing_columns(cur, table_name)
 
                 query = f"""SELECT id, document,
-                             {metadata_projection('t')}
+                             {metadata_projection_for_columns(columns, 't')}
                              FROM {table_name} t WHERE id = %s LIMIT 1"""
                 cur.execute(query, (memory_id,))
                 row = cur.fetchone()
