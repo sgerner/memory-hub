@@ -1,5 +1,9 @@
+import asyncio
 import importlib
 
+import httpx
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 
@@ -199,6 +203,7 @@ def test_mcp_memory_recall_schema_and_forwarding(monkeypatch):
         props = recall_tool["inputSchema"]["properties"]
         assert "filters" in props
         assert "recency_decay" in props
+        assert "explain" in props
         assert props["limit"]["default"] == 5
 
         single = _mcp_call(
@@ -222,10 +227,10 @@ def test_mcp_memory_recall_schema_and_forwarding(monkeypatch):
         path, payload = module.service.backend.calls[-1]
         assert path == "/search"
         assert payload["category"] == "agent"
-        assert payload["limit"] == 15
+        assert payload["limit"] == 10
         assert payload["recency_decay"] == 7.5
         assert payload["filters"] == [
-            {"key": "project", "op": "in", "value": "alpha"},
+            {"key": "project", "op": "in", "value": ["alpha"]},
             {"key": "priority", "op": ">=", "value": 2},
         ]
 
@@ -247,7 +252,7 @@ def test_mcp_memory_recall_schema_and_forwarding(monkeypatch):
         path, payload = module.service.backend.calls[-1]
         assert path == "/search-multi"
         assert payload["categories"] == ["emails", "code"]
-        assert payload["limit"] == 15
+        assert payload["limit"] == 10
         assert payload["recency_decay"] == 14.0
         assert payload["filters"] == [{"key": "project", "op": "contains", "value": "beta"}]
 
@@ -257,12 +262,13 @@ def test_recall_validation_parity_rest_and_mcp(monkeypatch):
     rest_headers = {"Authorization": "Bearer gateway-test"}
 
     invalid_cases = [
-        {"query": "deploy", "filters": [{"key": "lifecycle_status", "op": "=", "value": "forgotten"}]},
-        {"query": "deploy", "filters": [{"key": "created_by", "op": "=", "value": "agent"}]},
-        {"query": "deploy", "filters": [{"key": "BadKey", "op": "=", "value": "alpha"}]},
+        {"query": "deploy", "filters": [{"key": "id", "op": "=", "value": "1"}]},
+        {"query": "deploy", "filters": [{"key": "embedding_status", "op": "=", "value": "done"}]},
+        {"query": "deploy", "filters": [{"key": "bad-key!", "op": "=", "value": "alpha"}]},
         {"query": "deploy", "filters": [{"key": "project", "value": "alpha"}]},
         {"query": "deploy", "filters": [{"key": "project", "op": "INVALID_OP", "value": "alpha"}]},
-        {"query": "deploy", "filters": [{"key": "project", "op": "in", "value": ["alpha"]}]},
+        {"query": "deploy", "filters": [{"key": "project", "op": "=", "value": ["alpha"]}]},
+        {"query": "deploy", "filters": [{"key": "project", "op": "in", "value": []}]},
         {"query": "deploy", "recency_decay": 0},
         {"query": "deploy", "recency_decay": -2.5},
     ]
@@ -307,7 +313,7 @@ def test_rest_recall_normalizes_filters_and_reports_outage(monkeypatch):
         assert response.status_code == 200
         path, payload = module.service.backend.calls[-1]
         assert path == "/search"
-        assert payload["limit"] == 15
+        assert payload["limit"] == 10
         assert payload["filters"] == [{"key": "project", "op": "contains", "value": "hub"}]
         assert payload["recency_decay"] == 30.0
 
@@ -321,6 +327,316 @@ def test_rest_recall_normalizes_filters_and_reports_outage(monkeypatch):
             json={"query": "deploy", "categories": ["agent"]},
         )
         assert outage.status_code == 503
+
+
+def test_overview_fetches_categories_concurrently_with_bounded_semaphore(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class DelayedBackend:
+        def __init__(self, delay: float = 0.05) -> None:
+            self.delay = delay
+            self.in_flight = 0
+            self.max_in_flight = 0
+
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            try:
+                await asyncio.sleep(self.delay)
+                category = path.rsplit("/", 1)[-1]
+                return {
+                    "memories": [
+                        {"id": f"{category}-1", "document": "doc", "metadata": {}},
+                    ]
+                }
+            finally:
+                self.in_flight -= 1
+
+    backend = DelayedBackend(delay=0.05)
+    module.service.backend = backend
+
+    with TestClient(module.app) as client:
+        response = client.get("/v1/overview?sample_limit=5", headers=headers)
+        assert response.status_code == 200
+        payload = response.json()
+        assert list(payload["categories"].keys()) == module.DEFAULT_CATEGORIES
+        assert backend.max_in_flight > 1
+        assert backend.max_in_flight == len(module.DEFAULT_CATEGORIES)
+        assert payload["loaded_statuses"] == {"active": len(module.DEFAULT_CATEGORIES)}
+
+        many_categories = [f"cat_{index}" for index in range(12)]
+        monkeypatch.setattr(module, "DEFAULT_CATEGORIES", many_categories)
+        backend.max_in_flight = 0
+
+        bounded_response = client.get("/v1/overview?sample_limit=5", headers=headers)
+        assert bounded_response.status_code == 200
+        bounded_payload = bounded_response.json()
+        assert list(bounded_payload["categories"].keys()) == many_categories
+        assert 1 < backend.max_in_flight <= module.OVERVIEW_CONCURRENCY_LIMIT
+
+
+def test_overview_partial_failure_preserves_healthy_categories_and_order(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class PartiallyFailingBackend:
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            category = path.rsplit("/", 1)[-1]
+            if category == "emails":
+                raise HTTPException(status_code=502, detail="Memory backend error (500)")
+            if category == "documents":
+                raise httpx.ConnectError("Connection refused")
+            return {
+                "memories": [
+                    {"id": f"{category}-active", "document": "active", "metadata": {}},
+                    {
+                        "id": f"{category}-archived",
+                        "document": "archived",
+                        "metadata": {"lifecycle_status": "archived"},
+                    },
+                ]
+            }
+
+    module.service.backend = PartiallyFailingBackend()
+
+    with TestClient(module.app) as client:
+        response = client.get("/v1/overview?sample_limit=10", headers=headers)
+        assert response.status_code == 200
+        payload = response.json()
+
+        assert list(payload["categories"].keys()) == module.DEFAULT_CATEGORIES
+        assert payload["categories"]["emails"] == {
+            "memories": [],
+            "loaded": 0,
+            "error": "unavailable",
+        }
+        assert payload["categories"]["documents"] == {
+            "memories": [],
+            "loaded": 0,
+            "error": "unavailable",
+        }
+        for healthy in ("agent", "obsidian", "code"):
+            entry = payload["categories"][healthy]
+            assert "error" not in entry
+            assert entry["loaded"] == 2
+            assert [m["category"] for m in entry["memories"]] == [healthy, healthy]
+        assert payload["loaded_statuses"] == {"active": 3, "archived": 3}
+
+
+def test_overview_empty_categories_and_unexpected_errors(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    monkeypatch.setattr(module, "DEFAULT_CATEGORIES", [])
+    with TestClient(module.app) as client:
+        response = client.get("/v1/overview", headers=headers)
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["categories"] == {}
+        assert payload["loaded_statuses"] == {}
+
+    class UnexpectedErrorBackend:
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            raise RuntimeError("unexpected failure")
+
+    monkeypatch.setattr(module, "DEFAULT_CATEGORIES", ["agent"])
+    module.service.backend = UnexpectedErrorBackend()
+    with pytest.raises(RuntimeError, match="unexpected failure"):
+        asyncio.run(module.service.overview(sample_limit=5))
+
+
+class ExplainBackend(FakeBackend):
+    def __init__(self, fail_multi: bool = False) -> None:
+        super().__init__()
+        self.fail_multi = fail_multi
+
+    async def post(self, path: str, payload: dict) -> dict:
+        self.calls.append((path, payload))
+        if path == "/search-multi":
+            if self.fail_multi:
+                from fastapi import HTTPException
+
+                raise HTTPException(404, "Not found")
+            item = {
+                "id": "active-1",
+                "category": "agent",
+                "document": "active",
+                "metadata": {},
+                "score": 0.9,
+                "distance": 0.2,
+                "explanation": {
+                    "matched_via": "hybrid",
+                    "vector_score": 0.86,
+                    "text_score": 1.0,
+                    "recency_multiplier": 1.0,
+                    "hybrid_score": 0.9,
+                    "cross_encoder_score": None,
+                    "ranked_by": "hybrid",
+                },
+            }
+            response = {"results": [item]}
+            if payload.get("explain"):
+                response["explanation"] = {
+                    "reranker_applied": False,
+                    "lexical_timed_out": False,
+                    "budget_timed_out": True,
+                    "cache_hit": False,
+                    "latency_ms": 14.2,
+                }
+            return response
+
+        if path == "/search":
+            category = payload["category"]
+            item = {
+                "id": f"{category}-1",
+                "document": f"doc-{category}",
+                "metadata": {},
+                "score": 0.8 if category == "agent" else 0.7,
+                "distance": 0.2,
+                "explanation": {
+                    "matched_via": "vector",
+                    "vector_score": 0.86,
+                    "text_score": 0.0,
+                    "recency_multiplier": 1.0,
+                    "hybrid_score": 0.62,
+                    "cross_encoder_score": None,
+                    "ranked_by": "hybrid",
+                },
+            }
+            response = {"results": [item]}
+            if payload.get("explain"):
+                response["explanation"] = {
+                    "reranker_applied": category == "agent",
+                    "lexical_timed_out": category == "code",
+                    "budget_timed_out": False,
+                    "cache_hit": category == "agent",
+                    "latency_ms": 12.5 if category == "agent" else 24.8,
+                }
+            return response
+
+        return await super().post(path, payload)
+
+
+def test_recall_explain_single_and_multi_category(monkeypatch):
+    module = app(monkeypatch)
+    backend = ExplainBackend()
+    module.service.backend = backend
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        default_single = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent"]},
+        ).json()
+        assert "explanation" not in default_single
+        assert "explanation" not in default_single["results"][0]
+        assert not backend.calls[-1][1].get("explain")
+
+        explained_single = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent"], "explain": True},
+        ).json()
+        assert explained_single["explanation"]["reranker_applied"] is True
+        assert explained_single["explanation"]["latency_ms"] == 12.5
+        assert explained_single["results"][0]["explanation"]["matched_via"] == "vector"
+        assert backend.calls[-1][1]["explain"] is True
+
+        default_multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"]},
+        ).json()
+        assert "explanation" not in default_multi
+        assert "explanation" not in default_multi["results"][0]
+
+        explained_multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"], "explain": True},
+        ).json()
+        assert explained_multi["explanation"]["budget_timed_out"] is True
+        assert explained_multi["results"][0]["explanation"]["matched_via"] == "hybrid"
+
+
+def test_recall_fallback_aggregates_explanations(monkeypatch):
+    module = app(monkeypatch)
+    module.service.backend = ExplainBackend(fail_multi=True)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        explained = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"], "explain": True},
+        ).json()
+        assert explained["explanation"] == {
+            "reranker_applied": True,
+            "lexical_timed_out": True,
+            "budget_timed_out": False,
+            "cache_hit": False,
+            "latency_ms": 24.8,
+        }
+        assert len(explained["results"]) == 2
+        assert all("explanation" in item for item in explained["results"])
+
+        default = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"], "explain": False},
+        ).json()
+        assert "explanation" not in default
+        assert all("explanation" not in item for item in default["results"])
+
+
+def test_mcp_memory_recall_explain(monkeypatch):
+    module = app(monkeypatch)
+    module.service.backend = ExplainBackend()
+
+    with TestClient(module.app) as client:
+        headers = {
+            "Authorization": "Bearer gateway-test",
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+        res_explain = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_recall",
+                    "arguments": {"query": "auth", "categories": ["agent", "code"], "explain": True},
+                },
+            },
+        )
+        assert res_explain.status_code == 200
+        body = res_explain.json()
+        structured = body["result"]["structuredContent"]
+        assert structured["explanation"]["budget_timed_out"] is True
+        assert structured["results"][0]["explanation"]["matched_via"] == "hybrid"
+
+        res_default = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_recall",
+                    "arguments": {"query": "auth", "categories": ["agent", "code"]},
+                },
+            },
+        )
+        assert res_default.status_code == 200
+        default_structured = res_default.json()["result"]["structuredContent"]
+        assert "explanation" not in default_structured
+        assert "explanation" not in default_structured["results"][0]
 
 
 class StarvationBackend:
@@ -424,7 +740,7 @@ def test_recall_and_list_forward_include_inactive_and_avoid_starvation(monkeypat
             {
                 "query": "deployment",
                 "category": "agent",
-                "limit": 9,
+                "limit": 8,
                 "include_inactive": False,
                 "metadata": None,
                 "filters": None,
@@ -701,3 +1017,216 @@ def test_profiles_project_and_compact_budget(monkeypatch):
         monkeypatch.setattr(module, "DEFAULT_CATEGORIES", ["agent"])
         assert recall(profile="email").status_code == 422
         assert recall(profile="personal").json()["searched_categories"] == ["agent"]
+
+
+def test_gateway_allowlist_cannot_be_widened(monkeypatch):
+    monkeypatch.setenv("MEMORY_GATEWAY_CATEGORIES", "emails")
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app, headers=headers) as client:
+        for payload in ({"profile": "coding"}, {"profile": "email", "categories": ["code"]}):
+            assert client.post("/v1/recall", json={"query": "x", **payload}).status_code == 422
+        assert client.get("/v1/memories/agent/1").status_code == 422
+        assert client.post("/v1/memories", json={"content": "x"}).status_code == 422
+        assert not module.service.backend.calls
+        result = client.post("/v1/recall", json={"query": "x", "profile": "all"})
+        assert result.json()["searched_categories"] == ["emails"]
+
+
+def test_compact_dedup_uses_visible_summary_and_project(monkeypatch):
+    module = app(monkeypatch)
+    class Repeated(FakeBackend):
+        async def post(self, path, payload):
+            return {"results": [
+                {"id": i, "document": text, "metadata": {"project": project, "summary": summary}}
+                for i, (project, text, summary) in enumerate([
+                    ("A", "same", "first"), ("A", "same", "second"),
+                    ("A", "different", " first "), ("B", "same", "first")])
+            ]}
+
+    module.service.backend = Repeated()
+    with TestClient(module.app, headers={"Authorization": "Bearer gateway-test"}) as client:
+        for compact, expected in ((True, [0, 1, 3]), (False, [0, 1, 2, 3])):
+            result = client.post("/v1/recall", json={"query": "x", "compact": compact, "categories": ["agent"]})
+            assert [row["id"] for row in result.json()["results"]] == expected
+
+
+def test_httpx_legacy_fallback_and_memory_id_validation(monkeypatch):
+    import asyncio
+    import httpx
+    import pytest
+    from fastapi import HTTPException
+
+    module = app(monkeypatch)
+
+    class Legacy(FakeBackend):
+        async def post(self, path, payload):
+            if path == "/search-multi":
+                httpx.Response(404, request=httpx.Request("POST", "https://example.invalid")).raise_for_status()
+            return await super().post(path, payload)
+
+    module.service.backend = Legacy()
+    result = asyncio.run(module.memory_recall("test", categories=["agent", "code"]))
+    assert [row["category"] for row in result["results"]] == ["agent", "code"]
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(module.memory_get("code", "invalid/id"))
+    assert exc.value.status_code == 422
+
+
+def test_recall_rejects_invalid_filters_and_disallowed_keys(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # Unknown operator -> 422
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "filters": [{"key": "tag", "op": "eq", "value": "prod"}]},
+        )
+        assert resp.status_code == 422
+
+        # Malformed filter object (missing value) -> 422
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "filters": [{"key": "tag", "op": "="}]},
+        )
+        assert resp.status_code == 422
+
+        # Disallowed core/internal keys in filters -> 422
+        for bad_key in ("id", "document", "embedding", "embedding_status", ""):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "x", "filters": [{"key": bad_key, "op": "=", "value": "foo"}]},
+            )
+            assert resp.status_code == 422
+
+        # Disallowed keys in metadata -> 422
+        for bad_key in ("id", "document", "embedding", "embedding_status"):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "x", "metadata": {bad_key: "foo"}},
+            )
+            assert resp.status_code == 422
+
+        # Empty `in` value set -> 422
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "filters": [{"key": "tag", "op": "in", "value": []}]},
+        )
+        assert resp.status_code == 422
+
+        # Valid filters including lifecycle_status != and CSV/list `in` succeed and serialize cleanly
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "x",
+                "categories": ["agent"],
+                "filters": [
+                    {"key": "lifecycle_status", "op": "!=", "value": "archived"},
+                    {"key": "tag", "op": "in", "value": "prod,staging"},
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search"
+        assert payload["filters"] == [
+            {"key": "lifecycle_status", "op": "!=", "value": "archived"},
+            {"key": "tag", "op": "in", "value": ["prod", "staging"]},
+        ]
+
+def test_recall_preserves_backend_4xx_instead_of_swallowing(monkeypatch):
+    import httpx
+    from fastapi import HTTPException
+
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    # Verify Backend._response forwards 4xx status and detail (and keeps 5xx as 502)
+    req = httpx.Request("POST", "http://backend/search")
+    resp_422 = httpx.Response(422, json={"detail": "Invalid metadata filter key"}, request=req)
+    try:
+        module.Backend._response(resp_422)
+        assert False, "Expected HTTPException for 422"
+    except HTTPException as exc:
+        assert exc.status_code == 422
+        assert exc.detail == "Invalid metadata filter key"
+
+    resp_500 = httpx.Response(500, json={"detail": "boom"}, request=req)
+    try:
+        module.Backend._response(resp_500)
+        assert False, "Expected HTTPException for 500"
+    except HTTPException as exc:
+        assert exc.status_code == 502
+
+    # Verify MemoryService.recall does not swallow backend 4xx into empty 200 (single & multi)
+    class ValidationErrorBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            raise HTTPException(status_code=422, detail="Backend rejected filter")
+
+    module.service.backend = ValidationErrorBackend()
+    with TestClient(module.app) as client:
+        single = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "categories": ["agent"]},
+        )
+        assert single.status_code == 422
+        assert single.json()["detail"] == "Backend rejected filter"
+
+        multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "x", "categories": ["agent", "emails"]},
+        )
+        assert multi.status_code == 422
+        assert multi.json()["detail"] == "Backend rejected filter"
+
+
+def test_recall_bounds_candidate_limit(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # include_inactive=False, limit=5 -> 5 + max(5, 2) = 10
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 5, "include_inactive": False},
+        )
+        assert resp.status_code == 200
+        assert [row["id"] for row in resp.json()["results"]] == ["active-1"]
+
+        # include_inactive=True, limit=5 -> 5
+        resp_inactive = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 5, "include_inactive": True},
+        )
+        assert resp_inactive.status_code == 200
+        assert {row["id"] for row in resp_inactive.json()["results"]} == {"active-1", "hidden-1"}
+
+        # include_inactive=False, limit=50 -> min(100, 50 + max(5, 25)) = 75
+        resp_50 = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 50, "include_inactive": False},
+        )
+        assert resp_50.status_code == 200
+
+        # include_inactive=True, limit=50 -> 50
+        resp_50_inactive = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent", "code"], "limit": 50, "include_inactive": True},
+        )
+        assert resp_50_inactive.status_code == 200
+
+    search_multi_calls = [payload for path, payload in module.service.backend.calls if path == "/search-multi"]
+    assert [payload["limit"] for payload in search_multi_calls] == [10, 5, 75, 50]

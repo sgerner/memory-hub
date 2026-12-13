@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import socket
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +9,8 @@ from unittest.mock import MagicMock, patch
 spec = importlib.util.spec_from_file_location("worker_under_test", Path(__file__).with_name("ingest_emails.py"))
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
+
+PUBLIC_ADDRINFO = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 993))]
 
 class EpochTests(unittest.TestCase):
     def test_changed_epoch_and_legacy_cursor_rescan_uid_one(self):
@@ -25,7 +28,7 @@ class EpochTests(unittest.TestCase):
                 client.search.return_value = [1]
                 client.fetch.return_value = {1: {b"RFC822": b"Subject: hi\r\n\r\nbody", b"INTERNALDATE": "today"}}
                 summary = {1: {"uid": 1, "subject": "hi", "from": "a", "to": "b", "date": "today", "message_id": ""}}
-                with patch.object(worker, "STATE_PATH", str(state_path)), patch.object(worker, "save_status"), patch.object(worker, "IMAPClient") as factory, patch.object(worker, "fetch_message_headers", return_value=summary), patch.object(worker, "push_to_memory", return_value=True) as push:
+                with patch.object(worker, "STATE_PATH", str(state_path)), patch.object(worker, "save_status"), patch.object(worker.socket, "getaddrinfo", return_value=PUBLIC_ADDRINFO), patch.object(worker, "IMAPClient") as factory, patch.object(worker, "fetch_message_headers", return_value=summary), patch.object(worker, "push_to_memory", return_value=True) as push:
                     factory.return_value.__enter__.return_value = client
                     worker.process_account(dict(name="mine", host="imap", user="me", password="test"), {"batch_size": 10, "attachment_text_limit": 100})
                     client.search.assert_called_once_with(["UID", expected])
@@ -50,6 +53,7 @@ class EpochTests(unittest.TestCase):
 
             with patch.object(worker, "STATE_PATH", str(state_path)), \
                  patch.object(worker, "save_status", side_effect=statuses.append), \
+                 patch.object(worker.socket, "getaddrinfo", return_value=PUBLIC_ADDRINFO), \
                  patch.object(worker, "IMAPClient") as factory, \
                  patch.object(worker, "fetch_message_headers", return_value=summary), \
                  patch.object(worker, "push_to_memory", return_value=True) as push:
