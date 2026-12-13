@@ -1,14 +1,19 @@
+import base64
 import json
+import sqlite3
 from unittest.mock import Mock
 
 import pytest
 import mail_actions as mail
+import mail_drafts
 
 TOKEN = "t" * 40
 ADMIN = "z" * 40
-POLICY = {"accounts": {"one": {}, "two": {}}, "agents": {
+POLICY = {"accounts": {"one": {}, "two": {}, "g": {"provider": "gmail"}}, "agents": {
     "agent": {"sha256": mail.digest(TOKEN), "accounts": {"one": list(mail.READS | mail.WRITES)}}}}
 ID = dict(account="one", folder="INBOX", uid=1, uidvalidity="2", message_id="a@b")
+DRAFT_ID = mail_drafts._encode_draft_id("a" * 32, "Drafts", "222", 1)
+OTHER_DRAFT_ID = mail_drafts._encode_draft_id("b" * 32, "Drafts", "222", 2)
 
 
 @pytest.fixture
@@ -83,17 +88,17 @@ def test_uncertain_no_automatic_retry(client):
 def test_dashboard_review_and_duplicate_send(client):
     client.preview.side_effect = lambda draft: dict(version="v1", draft_id=draft, body="private")
     client.send.return_value = {}
-    for version in ["v1", call("preview", draft_id="d")["version"],
-                    call("preview", ADMIN, draft_id="other")["version"]]:
+    for version in ["v1", call("preview", draft_id=DRAFT_ID)["version"],
+                    call("preview", ADMIN, draft_id=OTHER_DRAFT_ID)["version"]]:
         with pytest.raises(mail.Error):
-            call("send", ADMIN, request_id="s", draft_id="d", version=version)
-    preview = call("preview", ADMIN, draft_id="d")
-    req = dict(request_id="send", draft_id="d", version=preview["version"])
+            call("send", ADMIN, request_id="s", draft_id=DRAFT_ID, version=version)
+    preview = call("preview", ADMIN, draft_id=DRAFT_ID)
+    req = dict(request_id="send", draft_id=DRAFT_ID, version=preview["version"])
     for _ in range(2):
         call("send", ADMIN, **req)
     with pytest.raises(mail.Error):
         call("send", ADMIN, **dict(req, request_id="new"))
-    client.send.assert_called_once_with("d", "v1")
+    client.send.assert_called_once_with(DRAFT_ID, "v1")
     assert "private" not in json.dumps(call("history", ADMIN))
     assert call("history")["actions"] == []
 
@@ -121,24 +126,24 @@ def test_lost_relocate_response_retries_only_index(client, monkeypatch):
 def test_rejected_send_allows_new_review(client, reason):
     from mail_drafts import DraftConflict, SubmissionNotStarted
     failure = DraftConflict("changed") if reason == "stale" else SubmissionNotStarted("auth failed")
-    client.preview.side_effect = [dict(version=version, draft_id="d") for version in ("v1", "v2")]
+    client.preview.side_effect = [dict(version=version, draft_id=DRAFT_ID) for version in ("v1", "v2")]
     client.send.side_effect = [failure, {}]
-    first = call("preview", ADMIN, draft_id="d")
+    first = call("preview", ADMIN, draft_id=DRAFT_ID)
     with pytest.raises(mail.Error):
-        call("send", ADMIN, request_id="1", draft_id="d", version=first["version"])
+        call("send", ADMIN, request_id="1", draft_id=DRAFT_ID, version=first["version"])
     assert call("history", ADMIN)["actions"][0]["status"] == "rejected"
-    second = call("preview", ADMIN, draft_id="d")
-    call("send", ADMIN, request_id="2", draft_id="d", version=second["version"])
-    client.send.assert_called_with("d", "v2")
+    second = call("preview", ADMIN, draft_id=DRAFT_ID)
+    call("send", ADMIN, request_id="2", draft_id=DRAFT_ID, version=second["version"])
+    client.send.assert_called_with(DRAFT_ID, "v2")
 
 
 def test_timeout_blocks_even_a_fresh_send(client):
     client.preview.side_effect = lambda did: dict(version="v1", draft_id=did)
     client.send.side_effect = TimeoutError()
     for key in ("a", "b"):
-        preview = call("preview", ADMIN, draft_id="d")
+        preview = call("preview", ADMIN, draft_id=DRAFT_ID)
         with pytest.raises(mail.Error):
-            call("send", ADMIN, request_id=key, draft_id="d", version=preview["version"])
+            call("send", ADMIN, request_id=key, draft_id=DRAFT_ID, version=preview["version"])
     client.send.assert_called_once()
 
 
@@ -152,3 +157,105 @@ def test_conflicting_relocation_does_not_block_other_moves(client, monkeypatch):
     assert backend.call_args.kwargs["memory_id"] == "5"
     assert all(item["status"] == "completed" for item in call("history")["actions"])
     assert client.archive.call_count == 2
+
+
+def _journal_targets():
+    with sqlite3.connect(mail.JOURNAL) as db:
+        return [row[0] for row in db.execute("SELECT target FROM actions ORDER BY rowid")]
+
+
+def test_gmail_draft_id_canonicalization_blocks_whitespace_duplicate_send(client):
+    client.preview.side_effect = lambda draft: dict(version="v1", draft_id=draft)
+    client.send.return_value = {"draft_deleted": False}
+
+    preview = call("preview", ADMIN, account="g", draft_id="draft-canary-1")
+    sent = call("send", ADMIN, account="g", request_id="send-1",
+                draft_id="draft-canary-1", version=preview["version"])
+    assert sent["status"] == "completed"
+    assert client.send.call_count == 1
+
+    # Control retry with identical canonical draft_id and new request_id -> 409
+    with pytest.raises(mail.Error) as exc:
+        call("send", ADMIN, account="g", request_id="send-2",
+             draft_id="draft-canary-1", version=preview["version"])
+    assert exc.value.status == 409
+
+    # Trailing/leading whitespace variant must map to the same canonical target and be rejected
+    preview_variant = call("preview", ADMIN, account="g", draft_id=" draft-canary-1 ")
+    with pytest.raises(mail.Error) as exc:
+        call("send", ADMIN, account="g", request_id="send-3",
+             draft_id="draft-canary-1 ", version=preview_variant["version"])
+    assert exc.value.status == 409
+    assert client.send.call_count == 1
+    client.send.assert_called_once_with("draft-canary-1", "v1")
+    assert client.preview.call_args_list[-1].args == ("draft-canary-1",)
+    assert _journal_targets() == ["draft:draft-canary-1"]
+
+
+def test_imap_draft_id_canonicalization_blocks_alternate_encodings(client):
+    client.preview.side_effect = lambda draft: dict(version="v1", draft_id=draft)
+    client.send.return_value = {"draft_deleted": False}
+
+    canonical = mail_drafts._encode_draft_id("a" * 32, "Drafts", "222", 7)
+    # Build alternate encodings: base64 padding, whitespace, and non-canonical JSON
+    raw_token = canonical[len(mail_drafts._DRAFT_ID_PREFIX):]
+    padded = mail_drafts._DRAFT_ID_PREFIX + raw_token + ("=" * (-len(raw_token) % 4))
+    spaced = f"  {canonical}  "
+    alt_json = json.dumps({
+        "uid": "7",
+        "folder": " Drafts ",
+        "uidvalidity": 222,
+        "id": "a" * 32,
+        "v": 1,
+        "extra": "ignored",
+    }, indent=2).encode("utf-8")
+    alt_encoded = mail_drafts._DRAFT_ID_PREFIX + base64.urlsafe_b64encode(alt_json).decode("ascii")
+
+    preview = call("preview", ADMIN, draft_id=canonical)
+    call("send", ADMIN, request_id="imap-1", draft_id=canonical, version=preview["version"])
+    assert client.send.call_count == 1
+
+    for idx, variant in enumerate([padded, spaced, alt_encoded], start=2):
+        var_preview = call("preview", ADMIN, draft_id=variant)
+        assert client.preview.call_args.args == (canonical,)
+        with pytest.raises(mail.Error) as exc:
+            call("send", ADMIN, request_id=f"imap-{idx}", draft_id=variant, version=var_preview["version"])
+        assert exc.value.status == 409
+
+    assert client.send.call_count == 1
+    client.send.assert_called_once_with(canonical, "v1")
+    assert _journal_targets() == ["draft:" + canonical]
+
+
+def test_invalid_draft_id_rejected_with_400_before_provider(client):
+    for bad in ("not-a-token", "mh-draft-v1.!!!", "mh-draft-v1.e30"):
+        with pytest.raises(mail.Error) as exc:
+            call("preview", ADMIN, draft_id=bad)
+        assert exc.value.status == 400
+        with pytest.raises(mail.Error) as exc:
+            call("send", ADMIN, request_id="bad-" + bad, draft_id=bad, version="v1")
+        assert exc.value.status == 400
+        with pytest.raises(mail.Error) as exc:
+            call("draft", request_id="draft-" + bad, to="a@example.org", subject="s", body="b", draft_id=bad)
+        assert exc.value.status == 400
+
+    with pytest.raises(mail.Error) as exc:
+        call("preview", ADMIN, account="g", draft_id="bad/id")
+    assert exc.value.status == 400
+    assert client.mock_calls == []
+
+
+def test_draft_action_canonicalizes_draft_id_and_preserves_none_target(client):
+    client.draft.return_value = {"draft_id": DRAFT_ID, "version": "v1"}
+    call("draft", request_id="new-draft", to="a@example.org", subject="s", body="b")
+    assert client.draft.call_args.args[-1] is None
+
+    call("draft", request_id="edit-imap", to="a@example.org", subject="s", body="b",
+         draft_id=f" {DRAFT_ID} ")
+    assert client.draft.call_args.args[-1] == DRAFT_ID
+
+    call("draft", ADMIN, account="g", request_id="edit-gmail", to="a@example.org", subject="s", body="b",
+         draft_id=" draft-canary-1 ")
+    assert client.draft.call_args.args[-1] == "draft-canary-1"
+
+    assert _journal_targets() == [None, "draft:" + DRAFT_ID, "draft:draft-canary-1"]

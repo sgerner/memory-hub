@@ -57,6 +57,24 @@ def field(data, key, limit=256):
     return value
 
 
+def canonical_draft_id(config, value):
+    kind = config.get("provider", "imap")
+    if kind == "gmail":
+        from gmail_actions import Gmail, GmailValidationError
+        try:
+            return Gmail._validate_draft_id(value)
+        except GmailValidationError:
+            raise Error(400, "Invalid draft_id") from None
+    if kind == "imap":
+        from mail_drafts import DraftValidationError, _decode_draft_id, _encode_draft_id
+        try:
+            decoded = _decode_draft_id(value)
+        except DraftValidationError:
+            raise Error(400, "Invalid draft_id") from None
+        return _encode_draft_id(decoded["id"], decoded["folder"], decoded["uidvalidity"], decoded["uid"])
+    raise Error(400, "Unknown provider")
+
+
 def identity(account, memory_id):
     if not isinstance(memory_id, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", memory_id):
         raise Error(400, "Invalid memory_id")
@@ -237,10 +255,14 @@ def write(db, actor, allowed, account, config, action, data):
                              (account, target)).fetchone():
         raise Error(409, "Mailbox location update pending")
     if action in ("send", "draft"):
-        target = "draft:" + field(data, "draft_id", 1024) if "draft_id" in data else None
+        if action == "send" or "draft_id" in data:
+            draft_id = canonical_draft_id(config, field(data, "draft_id", 1024))
+            target = "draft:" + draft_id
+            data = dict(data, draft_id=draft_id)
+        else:
+            target = None
     if action == "send":
         version = field(data, "version", 1024)
-        field(data, "draft_id", 1024)
         if db.execute("SELECT 1 FROM actions WHERE account=? AND action='send' AND status <> 'rejected' AND target=?",
                       (account, target)).fetchone():
             raise Error(409, "Send already attempted for this draft")
@@ -325,7 +347,7 @@ def dispatch(action, data, actor, grants, policy):
     if action == "list":
         return inbox(provider(account, config, False), account, data, limit, config.get("provider") == "gmail")
     if action == "preview":
-        draft = field(data, "draft_id", 1024)
+        draft = canonical_draft_id(config, field(data, "draft_id", 1024))
         result = provider(account, config, True).preview(draft)
         if actor == "dashboard":
             minute = str(int(time.time() // 60))
