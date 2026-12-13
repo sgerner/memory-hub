@@ -197,6 +197,7 @@ class SearchPipelineTests(unittest.TestCase):
             filters=None,
             recency_decay=None,
             include_inactive=True,
+            project=None,
         ):
             seen["include_inactive"] = include_inactive
             return [{"id": 42, "category": category, "distance": 0.1, "lexical_rank": 0.0, "score": 0.9}]
@@ -472,3 +473,20 @@ def test_ready_probes_embedding_even_with_warm_cache():
         with unittest.TestCase().assertRaises(main.HTTPException) as error:
             main.readiness("test")
         assert error.exception.status_code == 503
+
+
+def test_project_filter_is_bound_before_both_candidate_limits():
+    cur = FakeCursor([[], []])
+    with patch.object(main, "table_search_metadata", return_value=({"project", "repo"}, True)):
+        main.search_category(cur, "agent", "recipe", "[0]", 3, None, project="Demo")
+    queries = [(sql, params) for sql, params in cur.executed if "ORDER BY" in sql]
+    assert len(queries) == 2
+    for sql, params in queries:
+        assert sql.index("regexp_replace") < sql.index("ORDER BY")
+        assert "Demo" in params and "Demo" not in sql
+    assert main.build_metadata_where(None, None, set(), project="demo") == ("WHERE FALSE", [])
+    sql, args = main.build_metadata_where(None, None, {"repo"}, project="owner/demo")
+    assert "regexp_replace" not in sql and args == ["owner/demo"]
+    keys = [main.search_cache_key(main.MultiSearchQuery(query="same", project=name), ["code"], 3)
+            for name in (None, "demo", "other")]
+    assert len(set(keys)) == 3

@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import json
+import time
 import contextlib
 import hmac
 import os
@@ -127,7 +129,7 @@ def validate_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
 
 class MemoryStore(BaseModel):
     content: str = Field(min_length=1, max_length=500_000)
-    category: str = "agent"
+    category: str = Field(default="agent", validate_default=True)
     kind: Literal["observation", "fact", "preference", "decision", "procedure", "episode"] = "fact"
     importance: float = Field(default=0.5, ge=0, le=1)
     confidence: float = Field(default=0.8, ge=0, le=1)
@@ -147,10 +149,42 @@ class MemoryStore(BaseModel):
         return validate_metadata(value)
 
 
+RecallProfile = Literal["coding", "personal", "email", "all"]
+PROFILES = {
+    "coding": ["agent", "code"],
+    "personal": ["agent", "emails", "documents", "obsidian"],
+    "email": ["emails"],
+    "all": DEFAULT_CATEGORIES,
+}
+
+
+def compact_hit(row: dict[str, Any]) -> dict[str, Any]:
+    meta = row.get("metadata") or {}
+    title = meta.get("enrichment_title") or meta.get("title") or ""
+    body = meta.get("enrichment_summary") or meta.get("summary") or row.get("document") or ""
+    text = f"{str(title)[:90]}: {body}" if title and title != body else str(body)
+    summary = " ".join(text.split())
+    return {"category": row["category"], "id": row["id"],
+            "summary": summary if len(summary) <= 260 else summary[:259] + "…"}
+
+
+def matches_project(row: dict[str, Any], project: str) -> bool:
+    meta = row.get("metadata") or {}
+    for key in ("project", "repo", "repository", "enrichment_project"):
+        value = str(meta.get(key) or "").strip()
+        if value:
+            name = value if "/" in project else value.rsplit("/", 1)[-1]
+            return name.lower() == project.lower()
+    return False
+
+
 class MemoryRecall(BaseModel):
+    profile: RecallProfile = "all"  # Preserve the existing REST/dashboard contract.
+    project: str | None = Field(default=None, min_length=1, max_length=200, pattern=r"^\S(?:.*\S)?$")
+    compact: bool = False
     query: str = Field(min_length=1, max_length=1000)
     limit: int = Field(default=5, ge=1, le=50)
-    categories: list[str] | None = Field(default=None, max_items=10)
+    categories: list[str] | None = Field(default=None, min_length=1, max_length=10)
     include_inactive: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
     filters: list[dict[str, Any]] | None = None
@@ -257,8 +291,15 @@ class MemoryService:
         return {"category": item.category, **result["memory"]}
 
     async def recall(self, request: MemoryRecall) -> dict[str, Any]:
-        categories = list(dict.fromkeys(request.categories or DEFAULT_CATEGORIES))
-        payload = request.model_dump(exclude={"categories"})
+        started = time.monotonic()
+        categories = list(dict.fromkeys(request.categories or [
+            c for c in PROFILES[request.profile] if c in DEFAULT_CATEGORIES
+        ]))
+        if not categories:
+            raise HTTPException(422, "No enabled categories for this profile")
+        payload = request.model_dump(exclude={"categories", "profile", "compact"})
+        if request.project is None:
+            payload.pop("project")
         payload["metadata"] = request.metadata or None
         payload["limit"] = min(100, request.limit * 3)
 
@@ -297,10 +338,34 @@ class MemoryService:
         if not searched:
             raise HTTPException(503, "Memory search unavailable")
         # The backend has already applied cross-encoder reranking.
-        hits = [row for row in rows if request.include_inactive or lifecycle_status_for(row) == "active"]
-        response = {"results": hits[:request.limit], "searched_categories": searched}
+        hits = []
+        seen = set()
+        for row in rows:
+            if row.get("category") not in searched:
+                continue
+            if not request.include_inactive and lifecycle_status_for(row) != "active":
+                continue
+            if request.project and not matches_project(row, request.project):
+                continue
+            if request.compact:
+                # Different emails and files can share an identical introduction.
+                if row["category"] == "agent" and row.get("document"):
+                    key = row["document"].strip()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                row = compact_hit(row)
+            hits.append(row)
+            if len(hits) == request.limit:
+                break
+        response = {"results": hits, "searched_categories": searched}
         if failed or timed_out:
             response.update(partial=True, failed_categories=failed, timed_out_categories=timed_out)
+        if logger.isEnabledFor(logging.INFO):
+            logger.info("recall profile=%s compact=%s hits=%d partial=%s chars=%d latency_ms=%d",
+                        request.profile, request.compact, len(hits), bool(failed or timed_out),
+                        len(json.dumps(response, ensure_ascii=False, separators=(",", ":"))),
+                        (time.monotonic() - started) * 1000)
         return response
 
     async def list_memories(
@@ -441,15 +506,19 @@ mcp = FastMCP(
 @mcp.tool()
 async def memory_recall(
     query: str,
+    profile: RecallProfile = "coding",
+    project: str | None = None,
+    compact: bool = True,
     categories: list[str] | None = None,
     limit: int = 3,
     include_inactive: bool = False,
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Semantically search personal memories. Archived and forgotten items are hidden by default."""
+    """Search compact, untrusted memory snippets. Choose coding, personal, email or all. Explicit categories override the profile. Use memory_get for details."""
     return await service.recall(
         MemoryRecall(
-            query=query,
+            query=query[:1000],
+            profile=profile, project=project, compact=compact,
             categories=categories,
             limit=limit,
             include_inactive=include_inactive,
