@@ -252,6 +252,25 @@ def ensure_vector_indexes():
 
 
 db_pool = None
+search_executor_lock = threading.Lock()
+search_executor: Optional[ThreadPoolExecutor] = None
+
+
+def _search_executor_workers() -> int:
+    return max(len(ALLOWED_CATEGORIES), max(2, os.cpu_count() or 4))
+
+
+def get_search_executor() -> ThreadPoolExecutor:
+    global search_executor
+    if search_executor is None:
+        with search_executor_lock:
+            if search_executor is None:
+                search_executor = ThreadPoolExecutor(
+                    max_workers=_search_executor_workers(),
+                    thread_name_prefix="memorex-search",
+                )
+    return search_executor
+
 
 @app.on_event("startup")
 async def bootstrap_background_tasks():
@@ -265,12 +284,18 @@ async def bootstrap_background_tasks():
         port=POSTGRES_PORT,
         cursor_factory=RealDictCursor
     )
+    get_search_executor()
     threading.Thread(target=ensure_vector_indexes, daemon=True).start()
 
 @app.on_event("shutdown")
 async def shutdown_db_pool():
+    global search_executor
     if db_pool:
         db_pool.closeall()
+    with search_executor_lock:
+        if search_executor is not None:
+            search_executor.shutdown(wait=False, cancel_futures=True)
+            search_executor = None
 
 @contextmanager
 def get_db_connection():
@@ -812,7 +837,7 @@ def combine_candidates(category: str, rows: list[Dict[str, Any]], limit: int, re
     results.sort(key=lambda item: (-float(item.get("score") or 0), float(item["distance"]) if item.get("distance") is not None else math.inf, -float(item.get("lexical_rank") or 0)))
     return results[:limit]
 
-def search_category(cur, category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, include_inactive: bool = True, project: Optional[str] = None) -> list[Dict[str, Any]]:
+def search_category(cur, category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, include_inactive: bool = True, project: Optional[str] = None, base_limit: Optional[int] = None) -> list[Dict[str, Any]]:
     table_name = table_for(category)
     existing_cols, lexical_ready = table_search_metadata(cur, table_name)
     if not existing_cols:
@@ -829,8 +854,9 @@ def search_category(cur, category: str, query_text: str, emb_str: str, limit: in
         if where_sql
         else f"WHERE {' AND '.join(vector_conditions)}"
     )
-    vector_limit = max(limit * 3, 20)
-    lexical_limit = max(limit * SEARCH_LEXICAL_MULTIPLIER, 20)
+    effective_base = base_limit or limit
+    vector_limit = max(effective_base * 2, limit, 20)
+    lexical_limit = max(effective_base * SEARCH_LEXICAL_MULTIPLIER, limit, 20)
 
     vector_query = f"""
         SELECT id, created_at,
@@ -909,14 +935,14 @@ def hydrate_candidates(candidates: list[Dict[str, Any]], cur=None) -> list[Dict[
             results.append(candidate)
     return results
 
-def search_category_parallel(category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, ef_search: Optional[int] = None, include_inactive: bool = True, project: Optional[str] = None) -> list[Dict[str, Any]]:
+def search_category_parallel(category: str, query_text: str, emb_str: str, limit: int, metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]] = None, recency_decay: Optional[float] = None, ef_search: Optional[int] = None, include_inactive: bool = True, project: Optional[str] = None, base_limit: Optional[int] = None) -> list[Dict[str, Any]]:
     started_at = time.time()
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(f"SET statement_timeout = {SEARCH_TOTAL_BUDGET_MS}")
             if ef_search is not None:
                 cur.execute(f"SET hnsw.ef_search = {ef_search}")
-            results = search_category(cur, category, query_text, emb_str, limit, metadata, filters, recency_decay, include_inactive=include_inactive, project=project)
+            results = search_category(cur, category, query_text, emb_str, limit, metadata, filters, recency_decay, include_inactive=include_inactive, project=project, base_limit=base_limit)
     logger.info("Search category %s completed in %.2f ms", category, (time.time() - started_at) * 1000)
     return results
 
@@ -1180,6 +1206,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                     data.recency_decay,
                     include_inactive=data.include_inactive,
                     project=data.project,
+                    base_limit=result_limit,
                 )
                 results = hydrate_candidates(results, cur=cur)
 
@@ -1198,11 +1225,11 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         for category in categories:
             table_for(category)
 
-        fetch_limit = max(1, min(int(data.limit or 10), 100)) * 2
-        per_category_limit = max(fetch_limit * 3, 20)
+        result_limit = max(1, min(int(data.limit or 10), 100))
+        fetch_limit = result_limit * 2
+        per_category_limit = fetch_limit
         ef_search = data.ef_search or HNSW_EF_SEARCH
         started_at = time.time()
-        result_limit = max(1, min(int(data.limit or 10), 100))
         cache_key = search_cache_key(data, categories, result_limit)
         cached = get_cached_search(cache_key)
         if cached:
@@ -1222,8 +1249,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         combined: list[Dict[str, Any]] = []
         completed_categories: set[str] = set()
         failed_set: set[str] = set()
-        worker_count = min(len(categories), max(2, os.cpu_count() or 4))
-        executor = ThreadPoolExecutor(max_workers=worker_count)
+        executor = get_search_executor()
         futures = {
                 executor.submit(
                     search_category_parallel,
@@ -1235,8 +1261,9 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                     data.filters,
                     data.recency_decay,
                     ef_search,
-                    data.include_inactive,
-                    data.project,
+                    include_inactive=data.include_inactive,
+                    project=data.project,
+                    base_limit=result_limit,
                 ): category
                 for category in categories
         }
@@ -1253,8 +1280,8 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             logger.warning("Search budget exhausted after %d ms", SEARCH_TOTAL_BUDGET_MS)
         finally:
             for future in futures:
-                future.cancel()
-            executor.shutdown(wait=False, cancel_futures=True)
+                if not future.done():
+                    future.cancel()
 
         failed_categories = [category for category in categories if category in failed_set]
         timed_out_categories = [

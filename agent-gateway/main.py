@@ -304,11 +304,15 @@ class MemoryService:
         ]))
         if not categories:
             raise HTTPException(422, "No enabled categories for this profile")
+        if request.include_inactive:
+            candidate_limit = request.limit
+        else:
+            candidate_limit = min(100, request.limit + max(5, request.limit // 2))
         payload = request.model_dump(exclude={"categories", "profile", "compact"})
         if request.project is None:
             payload.pop("project")
         payload["metadata"] = request.metadata or None
-        payload["limit"] = min(100, request.limit * 3)
+        payload["limit"] = candidate_limit
 
         async def single(category: str) -> list[dict[str, Any]]:
             result = await self.backend.post("/search", {**payload, "category": category})
