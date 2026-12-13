@@ -198,7 +198,7 @@
 										<label class="field-label" for="essl-{account.name}">Use SSL/TLS</label>
 									</div>
 								</div>
-								<div><label class="field-label" for="epw-{account.name}">Password</label><input id="epw-{account.name}" class="field-input" type="password" name="password" placeholder="Leave blank to keep existing…" /></div>
+								<div><label class="field-label" for="epw-{account.name}">Password</label><input id="epw-{account.name}" class="field-input" type="password" name="password" placeholder={account.hasPassword ? 'Leave blank to keep existing…' : 'App password or token…'} /></div>
 								<div class="flex gap-2 justify-end pt-1">
 									<button class="btn-primary" type="submit" disabled={actionBusy(`email-${account.name}`)}>
 										{actionBusy(`email-${account.name}`) ? '…' : 'save account'}
