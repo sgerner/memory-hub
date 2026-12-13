@@ -84,6 +84,15 @@ def state_id(entry):
     return entry.get("id") if isinstance(entry, dict) else None
 
 
+def is_path_under_root(path, root):
+    norm_root = os.path.normpath(root)
+    norm_path = os.path.normpath(path)
+    try:
+        return os.path.commonpath([norm_root, norm_path]) == norm_root
+    except ValueError:
+        return False
+
+
 def extract_text(file_path):
     try:
         ext = os.path.splitext(file_path)[1].lower()
@@ -93,8 +102,8 @@ def extract_text(file_path):
         if ext == ".pdf":
             return "\n".join(page.extract_text() or "" for page in PdfReader(file_path).pages)
         if ext == ".docx":
-            return docx2txt.process(file_path)
-        return None
+            return docx2txt.process(file_path) or ""
+        return ""
     except Exception as exc:
         logger.error("Failed to extract text from %s: %s", file_path, exc)
         return None
@@ -164,89 +173,150 @@ def delete_from_memory(file_path, memory_id=None):
 
 def scan_directory(settings):
     logger.info("Scanning Documents folder...")
+    cycle_started_at = utc_now()
     state = load_state()
     current_files = set()
+    protected_roots = {}
     updated_count = 0
     supported_extensions = {".txt", ".pdf", ".docx", ".xls", ".xlsx"}
 
+    def skipped_roots_details():
+        return [
+            {"path": root, "reason": reason}
+            for root, reason in protected_roots.items()
+        ]
+
     source_paths = settings["source_paths"] or [""]
     for source_path in source_paths:
-        docs_root = os.path.join(DOCS_DIR, source_path) if source_path else DOCS_DIR
+        docs_root = os.path.normpath(os.path.join(DOCS_DIR, source_path) if source_path else DOCS_DIR)
         if not os.path.exists(docs_root):
-            logger.warning("Document source %s does not exist. Skipping...", docs_root)
+            logger.warning(
+                "Document source %s does not exist. Skipping and protecting tracked files...",
+                docs_root,
+            )
+            protected_roots[docs_root] = "missing"
             continue
-        for root, _, files in os.walk(docs_root):
-            if any(part.startswith(".") for part in root.split(os.sep)):
-                continue
-            for filename in files:
-                ext = os.path.splitext(filename)[1].lower()
-                if ext not in supported_extensions:
+        try:
+            entries = os.listdir(docs_root)
+        except OSError as exc:
+            logger.warning(
+                "Document source %s is unreadable (%s). Skipping and protecting tracked files...",
+                docs_root,
+                exc,
+            )
+            protected_roots[docs_root] = "unreadable"
+            continue
+        if not entries and any(is_path_under_root(tracked_path, docs_root) for tracked_path in state):
+            logger.warning(
+                "Document source %s is empty while tracked files exist. Skipping and protecting tracked files...",
+                docs_root,
+            )
+            protected_roots[docs_root] = "empty"
+            continue
+
+        def handle_walk_error(exc, current_root=docs_root):
+            logger.warning(
+                "Error walking document source %s (%s). Protecting tracked files under this root.",
+                current_root,
+                exc,
+            )
+            protected_roots[current_root] = "walk_error"
+
+        try:
+            for root, _, files in os.walk(docs_root, onerror=handle_walk_error):
+                if any(part.startswith(".") for part in root.split(os.sep)):
                     continue
-                file_path = os.path.join(root, filename)
-                current_files.add(file_path)
-                try:
-                    mtime = os.path.getmtime(file_path)
-                    previous = state.get(file_path)
-                    if previous is not None and state_mtime(previous) >= mtime:
+                for filename in files:
+                    ext = os.path.splitext(filename)[1].lower()
+                    if ext not in supported_extensions:
                         continue
-                    content = (
-                        f"Spreadsheet Document: {filename}"
-                        if ext in {".xls", ".xlsx"}
-                        else extract_text(file_path)
-                    )
-                    if not content or not content.strip():
-                        state[file_path] = {"mtime": mtime, "id": state_id(previous)}
-                        continue
-                    memory_id = push_to_memory(
-                        file_path,
-                        content,
-                        mtime,
-                        settings["content_limit"],
-                        state_id(previous),
-                    )
-                    if memory_id:
-                        state[file_path] = {"mtime": mtime, "id": memory_id}
-                        updated_count += 1
-                        if updated_count % 50 == 0:
+                    file_path = os.path.join(root, filename)
+                    current_files.add(file_path)
+                    try:
+                        mtime = os.path.getmtime(file_path)
+                        previous = state.get(file_path)
+                        if previous is not None and state_mtime(previous) >= mtime:
+                            continue
+                        content = (
+                            f"Spreadsheet Document: {filename}"
+                            if ext in {".xls", ".xlsx"}
+                            else extract_text(file_path)
+                        )
+                        if content is None:
+                            continue
+                        if not content.strip():
+                            state[file_path] = {"mtime": mtime, "id": state_id(previous)}
+                            continue
+                        memory_id = push_to_memory(
+                            file_path,
+                            content,
+                            mtime,
+                            settings["content_limit"],
+                            state_id(previous),
+                        )
+                        if memory_id:
+                            state[file_path] = {"mtime": mtime, "id": memory_id}
+                            updated_count += 1
+                            if updated_count % 50 == 0:
+                                save_state(state)
+                        else:
                             save_state(state)
-                    else:
-                        save_state(state)
-                        logger.warning(
-                            "Memory backend is busy; deferring remaining documents until the next scan."
-                        )
-                        save_status(
-                            {
-                                "service": "docs-worker",
-                                "status": "deferred",
-                                "last_cycle_started_at": utc_now(),
-                                "last_cycle_finished_at": utc_now(),
-                                "items_processed": updated_count,
-                                "source_paths": source_paths,
-                                "updated_at": utc_now(),
-                            }
-                        )
-                        return
-                except Exception as exc:
-                    logger.error("Error processing %s: %s", file_path, exc)
+                            logger.warning(
+                                "Memory backend is busy; deferring remaining documents until the next scan."
+                            )
+                            finished_at = utc_now()
+                            save_status(
+                                {
+                                    "service": "docs-worker",
+                                    "status": "deferred",
+                                    "last_cycle_started_at": cycle_started_at,
+                                    "last_cycle_finished_at": finished_at,
+                                    "items_processed": updated_count,
+                                    "source_paths": source_paths,
+                                    "details": {
+                                        "skipped_roots": skipped_roots_details(),
+                                    },
+                                    "updated_at": finished_at,
+                                }
+                            )
+                            return
+                    except Exception as exc:
+                        logger.error("Error processing %s: %s", file_path, exc)
+        except OSError as exc:
+            logger.warning(
+                "Error walking document source %s (%s). Protecting tracked files under this root.",
+                docs_root,
+                exc,
+            )
+            protected_roots[docs_root] = "walk_error"
 
     deleted_count = 0
+    protected_count = 0
     for missing_file in set(state) - current_files:
+        if any(is_path_under_root(missing_file, root) for root in protected_roots):
+            protected_count += 1
+            continue
         if delete_from_memory(missing_file, state_id(state[missing_file])):
             del state[missing_file]
             deleted_count += 1
     save_state(state)
     logger.info("Scan complete. %s documents updated. %s deleted.", updated_count, deleted_count)
+    finished_at = utc_now()
     save_status(
         {
             "service": "docs-worker",
             "status": "idle",
-            "last_cycle_started_at": utc_now(),
-            "last_cycle_finished_at": utc_now(),
-            "last_success_at": utc_now(),
+            "last_cycle_started_at": cycle_started_at,
+            "last_cycle_finished_at": finished_at,
+            "last_success_at": finished_at,
             "items_processed": updated_count,
             "items_deleted": deleted_count,
             "source_paths": source_paths,
-            "updated_at": utc_now(),
+            "details": {
+                "skipped_roots": skipped_roots_details(),
+                "protected_files": protected_count,
+            },
+            "updated_at": finished_at,
         }
     )
 
