@@ -18,18 +18,36 @@ test('safe links are kept and unsafe schemes are demoted to plain text', () => {
 	assert.equal(safeHref('http://example.com'), 'http://example.com');
 	assert.equal(safeHref('mailto:a@example.com'), 'mailto:a@example.com');
 	assert.equal(safeHref('/memories/agent/1'), '/memories/agent/1');
+	assert.equal(safeHref('#section-1'), '#section-1');
+	assert.equal(safeHref('./sibling'), './sibling');
+	assert.equal(safeHref('../parent'), '../parent');
+	assert.equal(safeHref('memories/agent/1'), 'memories/agent/1');
+	assert.equal(safeHref('<https://example.com/angle>'), 'https://example.com/angle');
+	assert.equal(safeHref('https://example.com/titled "Example"'), 'https://example.com/titled');
 	assert.equal(safeHref('javascript:alert(1)'), null);
 	assert.equal(safeHref('data:text/html,<b>x</b>'), null);
 	assert.equal(safeHref('//evil.example/phish'), null);
 	assert.equal(safeHref('vbscript:msgbox'), null);
+	assert.equal(safeHref('\u0001canaryscheme:inert-marker'), null);
+	assert.equal(safeHref('\u000bjavascript:x'), null);
+	assert.equal(safeHref('\u001fdata:text/plain,x'), null);
+	assert.equal(safeHref('https://example.com/\u0007bell'), null);
+	assert.equal(safeHref('https://example.com/a\tb'), null);
+	assert.equal(safeHref('https://example.com/a\nb'), null);
+	assert.equal(safeHref('https://example.com/\u007fdel'), null);
+	assert.equal(safeHref('/\\example.invalid'), null);
+	assert.equal(safeHref('\\\\example.invalid'), null);
+	assert.equal(safeHref('http://[::1'), null);
 
-	const blocks = parseMarkdown('[ok](https://example.com) [bad](javascript:alert(1)) [also](data:text/html,x)');
+	const blocks = parseMarkdown(
+		'[ok](https://example.com) [bad](javascript:alert(1)) [also](data:text/html,x) [c0](\u0001canaryscheme:inert-marker) [bs](/\\example.invalid)'
+	);
 	if (blocks[0].type !== 'paragraph') throw new Error('expected paragraph');
 	const hrefs = blocks[0].segments.map((s) => s.href);
 	assert.ok(hrefs.includes('https://example.com'));
 	assert.equal(
 		blocks[0].segments.filter((s) => s.href === null).map((s) => s.text.trim()).filter(Boolean).join(' '),
-		'bad also'
+		'bad also c0 bs'
 	);
 });
 

@@ -34,23 +34,31 @@ export type MarkdownBlock =
 
 type Marks = { bold: boolean; italic: boolean; strike: boolean };
 
+const SAFE_HREF_BASE = 'https://memory.invalid';
+const ALLOWED_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
+const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+
 export function safeHref(raw: string): string | null {
 	const value = raw.trim();
 	if (!value) return null;
 	// Strip a trailing Markdown title: [text](url "title")
 	const match = value.match(/^(\S+)(?:\s+["'(].*)?$/s);
 	const url = (match ? match[1] : value).replace(/^<|>$/g, '');
-	if (!url || /\s/.test(url)) return null;
+	if (!url || /\s/.test(url) || /[\u0000-\u001f\u007f\\]/.test(url)) return null;
 	if (url.startsWith('//')) return null;
-	if (/^(https?|mailto):/i.test(url)) return url;
-	// Same-site relative targets only (no protocol-relative, no scheme).
-	if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return null;
-	if (url.startsWith('/') || url.startsWith('#') || url.startsWith('./') || url.startsWith('../')) {
-		return url;
+
+	let parsed: URL;
+	try {
+		parsed = new URL(url, SAFE_HREF_BASE);
+	} catch {
+		return null;
 	}
-	// Bare relative path such as "memories/agent/1" — keep readable & safe.
-	if (!url.includes('\\')) return url;
-	return null;
+
+	if (SCHEME_RE.test(url)) {
+		return ALLOWED_PROTOCOLS.has(parsed.protocol) ? url : null;
+	}
+
+	return parsed.origin === SAFE_HREF_BASE ? url : null;
 }
 
 function parseInline(text: string, marks: Marks = { bold: false, italic: false, strike: false }): InlineSegment[] {
