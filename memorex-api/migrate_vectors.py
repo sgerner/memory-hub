@@ -208,6 +208,8 @@ async def get_embedding(session, text):
 
 async def process_row(session, table_name, row, conn, db_lock):
     embedding_text = row.get("embedding_source_text") or row["document"]
+    lease_started_at = row.get("embedding_started_at")
+    lease_attempts = row.get("embedding_attempts")
     emb = await get_embedding(session, embedding_text)
     now_str = str(time.time())
     if emb:
@@ -223,14 +225,21 @@ async def process_row(session, table_name, row, conn, db_lock):
                         embedding_error = NULL,
                         embedding_available_at = NULL
                     WHERE id = %s
+                      AND embedding_status = 'processing'
+                      AND embedding_started_at = %s
+                      AND embedding_attempts = %s
                     """,
-                    (emb_str, now_str, row["id"]),
+                    (emb_str, now_str, row["id"], lease_started_at, lease_attempts),
                 )
+                updated = cur.rowcount == 1
             conn.commit()
+        if not updated:
+            print(f"Skipping stale embedding completion for {table_name} id={row['id']} (lease lost).")
+            return False
         return True
 
     failure_message = "Failed to generate embedding."
-    retry_after = str(time.time() + min(3600, max(60, 30 * max(1, int(row.get("embedding_attempts") or 1)))))
+    retry_after = str(time.time() + min(3600, max(60, 30 * max(1, int(lease_attempts or 1)))))
     async with db_lock:
         with conn.cursor() as cur:
             cur.execute(
@@ -241,10 +250,17 @@ async def process_row(session, table_name, row, conn, db_lock):
                     embedding_available_at = %s,
                     embedding_finished_at = %s
                 WHERE id = %s
+                  AND embedding_status = 'processing'
+                  AND embedding_started_at = %s
+                  AND embedding_attempts = %s
                 """,
-                (failure_message, retry_after, now_str, row["id"]),
+                (failure_message, retry_after, now_str, row["id"], lease_started_at, lease_attempts),
             )
+            updated = cur.rowcount == 1
         conn.commit()
+    if not updated:
+        print(f"Skipping stale embedding retry for {table_name} id={row['id']} (lease lost).")
+        return False
     return False
 
 
@@ -286,7 +302,10 @@ async def migrate_table(category):
                 SELECT COUNT(*) as count
                 FROM {table_name}
                 WHERE (
-                    embedding IS NULL
+                    (
+                        embedding IS NULL
+                        AND COALESCE(embedding_status, 'pending') <> 'processing'
+                    )
                     OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry')
                     OR (
                         embedding_status = 'processing'
@@ -321,7 +340,10 @@ async def migrate_table(category):
                     SELECT id, document, embedding_source_text
                     FROM {table_name}
                     WHERE (
-                        embedding IS NULL
+                        (
+                            embedding IS NULL
+                            AND COALESCE(embedding_status, 'pending') <> 'processing'
+                        )
                         OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry')
                         OR (
                             embedding_status = 'processing'
@@ -344,6 +366,7 @@ async def migrate_table(category):
                 RETURNING t.id,
                           claimed.document,
                           claimed.embedding_source_text,
+                          t.embedding_started_at,
                           COALESCE(t.embedding_attempts, 0) AS embedding_attempts
                 """,
                 (min(BATCH_SIZE, total_todo), started_at),
@@ -507,7 +530,10 @@ async def main():
                         SELECT
                             COUNT(*) AS total_count,
                             COUNT(*) FILTER (
-                                WHERE CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
+                                WHERE (
+                                    COALESCE(embedding_status, 'pending') <> 'processing'
+                                    AND CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
+                                )
                                    OR (
                                        embedding_status = 'processing'
                                        AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
