@@ -131,23 +131,31 @@ def journal():
     db.row_factory = sqlite3.Row
     db.execute("""CREATE TABLE IF NOT EXISTS actions (
         action_id TEXT PRIMARY KEY, actor TEXT, account TEXT, action TEXT, request_id TEXT,
-        fingerprint TEXT, target TEXT, status TEXT, result TEXT, reversal TEXT, relocation TEXT,
+        fingerprint TEXT, target TEXT, status TEXT, result TEXT, reversal TEXT, relocation TEXT, sync_attempts INTEGER DEFAULT 0,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(actor, request_id))""")
     return db
 
 
-def reconcile(db, account):
-    # Retry only a verified location update, never replay an IMAP/SMTP mutation.
-    rows = db.execute("SELECT action_id, relocation FROM actions WHERE account=? "
-                      "AND relocation IS NOT NULL ORDER BY rowid LIMIT 5", (account,)).fetchall()
-    for row in rows:
-        try:
-            backend("relocate", **json.loads(row["relocation"]))
-        except Exception:
-            return
-        with db:
-            db.execute("UPDATE actions SET status='completed', relocation=NULL WHERE action_id=?",
-                       (row["action_id"],))
+def reconcile(db, account, action_id=None):
+    # A new move syncs its own row. History rotates through failed updates,
+    # so an identity conflict cannot starve subsequent messages.
+    row = db.execute("""SELECT action_id, relocation FROM actions
+                        WHERE account=? AND relocation IS NOT NULL
+                        AND (? IS NULL OR action_id=?)
+                        ORDER BY sync_attempts, rowid LIMIT 1""",
+                     (account, action_id, action_id)).fetchone()
+    if not row:
+        return
+    with db:
+        db.execute("UPDATE actions SET sync_attempts=sync_attempts+1 WHERE action_id=?",
+                   (row["action_id"],))
+    try:
+        backend("relocate", **json.loads(row["relocation"]))
+    except Exception:
+        return
+    with db:
+        db.execute("UPDATE actions SET status='completed', relocation=NULL WHERE action_id=?",
+                   (row["action_id"],))
 
 
 def history(db, actor, accounts, limit):
@@ -176,7 +184,14 @@ def mutate(client, action, data, account, current, reversal):
                             field(data, "body", 120000), current,
                             field(data, "draft_id", 1024) if "draft_id" in data else None)
     if action == "send":
-        return client.send(field(data, "draft_id", 1024), field(data, "version", 1024))
+        from mail_drafts import DraftConfigError, DraftConflict, SubmissionNotStarted
+        from gmail_actions import GmailConflictError
+        try:
+            return client.send(field(data, "draft_id", 1024), field(data, "version", 1024))
+        except (DraftConflict, GmailConflictError):
+            raise Error(409, "Draft changed. Review it again before sending.") from None
+        except (DraftConfigError, SubmissionNotStarted):
+            raise Error(409, "Submission did not start. Check SMTP settings and preview again.") from None
     if action == "undo":
         if reversal.get("restore_inbox"):
             return client.restore_inbox(current)
@@ -199,7 +214,6 @@ def mutate(client, action, data, account, current, reversal):
 def write(db, actor, allowed, account, config, action, data):
     request_id = field(data, "request_id", 128)
     fingerprint = digest(json.dumps([action, data], sort_keys=True))
-    reconcile(db, account)
     old = db.execute("SELECT * FROM actions WHERE actor=? AND request_id=?", (actor, request_id)).fetchone()
     if old:
         if old["fingerprint"] == fingerprint and old["status"] == "completed":
@@ -227,7 +241,7 @@ def write(db, actor, allowed, account, config, action, data):
     if action == "send":
         version = field(data, "version", 1024)
         field(data, "draft_id", 1024)
-        if db.execute("SELECT 1 FROM actions WHERE account=? AND action='send' AND target=?",
+        if db.execute("SELECT 1 FROM actions WHERE account=? AND action='send' AND status <> 'rejected' AND target=?",
                       (account, target)).fetchone():
             raise Error(409, "Send already attempted for this draft")
         # Only a dashboard preview issues a matching short-lived approval challenge.
@@ -266,7 +280,7 @@ def write(db, actor, allowed, account, config, action, data):
 
 
     if relocation:
-        reconcile(db, account)
+        reconcile(db, account, key)
         if db.execute("SELECT relocation FROM actions WHERE action_id=?", (key,)).fetchone()[0]:
             raise Error(503, "Mailbox changed. Index update pending. Refresh history to retry sync.")
     return result

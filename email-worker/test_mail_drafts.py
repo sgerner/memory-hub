@@ -664,7 +664,7 @@ class DraftsTests(unittest.TestCase):
         created = self.create_simple()
         self.smtp_control["login_error"] = smtplib.SMTPAuthenticationError(
             535, b"canary-password-banner")
-        with self.assertRaises(DraftUpstreamError) as caught:
+        with self.assertRaises(mail_drafts.SubmissionNotStarted) as caught:
             self.drafts.send(created["draft_id"], created["version"])
         self.assertNotIn("canary-password-banner", str(caught.exception))
         self.assertNotIn("smtp-secret", str(caught.exception))

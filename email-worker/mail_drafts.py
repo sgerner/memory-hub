@@ -171,6 +171,10 @@ class DraftUpstreamError(DraftError, RuntimeError):
     status = 502
 
 
+class SubmissionNotStarted(DraftUpstreamError):
+    """SMTP failed before the first attempt to submit message data."""
+
+
 # --------------------------------------------------------------------------
 # Small shared helpers (worker-backed when available, local fallbacks else)
 # --------------------------------------------------------------------------
@@ -968,6 +972,7 @@ class Drafts:
         settings = self._smtp_settings()
         validated_host = _validate_host(settings["host"], settings["port"])
         context = ssl.create_default_context()
+        submitting = False
         try:
             if settings["security"] == "ssl":
                 smtp_ctx = SMTP_SSL(validated_host, port=settings["port"],
@@ -982,6 +987,7 @@ class Drafts:
                     server.ehlo()
                 if settings["user"] is not None:
                     server.login(settings["user"], settings["password"])
+                submitting = True
                 refused = server.send_message(message, from_addr=sender,
                                               to_addrs=[to_addr])
         except DraftError:
@@ -989,7 +995,8 @@ class Drafts:
         except Exception as exc:
             logger.warning("SMTP send failed for account %s (%s)",
                            self._account_name, type(exc).__name__)
-            raise DraftUpstreamError(
+            error = DraftUpstreamError if submitting else SubmissionNotStarted
+            raise error(
                 f"SMTP send failed for account: {self._account_name}") from None
         if refused:
             raise DraftUpstreamError(

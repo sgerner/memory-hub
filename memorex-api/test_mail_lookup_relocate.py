@@ -241,6 +241,18 @@ class MailPostgresTests(unittest.TestCase):
         self.assertEqual(row["message_id"], "<ABC@example.test>")
         self.assertEqual(row["lifecycle_status"], "active")
 
+    def test_delayed_reconciliation_cannot_overwrite_a_later_move(self):
+        initial = self._row(1)
+        stale = api.MailRelocateRequest(
+            account="mine@example.test", memory_id="1", message_id="ABC@example.test",
+            folder="Archive", uid=43, uidvalidity="12",
+            previous={"message_id": "ABC@example.test", "folder": "Old", "uid": 1, "uidvalidity": "9"},
+        )
+        with self.assertRaises(api.HTTPException) as error:
+            api.mail_relocate(stale, token="test")
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertEqual(self._row(1), initial)
+
     def test_relocate_location_collision_conflict(self):
         with self.assertRaises(api.HTTPException) as ctx:
             api.mail_relocate(

@@ -63,6 +63,7 @@ Use `MEMORY_HUB_PROFILE` or `--profile` to select coding, email, personal or all
 Mail is off by default. It is available only with the `personal`, `email`, or `all` profile (via `--profile` or `MEMORY_HUB_PROFILE`; the default `coding` profile has no mail commands) and only with the separate `MEMORY_MAIL_TOKEN`, which is sent as the Bearer token for mail requests only — never `MEMOREX_TOKEN`. Commands post to gateway `POST /v1/mail/{action}`:
 
 ```bash
+export MEMORY_HUB_PROFILE=email
 export MEMORY_MAIL_TOKEN=replace-with-mail-token
 memorex mail list --account personal
 memorex mail list --account personal --folder INBOX --limit 20 --before-uid 123

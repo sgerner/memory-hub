@@ -67,7 +67,7 @@ Each write requires a unique request ID. Reuse the same ID and identical payload
 Run one mail service instance. Preserve the `mail-journal` Docker volume, including across restores. It contains request fingerprints, action results, draft references and mailbox identities, without draft bodies. Back it up separately from the worker data directory using a consistent SQLite snapshot. Losing this volume loses replay protection.
 
 - **sync_pending** means a verified move awaits index reconciliation. Refresh history to retry the metadata update without moving again.
-- **uncertain** means completion could not be established. Check the provider before taking further action. A send attempt blocks another send for the same draft ID, even after a timeout.
-- **rejected** means the request failed validation. Correct the input and use a new request ID.
+- **uncertain** means completion could not be established. Check the provider before taking further action. A send with uncertain delivery blocks another send for the same draft ID, even after a timeout.
+- **rejected** means the request failed validation. Correct the input and use a new request ID. Stale previews and SMTP failures before submission allow a fresh review.
 
 A mailbox changed outside Memory Hub can leave a stale index location. Identity checks fail closed. Reconcile the stored location against the provider before retrying a mutation.

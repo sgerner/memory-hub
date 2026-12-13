@@ -115,3 +115,40 @@ def test_lost_relocate_response_retries_only_index(client, monkeypatch):
     assert call("archive", request_id="move", memory_id="4")["status"] == "completed"
     client.archive.assert_called_once()
     assert backend.call_count == 2
+
+
+@pytest.mark.parametrize("reason", ["stale", "auth"])
+def test_rejected_send_allows_new_review(client, reason):
+    from mail_drafts import DraftConflict, SubmissionNotStarted
+    failure = DraftConflict("changed") if reason == "stale" else SubmissionNotStarted("auth failed")
+    client.preview.side_effect = [dict(version=version, draft_id="d") for version in ("v1", "v2")]
+    client.send.side_effect = [failure, {}]
+    first = call("preview", ADMIN, draft_id="d")
+    with pytest.raises(mail.Error):
+        call("send", ADMIN, request_id="1", draft_id="d", version=first["version"])
+    assert call("history", ADMIN)["actions"][0]["status"] == "rejected"
+    second = call("preview", ADMIN, draft_id="d")
+    call("send", ADMIN, request_id="2", draft_id="d", version=second["version"])
+    client.send.assert_called_with("d", "v2")
+
+
+def test_timeout_blocks_even_a_fresh_send(client):
+    client.preview.side_effect = lambda did: dict(version="v1", draft_id=did)
+    client.send.side_effect = TimeoutError()
+    for key in ("a", "b"):
+        preview = call("preview", ADMIN, draft_id="d")
+        with pytest.raises(mail.Error):
+            call("send", ADMIN, request_id=key, draft_id="d", version=preview["version"])
+    client.send.assert_called_once()
+
+
+def test_conflicting_relocation_does_not_block_other_moves(client, monkeypatch):
+    client.archive.return_value = {"identity": dict(ID, uid=9, folder="Archive")}
+    backend = Mock(side_effect=[RuntimeError(), {}, {}])
+    monkeypatch.setattr(mail, "backend", backend)
+    with pytest.raises(mail.Error):
+        call("archive", request_id="one", memory_id="4")
+    assert call("archive", request_id="two", memory_id="5")["status"] == "completed"
+    assert backend.call_args.kwargs["memory_id"] == "5"
+    assert all(item["status"] == "completed" for item in call("history")["actions"])
+    assert client.archive.call_count == 2
