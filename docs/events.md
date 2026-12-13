@@ -35,3 +35,9 @@ For large histories, add `--history-batches 10`. Each round handles up to
 under the same pump lock. Run on the personal bridge host with HUB_HOME
 set to its state parent. The ordinary path handles any remaining deletions.
 Repeat without --seed to resume. No history scan creates reminders.
+
+For ongoing service, schedule `scripts/pilot-jobs.sh events` each minute and
+`scripts/pilot-jobs.sh headers` every two minutes. They use independent locks.
+Header repair ends after the final eligible page and leaves a headers.done
+marker under HUB_HOME. Review header-errors.log if a batch fails. Remove the
+marker to resume, or additionally reset the worker checkpoint for a fresh pass.
