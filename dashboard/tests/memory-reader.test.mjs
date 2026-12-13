@@ -135,19 +135,14 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		const form = new URLSearchParams({ query: 'decision', category: '' });
 		const recallRes = await fetch(`${baseUrl}/?/recall`, {
 			method: 'POST',
-			headers: { 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
+			headers: { accept: 'text/html', 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
 			body: form.toString()
 		});
 		assert.equal(recallRes.status, 200, `recall action failed; stderr=${stderr}`);
-		// Without a browser, SvelteKit answers form actions with JSON data;
-		// the result set flows into the same memoryHref anchor used by the
-		// server-rendered list (asserted above and statically below).
+		// Check both rendered lists, including implementations sharing one row snippet.
 		const recallBody = await recallRes.text();
-		assert.ok(recallBody.includes('mem-1'), 'recall should return the matching memory');
-		const { readFile } = await import('node:fs/promises');
-		const homeSource = await readFile(path.join(dashboardDir, 'src/routes/+page.svelte'), 'utf-8');
-		const linkUses = homeSource.split('memoryHref(memory.category, memory.id)').length - 1;
-		assert.ok(linkUses >= 2, `expected reader links in both recall and list, found ${linkUses}`);
+		const links = recallBody.split('href="/memories/agent/mem-1"').length - 1;
+		assert.ok(links >= 2, 'both recall and recent memories should link to the reader');
 
 		// Agent reader: markdown rendered safely, provenance + copy without an original.
 		const readerRes = await fetch(`${baseUrl}/memories/agent/mem-1`);

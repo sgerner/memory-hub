@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
 	import { goto } from '$app/navigation';
+	import Icon from '$lib/Icon.svelte';
+	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade, fly } from 'svelte/transition';
 	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
 	import { memoryHref } from '$lib/memory-reader';
@@ -10,9 +12,17 @@
 	let pendingAction = $state<string | null>(null);
 	const loadingRows = [0, 1, 2];
 
+	function closeMenu(target?: Node) {
+		const menu = document.querySelector<HTMLDetailsElement>('details[name="actions"][open]');
+		if (!menu || (target && menu.contains(target))) return;
+		menu.open = false;
+		if (!target) menu.querySelector('summary')?.focus();
+	}
+
 	const makeEnhancer = (action: string) => {
 		return () => {
 			pendingAction = action;
+			closeMenu();
 			return async ({ update }: { update: () => Promise<void> }) => {
 				try { await update(); } finally { pendingAction = null; }
 			};
@@ -60,360 +70,201 @@
 
 	const actionBusy = (...actions: string[]) => actions.includes(pendingAction ?? '');
 
-	const runtimeDotClass = (status: string) => {
-		if (status === 'running' || status === 'healthy' || status === 'ok' || status === 'busy') return 'running';
-		if (status === 'error') return 'error';
-		if (status === 'deferred' || status === 'queued' || status === 'degraded') return 'warn';
-		return 'idle';
+	const duration = $derived(prefersReducedMotion.current ? 0 : 180);
+	let recording = $state(false);
+	let draft = $state("");
+	let kind = $state("fact");
+	let retention = $state("normal");
+	let searchCategory = $state("");
+	let queryInput = $state<HTMLTextAreaElement>();
+	let recordInput = $state<HTMLTextAreaElement>();
+	const categories: Record<string, { title: string; icon: 'agent' | 'mail' | 'note' | 'file' | 'code' }> = {
+		agent: { title: 'Agent', icon: 'agent' },
+		emails: { title: 'Email', icon: 'mail' },
+		obsidian: { title: 'Obsidian', icon: 'note' },
+		documents: { title: 'Documents', icon: 'file' },
+		code: { title: 'Code', icon: 'code' }
 	};
-
-	const runtimeReason = (entry: { data?: Record<string, unknown> | null }) => {
-		const rawStatus = String(entry.data?.status ?? 'unknown');
-		if (['idle','running','healthy','ok','busy'].includes(rawStatus)) return '';
-		if (entry.data?.last_error) return String(entry.data.last_error).slice(0, 60);
-		if (rawStatus === 'deferred' || rawStatus === 'queued') return 'Waiting for next cycle';
-		if (rawStatus === 'degraded') return 'Running degraded';
-		if (rawStatus === 'stalled') return 'Stalled – needs attention';
-		return '';
-	};
-
-	// Active view: 'query' | 'store' | 'records'
-	let activeView = $state<'query' | 'store'>('query');
-
-	const statusPillClass = (status: string) =>
-		status === 'active' ? 'active' : status === 'forgotten' ? 'forgotten' : 'archived';
+	function shortcut(event: KeyboardEvent) {
+		if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey ||
+			(event.target instanceof HTMLElement && event.target.closest('textarea, input, select, [contenteditable]'))) return;
+		event.preventDefault();
+		(recording ? recordInput : queryInput)?.focus();
+	}
 </script>
 
-<svelte:head>
-	<title>Memory Hub</title>
-</svelte:head>
+<svelte:head><title>Memory Hub</title></svelte:head>
+<svelte:window onkeydown={(event) => {
+	if (event.key === 'Escape') closeMenu();
+	shortcut(event);
+}} onclick={(event) => closeMenu(event.target as Node)} />
 
-<main id="main-content" tabindex="-1" class="shell pb-24 pt-8 md:pt-12 scroll-mt-24 outline-none">
-	<h1 class="sr-only">Memory Hub Overview</h1>
-
-	<!-- Flash messages -->
+<main id="main-content" tabindex="-1" class="mx-auto w-full max-w-5xl min-w-0 outline-none">
+	<header class="relative isolate flex min-h-28 items-center justify-between gap-4 overflow-hidden sm:min-h-36">
+		<svg aria-hidden="true" viewBox="0 0 660 150" class="pointer-events-none absolute right-0 -z-10 h-full w-3/4 opacity-35 sm:opacity-80" preserveAspectRatio="none">
+			<defs>
+				<linearGradient id="wave">
+					<stop stop-color="currentColor" stop-opacity="0"/>
+					<stop offset=".32" class="text-secondary-300" stop-color="currentColor"/>
+					<stop offset=".6" class="text-primary-400" stop-color="currentColor"/>
+					<stop offset="1" class="text-tertiary-400" stop-color="currentColor" stop-opacity="0"/>
+				</linearGradient>
+			</defs>
+			{#each Array(33) as _, i}
+				<path fill="none" stroke="url(#wave)" stroke-width="1" d={`M0 ${100-i} C180 ${100-i*3.2} 184 ${-35+i*7} 308 ${64+i*1.7} S450 ${-48+i*6} 660 ${71+i*1.2}`}/>
+			{/each}
+		</svg>
+		<h1 class="text-3xl font-semibold tracking-tight sm:text-5xl">Memory</h1>
+		<button class="btn min-h-11 preset-tonal-surface text-sm font-medium" onclick={() => recording = !recording}>
+			<Icon name={recording ? 'search' : 'add'} size={18}/>{recording ? 'Search' : 'New memory'}
+		</button>
+	</header>
 	{#if data.backendError}
-		<div class="font-mono text-xs text-error-400 border border-error-400/20 bg-error-900/20 px-4 py-3 mb-8" transition:fade>
-			<span class="opacity-50 mr-2">!</span>{data.backendError}
-		</div>
+		<p role="alert" class="card preset-tonal-error mb-5 p-4" transition:fade={{duration}}>{data.backendError}</p>
 	{/if}
 	{#if form?.message}
-		<div class="font-mono text-xs text-primary-300 border border-primary-400/20 bg-primary-900/10 px-4 py-3 mb-8" transition:fade>
-			<span class="opacity-50 mr-2">→</span>{form.message}
-		</div>
+		<p role="status" class="card preset-tonal mb-5 p-4" transition:fade={{duration}}>{form.message}</p>
 	{/if}
 
-	<!-- ══════════════════════════════════════════════════════════════════════
-	     COMMAND INTERFACE
-	     ══════════════════════════════════════════════════════════════════ -->
-	<div class="max-w-3xl mx-auto mb-16 md:mb-20">
-
-		<!-- Mode toggle -->
-		<div class="flex items-center gap-6 mb-8">
-			<button
-				type="button"
-				aria-pressed={activeView === 'query'}
-				onclick={() => { activeView = 'query'; }}
-				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300 {activeView === 'query' ? 'text-primary-300 border-primary-400' : 'text-subtle border-transparent hover:text-muted'}"
-			>
-				Query
+	{#if !recording}
+		<form method="POST" action="?/recall" use:enhance={makeEnhancer('recall')} aria-busy={actionBusy('recall')}
+			class="card preset-filled-surface-100-900 grid grid-cols-[1fr_auto] items-center gap-3 p-3 shadow-lg focus-within:ring-2 focus-within:ring-primary-400 sm:grid-cols-[1fr_auto_auto]"
+			in:fly={{ y: 6, duration }}>
+			<label class="col-span-2 flex min-w-0 items-center gap-3 px-2 sm:col-span-1">
+				<span class="text-surface-300"><Icon name="search" size={22}/></span>
+				<span class="sr-only">Search query</span>
+				<textarea bind:this={queryInput} id="query-input" class="field-sizing-content min-h-11 max-h-32 w-full resize-none bg-transparent py-2.5 outline-none placeholder:text-surface-300"
+					name="query" rows="1" placeholder="Search your memories…" required
+					onkeydown={(e) => {
+						if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+							e.preventDefault();
+							if (!pendingAction) e.currentTarget.form?.requestSubmit();
+						}
+					}}>{form?.operation === 'recall' ? form.query : ''}</textarea>
+				<kbd class="badge preset-tonal hidden lg:inline-flex">/</kbd>
+			</label>
+			<select bind:value={searchCategory} id="query-category" class="select min-h-11 text-sm" aria-label="Search category" name="category">
+				<option value="">All categories</option>
+				{#each data.categories as cat}<option value={cat}>{categories[cat].title}</option>{/each}
+			</select>
+			<button class="btn preset-filled-primary-400-600 min-h-11 font-medium" type="submit" disabled={actionBusy('recall')}>
+				{actionBusy('recall') ? 'Searching…' : 'Search'} <Icon name="arrow" size={17}/>
 			</button>
-			<button
-				type="button"
-				aria-pressed={activeView === 'store'}
-				onclick={() => { activeView = 'store'; }}
-				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300 {activeView === 'store' ? 'text-primary-300 border-primary-400' : 'text-subtle border-transparent hover:text-muted'}"
-			>
-				Record
-			</button>
-		</div>
+		</form>
+	{:else}
+		<form method="POST" action="?/store" use:enhance={makeEnhancer('store')} aria-busy={actionBusy('store')} class="space-y-4" in:fly={{ y: 6, duration }}>
+			<label class="label">
+				<span>Memory content</span>
+				<textarea bind:this={recordInput} bind:value={draft} id="record-content" class="textarea min-h-28" name="content" placeholder="What should your agents remember?" required></textarea>
+			</label>
+			<div class="grid gap-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
+				<label class="label">Memory kind
+					<select bind:value={kind} id="record-kind" class="select min-h-11" name="kind">
+						{#each ['fact','preference','decision','procedure','observation','episode'] as option}
+							<option value={option}>{option}</option>
+						{/each}
+					</select>
+				</label>
+				<label class="label">Retention
+					<select bind:value={retention} id="record-retention" class="select min-h-11" name="retention">
+						{#each ['normal','durable','ephemeral'] as option}<option>{option}</option>{/each}
+					</select>
+				</label>
+				<button class="btn preset-filled-primary-400-600 min-h-11" disabled={actionBusy('store')}>{actionBusy('store') ? 'Saving…' : 'Save memory'}</button>
+			</div>
+			<input type="hidden" name="category" value="agent"/>
+			<input type="hidden" name="importance" value="0.5"/>
+			<input type="hidden" name="confidence" value="0.8"/>
+		</form>
+	{/if}
 
-		<!-- ── QUERY FORM ── -->
-		{#if activeView === 'query'}
-			<form
-				method="POST"
-				action="?/recall"
-				use:enhance={makeEnhancer('recall')}
-				aria-busy={actionBusy('recall')}
-				transition:fade={{ duration: 120 }}
-			>
-				<div class="command-prompt">
-					<div class="command-input-wrap">
-						<span class="command-cursor">›</span>
-						<label class="sr-only" for="query-input">Search query</label>
-						<textarea
-							id="query-input"
-							class="command-textarea min-h-[3.5rem] max-h-48"
-							name="query"
-							rows="2"
-							placeholder="What decisions did I make about authentication last month?"
-							required
-						>{form?.operation === 'recall' ? form.query : ''}</textarea>
-					</div>
-				</div>
-
-				<div class="flex flex-wrap items-center gap-4 mt-5">
-					<div class="flex-1 min-w-36">
-						<label class="sr-only" for="query-category">Category</label>
-						<select id="query-category" class="field-select" name="category">
-							<option value="">All categories</option>
-							{#each data.categories as cat}
-								<option value={cat}>{cat}</option>
-							{/each}
-						</select>
-					</div>
-					<button class="btn-primary" type="submit" disabled={actionBusy('recall')}>
-						{#if actionBusy('recall')}
-							<span class="pulse-dot mr-2"></span>searching
-						{:else}
-							search memory
-						{/if}
-					</button>
-				</div>
-			</form>
-
-		<!-- ── STORE FORM ── -->
-		{:else}
-			<form
-				method="POST"
-				action="?/store"
-				use:enhance={makeEnhancer('store')}
-				aria-busy={actionBusy('store')}
-				transition:fade={{ duration: 120 }}
-			>
-				<div class="command-prompt">
-					<div class="command-input-wrap" style="border-color: color-mix(in srgb, var(--color-secondary-500) 60%, transparent)">
-						<span class="command-cursor" style="color: var(--color-secondary-400)">+</span>
-						<label class="sr-only" for="record-content">Memory content</label>
-						<textarea
-							id="record-content"
-							class="command-textarea min-h-[3.5rem] max-h-48"
-							name="content"
-							rows="2"
-							placeholder="Prefer Authentik forward auth for all dashboard routes."
-							required
-						></textarea>
-					</div>
-				</div>
-
-				<div class="flex flex-wrap items-center gap-4 mt-5">
-					<div class="min-w-36">
-						<label class="sr-only" for="record-kind">Memory kind</label>
-						<select id="record-kind" class="field-select" name="kind">
-							{#each ['fact', 'preference', 'decision', 'procedure', 'observation', 'episode'] as k}
-								<option value={k}>{k}</option>
-							{/each}
-						</select>
-					</div>
-					<div class="min-w-32">
-						<label class="sr-only" for="record-retention">Retention</label>
-						<select id="record-retention" class="field-select" name="retention">
-							<option value="normal">normal</option>
-							<option value="durable">durable</option>
-							<option value="ephemeral">ephemeral</option>
-						</select>
-					</div>
-					<button class="btn-primary" style="background: var(--color-secondary-500)" type="submit" disabled={actionBusy('store')}>
-						{#if actionBusy('store')}
-							<span class="pulse-dot mr-2"></span>storing
-						{:else}
-							commit fact
-						{/if}
-					</button>
-				</div>
-				<input type="hidden" name="category" value="agent" />
-				<input type="hidden" name="importance" value="0.5" />
-				<input type="hidden" name="confidence" value="0.8" />
-			</form>
-		{/if}
-	</div>
-
-	<!-- ══════════════════════════════════════════════════════════════════════
-	     RECALL RESULTS  (only shown when present)
-	     ══════════════════════════════════════════════════════════════════ -->
-	{#if form?.recallResults || (actionBusy('recall') && !form?.recallResults)}
-		<section class="mb-16" aria-labelledby="recall-results-heading" transition:fly={{ y: 16, duration: 240 }}>
-			<div class="flex items-center justify-between mb-6">
-				<div class="flex items-center gap-3">
-					<h2 id="recall-results-heading" class="section-label">Results</h2>
-					{#if form?.recallResults}
-						<span class="font-mono text-[0.6rem] text-muted">
-							{form.recallResults.length} match{form.recallResults.length === 1 ? '' : 'es'}
-						</span>
+	{#snippet entry(memory: (typeof data.memories)[number], result: boolean)}
+		{@const provenance = formatProvenance(memory)}
+		{@const date = dateLabel(memory)}
+		{@const status = lifecycle(memory)}
+		<article class="group flex min-w-0 items-start gap-4 py-5 sm:gap-5" in:fly={{y: 5, duration}}>
+			<div class="hidden size-10 shrink-0 items-center justify-center rounded-base sm:flex {memory.category === 'emails' ? 'preset-tonal-secondary' : memory.category === 'obsidian' ? 'preset-tonal-tertiary' : 'preset-tonal-primary'}">
+				<Icon name={categories[memory.category]?.icon ?? 'file'}/>
+			</div>
+			<div class="min-w-0 flex-1 space-y-2">
+				<div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs sm:gap-x-3 sm:text-sm text-surface-300">
+					{#if result}<span class="font-semibold text-primary-200">{categories[memory.category]?.title ?? memory.category}</span>{/if}
+					{#if provenance}<span class="max-w-full truncate font-medium text-surface-100" title={provenance}>{provenance}</span>{/if}
+					{#if date}<span>{date}</span>{/if}
+					<span>#{String(memory.id).slice(0,12)}</span>
+					{#if status === 'active'}
+						<span class="sr-only items-center gap-1.5 sm:not-sr-only sm:inline-flex"><span class="size-1.5 rounded-full bg-success-400"></span>Active</span>
+					{:else}
+						<span class="badge {status === 'forgotten' ? 'preset-tonal-error' : 'preset-tonal-warning'}">{status}</span>
+					{/if}
+					{#if result && typeof memory.distance === 'number' && Number.isFinite(memory.distance)}
+						<span class="badge preset-tonal-primary">Similarity {(1-memory.distance).toFixed(3)}</span>
+						<meter aria-label="Similarity" class="w-16" value={1-memory.distance}></meter>
 					{/if}
 				</div>
-				{#if form?.recallResults}
-					<a href="/" class="ghost-btn">dismiss</a>
-				{/if}
+				<a href={memoryHref(memory.category,memory.id)} class="line-clamp-3 leading-relaxed wrap-anywhere text-surface-100 transition-colors hover:text-primary-200 focus-visible:underline"
+					aria-label={`Read source: ${String(memory.document).replace(/\s+/g,' ').trim().slice(0,120)}`}>{memory.document}</a>
+				{#if auditSummary(memory)}<p class="text-sm wrap-anywhere text-surface-300">{auditSummary(memory)}</p>{/if}
 			</div>
-
-			{#if actionBusy('recall') && !form?.recallResults}
-				<div class="space-y-px">
-					{#each loadingRows as _}
-						<div class="shimmer h-20"></div>
-					{/each}
-				</div>
-			{:else if form?.recallResults}
-				{#if form.recallResults.length === 0}
-					<p class="font-mono text-sm text-subtle py-8">No matches found.</p>
-				{:else}
-					<div>
-						{#each form.recallResults as memory (memory.id)}
-							{@const provenance = formatProvenance(memory)}
-							{@const date = dateLabel(memory)}
-							<div class="memory-row" transition:fly={{ y: 8, duration: 160 }}>
-								<div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-									<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-										<span class="status-pill {statusPillClass(lifecycle(memory))}">
-											{lifecycle(memory)}
-										</span>
-										<span class="font-mono text-[0.65rem] text-surface-300 font-medium">{memory.category}</span>
-										<span class="font-mono text-[0.58rem] text-surface-500 tracking-wider">
-											#{String(memory.id).slice(0, 12)}
-										</span>
-										{#if date}
-											<span class="font-mono text-[0.58rem] text-surface-500">
-												{date}
-											</span>
-										{/if}
-									</div>
-									{#if typeof memory.distance === "number" && Number.isFinite(memory.distance)}
-										<div class="flex items-center gap-2 shrink-0">
-											<span class="font-mono text-[0.6rem] text-surface-400">
-												sim {(1 - memory.distance).toFixed(3)}
-											</span>
-											<div class="w-16 h-1 bg-white/10 overflow-hidden">
-												<div
-													class="h-full bg-primary-500"
-													style="width: {Math.max(8, Math.min(100, (1 - memory.distance) * 100))}%"
-												></div>
-											</div>
-										</div>
-									{/if}
-								</div>
-								{#if provenance}
-									<p class="memory-provenance" title={provenance}>{provenance}</p>
-								{/if}
-								<a
-									class="memory-body memory-source-link text-surface-200"
-									href={memoryHref(memory.category, memory.id)}
-									aria-label={`Read source: ${String(memory.document).replace(/\s+/g, ' ').trim().slice(0, 120)}`}
-								>{memory.document}</a>
-							</div>
+			{#if !result}
+				<details name="actions" class="relative shrink-0">
+					<summary class="btn preset-tonal size-11 list-none px-0 text-lg" aria-label={'Actions for memory '+memory.id}>•••</summary>
+					<div class="card preset-filled-surface-100-900 absolute right-0 z-10 mt-1 min-w-36 p-1 shadow-xl">
+						{#each status === 'active' ? ['archive','forget'] : ['restore'] as action}
+							<form method="POST" action={'?/'+action} use:enhance={makeEnhancer(action+'-'+memory.id)}>
+								<input type="hidden" name="category" value={memory.category}/>
+								<input type="hidden" name="id" value={memory.id}/>
+								<button class="btn min-h-11 w-full justify-start capitalize hover:preset-tonal {action === 'forget' ? 'text-error-300' : ''}" disabled={!!pendingAction}>{actionBusy(action+'-'+memory.id) ? 'Working…' : action}</button>
+							</form>
 						{/each}
 					</div>
-				{/if}
+				</details>
+			{/if}
+		</article>
+	{/snippet}
+
+	{#if form?.recallResults || actionBusy('recall')}
+		<section class="mt-10" aria-labelledby="recall-results-heading" aria-live="polite" in:fly={{y:8,duration}}>
+			<div class="flex items-center justify-between">
+				<h2 id="recall-results-heading" class="text-xl font-semibold">Results {form?.recallResults?.length ?? ''}</h2>
+				<a href="/" class="btn preset-tonal min-h-11 text-sm">Dismiss</a>
+			</div>
+			{#if actionBusy('recall')}
+				{#each loadingRows as _}<div class="placeholder mt-4 h-14 motion-safe:animate-pulse"></div>{/each}
+			{:else}
+				<div class="divide-y divide-surface-800">
+					{#each form?.recallResults ?? [] as memory (memory.category+':'+memory.id)}
+						{@render entry(memory,true)}
+					{:else}<p class="py-8 text-surface-300">No matches found.</p>{/each}
+				</div>
 			{/if}
 		</section>
 	{/if}
 
-	<!-- ══════════════════════════════════════════════════════════════════════
-	     RECORDS DATABASE
-	     ══════════════════════════════════════════════════════════════════ -->
-	<section id="records" aria-labelledby="records-heading">
-		<h2 id="records-heading" class="sr-only">Memory Records</h2>
-		<!-- Category tabs -->
-		<div class="flex flex-wrap items-center justify-between gap-4 mb-6">
-			<nav aria-label="Memory categories" class="cat-tabs overflow-x-auto no-scrollbar">
-				{#each data.categories as cat}
-					<a
-						class="cat-tab {data.category === cat ? 'active' : ''}"
-						href={`/?category=${cat}&inactive=${data.includeInactive}#records`}
-						aria-current={data.category === cat ? 'true' : undefined}
-					>
-						{cat}
-					</a>
-				{/each}
-			</nav>
-			<button
-				type="button"
-				class="ghost-btn {data.includeInactive ? 'warn' : ''}"
-				aria-pressed={data.includeInactive}
-				onclick={() => goto(`/?category=${data.category}&inactive=${!data.includeInactive}#records`)}
-			>
-				{data.includeInactive ? '× inactive' : '+ inactive'}
-			</button>
+	<section id="records" class="mt-10 scroll-mt-6 sm:mt-14" aria-labelledby="records-heading">
+		<div class="flex flex-wrap items-center justify-between gap-2">
+			<h2 id="records-heading" class="text-lg font-semibold tracking-tight sm:text-2xl">Recent memories</h2>
+			<label class="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-surface-200">
+				<input type="checkbox" class="checkbox" checked={data.includeInactive}
+					onchange={() => goto(`/?category=${data.category}&inactive=${!data.includeInactive}#records`, {noScroll:true})}/>
+				Show inactive
+			</label>
 		</div>
-
-		<!-- Records -->
-		{#if pendingAction && !['recall','store'].includes(pendingAction)}
-			<div class="shimmer h-14 mb-2"></div>
-		{/if}
-
-		{#if data.memories.length === 0}
-			<p class="font-mono text-xs text-subtle py-16 text-center">
-				No records in <em class="not-italic text-muted">{data.category}</em>
-				{#if !data.includeInactive} — try enabling inactive{/if}
-			</p>
-		{:else}
-			<div>
+		<nav aria-label="Memory categories" class="mt-3 flex flex-wrap justify-between sm:justify-start sm:gap-1 border-b border-surface-800 pb-4">
+			{#each data.categories as cat}
+				<a class="btn min-h-11 px-1 text-sm font-medium sm:px-3 {data.category === cat ? 'preset-tonal-primary' : 'text-surface-200 hover:preset-tonal'}"
+					href={`/?category=${cat}&inactive=${data.includeInactive}#records`} aria-current={data.category === cat ? 'page' : undefined}
+					data-sveltekit-noscroll>{#if cat === 'documents'}<span class="sm:hidden">Docs</span><span class="hidden sm:inline">Documents</span>{:else}{categories[cat].title}{/if}</a>
+			{/each}
+		</nav>
+		{#key data.category}
+			<div class="divide-y divide-surface-800" aria-busy={!!pendingAction} in:fade={{duration}}>
 				{#each data.memories as memory (memory.id)}
-					{@const provenance = formatProvenance(memory)}
-					{@const date = dateLabel(memory)}
-					<div class="memory-row" transition:fly={{ y: 8, duration: 160 }}>
-						<div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
-							<!-- Left: meta + content -->
-							<div class="min-w-0 flex-1">
-								<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1 mb-1.5">
-									<span class="status-pill {statusPillClass(lifecycle(memory))}">
-										{lifecycle(memory)}
-									</span>
-									<span class="font-mono text-[0.58rem] text-surface-500 tracking-wider">
-										#{String(memory.id).slice(0, 12)}
-									</span>
-									{#if date}
-										<span class="font-mono text-[0.58rem] text-surface-500">
-											{date}
-										</span>
-									{/if}
-								</div>
-								{#if provenance}
-									<p class="memory-provenance" title={provenance}>{provenance}</p>
-								{/if}
-								<a
-									class="memory-body memory-source-link text-surface-200"
-									href={memoryHref(memory.category, memory.id)}
-									aria-label={`Read source: ${String(memory.document).replace(/\s+/g, ' ').trim().slice(0, 120)}`}
-								>{memory.document}</a>
-								{#if auditSummary(memory)}
-									<p class="font-mono text-[0.65rem] text-surface-500 mt-1.5">
-										{auditSummary(memory)}
-									</p>
-								{/if}
-							</div>
-
-							<!-- Right: actions -->
-							<div class="flex items-center gap-2 shrink-0 sm:pl-4">
-								{#if lifecycle(memory) === 'active'}
-									<form method="POST" action="?/archive" use:enhance={makeEnhancer(`archive-${memory.id}`)}>
-										<input type="hidden" name="category" value={memory.category} />
-										<input type="hidden" name="id" value={memory.id} />
-										<button class="ghost-btn warn" type="submit" disabled={actionBusy(`archive-${memory.id}`)}>
-											{actionBusy(`archive-${memory.id}`) ? '…' : 'archive'}
-										</button>
-									</form>
-									<form method="POST" action="?/forget" use:enhance={makeEnhancer(`forget-${memory.id}`)}>
-										<input type="hidden" name="category" value={memory.category} />
-										<input type="hidden" name="id" value={memory.id} />
-										<button class="ghost-btn danger" type="submit" disabled={actionBusy(`forget-${memory.id}`)}>
-											{actionBusy(`forget-${memory.id}`) ? '…' : 'forget'}
-										</button>
-									</form>
-								{:else}
-									<form method="POST" action="?/restore" use:enhance={makeEnhancer(`restore-${memory.id}`)}>
-										<input type="hidden" name="category" value={memory.category} />
-										<input type="hidden" name="id" value={memory.id} />
-										<button class="ghost-btn restore" type="submit" disabled={actionBusy(`restore-${memory.id}`)}>
-											{actionBusy(`restore-${memory.id}`) ? '…' : 'restore'}
-										</button>
-									</form>
-								{/if}
-							</div>
-						</div>
-					</div>
+					{@render entry(memory,false)}
+				{:else}
+					<p class="py-16 text-center text-surface-300">No records in {categories[data.category].title}.{!data.includeInactive ? ' Try showing inactive memories.' : ''}</p>
 				{/each}
 			</div>
-		{/if}
+		{/key}
 	</section>
-
 </main>
