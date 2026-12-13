@@ -5,6 +5,18 @@
 	let copiedId = $state<string | null>(null);
 	let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
+	const copyLabels: Record<string, string> = {
+		token: 'Gateway bearer token',
+		cli: 'Operator CLI snippet',
+		plugin: 'Agent Plugins snippet',
+		mcp: 'Remote MCP snippet',
+		instructions: 'System instructions',
+	};
+
+	let copiedAnnouncement = $derived(
+		copiedId ? `${copyLabels[copiedId] ?? 'Snippet'} copied to clipboard.` : ''
+	);
+
 	const copyToClipboard = async (text: string, id: string) => {
 		await navigator.clipboard.writeText(text);
 		copiedId = id;
@@ -105,6 +117,9 @@ Available tools:
 </svelte:head>
 
 <main id="main-content" tabindex="-1" class="shell pb-32 pt-10 md:pt-14 max-w-5xl scroll-mt-24 outline-none" in:fade={{ duration: 180 }}>
+	<span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+		{copiedAnnouncement}
+	</span>
 
 	<!-- ── Page header ─────────────────────────────────────────────────── -->
 	<div class="mb-14 flex flex-col md:flex-row md:items-end justify-between gap-6">
@@ -160,12 +175,13 @@ Available tools:
 					type="button"
 					onclick={() => copyToClipboard(data.gatewayToken, 'token')}
 					title="Copy to clipboard"
+					aria-label="Copy gateway bearer token"
 				>
 					{#if copiedId === 'token'}
-						<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="text-success-400"><polyline points="20 6 9 17 4 12"></polyline></svg>
+						<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="text-success-400" aria-hidden="true" focusable="false"><polyline points="20 6 9 17 4 12"></polyline></svg>
 						<span class="font-mono text-[0.6rem] tracking-wider text-success-400">COPIED</span>
 					{:else}
-						<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+						<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
 					{/if}
 				</button>
 			{/if}
@@ -189,17 +205,24 @@ Available tools:
 				<h3 class="text-lg font-bold text-surface-50 mb-2">{intg.title}</h3>
 				<p class="font-mono text-sm text-surface-500 leading-relaxed mb-5">{intg.desc}</p>
 				<div class="relative group">
-					<pre class="access-code-block text-sm !p-3 overflow-x-auto no-scrollbar"><code class="text-surface-200 font-mono text-xs leading-relaxed">{intg.code()}</code></pre>
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<pre
+						class="access-code-block text-sm !p-3 overflow-x-auto no-scrollbar"
+						tabindex="0"
+						role="region"
+						aria-label="{intg.label} code snippet"
+					><code class="text-surface-200 font-mono text-xs leading-relaxed">{intg.code()}</code></pre>
 					<button
 						class="access-copy-btn"
 						type="button"
 						onclick={() => copyToClipboard(intg.code(), intg.codeId)}
 						title="Copy"
+						aria-label="Copy {intg.label} snippet"
 					>
 						{#if copiedId === intg.codeId}
-							<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="text-success-400"><polyline points="20 6 9 17 4 12"></polyline></svg>
+							<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="text-success-400" aria-hidden="true" focusable="false"><polyline points="20 6 9 17 4 12"></polyline></svg>
 						{:else}
-							<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+							<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
 						{/if}
 					</button>
 				</div>
@@ -218,17 +241,24 @@ Available tools:
 				Add this snippet to your agent's system prompt or workspace context file to enable standard Memory Hub tool usage.
 			</p>
 			<div class="relative group">
-				<pre class="access-code-block overflow-x-auto no-scrollbar max-h-80"><code class="text-surface-200 font-mono text-xs leading-relaxed">{agentSnippet}</code></pre>
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<pre
+					class="access-code-block overflow-x-auto no-scrollbar max-h-80"
+					tabindex="0"
+					role="region"
+					aria-label="System instructions snippet"
+				><code class="text-surface-200 font-mono text-xs leading-relaxed">{agentSnippet}</code></pre>
 				<button
 					class="access-copy-btn"
 					type="button"
 					onclick={() => copyToClipboard(agentSnippet, 'instructions')}
 					title="Copy"
+					aria-label="Copy system instructions"
 				>
 					{#if copiedId === 'instructions'}
-						<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="text-success-400"><polyline points="20 6 9 17 4 12"></polyline></svg>
+						<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="text-success-400" aria-hidden="true" focusable="false"><polyline points="20 6 9 17 4 12"></polyline></svg>
 					{:else}
-						<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+						<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
 					{/if}
 				</button>
 			</div>
@@ -309,6 +339,11 @@ Available tools:
 		padding: 1rem 1.2rem;
 		font-family: var(--font-mono);
 	}
+	.access-code-block[tabindex="0"]:focus-visible {
+		outline: 2px solid var(--color-primary-400);
+		outline-offset: 2px;
+		border-color: color-mix(in srgb, var(--color-primary-400) 60%, transparent);
+	}
 	.access-code-label {
 		font-family: var(--font-mono);
 		font-size: 0.6rem;
@@ -337,13 +372,21 @@ Available tools:
 		border-radius: 0;
 	}
 	:global(.group:hover) .access-copy-btn,
-	.access-code-block:hover .access-copy-btn {
+	:global(.group:focus-within) .access-copy-btn,
+	.access-code-block:hover .access-copy-btn,
+	.access-code-block:focus-within .access-copy-btn,
+	.access-copy-btn:focus-visible {
 		opacity: 1;
 	}
-	.access-copy-btn:hover {
+	.access-copy-btn:hover,
+	.access-copy-btn:focus-visible {
 		background: rgba(255,255,255,0.09);
 		border-color: rgba(255,255,255,0.16);
 		color: var(--color-surface-100);
+	}
+	.access-copy-btn:focus-visible {
+		outline: 2px solid var(--color-primary-400);
+		outline-offset: 2px;
 	}
 
 	/* running pill (not defined globally, add here) */
