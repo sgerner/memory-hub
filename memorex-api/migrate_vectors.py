@@ -3,6 +3,8 @@ import json
 import os
 import math
 import time
+import uuid
+import weakref
 from datetime import datetime, timezone
 from typing import List
 
@@ -33,7 +35,7 @@ EMBEDDING_MAX_ATTEMPTS = max(1, int(os.getenv("EMBEDDING_MAX_ATTEMPTS", "5")))
 BATCH_SIZE = int(os.getenv("MIGRATION_BATCH_SIZE", "1000"))
 CONCURRENCY = int(os.getenv("MIGRATION_CONCURRENCY", "1"))
 GEMINI_CONCURRENCY = 1
-STATUS_UPDATE_EVERY = int(os.getenv("MIGRATION_STATUS_UPDATE_EVERY", "1"))
+STATUS_UPDATE_EVERY = max(1, int(os.getenv("MIGRATION_STATUS_UPDATE_EVERY", "25")))
 EMBED_CHUNK_SIZE = int(os.getenv("EMBED_CHUNK_SIZE", "1500"))
 EMBED_CHUNK_OVERLAP = int(os.getenv("EMBED_CHUNK_OVERLAP", "150"))
 EMBED_RETRY_MIN_CHUNK = int(os.getenv("EMBED_RETRY_MIN_CHUNK", "256"))
@@ -60,12 +62,38 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
+_STATUS_WRITE_LOCKS = weakref.WeakKeyDictionary()
+
+
+def _get_status_write_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _STATUS_WRITE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _STATUS_WRITE_LOCKS[loop] = lock
+    return lock
+
+
 def save_status(status):
-    os.makedirs(os.path.dirname(STATUS_PATH), exist_ok=True)
-    temp_path = f"{STATUS_PATH}.tmp"
-    with open(temp_path, "w", encoding="utf-8") as handle:
-        json.dump(status, handle)
-    os.replace(temp_path, STATUS_PATH)
+    status_dir = os.path.dirname(STATUS_PATH) or "."
+    os.makedirs(status_dir, exist_ok=True)
+    temp_path = f"{STATUS_PATH}.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            json.dump(status, handle)
+        os.replace(temp_path, STATUS_PATH)
+    except Exception:
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
+        raise
+
+
+async def save_status_async(status):
+    async with _get_status_write_lock():
+        await asyncio.to_thread(save_status, status)
 
 
 def get_db_connection():
@@ -84,7 +112,7 @@ async def connect_db_with_retry():
     attempt = 0
     while True:
         try:
-            return get_db_connection()
+            return await asyncio.to_thread(get_db_connection)
         except Exception as exc:
             attempt += 1
             print(f"Postgres connection error (attempt {attempt}): {exc}. Retrying in {delay:.1f}s...")
@@ -116,14 +144,18 @@ def enrichment_filter_sql(cur, table_name: str) -> str:
 
 
 def ensure_tracking_columns(conn, table_name: str):
-    with conn.cursor() as cur:
-        cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s", (table_name,))
-        existing = {row["column_name"] for row in cur.fetchall()}
-        for column_name, column_type in INTERNAL_CONTROL_COLUMNS.items():
-            if column_name not in existing:
-                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
-                existing.add(column_name)
-    conn.commit()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s", (table_name,))
+            existing = {row["column_name"] for row in cur.fetchall()}
+            for column_name, column_type in INTERNAL_CONTROL_COLUMNS.items():
+                if column_name not in existing:
+                    cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
+                    existing.add(column_name)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def split_embedding_text(text: str, chunk_size: int = EMBED_CHUNK_SIZE, overlap: int = EMBED_CHUNK_OVERLAP) -> List[str]:
@@ -230,132 +262,87 @@ async def get_embedding(session, text):
         return None
 
 
-async def process_row(session, table_name, row, conn, db_lock):
-    embedding_text = row.get("embedding_source_text") or row.get("document")
-    is_empty_text = embedding_text is None or not split_embedding_text(embedding_text)
-    emb = None if is_empty_text else await get_embedding(session, embedding_text)
-    now_str = str(time.time())
-    if emb:
-        emb_str = f"[{','.join(map(str, emb))}]"
-        async with db_lock:
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        f"""
-                        UPDATE {table_name}
-                        SET embedding = %s,
-                            embedding_status = 'done',
-                            embedding_finished_at = %s,
-                            embedding_error = NULL,
-                            embedding_available_at = NULL
-                        WHERE id = %s
-                        """,
-                        (emb_str, now_str, row["id"]),
-                    )
-                conn.commit()
-                return True
-            except Exception as exc:
-                print(f"DB error updating row {row.get('id')} in {table_name}: {exc}")
-                safe_rollback(conn)
-                return False
-
-    attempts = int(row.get("embedding_attempts") or 0)
-    if is_empty_text:
-        next_status = "failed"
-        failure_message = "Empty text; cannot generate embedding."
-        retry_after = None
-    elif attempts >= EMBEDDING_MAX_ATTEMPTS:
-        next_status = "failed"
-        failure_message = f"Failed to generate embedding after {attempts} attempts."
-        retry_after = None
-    else:
-        next_status = "retry"
-        failure_message = "Failed to generate embedding."
-        retry_after = str(time.time() + min(3600, max(60, 30 * max(1, attempts))))
-
-    async with db_lock:
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"""
-                    UPDATE {table_name}
-                    SET embedding_status = %s,
-                        embedding_error = %s,
-                        embedding_available_at = %s,
-                        embedding_finished_at = %s
-                    WHERE id = %s
-                    """,
-                    (next_status, failure_message, retry_after, now_str, row["id"]),
-                )
-            conn.commit()
-        except Exception as exc:
-            print(f"DB error marking row {row.get('id')} as {next_status} in {table_name}: {exc}")
-            safe_rollback(conn)
-    return False
-
-
-async def migrate_table(category):
-    table_name = f"memory_{category}"
-    print(f"\n--- Processing {table_name} ---")
-
-    conn = await connect_db_with_retry()
+def _update_row_embedding(conn, table_name, emb_str, now_str, row_id):
     try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
-            if not cur.fetchone()["to_regclass"]:
-                save_status(
-                    {
-                        "service": "embedding-worker",
-                        "status": "idle",
-                        "current_table": table_name,
-                        "items_total": 0,
-                        "items_processed": 0,
-                        "items_remaining": 0,
-                        "updated_at": utc_now(),
-                    }
-                )
-                return 0
-
-        ensure_tracking_columns(conn, table_name)
-        with conn.cursor() as cur:
-            enrichment_filter = enrichment_filter_sql(cur, table_name)
-
         with conn.cursor() as cur:
             cur.execute(
                 f"""
-                SELECT COUNT(*) as count
-                FROM {table_name}
-                WHERE (
-                    embedding IS NULL
-                    OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry')
-                    OR (
-                        embedding_status = 'processing'
-                        AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
-                    )
-                )
-                AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
-                {enrichment_filter}
-                """
+                UPDATE {table_name}
+                SET embedding = %s,
+                    embedding_status = 'done',
+                    embedding_finished_at = %s,
+                    embedding_error = NULL,
+                    embedding_available_at = NULL
+                WHERE id = %s
+                """,
+                (emb_str, now_str, row_id),
             )
-            total_todo = cur.fetchone()['count']
-            print(f"Found {total_todo} records needing embeddings.")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
-            if total_todo == 0:
-                save_status(
-                    {
-                        "service": "embedding-worker",
-                        "status": "idle",
-                        "current_table": table_name,
-                        "items_total": 0,
-                        "items_processed": 0,
-                        "items_remaining": 0,
-                        "last_success_at": utc_now(),
-                        "updated_at": utc_now(),
-                    }
+
+def _update_row_retry(conn, table_name, failure_message, retry_after, now_str, row_id):
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                UPDATE {table_name}
+                SET embedding_status = 'retry',
+                    embedding_error = %s,
+                    embedding_available_at = %s,
+                    embedding_finished_at = %s
+                WHERE id = %s
+                """,
+                (failure_message, retry_after, now_str, row_id),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _table_exists(conn, table_name: str) -> bool:
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
+        return bool(cur.fetchone()["to_regclass"])
+
+
+def _get_enrichment_filter(conn, table_name: str) -> str:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name=%s AND column_name='needs_enrichment'",
+            (table_name,),
+        )
+        if cur.fetchone():
+            return "AND COALESCE(LOWER(needs_enrichment), 'false') NOT IN ('true', '1', 'yes')"
+    return ""
+
+
+def _count_todo(conn, table_name: str, enrichment_filter: str) -> int:
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT COUNT(*) as count
+            FROM {table_name}
+            WHERE (
+                embedding IS NULL
+                OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry')
+                OR (
+                    embedding_status = 'processing'
+                    AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
                 )
-                return 0
+            )
+            {enrichment_filter}
+            """
+        )
+        return cur.fetchone()["count"]
 
-            started_at = str(time.time())
+
+def _claim_batch(conn, table_name: str, enrichment_filter: str, limit: int, started_at: str):
+    try:
+        with conn.cursor() as cur:
             cur.execute(
                 f"""
                 WITH claimed AS (
@@ -388,14 +375,123 @@ async def migrate_table(category):
                           claimed.embedding_source_text,
                           COALESCE(t.embedding_attempts, 0) AS embedding_attempts
                 """,
-                (min(BATCH_SIZE, total_todo), started_at),
+                (limit, started_at),
             )
             rows = cur.fetchall()
-            conn.commit()
+        conn.commit()
+        return rows
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _check_remaining_work(conn, categories: List[str]):
+    any_left = False
+    due_left = False
+    with conn.cursor() as cur:
+        for category in categories:
+            table_name = f"memory_{category}"
+            cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
+            if not cur.fetchone()["to_regclass"]:
+                continue
+            cur.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total_count,
+                    COUNT(*) FILTER (
+                        WHERE CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
+                           OR (
+                               embedding_status = 'processing'
+                               AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
+                           )
+                    ) AS due_count
+                FROM {table_name}
+                WHERE (
+                    embedding IS NULL
+                    OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry', 'processing')
+                )
+                AND COALESCE(LOWER(needs_enrichment), 'false') NOT IN ('true', '1', 'yes')
+                """
+            )
+            counts = cur.fetchone()
+            if counts["total_count"] > 0:
+                any_left = True
+            if counts["due_count"] > 0:
+                due_left = True
+    return any_left, due_left
+
+
+async def process_row(session, table_name, row, conn, db_lock):
+    embedding_text = row.get("embedding_source_text") or row["document"]
+    emb = await get_embedding(session, embedding_text)
+    now_str = str(time.time())
+    if emb:
+        emb_str = f"[{','.join(map(str, emb))}]"
+        async with db_lock:
+            await asyncio.to_thread(_update_row_embedding, conn, table_name, emb_str, now_str, row["id"])
+        return True
+
+    failure_message = "Failed to generate embedding."
+    retry_after = str(time.time() + min(3600, max(60, 30 * max(1, int(row.get("embedding_attempts") or 1)))))
+    async with db_lock:
+        await asyncio.to_thread(_update_row_retry, conn, table_name, failure_message, retry_after, now_str, row["id"])
+    return False
+
+
+async def migrate_table(category):
+    table_name = f"memory_{category}"
+    print(f"\n--- Processing {table_name} ---")
+
+    conn = await connect_db_with_retry()
+    try:
+        if not await asyncio.to_thread(_table_exists, conn, table_name):
+            await save_status_async(
+                {
+                    "service": "embedding-worker",
+                    "status": "idle",
+                    "current_table": table_name,
+                    "items_total": 0,
+                    "items_processed": 0,
+                    "items_remaining": 0,
+                    "updated_at": utc_now(),
+                }
+            )
+            return 0
+
+        await asyncio.to_thread(ensure_tracking_columns, conn, table_name)
+        enrichment_filter = await asyncio.to_thread(_get_enrichment_filter, conn, table_name)
+
+        total_todo = await asyncio.to_thread(_count_todo, conn, table_name, enrichment_filter)
+        print(f"Found {total_todo} records needing embeddings.")
+
+        if total_todo == 0:
+            await save_status_async(
+                {
+                    "service": "embedding-worker",
+                    "status": "idle",
+                    "current_table": table_name,
+                    "items_total": 0,
+                    "items_processed": 0,
+                    "items_remaining": 0,
+                    "last_success_at": utc_now(),
+                    "updated_at": utc_now(),
+                }
+            )
+            return 0
+
+        started_at = str(time.time())
+        rows = await asyncio.to_thread(
+            _claim_batch,
+            conn,
+            table_name,
+            enrichment_filter,
+            min(BATCH_SIZE, total_todo),
+            started_at,
+        )
 
         if not rows:
             provider_concurrency = CONCURRENCY
-            save_status(
+            await save_status_async(
                 {
                     "service": "embedding-worker",
                     "status": "waiting",
@@ -414,7 +510,7 @@ async def migrate_table(category):
             )
             return 0
 
-        save_status(
+        await save_status_async(
             {
                 "service": "embedding-worker",
                 "status": "running",
@@ -434,41 +530,52 @@ async def migrate_table(category):
 
         async with aiohttp.ClientSession() as session:
             provider_concurrency = CONCURRENCY
+            status_update_every = max(1, STATUS_UPDATE_EVERY)
             print(f"Generating embeddings for batch of {len(rows)} with concurrency {max(1, provider_concurrency)}...")
             semaphore = asyncio.Semaphore(max(1, provider_concurrency))
             status_lock = asyncio.Lock()
+            status_write_lock = asyncio.Lock()
             db_lock = asyncio.Lock()
             completed_in_batch = 0
             successful_in_batch = 0
+            last_written_completed = 0
 
             async def throttled_process(row):
-                nonlocal completed_in_batch, successful_in_batch
+                nonlocal completed_in_batch, successful_in_batch, last_written_completed
                 async with semaphore:
                     result = await process_row(session, table_name, row, conn, db_lock)
 
+                snapshot = None
+                snapshot_completed = 0
                 async with status_lock:
                     completed_in_batch += 1
                     if result is True:
                         successful_in_batch += 1
-                    if completed_in_batch % STATUS_UPDATE_EVERY == 0 or completed_in_batch == len(rows):
-                        save_status(
-                            {
-                                "service": "embedding-worker",
-                                "status": "running",
-                                "current_table": table_name,
-                                "items_total": total_todo,
-                                "items_processed": (total_todo - len(rows)) + successful_in_batch,
-                                "items_remaining": max(0, len(rows) - successful_in_batch),
-                                "last_success_at": utc_now() if successful_in_batch else None,
-                                "updated_at": utc_now(),
-                                "details": {
-                                    "batch_size": len(rows),
-                                    "concurrency": max(1, provider_concurrency),
-                                    "completed_in_batch": completed_in_batch,
-                                    "successful_in_batch": successful_in_batch,
-                                },
-                            }
-                        )
+                    if completed_in_batch % status_update_every == 0 or completed_in_batch == len(rows):
+                        snapshot_completed = completed_in_batch
+                        now_iso = utc_now()
+                        snapshot = {
+                            "service": "embedding-worker",
+                            "status": "running",
+                            "current_table": table_name,
+                            "items_total": total_todo,
+                            "items_processed": (total_todo - len(rows)) + successful_in_batch,
+                            "items_remaining": max(0, len(rows) - successful_in_batch),
+                            "last_success_at": now_iso if successful_in_batch else None,
+                            "updated_at": now_iso,
+                            "details": {
+                                "batch_size": len(rows),
+                                "concurrency": max(1, provider_concurrency),
+                                "completed_in_batch": completed_in_batch,
+                                "successful_in_batch": successful_in_batch,
+                            },
+                        }
+
+                if snapshot is not None:
+                    async with status_write_lock:
+                        if snapshot_completed > last_written_completed:
+                            await save_status_async(snapshot)
+                            last_written_completed = snapshot_completed
                 return result
 
             tasks = [throttled_process(row) for row in rows]
@@ -480,7 +587,7 @@ async def migrate_table(category):
 
             success_count = sum(1 for result in results if result is True)
             print(f"Batch complete. Success: {success_count}/{len(rows)}")
-            save_status(
+            await save_status_async(
                 {
                     "service": "embedding-worker",
                     "status": "running",
@@ -500,8 +607,7 @@ async def migrate_table(category):
 
     except Exception as exc:
         print(f"Error in table {table_name}: {exc}")
-        safe_rollback(conn)
-        save_status(
+        await save_status_async(
             {
                 "service": "embedding-worker",
                 "status": "error",
@@ -512,8 +618,7 @@ async def migrate_table(category):
         )
         return 0
     finally:
-        if conn is not None and not getattr(conn, "closed", 0):
-            conn.close()
+        await asyncio.to_thread(conn.close)
 
 
 async def main():
@@ -525,7 +630,7 @@ async def main():
         ]
         total_processed = 0
 
-        save_status(
+        await save_status_async(
             {
                 "service": "embedding-worker",
                 "status": "running",
@@ -540,54 +645,16 @@ async def main():
         for category in categories:
             total_processed += await migrate_table(category)
 
-        any_left = False
-        due_left = False
         conn = await connect_db_with_retry()
         try:
-            for category in categories:
-                table_name = f"memory_{category}"
-                try:
-                    with conn.cursor() as cur:
-                        cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
-                        if not cur.fetchone()["to_regclass"]:
-                            continue
-                        enrichment_filter = enrichment_filter_sql(cur, table_name)
-                        cur.execute(
-                            f"""
-                            SELECT
-                                COUNT(*) AS total_count,
-                                COUNT(*) FILTER (
-                                    WHERE CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
-                                       OR (
-                                           embedding_status = 'processing'
-                                           AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
-                                       )
-                                ) AS due_count
-                            FROM {table_name}
-                            WHERE (
-                                embedding IS NULL
-                                OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry', 'processing')
-                            )
-                            AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
-                            {enrichment_filter}
-                            """
-                        )
-                        counts = cur.fetchone()
-                        if counts["total_count"] > 0:
-                            any_left = True
-                        if counts["due_count"] > 0:
-                            due_left = True
-                except Exception as exc:
-                    print(f"Error checking remaining rows in {table_name}: {exc}")
-                    safe_rollback(conn)
+            any_left, due_left = await asyncio.to_thread(_check_remaining_work, conn, categories)
         finally:
-            if conn is not None and not getattr(conn, "closed", 0):
-                conn.close()
+            await asyncio.to_thread(conn.close)
 
         if not any_left:
             finished_at = utc_now()
             print("No more items to migrate. Waiting for new items...")
-            save_status(
+            await save_status_async(
                 {
                     "service": "embedding-worker",
                     "status": "idle",
@@ -603,7 +670,7 @@ async def main():
 
         sleep_seconds = 5 if due_left else 30
         print(f"Completed a cycle. Starting next batch in {sleep_seconds}s...")
-        save_status(
+        await save_status_async(
             {
                 "service": "embedding-worker",
                 "status": "running",
