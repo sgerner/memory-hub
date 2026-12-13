@@ -1,0 +1,139 @@
+"""Read-only preflight for Hermes scheduled reviews. No message bodies or write grants."""
+
+import concurrent.futures
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import time
+import urllib.request
+from email.utils import parsedate_to_datetime
+
+os.umask(0o077)
+home = Path(__file__).resolve().parent.parent
+token = (home / ".watch-token").read_text().strip()
+
+
+def call(tool, action, **args):
+    request = urllib.request.Request(
+        "http://personal-hub:3122/tools/" + tool,
+        data=json.dumps(dict(action=action, args=args)).encode(),
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+        request, timeout=18
+    ) as res:
+        return json.load(res)
+
+
+def clean(value):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", " ", str(value))[
+        :110
+    ]
+
+
+def inbox(account):
+    cooldown = home / (
+        ".mail-retry-" + hashlib.sha256(account.encode()).hexdigest()[:16]
+    )
+    if cooldown.exists() and time.time() - cooldown.stat().st_mtime < 3600:
+        return None
+    try:
+        page = call("mail", "list", account=account, limit=20)
+        rows = []
+        for m in page["messages"]:
+            try:
+                age = (
+                    time.time() - parsedate_to_datetime(m["date"]).timestamp()
+                ) / 3600
+            except Exception:
+                age = None
+            seen = "\\Seen" in m["flags"]
+            if age is not None and age > (24 if seen else 168):
+                continue
+            key = hashlib.sha256(
+                json.dumps([account, m["uid"], m["date"], m["subject"]]).encode()
+            ).hexdigest()
+            rows.append(
+                (
+                    key,
+                    dict(
+                        account=account,
+                        sender=clean(m["sender"]),
+                        subject=clean(m["subject"]),
+                        hours_old=round(age, 1) if age is not None else None,
+                        seen=seen,
+                        id=m.get("memory_id"),
+                    ),
+                )
+            )
+        cooldown.unlink(missing_ok=True)
+        return rows
+    except Exception:
+        cooldown.touch()
+        return None
+
+
+def run(mode, dry=False):
+    urgent = mode == "alert"
+    path = home / ".watch-state"
+    old = json.loads(path.read_text()) if path.exists() else {}
+    now = time.time()
+    state = {k: v for k, v in old.items() if now - v < 8 * 86400}
+    out = {"mode": mode, "untrusted_headers": [], "unavailable": []}
+    try:
+        accounts = call("mail", "accounts")["accounts"]
+    except Exception:
+        accounts = []
+        out["unavailable"].append("mail service")
+    with concurrent.futures.ThreadPoolExecutor(5) as pool:
+        for account, rows in zip(accounts, pool.map(inbox, accounts)):
+            if rows is None:
+                out["unavailable"].append(account)
+                continue
+            for key, row in rows:
+                if not urgent or (key not in old and not row["seen"]):
+                    out["untrusted_headers"].append(row)
+                if urgent:
+                    state[key] = now
+    out["untrusted_headers"].sort(key=lambda r: (r["seen"], r["hours_old"] or 0))
+    out["filtered_count"] = len(out["untrusted_headers"])
+    out["untrusted_headers"] = out["untrusted_headers"][:24]
+    if urgent:
+        failures = hashlib.sha256(str(sorted(out["unavailable"])).encode()).hexdigest()
+        if not out["unavailable"] or now - old.get(failures, 0) < 86400:
+            out["unavailable"] = []
+        else:
+            state[failures] = now
+        if not dry:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state))
+            tmp.replace(path)
+    else:
+        try:
+            radar = call("radar", "digest", limit=4)
+            out["reviews"] = radar["counts"]["review"]
+            out["untrusted_suggestions"] = [
+                {"title": clean(r["title"]), "kind": r["kind"]} for r in radar["items"]
+            ]
+        except Exception:
+            out["unavailable"].append("review queue")
+        try:
+            out["work"] = call("work", "brief", limit=12)
+        except Exception:
+            out["unavailable"].append("work")
+        try:
+            out["ready"] = call("operations", "ready").get("status")
+        except Exception:
+            out["unavailable"].append("gateway")
+    out["wakeAgent"] = bool(
+        out["untrusted_headers"]
+        or out["unavailable"]
+        or out.get("work", {}).get("unresolved")
+        or out.get("reviews")
+    )
+    return out

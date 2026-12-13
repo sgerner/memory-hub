@@ -47,3 +47,10 @@ def test_delivery(monkeypatch):
     ]
     assert "attempts+1" in written[-1] and "revision=4" in written[-1]
     assert all("DELETE" in q for q in written[:3])
+
+
+def test_sql_preserves_unicode_separators(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    row = json.dumps({"body":"One\u2028Two\u2029Three"}, ensure_ascii=False)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([],0,row+"\n"))
+    assert pump["sql"]("select") == [row]

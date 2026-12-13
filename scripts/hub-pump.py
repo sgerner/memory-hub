@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 
 
 def sql(statement):
-    return subprocess.run(
+    output = subprocess.run(
         [
             "docker",
             "exec",
@@ -29,7 +29,9 @@ def sql(statement):
         text=True,
         capture_output=True,
         check=True,
-    ).stdout.splitlines()
+    ).stdout
+    # Unicode line and paragraph separators are valid inside JSON strings.
+    return output.rstrip("\n").split("\n") if output else []
 
 
 def call(tool, action, **args):

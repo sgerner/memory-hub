@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# A single invocation is bounded. Cron retries use the persisted cursor.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+export HUB_HOME=${HUB_HOME:-"$HOME/.local/share/personal-hub"}
+case "${1:-}" in
+    events)
+        exec python3 scripts/hub-pump.py --history-batches 3 --limit 100
+        ;;
+    headers)
+        exec 9>"$HUB_HOME/.repair.lock"
+        flock -n 9 || exit 0
+        [[ ! -f "$HUB_HOME/headers.done" ]] || exit 0
+        result=$(docker exec email-worker python backfill_thread_headers.py --apply --resume --limit 250 2>>"$HUB_HOME/header-errors.log" | tail -1)
+        printf '%s %s\n' "$(date -u +%FT%TZ)" "$result"
+        python3 -c 'import json,sys,pathlib
+stats=json.loads(sys.argv[1])
+if stats.get("errors") != 0: sys.exit(1)
+if not stats["eligible"]: pathlib.Path(sys.argv[2]).touch()' "$result" "$HUB_HOME/headers.done"
+        ;;
+    *) echo "Expected events or headers" >&2; exit 2;;
+esac
