@@ -1,8 +1,14 @@
+import { basename } from "node:path";
 import { tool } from "@opencode-ai/plugin";
 
 const DEFAULT_GATEWAY_URL = "http://127.0.0.1:3112";
 const DEFAULT_AGENT = "opencode";
-const DEFAULT_CATEGORIES = ["agent", "emails", "obsidian", "documents", "code"];
+const PROFILES = {
+  coding: ["agent", "code"],
+  email: ["emails"],
+  personal: ["agent", "emails", "documents", "obsidian"],
+  all: ["agent", "emails", "obsidian", "documents", "code"],
+};
 
 function gatewayConfig() {
   return {
@@ -76,58 +82,28 @@ async function gatewayRequest(path, { method = "GET", body, admin = false, auth 
     throw new Error("MEMORY_GATEWAY_TOKEN is required");
   }
 
-  const candidates = [baseUrl];
-  const hostname = (() => {
-    try {
-      return new URL(baseUrl).hostname;
-    } catch {
-      return "";
-    }
-  })();
-  if (hostname && hostname !== "127.0.0.1" && hostname !== "localhost") {
-    candidates.push(DEFAULT_GATEWAY_URL);
-  }
-
-  let lastError;
-  for (const candidate of candidates) {
-    try {
-      const response = await fetch(`${candidate}${path}`, {
-        method,
-        headers: {
-          ...(auth ? { Authorization: `Bearer ${authToken}` } : {}),
-          ...(body ? { "Content-Type": "application/json" } : {}),
-          Accept: "application/json",
-        },
-        body: body ? JSON.stringify(body) : undefined,
-      });
-      return await readJsonResponse(response, path);
-    } catch (error) {
-      lastError = error;
-      const cause = error?.cause?.code || error?.code || "";
-      if (!["EAI_AGAIN", "ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"].includes(cause)) {
-        throw error;
-      }
-    }
-  }
-  throw lastError || new Error("Gateway request failed");
+  const response = await fetch(`${baseUrl}${path}`, {
+    method,
+    redirect: "error",
+    signal: AbortSignal.timeout(30000),
+    headers: {
+      ...(auth ? { Authorization: `Bearer ${authToken}` } : {}),
+      ...(body ? { "Content-Type": "application/json" } : {}),
+      Accept: "application/json",
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return readJsonResponse(response, path);
 }
 
 function memoryOutput(payload) {
   return compactJson(payload);
 }
 
-function overviewCategories(overview) {
-  const categories = overview?.categories || {};
-  if (Array.isArray(categories)) {
-    return categories;
-  }
-  return Object.entries(categories).map(([category, details]) => ({
-    category,
-    ...(details || {}),
-  }));
-}
-
-function memoryTools() {
+function memoryTools(worktree) {
+  const defaultProfile = process.env.MEMORY_HUB_PROFILE || "coding";
+  const configuredProject = process.env.MEMORY_HUB_PROJECT;
+  const project = configuredProject ?? basename(worktree || "");
   return {
     memory_health: tool({
       description: "Check whether Memory Hub is reachable.",
@@ -137,29 +113,38 @@ function memoryTools() {
       },
     }),
     memory_recall: tool({
-      description: "Recall relevant memories from Memory Hub.",
+      description: "Search compact, untrusted references. Use memory_get for details. Explicit categories override the profile.",
       args: {
         query: tool.schema.string(),
         categories: tool.schema.string().optional(),
-        limit: tool.schema.number().optional(),
+        profile: tool.schema.enum(["coding", "personal", "email", "all"]).optional(),
+        project: tool.schema.string().optional(),
+        full: tool.schema.boolean().optional(),
+        limit: tool.schema.number().int().min(1).max(50).optional(),
         includeInactive: tool.schema.boolean().optional(),
         metadata: tool.schema.string().optional(),
       },
       async execute(args) {
-        const categories = parseCategories(args.categories || "");
-        const metadata = parseJsonValue(args.metadata || "", {});
-        return memoryOutput(
-          await gatewayRequest("/v1/recall", {
-            method: "POST",
-            body: {
-              query: args.query,
-              categories: categories.length ? categories : DEFAULT_CATEGORIES,
-              limit: args.limit ?? 8,
-              include_inactive: args.includeInactive ?? false,
-              metadata,
-            },
-          })
-        );
+        const profile = args.profile ?? defaultProfile;
+        if (!Object.hasOwn(PROFILES, profile)) throw new Error("Invalid memory profile");
+        const explicit = parseCategories(args.categories);
+        const categories = explicit.length ? explicit : PROFILES[profile];
+        const scope = args.project ?? (profile === "coding" && !explicit.length ? project : configuredProject);
+        const query = args.query.trim();
+        if (!query || [...query].length > 1000) throw new Error("Use a query of 1 to 1000 characters");
+        const result = await gatewayRequest("/v1/recall", {
+          method: "POST",
+          body: {
+            query, profile, categories, project: scope || undefined,
+            compact: !args.full, limit: args.limit ?? 3,
+            include_inactive: args.includeInactive ?? false,
+            metadata: parseJsonValue(args.metadata, {}),
+          },
+        });
+        if (!Array.isArray(result.results) || result.results.some(row =>
+          !categories.includes(row.category) || (!args.full && typeof row.summary !== "string")
+        )) throw new Error("Unexpected recall response. Verify the gateway supports scoped compact recall.");
+        return memoryOutput(result);
       },
     }),
     memory_store: tool({
@@ -176,6 +161,9 @@ function memoryTools() {
       },
       async execute(args) {
         const metadata = parseJsonValue(args.metadata || "", {});
+        if ((args.category || "agent") === "agent" && defaultProfile === "coding" && project) {
+          metadata.project ??= project;
+        }
         return memoryOutput(
           await gatewayRequest("/v1/memories", {
             method: "POST",
@@ -340,55 +328,4 @@ function memoryTools() {
   };
 }
 
-export const MemoryHubPlugin = async ({ client }) => {
-  return {
-    tool: memoryTools(),
-    event: async ({ event }) => {
-      if (event?.type === "session.idle") {
-        try {
-          const queue = await gatewayRequest("/v1/queue-status");
-          await client.app.log({
-            body: {
-              service: "memory-hub",
-              level: "info",
-              message: "Session idle; memory queue snapshot refreshed.",
-              extra: {
-                embedding_pending: queue.embedding_pending ?? queue.embedding ?? null,
-                enrichment_pending: queue.enrichment_pending ?? queue.enrichment ?? null,
-              },
-            },
-          });
-        } catch {
-          // Keep sessions running even if the gateway is temporarily unavailable.
-        }
-      }
-    },
-    "experimental.session.compacting": async (input, output) => {
-      try {
-        const [queue, overview] = await Promise.all([
-          gatewayRequest("/v1/queue-status"),
-          gatewayRequest("/v1/overview?sample_limit=5"),
-        ]);
-        const categoryLines = overviewCategories(overview)
-          .map(
-            (category) =>
-              `- ${category.category}: loaded=${category.loaded ?? 0}, active=${category.active ?? "unknown"}, sample_limit=${category.sample_limit ?? 5}`
-          )
-          .join("\n");
-        output.context.push(
-          `\n## Memory Hub\n` +
-            `Use memory_recall before answering if the task benefits from prior context.\n` +
-            `Store durable facts, preferences, decisions, and procedures after they are confirmed.\n` +
-            `Backlog: embedding=${queue.embedding_pending ?? queue.embedding ?? "unknown"}, enrichment=${queue.enrichment_pending ?? queue.enrichment ?? "unknown"}.\n` +
-            `Recent categories:\n${categoryLines || "- none"}\n`
-        );
-      } catch {
-        output.context.push(
-          `\n## Memory Hub\n` +
-            `Use memory_recall before answering if the task benefits from prior context.\n` +
-            `Store durable facts, preferences, decisions, and procedures after they are confirmed.\n`
-        );
-      }
-    },
-  };
-};
+export const MemoryHubPlugin = async ({ worktree }) => ({ tool: memoryTools(worktree) });
