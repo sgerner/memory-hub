@@ -1,0 +1,179 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+	formatRecallDiagnostics,
+	formatScoreBreakdown,
+	resolveRowScore
+} from './recall-explain.ts';
+
+test('formatRecallDiagnostics formats reranked, cache miss, latency, and timeout warnings', () => {
+	const diag = formatRecallDiagnostics({
+		reranker_applied: true,
+		lexical_timed_out: true,
+		budget_timed_out: false,
+		cache_hit: false,
+		latency_ms: 142.4
+	});
+	assert.deepEqual(diag, {
+		summary: 'Reranked · Cache miss · 142 ms',
+		warnings: ['Lexical timeout']
+	});
+});
+
+test('formatRecallDiagnostics formats un-reranked cache hit with budget timeout', () => {
+	const diag = formatRecallDiagnostics({
+		reranker_applied: false,
+		lexical_timed_out: false,
+		budget_timed_out: true,
+		cache_hit: true,
+		latency_ms: 0.4
+	});
+	assert.deepEqual(diag, {
+		summary: 'Hybrid only · Cache hit · 0.4 ms',
+		warnings: ['Budget timeout']
+	});
+	assert.equal(formatRecallDiagnostics(null), null);
+});
+
+test('resolveRowScore preserves existing compact similarity display when explain is omitted', () => {
+	const score = resolveRowScore({
+		category: 'agent',
+		id: 'mem-1',
+		document: 'Prefer Authentik forward auth.',
+		distance: 0.158
+	});
+	assert.equal(score.badge, null);
+	assert.equal(score.label, 'sim 0.842');
+	assert.equal(score.barTone, 'primary');
+	assert.equal(Math.round(score.barWidth ?? 0), 84);
+});
+
+test('resolveRowScore shows no score for distance-less hits when explain is omitted', () => {
+	const withScore = resolveRowScore({
+		category: 'code',
+		id: 'mem-2',
+		document: 'Traefik forwardAuth middleware',
+		distance: null,
+		score: 0.64,
+		cross_encoder_score: 0.91,
+		lexical_rank: 3.5
+	});
+	assert.equal(withScore.badge, null);
+	assert.equal(withScore.label, '');
+	assert.equal(withScore.barWidth, null);
+
+	const withoutScore = resolveRowScore({
+		category: 'code',
+		id: 'mem-3',
+		document: 'Keyword-only match',
+		distance: null
+	});
+	assert.equal(withoutScore.badge, null);
+	assert.equal(withoutScore.label, '');
+	assert.equal(withoutScore.barWidth, null);
+});
+
+test('resolveRowScore handles hybrid reranked, lexical un-reranked, and vector reranked explanations', () => {
+	const hybridReranked = resolveRowScore({
+		category: 'agent',
+		id: 'mem-h',
+		document: 'Hybrid hit',
+		distance: 0.158,
+		explanation: {
+			matched_via: 'hybrid',
+			vector_score: 0.842,
+			text_score: 0.61,
+			recency_multiplier: 0.96,
+			hybrid_score: 0.781,
+			cross_encoder_score: 0.914,
+			ranked_by: 'cross_encoder'
+		}
+	});
+	assert.equal(hybridReranked.badge, 'HYBRID');
+	assert.equal(hybridReranked.badgeTone, 'hybrid');
+	assert.equal(hybridReranked.label, 'rerank 0.914');
+	assert.equal(hybridReranked.barTone, 'primary');
+
+	const lexicalOnly = resolveRowScore({
+		category: 'code',
+		id: 'mem-l',
+		document: 'Lexical hit',
+		distance: null,
+		explanation: {
+			matched_via: 'lexical',
+			vector_score: 0,
+			text_score: 0.64,
+			recency_multiplier: 1,
+			hybrid_score: 0.64,
+			cross_encoder_score: null,
+			ranked_by: 'hybrid'
+		}
+	});
+	assert.equal(lexicalOnly.badge, 'LEXICAL');
+	assert.equal(lexicalOnly.badgeTone, 'neutral');
+	assert.equal(lexicalOnly.label, 'score 0.640');
+	assert.equal(lexicalOnly.barTone, 'muted');
+
+	const vectorReranked = resolveRowScore({
+		category: 'documents',
+		id: 'mem-v',
+		document: 'Vector hit',
+		distance: 0.25,
+		explanation: {
+			matched_via: 'vector',
+			vector_score: 0.75,
+			text_score: 0,
+			recency_multiplier: 1,
+			hybrid_score: 0.75,
+			cross_encoder_score: 0.728,
+			ranked_by: 'cross_encoder'
+		}
+	});
+	assert.equal(vectorReranked.badge, 'VECTOR');
+	assert.equal(vectorReranked.badgeTone, 'neutral');
+	assert.equal(vectorReranked.label, 'rerank 0.728');
+	assert.equal(vectorReranked.barTone, 'primary');
+});
+
+test('formatScoreBreakdown renders numeric zeros and em-dash for null cross-encoder score', () => {
+	const reranked = formatScoreBreakdown({
+		matched_via: 'hybrid',
+		vector_score: 0.842,
+		text_score: 0.61,
+		recency_multiplier: 0.96,
+		hybrid_score: 0.781,
+		cross_encoder_score: 0.914
+	});
+	assert.deepEqual(reranked, [
+		{ label: 'Vector', value: '0.842', highlight: false },
+		{ label: 'Lexical', value: '0.610', highlight: false },
+		{ label: 'Recency', value: '0.96', highlight: false },
+		{ label: 'Hybrid', value: '0.781', highlight: false },
+		{ label: 'Cross-encoder', value: '0.914', highlight: true }
+	]);
+
+	const lexical = formatScoreBreakdown({
+		matched_via: 'lexical',
+		vector_score: 0,
+		text_score: 0.64,
+		recency_multiplier: 1,
+		hybrid_score: 0.64,
+		cross_encoder_score: null
+	});
+	assert.deepEqual(lexical, [
+		{ label: 'Vector', value: '0.000', highlight: false },
+		{ label: 'Lexical', value: '0.640', highlight: false },
+		{ label: 'Recency', value: '1.00', highlight: false },
+		{ label: 'Hybrid', value: '0.640', highlight: false },
+		{ label: 'Cross-encoder', value: '—', highlight: false }
+	]);
+});
+
+test('display the final recency-adjusted score when the raw logit is negative', () => {
+	const score = resolveRowScore({
+		category: 'agent', id: 'm1', document: '', metadata: {},
+		explanation: { cross_encoder_score: -2, rerank_score: 0.08 }
+	});
+	assert.equal(score.label, 'rerank 0.080');
+	assert.equal(score.barWidth, 8);
+});

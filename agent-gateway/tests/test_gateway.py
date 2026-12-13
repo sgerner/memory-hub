@@ -1058,7 +1058,7 @@ def test_profiles_project_and_compact_budget(monkeypatch):
         assert backend.calls[-1][1]["project"] == "demo"
         assert backend.calls[-1][1]["categories"] == ["agent", "code"]
         assert result.json()["results"] == [
-            {"id": 3, "category": "agent", "summary": "a" * 259 + "…"},
+            {"id": 3, "category": "agent", "summary": "a" * 259 + "…", "provenance": "repo: Owner/Demo"},
             {"id": 5, "category": "agent", "summary": "helpful"},
         ]
         assert len(result.content) < 500
@@ -1071,6 +1071,148 @@ def test_profiles_project_and_compact_budget(monkeypatch):
         monkeypatch.setattr(module, "DEFAULT_CATEGORIES", ["agent"])
         assert recall(profile="email").status_code == 422
         assert recall(profile="personal").json()["searched_categories"] == ["agent"]
+
+
+def test_compact_hit_provenance_dates_truncation_and_omission(monkeypatch):
+    module = app(monkeypatch)
+
+    # Agent memory with kind, source, creator, supersedes, and ISO timestamp
+    agent_hit = module.compact_hit({
+        "category": "agent",
+        "id": 10,
+        "document": "Prefer migration scripts.",
+        "metadata": {
+            "memory_kind": "decision",
+            "source": "codex-hook",
+            "created_by": "codex",
+            "supersedes_id": "8c20b199a044",
+            "lifecycle_status": "active",
+            "recorded_at": "2026-12-09T18:30:00Z",
+        },
+    })
+    assert agent_hit == {
+        "category": "agent",
+        "id": 10,
+        "summary": "Prefer migration scripts.",
+        "provenance": "decision · source: codex-hook · by: codex · supersedes: #8c20b1",
+        "recorded_at": "2026-12-09",
+    }
+
+    # Code memory combines repo+path and suppresses redundant "code" source
+    code_hit = module.compact_hit({
+        "category": "code",
+        "id": 11,
+        "document": "Dashboard route",
+        "metadata": {
+            "repo": "sgerner/memory-hub",
+            "path": "dashboard/src/routes/+page.svelte",
+            "source": "code",
+            "updated_at": 1731542400,
+        },
+    })
+    assert code_hit["provenance"] == "repo: sgerner/memory-hub:…/src/routes/+page.svelte"
+    assert code_hit["recorded_at"] == "2024-11-14"
+
+    # Code memory secondary fallback to path when repo and file_path are absent
+    code_path_hit = module.compact_hit({
+        "category": "code",
+        "id": 12,
+        "document": "Snippet",
+        "metadata": {"path": "src/main.py", "created_at": 1731542400000},
+    })
+    assert code_path_hit["provenance"] == "file: src/main.py"
+    assert code_path_hit["recorded_at"] == "2024-11-14"
+
+    # Emails memory uses sender and suppresses redundant "email" source
+    email_hit = module.compact_hit({
+        "category": "emails",
+        "id": 13,
+        "document": "Invoice attached",
+        "metadata": {
+            "sender": "Alice Example\n<alice@example.com>",
+            "source": "email",
+            "recorded_at": "Mon, 09 Dec 2026 18:30:00 +0000",
+        },
+    })
+    assert email_hit["provenance"] == "from: Alice Example <alice@example.com>"
+    assert "\n" not in email_hit["provenance"]
+    assert email_hit["recorded_at"] == "2026-12-09"
+
+    # Obsidian suppresses redundant source; documents keeps non-redundant source
+    obsidian_hit = module.compact_hit({
+        "category": "obsidian",
+        "id": 14,
+        "document": "Auth notes",
+        "metadata": {"memory_kind": "note", "source": "obsidian", "file_path": "vault/auth-notes.md"},
+    })
+    assert obsidian_hit["provenance"] == "note · file: vault/auth-notes.md"
+    assert "recorded_at" not in obsidian_hit
+
+    doc_hit = module.compact_hit({
+        "category": "documents",
+        "id": 15,
+        "document": "Topology",
+        "metadata": {"file_path": "/ingest/docs/2026/network-topology.pdf", "source": "onedrive"},
+    })
+    assert doc_hit["provenance"] == "file: /ingest/docs/2026/network-topology.pdf · source: onedrive"
+
+    # Truncation to <= 140 chars and newline/control-char sanitization
+    long_hit = module.compact_hit({
+        "category": "agent",
+        "id": 16,
+        "document": "Long metadata",
+        "metadata": {
+            "memory_kind": "decision",
+            "repo": "organization-name/very-long-repository-name-here",
+            "path": "services/authentication/internal/handlers/session_validation_middleware.py",
+            "file_path": "/mnt/user/documents/projects/2026/infrastructure/reverse-proxy/migration-guide.pdf",
+            "sender": "Very Long Automated Notification Service <notifications@example.org>",
+            "source": "custom\r\nplugin\x00source",
+            "created_by": "agent\tuser",
+            "lifecycle_status": "archived",
+            "modified_by": "dashboard",
+            "archive_reason": "Superseded by a newer architecture decision after migrating all internal services",
+            "recorded_at": "not-a-date",
+        },
+    })
+    assert len(long_hit["provenance"]) <= 140
+    assert long_hit["provenance"].endswith("…")
+    assert "\n" not in long_hit["provenance"]
+    assert "\r" not in long_hit["provenance"]
+    assert "\x00" not in long_hit["provenance"]
+    assert "recorded_at" not in long_hit
+
+    # Empty metadata and invalid/boolean timestamps omit both provenance and recorded_at
+    empty_hit = module.compact_hit({
+        "category": "agent",
+        "id": 17,
+        "document": "Plain memory",
+        "metadata": {"enrichment_project": "demo", "recorded_at": True},
+    })
+    assert empty_hit == {"category": "agent", "id": 17, "summary": "Plain memory"}
+    assert "provenance" not in empty_hit
+    assert "recorded_at" not in empty_hit
+
+    # An invalid recorded_at falls back to the next date field instead of dropping the date.
+    fallback_hit = module.compact_hit({
+        "category": "agent",
+        "id": 18,
+        "document": "Fallback date",
+        "metadata": {"recorded_at": "not-a-date", "updated_at": 1731542400},
+    })
+    assert fallback_hit["recorded_at"] == "2024-11-14"
+
+    # Code path-only hits count as locators, so a redundant "code" source is suppressed.
+    path_source_hit = module.compact_hit({
+        "category": "code",
+        "id": 19,
+        "document": "Path only",
+        "metadata": {"path": "src/main.py", "source": "code"},
+    })
+    assert path_source_hit["provenance"] == "file: src/main.py"
+
+    # Degenerate limits stay bounded instead of returning the full text.
+    assert len(module.format_provenance("agent", {"source": "codex-hook"}, limit=1)) <= 1
 
 
 def test_gateway_allowlist_cannot_be_widened(monkeypatch):
@@ -1556,6 +1698,130 @@ def test_reader_ranges_links_and_thread_scope(monkeypatch):
         monkeypatch.setattr(module, "DEFAULT_CATEGORIES", ["agent"])
         for suffix in ("read", "open", "thread", "attachments"):
             assert client.get("/v1/memories/emails/42/" + suffix, headers=headers).status_code == 422
+
+
+def test_read_and_open_include_inactive_opt_in_http_and_mcp(monkeypatch):
+    module = app(monkeypatch)
+    monkeypatch.setenv("MEMORY_DASHBOARD_ORIGIN", "https://reader.example/")
+    headers = {"Authorization": "Bearer gateway-test"}
+    mcp_headers = {
+        "Authorization": "Bearer gateway-test",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    records = {
+        ("agent", "active-1"): {
+            "id": "active-1",
+            "document": "active memory text",
+            "metadata": {"lifecycle_status": "active"},
+        },
+        ("agent", "arch-1"): {
+            "id": "arch-1",
+            "document": "archived audit text",
+            "metadata": {"lifecycle_status": "archived"},
+        },
+        ("agent", "forg-1"): {
+            "id": "forg-1",
+            "document": "forgotten audit text",
+            "metadata": {"lifecycle_status": "forgotten"},
+        },
+    }
+
+    async def fake_get(path, params=None):
+        parts = path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "memories":
+            rec = records.get((parts[1], parts[2]))
+            if rec:
+                return {"memory": rec}
+        raise HTTPException(404, "Memory not found")
+
+    monkeypatch.setattr(module.service.backend, "get", fake_get)
+
+    with TestClient(module.app) as client:
+        # Active record succeeds by default and returns lifecycle_status
+        active_read = client.get("/v1/memories/agent/active-1/read", headers=headers)
+        assert active_read.status_code == 200
+        assert active_read.json()["lifecycle_status"] == "active"
+        assert active_read.json()["text"] == "active memory text"
+
+        active_open = client.get("/v1/memories/agent/active-1/open", headers=headers)
+        assert active_open.status_code == 200
+        assert active_open.json()["lifecycle_status"] == "active"
+        assert active_open.json()["url"] == "https://reader.example/memories/agent/active-1"
+
+        # Archived and forgotten records return 404 by default, succeed with include_inactive=true
+        for mem_id, expected_status, expected_text in [
+            ("arch-1", "archived", "archived audit text"),
+            ("forg-1", "forgotten", "forgotten audit text"),
+        ]:
+            assert client.get(f"/v1/memories/agent/{mem_id}/read", headers=headers).status_code == 404
+            assert client.get(f"/v1/memories/agent/{mem_id}/open", headers=headers).status_code == 404
+
+            read_resp = client.get(
+                f"/v1/memories/agent/{mem_id}/read?include_inactive=true&offset=0&limit=10",
+                headers=headers,
+            )
+            assert read_resp.status_code == 200
+            read_body = read_resp.json()
+            assert read_body["lifecycle_status"] == expected_status
+            assert read_body["text"] == expected_text[:10]
+
+            open_resp = client.get(
+                f"/v1/memories/agent/{mem_id}/open?include_inactive=true",
+                headers=headers,
+            )
+            assert open_resp.status_code == 200
+            open_body = open_resp.json()
+            assert open_body["lifecycle_status"] == expected_status
+            assert open_body["url"] == f"https://reader.example/memories/agent/{mem_id}"
+
+        # MCP tools follow the same default-404 and include_inactive=True behavior
+        mcp_default = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {"name": "memory_read", "arguments": {"category": "agent", "memory_id": "arch-1"}},
+            },
+        ).json()
+        assert mcp_default["result"]["isError"] is True
+
+        mcp_read = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_read",
+                    "arguments": {"category": "agent", "memory_id": "arch-1", "include_inactive": True},
+                },
+            },
+        ).json()
+        assert mcp_read["result"].get("isError") is not True
+        assert mcp_read["result"]["structuredContent"]["lifecycle_status"] == "archived"
+        assert mcp_read["result"]["structuredContent"]["text"] == "archived audit text"
+
+        mcp_open = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_open",
+                    "arguments": {"category": "agent", "memory_id": "forg-1", "include_inactive": True},
+                },
+            },
+        ).json()
+        assert mcp_open["result"].get("isError") is not True
+        assert mcp_open["result"]["structuredContent"]["lifecycle_status"] == "forgotten"
+        assert mcp_open["result"]["structuredContent"]["url"] == "https://reader.example/memories/agent/forg-1"
 
 
 def test_original_requires_worker_binding_and_rejects_symlink(tmp_path, monkeypatch):
@@ -2048,6 +2314,7 @@ def test_memory_read_uses_backend_slicing_and_preserves_pagination_math(monkeypa
         assert p1 == {
             "category": "agent",
             "id": "u1",
+            "lifecycle_status": "active",
             "offset": 0,
             "total": 16,
             "text": "héllo ",
@@ -2058,6 +2325,7 @@ def test_memory_read_uses_backend_slicing_and_preserves_pagination_math(monkeypa
         assert p2 == {
             "category": "agent",
             "id": "u1",
+            "lifecycle_status": "active",
             "offset": 6,
             "total": 16,
             "text": "🌍 worl",
@@ -2068,6 +2336,7 @@ def test_memory_read_uses_backend_slicing_and_preserves_pagination_math(monkeypa
         assert p3 == {
             "category": "agent",
             "id": "u1",
+            "lifecycle_status": "active",
             "offset": 12,
             "total": 16,
             "text": "d 🚀!",
@@ -2078,6 +2347,7 @@ def test_memory_read_uses_backend_slicing_and_preserves_pagination_math(monkeypa
         assert p4 == {
             "category": "agent",
             "id": "u1",
+            "lifecycle_status": "active",
             "offset": 14,
             "total": 16,
             "text": "🚀!",
@@ -2088,6 +2358,7 @@ def test_memory_read_uses_backend_slicing_and_preserves_pagination_math(monkeypa
         assert p5 == {
             "category": "agent",
             "id": "u1",
+            "lifecycle_status": "active",
             "offset": 50,
             "total": 16,
             "text": "",
@@ -2125,10 +2396,10 @@ def test_memory_read_falls_back_when_backend_omits_document_length(monkeypatch):
     last = asyncio.run(module.memory_read("agent", "legacy-1", offset=8, limit=4))
     oob = asyncio.run(module.memory_read("agent", "legacy-1", offset=20, limit=4))
 
-    assert first == {"category": "agent", "id": "legacy-1", "offset": 0, "total": 10, "text": "abcd", "next_offset": 4}
-    assert middle == {"category": "agent", "id": "legacy-1", "offset": 4, "total": 10, "text": "efgh", "next_offset": 8}
-    assert last == {"category": "agent", "id": "legacy-1", "offset": 8, "total": 10, "text": "ij", "next_offset": None}
-    assert oob == {"category": "agent", "id": "legacy-1", "offset": 20, "total": 10, "text": "", "next_offset": None}
+    assert first == {"category": "agent", "id": "legacy-1", "lifecycle_status": "active", "offset": 0, "total": 10, "text": "abcd", "next_offset": 4}
+    assert middle == {"category": "agent", "id": "legacy-1", "lifecycle_status": "active", "offset": 4, "total": 10, "text": "efgh", "next_offset": 8}
+    assert last == {"category": "agent", "id": "legacy-1", "lifecycle_status": "active", "offset": 8, "total": 10, "text": "ij", "next_offset": None}
+    assert oob == {"category": "agent", "id": "legacy-1", "lifecycle_status": "active", "offset": 20, "total": 10, "text": "", "next_offset": None}
     assert calls == [
         ("/memories/agent/legacy-1", {"document_offset": 0, "document_limit": 4}),
         ("/memories/agent/legacy-1", {"document_offset": 4, "document_limit": 4}),

@@ -1,5 +1,18 @@
 import { formatMemoryDate, parseMemoryDate } from './provenance.ts';
 
+export const MEMORY_CATEGORIES = ['agent', 'emails', 'obsidian', 'documents', 'code'] as const;
+export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number];
+
+export const MEMORY_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+
+export function isValidMemoryCategory(category: string): category is MemoryCategory {
+	return (MEMORY_CATEGORIES as readonly string[]).includes(category);
+}
+
+export function isValidMemoryId(id: string): boolean {
+	return MEMORY_ID_PATTERN.test(id);
+}
+
 export type ReaderMemory = {
 	category: string;
 	id: string;
@@ -42,7 +55,14 @@ export type Attachment = {
 	href: string;
 };
 
-export type ProvenanceDetail = { label: string; value: string };
+export type ProvenanceDetail = { label: string; value: string; href?: string };
+
+export type SupersessionTarget = {
+	category: string;
+	id: string;
+	label: string;
+	href: string;
+};
 
 export const THREAD_LIMIT = 10;
 
@@ -125,6 +145,26 @@ export function memoryTitle(memory: { category: string; id: string; metadata?: R
 	return `${label} ${memory.id.slice(0, 8)}`;
 }
 
+export function supersessionTarget(
+	memory: { category?: string | null; metadata?: Record<string, unknown> | null },
+	direction: 'superseded_by' | 'supersedes'
+): SupersessionTarget | null {
+	const metadata = asRecord(memory.metadata);
+	const idKey = direction === 'superseded_by' ? 'superseded_by_id' : 'supersedes_id';
+	const categoryKey = direction === 'superseded_by' ? 'superseded_by_category' : 'supersedes_category';
+	const id = scalarText(metadata[idKey]);
+	if (!id) return null;
+	const fallbackCategory = scalarText(memory.category) ?? '';
+	const category = scalarText(metadata[categoryKey]) ?? fallbackCategory;
+	if (!isValidMemoryCategory(category) || !isValidMemoryId(id)) return null;
+	return {
+		category,
+		id,
+		label: `${category} / #${id}`,
+		href: memoryHref(category, id)
+	};
+}
+
 const SENSITIVE_KEY = /password|secret|token|credential|api[_-]?key|authorization|cookie|session/i;
 
 const KNOWN_FIELDS: Array<{ keys: string[]; label: string; date?: boolean }> = [
@@ -141,7 +181,12 @@ const KNOWN_FIELDS: Array<{ keys: string[]; label: string; date?: boolean }> = [
 	{ keys: ['recorded_at', 'created_at', 'date', 'timestamp'], label: 'Recorded', date: true },
 	{ keys: ['updated_at'], label: 'Updated', date: true },
 	{ keys: ['lifecycle_status', 'status'], label: 'Status' },
-	{ keys: ['supersedes_id'], label: 'Supersedes' }
+	{ keys: ['archived_at'], label: 'Archived', date: true },
+	{ keys: ['archive_reason'], label: 'Archive reason' },
+	{ keys: ['forgotten_at'], label: 'Forgotten', date: true },
+	{ keys: ['forget_reason'], label: 'Forget reason' },
+	{ keys: ['restored_at'], label: 'Restored', date: true },
+	{ keys: ['restore_reason'], label: 'Restore reason' }
 ];
 
 function formatDateValue(value: unknown): string | null {
@@ -164,7 +209,15 @@ export function buildProvenanceDetails(memory: ReaderMemory): ProvenanceDetail[]
 		{ label: 'Category', value: memory.category },
 		{ label: 'ID', value: memory.id }
 	];
-	const usedKeys = new Set<string>();
+	const usedKeys = new Set<string>([
+		'superseded_by_id',
+		'superseded_by_category',
+		'supersedes_id',
+		'supersedes_category'
+	]);
+
+	const supersededBy = supersessionTarget(memory, 'superseded_by');
+	const supersedes = supersessionTarget(memory, 'supersedes');
 
 	for (const field of KNOWN_FIELDS) {
 		for (const key of field.keys) {
@@ -173,8 +226,23 @@ export function buildProvenanceDetails(memory: ReaderMemory): ProvenanceDetail[]
 			usedKeys.add(key);
 			if (!value) continue;
 			details.push({ label: field.label, value: clip(value, 240) });
+			if (field.label === 'Status') {
+				if (supersededBy) {
+					details.push({ label: 'Superseded by', value: supersededBy.label, href: supersededBy.href });
+				}
+				if (supersedes) {
+					details.push({ label: 'Supersedes', value: supersedes.label, href: supersedes.href });
+				}
+			}
 			break;
 		}
+	}
+
+	if (!details.some((d) => d.label === 'Superseded by') && supersededBy) {
+		details.push({ label: 'Superseded by', value: supersededBy.label, href: supersededBy.href });
+	}
+	if (!details.some((d) => d.label === 'Supersedes') && supersedes) {
+		details.push({ label: 'Supersedes', value: supersedes.label, href: supersedes.href });
 	}
 
 	const extras = Object.keys(metadata)

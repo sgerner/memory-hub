@@ -2,15 +2,24 @@
 	import { enhance } from '$app/forms';
 	import { goto } from '$app/navigation';
 	import Icon from '$lib/Icon.svelte';
+	import { untrack } from 'svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade, fly } from 'svelte/transition';
 	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
-	import { memoryHref } from '$lib/memory-reader';
+	import { memoryHref, supersessionTarget } from '$lib/memory-reader';
+	import { formatRecallDiagnostics, formatScoreBreakdown, resolveRowScore } from '$lib/recall-explain';
 
 	let { data, form } = $props();
 
 	let pendingAction = $state<string | null>(null);
+	let expandedBreakdowns = $state<Record<string, boolean>>({});
 	const loadingRows = [0, 1, 2];
+
+	const recallDiagnostics = $derived(formatRecallDiagnostics(form?.recallExplanation));
+
+	const toggleBreakdown = (key: string) => {
+		expandedBreakdowns = { ...expandedBreakdowns, [key]: !expandedBreakdowns[key] };
+	};
 
 	function closeMenu(target?: Node) {
 		const menu = document.querySelector<HTMLDetailsElement>('details[name="actions"][open]');
@@ -22,6 +31,7 @@
 	const makeEnhancer = (action: string) => {
 		return () => {
 			pendingAction = action;
+			if (action === 'recall') expandedBreakdowns = {};
 			closeMenu();
 			return async ({ update }: { update: () => Promise<void> }) => {
 				try { await update(); } finally { pendingAction = null; }
@@ -75,7 +85,7 @@
 	let draft = $state("");
 	let kind = $state("fact");
 	let retention = $state("normal");
-	let searchCategory = $state("");
+	let searchCategory = $state(untrack(() => (form?.operation === 'recall' ? (form.category ?? '') : "")));
 	let queryInput = $state<HTMLTextAreaElement>();
 	let recordInput = $state<HTMLTextAreaElement>();
 	const categories: Record<string, { title: string; icon: 'agent' | 'mail' | 'note' | 'file' | 'code' }> = {
@@ -128,7 +138,7 @@
 
 	{#if !recording}
 		<form method="POST" action="?/recall" use:enhance={makeEnhancer('recall')} aria-busy={actionBusy('recall')}
-			class="card preset-filled-surface-100-900 grid grid-cols-[1fr_auto] items-center gap-3 p-3 shadow-lg focus-within:ring-2 focus-within:ring-primary-400 sm:grid-cols-[1fr_auto_auto]"
+			class="card preset-filled-surface-100-900 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 p-3 shadow-lg focus-within:ring-2 focus-within:ring-primary-400 sm:grid-cols-[1fr_auto_auto_auto]"
 			in:fly={{ y: 6, duration }}>
 			<label class="col-span-2 flex min-w-0 items-center gap-3 px-2 sm:col-span-1">
 				<span class="text-surface-300"><Icon name="search" size={22}/></span>
@@ -143,11 +153,16 @@
 					}}>{form?.operation === 'recall' ? form.query : ''}</textarea>
 				<kbd class="badge preset-tonal hidden lg:inline-flex">/</kbd>
 			</label>
-			<select bind:value={searchCategory} id="query-category" class="select min-h-11 text-sm" aria-label="Search category" name="category">
+			<select bind:value={searchCategory} id="query-category" class="select min-h-11 min-w-0 text-sm" aria-label="Search category" name="category">
 				<option value="">All categories</option>
 				{#each data.categories as cat}<option value={cat}>{categories[cat].title}</option>{/each}
 			</select>
-			<button class="btn preset-filled-primary-400-600 min-h-11 font-medium" type="submit" disabled={actionBusy('recall')}>
+			<label class="flex min-h-11 cursor-pointer items-center gap-2 px-2 text-sm text-surface-200 select-none">
+				<input id="query-explain" type="checkbox" class="checkbox" name="explain" value="true"
+					checked={form?.operation === 'recall' ? Boolean(form.explain) : false}/>
+				<span>Explain<span class="sr-only sm:not-sr-only"> ranking</span></span>
+			</label>
+			<button class="btn preset-filled-primary-400-600 col-span-2 min-h-11 font-medium sm:col-span-1" type="submit" disabled={actionBusy('recall')}>
 				{actionBusy('recall') ? 'Searching…' : 'Search'} <Icon name="arrow" size={17}/>
 			</button>
 		</form>
@@ -182,6 +197,9 @@
 		{@const provenance = formatProvenance(memory)}
 		{@const date = dateLabel(memory)}
 		{@const status = lifecycle(memory)}
+		{@const audit = auditSummary(memory)}
+		{@const replacement = supersessionTarget(memory, 'superseded_by')}
+		{@const scoreSummary = resolveRowScore(memory)}
 		<article class="group flex min-w-0 items-start gap-4 py-5 sm:gap-5" in:fly={{y: 5, duration}}>
 			<div class="hidden size-10 shrink-0 items-center justify-center rounded-base sm:flex {memory.category === 'emails' ? 'preset-tonal-secondary' : memory.category === 'obsidian' ? 'preset-tonal-tertiary' : 'preset-tonal-primary'}">
 				<Icon name={categories[memory.category]?.icon ?? 'file'}/>
@@ -197,14 +215,48 @@
 					{:else}
 						<span class="badge {status === 'forgotten' ? 'preset-tonal-error' : 'preset-tonal-warning'}">{status}</span>
 					{/if}
-					{#if result && typeof memory.distance === 'number' && Number.isFinite(memory.distance)}
-						<span class="badge preset-tonal-primary">Similarity {(1-memory.distance).toFixed(3)}</span>
-						<meter aria-label="Similarity" class="w-16" value={1-memory.distance}></meter>
+					{#if result && scoreSummary.label}
+						{#if scoreSummary.badge}
+							<span class="badge {scoreSummary.badgeTone === 'hybrid' ? 'preset-tonal-primary' : 'preset-tonal-surface'}">{scoreSummary.badge}</span>
+						{/if}
+						<span class="text-surface-300">{scoreSummary.label}</span>
+						{#if scoreSummary.barWidth !== null}
+							<meter aria-label="Ranking score" class="w-16" value={scoreSummary.barWidth / 100}></meter>
+						{/if}
 					{/if}
 				</div>
 				<a href={memoryHref(memory.category,memory.id)} class="line-clamp-3 leading-relaxed wrap-anywhere text-surface-100 transition-colors hover:text-primary-200 focus-visible:underline"
 					aria-label={`Read source: ${String(memory.document).replace(/\s+/g,' ').trim().slice(0,120)}`}>{memory.document}</a>
-				{#if auditSummary(memory)}<p class="text-sm wrap-anywhere text-surface-300">{auditSummary(memory)}</p>{/if}
+				{#if audit || replacement}
+					<p class="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm wrap-anywhere text-surface-300">
+						{#if audit}<span>{audit}</span>{/if}
+						{#if replacement}
+							<a class="text-primary-300 underline underline-offset-2 transition-colors hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={replacement.href}>
+								superseded by {replacement.label} <span aria-hidden="true">→</span>
+							</a>
+						{/if}
+					</p>
+				{/if}
+				{#if result && memory.explanation}
+					{@const rowKey = `${memory.category}:${memory.id}`}
+					{@const breakdownId = `breakdown-${memory.category}-${memory.id}`}
+					{@const breakdownOpen = Boolean(expandedBreakdowns[rowKey])}
+					<div>
+						<button type="button" class="btn preset-tonal min-h-11 px-3 text-sm" aria-expanded={breakdownOpen} aria-controls={breakdownId} onclick={() => toggleBreakdown(rowKey)}>
+							<span aria-hidden="true">{breakdownOpen ? '▾' : '▸'}</span> Score breakdown
+						</button>
+						{#if breakdownOpen}
+							<dl id={breakdownId} class="card preset-tonal-surface mt-3 grid grid-cols-2 gap-3 p-4 sm:grid-cols-5">
+								{#each formatScoreBreakdown(memory.explanation) as metric}
+									<div>
+										<dt class="text-xs tracking-wide text-surface-400 uppercase">{metric.label}</dt>
+										<dd class="text-sm tabular-nums {metric.highlight ? 'font-semibold text-primary-300' : 'text-surface-100'}">{metric.value}</dd>
+									</div>
+								{/each}
+							</dl>
+						{/if}
+					</div>
+				{/if}
 			</div>
 			{#if !result}
 				<details name="actions" class="relative shrink-0">
@@ -225,8 +277,16 @@
 
 	{#if form?.recallResults || actionBusy('recall')}
 		<section class="mt-10" aria-labelledby="recall-results-heading" aria-live="polite" in:fly={{y:8,duration}}>
-			<div class="flex items-center justify-between">
+			<div class="flex flex-wrap items-center justify-between gap-3">
 				<h2 id="recall-results-heading" class="text-xl font-semibold">Results {form?.recallResults?.length ?? ''}</h2>
+				{#if recallDiagnostics}
+					<div class="flex flex-wrap items-center gap-2" data-testid="recall-diagnostics">
+						<span class="text-sm text-surface-400">{recallDiagnostics.summary}</span>
+						{#each recallDiagnostics.warnings as warning}
+							<span class="badge preset-tonal-warning">{warning}</span>
+						{/each}
+					</div>
+				{/if}
 				<a href="/" class="btn preset-tonal min-h-11 text-sm">Dismiss</a>
 			</div>
 			{#if actionBusy('recall')}

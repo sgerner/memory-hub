@@ -34,26 +34,48 @@ export type MarkdownBlock =
 
 type Marks = { bold: boolean; italic: boolean; strike: boolean };
 
+const SAFE_HREF_BASE = 'https://memory.invalid';
+const ALLOWED_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
+const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+
+export const MAX_BLOCK_DEPTH = 16;
+export const MAX_INLINE_DEPTH = 16;
+
 export function safeHref(raw: string): string | null {
 	const value = raw.trim();
 	if (!value) return null;
 	// Strip a trailing Markdown title: [text](url "title")
 	const match = value.match(/^(\S+)(?:\s+["'(].*)?$/s);
 	const url = (match ? match[1] : value).replace(/^<|>$/g, '');
-	if (!url || /\s/.test(url)) return null;
+	if (!url || /\s/.test(url) || /[\u0000-\u001f\u007f\\]/.test(url)) return null;
 	if (url.startsWith('//')) return null;
-	if (/^(https?|mailto):/i.test(url)) return url;
-	// Same-site relative targets only (no protocol-relative, no scheme).
-	if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return null;
-	if (url.startsWith('/') || url.startsWith('#') || url.startsWith('./') || url.startsWith('../')) {
-		return url;
+
+	let parsed: URL;
+	try {
+		parsed = new URL(url, SAFE_HREF_BASE);
+	} catch {
+		return null;
 	}
-	// Bare relative path such as "memories/agent/1" — keep readable & safe.
-	if (!url.includes('\\')) return url;
-	return null;
+
+	if (SCHEME_RE.test(url)) {
+		return ALLOWED_PROTOCOLS.has(parsed.protocol) ? url : null;
+	}
+
+	return parsed.origin === SAFE_HREF_BASE ? url : null;
 }
 
-function parseInline(text: string, marks: Marks = { bold: false, italic: false, strike: false }): InlineSegment[] {
+const INLINE_TRIGGER_RE = /[`[!<*_~]|https?:\/\//gi;
+const AUTOLINK_RE = /<(https?:\/\/[^>\s]+)>/iy;
+const BARE_URL_RE = /https?:\/\/[^\s<]+/iy;
+
+export function parseInline(
+	text: string,
+	marks: Marks = { bold: false, italic: false, strike: false },
+	depth = 0
+): InlineSegment[] {
+	if (depth >= MAX_INLINE_DEPTH) {
+		return text ? [{ text, ...marks, code: false, href: null }] : [];
+	}
 	const segments: InlineSegment[] = [];
 	let buffer = '';
 
@@ -69,31 +91,95 @@ function parseInline(text: string, marks: Marks = { bold: false, italic: false, 
 	};
 	const pushParsed = (value: string, extra: Partial<Marks>, href: string | null = null) => {
 		flush();
-		for (const seg of parseInline(value, { ...marks, ...extra })) {
+		for (const seg of parseInline(value, { ...marks, ...extra }, depth + 1)) {
 			segments.push(href && !seg.href ? { ...seg, href } : seg);
 		}
 	};
 
+	let lastBacktickRunEnd = 0;
+	let noCloseBacktick: Map<number, number> | null = null;
+	let noCloseBracketFrom = Infinity;
+	let parenScannedFrom = Infinity;
+	let parenMatchMap: Map<number, number> | null = null;
+	let noTripleStarFrom = Infinity;
+	let noDoubleStarFrom = Infinity;
+	let noSingleStarFrom = Infinity;
+	let noTripleUnderFrom = Infinity;
+	let noDoubleUnderFrom = Infinity;
+	let noSingleUnderFrom = Infinity;
+	let noStrikeFrom = Infinity;
+
+	const findMatchingParen = (openIdx: number): number => {
+		if (openIdx >= parenScannedFrom) {
+			return parenMatchMap?.get(openIdx) ?? -1;
+		}
+		const stack: number[] = [];
+		let localMatches: Map<number, number> | null = null;
+		for (let j = openIdx; j < text.length; j += 1) {
+			const c = text[j];
+			if (c === '\\') {
+				j += 1;
+			} else if (c === '(') {
+				stack.push(j);
+			} else if (c === ')') {
+				const matchedOpen = stack.pop();
+				if (matchedOpen !== undefined) {
+					if (matchedOpen === openIdx) {
+						return j;
+					}
+					if (!localMatches) localMatches = new Map();
+					localMatches.set(matchedOpen, j);
+				}
+			}
+		}
+		parenScannedFrom = openIdx;
+		parenMatchMap = localMatches;
+		return -1;
+	};
+
 	let i = 0;
 	while (i < text.length) {
-		const rest = text.slice(i);
+		INLINE_TRIGGER_RE.lastIndex = i;
+		const trigger = INLINE_TRIGGER_RE.exec(text);
+		if (!trigger) {
+			pushText(text.slice(i));
+			break;
+		}
+		if (trigger.index > i) {
+			pushText(text.slice(i, trigger.index));
+			i = trigger.index;
+		}
 		const ch = text[i];
 
 		// Inline code (`code` or ``code``)
 		if (ch === '`') {
-			const ticks = rest.match(/^`+/)?.[0] ?? '`';
-			const close = rest.indexOf(ticks, ticks.length);
-			if (close > ticks.length) {
+			let tickEnd = i < lastBacktickRunEnd ? lastBacktickRunEnd : i + 1;
+			if (i >= lastBacktickRunEnd) {
+				while (tickEnd < text.length && text[tickEnd] === '`') tickEnd += 1;
+				lastBacktickRunEnd = tickEnd;
+			}
+			const tickLen = tickEnd - i;
+			const failedFrom = noCloseBacktick?.get(tickLen) ?? Infinity;
+			let close = -1;
+			if (tickEnd < failedFrom && tickEnd < text.length) {
+				const ticks = text.slice(i, tickEnd);
+				close = text.indexOf(ticks, tickEnd);
+				if (close === -1) {
+					if (!noCloseBacktick) noCloseBacktick = new Map();
+					noCloseBacktick.set(tickLen, tickEnd);
+				}
+			}
+			if (close > tickEnd) {
 				flush();
 				segments.push({
-					text: rest.slice(ticks.length, close),
+					text: text.slice(tickEnd, close),
 					bold: marks.bold,
 					italic: marks.italic,
 					code: true,
 					strike: marks.strike,
 					href: null
 				});
-				i += close + ticks.length;
+				i = close + tickLen;
 				continue;
 			}
 		}
@@ -101,32 +187,28 @@ function parseInline(text: string, marks: Marks = { bold: false, italic: false, 
 		// Link / image: [text](url)  ![alt](url) — URL may contain balanced parens.
 		if (ch === '[' || (ch === '!' && text[i + 1] === '[')) {
 			const bracket = ch === '!' ? i + 1 : i;
-			const closeBracket = text.indexOf(']', bracket + 1);
+			let closeBracket = -1;
+			if (bracket + 1 < noCloseBracketFrom) {
+				closeBracket = text.indexOf(']', bracket + 1);
+				if (closeBracket === -1) {
+					noCloseBracketFrom = bracket + 1;
+				}
+			}
 			let linkText: string | null = null;
 			let linkUrl = '';
 			let consumed = 0;
 			if (closeBracket > bracket && text[closeBracket + 1] === '(') {
-				let depth = 0;
-				for (let j = closeBracket + 1; j < text.length; j += 1) {
-					if (text[j] === '\\') {
-						j += 1;
-					} else if (text[j] === '(') {
-						depth += 1;
-					} else if (text[j] === ')') {
-						depth -= 1;
-						if (depth === 0) {
-							linkText = text.slice(bracket + 1, closeBracket);
-							linkUrl = text.slice(closeBracket + 2, j);
-							consumed = j - i + 1;
-							break;
-						}
-					}
+				const closeParen = findMatchingParen(closeBracket + 1);
+				if (closeParen !== -1) {
+					linkText = text.slice(bracket + 1, closeBracket);
+					linkUrl = text.slice(closeBracket + 2, closeParen);
+					consumed = closeParen - i + 1;
 				}
 			}
 			if (linkText !== null) {
 				const href = safeHref(linkUrl);
 				flush();
-				const inner = parseInline(linkText, marks);
+				const inner = parseInline(linkText, marks, depth + 1);
 				if (inner.length === 0) {
 					segments.push({ text: linkText, ...marks, code: false, href });
 				} else {
@@ -139,7 +221,8 @@ function parseInline(text: string, marks: Marks = { bold: false, italic: false, 
 
 		// Autolink <https://example.com>
 		if (ch === '<') {
-			const auto = rest.match(/^<(https?:\/\/[^>\s]+)>/i);
+			AUTOLINK_RE.lastIndex = i;
+			const auto = AUTOLINK_RE.exec(text);
 			if (auto) {
 				flush();
 				segments.push({ text: auto[1], ...marks, code: false, href: safeHref(auto[1]) });
@@ -153,58 +236,119 @@ function parseInline(text: string, marks: Marks = { bold: false, italic: false, 
 		}
 
 		// Bare URL
-		if ((ch === 'h' || ch === 'H') && /^https?:\/\//i.test(rest)) {
-			const bare = rest.match(/^https?:\/\/[^\s<]+/i)?.[0] ?? '';
-			const cleaned = bare.replace(/[.,;:!?]+$/, '').replace(/[)\]]$/, (m, off: number, s: string) => {
-				const open = m === ')' ? '(' : '[';
-				return s.split(m).length - 1 > s.split(open).length - 1 ? '' : m;
-			});
-			if (cleaned.length > 'https://'.length) {
-				flush();
-				segments.push({ text: cleaned, ...marks, code: false, href: safeHref(cleaned) });
-				i += cleaned.length;
-				continue;
+		if (ch === 'h' || ch === 'H') {
+			BARE_URL_RE.lastIndex = i;
+			const bareMatch = BARE_URL_RE.exec(text);
+			if (bareMatch) {
+				const bare = bareMatch[0];
+				const cleaned = bare.replace(/[.,;:!?]+$/, '').replace(/[)\]]$/, (m, _off: number, s: string) => {
+					const open = m === ')' ? '(' : '[';
+					return s.split(m).length - 1 > s.split(open).length - 1 ? '' : m;
+				});
+				if (cleaned.length > 'https://'.length) {
+					flush();
+					segments.push({ text: cleaned, ...marks, code: false, href: safeHref(cleaned) });
+					i += cleaned.length;
+					continue;
+				}
 			}
 		}
 
-		// Bold+italic ***text*** / ___text___
-		const triple = rest.match(/^\*\*\*([\s\S]+?)\*\*\*/) ?? rest.match(/^___([\s\S]+?)___/);
-		if (triple) {
-			pushParsed(triple[1], { bold: true, italic: true });
-			i += triple[0].length;
-			continue;
-		}
-
-		// Bold **text** / __text__
-		const bold = rest.match(/^\*\*([\s\S]+?)\*\*/) ?? rest.match(/^__([\s\S]+?)__/);
-		if (bold && bold[1].trim()) {
-			pushParsed(bold[1], { bold: true });
-			i += bold[0].length;
-			continue;
-		}
-
-		// Strikethrough ~~text~~
-		const strike = rest.match(/^~~([\s\S]+?)~~/);
-		if (strike && strike[1].trim()) {
-			pushParsed(strike[1], { strike: true });
-			i += strike[0].length;
-			continue;
-		}
-
-		// Italic *text* / _text_ (guard intra-word underscores like snake_case)
+		// Emphasis with * (***text*** -> **text** -> *text*)
 		if (ch === '*') {
-			const end = text.indexOf('*', i + 1);
+			if (text.startsWith('***', i)) {
+				const searchFrom = i + 4;
+				let end = -1;
+				if (searchFrom < noTripleStarFrom) {
+					end = text.indexOf('***', searchFrom);
+					if (end === -1) noTripleStarFrom = searchFrom;
+				}
+				if (end !== -1) {
+					pushParsed(text.slice(i + 3, end), { bold: true, italic: true });
+					i = end + 3;
+					continue;
+				}
+			}
+			if (text.startsWith('**', i)) {
+				const searchFrom = i + 3;
+				let end = -1;
+				if (searchFrom < noDoubleStarFrom) {
+					end = text.indexOf('**', searchFrom);
+					if (end === -1) noDoubleStarFrom = searchFrom;
+				}
+				if (end !== -1 && text.slice(i + 2, end).trim()) {
+					pushParsed(text.slice(i + 2, end), { bold: true });
+					i = end + 2;
+					continue;
+				}
+			}
+			const searchFrom = i + 1;
+			let end = -1;
+			if (searchFrom < noSingleStarFrom) {
+				end = text.indexOf('*', searchFrom);
+				if (end === -1) noSingleStarFrom = searchFrom;
+			}
 			if (end > i + 1 && text.slice(i + 1, end).trim()) {
 				pushParsed(text.slice(i + 1, end), { italic: true });
 				i = end + 1;
 				continue;
 			}
 		}
-		if (ch === '_' && (i === 0 || !/[A-Za-z0-9_]/.test(text[i - 1]))) {
-			const end = text.indexOf('_', i + 1);
-			if (end > i + 1 && text.slice(i + 1, end).trim() && !/[\s_]/.test(text[end + 1] ?? '')) {
-				pushParsed(text.slice(i + 1, end), { italic: true });
-				i = end + 1;
+
+		// Emphasis with _ (___text___ -> __text__ -> _text_, guarding intra-word underscores like snake_case)
+		if (ch === '_') {
+			if (text.startsWith('___', i)) {
+				const searchFrom = i + 4;
+				let end = -1;
+				if (searchFrom < noTripleUnderFrom) {
+					end = text.indexOf('___', searchFrom);
+					if (end === -1) noTripleUnderFrom = searchFrom;
+				}
+				if (end !== -1) {
+					pushParsed(text.slice(i + 3, end), { bold: true, italic: true });
+					i = end + 3;
+					continue;
+				}
+			}
+			if (text.startsWith('__', i)) {
+				const searchFrom = i + 3;
+				let end = -1;
+				if (searchFrom < noDoubleUnderFrom) {
+					end = text.indexOf('__', searchFrom);
+					if (end === -1) noDoubleUnderFrom = searchFrom;
+				}
+				if (end !== -1 && text.slice(i + 2, end).trim()) {
+					pushParsed(text.slice(i + 2, end), { bold: true });
+					i = end + 2;
+					continue;
+				}
+			}
+			if (i === 0 || !/[A-Za-z0-9_]/.test(text[i - 1])) {
+				const searchFrom = i + 1;
+				let end = -1;
+				if (searchFrom < noSingleUnderFrom) {
+					end = text.indexOf('_', searchFrom);
+					if (end === -1) noSingleUnderFrom = searchFrom;
+				}
+				if (end > i + 1 && text.slice(i + 1, end).trim() && !/[\s_]/.test(text[end + 1] ?? '')) {
+					pushParsed(text.slice(i + 1, end), { italic: true });
+					i = end + 1;
+					continue;
+				}
+			}
+		}
+
+		// Strikethrough ~~text~~
+		if (ch === '~' && text.startsWith('~~', i)) {
+			const searchFrom = i + 3;
+			let end = -1;
+			if (searchFrom < noStrikeFrom) {
+				end = text.indexOf('~~', searchFrom);
+				if (end === -1) noStrikeFrom = searchFrom;
+			}
+			if (end !== -1 && text.slice(i + 2, end).trim()) {
+				pushParsed(text.slice(i + 2, end), { strike: true });
+				i = end + 2;
 				continue;
 			}
 		}
@@ -243,7 +387,27 @@ function startsBlock(line: string, next: string | undefined): boolean {
 	);
 }
 
+function stripLeadingQuotes(line: string): string {
+	let pos = 0;
+	while (pos < line.length) {
+		let spaces = 0;
+		while (spaces < 3 && pos + spaces < line.length && /\s/.test(line[pos + spaces])) {
+			spaces += 1;
+		}
+		if (line[pos + spaces] !== '>') break;
+		pos += spaces + 1;
+		if (pos < line.length && /\s/.test(line[pos])) {
+			pos += 1;
+		}
+	}
+	return line.slice(pos);
+}
+
 export function parseMarkdown(source: string): MarkdownBlock[] {
+	return parseBlocks(source, 0);
+}
+
+function parseBlocks(source: string, depth: number): MarkdownBlock[] {
 	const lines = (source ?? '').replace(/\r\n?/g, '\n').split('\n');
 	const blocks: MarkdownBlock[] = [];
 	let i = 0;
@@ -303,14 +467,24 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
 			continue;
 		}
 
-		// Blockquote (parsed recursively so nested blocks render normally)
+		// Blockquote (parsed recursively up to MAX_BLOCK_DEPTH so nested blocks render safely)
 		if (QUOTE_RE.test(line)) {
 			const inner: string[] = [];
 			while (i < lines.length && (QUOTE_RE.test(lines[i]) || (lines[i].trim() && inner.length && !startsBlock(lines[i], lines[i + 1])))) {
 				inner.push(lines[i].replace(QUOTE_RE, ''));
 				i += 1;
 			}
-			blocks.push({ type: 'quote', children: parseMarkdown(inner.join('\n')) });
+			if (depth >= MAX_BLOCK_DEPTH) {
+				const flattened = inner
+					.map((l) => stripLeadingQuotes(l).trim())
+					.filter(Boolean)
+					.join(' ');
+				if (flattened) {
+					blocks.push({ type: 'paragraph', segments: parseInline(flattened) });
+				}
+			} else {
+				blocks.push({ type: 'quote', children: parseBlocks(inner.join('\n'), depth + 1) });
+			}
 			continue;
 		}
 

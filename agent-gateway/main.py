@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import json
+import math
 import time
 import contextlib
 import hashlib
@@ -8,6 +9,7 @@ import hmac
 import os
 import re
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -298,7 +300,263 @@ def full_normalized_summary(row: dict[str, Any]) -> str:
     return f"{title}: {body}".strip() if title and title != body else body
 
 
+PROVENANCE_MAX_PATH_LEN = 48
+PROVENANCE_MAX_REPO_LEN = 40
+PROVENANCE_MAX_SENDER_LEN = 36
+PROVENANCE_MAX_REASON_LEN = 64
+PROVENANCE_MAX_TOKEN_LEN = 32
+PROVENANCE_MAX_LEN = 140
+PROVENANCE_CATEGORY_SOURCE_ALIASES: dict[str, set[str]] = {
+    "agent": {"agent"},
+    "emails": {"email", "emails"},
+    "obsidian": {"obsidian"},
+    "documents": {"document", "documents"},
+    "code": {"code"},
+}
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _clean_provenance_string(value: Any) -> str:
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, str):
+        return " ".join(CONTROL_CHAR_RE.sub(" ", value).split())
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return str(value)
+    return ""
+
+
+def _clip_text(value: Any, limit: int = PROVENANCE_MAX_TOKEN_LEN) -> str:
+    text = _clean_provenance_string(value)
+    if not text:
+        return ""
+    if limit <= 1:
+        return "…"
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit - 1]}…"
+
+
+def _clip_path(value: Any, limit: int = PROVENANCE_MAX_PATH_LEN) -> str:
+    raw = _clean_provenance_string(value).replace("\\", "/")
+    if not raw:
+        return ""
+    if limit <= 1:
+        return "…"
+    if len(raw) <= limit:
+        return raw
+
+    segments = [seg for seg in raw.split("/") if seg]
+    if len(segments) <= 1:
+        return f"{raw[:limit - 1]}…"
+
+    tail = segments[-1]
+    for i in range(len(segments) - 2, -1, -1):
+        candidate = f"{segments[i]}/{tail}"
+        if len(candidate) + 2 > limit:
+            break
+        tail = candidate
+
+    if len(tail) + 2 <= limit:
+        return f"…/{tail}"
+    return f"…{raw[-(limit - 1):]}"
+
+
+def _parse_memory_date(value: Any) -> datetime | None:
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return None
+        seconds = value / 1000.0 if abs(value) >= 1e12 else float(value)
+        try:
+            return datetime.fromtimestamp(seconds, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        numeric = float(text)
+    except ValueError:
+        numeric = None
+    if numeric is not None and math.isfinite(numeric):
+        seconds = numeric / 1000.0 if abs(numeric) >= 1e12 else numeric
+        try:
+            return datetime.fromtimestamp(seconds, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+
+    iso_candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(iso_candidate)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def format_memory_date(metadata: dict[str, Any] | None) -> str | None:
+    if not isinstance(metadata, dict):
+        return None
+    for key in ("recorded_at", "updated_at", "created_at"):
+        raw = metadata.get(key)
+        if raw is not None and raw != "":
+            dt = _parse_memory_date(raw)
+            if dt is not None and 1 <= dt.year <= 9999:
+                return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}"
+    return None
+
+
+def _short_ref(value: Any, length: int = 6) -> str:
+    cleaned = _clean_provenance_string(value).lstrip("#")
+    if not cleaned:
+        return ""
+    return f"#{cleaned[:length]}"
+
+
+def _format_repo_location(repo_raw: str, path_raw: str) -> str:
+    repo = _clip_text(repo_raw, PROVENANCE_MAX_REPO_LEN)
+    if not repo:
+        return ""
+    rel_path = _clean_provenance_string(path_raw).lstrip("/")
+    if not rel_path:
+        return repo
+    clipped_path = _clip_path(rel_path, max(20, PROVENANCE_MAX_PATH_LEN - min(len(repo), 24)))
+    return f"{repo}:{clipped_path}"
+
+
+def _is_redundant_source(source: str, category: str, has_specific_locator: bool) -> bool:
+    if not has_specific_locator:
+        return False
+    aliases = PROVENANCE_CATEGORY_SOURCE_ALIASES.get(category)
+    return bool(aliases and source.lower() in aliases)
+
+
+def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[str]:
+    if not isinstance(metadata, dict):
+        return []
+    raw_category = _clean_provenance_string(category).lower()
+    normalized_category = "emails" if raw_category == "email" else raw_category
+    tokens: list[str] = []
+    seen_tokens: set[str] = set()
+    seen_origins: set[str] = set()
+
+    def push_token(token: str) -> None:
+        normalized = token.strip()
+        if not normalized:
+            return
+        key = normalized.lower()
+        if key in seen_tokens:
+            return
+        seen_tokens.add(key)
+        tokens.append(normalized)
+
+    kind_raw = metadata.get("memory_kind")
+    if kind_raw is None or _clean_provenance_string(kind_raw) == "":
+        kind_raw = metadata.get("kind")
+    kind = _clip_text(kind_raw, PROVENANCE_MAX_TOKEN_LEN)
+    if kind:
+        push_token(kind)
+
+    repo = _clean_provenance_string(metadata.get("repo"))
+    repo_path = _clean_provenance_string(metadata.get("path"))
+    file_path = _clean_provenance_string(metadata.get("file_path"))
+    sender = _clean_provenance_string(metadata.get("sender"))
+    source_raw = metadata.get("source")
+    if source_raw is None or _clean_provenance_string(source_raw) == "":
+        source_raw = metadata.get("plugin")
+    source = _clean_provenance_string(source_raw)
+    created_by = _clean_provenance_string(metadata.get("created_by"))
+
+    has_specific_locator = False
+
+    if normalized_category == "code":
+        if repo:
+            has_specific_locator = True
+            seen_origins.add(repo.lower())
+            push_token(f"repo: {_format_repo_location(repo, repo_path)}")
+        elif file_path:
+            has_specific_locator = True
+            push_token(f"file: {_clip_path(file_path, PROVENANCE_MAX_PATH_LEN)}")
+        elif repo_path:
+            has_specific_locator = True
+            push_token(f"file: {_clip_path(repo_path, PROVENANCE_MAX_PATH_LEN)}")
+    elif normalized_category == "emails":
+        if sender:
+            has_specific_locator = True
+            seen_origins.add(sender.lower())
+            push_token(f"from: {_clip_text(sender, PROVENANCE_MAX_SENDER_LEN)}")
+    elif normalized_category in ("obsidian", "documents"):
+        if file_path:
+            has_specific_locator = True
+            push_token(f"file: {_clip_path(file_path, PROVENANCE_MAX_PATH_LEN)}")
+    else:
+        if repo:
+            has_specific_locator = True
+            seen_origins.add(repo.lower())
+            push_token(f"repo: {_format_repo_location(repo, repo_path)}")
+        if file_path:
+            has_specific_locator = True
+            push_token(f"file: {_clip_path(file_path, PROVENANCE_MAX_PATH_LEN)}")
+        if sender:
+            has_specific_locator = True
+            seen_origins.add(sender.lower())
+            push_token(f"from: {_clip_text(sender, PROVENANCE_MAX_SENDER_LEN)}")
+
+    if source and source.lower() not in seen_origins and not _is_redundant_source(
+        source, normalized_category, has_specific_locator
+    ):
+        seen_origins.add(source.lower())
+        push_token(f"source: {_clip_text(source, PROVENANCE_MAX_TOKEN_LEN)}")
+
+    if created_by and created_by.lower() not in seen_origins:
+        seen_origins.add(created_by.lower())
+        push_token(f"by: {_clip_text(created_by, PROVENANCE_MAX_TOKEN_LEN)}")
+
+    supersedes = _short_ref(metadata.get("supersedes_id"), 6)
+    if supersedes:
+        push_token(f"supersedes: {supersedes}")
+
+    raw_status = _clean_provenance_string(metadata.get("lifecycle_status")).lower() or "active"
+    status = _clip_text(raw_status, PROVENANCE_MAX_TOKEN_LEN)
+    if raw_status != "active":
+        modified_by = _clip_text(metadata.get("modified_by"), PROVENANCE_MAX_TOKEN_LEN)
+        if raw_status == "forgotten":
+            raw_reason = metadata.get("forget_reason")
+            if raw_reason is None:
+                raw_reason = metadata.get("archive_reason")
+        else:
+            raw_reason = metadata.get("archive_reason")
+            if raw_reason is None:
+                raw_reason = metadata.get("forget_reason")
+        reason = _clip_text(raw_reason, PROVENANCE_MAX_REASON_LEN)
+
+        if modified_by and reason:
+            push_token(f"{status} by {modified_by}: {reason}")
+        elif reason:
+            push_token(f"{status}: {reason}")
+        elif modified_by:
+            push_token(f"{status} by {modified_by}")
+
+    return tokens
+
+
+def format_provenance(
+    category: Any, metadata: dict[str, Any] | None, limit: int = PROVENANCE_MAX_LEN
+) -> str:
+    joined = " · ".join(provenance_tokens(category, metadata))
+    return _clip_text(joined, limit)
+
+
 def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[str, Any]:
+    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     title, body = summary_parts(row)
     text = f"{str(title)[:90]}: {body}" if title and title != body else str(body)
     summary = " ".join(text.split())
@@ -307,6 +565,12 @@ def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[
         "id": row["id"],
         "summary": summary if len(summary) <= 260 else summary[:259] + "…",
     }
+    provenance = format_provenance(row.get("category"), meta)
+    if provenance:
+        hit["provenance"] = provenance
+    recorded_at = format_memory_date(meta)
+    if recorded_at:
+        hit["recorded_at"] = recorded_at
     if include_explanation and isinstance(row.get("explanation"), dict):
         hit["explanation"] = row["explanation"]
     return hit
@@ -910,14 +1174,17 @@ async def memory_get(category: str, memory_id: str) -> dict[str, Any]:
     return await service.get_memory(category, memory_id)
 
 
-async def active_memory(
+async def fetch_memory_for_read(
     category: str,
     memory_id: str,
     *,
+    include_inactive: bool = False,
     include_document: bool = True,
     document_offset: int | None = None,
     document_limit: int | None = None,
 ):
+    require_category(category)
+    require_memory_id(memory_id)
     memory = await service.get_memory(
         category,
         memory_id,
@@ -925,19 +1192,30 @@ async def active_memory(
         document_offset=document_offset,
         document_limit=document_limit,
     )
-    if lifecycle_status_for(memory) != "active" or str(memory.get("id")) != memory_id:
+    if str(memory.get("id")) != memory_id or (not include_inactive and lifecycle_status_for(memory) != "active"):
         raise HTTPException(404, "Memory not found")
     return memory
 
 
+async def active_memory(category: str, memory_id: str, *, include_document: bool = True):
+    return await fetch_memory_for_read(category, memory_id, include_document=include_document)
+
+
 @mcp.tool()
-async def memory_read(category: str, memory_id: str, offset: int = 0, limit: int = 4000) -> dict[str, Any]:
-    """Read a bounded character range of untrusted stored text. Continue at next_offset."""
+async def memory_read(
+    category: str,
+    memory_id: str,
+    offset: int = 0,
+    limit: int = 4000,
+    include_inactive: bool = False,
+) -> dict[str, Any]:
+    """Read a bounded character range of untrusted stored text. Continue at next_offset. Set include_inactive=true to audit archived or forgotten records."""
     if offset < 0 or not 1 <= limit <= 16000:
         raise HTTPException(422, "Expected offset >= 0 and limit 1–16000")
-    memory = await active_memory(
+    memory = await fetch_memory_for_read(
         category,
         memory_id,
+        include_inactive=include_inactive,
         document_offset=offset,
         document_limit=limit,
     )
@@ -951,16 +1229,32 @@ async def memory_read(category: str, memory_id: str, offset: int = 0, limit: int
         total = len(document)
         end = min(offset + limit, total)
         text = document[offset:end]
-    return {"category": category, "id": memory_id, "offset": offset, "total": total,
-            "text": text, "next_offset": end if end < total else None}
+    return {
+        "category": category,
+        "id": memory_id,
+        "lifecycle_status": lifecycle_status_for(memory),
+        "offset": offset,
+        "total": total,
+        "text": text,
+        "next_offset": end if end < total else None,
+    }
 
 
 @mcp.tool()
-async def memory_open(category: str, memory_id: str) -> dict[str, str]:
-    """Return the dashboard reader URL for an active source. No access credentials are embedded."""
-    await active_memory(category, memory_id, include_document=False)
+async def memory_open(
+    category: str,
+    memory_id: str,
+    include_inactive: bool = False,
+) -> dict[str, str]:
+    """Return the dashboard reader URL for a source. Set include_inactive=true for archived or forgotten records. No access credentials are embedded."""
+    memory = await fetch_memory_for_read(category, memory_id, include_inactive=include_inactive, include_document=False)
     origin = os.getenv("MEMORY_DASHBOARD_ORIGIN", "").rstrip("/")
-    return {"category": category, "id": memory_id, "url": f"{origin}/memories/{category}/{memory_id}"}
+    return {
+        "category": category,
+        "id": memory_id,
+        "lifecycle_status": lifecycle_status_for(memory),
+        "url": f"{origin}/memories/{category}/{memory_id}",
+    }
 
 
 @mcp.tool()
@@ -1096,13 +1390,19 @@ async def mail_action(action: str, request: Request):
 
 
 @app.get("/v1/memories/{category}/{memory_id}/read", dependencies=[Depends(require_gateway_token)])
-async def read_source(category: str, memory_id: str, offset: int = 0, limit: int = 4000):
-    return await memory_read(category, memory_id, offset, limit)
+async def read_source(
+    category: str,
+    memory_id: str,
+    offset: int = 0,
+    limit: int = 4000,
+    include_inactive: bool = False,
+):
+    return await memory_read(category, memory_id, offset, limit, include_inactive)
 
 
 @app.get("/v1/memories/{category}/{memory_id}/open", dependencies=[Depends(require_gateway_token)])
-async def open_source(category: str, memory_id: str):
-    return await memory_open(category, memory_id)
+async def open_source(category: str, memory_id: str, include_inactive: bool = False):
+    return await memory_open(category, memory_id, include_inactive)
 
 
 @app.get("/v1/memories/emails/{memory_id}/thread", dependencies=[Depends(require_gateway_token)])

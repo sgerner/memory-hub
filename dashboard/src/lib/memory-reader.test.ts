@@ -10,7 +10,8 @@ import {
 	normalizeMemory,
 	normalizeThread,
 	originalHref,
-	parseThreadOffset
+	parseThreadOffset,
+	supersessionTarget
 } from './memory-reader.ts';
 
 test('builds encoded reader, original and attachment hrefs', () => {
@@ -149,4 +150,101 @@ test('normalizeAttachments filters junk, dedupes and formats', () => {
 	assert.equal(attachments[1].name, 'report.pdf');
 	assert.equal(attachments[1].sizeLabel, '2.0 KB');
 	assert.deepEqual(normalizeAttachments(null, 'e1'), []);
+});
+
+test('supersessionTarget uses stored category and falls back to current category', () => {
+	assert.deepEqual(
+		supersessionTarget(
+			{
+				category: 'agent',
+				metadata: {
+					superseded_by_category: 'code',
+					superseded_by_id: '4905',
+					supersedes_id: '4610'
+				}
+			},
+			'superseded_by'
+		),
+		{
+			category: 'code',
+			id: '4905',
+			label: 'code / #4905',
+			href: '/memories/code/4905'
+		}
+	);
+
+	assert.deepEqual(
+		supersessionTarget(
+			{
+				category: 'agent',
+				metadata: { supersedes_id: '4610' }
+			},
+			'supersedes'
+		),
+		{
+			category: 'agent',
+			id: '4610',
+			label: 'agent / #4610',
+			href: '/memories/agent/4610'
+		}
+	);
+
+	assert.equal(
+		supersessionTarget({ category: 'agent', metadata: { superseded_by_id: '   ' } }, 'superseded_by'),
+		null
+	);
+});
+
+test('buildProvenanceDetails links supersession targets and promotes audit fields past 12 extra keys', () => {
+	const extraMeta: Record<string, unknown> = {};
+	for (let i = 1; i <= 15; i += 1) {
+		extraMeta[`aaa_extra_${String(i).padStart(2, '0')}`] = `val-${i}`;
+	}
+	const details = buildProvenanceDetails({
+		category: 'agent',
+		id: '4821',
+		document: 'Old decision',
+		metadata: {
+			...extraMeta,
+			lifecycle_status: 'archived',
+			superseded_by_category: 'agent',
+			superseded_by_id: '4905',
+			supersedes_id: '4610',
+			archived_at: '2026-12-11T14:14:00Z',
+			archive_reason: 'Superseded by updated proxy configuration',
+			forgotten_at: '2026-12-11T15:00:00Z',
+			forget_reason: 'Outdated credential reference',
+			restored_at: '2026-12-12T08:00:00Z',
+			restore_reason: 'Needed for audit comparison'
+		}
+	});
+
+	const supersededBy = details.find((d) => d.label === 'Superseded by');
+	assert.deepEqual(supersededBy, {
+		label: 'Superseded by',
+		value: 'agent / #4905',
+		href: '/memories/agent/4905'
+	});
+
+	const supersedes = details.find((d) => d.label === 'Supersedes');
+	assert.deepEqual(supersedes, {
+		label: 'Supersedes',
+		value: 'agent / #4610',
+		href: '/memories/agent/4610'
+	});
+
+	assert.ok(details.some((d) => d.label === 'Archived' && d.value.includes('Dec 11, 2026')));
+	assert.ok(details.some((d) => d.label === 'Archive reason' && d.value === 'Superseded by updated proxy configuration'));
+	assert.ok(details.some((d) => d.label === 'Forgotten' && d.value.includes('Dec 11, 2026')));
+	assert.ok(details.some((d) => d.label === 'Forget reason' && d.value === 'Outdated credential reference'));
+	assert.ok(details.some((d) => d.label === 'Restored' && d.value.includes('Dec 12, 2026')));
+	assert.ok(details.some((d) => d.label === 'Restore reason' && d.value === 'Needed for audit comparison'));
+	assert.ok(!details.some((d) => d.label === 'superseded by category'));
+	assert.ok(!details.some((d) => d.label === 'supersedes category'));
+});
+
+test('invalid metadata cannot produce a supersession link', () => {
+	for (const [category, id] of [['agent', '..'], ['..', 'm1'], ['emails', 'x/y']]) {
+		assert.equal(supersessionTarget({ category, metadata: { supersedes_id: id } }, 'supersedes'), null);
+	}
 });
