@@ -202,7 +202,7 @@ Available tools:
 	</div>
 	<div class="grid gap-6 md:grid-cols-3 mb-16">
 		{#each integrations as intg, i}
-			<div class="access-intg-card access-intg-{intg.accent}" in:fly={{ y: 10, duration: 200, delay: 100 + i * 50 }}>
+			<div class="access-intg-card access-intg-{intg.accent} min-w-0" in:fly={{ y: 10, duration: 200, delay: 100 + i * 50 }}>
 				<div class="flex items-baseline justify-between mb-5">
 					<span aria-hidden="true" class="font-mono text-3xl font-bold text-white/[0.06] select-none leading-none">{intg.num}</span>
 					<span class="status-pill {intg.accent === 'primary' ? 'active' : intg.accent === 'secondary' ? 'running' : 'archived'}">{intg.badge}</span>
@@ -242,7 +242,7 @@ Available tools:
 	<div class="border-t border-white/[0.07] pt-12 grid gap-12 md:grid-cols-2" in:fly={{ y: 8, duration: 200, delay: 250 }}>
 
 		<!-- System Prompt -->
-		<div>
+		<div class="min-w-0">
 			<span class="section-label">System Instructions</span>
 			<h2 class="text-xl font-bold text-surface-50 mt-1 mb-2">Inject into Agent Context</h2>
 			<p class="font-mono text-sm text-surface-500 leading-relaxed mb-5">
@@ -273,7 +273,7 @@ Available tools:
 		</div>
 
 		<!-- Memory lifecycle rules -->
-		<div>
+		<div class="min-w-0">
 			<span class="section-label">Cognitive Flow</span>
 			<h2 class="text-xl font-bold text-surface-50 mt-1 mb-2">Memory Lifecycle Rules</h2>
 			<p class="font-mono text-sm text-surface-500 leading-relaxed mb-6">
@@ -342,6 +342,7 @@ Available tools:
 	/* code block */
 	.access-code-block {
 		position: relative;
+		max-width: 100%;
 		background: rgba(3, 5, 8, 0.7);
 		border: 1px solid rgba(255,255,255,0.06);
 		padding: 1rem 1.2rem;
