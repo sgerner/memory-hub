@@ -1,7 +1,10 @@
 """Mocked tests for gmail_actions.Gmail (no live services, no secrets)."""
 import base64
+import concurrent.futures
 import hashlib
 import json
+import threading
+import time
 import types
 import unittest
 import urllib.parse
@@ -374,6 +377,48 @@ class GmailAuthTests(GmailTestCase):
                 self.gmail._transport_call("POST", "https://example.test")
             self.assertEqual(post.call_count, 1)
 
+    def test_default_session_mounts_sized_http_adapter(self):
+        gmail = ga.Gmail(dict(ACCOUNT))
+        session = gmail.session
+        https_adapter = session.get_adapter("https://gmail.googleapis.com")
+        http_adapter = session.get_adapter("http://example.test")
+        self.assertEqual(https_adapter._pool_connections, ga._LIST_FETCH_WORKERS)
+        self.assertEqual(https_adapter._pool_maxsize, ga._LIST_FETCH_WORKERS)
+        self.assertEqual(http_adapter._pool_connections, ga._LIST_FETCH_WORKERS)
+        self.assertEqual(http_adapter._pool_maxsize, ga._LIST_FETCH_WORKERS)
+
+    def test_concurrent_token_refresh_runs_once(self):
+        barrier = threading.Barrier(6)
+        call_lock = threading.Lock()
+        token_calls = []
+
+        orig_handle = self.session._handle
+
+        def slow_token_handle(method, url, params, json_body, data, headers):
+            if url == ga.TOKEN_URL:
+                time.sleep(0.03)
+                with call_lock:
+                    token_calls.append(url)
+            with call_lock:
+                return orig_handle(method, url, params, json_body, data, headers)
+
+        self.session._handle = slow_token_handle
+        headers_seen = []
+
+        def worker():
+            barrier.wait()
+            self.gmail._ensure_ready()
+            headers_seen.append(self.gmail._auth_headers()["Authorization"])
+
+        threads = [threading.Thread(target=worker) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(len(token_calls), 1)
+        self.assertEqual(headers_seen, [f"Bearer {ACCESS_TOKEN}"] * 6)
+
 
 class GmailListTests(GmailTestCase):
     def test_list_inbox_shape_flags_and_pagination(self):
@@ -426,6 +471,128 @@ class GmailListTests(GmailTestCase):
         list_call = [c for c in self.session.calls_to("GET", "/users/me/messages")
                      if c["params"] and c["params"].get("labelIds")][0]
         self.assertEqual(list_call["params"]["maxResults"], 50)
+
+    def test_list_parallel_fetch_preserves_order_with_out_of_order_completion(self):
+        session = FakeGmailSession()
+        for i in range(1, 13):
+            session.add_message(
+                f"msg-{i}",
+                {"Message-ID": f"<m{i}@example.test>",
+                 "Subject": f"Subject {i}",
+                 "From": f"User {i} <u{i}@example.test>",
+                 "Date": "Thu, 01 Jan 2026 10:00:00 +0000"},
+                ["INBOX"], thread_id=f"t-{i}")
+        gmail = ga.Gmail(dict(ACCOUNT), session=session)
+        lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+        orig_get_message = gmail._get_message
+
+        def delayed_get_message(gid, fmt="metadata"):
+            nonlocal in_flight, max_in_flight
+            num = int(gid.split("-")[1])
+            with lock:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+            try:
+                # Higher-numbered (earlier in list) messages sleep longer so
+                # completions arrive out of order.
+                time.sleep(0.002 * num)
+                with lock:
+                    return orig_get_message(gid, fmt=fmt)
+            finally:
+                with lock:
+                    in_flight -= 1
+
+        with patch.object(gmail, "_get_message", side_effect=delayed_get_message):
+            page = gmail.list("INBOX", 20)
+
+        expected = [f"m{i}@example.test" for i in range(12, 0, -1)]
+        self.assertEqual([m["message_id"] for m in page["messages"]], expected)
+        self.assertGreater(max_in_flight, 1)
+        self.assertLessEqual(max_in_flight, ga._LIST_FETCH_WORKERS)
+
+    def test_list_parallel_fetch_skips_404_and_preserves_remaining_order(self):
+        session = FakeGmailSession()
+        for i in range(1, 6):
+            session.add_message(
+                f"msg-{i}",
+                {"Message-ID": f"<m{i}@example.test>",
+                 "Subject": f"Subject {i}",
+                 "From": f"User {i} <u{i}@example.test>",
+                 "Date": "Thu, 01 Jan 2026 10:00:00 +0000"},
+                ["INBOX"], thread_id=f"t-{i}")
+        gmail = ga.Gmail(dict(ACCOUNT), session=session)
+        orig_get_message = gmail._get_message
+
+        def flaky_get_message(gid, fmt="metadata"):
+            if gid in ("msg-4", "msg-2"):
+                raise ga.GmailNotFoundError("vanished")
+            return orig_get_message(gid, fmt=fmt)
+
+        with patch.object(gmail, "_get_message", side_effect=flaky_get_message):
+            page = gmail.list("INBOX", 10)
+
+        self.assertEqual(
+            [m["message_id"] for m in page["messages"]],
+            ["m5@example.test", "m3@example.test", "m1@example.test"],
+        )
+
+    def test_list_parallel_fetch_propagates_first_non_404_error_in_input_order(self):
+        session = FakeGmailSession()
+        for i in range(1, 5):
+            session.add_message(
+                f"msg-{i}",
+                {"Message-ID": f"<m{i}@example.test>",
+                 "Subject": f"Subject {i}",
+                 "From": f"User {i} <u{i}@example.test>",
+                 "Date": "Thu, 01 Jan 2026 10:00:00 +0000"},
+                ["INBOX"], thread_id=f"t-{i}")
+        gmail = ga.Gmail(dict(ACCOUNT), session=session)
+
+        # Input order from FakeGmailSession is msg-4, msg-3, msg-2, msg-1.
+        # msg-3 fails slower than msg-2, but msg-3 is earlier in input order.
+        def failing_get_message(gid, fmt="metadata"):
+            if gid == "msg-4":
+                raise ga.GmailNotFoundError("gone")
+            if gid == "msg-3":
+                time.sleep(0.03)
+                raise ga.GmailUpstreamError("first-in-order")
+            if gid == "msg-2":
+                raise ga.GmailUpstreamError("second-in-order")
+            return session._resource(session.messages[gid])
+
+        with patch.object(gmail, "_get_message", side_effect=failing_get_message):
+            with self.assertRaises(ga.GmailUpstreamError) as caught:
+                gmail.list("INBOX", 10)
+        self.assertEqual(str(caught.exception), "first-in-order")
+
+    def test_list_single_stub_fetches_without_thread_pool(self):
+        with patch.object(
+            concurrent.futures, "ThreadPoolExecutor",
+            side_effect=AssertionError("pool should not be created for 1 stub"),
+        ):
+            page = self.gmail.list("INBOX", 1)
+        self.assertEqual(len(page["messages"]), 1)
+        self.assertEqual(page["messages"][0]["message_id"], "two@example.test")
+
+    def test_label_cache_refreshes_once_on_miss(self):
+        self.assertEqual(self.gmail._resolve_user_label("Work"), "Label_42")
+        self.assertEqual(len(self.session.calls_to("GET", "/users/me/labels")), 1)
+
+        # Cache hit does not refetch labels.
+        self.assertEqual(self.gmail._resolve_user_label("Work"), "Label_42")
+        self.assertEqual(len(self.session.calls_to("GET", "/users/me/labels")), 1)
+
+        # Add a new label after the cache was populated; miss triggers 1 refresh.
+        self.session.labels.append({"id": "Label_99", "name": "Projects"})
+        self.assertEqual(self.gmail._resolve_user_label("Projects"), "Label_99")
+        self.assertEqual(len(self.session.calls_to("GET", "/users/me/labels")), 2)
+
+        # Still-missing label refreshes once from warm cache, then raises.
+        with self.assertRaises(ga.GmailValidationError):
+            self.gmail._resolve_user_label("Nonexistent")
+        self.assertEqual(len(self.session.calls_to("GET", "/users/me/labels")), 3)
 
 
 class GmailLabelActionTests(GmailTestCase):

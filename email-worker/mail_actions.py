@@ -17,6 +17,8 @@ import ingest_emails as worker
 JOURNAL = "/journal/actions.sqlite"
 POLICY = "/etc/mail-actions.json"
 LOCK = threading.Lock()
+_GMAIL_CACHE = {}
+_GMAIL_CACHE_LOCK = threading.Lock()
 READS = {"accounts", "list", "history", "preview"}
 WRITES = {"archive", "move", "flag", "draft", "undo", "send"}
 
@@ -86,7 +88,15 @@ def provider(account, config, drafts):
     settings.update(config)
     if config.get("provider", "imap") == "gmail":
         from gmail_actions import Gmail
-        return Gmail({k: settings[k] for k in ("name", "user", "client_id", "client_secret", "refresh_token")})
+        gmail_config = {k: settings[k] for k in ("name", "user", "client_id", "client_secret", "refresh_token")}
+        fingerprint = digest(json.dumps(gmail_config, sort_keys=True))
+        with _GMAIL_CACHE_LOCK:
+            cached = _GMAIL_CACHE.get(account)
+            if cached is not None and cached[0] == fingerprint:
+                return cached[1]
+            client = Gmail(gmail_config)
+            _GMAIL_CACHE[account] = (fingerprint, client)
+            return client
     if config.get("provider", "imap") != "imap":
         raise Error(400, "Unknown provider")
     if not worker.parse_bool(settings.get("ssl"), True):

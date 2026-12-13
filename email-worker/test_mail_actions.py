@@ -152,3 +152,42 @@ def test_conflicting_relocation_does_not_block_other_moves(client, monkeypatch):
     assert backend.call_args.kwargs["memory_id"] == "5"
     assert all(item["status"] == "completed" for item in call("history")["actions"])
     assert client.archive.call_count == 2
+
+
+def test_gmail_provider_cache_reuses_and_invalidates_on_config_change(monkeypatch):
+    mail._GMAIL_CACHE.clear()
+    account_entry = {"name": "acct", "user": "you@gmail.com"}
+    monkeypatch.setattr(mail.worker, "load_accounts", lambda: [dict(account_entry)])
+    base_cfg = {
+        "provider": "gmail",
+        "client_id": "cid-1",
+        "client_secret": "csec-1",
+        "refresh_token": "rtok-1",
+    }
+
+    first = mail.provider("acct", dict(base_cfg), False)
+    second = mail.provider("acct", dict(base_cfg), False)
+    third = mail.provider("acct", dict(base_cfg), True)
+    assert first is second
+    assert first is third
+
+    # Changing refresh_token invalidates and replaces the cached Gmail client.
+    rotated_rt = mail.provider("acct", dict(base_cfg, refresh_token="rtok-2"), False)
+    assert rotated_rt is not first
+    assert mail.provider("acct", dict(base_cfg, refresh_token="rtok-2"), False) is rotated_rt
+
+    # Changing client_secret invalidates and replaces the cached Gmail client.
+    rotated_secret = mail.provider(
+        "acct", dict(base_cfg, refresh_token="rtok-2", client_secret="csec-2"), False
+    )
+    assert rotated_secret is not rotated_rt
+
+    # Changing user invalidates and replaces the cached Gmail client.
+    account_entry["user"] = "other@gmail.com"
+    rotated_user = mail.provider(
+        "acct", dict(base_cfg, refresh_token="rtok-2", client_secret="csec-2"), False
+    )
+    assert rotated_user is not rotated_secret
+    assert rotated_user.user == "other@gmail.com"
+    mail._GMAIL_CACHE.clear()
+
