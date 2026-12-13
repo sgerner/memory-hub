@@ -396,6 +396,7 @@ class _CountingCursor:
         self._columns = columns
         self.execute_count = 0
         self._last_sql = ""
+        self.rowcount = 1
 
     def __enter__(self):
         return self
