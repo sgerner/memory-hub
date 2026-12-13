@@ -365,10 +365,12 @@ services:
       MEMORY_HUB_UPDATE_REPO_URL: ${MEMORY_HUB_UPDATE_REPO_URL:-https://github.com/sgerner/memory-hub.git}
       MEMORY_HUB_UPDATE_SERVICES: ${MEMORY_HUB_UPDATE_SERVICES:-}
       MEMORY_HUB_UPDATE_PROFILES: ${MEMORY_HUB_UPDATE_PROFILES:-local-backend local-db local-ollama}
+      MEMORY_HUB_DATA_DIR: /app/data/memory-hub
     command: ["/bin/sh", "/app/scripts/watch-stack-updates.sh"]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - .:/app
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}:/app/data/memory-hub
     networks:
       - memory-internal
     labels:

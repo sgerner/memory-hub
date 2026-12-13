@@ -33,6 +33,15 @@
 		if (l.includes('backup')) {
 			return "Ensure the backup destination directory is writable and the filesystem has sufficient space.";
 		}
+		if (l.includes('updater')) {
+			if (err.includes('git') || err.includes('pull') || err.includes('ff-only') || err.includes('diverge') || err.includes('branch')) {
+				return "Check for local git changes or a diverged branch in the Memory Hub checkout, resolve them manually, or review the memory-hub-updater container logs.";
+			}
+			if (err.includes('compose') || err.includes('build') || err.includes('docker')) {
+				return "Inspect the memory-hub-updater container logs and verify Docker Compose configuration, disk space, and build dependencies.";
+			}
+			return "Review the memory-hub-updater container logs, verify git remote connectivity and local checkout status, and retry the stack update.";
+		}
 		return "Please verify the credentials, connection settings, or review the stack docker container logs.";
 	}
 

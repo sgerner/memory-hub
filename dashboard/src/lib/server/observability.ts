@@ -37,18 +37,31 @@ const knownStatuses: Array<[string, string]> = [
 	['Backup job', 'backup.json']
 ];
 
+const optionalStatuses: Array<[string, string]> = [['Stack updater', 'updater.json']];
+
 export async function loadObservability(): Promise<ObservabilityCard[]> {
-	return Promise.all(
-		knownStatuses.map(async ([label, file]) => ({
-			label,
-			file,
-			data:
-				(await readJson<WorkerStatus | null>(`${statusDir}/${file}`, null)) ??
-				(label === 'Embedding worker'
-					? await readJson<WorkerStatus | null>(`${statusDir}/migration-worker.json`, null)
-					: null)
-		}))
-	);
+	const [required, optional] = await Promise.all([
+		Promise.all(
+			knownStatuses.map(async ([label, file]) => ({
+				label,
+				file,
+				data:
+					(await readJson<WorkerStatus | null>(`${statusDir}/${file}`, null)) ??
+					(label === 'Embedding worker'
+						? await readJson<WorkerStatus | null>(`${statusDir}/migration-worker.json`, null)
+						: null)
+			}))
+		),
+		Promise.all(
+			optionalStatuses.map(async ([label, file]) => ({
+				label,
+				file,
+				data: await readJson<WorkerStatus | null>(`${statusDir}/${file}`, null)
+			}))
+		)
+	]);
+
+	return [...required, ...optional.filter((card) => card.data !== null)];
 }
 
 export async function loadBackupManifest(): Promise<Record<string, unknown> | null> {

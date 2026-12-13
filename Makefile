@@ -36,31 +36,14 @@ init:
 	@test -n "$(INGEST_DIR)" || { echo "Set MEMORY_INGEST_DIR in .env"; exit 1; }
 	@test -n "$(OBSIDIAN_DIR)" || { echo "Set MEMORY_OBSIDIAN_DIR in .env"; exit 1; }
 	@docker network inspect "$(MEMORY_NETWORK)" >/dev/null 2>&1 || docker network create "$(MEMORY_NETWORK)" >/dev/null
-	@mkdir -p \
-		"$(DATA_DIR)/settings" \
-		"$(DATA_DIR)/status" \
-		"$(DATA_DIR)/backups" \
-		"$(DATA_DIR)/docs-worker" \
-		"$(DATA_DIR)/email-worker" \
-		"$(DATA_DIR)/obsidian-worker" \
-		"$(DATA_DIR)/github-worker" \
-		"$(DATA_DIR)/enricher-worker" \
-		"$(DATA_DIR)/postgres" \
-		"$(DATA_DIR)/ollama" \
-		"$(INGEST_DIR)/gdrive" \
-		"$(INGEST_DIR)/docs" \
-		"$(OBSIDIAN_DIR)"
-	@if [ ! -e "$(KOPIA_IGNORE_TARGET)" ] || ! cmp -s "$(KOPIA_IGNORE_FILE)" "$(KOPIA_IGNORE_TARGET)"; then \
-		cp "$(KOPIA_IGNORE_FILE)" "$(KOPIA_IGNORE_TARGET)"; \
-	fi
-	@for file in documents email obsidian github enrichment secrets; do \
-		src="$(DEFAULTS_DIR)/settings/$$file.json"; \
-		dst="$(DATA_DIR)/settings/$$file.json"; \
-		if [ ! -e "$$dst" ]; then cp "$$src" "$$dst"; fi; \
-	done
-	@if [ ! -e "$(DATA_DIR)/email-worker/accounts.json" ]; then \
-		cp "$(DEFAULTS_DIR)/email-worker/accounts.json" "$(DATA_DIR)/email-worker/accounts.json"; \
-	fi
+	@DATA_DIR="$(DATA_DIR)" \
+		INGEST_DIR="$(INGEST_DIR)" \
+		OBSIDIAN_DIR="$(OBSIDIAN_DIR)" \
+		DEFAULTS_DIR="$(DEFAULTS_DIR)" \
+		KOPIA_IGNORE_FILE="$(KOPIA_IGNORE_FILE)" \
+		KOPIA_SOURCE_ROOT="$(KOPIA_SOURCE_ROOT)" \
+		SYNC_KOPIA_IGNORE=1 \
+		sh "$(CURDIR)/scripts/sync-runtime-defaults.sh"
 
 up: init
 	$(COMPOSE) $(PROFILES) up -d --build
