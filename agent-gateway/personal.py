@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -199,8 +200,11 @@ async def invoke(request, tool, action, args):
         status = 503
         raise HTTPException(status, "Unavailable. Check state before retrying writes.") from None
     finally:
-        await asyncio.to_thread(audit, actor, tool, action, status,
-                                int(1000 * (time.monotonic() - start)), size, rating)
+        try:
+            await asyncio.to_thread(audit, actor, tool, action, status,
+                                    int(1000 * (time.monotonic() - start)), size, rating)
+        except (OSError, sqlite3.Error):
+            logging.getLogger(__name__).error("Activity storage unavailable for %s.%s", tool, action)
 
 
 class ScopedMCP(FastMCP):

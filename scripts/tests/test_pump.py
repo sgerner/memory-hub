@@ -51,6 +51,28 @@ def test_delivery(monkeypatch):
 
 def test_sql_preserves_unicode_separators(monkeypatch):
     pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
-    row = json.dumps({"body":"One\u2028Two\u2029Three"}, ensure_ascii=False)
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([],0,row+"\n"))
+    row = json.dumps({"body": "One\u2028Two\u2029Three"}, ensure_ascii=False)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess([], 0, row + "\n"),
+    )
     assert pump["sql"]("select") == [row]
+
+
+def test_research_isolates_failures(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+
+    def call(tool, action, **args):
+        if action == "research":
+            return {"due": [dict(id=i, query=str(i)) for i in range(3)]}
+        if action == "search":
+            if args["query"] == "0":
+                raise subprocess.CalledProcessError(1, "search")
+            if args["query"] == "1":
+                return {"partial": True}
+            return {"results": [dict(id="1", category="emails", summary="ok\vtest")]}
+        assert args["items"][0]["text"] == "ok test" and args["subscription_id"] == 2
+
+    monkeypatch.setitem(pump["research"].__globals__, "call", call)
+    assert pump["research"]() == 1

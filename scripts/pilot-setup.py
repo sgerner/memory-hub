@@ -17,7 +17,7 @@ atlas.sources atlas.people atlas.projects atlas.timeline atlas.facts atlas.oppor
 radar.digest radar.inbox radar.subscriptions radar.subscribe radar.unsubscribe"""
 PROPOSE = "chronicle.assert changes.read changes.list changes.propose atlas.record"
 REVIEW = "changes.pending changes.history changes.review radar.review work.create"
-PUMP = "atlas.merge atlas.ingest atlas.forget radar.scan radar.forget radar.research"
+PUMP = "knowledge.search atlas.merge atlas.ingest atlas.forget radar.scan radar.forget radar.research"
 
 
 def configure(home, env):
@@ -48,7 +48,9 @@ def configure(home, env):
         policy["dashboard"] = dict(
             sha256=digest,
             categories=policy["operator"]["categories"],
-            allow=(READ + " " + REVIEW + " work.brief knowledge.search operations.summary").split(),
+            allow=(
+                READ + " " + REVIEW + " work.brief knowledge.search operations.summary"
+            ).split(),
         )
         settings = env.read_text().splitlines()
         line = "HUB_DASHBOARD_TOKEN=" + token
