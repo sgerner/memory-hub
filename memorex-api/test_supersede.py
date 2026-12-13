@@ -74,6 +74,7 @@ class FakeCursor:
         self.conn = conn
         self.rowcount = 0
         self._result = None
+        self._results: list[dict] = []
 
     def __enter__(self):
         return self
@@ -87,11 +88,37 @@ class FakeCursor:
         self.conn.statements.append((normalized, values))
         self.rowcount = 0
         self._result = None
+        self._results = []
 
         if normalized.startswith("SELECT to_regclass"):
             table_name = values[0]
             exists = table_name if table_name in self.conn.working_tables else None
             self._result = {"to_regclass": exists}
+            return
+
+        if normalized.startswith("SELECT column_name FROM information_schema.columns"):
+            table_name = values[0]
+            table = self.conn.working_tables.get(table_name, {})
+            cols: set[str] = set()
+            for row in table.values():
+                cols.update(row.keys())
+            self._results = [{"column_name": col} for col in sorted(cols)]
+            return
+
+        if normalized.startswith("SELECT ") and " FROM " in normalized and " WHERE id = %s" in normalized:
+            select_part = normalized[len("SELECT "):normalized.index(" FROM ")]
+            cols = [c.strip() for c in select_part.split(",")]
+            after_from = normalized[normalized.index(" FROM ") + len(" FROM "):]
+            table_name = after_from.split(" WHERE ", 1)[0].strip()
+            row_id = values[0]
+            table = self.conn.working_tables.get(table_name, {})
+            row = table.get(row_id)
+            if row is not None:
+                self._result = {col: row.get(col) for col in cols}
+                self.rowcount = 1
+            else:
+                self._result = None
+                self.rowcount = 0
             return
 
         if normalized.startswith("UPDATE "):
@@ -129,6 +156,9 @@ class FakeCursor:
 
     def fetchone(self):
         return self._result
+
+    def fetchall(self):
+        return list(self._results)
 
 
 class UpdateRowCountTests(unittest.TestCase):
@@ -221,6 +251,14 @@ class UpdateRowCountTests(unittest.TestCase):
 
 
 class SupersedeTests(unittest.TestCase):
+    def setUp(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
+
+    def tearDown(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
+
     def test_supersede_atomic_commit_same_category(self):
         db = FakeTransactionalDB(
             tables={"memory_agent": {7: {"id": 7, "document": "old fact", "lifecycle_status": "active"}}}
@@ -441,6 +479,229 @@ class SupersedeTests(unittest.TestCase):
         self.assertEqual(len(db.connections), 0)
         self.assertEqual(db.committed_tables["memory_agent"][7]["lifecycle_status"], "active")
         invalidate.assert_not_called()
+
+    def test_supersede_inherits_project_scope_same_category(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    7: {
+                        "id": 7,
+                        "document": "old project fact",
+                        "lifecycle_status": "active",
+                        "project": "memory-hub",
+                        "archived_at": "2026-01-01T00:00:00Z",
+                        "supersedes_id": "2",
+                        "superseded_by_id": "3",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.supersede(
+                api.MemorySupersede(
+                    previous_category="agent",
+                    previous_id="7",
+                    content="new project fact",
+                    category="agent",
+                    metadata={"lifecycle_status": "active"},
+                    previous_metadata={"lifecycle_status": "archived"},
+                ),
+                token="test",
+            )
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["memory"]["metadata"]["project"], "memory-hub")
+        new_row = db.committed_tables["memory_agent"][100]
+        self.assertEqual(new_row["project"], "memory-hub")
+        self.assertEqual(new_row["supersedes_id"], "7")
+        self.assertNotIn("archived_at", new_row)
+        self.assertNotIn("superseded_by_id", new_row)
+
+        where_sql, where_vals = api.build_metadata_where(
+            None, None, set(new_row.keys()), include_inactive=False, project="memory-hub"
+        )
+        self.assertIn("project", where_sql)
+        self.assertEqual(where_vals, ["memory-hub"])
+        invalidate.assert_called_once()
+
+    def test_supersede_inherits_repo_and_repository_scope(self):
+        for scope_key, scope_val in (("repo", "sgerner/memory-hub"), ("repository", "sgerner/memory-hub")):
+            with self.subTest(scope_key=scope_key):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                db = FakeTransactionalDB(
+                    tables={
+                        "memory_agent": {
+                            9: {
+                                "id": 9,
+                                "document": "old repo fact",
+                                "lifecycle_status": "active",
+                                scope_key: scope_val,
+                            }
+                        }
+                    }
+                )
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+                    patch.object(api, "invalidate_search_cache"),
+                ):
+                    result = api.supersede(
+                        api.MemorySupersede(
+                            previous_category="agent",
+                            previous_id="9",
+                            content="updated repo fact",
+                            category="agent",
+                            metadata={"lifecycle_status": "active"},
+                        ),
+                        token="test",
+                    )
+                new_row = db.committed_tables["memory_agent"][100]
+                self.assertEqual(new_row[scope_key], scope_val)
+                self.assertEqual(result["memory"]["metadata"][scope_key], scope_val)
+                self.assertNotIn("project", new_row)
+
+    def test_supersede_promotes_enrichment_project_when_no_explicit_scope(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    11: {
+                        "id": 11,
+                        "document": "enriched fact",
+                        "lifecycle_status": "active",
+                        "enrichment_project": "memory-hub",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            result = api.supersede(
+                api.MemorySupersede(
+                    previous_category="agent",
+                    previous_id="11",
+                    content="corrected enriched fact",
+                    category="agent",
+                    metadata={"lifecycle_status": "active"},
+                ),
+                token="test",
+            )
+        new_row = db.committed_tables["memory_agent"][100]
+        self.assertEqual(new_row["project"], "memory-hub")
+        self.assertNotIn("enrichment_project", new_row)
+        self.assertEqual(result["memory"]["metadata"]["project"], "memory-hub")
+
+    def test_supersede_cross_category_inherits_project_and_ensures_target_column(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_documents": {
+                    5: {
+                        "id": 5,
+                        "document": "old doc",
+                        "lifecycle_status": "active",
+                        "project": "memory-hub",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            result = api.supersede(
+                api.MemorySupersede(
+                    previous_category="documents",
+                    previous_id="5",
+                    content="agent summary",
+                    category="agent",
+                    metadata={"lifecycle_status": "active"},
+                    previous_metadata={"lifecycle_status": "archived"},
+                ),
+                token="test",
+            )
+
+        self.assertTrue(result["success"])
+        ensured_by_cat = dict(db.ensured_tables)
+        self.assertEqual(ensured_by_cat["agent"]["project"], "memory-hub")
+        self.assertEqual(db.committed_tables["memory_agent"][100]["project"], "memory-hub")
+        # Only existing scope column ("project") was queried on memory_documents.
+        select_stmts = [sql for sql, _ in db.connections[0].statements if sql.startswith("SELECT project FROM memory_documents")]
+        self.assertEqual(len(select_stmts), 1)
+
+    def test_supersede_explicit_scope_overrides_inherited_scope(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    12: {
+                        "id": 12,
+                        "document": "old fact",
+                        "lifecycle_status": "active",
+                        "project": "memory-hub",
+                        "repo": "sgerner/memory-hub",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            result = api.supersede(
+                api.MemorySupersede(
+                    previous_category="agent",
+                    previous_id="12",
+                    content="moved fact",
+                    category="agent",
+                    metadata={"lifecycle_status": "active", "project": "other-repo"},
+                ),
+                token="test",
+            )
+        new_row = db.committed_tables["memory_agent"][100]
+        self.assertEqual(new_row["project"], "other-repo")
+        self.assertNotIn("repo", new_row)
+        self.assertEqual(result["memory"]["metadata"]["project"], "other-repo")
+
+    def test_supersede_opt_out_creates_unscoped_replacement(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    13: {
+                        "id": 13,
+                        "document": "old scoped fact",
+                        "lifecycle_status": "active",
+                        "project": "memory-hub",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            result = api.supersede(
+                api.MemorySupersede(
+                    previous_category="agent",
+                    previous_id="13",
+                    content="global fact",
+                    category="agent",
+                    metadata={"lifecycle_status": "active"},
+                    inherit_project_scope=False,
+                ),
+                token="test",
+            )
+        new_row = db.committed_tables["memory_agent"][100]
+        self.assertNotIn("project", new_row)
+        self.assertNotIn("project", result["memory"]["metadata"])
 
 
 if __name__ == "__main__":

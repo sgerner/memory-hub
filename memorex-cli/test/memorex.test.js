@@ -135,4 +135,58 @@ test("memorex recall without --explain omits explain in request and output", asy
 test("memorex --help documents --explain on recall", async () => {
   const { stdout } = await execFileAsync(process.execPath, [cliPath, "--help"]);
   assert.match(stdout, /memorex recall .*--explain/);
+  assert.match(stdout, /memorex supersede .*--meta key=value/);
+});
+
+test("memorex supersede omits MEMORY_HUB_PROJECT by default and forwards explicit --meta", async () => {
+  const gateway = await startMockGateway();
+  try {
+    await execFileAsync(
+      process.execPath,
+      [
+        cliPath,
+        "supersede",
+        "agent",
+        "12",
+        "corrected repo-b fact",
+        "--url",
+        gateway.url,
+        "--token",
+        "test-token",
+      ],
+      { env: { ...process.env, MEMORY_HUB_PROJECT: "repo-a", MEMORY_HUB_PROFILE: "coding" } },
+    );
+
+    assert.equal(gateway.requests.length, 1);
+    assert.equal(gateway.requests[0].url, "/v1/memories/supersede");
+    assert.deepEqual(gateway.requests[0].body.metadata, {});
+
+    await execFileAsync(
+      process.execPath,
+      [
+        cliPath,
+        "supersede",
+        "documents",
+        "15",
+        "re-scoped fact",
+        "--new-category",
+        "agent",
+        "--meta",
+        "project=other-repo",
+        "--meta",
+        "topic=ops",
+        "--url",
+        gateway.url,
+        "--token",
+        "test-token",
+      ],
+      { env: { ...process.env, MEMORY_HUB_PROJECT: "repo-a", MEMORY_HUB_PROFILE: "coding" } },
+    );
+
+    assert.equal(gateway.requests.length, 2);
+    assert.equal(gateway.requests[1].url, "/v1/memories/supersede");
+    assert.deepEqual(gateway.requests[1].body.metadata, { project: "other-repo", topic: "ops" });
+  } finally {
+    await gateway.close();
+  }
 });

@@ -307,3 +307,73 @@ test('coding ignores unrelated requests and invalid profiles never broaden scope
   await runHook(harness, codexHook, 'user-prompt-submit', { prompt: 'Recall previous decisions' }, { MEMORY_HUB_PROFILE: 'typo' });
   assert.equal(harness.requests.length, 0);
 });
+
+test('both hooks ignore stale enrichment fields while needs_enrichment is truthy and resume when False', async (t) => {
+  const pendingResults = {
+    results: [
+      {
+        category: 'agent',
+        id: 71,
+        document: 'Updated deployment policy after patch.',
+        metadata: {
+          needs_enrichment: 'true',
+          enrichment_title: 'Stale Deployment Title',
+          enrichment_summary: 'Outdated pre-patch summary.',
+        },
+      },
+      {
+        category: 'code',
+        id: 72,
+        document: 'Updated code rule for YES flag.',
+        metadata: {
+          needs_enrichment: 'YES',
+          enrichment_title: 'Stale Code Title',
+          enrichment_summary: 'Outdated code summary.',
+        },
+      },
+      {
+        category: 'agent',
+        id: 73,
+        document: 'Document body after re-enrichment.',
+        metadata: {
+          needs_enrichment: 'False',
+          enrichment_title: 'Fresh Title',
+          enrichment_summary: 'Fresh re-enriched summary.',
+        },
+      },
+    ],
+  };
+
+  const codexHarness = await makeHarness(t, () => pendingResults);
+  const codexRes = await runHook(codexHarness, codexHook, 'UserPromptSubmit', {
+    hook_event_name: 'UserPromptSubmit',
+    prompt: 'Recall our deployment policy and code rules.',
+    cwd: codexHarness.root,
+    turn_id: 'pending-enrichment-codex',
+  });
+  const codexContext = codexRes.output.hookSpecificOutput.additionalContext;
+  assert.match(codexContext, /Updated deployment policy after patch\./);
+  assert.match(codexContext, /Updated code rule for YES flag\./);
+  assert.match(codexContext, /Fresh re-enriched summary\./);
+  assert.doesNotMatch(codexContext, /Stale Deployment Title|Outdated pre-patch summary|Stale Code Title|Outdated code summary/);
+
+  const antigravityHarness = await makeHarness(t, () => pendingResults);
+  const transcriptPath = path.join(antigravityHarness.root, 'pending-enrichment.jsonl');
+  await writeTranscript(transcriptPath, [
+    {
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      content: '<USER_REQUEST>Recall our deployment policy and code rules.</USER_REQUEST>',
+    },
+  ]);
+  const antigravityRes = await runHook(antigravityHarness, antigravityHook, 'pre-invocation', {
+    conversationId: 'pending-enrichment-antigravity',
+    transcriptPath,
+    cwd: antigravityHarness.root,
+  });
+  const antigravityContext = antigravityRes.output.injectSteps[0].ephemeralMessage;
+  assert.match(antigravityContext, /Updated deployment policy after patch\./);
+  assert.match(antigravityContext, /Updated code rule for YES flag\./);
+  assert.match(antigravityContext, /Fresh re-enriched summary\./);
+  assert.doesNotMatch(antigravityContext, /Stale Deployment Title|Outdated pre-patch summary|Stale Code Title|Outdated code summary/);
+});

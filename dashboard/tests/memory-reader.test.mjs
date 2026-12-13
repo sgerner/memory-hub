@@ -44,11 +44,14 @@ async function waitForServer(baseUrl, proc) {
 	throw new Error('Timed out waiting for dashboard server');
 }
 
+const fullTailMarker = 'FULL_DOCUMENT_TAIL_BEYOND_PREVIEW_LIMIT';
 const agentMemory = {
 	category: 'agent',
 	id: 'mem-1',
 	document:
-		'# Decision\n\n<script>alert(1)</script> **bold** [bad](javascript:alert(1)) [ok](https://example.com/page)',
+		'# Decision\n\n<script>alert(1)</script> **bold** [bad](javascript:alert(1)) [ok](https://example.com/page)\n\n' +
+		'Detail line for preview truncation check. '.repeat(50) +
+		`\n\n${fullTailMarker}`,
 	metadata: { memory_kind: 'decision', source: 'test', recorded_at: '2026-12-09T18:30:00Z' }
 };
 const emailMemory = {
@@ -75,7 +78,15 @@ function startFakeGateway(port) {
 		}
 		if (pathname === '/v1/recall') return send(200, { results: [agentMemory] });
 		if (pathname === '/v1/memories/agent/mem-1') return send(200, agentMemory);
-		if (pathname === '/v1/memories/agent') return send(200, { memories: [agentMemory] });
+		if (pathname === '/v1/memories/agent') {
+			const maxCharsRaw = url.searchParams.get('document_max_chars');
+			const maxChars = maxCharsRaw ? Number.parseInt(maxCharsRaw, 10) : null;
+			const previewMemory =
+				maxChars && Number.isFinite(maxChars)
+					? { ...agentMemory, document: agentMemory.document.slice(0, maxChars) }
+					: agentMemory;
+			return send(200, { memories: [previewMemory] });
+		}
 		if (pathname === '/v1/memories/emails/e1/thread') {
 			return send(200, {
 				total: 25,
@@ -125,11 +136,15 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 	try {
 		await waitForServer(baseUrl, proc);
 
-		// Records list links to the reader.
+		// Records list links to the reader and only renders truncated previews.
 		const homeRes = await fetch(`${baseUrl}/`);
 		assert.equal(homeRes.status, 200, stderr);
 		const home = await homeRes.text();
 		assert.ok(home.includes('href="/memories/agent/mem-1"'), 'list should link to the reader');
+		assert.ok(
+			!home.includes(fullTailMarker),
+			'overview list should request truncated preview via document_max_chars=1500'
+		);
 
 		// Recall results link to the reader too.
 		const form = new URLSearchParams({ query: 'decision', category: '' });
@@ -153,6 +168,7 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(!reader.includes('href="javascript:'), 'unsafe link schemes must be dropped');
 		assert.ok(reader.includes('href="https://example.com/page"'), 'safe links kept');
 		assert.ok(reader.includes('<strong>bold</strong>'), 'markdown bold rendered');
+		assert.ok(reader.includes(fullTailMarker), 'reader route must render the full untruncated document');
 		assert.ok(reader.includes('decision'), 'provenance shown');
 		assert.ok(reader.includes('copy link'), 'copy link action shown');
 		assert.ok(!reader.includes('href="/memories/agent/mem-1/original"'), 'no original for agent notes');
@@ -168,6 +184,23 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(email.includes('href="/memories/emails/e1/original"'), 'email original link shown');
 		assert.ok(email.includes('Attachments are unavailable'), 'attachments degrade gracefully');
 		assert.ok(email.includes('href="/memories/emails/e0"'), 'thread message links to its reader');
+
+		// Invalid category or malformed/dot-segment IDs return 400 without reaching the gateway.
+		const encodedDotRes = await fetch(`${baseUrl}/memories/agent/%252e%252e`);
+		assert.equal(encodedDotRes.status, 400, `expected 400 for double-encoded dot-segment ID; stderr=${stderr}`);
+		const badIdRes = await fetch(`${baseUrl}/memories/agent/bad.id`);
+		assert.equal(badIdRes.status, 400, `expected 400 for invalid ID; stderr=${stderr}`);
+		const badCatRes = await fetch(`${baseUrl}/memories/unknown/mem-1`);
+		assert.equal(badCatRes.status, 400, `expected 400 for unknown category; stderr=${stderr}`);
+		const badArchiveRes = await fetch(`${baseUrl}/?/archive`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
+			body: new URLSearchParams({ category: 'agent', id: '..' }).toString()
+		});
+		const badArchiveBody = await badArchiveRes.json();
+		assert.equal(badArchiveBody.type, 'failure', `expected failure action result; stderr=${stderr}`);
+		assert.equal(badArchiveBody.status, 400, `expected 400 action failure for dot-segment ID; stderr=${stderr}`);
+		assert.ok(String(badArchiveBody.data).includes('Invalid memory reference.'));
 	} finally {
 		proc.kill('SIGTERM');
 		await new Promise((resolve) => proc.once('exit', resolve));
