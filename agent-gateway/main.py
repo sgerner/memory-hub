@@ -390,7 +390,7 @@ class Backend:
             raise HTTPException(status_code=response.status_code, detail=detail)
         if response.is_error:
             raise HTTPException(
-                status_code=404 if response.status_code == 404 else status.HTTP_502_BAD_GATEWAY,
+                status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Memory backend error ({response.status_code})",
             )
         return response.json()
@@ -678,12 +678,44 @@ class MemoryService:
         return {"category": category, "id": memory_id, "status": status_value, **result}
 
     async def supersede(self, item: MemorySupersede) -> dict[str, Any]:
-        new_memory = await self.store(item, supersedes_id=item.previous_id)
-        previous = await self.archive(
-            item.previous_category,
-            item.previous_id,
-            LifecycleReason(reason=item.reason, source_agent=item.source_agent),
-        )
+        now = utc_now()
+        metadata = {
+            **item.metadata,
+            "source": item.metadata.get("source", "agent"),
+            "lifecycle_status": "active",
+            "memory_kind": item.kind,
+            "importance": item.importance,
+            "confidence": item.confidence,
+            "retention": item.retention,
+            "recorded_at": now,
+            "created_by": item.source_agent,
+            "needs_enrichment": True,
+            "supersedes_id": item.previous_id,
+        }
+        previous_metadata = {
+            "lifecycle_status": "archived",
+            "archived_at": now,
+            "archive_reason": item.reason,
+            "modified_by": item.source_agent,
+        }
+        payload: dict[str, Any] = {
+            "previous_category": item.previous_category,
+            "previous_id": item.previous_id,
+            "content": item.content,
+            "category": item.category,
+            "metadata": metadata,
+            "previous_metadata": previous_metadata,
+        }
+        if item.related_to:
+            payload["related_to"] = item.related_to
+        result = await self.backend.post("/supersede", payload)
+        new_memory = {"category": item.category, **result["memory"]}
+        previous = {
+            "category": item.previous_category,
+            "id": item.previous_id,
+            "status": "archived",
+            **(result.get("previous") or {}),
+        }
         return {"memory": new_memory, "previous": previous}
 
 
