@@ -446,18 +446,41 @@ body::after {
 }
 @keyframes shimmer { to { transform: translateX(100%); } }
 
-/* ─── Pulse dot ──────────────────────────────────────────────────────────── */
+/* ─── Status & pulse dots ────────────────────────────────────────────────── */
+.status-dot {
+	display: inline-block;
+	width: 0.4rem;
+	height: 0.4rem;
+	border-radius: 50%;
+	background: currentColor;
+}
+
 .pulse-dot {
 	display: inline-block;
 	width: 0.4rem;
 	height: 0.4rem;
 	border-radius: 50%;
 	background: currentColor;
-	animation: pulse 1.2s ease-in-out infinite;
+	animation: pulse 1.2s ease-in-out 4;
 }
 @keyframes pulse {
 	0%, 100% { opacity: 0.3; transform: scale(0.8); }
 	50%       { opacity: 1;   transform: scale(1);   }
+}
+
+@media (prefers-reduced-motion: reduce) {
+	html {
+		scroll-behavior: auto;
+	}
+	.pulse-dot {
+		animation: none;
+		opacity: 1;
+		transform: none;
+	}
+	.shimmer::after {
+		animation: none;
+		display: none;
+	}
 }
 
 /* ─── Recall result distance ─────────────────────────────────────────────── */

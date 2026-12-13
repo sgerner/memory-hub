@@ -75,13 +75,13 @@
 
 		{#if page.data?.backendError}
 			<span class="process-status error font-mono text-[0.58rem] self-start md:self-auto mt-1 md:mt-0">
-				<span class="pulse-dot mr-1.5"></span>
+				<span class="status-dot mr-1.5" aria-hidden="true"></span>
 				Backend offline
 			</span>
 		{:else if page.url.pathname === '/'}
 			<div class="flex flex-wrap items-center gap-2 self-start md:self-auto mt-1 md:mt-0">
 				<span class="process-status running font-mono text-[0.58rem]">
-					<span class="pulse-dot mr-1.5"></span>
+					<span class="status-dot mr-1.5" aria-hidden="true"></span>
 					Gateway online
 				</span>
 				{#if page.data?.queueStatus?.totals}
