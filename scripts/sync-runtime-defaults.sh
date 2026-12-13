@@ -69,7 +69,7 @@ sync_kopiaignore() {
   data_dir_abs="$(CDPATH= cd -- "$DATA_DIR" && pwd)"
   legacy_parent="$(dirname "$data_dir_abs")/.kopiaignore"
   current_target="$data_dir_abs/.kopiaignore"
-  if [ -f "$legacy_parent" ] && [ "$legacy_parent" != "$current_target" ] && grep -Fq "memory-hub/postgres/**" "$legacy_parent"; then
+  if [ -f "$legacy_parent" ] && [ -r "$legacy_parent" ] && [ "$legacy_parent" != "$current_target" ] && grep -Fq "memory-hub/postgres/**" "$legacy_parent"; then
     printf 'Notice: legacy parent Kopia ignore file detected at %s (left untouched).\n' "$legacy_parent"
     printf 'Memory Hub now manages its Kopia ignore rules in %s; you may remove obsolete memory-hub/* rules from %s manually.\n' "$kopia_target" "$legacy_parent"
   fi

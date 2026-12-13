@@ -8,6 +8,7 @@ fi
 repo_dir="${MEMORY_HUB_REPO_DIR:-/app}"
 data_dir="${MEMORY_HUB_DATA_DIR:-/app/data/memory-hub}"
 status_path="${MEMORY_HUB_UPDATER_STATUS_PATH:-$data_dir/status/updater.json}"
+pending_rebuild_path="${MEMORY_HUB_UPDATER_PENDING_PATH:-$(dirname "$status_path")/.updater-pending-rebuild}"
 
 cd "$repo_dir"
 
@@ -59,6 +60,7 @@ done
 
 tmp_error_log=""
 tmp_status_file=""
+tmp_pending_file=""
 last_success_at="null"
 pending_rebuild=0
 cycle_error=""
@@ -69,6 +71,7 @@ local_sha=""
 cleanup() {
   [ -z "$tmp_error_log" ] || rm -f "$tmp_error_log"
   [ -z "$tmp_status_file" ] || rm -f "$tmp_status_file"
+  [ -z "$tmp_pending_file" ] || rm -f "$tmp_pending_file"
 }
 
 trap cleanup EXIT INT TERM
@@ -96,6 +99,60 @@ read_error_summary() {
   fi
 }
 
+load_last_success_at() {
+  if [ ! -f "$status_path" ]; then
+    printf 'null'
+    return 0
+  fi
+
+  existing=$(sed -n 's/.*"last_success_at"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$status_path" | head -n 1)
+  if [ -n "$existing" ]; then
+    json_string "$existing"
+  else
+    printf 'null'
+  fi
+}
+
+load_pending_rebuild() {
+  if [ -f "$pending_rebuild_path" ]; then
+    pending_rebuild=1
+  else
+    pending_rebuild=0
+  fi
+}
+
+mark_pending_rebuild() {
+  target_sha="${1:-pending}"
+  pending_dir="$(dirname "$pending_rebuild_path")"
+  if ! mkdir -p "$pending_dir" 2>/dev/null; then
+    cycle_error="Failed to create pending rebuild state directory ${pending_dir}"
+    return 1
+  fi
+
+  tmp_pending_file="${pending_rebuild_path}.$$.tmp"
+  if printf '%s\n' "$target_sha" > "$tmp_pending_file" 2>/dev/null && mv "$tmp_pending_file" "$pending_rebuild_path" 2>/dev/null; then
+    tmp_pending_file=""
+    pending_rebuild=1
+    return 0
+  fi
+
+  rm -f "$tmp_pending_file" 2>/dev/null || true
+  tmp_pending_file=""
+  cycle_error="Failed to persist pending rebuild state at ${pending_rebuild_path}"
+  return 1
+}
+
+clear_pending_rebuild() {
+  if [ -e "$pending_rebuild_path" ]; then
+    if ! rm -f "$pending_rebuild_path" 2>/dev/null; then
+      cycle_error="Failed to clear pending rebuild state at ${pending_rebuild_path}"
+      return 1
+    fi
+  fi
+  pending_rebuild=0
+  return 0
+}
+
 write_status() {
   status="$1"
   started_at="$2"
@@ -116,6 +173,11 @@ write_status() {
   local_sha_json=$(json_or_null "$local_sha")
   remote_sha_json=$(json_or_null "$remote_sha")
   targets_json=$(json_or_null "$cycle_targets")
+  if [ "$pending_rebuild" -eq 1 ]; then
+    pending_rebuild_json="true"
+  else
+    pending_rebuild_json="false"
+  fi
 
   if cat > "$tmp_status_file" <<EOF
 {
@@ -131,7 +193,8 @@ write_status() {
     "repo_url": $repo_json,
     "local_sha": $local_sha_json,
     "remote_sha": $remote_sha_json,
-    "targets": $targets_json
+    "targets": $targets_json,
+    "pending_rebuild": $pending_rebuild_json
   }
 }
 EOF
@@ -167,15 +230,25 @@ poll_remote_sha() {
 }
 
 pull_latest() {
+  was_pending="$pending_rebuild"
+  pre_pull_sha="$local_sha"
+
+  if ! mark_pending_rebuild "${remote_sha:-pending}"; then
+    return 1
+  fi
+
   log "Pulling latest changes from ${repo_url} (${branch})..."
   if ! git -c safe.directory='*' pull --ff-only "$repo_url" "$branch" >"$tmp_error_log" 2>&1; then
     [ -s "$tmp_error_log" ] && cat "$tmp_error_log" >&2 || true
     err_detail="$(read_error_summary)"
+    post_pull_sha="$(git -c safe.directory='*' rev-parse HEAD 2>/dev/null || true)"
+    if [ "$was_pending" -eq 0 ] && [ -n "$pre_pull_sha" ] && [ "$post_pull_sha" = "$pre_pull_sha" ]; then
+      clear_pending_rebuild || true
+    fi
     cycle_error="git pull --ff-only failed for ${branch}: ${err_detail:-unknown error}"
     return 1
   fi
   [ -s "$tmp_error_log" ] && cat "$tmp_error_log" || true
-  pending_rebuild=1
   return 0
 }
 
@@ -235,7 +308,7 @@ rebuild_stack() {
 
   if [ -z "$cycle_targets" ]; then
     log "No active compose services found to rebuild."
-    pending_rebuild=0
+    clear_pending_rebuild || return 1
     return 0
   fi
 
@@ -256,7 +329,7 @@ rebuild_stack() {
   fi
 
   [ -s "$tmp_error_log" ] && cat "$tmp_error_log" || true
-  pending_rebuild=0
+  clear_pending_rebuild || return 1
   return 0
 }
 
@@ -266,6 +339,7 @@ run_update_cycle() {
   cycle_targets=""
   remote_sha=""
   local_sha="$(git -c safe.directory='*' rev-parse HEAD 2>/dev/null || true)"
+  load_pending_rebuild
   tmp_error_log="/tmp/memory-hub-updater.$$.log"
   rm -f "$tmp_error_log"
 
@@ -315,6 +389,8 @@ run_update_cycle() {
   return 0
 }
 
+last_success_at="$(load_last_success_at)"
+load_pending_rebuild
 current_retry_delay="$retry_base"
 cycles=0
 
