@@ -1,0 +1,8 @@
+[Unit]
+Description=Pull and verify Memory Hub snapshot from %I
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=%h/code/memory-hub/scripts/pull-personal-backup.sh %I
+TimeoutStartSec=30min

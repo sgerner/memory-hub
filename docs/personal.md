@@ -135,3 +135,16 @@ operator client, then changes review with id and decision (approve or reject).
 Inspect history before retrying. A process crash can leave an applying record.
 Compare the target before creating a new request. Approval never retries writes.
 Existing direct workspace actions are unchanged. Mail sending remains in Mail.
+
+### Off-host personal recovery
+
+Run `scripts/pull-personal-backup.sh user@host` from a second trusted machine.
+The script pulls the latest completed personal snapshot using SSH into a
+user-private directory under ~/.local/share/personal-hub/offsite. It verifies
+checksums, SQLite integrity, and an isolated restore on every run. These
+snapshots contain private plaintext. Use an encrypted disk. They exclude client
+secrets, external vault data and the primary PostgreSQL database. Retention is
+manual on the second host. The optional systemd user timer assumes a checkout
+at ~/code/memory-hub and unattended SSH access. Copy deploy/systemd/personal-backup@.*
+to ~/.config/systemd/user, reload and enable the timer with an escaped SSH host
+as instance. Check journal output for recent restore dates.
