@@ -70,7 +70,11 @@
                 {/if}
 				{#if item.text}<p>{item.text.slice(0,360)}</p>{/if}
 				{#if href}<a href={href}>Open source ↗</a>{/if}
-				{#each item.evidence || item.results || [] as proof}
+				{#if item.evidence && !Array.isArray(item.evidence)}
+                    <p>{item.evidence.signals.map(s=>s.replaceAll('_',' ')).join(' · ')}
+                        {item.evidence.plan_age_days ? ' · '+item.evidence.plan_age_days+' days old' : ''}</p>
+                {/if}
+                {#each (Array.isArray(item.evidence) ? item.evidence : item.results || []) as proof}
 					{@const source=link(proof.category,proof.id)}
 					<blockquote>{proof.excerpt}</blockquote>
 					{#if source}<a href={source}>View evidence ↗</a>{/if}

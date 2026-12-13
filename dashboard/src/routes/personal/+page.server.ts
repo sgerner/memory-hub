@@ -9,7 +9,7 @@ type Row = {
     people?:string[]; projects?:string[];
 	id: string; title?: string; name?: string; text?: string; summary?: string; category?: string;
 	kind?: string; occurred_at?: string; status?: string; actor?: string; query?: string;
-	results?: {category:string; id:string; excerpt:string; title:string}[]; evidence?: {category:string; id:string; excerpt:string}[];
+	results?: {category:string; id:string; excerpt:string; title:string}[]; evidence?: {category:string; id:string; excerpt:string}[] | {signals:string[]; plan_age_days?:number};
 	body?: {name:string; root:string; operation:string; content:string; expectedSha256?:string};
 };
 type Result = {subscriptions?: Row[]; items?: Row[]; results?: Row[]; id?: string; partial?: boolean; status?: string;
