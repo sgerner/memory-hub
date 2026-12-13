@@ -1357,9 +1357,13 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
             
             with conn.cursor() as cur:
                 cur.execute(f"UPDATE {table_name} SET {set_sql} WHERE id = %s", set_vals)
+                if cur.rowcount == 0:
+                    raise HTTPException(status_code=404, detail="Memory not found")
             conn.commit()
         invalidate_search_cache()
         return {"success": True, "embedding_queued": needs_embedding_refresh}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /update: {e}")
         logger.error(traceback.format_exc())

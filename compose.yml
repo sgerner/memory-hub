@@ -264,6 +264,7 @@ services:
       MEMORY_HUB_DATA_DIR: /app/data/memory-hub
       MEMORY_INGEST_DIR: ${MEMORY_INGEST_DIR:?Set MEMORY_INGEST_DIR in .env}
       MEMORY_OBSIDIAN_DIR: ${MEMORY_OBSIDIAN_DIR:?Set MEMORY_OBSIDIAN_DIR in .env}
+      EMAIL_ALLOWED_INTERNAL_HOSTS: ${EMAIL_ALLOWED_INTERNAL_HOSTS:-}
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}:/app/data/memory-hub
       - ${MEMORY_INGEST_DIR:?Set MEMORY_INGEST_DIR in .env}:${MEMORY_INGEST_DIR:?Set MEMORY_INGEST_DIR in .env}:ro,rslave
@@ -308,6 +309,7 @@ services:
       # the same Gmail message once per label.
       BATCH_SIZE: ${EMAIL_BATCH_SIZE:-200}
       SLEEP_INTERVAL: ${EMAIL_SLEEP_INTERVAL:-900}
+      EMAIL_ALLOWED_INTERNAL_HOSTS: ${EMAIL_ALLOWED_INTERNAL_HOSTS:-}
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/email-worker:/app/config
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings/email.json:/app/config/settings.json:ro

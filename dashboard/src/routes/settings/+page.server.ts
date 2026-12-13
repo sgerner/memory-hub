@@ -10,7 +10,8 @@ import {
 	loadPublicEmailAccounts,
 	saveDocumentSettings,
 	saveEmailAccounts,
-	saveObsidianSettings
+	saveObsidianSettings,
+	validateImapHost
 } from '$lib/server/worker-config';
 import { getWorkerSettings, updateWorkerSettings } from '$lib/server/worker-settings';
 import {
@@ -180,6 +181,7 @@ export const actions: Actions = {
 					message: 'Name, host, and user are required.'
 				});
 			}
+			const validatedHost = validateImapHost(host);
 			const existing = accounts.find((account) => account.name === originalName);
 			const port = Number(input.get('port') ?? existing?.port ?? 993);
 			if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -200,7 +202,7 @@ export const actions: Actions = {
 			const filtered = accounts.filter((account) => account.name !== originalName);
 			filtered.push({
 				name,
-				host,
+				host: validatedHost,
 				port,
 				ssl,
 				user,

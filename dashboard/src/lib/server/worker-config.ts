@@ -1,5 +1,7 @@
+import { env } from '$env/dynamic/private';
 import { join } from 'node:path';
 
+import { validateImapHost as validateImapHostWithAllowlist } from './imap-host';
 import {
 	emailWorkerDir,
 	loadNamedJson,
@@ -9,6 +11,13 @@ import {
 	sanitizeRelativePath,
 	writeJson
 } from './memory-hub';
+
+export function validateImapHost(
+	host: string,
+	allowedInternalHosts = env.EMAIL_ALLOWED_INTERNAL_HOSTS
+): string {
+	return validateImapHostWithAllowlist(host, allowedInternalHosts);
+}
 
 export type EmailAccount = {
 	name: string;
