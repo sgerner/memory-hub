@@ -19,10 +19,17 @@ DB_READY_TIMEOUT_SECONDS="${BACKUP_DB_READY_TIMEOUT_SECONDS:-300}"
 DB_DUMP_JOBS="${BACKUP_DB_DUMP_JOBS:-1}"
 BACKUP_DIR_MODE="${BACKUP_DIR_MODE:-0700}"
 BACKUP_FILE_MODE="${BACKUP_FILE_MODE:-0600}"
+BACKUP_OWNER_UID="${BACKUP_OWNER_UID:-1000}"
+BACKUP_OWNER_GID="${BACKUP_OWNER_GID:-1000}"
 PGHOST="${PGHOST:-memory-db}"
 PGPORT="${PGPORT:-5432}"
 PGDATABASE="${PGDATABASE:-agentmemory}"
 PGUSER="${PGUSER:-admin}"
+MAIL_ACTIONS_URL="${MAIL_ACTIONS_URL:-}"
+MEMORY_MAIL_ADMIN_TOKEN="${MEMORY_MAIL_ADMIN_TOKEN:-}"
+MAIL_JOURNAL_DIR="${MAIL_JOURNAL_DIR:-$BACKUP_ROOT/mail-journal}"
+MAIL_JOURNAL_FILE="${MAIL_JOURNAL_FILE:-$MAIL_JOURNAL_DIR/actions.sqlite}"
+MAIL_BACKUP_TIMEOUT_SECONDS="${MAIL_BACKUP_TIMEOUT_SECONDS:-60}"
 
 export PGPASSWORD="${PGPASSWORD:?PGPASSWORD is required}"
 
@@ -50,6 +57,12 @@ case "$DB_DUMP_JOBS" in
     ;;
 esac
 
+case "$MAIL_BACKUP_TIMEOUT_SECONDS" in
+  ''|*[!0-9]*|0)
+    MAIL_BACKUP_TIMEOUT_SECONDS=60
+    ;;
+esac
+
 case "$BACKUP_DIR_MODE" in
   [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7])
     ;;
@@ -68,8 +81,55 @@ case "$BACKUP_FILE_MODE" in
     ;;
 esac
 
+case "$BACKUP_OWNER_UID" in
+  ''|*[!0-9]*)
+    printf 'Warning: BACKUP_OWNER_UID=%s is invalid; defaulting to 1000\n' "$BACKUP_OWNER_UID" >&2
+    BACKUP_OWNER_UID=1000
+    ;;
+esac
+
+case "$BACKUP_OWNER_GID" in
+  ''|*[!0-9]*)
+    printf 'Warning: BACKUP_OWNER_GID=%s is invalid; defaulting to 1000\n' "$BACKUP_OWNER_GID" >&2
+    BACKUP_OWNER_GID=1000
+    ;;
+esac
+
+# Hand staged artifacts to the operator owner. Only root can chown to a
+# different owner, so a non-root run whose identity already matches the
+# configured owner skips chown. Any other mismatch warns and leaves
+# ownership unchanged instead of aborting the whole backup: a retained
+# previous backup plus a warning beats no backup at all, and the warning
+# tells the operator the handoff did not happen.
+set_owner() {
+  target_path="$1"
+  current_uid=$(id -u)
+  current_gid=$(id -g)
+  if [ "$current_uid" -eq 0 ]; then
+    if ! chown "$BACKUP_OWNER_UID:$BACKUP_OWNER_GID" "$target_path"; then
+      printf 'Warning: failed to set owner %s:%s on %s; leaving ownership unchanged\n' "$BACKUP_OWNER_UID" "$BACKUP_OWNER_GID" "$target_path" >&2
+    fi
+  elif [ "$current_uid" != "$BACKUP_OWNER_UID" ] || [ "$current_gid" != "$BACKUP_OWNER_GID" ]; then
+    printf 'Warning: running as %s:%s, cannot set owner %s:%s on %s; leaving ownership unchanged\n' "$current_uid" "$current_gid" "$BACKUP_OWNER_UID" "$BACKUP_OWNER_GID" "$target_path" >&2
+  fi
+}
+
+set_owner_recursive() {
+  target_path="$1"
+  current_uid=$(id -u)
+  current_gid=$(id -g)
+  if [ "$current_uid" -eq 0 ]; then
+    if ! chown -R "$BACKUP_OWNER_UID:$BACKUP_OWNER_GID" "$target_path"; then
+      printf 'Warning: failed to set owner %s:%s on %s; leaving ownership unchanged\n' "$BACKUP_OWNER_UID" "$BACKUP_OWNER_GID" "$target_path" >&2
+    fi
+  elif [ "$current_uid" != "$BACKUP_OWNER_UID" ] || [ "$current_gid" != "$BACKUP_OWNER_GID" ]; then
+    printf 'Warning: running as %s:%s, cannot set owner %s:%s on %s; leaving ownership unchanged\n' "$current_uid" "$current_gid" "$BACKUP_OWNER_UID" "$BACKUP_OWNER_GID" "$target_path" >&2
+  fi
+}
+
 mkdir -p "$BACKUP_ROOT"
 chmod 711 "$BACKUP_ROOT"
+set_owner "$BACKUP_ROOT"
 (umask 022 && mkdir -p "$(dirname "$STATUS_PATH")")
 
 tmp_db_dir=""
@@ -77,8 +137,11 @@ tmp_settings_file=""
 tmp_settings_stage=""
 tmp_manifest_paths=""
 tmp_manifest_file=""
+tmp_mail_journal_file=""
 tmp_error_log=""
 old_db_dir=""
+mail_journal_sha256=""
+mail_journal_captured_at=""
 
 remove_dir_safe() {
   target_dir="$1"
@@ -95,6 +158,7 @@ cleanup() {
   remove_dir_safe "$tmp_settings_stage"
   [ -z "$tmp_manifest_paths" ] || rm -f "$tmp_manifest_paths"
   [ -z "$tmp_manifest_file" ] || rm -f "$tmp_manifest_file"
+  [ -z "$tmp_mail_journal_file" ] || rm -f "$tmp_mail_journal_file"
   [ -z "$tmp_error_log" ] || rm -f "$tmp_error_log"
 }
 
@@ -138,9 +202,16 @@ write_status() {
   last_error="$5"
   db_dump="$6"
   settings_dump="$7"
+  mail_journal_dump="${8:-}"
   tmp_status="$STATUS_PATH.tmp"
 
-  cat > "$tmp_status" <<EOF
+  mail_journal_line=""
+  if [ -n "$mail_journal_dump" ]; then
+    mail_journal_line="    \"mail_journal_dump\": $mail_journal_dump,"
+  fi
+
+  {
+    cat <<EOF
 {
   "service": "backup-stager",
   "status": "$status",
@@ -153,11 +224,18 @@ write_status() {
     "database_dump": $db_dump,
     "database_dump_format": "directory",
     "settings_dump": $settings_dump,
+EOF
+    if [ -n "$mail_journal_line" ]; then
+      printf '%s\n' "$mail_journal_line"
+    fi
+    cat <<EOF
     "backup_root": "$BACKUP_ROOT"
   }
 }
 EOF
+  } > "$tmp_status"
   chmod 644 "$tmp_status"
+  set_owner "$tmp_status"
   mv "$tmp_status" "$STATUS_PATH"
 }
 
@@ -214,6 +292,9 @@ stage_settings_archive() {
   done
 
   [ "$#" -gt 0 ] || return 1
+  find "$stage_dir" -type d -exec chmod "$BACKUP_DIR_MODE" {} + || return 1
+  find "$stage_dir" -type f -exec chmod "$BACKUP_FILE_MODE" {} + || return 1
+  set_owner_recursive "$stage_dir" || return 1
   tar -czf "$archive_file" -C "$stage_dir" "$@"
 }
 
@@ -234,6 +315,7 @@ set_staged_db_permissions() {
   target_dir="$1"
   find "$target_dir" -type d -exec chmod "$BACKUP_DIR_MODE" {} + || return 1
   find "$target_dir" -type f -exec chmod "$BACKUP_FILE_MODE" {} + || return 1
+  set_owner_recursive "$target_dir" || return 1
 }
 
 publish_database_dump() {
@@ -258,7 +340,7 @@ publish_database_dump() {
   fi
 
   tmp_db_dir=""
-  rm -rf "$old_db_dir" || true
+  remove_dir_safe "$old_db_dir" || true
   old_db_dir=""
 }
 
@@ -266,6 +348,7 @@ publish_settings_archive() {
   new_file="$1"
 
   chmod "$BACKUP_FILE_MODE" "$new_file" || return 1
+  set_owner "$new_file" || return 1
   if ! mv "$new_file" "$SETTINGS_ARCHIVE"; then
     return 1
   fi
@@ -273,11 +356,81 @@ publish_settings_archive() {
   tmp_settings_file=""
 }
 
+file_sha256() {
+  target_file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$target_file" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$target_file" | awk '{print $1}'
+  else
+    printf 'Neither sha256sum nor shasum is available\n' >&2
+    return 1
+  fi
+}
+
+stage_mail_journal_snapshot() {
+  out_file="$1"
+
+  if [ -z "$MEMORY_MAIL_ADMIN_TOKEN" ]; then
+    printf 'MEMORY_MAIL_ADMIN_TOKEN is required when MAIL_ACTIONS_URL is set\n' >&2
+    return 1
+  fi
+
+  clean_token=$(printf '%s' "$MEMORY_MAIL_ADMIN_TOKEN" | tr -d '\001-\037\177')
+  if [ "$clean_token" != "$MEMORY_MAIL_ADMIN_TOKEN" ]; then
+    printf 'MEMORY_MAIL_ADMIN_TOKEN contains control characters\n' >&2
+    return 1
+  fi
+
+  if ! command -v curl >/dev/null 2>&1; then
+    printf 'curl is required to snapshot mail-actions at %s\n' "$MAIL_ACTIONS_URL" >&2
+    return 1
+  fi
+
+  escaped_token=$(printf '%s' "$MEMORY_MAIL_ADMIN_TOKEN" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  if ! printf 'header = "Authorization: Bearer %s"\n' "$escaped_token" | \
+    curl -fsS --noproxy '*' --max-time "$MAIL_BACKUP_TIMEOUT_SECONDS" -X POST -K - -o "$out_file" "${MAIL_ACTIONS_URL%/}/backup"; then
+    return 1
+  fi
+
+  if [ ! -s "$out_file" ]; then
+    printf 'mail-actions returned an empty snapshot\n' >&2
+    return 1
+  fi
+
+  file_size=$(wc -c < "$out_file" | tr -d '[:space:]')
+  header_hex=$(dd if="$out_file" bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+  if [ "$file_size" -lt 100 ] || [ "$header_hex" != "53514c69746520666f726d6174203300" ]; then
+    printf 'mail-actions returned an invalid SQLite snapshot\n' >&2
+    return 1
+  fi
+
+  mail_journal_sha256=$(file_sha256 "$out_file") || return 1
+  mail_journal_captured_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+
+publish_mail_journal_snapshot() {
+  new_file="$1"
+
+  mkdir -p "$MAIL_JOURNAL_DIR" || return 1
+  chmod "$BACKUP_DIR_MODE" "$MAIL_JOURNAL_DIR" || return 1
+  set_owner "$MAIL_JOURNAL_DIR"
+  chmod "$BACKUP_FILE_MODE" "$new_file" || return 1
+  set_owner "$new_file"
+  if ! mv "$new_file" "$MAIL_JOURNAL_FILE"; then
+    return 1
+  fi
+
+  tmp_mail_journal_file=""
+}
+
 publish_manifest() {
   finished_at="$1"
+  mail_journal_rel="${2:-}"
   tmp_manifest_file="$MANIFEST_PATH.tmp"
 
-  if ! cat > "$tmp_manifest_file" <<EOF
+  if ! {
+    cat <<EOF
 {
   "generated_at": "$finished_at",
   "database": {
@@ -290,16 +443,28 @@ publish_manifest() {
   "settings_snapshot": "$(basename "$SETTINGS_ARCHIVE")",
   "settings_archive_format_version": $SETTINGS_ARCHIVE_FORMAT_VERSION,
   "settings_archive_paths": $(json_string_array_from_file "$tmp_manifest_paths"),
+EOF
+    if [ -n "$mail_journal_rel" ]; then
+      cat <<EOF
+  "mail_journal": {
+    "file": $(json_string "$mail_journal_rel"),
+    "captured_at": $(json_string "$mail_journal_captured_at"),
+    "sha256": $(json_string "$mail_journal_sha256")
+  },
+EOF
+    fi
+    cat <<EOF
   "backup_root": "$BACKUP_ROOT"
 }
 EOF
+  } > "$tmp_manifest_file"
   then
     rm -f "$tmp_manifest_file" || true
     tmp_manifest_file=""
     return 1
   fi
 
-  if ! chmod 644 "$tmp_manifest_file" || ! mv "$tmp_manifest_file" "$MANIFEST_PATH"; then
+  if ! chmod 644 "$tmp_manifest_file" || ! set_owner "$tmp_manifest_file" || ! mv "$tmp_manifest_file" "$MANIFEST_PATH"; then
     rm -f "$tmp_manifest_file" || true
     tmp_manifest_file=""
     return 1
@@ -312,14 +477,23 @@ run_backup_cycle() {
   started_at="$1"
   db_name_json=$(json_string "$(basename "$DB_BACKUP_DIR")")
   settings_name_json=$(json_string "$(basename "$SETTINGS_ARCHIVE")")
+  mail_journal_rel=""
+  mail_journal_name_json=""
+  mail_journal_sha256=""
+  mail_journal_captured_at=""
+  if [ -n "$MAIL_ACTIONS_URL" ]; then
+    mail_journal_rel="${MAIL_JOURNAL_FILE#"$BACKUP_ROOT"/}"
+    mail_journal_name_json=$(json_string "$mail_journal_rel")
+  fi
   last_error=null
   tmp_db_dir="$BACKUP_ROOT/.agentmemory-db.$$.tmp"
   tmp_settings_file="$BACKUP_ROOT/.memory-hub-settings.$$.tar.gz.tmp"
   tmp_settings_stage="$BACKUP_ROOT/.memory-hub-settings-stage.$$.tmp"
   tmp_manifest_paths="$BACKUP_ROOT/.memory-hub-settings-paths.$$.tmp"
+  tmp_mail_journal_file="$BACKUP_ROOT/.mail-journal-actions.$$.sqlite.tmp"
   tmp_error_log="$BACKUP_ROOT/.agentmemory-db.$$.log"
 
-  rm -rf "$tmp_db_dir" "$tmp_settings_file" "$tmp_manifest_paths" "$tmp_error_log"
+  rm -rf "$tmp_db_dir" "$tmp_settings_file" "$tmp_manifest_paths" "$tmp_mail_journal_file" "$tmp_error_log"
   remove_dir_safe "$tmp_settings_stage"
 
   if ! wait_for_database; then
@@ -345,33 +519,41 @@ run_backup_cycle() {
   elif ! stage_settings_archive "$tmp_settings_stage" "$tmp_settings_file" "$tmp_manifest_paths" >"$tmp_error_log" 2>&1; then
     tar_error=$(capture_error_summary)
     last_error=$(json_string "Failed to archive settings source $SETTINGS_SOURCE: ${tar_error}; the previous backup was retained")
+  elif [ -n "$MAIL_ACTIONS_URL" ] && ! stage_mail_journal_snapshot "$tmp_mail_journal_file" >"$tmp_error_log" 2>&1; then
+    mail_error=$(capture_error_summary)
+    last_error=$(json_string "Failed to snapshot mail journal from mail-actions: ${mail_error}; the previous backup was retained")
   elif ! publish_database_dump "$tmp_db_dir" >"$tmp_error_log" 2>&1; then
     publish_db_error=$(capture_error_summary)
     last_error=$(json_string "Failed to publish the database backup: ${publish_db_error}; the previous backup was retained")
   elif ! publish_settings_archive "$tmp_settings_file" >"$tmp_error_log" 2>&1; then
     publish_settings_error=$(capture_error_summary)
     last_error=$(json_string "Failed to publish the settings backup: ${publish_settings_error}")
+  elif [ -n "$MAIL_ACTIONS_URL" ] && ! publish_mail_journal_snapshot "$tmp_mail_journal_file" >"$tmp_error_log" 2>&1; then
+    publish_mail_error=$(capture_error_summary)
+    last_error=$(json_string "Failed to publish mail journal snapshot: ${publish_mail_error}")
   else
     finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     finished_json=$(json_string "$finished_at")
-    if ! publish_manifest "$finished_at" >"$tmp_error_log" 2>&1; then
+    if ! publish_manifest "$finished_at" "$mail_journal_rel" >"$tmp_error_log" 2>&1; then
       manifest_error=$(capture_error_summary)
       last_error=$(json_string "Failed to publish backup manifest: ${manifest_error}")
     else
       LAST_SUCCESS_AT_JSON="$finished_json"
-      write_status "idle" "$started_at" "$finished_at" "$LAST_SUCCESS_AT_JSON" null "$db_name_json" "$settings_name_json"
+      write_status "idle" "$started_at" "$finished_at" "$LAST_SUCCESS_AT_JSON" null "$db_name_json" "$settings_name_json" "$mail_journal_name_json"
       remove_dir_safe "$tmp_settings_stage"
-      rm -f "$tmp_manifest_paths" "$tmp_error_log"
+      rm -f "$tmp_manifest_paths" "$tmp_mail_journal_file" "$tmp_error_log"
+      tmp_mail_journal_file=""
       tmp_error_log=""
       return 0
     fi
   fi
 
   finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  write_status "error" "$started_at" "$finished_at" "$LAST_SUCCESS_AT_JSON" "$last_error" "$db_name_json" "$settings_name_json"
-  rm -rf "$tmp_db_dir" "$tmp_settings_file" "$tmp_error_log"
+  write_status "error" "$started_at" "$finished_at" "$LAST_SUCCESS_AT_JSON" "$last_error" "$db_name_json" "$settings_name_json" "$mail_journal_name_json"
+  rm -rf "$tmp_db_dir" "$tmp_settings_file" "$tmp_mail_journal_file" "$tmp_error_log"
   tmp_db_dir=""
   tmp_settings_file=""
+  tmp_mail_journal_file=""
   remove_dir_safe "$tmp_settings_stage"
   rm -f "$tmp_manifest_paths"
   tmp_error_log=""

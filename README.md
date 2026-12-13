@@ -133,6 +133,8 @@ The stack is driven by `.env`. The most important values are:
 | `BACKUP_INTERVAL_SECONDS` | Backup cadence, daily by default |
 | `BACKUP_DB_READY_TIMEOUT_SECONDS` | How long the backup stager waits for PostgreSQL before recording an error |
 | `BACKUP_DB_DUMP_JOBS` | Parallel jobs used by the directory-format dump; keep at `1` to minimize load |
+| `BACKUP_OWNER_UID` | Numeric UID that owns staged backup artifacts and settings archive entries; defaults to `1000` |
+| `BACKUP_OWNER_GID` | Numeric GID that owns staged backup artifacts and settings archive entries; defaults to `1000` |
 
 The default templates in `defaults/` are copied into the runtime tree by `make init`.
 
@@ -325,29 +327,35 @@ The included backup stager captures:
 
 - a PostgreSQL directory-format dump at `backups/agentmemory-db/`
 - a settings and worker-state archive at `backups/memory-hub-settings.tar.gz` containing `settings/`, `email-worker/accounts.json`, and any present worker `state.json` files (preserving relative paths under `MEMORY_DATA_DIR`)
-- a manifest JSON at `backups/manifest.json` with filenames, archive format version, included paths, and timestamps
+- when `compose.mail.yml` is enabled, a verified SQLite snapshot of the `mail-journal` volume at `backups/mail-journal/actions.sqlite` (mode `0600`), fetched over the internal `POST /backup` endpoint on `mail-actions`
+- a manifest JSON at `backups/manifest.json` with filenames, archive format version, included paths, mail journal checksum (when enabled), and timestamps
 
 The backup output lands under `MEMORY_DATA_DIR/backups`. The database dump uses stable table-level filenames and is published only after `pg_dump` and `pg_restore --list` validation succeeds. This allows content-addressed host backups such as Kopia to reuse unchanged table data instead of seeing a new multi-gigabyte compressed stream every day. A failed database connection or validation leaves the previous backup in place and records an error in `status/backup.json`.
 
 The backup stager runs daily by default. Historical versions are retained by Kopia snapshots; the local backup directory contains only the current database dump and settings archive. Existing timestamped `.sql.gz` files are legacy artifacts and are ignored by the checked-in Kopia policy. They can be removed separately after confirming the new backup is valid.
 
-To restore the database dump against an empty or disposable target database, run `pg_restore` with `--dbname` through the `backup-stager` container (which already has the PostgreSQL connection variables and `/backups` mount configured), then extract `backups/memory-hub-settings.tar.gz` directly into `MEMORY_DATA_DIR`:
+Staged backup artifacts (`backups/agentmemory-db/`, `backups/memory-hub-settings.tar.gz`, `backups/manifest.json`, and `backups/mail-journal/` when mail is enabled) and entries inside `memory-hub-settings.tar.gz` are handed off to `BACKUP_OWNER_UID:BACKUP_OWNER_GID` (default `1000:1000`) while keeping private `0700`/`0600` modes, so non-root operators and host backup tools such as Kopia can read and extract them without `sudo`.
+
+To restore the database dump against an empty or disposable target database, run `pg_restore` with `--dbname` through the `backup-stager` container (which already has the PostgreSQL connection variables and `/backups` mount configured), then extract `backups/memory-hub-settings.tar.gz` directly into `MEMORY_DATA_DIR` (using `--no-same-owner` as defense-in-depth so restored files always match the operator UID even when restoring older root-owned archives):
 
 ```bash
 docker compose --profile local-backend run --rm --no-deps --entrypoint /bin/sh backup-stager -c \
   'pg_restore --dbname="$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges /backups/agentmemory-db'
-tar -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
+tar --no-same-owner -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
 ```
 
 If you use Kopia as host-level backup storage, include at least:
 
 - `MEMORY_DATA_DIR`
+- `${MEMORY_MAIL_CONFIG}` (mode `0600`, kept outside `MEMORY_DATA_DIR` and out of `memory-hub-settings.tar.gz`) if `compose.mail.yml` is enabled
 - any local source subtrees under `MEMORY_INGEST_DIR` that are not recreated from remote mounts
 - `/etc/docker/daemon.json`
 - `/etc/fuse.conf` if you use FUSE-backed remote mounts such as rclone
 - any edge configuration you keep outside the repo, such as reverse proxy or SSO files
 
-Run `make init` after checkout to install the tracked `.kopiaignore` policy directly inside `MEMORY_DATA_DIR` (`$(MEMORY_DATA_DIR)/.kopiaignore`). Because Kopia discovers `.kopiaignore` files recursively in subdirectories, these rules apply whether Kopia snapshots `MEMORY_DATA_DIR` directly or an ancestor directory such as `/appdata`. It excludes the live PostgreSQL data directory (`/postgres/**`), re-downloadable Ollama model blobs (`/ollama/**`), generated caches (`**/.cache/**`, `**/.pytest_cache/**`, `**/.venv/**`), and legacy timestamped dump files (`/backups/agentmemory-db-*.sql.gz`, `/backups/memory-hub-settings-*.tar.gz`). The validated logical database dump (`backups/agentmemory-db/`), settings archive (`backups/memory-hub-settings.tar.gz`), and `backups/manifest.json` remain included.
+In attach-mode deployments (`LOCAL_BACKEND=0`), `backup-stager` does not run locally; if `compose.mail.yml` is enabled, invoke a manual snapshot (or host timer) against `mail-actions` (`POST /backup`) as documented in [docs/mail.md](docs/mail.md).
+
+Run `make init` after checkout to install the tracked `.kopiaignore` policy directly inside `MEMORY_DATA_DIR` (`$(MEMORY_DATA_DIR)/.kopiaignore`). Because Kopia discovers `.kopiaignore` files recursively in subdirectories, these rules apply whether Kopia snapshots `MEMORY_DATA_DIR` directly or an ancestor directory such as `/appdata`. It excludes the live PostgreSQL data directory (`/postgres/**`), re-downloadable Ollama model blobs (`/ollama/**`), generated caches (`**/.cache/**`, `**/.pytest_cache/**`, `**/.venv/**`), and legacy timestamped dump files (`/backups/agentmemory-db-*.sql.gz`, `/backups/memory-hub-settings-*.tar.gz`). The validated logical database dump (`backups/agentmemory-db/`), settings archive (`backups/memory-hub-settings.tar.gz`), `backups/manifest.json`, and mail journal snapshot (`backups/mail-journal/actions.sqlite`, when mail is enabled) remain included.
 
 `make init` never creates, modifies, or deletes `.kopiaignore` files in parent directories. If you are upgrading from an earlier installation that wrote a legacy `.kopiaignore` in the parent directory of `MEMORY_DATA_DIR` (containing `memory-hub/postgres/**`), `make init` leaves that parent file untouched and prints an informational notice so you can review or remove obsolete `memory-hub/*` entries manually. Ignore rules for sibling services (such as `jellyfin/.nv/**`) must be managed in your own parent or service `.kopiaignore` files.
 
@@ -363,6 +371,7 @@ What you still need outside the repo:
 
 - the backup repository or storage target itself
 - the live `.env` values or an equivalent secrets restore path
+- `${MEMORY_MAIL_CONFIG}` (if `compose.mail.yml` is enabled)
 - any reverse proxy, SSO, DNS, or DDNS configuration you used outside this repo
 - any local source trees under `MEMORY_INGEST_DIR` if those are not re-created from remote systems
 - the Obsidian vault or its own upstream backup if you want that data restored separately
@@ -378,12 +387,20 @@ Restore order:
    docker compose --profile local-backend run --rm --no-deps --entrypoint /bin/sh backup-stager -c \
      'pg_restore --dbname="$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges /backups/agentmemory-db'
    ```
-5. Extract `backups/memory-hub-settings.tar.gz` into `MEMORY_DATA_DIR` to restore `settings/`, `email-worker/accounts.json`, and present worker `state.json` files with their relative paths intact (and restore `status/` if present from host backups):
+5. Extract `backups/memory-hub-settings.tar.gz` into `MEMORY_DATA_DIR` to restore `settings/`, `email-worker/accounts.json`, and present worker `state.json` files with their relative paths intact (and restore `status/` if present from host backups). Staged archives carry `BACKUP_OWNER_UID:BACKUP_OWNER_GID` (default `1000:1000`), and `--no-same-owner` provides defense-in-depth against older root-owned archives:
    ```bash
-   tar -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
+   tar --no-same-owner -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
    ```
-6. Restore or reconnect any remote source-mount services such as rclone or OneDrive, restore `/etc/fuse.conf` if you use FUSE-backed mounts, then run the restore helper to recreate the Docker networks and bring the stack up.
-7. Confirm the backend, gateway, dashboard, and workers are healthy.
+6. If mailbox actions (`compose.mail.yml`) are enabled, restore `${MEMORY_MAIL_CONFIG}` with mode `0600` before starting `mail-actions` (required by `create_host_path: false`). Use a fresh journal volume or preserve the existing journal and its WAL sidecars together before restoring. Stop `mail-actions` first so no live process owns the journal, then copy `backups/mail-journal/actions.sqlite` into the `mail-journal` volume so replay protection, undo state, and pending relocations are preserved (restart `mail-actions` afterwards if it was running):
+   ```bash
+   install -m 0600 /path/to/restored/mail-actions.json "$MEMORY_MAIL_CONFIG"
+   docker compose stop mail-actions
+   docker compose run --rm --no-deps --entrypoint /bin/sh \
+     -v "$MEMORY_DATA_DIR/backups/mail-journal:/restore:ro" mail-actions -c \
+     'umask 077 && test ! -e /journal/actions.sqlite-wal && test ! -e /journal/actions.sqlite-shm && install -m 0600 /restore/actions.sqlite /journal/actions.sqlite'
+   ```
+7. Restore or reconnect any remote source-mount services such as rclone or OneDrive, restore `/etc/fuse.conf` if you use FUSE-backed mounts, then run the restore helper to recreate the Docker networks and bring the stack up.
+8. Confirm the backend, gateway, dashboard, and workers are healthy.
 
 If your sources are remote, like Gmail, GitHub, or Google Drive, the repo plus the backups are usually enough to get the service back on its feet and let the workers resync. If your documents or Obsidian vault are only local, those trees need to be part of your backup plan as well.
 

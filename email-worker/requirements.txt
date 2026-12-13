@@ -1,4 +1,5 @@
-imapclient
+# PinnedIMAPClient overrides IMAPClient connection hooks.
+imapclient==4.3.0
 beautifulsoup4
 html2text
 requests

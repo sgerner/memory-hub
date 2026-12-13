@@ -6,6 +6,17 @@ services:
   memory-dashboard:
     environment:
       MEMORY_MAIL_ADMIN_TOKEN: ${MEMORY_MAIL_ADMIN_TOKEN:?Set a distinct dashboard-only mail token}
+  backup-stager:
+    image: memory-backup-stager:mail
+    build:
+      context: ./memorex-api
+      dockerfile: Dockerfile.backup
+    environment:
+      MAIL_ACTIONS_URL: http://mail-actions:3121
+      MEMORY_MAIL_ADMIN_TOKEN: ${MEMORY_MAIL_ADMIN_TOKEN:?Set a distinct dashboard-only mail token}
+    depends_on:
+      mail-actions:
+        condition: service_started
   mail-actions:
     build: ./email-worker
     command: ["python", "mail_actions.py"]

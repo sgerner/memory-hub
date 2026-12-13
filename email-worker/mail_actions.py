@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
@@ -12,13 +13,31 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import requests
+
 import ingest_emails as worker
 
 JOURNAL = "/journal/actions.sqlite"
 POLICY = "/etc/mail-actions.json"
-LOCK = threading.Lock()
+JOURNAL_LOCK = threading.Lock()
+ACCOUNT_LOCKS = {}
+ACCOUNT_LOCKS_GUARD = threading.Lock()
+_GMAIL_CACHE = {}
+_GMAIL_CACHE_LOCK = threading.Lock()
 READS = {"accounts", "list", "history", "preview"}
 WRITES = {"archive", "move", "flag", "draft", "undo", "send"}
+PERMANENT_RELOCATE_STATUSES = {404, 409}
+RECONCILE_BATCH_SIZE = 20
+RECONCILE_INTERVAL = 30.0
+
+
+def account_lock(account):
+    with ACCOUNT_LOCKS_GUARD:
+        lock = ACCOUNT_LOCKS.get(account)
+        if lock is None:
+            lock = threading.Lock()
+            ACCOUNT_LOCKS[account] = lock
+        return lock
 
 
 class Error(Exception):
@@ -57,6 +76,24 @@ def field(data, key, limit=256):
     return value
 
 
+def canonical_draft_id(config, value):
+    kind = config.get("provider", "imap")
+    if kind == "gmail":
+        from gmail_actions import Gmail, GmailValidationError
+        try:
+            return Gmail._validate_draft_id(value)
+        except GmailValidationError:
+            raise Error(400, "Invalid draft_id") from None
+    if kind == "imap":
+        from mail_drafts import DraftValidationError, _decode_draft_id, _encode_draft_id
+        try:
+            decoded = _decode_draft_id(value)
+        except DraftValidationError:
+            raise Error(400, "Invalid draft_id") from None
+        return _encode_draft_id(decoded["id"], decoded["folder"], decoded["uidvalidity"], decoded["uid"])
+    raise Error(400, "Unknown provider")
+
+
 def identity(account, memory_id):
     if not isinstance(memory_id, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", memory_id):
         raise Error(400, "Invalid memory_id")
@@ -86,7 +123,15 @@ def provider(account, config, drafts):
     settings.update(config)
     if config.get("provider", "imap") == "gmail":
         from gmail_actions import Gmail
-        return Gmail({k: settings[k] for k in ("name", "user", "client_id", "client_secret", "refresh_token")})
+        gmail_config = {k: settings[k] for k in ("name", "user", "client_id", "client_secret", "refresh_token")}
+        fingerprint = digest(json.dumps(gmail_config, sort_keys=True))
+        with _GMAIL_CACHE_LOCK:
+            cached = _GMAIL_CACHE.get(account)
+            if cached is not None and cached[0] == fingerprint:
+                return cached[1]
+            client = Gmail(gmail_config)
+            _GMAIL_CACHE[account] = (fingerprint, client)
+            return client
     if config.get("provider", "imap") != "imap":
         raise Error(400, "Unknown provider")
     if not worker.parse_bool(settings.get("ssl"), True):
@@ -127,8 +172,10 @@ def inbox(client, account, data, limit, gmail=False):
 
 
 def journal():
-    db = sqlite3.connect(JOURNAL)
+    db = sqlite3.connect(JOURNAL, timeout=30)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA busy_timeout=5000")
     db.execute("""CREATE TABLE IF NOT EXISTS actions (
         action_id TEXT PRIMARY KEY, actor TEXT, account TEXT, action TEXT, request_id TEXT,
         fingerprint TEXT, target TEXT, status TEXT, result TEXT, reversal TEXT, relocation TEXT, sync_attempts INTEGER DEFAULT 0,
@@ -136,26 +183,114 @@ def journal():
     return db
 
 
-def reconcile(db, account, action_id=None):
-    # A new move syncs its own row. History rotates through failed updates,
-    # so an identity conflict cannot starve subsequent messages.
-    row = db.execute("""SELECT action_id, relocation FROM actions
-                        WHERE account=? AND relocation IS NOT NULL
-                        AND (? IS NULL OR action_id=?)
-                        ORDER BY sync_attempts, rowid LIMIT 1""",
-                     (account, action_id, action_id)).fetchone()
-    if not row:
-        return
-    with db:
-        db.execute("UPDATE actions SET sync_attempts=sync_attempts+1 WHERE action_id=?",
-                   (row["action_id"],))
+def backup_journal():
+    fd, tmp_path = tempfile.mkstemp(prefix="mail-journal-backup-", suffix=".sqlite")
+    os.close(fd)
     try:
-        backend("relocate", **json.loads(row["relocation"]))
+        os.chmod(tmp_path, 0o600)
+        with JOURNAL_LOCK, closing(journal()) as src, closing(sqlite3.connect(tmp_path)) as dst:
+            src.backup(dst)
+            check = dst.execute("PRAGMA integrity_check").fetchall()
+            if check != [("ok",)]:
+                raise Error(500, "Journal backup integrity check failed")
+        return tmp_path
     except Exception:
-        return
-    with db:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _is_permanent_relocate_error(exc):
+    response = getattr(exc, "response", None)
+    return (isinstance(exc, requests.HTTPError)
+            and getattr(response, "status_code", None) in PERMANENT_RELOCATE_STATUSES)
+
+
+def _reconcile_one(account, action_id=None):
+    # Caller holds the account lock. The journal lock is held only for the
+    # short select/increment and completion updates, never during backend I/O.
+    # A new move syncs its own row. Other passes rotate through failed
+    # updates, so an identity conflict cannot starve subsequent messages.
+    with JOURNAL_LOCK, closing(journal()) as db:
+        row = db.execute("""SELECT action_id, relocation FROM actions
+                            WHERE account=? AND relocation IS NOT NULL
+                            AND (? IS NULL OR action_id=?)
+                            ORDER BY sync_attempts, rowid LIMIT 1""",
+                         (account, action_id, action_id)).fetchone()
+        if not row:
+            return "empty"
+        row_action_id = row["action_id"]
+        relocation_payload = json.loads(row["relocation"])
+        with db:
+            db.execute("UPDATE actions SET sync_attempts=sync_attempts+1 WHERE action_id=?",
+                       (row_action_id,))
+    try:
+        backend("relocate", **relocation_payload)
+    except Exception as exc:
+        if _is_permanent_relocate_error(exc):
+            with JOURNAL_LOCK, closing(journal()) as db, db:
+                db.execute(
+                    "UPDATE actions SET status='sync_failed', relocation=NULL, reversal=NULL WHERE action_id=?",
+                    (row_action_id,))
+            return "sync_failed"
+        return "transient"
+    with JOURNAL_LOCK, closing(journal()) as db, db:
         db.execute("UPDATE actions SET status='completed', relocation=NULL WHERE action_id=?",
-                   (row["action_id"],))
+                   (row_action_id,))
+    return "completed"
+
+
+def reconcile(account, action_id=None, limit=None):
+    # History and background passes drain a bounded batch for one account,
+    # clearing permanent failures and stopping on the first transient error.
+    with account_lock(account):
+        if action_id is not None:
+            outcome = _reconcile_one(account, action_id)
+            return "transient" if outcome == "transient" else None
+        batch_limit = RECONCILE_BATCH_SIZE if limit is None else limit
+        for _ in range(max(1, int(batch_limit))):
+            outcome = _reconcile_one(account)
+            if outcome == "transient":
+                return "transient"
+            if outcome == "empty":
+                break
+        return None
+
+
+def reconcile_pending_accounts(limit=None):
+    with JOURNAL_LOCK, closing(journal()) as db:
+        accounts = [row[0] for row in db.execute(
+            "SELECT DISTINCT account FROM actions WHERE relocation IS NOT NULL ORDER BY account")]
+    for account in accounts:
+        if reconcile(account, limit=limit) == "transient":
+            return
+
+
+def _reconcile_loop(interval=None, stop_event=None):
+    sleep_seconds = RECONCILE_INTERVAL if interval is None else interval
+    while True:
+        if stop_event is not None:
+            if stop_event.wait(sleep_seconds):
+                return
+        else:
+            time.sleep(sleep_seconds)
+        try:
+            reconcile_pending_accounts()
+        except Exception:
+            pass
+
+
+def start_reconciler(interval=None, stop_event=None):
+    thread = threading.Thread(
+        target=_reconcile_loop,
+        kwargs={"interval": interval, "stop_event": stop_event},
+        name="mail-reconciler",
+        daemon=True,
+    )
+    thread.start()
+    return thread
 
 
 def history(db, actor, accounts, limit):
@@ -184,14 +319,32 @@ def mutate(client, action, data, account, current, reversal):
                             field(data, "body", 120000), current,
                             field(data, "draft_id", 1024) if "draft_id" in data else None)
     if action == "send":
-        from mail_drafts import DraftConfigError, DraftConflict, SubmissionNotStarted
-        from gmail_actions import GmailConflictError
+        from mail_drafts import (
+            DraftConfigError,
+            DraftConflict,
+            DraftNotFound,
+            DraftValidationError,
+            SubmissionNotStarted,
+        )
+        from gmail_actions import (
+            GmailConfigError,
+            GmailConflictError,
+            GmailIdentityMismatchError,
+            GmailNotFoundError,
+            GmailSubmissionNotStarted,
+            GmailValidationError,
+        )
         try:
             return client.send(field(data, "draft_id", 1024), field(data, "version", 1024))
         except (DraftConflict, GmailConflictError):
             raise Error(409, "Draft changed. Review it again before sending.") from None
-        except (DraftConfigError, SubmissionNotStarted):
-            raise Error(409, "Submission did not start. Check SMTP settings and preview again.") from None
+        except (DraftNotFound, GmailNotFoundError):
+            raise Error(404, "Draft not found.") from None
+        except (DraftValidationError, GmailValidationError):
+            raise Error(400, "Invalid draft send request.") from None
+        except (DraftConfigError, GmailConfigError, GmailIdentityMismatchError,
+                SubmissionNotStarted, GmailSubmissionNotStarted):
+            raise Error(409, "Submission did not start. Check mail settings and preview again.") from None
     if action == "undo":
         if reversal.get("restore_inbox"):
             return client.restore_inbox(current)
@@ -211,47 +364,63 @@ def mutate(client, action, data, account, current, reversal):
     return client.archive(current)
 
 
-def write(db, actor, allowed, account, config, action, data):
+def write(actor, allowed, account, config, action, data):
     request_id = field(data, "request_id", 128)
     fingerprint = digest(json.dumps([action, data], sort_keys=True))
-    old = db.execute("SELECT * FROM actions WHERE actor=? AND request_id=?", (actor, request_id)).fetchone()
-    if old:
-        if old["fingerprint"] == fingerprint and old["status"] == "completed":
-            return json.loads(old["result"])
-        raise Error(409, "Request already recorded. Check history before taking further action.")
-    reversal = current = None
+    reversal = current = expected = None
     mid = data.get("reply_to_id") if action == "draft" else data.get("memory_id")
+    with JOURNAL_LOCK, closing(journal()) as db:
+        old = db.execute("SELECT * FROM actions WHERE actor=? AND request_id=?", (actor, request_id)).fetchone()
+        if old:
+            if old["fingerprint"] == fingerprint and old["status"] == "completed":
+                return json.loads(old["result"])
+            raise Error(409, "Request already recorded. Check history before taking further action.")
+        if action == "undo":
+            row = db.execute("SELECT * FROM actions WHERE account=? AND action_id=? AND reversal IS NOT NULL AND status='completed'",
+                             (account, field(data, "action_id"))).fetchone()
+            if not row or (actor != "dashboard" and row["actor"] != actor) or row["action"] not in allowed:
+                raise Error(409, "Action cannot be undone")
+            mid, expected, reversal = json.loads(row["reversal"])
     if action == "undo":
-        row = db.execute("SELECT * FROM actions WHERE account=? AND action_id=? AND reversal IS NOT NULL AND status='completed'",
-                         (account, field(data, "action_id"))).fetchone()
-        if not row or (actor != "dashboard" and row["actor"] != actor) or row["action"] not in allowed:
-            raise Error(409, "Action cannot be undone")
-        mid, expected, reversal = json.loads(row["reversal"])
         current = identity(account, mid)
         if current != expected:
             raise Error(409, "Mailbox location changed")
     elif action in ("move", "archive", "flag") or mid is not None:
         current = identity(account, mid)
     target = "memory:" + str(mid) if current else None
-    if target and db.execute("SELECT 1 FROM actions WHERE account=? AND target=? AND relocation IS NOT NULL",
-                             (account, target)).fetchone():
-        raise Error(409, "Mailbox location update pending")
+    if target:
+        with JOURNAL_LOCK, closing(journal()) as db:
+            if db.execute("SELECT 1 FROM actions WHERE account=? AND target=? AND relocation IS NOT NULL",
+                          (account, target)).fetchone():
+                raise Error(409, "Mailbox location update pending")
     if action in ("send", "draft"):
-        target = "draft:" + field(data, "draft_id", 1024) if "draft_id" in data else None
+        if action == "send" or "draft_id" in data:
+            draft_id = canonical_draft_id(config, field(data, "draft_id", 1024))
+            target = "draft:" + draft_id
+            data = dict(data, draft_id=draft_id)
+        else:
+            target = None
     if action == "send":
         version = field(data, "version", 1024)
-        field(data, "draft_id", 1024)
-        if db.execute("SELECT 1 FROM actions WHERE account=? AND action='send' AND status <> 'rejected' AND target=?",
-                      (account, target)).fetchone():
-            raise Error(409, "Send already attempted for this draft")
+        with JOURNAL_LOCK, closing(journal()) as db:
+            if db.execute("SELECT 1 FROM actions WHERE account=? AND action='send' AND status <> 'rejected' AND target=?",
+                          (account, target)).fetchone():
+                raise Error(409, "Send already attempted for this draft")
         # Only a dashboard preview issues a matching short-lived approval challenge.
         data = dict(data, version=check_review(account, data["draft_id"], version))
     client = provider(account, config, action in ("draft", "send"))
     key = uuid.uuid4().hex
-    with db:
-        db.execute("""INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status)
-                      VALUES(?,?,?,?,?,?,?,'pending')""",
-                   (key, actor, account, action, request_id, fingerprint, target))
+    try:
+        with JOURNAL_LOCK, closing(journal()) as db, db:
+            if action == "send" and db.execute(
+                    "SELECT 1 FROM actions WHERE account=? AND action='send' AND status <> 'rejected' AND target=?",
+                    (account, target)).fetchone():
+                raise Error(409, "Send already attempted for this draft")
+            db.execute("""INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status)
+                          VALUES(?,?,?,?,?,?,?,'pending')""",
+                       (key, actor, account, action, request_id, fingerprint, target))
+    except sqlite3.IntegrityError:
+        raise Error(409, "Request already recorded. Check history before taking further action.") from None
     try:
         outcome = mutate(client, action, data, account, current, reversal) or {}
         result = {"status": "completed", "action_id": key}
@@ -266,22 +435,23 @@ def write(db, actor, allowed, account, config, action, data):
                 relocation = json.dumps(dict(memory_id=mid, previous=current, **after))
             if action != "undo" and outcome.get("undo"):
                 undo = json.dumps([mid, after, outcome["undo"]])
-        with db:
+        with JOURNAL_LOCK, closing(journal()) as db, db:
             db.execute("UPDATE actions SET reversal=NULL WHERE account=? AND target=?", (account, target))
             db.execute("UPDATE actions SET status=?,result=?,reversal=?,relocation=? WHERE action_id=?",
                        ("sync_pending" if relocation else "completed", json.dumps(result), undo, relocation, key))
     except Exception as exc:
-        with db:
+        with JOURNAL_LOCK, closing(journal()) as db, db:
             db.execute("UPDATE actions SET status=? WHERE action_id=?",
                        ("rejected" if isinstance(exc, Error) else "uncertain", key))
         if isinstance(exc, Error):
             raise
         raise Error(409, "Could not verify completion. Check mailbox and history before retrying.") from None
 
-
     if relocation:
-        reconcile(db, account, key)
-        if db.execute("SELECT relocation FROM actions WHERE action_id=?", (key,)).fetchone()[0]:
+        outcome = _reconcile_one(account, key)
+        if outcome == "sync_failed":
+            raise Error(409, "Mailbox changed, but the index could not be updated due to an identity conflict.")
+        if outcome != "completed":
             raise Error(503, "Mailbox changed. Index update pending. Refresh history to retry sync.")
     return result
 
@@ -314,9 +484,10 @@ def dispatch(action, data, actor, grants, policy):
                  ("account" not in data or data["account"] == name)]
         if not names:
             raise Error(403, "Access denied")
-        with LOCK, closing(journal()) as db:
-            for name in names:
-                reconcile(db, name)
+        for name in names:
+            if reconcile(name) == "transient":
+                break
+        with JOURNAL_LOCK, closing(journal()) as db:
             return history(db, actor, names, limit)
     account = field(data, "account")
     if action not in grants.get(account, ()) or (action == "send" and actor != "dashboard"):
@@ -325,15 +496,15 @@ def dispatch(action, data, actor, grants, policy):
     if action == "list":
         return inbox(provider(account, config, False), account, data, limit, config.get("provider") == "gmail")
     if action == "preview":
-        draft = field(data, "draft_id", 1024)
+        draft = canonical_draft_id(config, field(data, "draft_id", 1024))
         result = provider(account, config, True).preview(draft)
         if actor == "dashboard":
             minute = str(int(time.time() // 60))
             version = result["version"]
             result["version"] = ".".join([minute, review(account, draft, version, minute), version])
         return result
-    with LOCK, closing(journal()) as db:
-        return write(db, actor, grants[account], account, config, action, data)
+    with account_lock(account):
+        return write(actor, grants[account], account, config, action, data)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -345,6 +516,34 @@ class Handler(BaseHTTPRequestHandler):
             policy = json.loads(Path(POLICY).read_text())
             actor, grants = authenticate(self.headers.get("Authorization", ""), policy)
             length = int(self.headers.get("Content-Length", "0"))
+            if self.path == "/backup":
+                if actor != "dashboard":
+                    raise Error(403, "Access denied")
+                if not 0 <= length <= 262144:
+                    raise Error(413, "Invalid request size")
+                if length:
+                    self.connection.settimeout(10)
+                    self.rfile.read(length)
+                tmp_path = backup_journal()
+                try:
+                    size = os.path.getsize(tmp_path)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Cache-Control", "private, no-store")
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
+                    with open(tmp_path, "rb") as snapshot:
+                        while True:
+                            chunk = snapshot.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                finally:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                return
             if not 0 < length <= 262144:
                 raise Error(413, "Invalid request size")
             self.connection.settimeout(10)
@@ -366,8 +565,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def startup():
+    with JOURNAL_LOCK, closing(journal()) as db, db:
+        db.execute("UPDATE actions SET status='uncertain' WHERE status='pending'")
+    reconcile_pending_accounts()
+    return start_reconciler()
+
+
 if __name__ == "__main__":
     os.umask(0o077)
-    with closing(journal()) as db, db:
-        db.execute("UPDATE actions SET status='uncertain' WHERE status='pending'")
+    startup()
     ThreadingHTTPServer(("0.0.0.0", 3121), Handler).serve_forever()

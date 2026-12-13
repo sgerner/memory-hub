@@ -63,6 +63,15 @@ export function getBackupErrorSuggestion(error?: string): string {
 		return 'The staged dump failed pg_restore verification; inspect backup-stager logs and available disk space. The previous valid backup was retained.';
 	}
 
+	if (
+		err.includes('mail-actions') ||
+		err.includes('mail journal') ||
+		err.includes('mail_journal') ||
+		err.includes('actions.sqlite')
+	) {
+		return 'Verify the mail-actions container is running and MEMORY_MAIL_ADMIN_TOKEN matches across compose.mail.yml, then inspect backup-stager logs; the previous valid snapshot was retained.';
+	}
+
 	if (err.includes('archive') || err.includes('tar') || err.includes('settings source')) {
 		return 'Verify the settings directory mount exists and is readable by backup-stager, and check container logs for tar errors.';
 	}

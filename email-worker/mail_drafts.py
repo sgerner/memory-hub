@@ -130,6 +130,7 @@ __all__ = [
     "DraftConflict",
     "DraftConfigError",
     "DraftUpstreamError",
+    "SubmissionNotStarted",
 ]
 
 _DRAFT_ID_PREFIX = "mh-draft-v1."
@@ -248,6 +249,9 @@ def _validate_host(host, port):
     if not unwrapped or any(ch.isspace() for ch in unwrapped) or "://" in unwrapped or "/" in unwrapped:
         raise DraftConfigError("mail host is not configured correctly")
     return unwrapped
+
+
+_REAL_VALIDATE_HOST = _validate_host
 
 
 def _validate_single_address(value, field="to"):
@@ -490,16 +494,23 @@ class Drafts:
                 break
         use_ssl = _parse_bool(ssl_value, True)
         timeout = self._timeout_setting("imap_timeout", "timeout")
-        validated_host = _validate_host(host, port)
         factory = IMAPClient
         if factory is None and worker is not None:
             factory = getattr(worker, "IMAPClient", None)
         if factory is None:
             raise DraftConfigError("IMAP client is unavailable")
+        open_client = getattr(worker, "open_imap_client", None) if worker is not None else None
+        validator = None if _validate_host is _REAL_VALIDATE_HOST else _validate_host
         ctx = None
         client = None
         try:
-            ctx = factory(validated_host, port=port, ssl=use_ssl, timeout=timeout)
+            if callable(open_client):
+                ctx = open_client(
+                    host, port, ssl=use_ssl, timeout=timeout,
+                    client_factory=factory, validator=validator)
+            else:
+                validated_host = _validate_host(host, port)
+                ctx = factory(validated_host, port=port, ssl=use_ssl, timeout=timeout)
             client = ctx.__enter__()
             client.login(user, password)
         except DraftError:
@@ -970,16 +981,25 @@ class Drafts:
 
     def _send_via_smtp(self, message, sender, to_addr):
         settings = self._smtp_settings()
-        validated_host = _validate_host(settings["host"], settings["port"])
         context = ssl.create_default_context()
+        open_smtp = getattr(worker, "open_smtp_client", None) if worker is not None else None
+        validator = None if _validate_host is _REAL_VALIDATE_HOST else _validate_host
         submitting = False
         try:
-            if settings["security"] == "ssl":
-                smtp_ctx = SMTP_SSL(validated_host, port=settings["port"],
-                                    timeout=settings["timeout"], context=context)
+            if callable(open_smtp):
+                smtp_ctx = open_smtp(
+                    settings["host"], settings["port"],
+                    security=settings["security"], timeout=settings["timeout"],
+                    context=context, smtp_cls=SMTP, smtp_ssl_cls=SMTP_SSL,
+                    validator=validator)
             else:
-                smtp_ctx = SMTP(validated_host, port=settings["port"],
-                                timeout=settings["timeout"])
+                validated_host = _validate_host(settings["host"], settings["port"])
+                if settings["security"] == "ssl":
+                    smtp_ctx = SMTP_SSL(validated_host, port=settings["port"],
+                                        timeout=settings["timeout"], context=context)
+                else:
+                    smtp_ctx = SMTP(validated_host, port=settings["port"],
+                                    timeout=settings["timeout"])
             with smtp_ctx as server:
                 if settings["security"] == "starttls":
                     server.ehlo()
@@ -1118,39 +1138,48 @@ class Drafts:
             raise DraftValidationError("version must be a non-empty string")
         supplied_version = version.strip()
         decoded = _decode_draft_id(draft_id)
-        with self._imap() as client:
-            drafts_folder = self._discover_drafts_folder(client)
-            if decoded["folder"] != drafts_folder:
-                raise DraftConflict("draft_id does not refer to the drafts folder")
-            uidvalidity = self._select_drafts_folder(client, drafts_folder, readonly=False)
-            if not _same_uidvalidity(uidvalidity, decoded["uidvalidity"]):
-                raise DraftConflict("draft_id UIDVALIDITY does not match the drafts folder")
-            fetched = self._fetch_managed(client, decoded)
-            if not hmac.compare_digest(supplied_version, fetched["version"]):
-                raise DraftConflict("draft version does not match the stored draft")
+        smtp_started = False
+        try:
+            with self._imap() as client:
+                drafts_folder = self._discover_drafts_folder(client)
+                if decoded["folder"] != drafts_folder:
+                    raise DraftConflict("draft_id does not refer to the drafts folder")
+                uidvalidity = self._select_drafts_folder(client, drafts_folder, readonly=False)
+                if not _same_uidvalidity(uidvalidity, decoded["uidvalidity"]):
+                    raise DraftConflict("draft_id UIDVALIDITY does not match the drafts folder")
+                fetched = self._fetch_managed(client, decoded)
+                if not hmac.compare_digest(supplied_version, fetched["version"]):
+                    raise DraftConflict("draft version does not match the stored draft")
 
-            sender = self._sender_address(required=True)
-            message, _message_id = self._build_message(
-                to_addr=fetched["to"], subject=fetched["subject"],
-                body=fetched["body"], sender=sender,
-                reply_message_id=fetched["reply_message_id"])
-            self._send_via_smtp(message, sender, fetched["to"])
+                sender = self._sender_address(required=True)
+                message, _message_id = self._build_message(
+                    to_addr=fetched["to"], subject=fetched["subject"],
+                    body=fetched["body"], sender=sender,
+                    reply_message_id=fetched["reply_message_id"])
+                smtp_started = True
+                self._send_via_smtp(message, sender, fetched["to"])
 
-            draft_deleted = True
-            try:
-                self._delete_draft_uid(client, decoded["uid"])
-            except Exception as exc:
-                draft_deleted = False
-                logger.warning("sent draft cleanup failed for account %s (%s)",
-                               self._account_name, type(exc).__name__)
-                self._restore_deleted_flag(client, decoded["uid"])
+                draft_deleted = True
+                try:
+                    self._delete_draft_uid(client, decoded["uid"])
+                except Exception as exc:
+                    draft_deleted = False
+                    logger.warning("sent draft cleanup failed for account %s (%s)",
+                                   self._account_name, type(exc).__name__)
+                    self._restore_deleted_flag(client, decoded["uid"])
 
-            result = {
-                "status": "sent",
-                "draft_id": _encode_draft_id(decoded["id"], drafts_folder,
-                                             uidvalidity, decoded["uid"]),
-                "version": fetched["version"],
-            }
-            if not draft_deleted:
-                result["draft_deleted"] = False
-            return result
+                result = {
+                    "status": "sent",
+                    "draft_id": _encode_draft_id(decoded["id"], drafts_folder,
+                                                 uidvalidity, decoded["uid"]),
+                    "version": fetched["version"],
+                }
+                if not draft_deleted:
+                    result["draft_deleted"] = False
+                return result
+        except SubmissionNotStarted:
+            raise
+        except DraftUpstreamError as exc:
+            if not smtp_started:
+                raise SubmissionNotStarted(exc.detail, status=exc.status) from None
+            raise
