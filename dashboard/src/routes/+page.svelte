@@ -183,7 +183,7 @@
 			>
 				<div class="command-prompt">
 					<div class="command-input-wrap" style="border-color: color-mix(in srgb, var(--color-secondary-500) 60%, transparent)">
-						<span class="command-cursor" style="color: var(--color-secondary-400)">+</span>
+						<span class="command-cursor" style="color: var(--text-accent-secondary)">+</span>
 						<label class="sr-only" for="record-content">Memory content</label>
 						<textarea
 							id="record-content"
@@ -268,11 +268,11 @@
 											{lifecycle(memory)}
 										</span>
 										<span class="font-mono text-[0.65rem] text-surface-300 font-medium">{memory.category}</span>
-										<span class="font-mono text-[0.58rem] text-surface-500 tracking-wider">
+										<span class="font-mono text-[0.58rem] text-subtle tracking-wider">
 											#{String(memory.id).slice(0, 12)}
 										</span>
 										{#if date}
-											<span class="font-mono text-[0.58rem] text-surface-500">
+											<span class="font-mono text-[0.58rem] text-subtle">
 												{date}
 											</span>
 										{/if}
@@ -358,11 +358,11 @@
 									<span class="status-pill {statusPillClass(lifecycle(memory))}">
 										{lifecycle(memory)}
 									</span>
-									<span class="font-mono text-[0.58rem] text-surface-500 tracking-wider">
+									<span class="font-mono text-[0.58rem] text-subtle tracking-wider">
 										#{String(memory.id).slice(0, 12)}
 									</span>
 									{#if date}
-										<span class="font-mono text-[0.58rem] text-surface-500">
+										<span class="font-mono text-[0.58rem] text-subtle">
 											{date}
 										</span>
 									{/if}
@@ -376,7 +376,7 @@
 									aria-label={`Read source: ${String(memory.document).replace(/\s+/g, ' ').trim().slice(0, 120)}`}
 								>{memory.document}</a>
 								{#if auditSummary(memory)}
-									<p class="font-mono text-[0.65rem] text-surface-500 mt-1.5">
+									<p class="font-mono text-[0.65rem] text-subtle mt-1.5">
 										{auditSummary(memory)}
 									</p>
 								{/if}

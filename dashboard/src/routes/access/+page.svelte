@@ -245,7 +245,7 @@ Available tools:
 		<div>
 			<span class="section-label">System Instructions</span>
 			<h2 class="text-xl font-bold text-surface-50 mt-1 mb-2">Inject into Agent Context</h2>
-			<p class="font-mono text-sm text-surface-500 leading-relaxed mb-5">
+			<p class="font-mono text-sm text-muted leading-relaxed mb-5">
 				Add this snippet to your agent's system prompt or workspace context file to enable standard Memory Hub tool usage.
 			</p>
 			<div class="relative group">
@@ -276,7 +276,7 @@ Available tools:
 		<div>
 			<span class="section-label">Cognitive Flow</span>
 			<h2 class="text-xl font-bold text-surface-50 mt-1 mb-2">Memory Lifecycle Rules</h2>
-			<p class="font-mono text-sm text-surface-500 leading-relaxed mb-6">
+			<p class="font-mono text-sm text-muted leading-relaxed mb-6">
 				Standard operating instructions for agents managing system memories during tasks.
 			</p>
 			<ol class="relative space-y-0 border-l border-white/[0.07] ml-3">
@@ -399,11 +399,5 @@ Available tools:
 		color: var(--color-primary-300);
 		outline: 2px solid var(--color-primary-300);
 		outline-offset: 2px;
-	}
-
-	/* running pill (not defined globally, add here) */
-	:global(.status-pill.running) {
-		color: var(--color-secondary-400);
-		border-color: color-mix(in srgb, var(--color-secondary-400) 35%, transparent);
 	}
 </style>

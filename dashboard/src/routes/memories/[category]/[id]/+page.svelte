@@ -78,7 +78,7 @@
 			{#if provenance}
 				<p class="memory-provenance reader-provenance">{provenance}</p>
 			{/if}
-			<p class="font-mono text-[0.62rem] text-surface-500 break-all">#{data.memory.id}</p>
+			<p class="font-mono text-[0.62rem] text-subtle break-all">#{data.memory.id}</p>
 		</div>
 
 		<div class="reader-actions">
@@ -143,7 +143,7 @@
 												<span class="thread-subject">{message.subject ?? 'Message'}{#if message.isCurrent}<span class="sr-only">(current message)</span>{/if}</span>
 											{/if}
 											{#if message.isCurrent}<span class="status-pill active">this email</span>{/if}
-											{#if message.dateLabel}<span class="font-mono text-[0.6rem] text-surface-500">{message.dateLabel}</span>{/if}
+											{#if message.dateLabel}<span class="font-mono text-[0.6rem] text-subtle">{message.dateLabel}</span>{/if}
 										</div>
 										{#if message.sender}<p class="font-mono text-[0.65rem] text-surface-400 mb-1">from: {message.sender}</p>{/if}
 										<p class="thread-snippet">{message.snippet || 'No preview text.'}</p>
@@ -224,7 +224,7 @@
 	.reader-back:focus-visible, .reader-inline-link:focus-visible, .thread-subject:focus-visible, .thread-read:focus-visible, .attachment-link:focus-visible {
 		outline: 2px solid var(--color-primary-300); outline-offset: 2px;
 	}
-	.reader-crumb-sep { color: var(--color-surface-500); }
+	.reader-crumb-sep { color: var(--text-subtle); }
 	.reader-header { display: flex; flex-direction: column; gap: 1rem; padding-bottom: 1.5rem; border-bottom: 1px solid var(--border); margin-bottom: 1.75rem; }
 	.reader-title { font-size: clamp(1.5rem, 3.5vw, 2.25rem); font-weight: 700; line-height: 1.2; overflow-wrap: anywhere; margin-bottom: 0.6rem; }
 	.reader-provenance { white-space: normal; overflow: visible; text-overflow: clip; margin-bottom: 0.25rem; }

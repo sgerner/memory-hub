@@ -65,7 +65,7 @@
 					<a
 						href={item.href}
 						aria-current={page.url.pathname === item.href ? 'page' : undefined}
-						class="font-mono text-[0.62rem] font-semibold tracking-[0.16em] uppercase px-3 py-1.5 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300 {page.url.pathname === item.href ? 'text-primary-300 bg-primary-500/10' : 'text-surface-500 hover:text-surface-200'}"
+						class="font-mono text-[0.62rem] font-semibold tracking-[0.16em] uppercase px-3 py-1.5 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300 {page.url.pathname === item.href ? 'text-primary-300 bg-primary-500/10' : 'text-muted hover:text-surface-200'}"
 					>
 						{item.label}
 					</a>

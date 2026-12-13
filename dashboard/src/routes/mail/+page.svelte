@@ -219,7 +219,7 @@
 							{#if message.uid !== null}<span>UID {message.uid}</span>{/if}
 						</p>
 						{#if message.memory_id}
-							<p class="font-mono text-[0.62rem] text-surface-500 break-all">memory: {message.memory_id}</p>
+							<p class="font-mono text-[0.62rem] text-subtle break-all">memory: {message.memory_id}</p>
 						{/if}
 
 						{#if message.isIndexed && message.memory_id}
@@ -508,10 +508,10 @@
 									<a class="mail-subject" href={'/memories/emails/' + encodeURIComponent(item.memory_id)}>View message</a>
 								{/if}
 								{#if item.createdLabel}
-									<time class="font-mono text-[0.62rem] text-surface-500" datetime={item.created_at ?? undefined}>{item.createdLabel}</time>
+									<time class="font-mono text-[0.62rem] text-subtle" datetime={item.created_at ?? undefined}>{item.createdLabel}</time>
 								{/if}
 							</div>
-							<p class="font-mono text-[0.62rem] text-surface-500 break-all mt-1" title={item.action_id}>
+							<p class="font-mono text-[0.62rem] text-subtle break-all mt-1" title={item.action_id}>
 								action: {item.action_id}
 							</p>
 						</div>
@@ -530,7 +530,7 @@
 								</button>
 							</form>
 						{:else}
-							<span class="font-mono text-[0.62rem] text-surface-500">not undoable</span>
+							<span class="font-mono text-[0.62rem] text-subtle">not undoable</span>
 						{/if}
 					</li>
 				{/each}
@@ -576,7 +576,7 @@
 	.mail-body { min-height: 10rem; line-height: 1.6; resize: vertical; }
 	.mail-form-grid { display: grid; gap: 1rem; }
 	@media (min-width: 48rem) { .mail-form-grid { grid-template-columns: 1fr 1fr; } }
-	.mail-hint { font-family: var(--font-mono); font-size: 0.62rem; color: var(--color-surface-500); margin-top: 0.35rem; }
+	.mail-hint { font-family: var(--font-mono); font-size: 0.62rem; color: var(--text-subtle); margin-top: 0.35rem; }
 	.mail-preview-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 1rem; border: 1px solid var(--border); background: rgba(255,255,255,0.02); padding: 1rem 1.25rem; margin-bottom: 1.25rem; }
 	.mail-preview-btn { min-height: 2.5rem; }
 	.mail-preview-card { border: 1px solid color-mix(in srgb, var(--color-primary-400) 40%, transparent); background: rgba(255,255,255,0.02); padding: 1.25rem; display: grid; gap: 0.5rem; }

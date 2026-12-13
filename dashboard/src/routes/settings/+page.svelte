@@ -50,7 +50,7 @@
 						<span class="settings-title block">Tokens & Routing</span>
 						<span class="settings-meta block">{configuredSecrets()} of {data.enrichmentSecretDefinitions.length} tokens active</span>
 					</span>
-					<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
+					<svg class="w-4 h-4 text-subtle flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
 				</Accordion.ItemTrigger>
 			</h2>
 
@@ -121,7 +121,7 @@
 									<div class="flex flex-wrap items-center justify-between gap-3 py-3 border-b" style="border-color: var(--border-dim)">
 										<div>
 											<label class="block text-sm font-medium text-surface-200" for="enrichment-{field.key}">{field.label}</label>
-											<p id="enrichment-{field.key}-desc" class="font-mono text-[0.62rem] text-surface-500 mt-0.5">{field.description}</p>
+											<p id="enrichment-{field.key}-desc" class="font-mono text-[0.62rem] text-muted mt-0.5">{field.description}</p>
 										</div>
 										<div>
 											{#if field.type === 'number'}
@@ -169,11 +169,11 @@
 			<h2 class="m-0">
 				<Accordion.ItemTrigger class="settings-trigger">
 					<span class="block">
-						<span class="settings-tag text-secondary-400 block">Email Ingestion</span>
+						<span class="settings-tag text-accent-secondary block">Email Ingestion</span>
 						<span class="settings-title block">IMAP Accounts</span>
 						<span class="settings-meta block">{data.emailAccounts.length} account{data.emailAccounts.length === 1 ? '' : 's'} configured</span>
 					</span>
-					<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
+					<svg class="w-4 h-4 text-subtle flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
 				</Accordion.ItemTrigger>
 			</h2>
 
@@ -225,7 +225,7 @@
 					<details class="group pt-2">
 						<summary class="flex cursor-pointer list-none items-center gap-3 py-3 [&::-webkit-details-marker]:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300">
 							<span class="section-label">Add IMAP account</span>
-							<svg class="w-3.5 h-3.5 text-surface-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="2" d="M12 5v14m-7-7h14"/></svg>
+							<svg class="w-3.5 h-3.5 text-subtle" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="2" d="M12 5v14m-7-7h14"/></svg>
 						</summary>
 						<form
 							method="POST"
@@ -268,7 +268,7 @@
 						<span class="settings-title block">Local Vaults & GitHub</span>
 						<span class="settings-meta block">Directories, notes, and repository tokens</span>
 					</span>
-					<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
+					<svg class="w-4 h-4 text-subtle flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
 				</Accordion.ItemTrigger>
 			</h2>
 
@@ -451,11 +451,11 @@
 			<h2 class="m-0">
 				<Accordion.ItemTrigger class="settings-trigger">
 					<span class="block">
-						<span class="settings-tag text-surface-500 block">Preservation</span>
+						<span class="settings-tag text-muted block">Preservation</span>
 						<span class="settings-title block">System Backup</span>
 						<span class="settings-meta block">Snapshot repository metadata</span>
 					</span>
-					<svg class="w-4 h-4 text-surface-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
+					<svg class="w-4 h-4 text-subtle flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="1.5" d="M19 9l-7 7-7-7"/></svg>
 				</Accordion.ItemTrigger>
 			</h2>
 
