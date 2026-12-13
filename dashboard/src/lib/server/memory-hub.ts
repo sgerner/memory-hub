@@ -20,12 +20,23 @@ const RELATIVE_PATH = /^[a-zA-Z0-9._/-]+$/;
 export type JsonRecord = Record<string, unknown>;
 
 export async function readJson<T>(path: string, fallback: T): Promise<T> {
+	let raw: string;
 	try {
-		const raw = await readFile(path, 'utf-8');
-		return JSON.parse(raw) as T;
-	} catch {
-		return fallback;
+		raw = await readFile(path, 'utf-8');
+	} catch (error) {
+		const code =
+			typeof error === 'object' && error !== null && 'code' in error
+				? (error as NodeJS.ErrnoException).code
+				: undefined;
+		if (code === 'ENOENT') {
+			return fallback;
+		}
+		if (code === 'EACCES' || code === 'EPERM') {
+			console.error(`Permission denied reading ${path}:`, error);
+		}
+		throw error;
 	}
+	return JSON.parse(raw) as T;
 }
 
 export async function writeJson(path: string, value: unknown, mode = 0o600): Promise<void> {

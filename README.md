@@ -133,6 +133,8 @@ The stack is driven by `.env`. The most important values are:
 | `BACKUP_INTERVAL_SECONDS` | Backup cadence, daily by default |
 | `BACKUP_DB_READY_TIMEOUT_SECONDS` | How long the backup stager waits for PostgreSQL before recording an error |
 | `BACKUP_DB_DUMP_JOBS` | Parallel jobs used by the directory-format dump; keep at `1` to minimize load |
+| `BACKUP_OWNER_UID` | Numeric UID that owns staged backup artifacts and settings archive entries; defaults to `1000` |
+| `BACKUP_OWNER_GID` | Numeric GID that owns staged backup artifacts and settings archive entries; defaults to `1000` |
 
 The default templates in `defaults/` are copied into the runtime tree by `make init`.
 
@@ -331,12 +333,14 @@ The backup output lands under `MEMORY_DATA_DIR/backups`. The database dump uses 
 
 The backup stager runs daily by default. Historical versions are retained by Kopia snapshots; the local backup directory contains only the current database dump and settings archive. Existing timestamped `.sql.gz` files are legacy artifacts and are ignored by the checked-in Kopia policy. They can be removed separately after confirming the new backup is valid.
 
-To restore the database dump against an empty or disposable target database, run `pg_restore` with `--dbname` through the `backup-stager` container (which already has the PostgreSQL connection variables and `/backups` mount configured), then extract `backups/memory-hub-settings.tar.gz` directly into `MEMORY_DATA_DIR`:
+Staged backup artifacts (`backups/agentmemory-db/`, `backups/memory-hub-settings.tar.gz`, `backups/manifest.json`) and entries inside `memory-hub-settings.tar.gz` are handed off to `BACKUP_OWNER_UID:BACKUP_OWNER_GID` (default `1000:1000`) while keeping private `0700`/`0600` modes, so non-root operators and host backup tools such as Kopia can read and extract them without `sudo`.
+
+To restore the database dump against an empty or disposable target database, run `pg_restore` with `--dbname` through the `backup-stager` container (which already has the PostgreSQL connection variables and `/backups` mount configured), then extract `backups/memory-hub-settings.tar.gz` directly into `MEMORY_DATA_DIR` (using `--no-same-owner` as defense-in-depth so restored files always match the operator UID even when restoring older root-owned archives):
 
 ```bash
 docker compose --profile local-backend run --rm --no-deps --entrypoint /bin/sh backup-stager -c \
   'pg_restore --dbname="$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges /backups/agentmemory-db'
-tar -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
+tar --no-same-owner -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
 ```
 
 If you use Kopia as host-level backup storage, include at least:
@@ -378,9 +382,9 @@ Restore order:
    docker compose --profile local-backend run --rm --no-deps --entrypoint /bin/sh backup-stager -c \
      'pg_restore --dbname="$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges /backups/agentmemory-db'
    ```
-5. Extract `backups/memory-hub-settings.tar.gz` into `MEMORY_DATA_DIR` to restore `settings/`, `email-worker/accounts.json`, and present worker `state.json` files with their relative paths intact (and restore `status/` if present from host backups):
+5. Extract `backups/memory-hub-settings.tar.gz` into `MEMORY_DATA_DIR` to restore `settings/`, `email-worker/accounts.json`, and present worker `state.json` files with their relative paths intact (and restore `status/` if present from host backups). Staged archives carry `BACKUP_OWNER_UID:BACKUP_OWNER_GID` (default `1000:1000`), and `--no-same-owner` provides defense-in-depth against older root-owned archives:
    ```bash
-   tar -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
+   tar --no-same-owner -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
    ```
 6. Restore or reconnect any remote source-mount services such as rclone or OneDrive, restore `/etc/fuse.conf` if you use FUSE-backed mounts, then run the restore helper to recreate the Docker networks and bring the stack up.
 7. Confirm the backend, gateway, dashboard, and workers are healthy.

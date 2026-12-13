@@ -19,6 +19,8 @@ DB_READY_TIMEOUT_SECONDS="${BACKUP_DB_READY_TIMEOUT_SECONDS:-300}"
 DB_DUMP_JOBS="${BACKUP_DB_DUMP_JOBS:-1}"
 BACKUP_DIR_MODE="${BACKUP_DIR_MODE:-0700}"
 BACKUP_FILE_MODE="${BACKUP_FILE_MODE:-0600}"
+BACKUP_OWNER_UID="${BACKUP_OWNER_UID:-1000}"
+BACKUP_OWNER_GID="${BACKUP_OWNER_GID:-1000}"
 PGHOST="${PGHOST:-memory-db}"
 PGPORT="${PGPORT:-5432}"
 PGDATABASE="${PGDATABASE:-agentmemory}"
@@ -68,8 +70,39 @@ case "$BACKUP_FILE_MODE" in
     ;;
 esac
 
+case "$BACKUP_OWNER_UID" in
+  ''|*[!0-9]*)
+    printf 'Warning: BACKUP_OWNER_UID=%s is invalid; defaulting to 1000\n' "$BACKUP_OWNER_UID" >&2
+    BACKUP_OWNER_UID=1000
+    ;;
+esac
+
+case "$BACKUP_OWNER_GID" in
+  ''|*[!0-9]*)
+    printf 'Warning: BACKUP_OWNER_GID=%s is invalid; defaulting to 1000\n' "$BACKUP_OWNER_GID" >&2
+    BACKUP_OWNER_GID=1000
+    ;;
+esac
+
+set_owner() {
+  target_path="$1"
+  if [ "$(id -u)" -ne 0 ] && [ "$(id -u)" -eq "$BACKUP_OWNER_UID" ] && [ "$(id -g)" -eq "$BACKUP_OWNER_GID" ]; then
+    return 0
+  fi
+  chown "$BACKUP_OWNER_UID:$BACKUP_OWNER_GID" "$target_path"
+}
+
+set_owner_recursive() {
+  target_path="$1"
+  if [ "$(id -u)" -ne 0 ] && [ "$(id -u)" -eq "$BACKUP_OWNER_UID" ] && [ "$(id -g)" -eq "$BACKUP_OWNER_GID" ]; then
+    return 0
+  fi
+  chown -R "$BACKUP_OWNER_UID:$BACKUP_OWNER_GID" "$target_path"
+}
+
 mkdir -p "$BACKUP_ROOT"
 chmod 711 "$BACKUP_ROOT"
+set_owner "$BACKUP_ROOT"
 (umask 022 && mkdir -p "$(dirname "$STATUS_PATH")")
 
 tmp_db_dir=""
@@ -158,6 +191,7 @@ write_status() {
 }
 EOF
   chmod 644 "$tmp_status"
+  set_owner "$tmp_status"
   mv "$tmp_status" "$STATUS_PATH"
 }
 
@@ -214,6 +248,9 @@ stage_settings_archive() {
   done
 
   [ "$#" -gt 0 ] || return 1
+  find "$stage_dir" -type d -exec chmod "$BACKUP_DIR_MODE" {} + || return 1
+  find "$stage_dir" -type f -exec chmod "$BACKUP_FILE_MODE" {} + || return 1
+  set_owner_recursive "$stage_dir" || return 1
   tar -czf "$archive_file" -C "$stage_dir" "$@"
 }
 
@@ -234,6 +271,7 @@ set_staged_db_permissions() {
   target_dir="$1"
   find "$target_dir" -type d -exec chmod "$BACKUP_DIR_MODE" {} + || return 1
   find "$target_dir" -type f -exec chmod "$BACKUP_FILE_MODE" {} + || return 1
+  set_owner_recursive "$target_dir" || return 1
 }
 
 publish_database_dump() {
@@ -258,7 +296,7 @@ publish_database_dump() {
   fi
 
   tmp_db_dir=""
-  rm -rf "$old_db_dir" || true
+  remove_dir_safe "$old_db_dir" || true
   old_db_dir=""
 }
 
@@ -266,6 +304,7 @@ publish_settings_archive() {
   new_file="$1"
 
   chmod "$BACKUP_FILE_MODE" "$new_file" || return 1
+  set_owner "$new_file" || return 1
   if ! mv "$new_file" "$SETTINGS_ARCHIVE"; then
     return 1
   fi
@@ -299,7 +338,7 @@ EOF
     return 1
   fi
 
-  if ! chmod 644 "$tmp_manifest_file" || ! mv "$tmp_manifest_file" "$MANIFEST_PATH"; then
+  if ! chmod 644 "$tmp_manifest_file" || ! set_owner "$tmp_manifest_file" || ! mv "$tmp_manifest_file" "$MANIFEST_PATH"; then
     rm -f "$tmp_manifest_file" || true
     tmp_manifest_file=""
     return 1

@@ -7,6 +7,7 @@ BACKUP_SCRIPT="$SCRIPT_DIR/backup.sh"
 umask 0022
 
 RUN_DIR=$(mktemp -d)
+chmod 755 "$RUN_DIR"
 backup_pid=""
 
 cleanup() {
@@ -29,6 +30,14 @@ file_mode() {
   fi
 }
 
+file_owner() {
+  if stat -c '%u:%g' "$1" >/dev/null 2>&1; then
+    stat -c '%u:%g' "$1"
+  else
+    stat -f '%u:%g' "$1"
+  fi
+}
+
 assert_mode() {
   path="$1"
   expected="$2"
@@ -39,11 +48,66 @@ assert_mode() {
   fi
 }
 
-mkdir -p "$RUN_DIR/bin" "$RUN_DIR/backups" "$RUN_DIR/settings"
-chmod 755 "$RUN_DIR/backups"
+assert_owner() {
+  path="$1"
+  expected="$2"
+  actual=$(file_owner "$path")
+  if [ "$actual" != "$expected" ]; then
+    printf 'FAIL: expected owner %s on %s, got %s\n' "$expected" "$path" "$actual" >&2
+    exit 1
+  fi
+}
+
+list_tar_entries_numeric() {
+  archive="$1"
+  if tar --numeric-owner -tvzf "$archive" 2>/dev/null; then
+    return 0
+  fi
+  tar -tvzf "$archive"
+}
+
+assert_archive_owner() {
+  archive="$1"
+  expected_owner="$2"
+  listing=$(list_tar_entries_numeric "$archive")
+  if [ -z "$listing" ]; then
+    printf 'FAIL: archive %s is empty\n' "$archive" >&2
+    exit 1
+  fi
+  bad_entries=$(printf '%s\n' "$listing" | awk -v expected="$expected_owner" '$2 != expected { print }')
+  if [ -n "$bad_entries" ]; then
+    printf 'FAIL: expected all entries in %s to be owned by %s, got:\n%s\n' "$archive" "$expected_owner" "$bad_entries" >&2
+    exit 1
+  fi
+}
+
+run_as_uid_gid() {
+  target_uid="$1"
+  target_gid="$2"
+  shift 2
+  if command -v setpriv >/dev/null 2>&1; then
+    setpriv --reuid="$target_uid" --regid="$target_gid" --clear-groups -- "$@"
+  elif command -v su-exec >/dev/null 2>&1; then
+    su-exec "$target_uid:$target_gid" "$@"
+  elif command -v gosu >/dev/null 2>&1; then
+    gosu "$target_uid:$target_gid" "$@"
+  elif command -v chroot >/dev/null 2>&1; then
+    chroot --userspec="$target_uid:$target_gid" / "$@"
+  else
+    printf 'FAIL: no helper available to switch to %s:%s\n' "$target_uid" "$target_gid" >&2
+    exit 1
+  fi
+}
+
+mkdir -p "$RUN_DIR/bin" "$RUN_DIR/backups" "$RUN_DIR/settings" "$RUN_DIR/email-worker"
+chmod 755 "$RUN_DIR/backups" "$RUN_DIR/settings" "$RUN_DIR/email-worker"
 
 printf '{"api_key":"canary-secret"}\n' > "$RUN_DIR/settings/secrets.json"
 chmod 600 "$RUN_DIR/settings/secrets.json"
+printf '{"sources":["docs"]}\n' > "$RUN_DIR/settings/documents.json"
+chmod 644 "$RUN_DIR/settings/documents.json"
+printf '[{"id":"acct-1"}]\n' > "$RUN_DIR/email-worker/accounts.json"
+chmod 644 "$RUN_DIR/email-worker/accounts.json"
 
 cat > "$RUN_DIR/bin/pg_isready" <<'EOF'
 #!/bin/sh
@@ -100,12 +164,34 @@ chmod +x \
   "$RUN_DIR/bin/pg_restore" \
   "$RUN_DIR/bin/sleep"
 
-echo "{}" > "$RUN_DIR/settings/accounts.json"
+IS_ROOT=0
+if [ "$(id -u)" -eq 0 ]; then
+  IS_ROOT=1
+fi
+
+if [ "$IS_ROOT" -eq 1 ]; then
+  # Pre-populate legacy root-owned artifacts to verify upgrade handoff
+  mkdir -p "$RUN_DIR/backups/agentmemory-db"
+  printf 'legacy-root-dump\n' > "$RUN_DIR/backups/agentmemory-db/legacy.dat"
+  chmod 700 "$RUN_DIR/backups/agentmemory-db"
+  chmod 600 "$RUN_DIR/backups/agentmemory-db/legacy.dat"
+  printf 'legacy-root-archive\n' > "$RUN_DIR/backups/memory-hub-settings.tar.gz"
+  chmod 600 "$RUN_DIR/backups/memory-hub-settings.tar.gz"
+  chown -R 0:0 "$RUN_DIR/backups/agentmemory-db" "$RUN_DIR/backups/memory-hub-settings.tar.gz"
+  TEST_OWNER_UID=1000
+  TEST_OWNER_GID=1000
+else
+  TEST_OWNER_UID=$(id -u)
+  TEST_OWNER_GID=$(id -g)
+fi
+
 PATH="$RUN_DIR/bin:$PATH" \
   BACKUP_ROOT="$RUN_DIR/backups" \
   SETTINGS_SOURCE="$RUN_DIR/settings" \
-  EMAIL_WORKER_SOURCE="$RUN_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
   STATUS_PATH="$RUN_DIR/status/backup.json" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
   PGPASSWORD="inert-test-password" \
   /bin/sh "$BACKUP_SCRIPT" &
 backup_pid=$!
@@ -125,14 +211,26 @@ wait "$backup_pid" 2>/dev/null || true
 backup_pid=""
 
 assert_mode "$RUN_DIR/backups" "711"
+assert_owner "$RUN_DIR/backups" "$TEST_OWNER_UID:$TEST_OWNER_GID"
 assert_mode "$RUN_DIR/backups/memory-hub-settings.tar.gz" "600"
+assert_owner "$RUN_DIR/backups/memory-hub-settings.tar.gz" "$TEST_OWNER_UID:$TEST_OWNER_GID"
 assert_mode "$RUN_DIR/backups/agentmemory-db" "700"
+assert_owner "$RUN_DIR/backups/agentmemory-db" "$TEST_OWNER_UID:$TEST_OWNER_GID"
 assert_mode "$RUN_DIR/backups/agentmemory-db/toc.dat" "600"
+assert_owner "$RUN_DIR/backups/agentmemory-db/toc.dat" "$TEST_OWNER_UID:$TEST_OWNER_GID"
 assert_mode "$RUN_DIR/backups/agentmemory-db/1234.dat.gz" "600"
+assert_owner "$RUN_DIR/backups/agentmemory-db/1234.dat.gz" "$TEST_OWNER_UID:$TEST_OWNER_GID"
 assert_mode "$RUN_DIR/backups/manifest.json" "644"
+assert_owner "$RUN_DIR/backups/manifest.json" "$TEST_OWNER_UID:$TEST_OWNER_GID"
 tar -tzf "$RUN_DIR/backups/memory-hub-settings.tar.gz" | grep -qx email-worker/accounts.json
 assert_mode "$RUN_DIR/status" "755"
 assert_mode "$RUN_DIR/status/backup.json" "644"
+assert_owner "$RUN_DIR/status/backup.json" "$TEST_OWNER_UID:$TEST_OWNER_GID"
+
+if [ -e "$RUN_DIR/backups/agentmemory-db/legacy.dat" ]; then
+  printf 'FAIL: legacy root-owned dump file was not replaced\n' >&2
+  exit 1
+fi
 
 if ! grep -q '"status": "idle"' "$RUN_DIR/status/backup.json"; then
   printf 'FAIL: expected idle status in %s\n' "$RUN_DIR/status/backup.json" >&2
@@ -145,4 +243,99 @@ if ! tar -tzf "$RUN_DIR/backups/memory-hub-settings.tar.gz" | grep -q 'secrets.j
   exit 1
 fi
 
-printf 'PASS: backup permissions verified\n'
+if [ "$IS_ROOT" -eq 1 ]; then
+  assert_archive_owner "$RUN_DIR/backups/memory-hub-settings.tar.gz" "1000/1000"
+
+  # Verify invalid BACKUP_OWNER_UID/GID warn and fall back to 1000:1000
+  invalid_err="$RUN_DIR/invalid-owner.err"
+  PATH="$RUN_DIR/bin:$PATH" \
+    BACKUP_ROOT="$RUN_DIR/backups-invalid" \
+    SETTINGS_SOURCE="$RUN_DIR/settings" \
+    EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+    STATUS_PATH="$RUN_DIR/status/backup-invalid.json" \
+    BACKUP_OWNER_UID="not-a-uid" \
+    BACKUP_OWNER_GID="-5" \
+    BACKUP_RUN_ONCE=1 \
+    PGPASSWORD="inert-test-password" \
+    /bin/sh "$BACKUP_SCRIPT" 2>"$invalid_err"
+
+  grep -q 'Warning: BACKUP_OWNER_UID=not-a-uid is invalid; defaulting to 1000' "$invalid_err"
+  grep -q 'Warning: BACKUP_OWNER_GID=-5 is invalid; defaulting to 1000' "$invalid_err"
+  assert_owner "$RUN_DIR/backups-invalid/agentmemory-db" "1000:1000"
+  assert_owner "$RUN_DIR/backups-invalid/memory-hub-settings.tar.gz" "1000:1000"
+  assert_archive_owner "$RUN_DIR/backups-invalid/memory-hub-settings.tar.gz" "1000/1000"
+
+  # Non-root operator (UID 1000) can list backups/, traverse agentmemory-db/, and extract settings archive
+  run_as_uid_gid 1000 1000 ls "$RUN_DIR/backups" >/dev/null
+  run_as_uid_gid 1000 1000 find "$RUN_DIR/backups/agentmemory-db" -type f >/dev/null
+  run_as_uid_gid 1000 1000 cat "$RUN_DIR/backups/agentmemory-db/toc.dat" >/dev/null
+
+  RESTORE_NONROOT="$RUN_DIR/restore-nonroot"
+  mkdir -p "$RESTORE_NONROOT"
+  chown 1000:1000 "$RESTORE_NONROOT"
+  chmod 755 "$RESTORE_NONROOT"
+
+  run_as_uid_gid 1000 1000 tar -xzf "$RUN_DIR/backups/memory-hub-settings.tar.gz" -C "$RESTORE_NONROOT"
+  run_as_uid_gid 1000 1000 cat "$RESTORE_NONROOT/settings/documents.json" >/dev/null
+  run_as_uid_gid 1000 1000 cat "$RESTORE_NONROOT/email-worker/accounts.json" >/dev/null
+  run_as_uid_gid 1000 1000 /bin/sh -c "printf '{}' > '$RESTORE_NONROOT/settings/documents.json.tmp'"
+  run_as_uid_gid 1000 1000 /bin/sh -c "printf '[]' > '$RESTORE_NONROOT/email-worker/accounts.json.tmp'"
+
+  # Root extraction preserves 1000:1000 ownership so memory-dashboard (UID 1000) can read and write
+  RESTORE_ROOT="$RUN_DIR/restore-root"
+  mkdir -p "$RESTORE_ROOT"
+  chmod 755 "$RESTORE_ROOT"
+  tar -xzf "$RUN_DIR/backups/memory-hub-settings.tar.gz" -C "$RESTORE_ROOT"
+  assert_owner "$RESTORE_ROOT/settings" "1000:1000"
+  assert_owner "$RESTORE_ROOT/settings/documents.json" "1000:1000"
+  assert_owner "$RESTORE_ROOT/email-worker" "1000:1000"
+  assert_owner "$RESTORE_ROOT/email-worker/accounts.json" "1000:1000"
+  run_as_uid_gid 1000 1000 cat "$RESTORE_ROOT/settings/documents.json" >/dev/null
+  run_as_uid_gid 1000 1000 cat "$RESTORE_ROOT/email-worker/accounts.json" >/dev/null
+  run_as_uid_gid 1000 1000 /bin/sh -c "printf '{}' > '$RESTORE_ROOT/settings/documents.json.tmp'"
+  run_as_uid_gid 1000 1000 /bin/sh -c "printf '[]' > '$RESTORE_ROOT/email-worker/accounts.json.tmp'"
+
+  # Unrelated non-root UID (65534) is denied access to agentmemory-db/ and settings archive,
+  # while still able to traverse backups/ (0711) to read manifest.json (0644)
+  if run_as_uid_gid 65534 65534 ls "$RUN_DIR/backups/agentmemory-db" >/dev/null 2>&1; then
+    printf 'FAIL: unrelated UID 65534 should not be able to list agentmemory-db/\n' >&2
+    exit 1
+  fi
+  if run_as_uid_gid 65534 65534 cat "$RUN_DIR/backups/agentmemory-db/toc.dat" >/dev/null 2>&1; then
+    printf 'FAIL: unrelated UID 65534 should not be able to read agentmemory-db/toc.dat\n' >&2
+    exit 1
+  fi
+  if run_as_uid_gid 65534 65534 cat "$RUN_DIR/backups/memory-hub-settings.tar.gz" >/dev/null 2>&1; then
+    printf 'FAIL: unrelated UID 65534 should not be able to read memory-hub-settings.tar.gz\n' >&2
+    exit 1
+  fi
+  run_as_uid_gid 65534 65534 cat "$RUN_DIR/backups/manifest.json" >/dev/null
+
+  # Custom BACKUP_OWNER_UID/GID (2000:2000) keeps manifest.json readable by dashboard UID 1000
+  PATH="$RUN_DIR/bin:$PATH" \
+    BACKUP_ROOT="$RUN_DIR/backups-custom" \
+    SETTINGS_SOURCE="$RUN_DIR/settings" \
+    EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+    STATUS_PATH="$RUN_DIR/status/backup-custom.json" \
+    BACKUP_OWNER_UID=2000 \
+    BACKUP_OWNER_GID=2000 \
+    BACKUP_RUN_ONCE=1 \
+    PGPASSWORD="inert-test-password" \
+    /bin/sh "$BACKUP_SCRIPT"
+
+  assert_mode "$RUN_DIR/backups-custom" "711"
+  assert_owner "$RUN_DIR/backups-custom" "2000:2000"
+  assert_owner "$RUN_DIR/backups-custom/agentmemory-db" "2000:2000"
+  assert_owner "$RUN_DIR/backups-custom/memory-hub-settings.tar.gz" "2000:2000"
+  assert_owner "$RUN_DIR/backups-custom/manifest.json" "2000:2000"
+  assert_archive_owner "$RUN_DIR/backups-custom/memory-hub-settings.tar.gz" "2000/2000"
+  run_as_uid_gid 1000 1000 cat "$RUN_DIR/backups-custom/manifest.json" >/dev/null
+  if run_as_uid_gid 1000 1000 cat "$RUN_DIR/backups-custom/memory-hub-settings.tar.gz" >/dev/null 2>&1; then
+    printf 'FAIL: UID 1000 should not read archive owned by UID 2000\n' >&2
+    exit 1
+  fi
+
+  printf 'PASS: backup permissions and multi-UID ownership handoff verified\n'
+else
+  printf 'PASS: backup permissions verified (run as root for multi-UID ownership checks)\n'
+fi
