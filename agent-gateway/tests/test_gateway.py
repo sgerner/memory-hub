@@ -205,3 +205,315 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
         assert "memory_restore" in tools.text
+
+
+class StarvationBackend:
+    """Simulates a memorex-api backend with lifecycle pushdown where inactive rows outrank active rows."""
+
+    def __init__(self, fail_multi: bool = False, legacy_ignore_filter: bool = False) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.fail_multi = fail_multi
+        self.legacy_ignore_filter = legacy_ignore_filter
+        self.rows = [
+            # Higher-ranked / newer inactive rows that would starve active rows without pushdown
+            *(
+                {
+                    "id": f"inactive-{i}",
+                    "category": "agent",
+                    "document": f"superseded memory {i}",
+                    "metadata": {"lifecycle_status": "archived" if i % 2 == 0 else "forgotten"},
+                    "distance": 0.01 * i,
+                    "score": 0.99 - 0.005 * i,
+                }
+                for i in range(1, 21)
+            ),
+            # Lower-ranked / older active rows (including missing and null lifecycle_status)
+            {
+                "id": "active-explicit-1",
+                "category": "agent",
+                "document": "active explicit 1",
+                "metadata": {"lifecycle_status": "active"},
+                "distance": 0.40,
+                "score": 0.60,
+            },
+            {
+                "id": "active-null-2",
+                "category": "agent",
+                "document": "active null status 2",
+                "metadata": {"lifecycle_status": None},
+                "distance": 0.45,
+                "score": 0.55,
+            },
+            {
+                "id": "active-missing-3",
+                "category": "agent",
+                "document": "active missing status 3",
+                "metadata": {},
+                "distance": 0.50,
+                "score": 0.50,
+            },
+        ]
+
+    @staticmethod
+    def _is_active(row: dict) -> bool:
+        status = row.get("metadata", {}).get("lifecycle_status")
+        return status is None or status == "active"
+
+    async def post(self, path: str, payload: dict) -> dict:
+        self.calls.append((path, payload))
+        if path == "/search-multi" and self.fail_multi:
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=502, detail="Simulated multi-search failure")
+
+        include_inactive = payload.get("include_inactive", True)
+        rows = self.rows
+        if not include_inactive and not self.legacy_ignore_filter:
+            rows = [row for row in rows if self._is_active(row)]
+        limit = int(payload.get("limit", 10))
+        return {"results": rows[:limit]}
+
+    async def get(self, path: str, params: dict | None = None) -> dict:
+        params = params or {}
+        self.calls.append((path, params))
+        include_inactive = params.get("include_inactive", True)
+        rows = self.rows
+        if not include_inactive and not self.legacy_ignore_filter:
+            rows = [row for row in rows if self._is_active(row)]
+        offset = int(params.get("offset", 0))
+        limit = int(params.get("limit", 50))
+        return {"memories": rows[offset : offset + limit]}
+
+
+def test_recall_and_list_forward_include_inactive_and_avoid_starvation(monkeypatch):
+    module = app(monkeypatch)
+    backend = StarvationBackend()
+    module.service.backend = backend
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # Single-category recall with include_inactive=False (default)
+        single = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "deployment", "categories": ["agent"], "limit": 3},
+        ).json()
+        assert [row["id"] for row in single["results"]] == [
+            "active-explicit-1",
+            "active-null-2",
+            "active-missing-3",
+        ]
+        assert backend.calls[-1] == (
+            "/search",
+            {
+                "query": "deployment",
+                "category": "agent",
+                "limit": 9,
+                "include_inactive": False,
+                "metadata": None,
+                "filters": None,
+                "recency_decay": None,
+            },
+        )
+
+        # Multi-category recall with include_inactive=False
+        multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "deployment", "categories": ["agent", "code"], "limit": 3},
+        ).json()
+        assert [row["id"] for row in multi["results"]] == [
+            "active-explicit-1",
+            "active-null-2",
+            "active-missing-3",
+        ]
+        assert backend.calls[-1][0] == "/search-multi"
+        assert backend.calls[-1][1]["include_inactive"] is False
+
+        # Control recall with include_inactive=True returns top inactive rows
+        control = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "deployment",
+                "categories": ["agent"],
+                "limit": 3,
+                "include_inactive": True,
+            },
+        ).json()
+        assert [row["id"] for row in control["results"]] == [
+            "inactive-1",
+            "inactive-2",
+            "inactive-3",
+        ]
+        assert backend.calls[-1][1]["include_inactive"] is True
+
+        # Category listing with pagination under include_inactive=False
+        page1 = client.get(
+            "/v1/memories/agent?limit=2&offset=0&include_inactive=false", headers=headers
+        ).json()
+        page2 = client.get(
+            "/v1/memories/agent?limit=2&offset=2&include_inactive=false", headers=headers
+        ).json()
+        assert [m["id"] for m in page1["memories"]] == ["active-explicit-1", "active-null-2"]
+        assert [m["id"] for m in page2["memories"]] == ["active-missing-3"]
+        assert backend.calls[-1] == (
+            "/memories/agent",
+            {"limit": 2, "offset": 2, "include_inactive": False},
+        )
+
+        # Category listing control with include_inactive=True
+        all_rows = client.get(
+            "/v1/memories/agent?limit=2&offset=0&include_inactive=true", headers=headers
+        ).json()
+        assert [m["id"] for m in all_rows["memories"]] == ["inactive-1", "inactive-2"]
+        assert backend.calls[-1] == (
+            "/memories/agent",
+            {"limit": 2, "offset": 0, "include_inactive": True},
+        )
+
+        # Overview remains unfiltered so archived/forgotten counts are preserved
+        overview = client.get("/v1/overview?sample_limit=25", headers=headers).json()
+        overview_calls = [call for call in backend.calls[-5:] if call[0].startswith("/memories/")]
+        assert all("include_inactive" not in params for _, params in overview_calls)
+        assert overview["loaded_statuses"]["archived"] == 50
+        assert overview["loaded_statuses"]["forgotten"] == 50
+        assert overview["loaded_statuses"]["active"] == 15
+
+
+def test_recall_fallback_forwards_include_inactive(monkeypatch):
+    module = app(monkeypatch)
+    backend = StarvationBackend(fail_multi=True)
+    module.service.backend = backend
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "deployment", "categories": ["agent", "code"], "limit": 2},
+        ).json()
+        assert [row["id"] for row in recalled["results"]] == [
+            "active-explicit-1",
+            "active-explicit-1",
+        ]
+        fallback_calls = [payload for path, payload in backend.calls if path == "/search"]
+        assert len(fallback_calls) == 2
+        assert all(payload["include_inactive"] is False for payload in fallback_calls)
+
+
+def test_gateway_defensive_filter_handles_legacy_backend_and_null_status(monkeypatch):
+    module = app(monkeypatch)
+    backend = StarvationBackend(legacy_ignore_filter=True)
+    backend.rows = [
+        {"id": "inactive-1", "category": "agent", "document": "old", "metadata": {"lifecycle_status": "archived"}, "distance": 0.1},
+        {"id": "active-null", "category": "agent", "document": "worker", "metadata": {"lifecycle_status": None}, "distance": 0.2},
+        {"id": "active-missing", "category": "agent", "document": "legacy", "metadata": {}, "distance": 0.3},
+    ]
+    module.service.backend = backend
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "worker", "categories": ["agent"], "limit": 5},
+        ).json()
+        assert [row["id"] for row in recalled["results"]] == ["active-null", "active-missing"]
+
+        listed = client.get(
+            "/v1/memories/agent?limit=5&offset=0&include_inactive=false", headers=headers
+        ).json()
+        assert [m["id"] for m in listed["memories"]] == ["active-null", "active-missing"]
+
+
+def test_mcp_recall_and_list_avoid_starvation(monkeypatch):
+    module = app(monkeypatch)
+    backend = StarvationBackend()
+    module.service.backend = backend
+
+    with TestClient(module.app) as client:
+        headers = {
+            "Authorization": "Bearer gateway-test",
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+        init_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "starvation-test", "version": "1"},
+                },
+            },
+        )
+        assert init_resp.status_code == 200
+
+        recall_active = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_recall",
+                    "arguments": {"query": "deployment", "categories": ["agent"], "limit": 3, "include_inactive": False},
+                },
+            },
+        ).json()
+        recall_active_ids = [r["id"] for r in recall_active["result"]["structuredContent"]["results"]]
+        assert recall_active_ids == ["active-explicit-1", "active-null-2", "active-missing-3"]
+
+        recall_inactive = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_recall",
+                    "arguments": {"query": "deployment", "categories": ["agent"], "limit": 2, "include_inactive": True},
+                },
+            },
+        ).json()
+        recall_inactive_ids = [r["id"] for r in recall_inactive["result"]["structuredContent"]["results"]]
+        assert recall_inactive_ids == ["inactive-1", "inactive-2"]
+
+        list_active = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_list",
+                    "arguments": {"category": "agent", "limit": 3, "offset": 0, "include_inactive": False},
+                },
+            },
+        ).json()
+        list_active_ids = [m["id"] for m in list_active["result"]["structuredContent"]["memories"]]
+        assert list_active_ids == ["active-explicit-1", "active-null-2", "active-missing-3"]
+
+        list_inactive = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_list",
+                    "arguments": {"category": "agent", "limit": 2, "offset": 0, "include_inactive": True},
+                },
+            },
+        ).json()
+        list_inactive_ids = [m["id"] for m in list_inactive["result"]["structuredContent"]["memories"]]
+        assert list_inactive_ids == ["inactive-1", "inactive-2"]
