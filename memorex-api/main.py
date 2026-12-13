@@ -243,6 +243,38 @@ def ensure_vector_indexes():
                             cur.execute(create_sql.format(name=index_name))
                             logger.info("Operational index ready: %s", index_name)
 
+                    if category == "emails" and {"in_reply_to", "references_ids"}.issubset(existing_cols):
+                        thread_parents_index_name = f"{table_name}_thread_parents_gin_idx"
+                        cur.execute(
+                            """
+                            SELECT i.indisvalid AND i.indisready AS ready
+                            FROM pg_index i
+                            JOIN pg_class c ON c.oid = i.indexrelid
+                            WHERE c.relname = %s
+                            """,
+                            (thread_parents_index_name,),
+                        )
+                        thread_parents_status = cur.fetchone()
+                        if thread_parents_status and not thread_parents_status["ready"]:
+                            logger.info(
+                                "Dropping invalid email thread index %s on %s",
+                                thread_parents_index_name,
+                                table_name,
+                            )
+                            cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {thread_parents_index_name}")
+                            thread_parents_status = None
+                        if not thread_parents_status:
+                            logger.info(
+                                "Creating email thread index %s on %s",
+                                thread_parents_index_name,
+                                table_name,
+                            )
+                            cur.execute(
+                                f"CREATE INDEX CONCURRENTLY {thread_parents_index_name} ON {table_name} "
+                                f"USING gin ({email_thread_parent_tokens_sql()})"
+                            )
+                            logger.info("Email thread index ready: %s", thread_parents_index_name)
+
                     index_name = f"{table_name}_embedding_halfvec_hnsw_idx"
                     cur.execute("SELECT to_regclass(%s)", (f"public.{index_name}",))
                     if not cur.fetchone()["to_regclass"]:
@@ -1397,32 +1429,59 @@ def thread_reference_tokens(value: Any) -> List[str]:
     return tokens
 
 
+def email_thread_parent_tokens_sql(alias: str = "") -> str:
+    prefix = f"{alias}." if alias else ""
+    return (
+        "array_remove("
+        "regexp_split_to_array("
+        f"translate(lower(coalesce({prefix}in_reply_to, '') || ' ' || coalesce({prefix}references_ids, '')), '<>', '  '), "
+        "'\\s+'), "
+        "'')"
+    )
+
+
 def build_email_thread_sql(table_name: str, columns: set[str]) -> str:
     # Each ID enters the frontier once, even if every reply references all
     # earlier messages. A path-based UNION ALL would enumerate every route.
     active = active_lifecycle_clause(columns, False, alias="e")
+    active_sql = f"AND {active}" if active else ""
+    parent_tokens = email_thread_parent_tokens_sql("e")
+    msg_expr = "lower(btrim(coalesce(e.message_id, ''), ' <>'))"
     fields = columns & {"message_id", "in_reply_to", "references_ids", "date", "sent_at_epoch",
                         "created_at", "sender", "receiver", "subject", "thread_headers_version"}
     return f"""
-WITH RECURSIVE mailbox AS MATERIALIZED (
-    SELECT e.id, lower(btrim(e.message_id, ' <>')) AS msg,
-           regexp_split_to_array(translate(lower(concat_ws(' ', e.in_reply_to, e.references_ids)),
-                                            '<>', '  '), '\\s+') AS parents
+WITH RECURSIVE thread AS (
+    SELECT e.id, e.account, {msg_expr} AS msg, {parent_tokens} AS parents
     FROM {table_name} e
-    JOIN {table_name} seed ON seed.id = %s AND seed.account = e.account
-    WHERE btrim(e.account) <> '' AND btrim(e.message_id, ' <>') <> ''
-          {f"AND {active}" if active else ""}
-), thread AS (
-    SELECT * FROM mailbox WHERE id = %s
+    WHERE e.id = %s
+      AND btrim(coalesce(e.account, '')) <> ''
+      AND {msg_expr} <> ''
+      {active_sql}
     UNION
-    SELECT m.* FROM thread t JOIN mailbox m
-      ON m.msg = ANY(t.parents) OR t.msg = ANY(m.parents)
+    SELECT next_row.id, next_row.account, next_row.msg, next_row.parents
+    FROM thread t
+    CROSS JOIN LATERAL (
+        SELECT e.id, e.account, {msg_expr} AS msg, {parent_tokens} AS parents
+        FROM {table_name} e
+        WHERE e.account = t.account
+          AND {msg_expr} = ANY(t.parents)
+          {active_sql}
+        UNION ALL
+        SELECT e.id, e.account, {msg_expr} AS msg, {parent_tokens} AS parents
+        FROM {table_name} e
+        WHERE e.account = t.account
+          AND {parent_tokens} @> ARRAY[t.msg]
+          AND {msg_expr} <> ''
+          {active_sql}
+    ) AS next_row
 ), bounded AS MATERIALIZED (
     SELECT id FROM thread LIMIT %s
 )
 SELECT m.id, LEFT(m.document::text, %s) AS document,
        {metadata_projection_for_columns(fields, 'm')}
-FROM bounded JOIN {table_name} m USING (id)
+FROM {table_name} m
+WHERE m.id = ANY(ARRAY(SELECT id FROM bounded))
+ORDER BY m.id
 """
 
 
@@ -2135,7 +2194,7 @@ def get_email_thread_endpoint(
                 if EMAIL_THREAD_REQUIRED_COLUMNS.issubset(columns):
                     cur.execute("SET LOCAL statement_timeout = '4s'")
                     cur.execute(build_email_thread_sql(table_name, columns),
-                                (parsed_id, parsed_id, EMAIL_THREAD_MAX_NODES + 1, EMAIL_THREAD_PREVIEW_CHARS))
+                                (parsed_id, EMAIL_THREAD_MAX_NODES + 1, EMAIL_THREAD_PREVIEW_CHARS))
                     rows = cur.fetchall()
                 if not rows:
                     anchor = _fetch_single_active_email(cur, table_name, columns, parsed_id)
