@@ -3,14 +3,22 @@
 
 	let { data } = $props();
 	let copiedId = $state<string | null>(null);
+	let copyAnnouncement = $state('');
 	let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
-	const copyToClipboard = async (text: string, id: string) => {
-		await navigator.clipboard.writeText(text);
-		copiedId = id;
+	const copyToClipboard = async (text: string, id: string, label: string) => {
 		if (copyTimer) clearTimeout(copyTimer);
+		try {
+			await navigator.clipboard.writeText(text);
+			copiedId = id;
+			copyAnnouncement = `${label} copied to clipboard.`;
+		} catch {
+			copiedId = null;
+			copyAnnouncement = `Unable to copy ${label.toLowerCase()} to clipboard.`;
+		}
 		copyTimer = setTimeout(() => {
 			copiedId = null;
+			copyAnnouncement = '';
 			copyTimer = null;
 		}, 2000);
 	};
@@ -104,6 +112,8 @@ Available tools:
 	<title>Access — Memory Hub</title>
 </svelte:head>
 
+<span class="sr-only" role="status" aria-live="polite" aria-atomic="true">{copyAnnouncement}</span>
+
 <main class="shell pb-32 pt-10 md:pt-14 max-w-5xl" in:fade={{ duration: 180 }}>
 
 	<!-- ── Page header ─────────────────────────────────────────────────── -->
@@ -158,7 +168,7 @@ Available tools:
 				<button
 					class="access-copy-btn"
 					type="button"
-					onclick={() => copyToClipboard(data.gatewayToken, 'token')}
+					onclick={() => copyToClipboard(data.gatewayToken, 'token', 'Gateway bearer token')}
 					title="Copy to clipboard"
 				>
 					{#if copiedId === 'token'}
@@ -193,7 +203,7 @@ Available tools:
 					<button
 						class="access-copy-btn"
 						type="button"
-						onclick={() => copyToClipboard(intg.code(), intg.codeId)}
+						onclick={() => copyToClipboard(intg.code(), intg.codeId, intg.label)}
 						title="Copy"
 					>
 						{#if copiedId === intg.codeId}
@@ -222,7 +232,7 @@ Available tools:
 				<button
 					class="access-copy-btn"
 					type="button"
-					onclick={() => copyToClipboard(agentSnippet, 'instructions')}
+					onclick={() => copyToClipboard(agentSnippet, 'instructions', 'System instructions')}
 					title="Copy"
 				>
 					{#if copiedId === 'instructions'}

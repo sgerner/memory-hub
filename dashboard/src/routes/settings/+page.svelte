@@ -1,10 +1,12 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { page } from '$app/state';
 	import { Accordion } from '@skeletonlabs/skeleton-svelte';
 	import { fade } from 'svelte/transition';
 
 	let { data, form } = $props();
 	let pendingAction = $state<string | null>(null);
+	const formIsError = $derived(page.status >= 400);
 
 	const makeEnhancer = (action: string) => {
 		return () => {
@@ -32,11 +34,17 @@
 		<h1 class="text-2xl font-bold text-surface-50">Settings</h1>
 	</div>
 
-	{#if form?.message}
-		<div class="font-mono text-xs text-primary-300 border border-primary-400/20 bg-primary-900/10 px-4 py-3 mb-8" transition:fade>
-			<span class="opacity-50 mr-2">→</span>{form.message}
-		</div>
-	{/if}
+	<div
+		role={formIsError ? 'alert' : 'status'}
+		aria-live={formIsError ? 'assertive' : 'polite'}
+		aria-atomic="true"
+	>
+		{#if form?.message}
+			<div class="font-mono text-xs text-primary-300 border border-primary-400/20 bg-primary-900/10 px-4 py-3 mb-8" transition:fade>
+				<span class="opacity-50 mr-2">→</span>{form.message}
+			</div>
+		{/if}
+	</div>
 
 	<Accordion multiple collapsible defaultValue={[]}>
 
@@ -327,9 +335,11 @@
 								<a class="ghost-btn" href={data.documentBrowser.rootHref}>root</a>
 							</div>
 
-							{#if data.documentBrowser.error}
-								<p class="px-4 py-2 font-mono text-xs text-error-400">{data.documentBrowser.error}</p>
-							{/if}
+							<div role="alert" aria-live="assertive" aria-atomic="true">
+								{#if data.documentBrowser.error}
+									<p class="px-4 py-2 font-mono text-xs text-error-400">{data.documentBrowser.error}</p>
+								{/if}
+							</div>
 
 							<!-- Breadcrumbs -->
 							<div class="flex flex-wrap items-center gap-1.5 px-4 py-2 border-b font-mono text-[0.6rem]" style="border-color: var(--border-dim)">
@@ -391,9 +401,11 @@
 								<a class="ghost-btn" href={data.obsidianBrowser.rootHref}>root</a>
 							</div>
 
-							{#if data.obsidianBrowser.error}
-								<p class="px-4 py-2 font-mono text-xs text-error-400">{data.obsidianBrowser.error}</p>
-							{/if}
+							<div role="alert" aria-live="assertive" aria-atomic="true">
+								{#if data.obsidianBrowser.error}
+									<p class="px-4 py-2 font-mono text-xs text-error-400">{data.obsidianBrowser.error}</p>
+								{/if}
+							</div>
 
 							<div class="flex flex-wrap items-center gap-1.5 px-4 py-2 border-b font-mono text-[0.6rem]" style="border-color: var(--border-dim)">
 								{#each data.obsidianBrowser.breadcrumbs as crumb, idx}

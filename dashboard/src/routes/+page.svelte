@@ -1,11 +1,13 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { page } from '$app/state';
 	import { fade, fly } from 'svelte/transition';
 
 	let { data, form } = $props();
 
 	let pendingAction = $state<string | null>(null);
 	const loadingRows = [0, 1, 2];
+	const formIsError = $derived(page.status >= 400);
 
 	const makeEnhancer = (action: string) => {
 		return () => {
@@ -51,6 +53,19 @@
 
 	const statusPillClass = (status: string) =>
 		status === 'active' ? 'active' : status === 'forgotten' ? 'forgotten' : 'archived';
+
+	const liveStatusMessage = $derived.by(() => {
+		if (actionBusy('recall')) return 'Searching memories.';
+		if (pendingAction?.startsWith('archive-')) return 'Archiving memory.';
+		if (pendingAction?.startsWith('forget-')) return 'Forgetting memory.';
+		if (form?.recallResults) {
+			const count = form.recallResults.length;
+			return count === 0
+				? 'No matches found.'
+				: `${count} match${count === 1 ? '' : 'es'} found.`;
+		}
+		return '';
+	});
 </script>
 
 <svelte:head>
@@ -60,16 +75,24 @@
 <main class="shell pb-24 pt-8 md:pt-12">
 
 	<!-- Flash messages -->
-	{#if data.backendError}
-		<div class="font-mono text-xs text-error-400 border border-error-400/20 bg-error-900/20 px-4 py-3 mb-8" transition:fade>
-			<span class="opacity-50 mr-2">!</span>{data.backendError}
-		</div>
-	{/if}
-	{#if form?.message}
-		<div class="font-mono text-xs text-primary-300 border border-primary-400/20 bg-primary-900/10 px-4 py-3 mb-8" transition:fade>
-			<span class="opacity-50 mr-2">→</span>{form.message}
-		</div>
-	{/if}
+	<div role="alert" aria-live="assertive" aria-atomic="true">
+		{#if data.backendError}
+			<div class="font-mono text-xs text-error-400 border border-error-400/20 bg-error-900/20 px-4 py-3 mb-8" transition:fade>
+				<span class="opacity-50 mr-2">!</span>{data.backendError}
+			</div>
+		{/if}
+	</div>
+	<div
+		role={formIsError ? 'alert' : 'status'}
+		aria-live={formIsError ? 'assertive' : 'polite'}
+		aria-atomic="true"
+	>
+		{#if form?.message}
+			<div class="font-mono text-xs text-primary-300 border border-primary-400/20 bg-primary-900/10 px-4 py-3 mb-8" transition:fade>
+				<span class="opacity-50 mr-2">→</span>{form.message}
+			</div>
+		{/if}
+	</div>
 
 	<!-- ══════════════════════════════════════════════════════════════════════
 	     COMMAND INTERFACE
@@ -188,6 +211,7 @@
 	<!-- ══════════════════════════════════════════════════════════════════════
 	     RECALL RESULTS  (only shown when present)
 	     ══════════════════════════════════════════════════════════════════ -->
+	<p class="sr-only" role="status" aria-live="polite" aria-atomic="true">{liveStatusMessage}</p>
 	{#if form?.recallResults || (actionBusy('recall') && !form?.recallResults)}
 		<section class="mb-16" transition:fly={{ y: 16, duration: 240 }}>
 			<div class="flex items-center justify-between mb-6">

@@ -69,27 +69,32 @@
 			</nav>
 		</div>
 
-		{#if page.data?.backendError}
-			<span class="process-status error font-mono text-[0.58rem] self-start md:self-auto mt-1 md:mt-0">
-				<span class="pulse-dot mr-1.5"></span>
-				Backend offline
-			</span>
-		{:else if page.url.pathname === '/'}
-			<div class="flex flex-wrap items-center gap-2 self-start md:self-auto mt-1 md:mt-0">
-				<span class="process-status running font-mono text-[0.58rem]">
-					<span class="pulse-dot mr-1.5"></span>
-					Gateway online
-				</span>
-				{#if page.data?.queueStatus?.totals}
-					<span class="process-status idle font-mono text-[0.58rem]">
-						Embed {formatBacklog(page.data.queueStatus.totals.embedding_pending)}
-					</span>
-					<span class="process-status warn font-mono text-[0.58rem]">
-						Enrich {formatBacklog(page.data.queueStatus.totals.enrichment_pending)}
+		<div class="flex flex-wrap items-center self-start md:self-auto {page.data?.backendError || page.url.pathname === '/' ? 'mt-1 md:mt-0' : '-mt-4 md:mt-0'}">
+			<div role="alert" aria-live="assertive" aria-atomic="true">
+				{#if page.data?.backendError}
+					<span class="process-status error font-mono text-[0.58rem]">
+						<span class="pulse-dot mr-1.5"></span>
+						Backend offline
 					</span>
 				{/if}
 			</div>
-		{/if}
+			{#if !page.data?.backendError && page.url.pathname === '/'}
+				<div class="flex flex-wrap items-center gap-2">
+					<span class="process-status running font-mono text-[0.58rem]">
+						<span class="pulse-dot mr-1.5"></span>
+						Gateway online
+					</span>
+					{#if page.data?.queueStatus?.totals}
+						<span class="process-status idle font-mono text-[0.58rem]">
+							Embed {formatBacklog(page.data.queueStatus.totals.embedding_pending)}
+						</span>
+						<span class="process-status warn font-mono text-[0.58rem]">
+							Enrich {formatBacklog(page.data.queueStatus.totals.enrichment_pending)}
+						</span>
+					{/if}
+				</div>
+			{/if}
+		</div>
 	</div>
 
 	<!-- Worker process bar -->
@@ -108,6 +113,7 @@
 	</div>
 
 	<!-- Worker error alerts -->
+	<div role="alert" aria-live="assertive" aria-atomic="true">
 		{#if page.data?.observability}
 			{#each page.data.observability as entry}
 				{#if entry.data?.status === 'error'}
@@ -118,12 +124,13 @@
 								<p class="text-surface-100 font-medium break-words">{entry.data.last_error || 'An unexpected error was reported.'}</p>
 								<p class="text-surface-400 text-[10px] mt-1"><span class="text-surface-500 font-bold">REMEDY:</span> {getWorkerSuggestion(entry.label, entry.data.last_error)}</p>
 							</div>
+						</div>
+						<a href="/settings" class="ghost-btn danger shrink-0 self-start md:self-center text-center">Update settings</a>
 					</div>
-					<a href="/settings" class="ghost-btn danger shrink-0 self-start md:self-center text-center">Update settings</a>
-				</div>
-			{/if}
-		{/each}
-	{/if}
+				{/if}
+			{/each}
+		{/if}
+	</div>
 </header>
 
 <slot />
