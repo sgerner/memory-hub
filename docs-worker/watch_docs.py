@@ -62,6 +62,9 @@ def load_state():
 
 
 def save_state(state):
+    state_dir = os.path.dirname(STATE_PATH)
+    if state_dir:
+        os.makedirs(state_dir, exist_ok=True)
     temp_path = f"{STATE_PATH}.tmp"
     with open(temp_path, "w", encoding="utf-8") as handle:
         json.dump(state, handle)
@@ -115,14 +118,19 @@ def push_to_memory(file_path, content, mtime, content_limit, memory_id=None):
         },
     }
     try:
-        endpoint = "/update" if memory_id else "/remember"
         if memory_id:
-            payload["id"] = str(memory_id)
-        response = session.post(f"{AGENTMEMORY_URL}{endpoint}", json=payload, timeout=35)
+            update_payload = {**payload, "id": str(memory_id)}
+            response = session.post(f"{AGENTMEMORY_URL}/update", json=update_payload, timeout=35)
+            if response.status_code == 404:
+                logger.warning("Memory %s for %s not found; recreating via /remember", memory_id, filename)
+                memory_id = None
+            else:
+                response.raise_for_status()
+                logger.info("Updated document %s in memory", filename)
+                return str(memory_id)
+
+        response = session.post(f"{AGENTMEMORY_URL}/remember", json=payload, timeout=35)
         response.raise_for_status()
-        if memory_id:
-            logger.info("Updated document %s in memory", filename)
-            return str(memory_id)
         new_id = response.json()["memory"]["id"]
         logger.info("Stored document %s in memory", filename)
         return str(new_id)
@@ -196,6 +204,7 @@ def scan_directory(settings):
                     )
                     if not content or not content.strip():
                         state[file_path] = {"mtime": mtime, "id": state_id(previous)}
+                        save_state(state)
                         continue
                     memory_id = push_to_memory(
                         file_path,
@@ -207,8 +216,7 @@ def scan_directory(settings):
                     if memory_id:
                         state[file_path] = {"mtime": mtime, "id": memory_id}
                         updated_count += 1
-                        if updated_count % 50 == 0:
-                            save_state(state)
+                        save_state(state)
                     else:
                         save_state(state)
                         logger.warning(
@@ -234,6 +242,7 @@ def scan_directory(settings):
         if delete_from_memory(missing_file, state_id(state[missing_file])):
             del state[missing_file]
             deleted_count += 1
+            save_state(state)
     save_state(state)
     logger.info("Scan complete. %s documents updated. %s deleted.", updated_count, deleted_count)
     save_status(
