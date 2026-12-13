@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Deliver coalesced Postgres changes to the local personal bridge."""
+
+import argparse
+import fcntl
+import json
+from functools import cache
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+CATEGORIES = ("agent", "emails", "documents", "obsidian", "code")
+ROOT = Path(__file__).resolve().parent
+
+
+def sql(statement):
+    return subprocess.run(
+        [
+            "docker",
+            "exec",
+            "-i",
+            "memory-db",
+            "sh",
+            "-ec",
+            'exec psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+        ],
+        input=statement,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.splitlines()
+
+
+def call(tool, action, **args):
+    command = [sys.executable, str(ROOT / "hub-agent.py"), tool, action]
+    return json.loads(
+        subprocess.run(
+            command,
+            input=json.dumps(args),
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=90,
+        ).stdout
+    )
+
+
+def names(value):
+    if not value:
+        return []
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        parsed = None
+    return [
+        x.strip()[:120]
+        for x in (parsed if isinstance(parsed, list) else [value])
+        if isinstance(x, str) and x.strip()
+    ][:12]
+
+
+@cache
+def columns(cat):
+    known = {
+        "created_at",
+        "lifecycle_status",
+        "title",
+        "subject",
+        "sender",
+        "project",
+        "enrichment_people",
+        "enrichment_project",
+    }
+    found = set(
+        sql(
+            f"SELECT attname FROM pg_attribute WHERE attrelid='memory_{cat}'::regclass AND NOT attisdropped"
+        )
+    )
+    return ", ".join(
+        "t." + key if key in found else "NULL AS " + key for key in sorted(known)
+    )
+
+
+def deliver(event):
+    cat, mid = event["category"], int(event["source_id"])
+    if cat not in CATEGORIES:
+        raise ValueError
+    ref = dict(category=cat, id=str(mid))
+    # Select only small metadata fields. Never serialize the vector column.
+    rows = sql(f"""SELECT json_build_object('body',left(document,6000),'meta',
+        (SELECT row_to_json(m) FROM (SELECT {columns(cat)}) m))
+        FROM memory_{cat} t WHERE id={mid};""")
+    row = json.loads(rows[0]) if rows else None
+    if not row or row["meta"]["lifecycle_status"] not in (None, "active"):
+        for tool in ("radar", "atlas"):
+            call(tool, "forget", **ref)
+        return
+    meta = row["meta"]
+    body = row["body"] or ""
+    title = meta.get("subject") or meta.get("title") or body.strip().partition("\n")[0]
+    item = dict(
+        **ref,
+        title=(title.strip() or f"{cat} {mid}")[:160],
+        text=body,
+        url=f"/memories/{cat}/{mid}",
+    )
+    source = dict(
+        {**item, "text": body[:420]},
+        people=names(meta.get("enrichment_people") or meta.get("sender")),
+        projects=names(meta.get("project") or meta.get("enrichment_project")),
+    )
+    if meta["created_at"]:
+        source["occurred_at"] = meta["created_at"]
+    call("atlas", "ingest", **source)
+    if not event.get("historical"):
+        call("radar", "scan", items=[item])
+
+
+def process(limit):
+    failed = 0
+    rows = sql(f"""SELECT row_to_json(p) FROM hub_pending p
+        WHERE due<=now() ORDER BY due,revision LIMIT {limit}""")
+    for line in rows:
+        event = json.loads(line)
+        revision = int(event["revision"])
+        try:
+            deliver(event)
+        except (ValueError, KeyError, subprocess.SubprocessError, OSError):
+            failed += 1
+            sql(f"""UPDATE hub_pending SET attempts=attempts+1,
+                due=now()+interval '1 minute' * (1 << least(attempts,10))
+                WHERE revision={revision}""")
+        else:
+            sql(f"DELETE FROM hub_pending WHERE revision={revision}")
+    return {"processed": len(rows), "failed": failed}
+
+
+def research():
+    count = 0
+    for monitor in call("radar", "research")["due"][:10]:
+        response = call("knowledge", "search", query=monitor["query"], limit=10)
+        if response.get("partial"):
+            continue
+        items = [
+            dict(
+                category=r["category"],
+                id=str(r["id"]),
+                title=r["summary"][:120],
+                text=r["summary"],
+                url=f"/memories/{r['category']}/{r['id']}",
+            )
+            for r in response["results"]
+        ]
+        call("radar", "scan", items=items, subscription_id=monitor["id"])
+        count += 1
+    return count
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--install", action="store_true")
+    cli.add_argument(
+        "--seed", type=int, default=0, help="Queue latest N per source for history only"
+    )
+    cli.add_argument("--limit", type=int, default=100)
+    args = cli.parse_args()
+    if not 0 <= args.limit <= 10000 or args.seed < 0:
+        cli.error("Invalid count")
+    home = Path(os.getenv("HUB_HOME", "~/.local/share/personal-hub")).expanduser()
+    with (home / ".pump.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if args.install:
+            sql((ROOT / "outbox.sql").read_text())
+        if args.seed:
+            for cat in CATEGORIES:
+                sql(f"""INSERT INTO hub_pending(category,source_id,historical)
+                    SELECT '{cat}',id,true FROM memory_{cat} ORDER BY id DESC LIMIT {args.seed}
+                    ON CONFLICT DO NOTHING""")
+        if args.limit:
+            os.environ["HUB_AGENT_TOKEN"] = (
+                (home / "clients/operator").read_text().strip()
+            )
+            os.environ["HUB_AGENT_URL"] = "http://127.0.0.1:3122"
+            result = process(args.limit)
+            result["monitors"] = research()
+            print(json.dumps(result))
+            if result["failed"]:
+                sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
