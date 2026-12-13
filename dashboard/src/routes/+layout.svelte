@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { page } from '$app/state';
+	import { base } from '$app/paths';
 	import { getBackupErrorSuggestion } from '$lib/backup-ui';
 	import { fade } from 'svelte/transition';
 	import '../app.css';
@@ -64,11 +65,7 @@
 <div class="mx-auto min-h-dvh max-w-screen-2xl lg:grid lg:grid-cols-[15rem_minmax(0,1fr)]">
 	<header class="flex items-center justify-between gap-3 px-5 py-4 lg:sticky lg:top-0 lg:h-dvh lg:flex-col lg:items-stretch lg:justify-start lg:gap-10 lg:border-r lg:border-surface-800 lg:p-6 lg:pt-10">
 		<a href="/" class="flex items-center gap-3 text-lg font-semibold tracking-tight lg:px-2">
-			<svg class="size-8 text-primary-300" viewBox="0 0 34 34" fill="none" aria-hidden="true">
-				{#each [0,60,120] as angle}
-					<ellipse cx="17" cy="17" rx="7" ry="16" stroke="currentColor" stroke-width="2" transform={'rotate('+angle+' 17 17)'} />
-				{/each}
-			</svg>
+			<img src="{base}/favicon.svg" alt="" class="size-8" width="32" height="32" />
 			Memory Hub
 		</a>
 		<nav aria-label="Primary" class="fixed inset-x-0 bottom-0 z-40 flex justify-around border-t border-surface-800 bg-surface-950 px-1 pt-1 pb-[max(env(safe-area-inset-bottom),0.25rem)] lg:static lg:flex-col lg:gap-2 lg:border-0 lg:p-0">
