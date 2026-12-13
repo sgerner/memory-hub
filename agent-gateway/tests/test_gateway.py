@@ -133,6 +133,42 @@ def test_rest_lifecycle_and_auth(monkeypatch):
         assert fetched["category"] == "agent"
         assert fetched["document"] == "recent details"
 
+        assert (
+            client.post(
+                "/v1/memories/agent/archived-1/restore",
+                json={"reason": "needed again"},
+            ).status_code
+            == 401
+        )
+
+        restored = client.post(
+            "/v1/memories/agent/archived-1/restore",
+            headers=headers,
+            json={"reason": "needed again", "source_agent": "dashboard"},
+        )
+        assert restored.status_code == 200
+        restored_body = restored.json()
+        assert restored_body["category"] == "agent"
+        assert restored_body["id"] == "archived-1"
+        assert restored_body["status"] == "active"
+
+        update_path, update_payload = module.service.backend.calls[-1]
+        assert update_path == "/update"
+        assert update_payload["category"] == "agent"
+        assert update_payload["id"] == "archived-1"
+        assert update_payload["metadata"]["lifecycle_status"] == "active"
+        assert update_payload["metadata"]["restore_reason"] == "needed again"
+        assert update_payload["metadata"]["modified_by"] == "dashboard"
+        assert update_payload["metadata"]["restored_at"]
+
+        for protected_key in ("archive_reason", "restore_reason", "restored_at", "modified_at"):
+            rejected = client.patch(
+                "/v1/memories/agent/recent-1",
+                headers=headers,
+                json={"metadata": {protected_key: "tampered"}},
+            )
+            assert rejected.status_code == 422
+
 
 def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
     module = app(monkeypatch)
@@ -172,6 +208,7 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
         assert "memory_forget" in tools.text
+        assert "memory_restore" in tools.text
 
 
 def test_overview_fetches_categories_concurrently_with_bounded_semaphore(monkeypatch):

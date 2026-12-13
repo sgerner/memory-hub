@@ -63,9 +63,13 @@ MANAGED_METADATA = {
     "created_by",
     "modified_by",
     "supersedes_id",
+    "archive_reason",
     "forget_reason",
+    "restore_reason",
     "archived_at",
     "forgotten_at",
+    "restored_at",
+    "modified_at",
 }
 
 INTERNAL_METADATA_KEYS = {
@@ -620,6 +624,16 @@ class MemoryService:
             request,
         )
 
+    async def restore(self, category: str, memory_id: str, request: LifecycleReason) -> dict[str, Any]:
+        return await self._set_lifecycle(
+            category,
+            memory_id,
+            "active",
+            "restored_at",
+            "restore_reason",
+            request,
+        )
+
     async def _set_lifecycle(
         self,
         category: str,
@@ -816,6 +830,17 @@ async def memory_forget(
     )
 
 
+@mcp.tool()
+async def memory_restore(
+    category: str, memory_id: str, reason: str, source_agent: str = "unknown"
+) -> dict[str, Any]:
+    """Restore an archived or forgotten memory back to active recall while retaining its audit history."""
+    require_category(category)
+    return await service.restore(
+        category, memory_id, LifecycleReason(reason=reason, source_agent=source_agent)
+    )
+
+
 class MCPBearerMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: Any) -> Any:
         if not valid_token(bearer_value(request.headers.get("Authorization")), GATEWAY_TOKEN):
@@ -923,6 +948,16 @@ async def forget_memory(
 ) -> dict[str, Any]:
     require_category(category)
     return await service.forget(category, memory_id, request)
+
+
+@app.post(
+    "/v1/memories/{category}/{memory_id}/restore", dependencies=[Depends(require_gateway_token)]
+)
+async def restore_memory(
+    category: str, memory_id: str, request: LifecycleReason
+) -> dict[str, Any]:
+    require_category(category)
+    return await service.restore(category, memory_id, request)
 
 
 @app.post("/v1/memories/supersede", dependencies=[Depends(require_gateway_token)])

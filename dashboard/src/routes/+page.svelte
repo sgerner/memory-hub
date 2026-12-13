@@ -2,7 +2,7 @@
 	import { enhance } from '$app/forms';
 	import { goto } from '$app/navigation';
 	import { fade, fly } from 'svelte/transition';
-	import { formatMemoryDate, formatProvenance } from '$lib/provenance';
+	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
 
 	let { data, form } = $props();
 
@@ -22,6 +22,40 @@
 		String(memory.metadata?.lifecycle_status ?? 'active');
 
 	const dateLabel = (memory: { metadata?: Record<string, unknown> }) => formatMemoryDate(memory);
+
+	const formatAuditDate = (value: unknown) => {
+		const date = parseMemoryDate(value);
+		return date
+			? date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
+			: null;
+	};
+
+	const formatAudit = (label: string, timestamp: unknown, reason: unknown) => {
+		const date = formatAuditDate(timestamp);
+		const text = typeof reason === 'string' ? reason.trim() : '';
+		if (!date && !text) return null;
+		const head = date ? `${label} ${date}` : label;
+		return text ? `${head} · ${text}` : head;
+	};
+
+	const auditSummary = (memory: { metadata?: Record<string, unknown> }) => {
+		const meta = memory.metadata ?? {};
+		const status = lifecycle(memory);
+		if (status === 'archived') {
+			return formatAudit('Archived', meta.archived_at, meta.archive_reason);
+		}
+		if (status === 'forgotten') {
+			return formatAudit('Forgotten', meta.forgotten_at, meta.forget_reason);
+		}
+		if (status === 'active') {
+			return formatAudit('Restored', meta.restored_at, meta.restore_reason);
+		}
+		return (
+			formatAudit('Archived', meta.archived_at, meta.archive_reason) ??
+			formatAudit('Forgotten', meta.forgotten_at, meta.forget_reason) ??
+			formatAudit('Restored', meta.restored_at, meta.restore_reason)
+		);
+	};
 
 	const actionBusy = (...actions: string[]) => actions.includes(pendingAction ?? '');
 
@@ -332,11 +366,16 @@
 									<p class="memory-provenance" title={provenance}>{provenance}</p>
 								{/if}
 								<p class="memory-body text-surface-200">{memory.document}</p>
+								{#if auditSummary(memory)}
+									<p class="font-mono text-[0.65rem] text-surface-500 mt-1.5">
+										{auditSummary(memory)}
+									</p>
+								{/if}
 							</div>
 
-							<!-- Right: actions (only for active) -->
-							{#if lifecycle(memory) === 'active'}
-								<div class="flex items-center gap-2 shrink-0 sm:pl-4">
+							<!-- Right: actions -->
+							<div class="flex items-center gap-2 shrink-0 sm:pl-4">
+								{#if lifecycle(memory) === 'active'}
 									<form method="POST" action="?/archive" use:enhance={makeEnhancer(`archive-${memory.id}`)}>
 										<input type="hidden" name="category" value={memory.category} />
 										<input type="hidden" name="id" value={memory.id} />
@@ -351,8 +390,16 @@
 											{actionBusy(`forget-${memory.id}`) ? '…' : 'forget'}
 										</button>
 									</form>
-								</div>
-							{/if}
+								{:else}
+									<form method="POST" action="?/restore" use:enhance={makeEnhancer(`restore-${memory.id}`)}>
+										<input type="hidden" name="category" value={memory.category} />
+										<input type="hidden" name="id" value={memory.id} />
+										<button class="ghost-btn restore" type="submit" disabled={actionBusy(`restore-${memory.id}`)}>
+											{actionBusy(`restore-${memory.id}`) ? '…' : 'restore'}
+										</button>
+									</form>
+								{/if}
+							</div>
 						</div>
 					</div>
 				{/each}

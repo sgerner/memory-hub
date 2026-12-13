@@ -30,6 +30,7 @@ function usage() {
   memorex supersede <category> <id> <content> [--new-category agent] [--kind fact] [--reason <text>] [--agent <name>]
   memorex archive <category> <id> --reason <text> [--agent <name>]
   memorex forget <category> <id> --reason <text> [--agent <name>]
+  memorex restore <category> <id> --reason <text> [--agent <name>]
 
 Configuration:
   MEMOREX_URL       Gateway base URL, for example https://your-memory-domain.example
@@ -432,6 +433,7 @@ async function main() {
       break;
     case "archive":
     case "forget":
+    case "restore":
       if (!positional[0] || !positional[1] || !options.reason) {
         throw new Error(`${command} requires category, id, and --reason`);
       }
