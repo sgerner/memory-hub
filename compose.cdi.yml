@@ -1,0 +1,6 @@
+# Optional overlay for hosts with an NVIDIA CDI specification.
+services:
+  ollama:
+    deploy: !reset {}
+    devices:
+      - "nvidia.com/gpu=all"

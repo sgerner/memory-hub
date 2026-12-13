@@ -1,3 +1,4 @@
+import json
 import asyncio
 import os
 import time
@@ -10,7 +11,14 @@ logger = logging.getLogger(__name__)
 AGENTMEMORY_URL = os.getenv("AGENTMEMORY_URL", "http://agentmemory:3111")
 AGENTMEMORY_TOKEN = os.getenv("AGENTMEMORY_TOKEN", "memorex")
 
+SECRETS_PATH = os.getenv("SECRETS_PATH", "/app/shared-settings/secrets.json")
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
+if not NVIDIA_API_KEY:
+    try:
+        with open(SECRETS_PATH, "r", encoding="utf-8") as secrets_file:
+            NVIDIA_API_KEY = str(json.load(secrets_file).get("nvidia_api_key") or "").strip()
+    except (OSError, json.JSONDecodeError):
+        pass
 NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
 NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3-super-120b-a12b").strip()
 
