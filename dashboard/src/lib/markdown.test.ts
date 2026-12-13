@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { parseMarkdown, safeHref } from './markdown.ts';
 
@@ -105,4 +106,99 @@ test('bare and angle autolinks linkify, snake_case stays intact', () => {
 test('empty and whitespace-only documents produce no blocks', () => {
 	assert.deepEqual(parseMarkdown(''), []);
 	assert.deepEqual(parseMarkdown('\n\n  \n'), []);
+});
+
+test('nested emphasis, strikethrough, precedence, and whitespace guards', () => {
+	const [block] = parseMarkdown(
+		'***triple*** ___under___ **bold with *italic* and `code`** ~~gone with __bold__~~ **   ** ~~  ~~'
+	);
+	if (block.type !== 'paragraph') throw new Error('expected paragraph');
+
+	const triple = block.segments.find((s) => s.text === 'triple');
+	assert.ok(triple?.bold && triple?.italic && !triple?.strike);
+
+	const under = block.segments.find((s) => s.text === 'under');
+	assert.ok(under?.bold && under?.italic);
+
+	const nestedItalic = block.segments.find((s) => s.text === 'italic');
+	assert.ok(nestedItalic?.bold && nestedItalic?.italic);
+
+	const nestedCode = block.segments.find((s) => s.text === 'code');
+	assert.ok(nestedCode?.bold && nestedCode?.code);
+
+	const strikeBold = block.segments.find((s) => s.text === 'bold');
+	assert.ok(strikeBold?.strike && strikeBold?.bold);
+
+	// Whitespace-only bold and strikethrough spans remain literal text
+	assert.match(textOf(block.segments), /\*\*   \*\* ~~  ~~$/);
+});
+
+test('links and images support balanced and escaped parentheses plus nested formatting', () => {
+	const [block] = parseMarkdown(
+		'[wiki **doc**](https://en.wikipedia.org/wiki/Foo_(bar)) ![img](https://example.com/a\\)b.png) [open](unclosed [ok](https://example.com/ok)'
+	);
+	if (block.type !== 'paragraph') throw new Error('expected paragraph');
+
+	const wikiDoc = block.segments.find((s) => s.text === 'doc');
+	assert.equal(wikiDoc?.bold, true);
+	assert.equal(wikiDoc?.href, 'https://en.wikipedia.org/wiki/Foo_(bar)');
+
+	const img = block.segments.find((s) => s.text === 'img');
+	assert.equal(img?.href, 'https://example.com/a\\)b.png');
+
+	const ok = block.segments.find((s) => s.text === 'ok');
+	assert.equal(ok?.href, 'https://example.com/ok');
+	assert.match(textOf(block.segments), /\[open\]\(unclosed /);
+});
+
+test('multi-backtick code spans, autolinks, bare URL punctuation, and underscore guards', () => {
+	const [block] = parseMarkdown(
+		'``a `b` c`` (https://example.com/a(b)) [https://example.com/c]. <HTTP://EXAMPLE.ORG/D> _em_. foo_bar_baz ``unclosed`'
+	);
+	if (block.type !== 'paragraph') throw new Error('expected paragraph');
+
+	const codeSpan = block.segments.find((s) => s.code && s.text === 'a `b` c');
+	assert.ok(codeSpan);
+
+	const hrefs = block.segments.map((s) => s.href).filter(Boolean);
+	assert.deepEqual(hrefs, [
+		'https://example.com/a(b)',
+		'https://example.com/c',
+		'HTTP://EXAMPLE.ORG/D'
+	]);
+
+	const em = block.segments.find((s) => s.text === 'em');
+	assert.equal(em?.italic, true);
+
+	assert.match(textOf(block.segments), /foo_bar_baz/);
+	assert.ok(!block.segments.some((s) => s.italic && s.text === 'bar'));
+
+	// ``unclosed` falls back to literal ` plus single-backtick code span `unclosed`
+	const fallbackCode = block.segments.find((s) => s.code && s.text === 'unclosed');
+	assert.ok(fallbackCode);
+});
+
+test('unclosed links and emphasis markers scale linearly', () => {
+	const paragraphs = [
+		'[a]('.repeat(10000),
+		`x ${'** '.repeat(3000)}unclosed`,
+		`x ${'~~ '.repeat(3000)}unclosed`,
+		`x ${'* '.repeat(3000)}unclosed`
+	];
+	const doc = paragraphs.join('\n\n');
+	const start = performance.now();
+	const blocks = parseMarkdown(doc);
+	const elapsedMs = performance.now() - start;
+
+	assert.equal(blocks.length, paragraphs.length);
+	for (let idx = 0; idx < paragraphs.length; idx += 1) {
+		const block = blocks[idx];
+		assert.equal(block.type, 'paragraph');
+		if (block.type !== 'paragraph') return;
+		assert.equal(textOf(block.segments), paragraphs[idx]);
+	}
+	assert.ok(
+		elapsedMs < 250,
+		`expected linear-time parse (<250ms), took ${elapsedMs.toFixed(2)}ms`
+	);
 });
