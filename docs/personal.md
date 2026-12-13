@@ -47,7 +47,7 @@ For stdio MCP launch python3 with arguments /absolute/path/scripts/hub-agent.py 
 | Tool | Individual grants (prefix each action with tool name and a dot) | Arguments |
 |---|---|---|
 | knowledge | search, read, open, thread | query and optional category/limit for search. category and id for read/open. id for email thread. Page reads with offset and limit. |
-| work | list, get, create, update, history | kind, title, owner, status, next_step, due_date, evidence_pointers. Use id for get/history/update. Writes require idempotency_key. Updates also require expected_version. List by status, overdue, owner, search or kind. |
+| work | brief, list, get, create, update, history | kind, title, owner, status, next_step, due_date, evidence_pointers. Use id for get/history/update. Writes require idempotency_key. Updates also require expected_version. List by status, overdue, owner, search or kind. |
 | files | list, read, create, replace, append | Flat .txt, .md and .json names. Use name, content for writes and expectedSha256 from read for replace/append. Page with offset and limit. |
 | operations | ready, queue, usage, feedback | No args except feedback rating helpful, irrelevant, stale or missed. Queue may include global information. |
 | mail | accounts, list, history, preview, draft, archive, move, flag, undo | Gateway mail JSON using snake_case keys. Each write needs request_id and account. Draft requires to, subject, body and optional reply_to_id. |
@@ -73,3 +73,25 @@ python3 scripts/hub-grant.py revoke test-reader
 ```
 
 Each issue creates a private token file in clients/ACTOR. Deliver it to one trusted client, then remove the staging file if no longer needed. Profiles are reader (search, read and links for selected categories, threads for emails), collaborator (shared work and text files), monitor (operations including global queue), and assistant (all three). No profile grants mailbox mutations. Issue a separate identity per runtime. Expiry is optional. To rotate without downtime, issue a second name, verify the new connection, and revoke the first.
+
+## Runtime recipes
+
+[Reusable skill](../plugins/personal-hub/SKILL.md) covers briefings, source citations, handoffs and controlled writes. Never share one credential between runtimes.
+
+Hermes on the client network can use this config.yaml fragment with MCP_PERSONAL_API_KEY in its private environment.
+
+```yaml
+mcp_servers:
+  personal:
+    url: http://personal-hub:3122/mcp
+    headers:
+      Authorization: "Bearer ${MCP_PERSONAL_API_KEY}"
+```
+
+For [OpenClaw](https://docs.openclaw.ai/tools/mcp) on the service host (or with the loopback tunnel), merge this into the gateway configuration. Set HUB_AGENT_TOKEN for the stdio subprocess using your client secret manager. Adjust the script path. Check the tool profile permits discovery and calls.
+
+```json
+{"mcp":{"servers":{"personal":{"command":"python3","args":["/absolute/path/scripts/hub-agent.py","mcp"]}}}}
+```
+
+Check the runtime can call work brief with an empty args object. It returns unresolved work with overdue and due-today items first, then blockers, then upcoming dates. Use operations usage to inspect call status and output sizes. Neither requires scheduling an LLM or copying source records.
