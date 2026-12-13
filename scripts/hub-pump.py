@@ -8,6 +8,8 @@ from functools import cache
 import os
 import re
 import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone, timedelta
 import subprocess
 import sys
 from pathlib import Path
@@ -68,6 +70,7 @@ def names(value):
 def columns(cat):
     known = {
         "created_at",
+        "date",
         "lifecycle_status",
         "title",
         "subject",
@@ -102,8 +105,60 @@ def deliver(event):
         return
     source, item = normalize(row, ref)
     call("atlas", "ingest", **source)
+    if cat == "emails":
+        received = mail_date(row["meta"].get("date"))
+        if not received or received < datetime.now(timezone.utc) - timedelta(days=14):
+            return
     if not event.get("historical"):
         call("radar", "scan", items=[item])
+
+
+def mail_date(value):
+    try:
+        dt = datetime.fromisoformat(value)
+        return (
+            dt.replace(tzinfo=timezone.utc)
+            if not dt.tzinfo
+            else dt.astimezone(timezone.utc)
+        )
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def repair_dates(home):
+    """Update only timestamps for existing registry entries without reingestion."""
+    state = home / "state"
+    dates = sql(
+        "SELECT json_build_array(id,date) FROM memory_emails WHERE date IS NOT NULL"
+    )
+    with closing(sqlite3.connect(state / "atlas.sqlite", timeout=15)) as db:
+        for start in range(0, len(dates), 1000):
+            changes = []
+            for line in dates[start : start + 1000]:
+                mid, raw = json.loads(line)
+                dt = mail_date(raw)
+                if dt:
+                    changes.append((dt.isoformat(), str(mid), dt.isoformat()))
+            with db:
+                db.executemany(
+                    "UPDATE sources SET occurred_at=? WHERE category='emails' AND id=? AND occurred_at<>?",
+                    changes,
+                )
+        print("Corrected email dates", db.total_changes)
+        if (state / "radar.sqlite").is_file():
+            db.execute("ATTACH DATABASE ? AS radar", (str(state / "radar.sqlite"),))
+            with db:
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
+                db.execute(
+                    """DELETE FROM radar.radar_evidence WHERE category='emails'
+                  AND subscription_id IS NULL AND item_id IN
+                    (SELECT id FROM radar.radar_items WHERE status='needs_review')
+                  AND EXISTS (SELECT 1 FROM sources WHERE category='emails'
+                    AND id=radar_evidence.source_id AND occurred_at<?)""",
+                    (cutoff,),
+                )
+                db.execute("""DELETE FROM radar.radar_items WHERE status='needs_review'
+                  AND NOT EXISTS(SELECT 1 FROM radar.radar_evidence WHERE item_id=radar_items.id)""")
 
 
 def clean(value):
@@ -128,6 +183,8 @@ def normalize(row, ref):
     )
     if meta["created_at"]:
         source["occurred_at"] = meta["created_at"]
+    if cat == "emails" and (dt := mail_date(meta.get("date"))):
+        source["occurred_at"] = dt.isoformat()
     return source, item
 
 
@@ -229,6 +286,7 @@ def main():
     )
     cli.add_argument("--limit", type=int, default=100)
     cli.add_argument("--history-batches", type=int, default=0)
+    cli.add_argument("--repair-dates", action="store_true")
     args = cli.parse_args()
     if not 0 <= args.limit <= 10000 or args.seed < 0:
         cli.error("Invalid count")
@@ -238,6 +296,8 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
+        if args.repair_dates:
+            repair_dates(home)
         if args.install:
             sql((ROOT / "outbox.sql").read_text())
         if args.seed:

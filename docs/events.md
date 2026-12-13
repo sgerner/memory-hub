@@ -41,3 +41,10 @@ For ongoing service, schedule `scripts/pilot-jobs.sh events` each minute and
 Header repair ends after the final eligible page and leaves a headers.done
 marker under HUB_HOME. Review header-errors.log if a batch fails. Remove the
 marker to resume, or additionally reset the worker checkpoint for a fresh pass.
+
+Mail timelines use IMAP internal dates, treating naive worker timestamps as
+UTC. Ordinary delivery skips automatic suggestions for undated mail and mail
+over 14 days old. Explicit research monitors may still find historical sources.
+Run `python3 scripts/hub-pump.py --repair-dates --limit 0` once after upgrading
+an earlier import. This updates registry dates and drops only unreviewed,
+non-monitor evidence from older email. Reviewed work stays intact.
