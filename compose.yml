@@ -341,6 +341,12 @@ services:
       MEMORY_HUB_UPDATE_REPO_URL: ${MEMORY_HUB_UPDATE_REPO_URL:-https://github.com/sgerner/memory-hub.git}
       MEMORY_HUB_UPDATE_SERVICES: ${MEMORY_HUB_UPDATE_SERVICES:-}
       MEMORY_HUB_UPDATE_PROFILES: ${MEMORY_HUB_UPDATE_PROFILES:-local-backend local-db local-ollama}
+      BOOTSTRAP_GPU: ${BOOTSTRAP_GPU:-auto}
+      BOOTSTRAP_PROXY: ${BOOTSTRAP_PROXY:-auto}
+      BOOTSTRAP_FORCE: ${BOOTSTRAP_FORCE:-0}
+      BOOTSTRAP_MEM_MB: ${BOOTSTRAP_MEM_MB:-}
+      BOOTSTRAP_UID: ${BOOTSTRAP_UID:-}
+      BOOTSTRAP_GID: ${BOOTSTRAP_GID:-}
     command: ["/bin/sh", "/app/scripts/watch-stack-updates.sh"]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

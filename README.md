@@ -231,7 +231,9 @@ To keep a deployed checkout synchronized with GitHub, enable the updater profile
 docker compose --profile remote-update up -d memory-hub-updater
 ```
 
-The updater includes services behind `local-backend`, `local-db`, and `local-ollama` by default. Set `MEMORY_HUB_UPDATE_SERVICES` only when you intentionally want a narrower rebuild set.
+The updater includes services behind `local-backend`, `local-db`, and `local-ollama` by default, and runs `scripts/bootstrap-host.sh` on startup and after each `git pull` before rebuilding so generated `compose.override.yml` settings (PostgreSQL tuning, NVIDIA GPU reservation, external `proxy` network, and dashboard UID/GID) stay in sync while preserving any manual edits. Set `MEMORY_HUB_UPDATE_SERVICES` only when you intentionally want a narrower rebuild set.
+
+> **Upgrading an existing `memory-hub-updater` deployment**: If `memory-hub-updater` was already running from an older commit before `scripts/bootstrap-host.sh` existed, run `make init` and recreate the updater once (`docker compose --profile remote-update up -d --force-recreate memory-hub-updater`) so the running updater container picks up the new `watch-stack-updates.sh` and generates `compose.override.yml` before the next automated pull.
 
 ## Runtime data layout
 

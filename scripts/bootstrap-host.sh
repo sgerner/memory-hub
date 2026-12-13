@@ -62,6 +62,19 @@ detect_mem_mb() {
     return 0
   fi
 
+  if command -v docker >/dev/null 2>&1; then
+    docker_mem_bytes="$(docker info --format '{{.MemTotal}}' 2>/dev/null || true)"
+    case "$docker_mem_bytes" in
+      ''|*[!0-9]*) ;;
+      *)
+        if [ "$docker_mem_bytes" -gt 0 ] 2>/dev/null; then
+          printf '%s\n' "$((docker_mem_bytes / 1024 / 1024))"
+          return 0
+        fi
+        ;;
+    esac
+  fi
+
   if [ -r /proc/meminfo ]; then
     mem_kb="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo)"
     if [ -n "$mem_kb" ] && [ "$mem_kb" -gt 0 ] 2>/dev/null; then
@@ -137,11 +150,59 @@ detect_proxy_network() {
   fi
 }
 
+# 4. Detect host UID/GID (preserving non-root owner when run as root inside memory-hub-updater or via sudo).
+CURRENT_UID="$(id -u)"
+CURRENT_GID="$(id -g)"
+
+stat_uid_gid() {
+  target="$1"
+  out="$(stat -c '%u:%g' "$target" 2>/dev/null || stat -f '%u:%g' "$target" 2>/dev/null || true)"
+  case "$out" in
+    [0-9]*:[0-9]*)
+      printf '%s\n' "$out"
+      ;;
+  esac
+}
+
+detect_host_uid_gid() {
+  if [ "$CURRENT_UID" != "0" ]; then
+    printf '%s:%s\n' "$CURRENT_UID" "$CURRENT_GID"
+    return 0
+  fi
+
+  if [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ] && [ "$SUDO_UID" != "0" ]; then
+    printf '%s:%s\n' "$SUDO_UID" "$SUDO_GID"
+    return 0
+  fi
+
+  dir_owner="$(stat_uid_gid .)"
+  if [ -n "$dir_owner" ]; then
+    dir_uid="${dir_owner%%:*}"
+    if [ "$dir_uid" != "0" ]; then
+      printf '%s\n' "$dir_owner"
+      return 0
+    fi
+  fi
+
+  if command -v docker >/dev/null 2>&1; then
+    dash_user="$(docker inspect --format '{{.Config.User}}' memory-dashboard 2>/dev/null || true)"
+    case "$dash_user" in
+      [0-9]*:[0-9]*)
+        printf '%s\n' "$dash_user"
+        return 0
+        ;;
+    esac
+  fi
+
+  printf '%s:%s\n' "$CURRENT_UID" "$CURRENT_GID"
+}
+
 MEM_MB="$(detect_mem_mb)"
 ENABLE_GPU="$(detect_nvidia_gpu)"
 ENABLE_PROXY="$(detect_proxy_network)"
-HOST_UID="${BOOTSTRAP_UID:-$(id -u)}"
-HOST_GID="${BOOTSTRAP_GID:-$(id -g)}"
+DETECTED_UID_GID="$(detect_host_uid_gid)"
+HOST_UID="${BOOTSTRAP_UID:-${DETECTED_UID_GID%%:*}}"
+HOST_GID="${BOOTSTRAP_GID:-${DETECTED_UID_GID#*:}}"
 
 # Compute PostgreSQL memory settings scaled to host RAM.
 # shared_buffers: 25% of host RAM, min 128MB, max 8GB (8192MB).
@@ -271,6 +332,9 @@ BODY_CHECKSUM="$(cksum < "$BODY_TMP" | awk '{print $1 "-" $2}')"
   cat "$BODY_TMP"
 } > "$OUT_TMP"
 
+if [ "$CURRENT_UID" = "0" ] && [ "$HOST_UID" != "0" ]; then
+  chown "${HOST_UID}:${HOST_GID}" "$OUT_TMP" 2>/dev/null || true
+fi
 mv "$OUT_TMP" "$OUTPUT_FILE"
 rm -f "$BODY_TMP"
 
