@@ -61,3 +61,15 @@ Activity retains actor, action, status, elapsed time, result bytes and optional 
 A hosted agent cannot reach loopback or a Docker DNS name. Do not publish this bearer endpoint directly. For a provider supporting your own MCP server, use a private authenticated connector or an OAuth gateway mapping the verified user to a dedicated limited grant. Check the specific assistant's tool picker and verify discovery and denial before use. ChatGPT app availability alone does not establish Dot access. Start with a manually reviewed handoff when a provider cannot reach a private endpoint.
 
 See [offline handoffs for Dots and other assistants](handoff.md).
+
+## Quick provisioning
+
+Run on the service host as the state owner, using the same HUB_HOME.
+
+```sh
+python3 scripts/hub-grant.py issue test-reader --profile reader --category documents --days 7
+python3 scripts/hub-grant.py list
+python3 scripts/hub-grant.py revoke test-reader
+```
+
+Each issue creates a private token file in clients/ACTOR. Deliver it to one trusted client, then remove the staging file if no longer needed. Profiles are reader (search, read and links for selected categories, threads for emails), collaborator (shared work and text files), monitor (operations including global queue), and assistant (all three). No profile grants mailbox mutations. Issue a separate identity per runtime. Expiry is optional. To rotate without downtime, issue a second name, verify the new connection, and revoke the first.
