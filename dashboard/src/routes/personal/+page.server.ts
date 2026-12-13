@@ -3,6 +3,10 @@ import { fail } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 
 type Row = {
+    calls?:number; p95_ms?:number; errors?:number; bytes?:number; helpful?:number;
+    context_calls?:number; abstained?:number; source_count?:number;
+    actions?: {tool:string;action:string;calls:number;errors:number}[];
+    people?:string[]; projects?:string[];
 	id: string; title?: string; name?: string; text?: string; summary?: string; category?: string;
 	kind?: string; occurred_at?: string; status?: string; actor?: string; query?: string;
 	results?: {category:string; id:string; excerpt:string; title:string}[]; evidence?: {category:string; id:string; excerpt:string}[];
@@ -26,7 +30,7 @@ const views: Record<string,string[]> = {
 	Today:['work','brief'], Inbox:['radar','inbox'], Ask:[], People:['atlas','people'],
 	Projects:['atlas','projects'], Library:['atlas','sources'], Timeline:['atlas','timeline'],
 	Opportunities:['atlas','opportunities'], Research:['radar','subscriptions'],
-	Agents:['focus','metrics'], Approvals:['changes','pending'], History:['changes','history']
+	Agents:['operations','summary'], Approvals:['changes','pending'], History:['changes','history']
 };
 
 export const load:PageServerLoad = async ({url})=>{
@@ -35,7 +39,14 @@ export const load:PageServerLoad = async ({url})=>{
 	const [tool,action] = views[view];
 	const base = {view,views:Object.keys(views)};
 	try {
-		const result = tool ? await call(tool,action) : {};
+		const filters:Record<string,string>={};
+        if (view==='Timeline' || view==='Library') {
+            for(const key of ['person','project','query','category']) {
+                const value=url.searchParams.get(key);
+                if(value) filters[key]=value.slice(0,256);
+            }
+        }
+        const result = tool ? await call(tool,action,filters) : {};
 		return {...base,result:{...result,items:result.items ?? result.subscriptions},error:false};
 	} catch {
 		return {...base,result:{} as Result,error:true};

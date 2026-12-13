@@ -48,7 +48,7 @@ def configure(home, env):
         policy["dashboard"] = dict(
             sha256=digest,
             categories=policy["operator"]["categories"],
-            allow=(READ + " " + REVIEW + " work.brief knowledge.search").split(),
+            allow=(READ + " " + REVIEW + " work.brief knowledge.search operations.summary").split(),
         )
         settings = env.read_text().splitlines()
         line = "HUB_DASHBOARD_TOKEN=" + token

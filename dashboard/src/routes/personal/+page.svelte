@@ -16,13 +16,36 @@
 	{#if data.error}
 		<p role="alert">This view is unavailable. Check the personal bridge and dashboard connection.</p>
 	{:else if data.view==='Agents'}
-		<h2>Dashboard recall · past 90 days</h2>
-		<div class="metrics">
-			{#each [['Searches',data.result.calls],['Abstentions',data.result.abstained],['p95 latency (ms)',data.result.p95_ms],['Result bytes',data.result.bytes],...Object.entries(data.result.ratings || {})] as metric}
-				<article><small>{metric[0]}</small><h2>{metric[1] ?? '—'}</h2></article>
-			{/each}
-		</div>
+        <h2>Personal bridge · past 30 days</h2>
+        {#each data.result.items || [] as agent}
+            <article>
+                <h2>{agent.name}</h2>
+                <div class="metrics">
+                    {#each [['Calls',agent.calls],['Errors',agent.errors],['p95 latency (ms)',agent.p95_ms],['Result bytes',agent.bytes],['Adaptive recalls',agent.context_calls],['Abstentions',agent.abstained],['Helpful ratings',agent.helpful]] as metric}
+                        <div><small>{metric[0]}</small><h2>{metric[1] ?? '—'}</h2></div>
+                    {/each}
+                </div>
+                <details><summary>Tool activity</summary>
+                    {#each agent.actions || [] as entry}
+                        <p>{entry.tool}.{entry.action} · {entry.calls} calls · {entry.errors} errors</p>
+                    {/each}
+                </details>
+            </article>
+        {/each}
 	{:else}
+        {#if data.view==='Library'}
+            <form method="GET">
+                <input type="hidden" name="view" value="Library"/>
+                <input name="query" aria-label="Filter sources" placeholder="Filter titles and excerpts"/>
+                <select name="category" aria-label="Source type">
+                    <option value="">All sources</option>
+                    {#each ['agent','code','documents','obsidian','emails','contacts','calendar'] as category}
+                        <option value={category}>{category}</option>
+                    {/each}
+                </select>
+                <button>Filter</button>
+            </form>
+        {/if}
 		{#if data.view==='Ask'||data.view==='Research'}
 			<form method="POST">
 				<input type="hidden" name="intent" value={data.view==='Ask'?'ask':'watch'}/>
@@ -39,6 +62,12 @@
 			<article>
 				<small>{[item.category || item.kind || item.actor,item.occurred_at?.slice(0,10),item.status].filter(Boolean).join(' · ')}</small>
 				<h2>{item.name || item.title || item.query || item.summary || item.body?.name}</h2>
+                {#if item.name && (data.view==='People' || data.view==='Projects')}
+                    <a href={'/personal?view=Timeline&'+(data.view==='People'?'person':'project')+'='+encodeURIComponent(item.name)}>View timeline · {item.source_count} sources</a>
+                {/if}
+                {#if item.projects?.length || item.people?.length}
+                    <p>{[...(item.projects || []), ...(item.people || [])].join(' · ')}</p>
+                {/if}
 				{#if item.text}<p>{item.text.slice(0,360)}</p>{/if}
 				{#if href}<a href={href}>Open source ↗</a>{/if}
 				{#each item.evidence || item.results || [] as proof}
