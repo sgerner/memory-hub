@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { clipPath, clipText, formatMemoryDate, formatProvenance, provenanceTokens } from './provenance.ts';
+
+test('formats agent memory with kind, source, creator, and supersedes reference', () => {
+	const result = formatProvenance({
+		category: 'agent',
+		metadata: {
+			memory_kind: 'decision',
+			source: 'codex-hook',
+			created_by: 'codex',
+			supersedes_id: '8c20b199a044',
+			lifecycle_status: 'active'
+		}
+	});
+
+	assert.equal(result, 'decision · source: codex-hook · by: codex · supersedes: #8c20b1');
+});
+
+test('formats obsidian note and suppresses redundant obsidian source when file_path exists', () => {
+	const result = formatProvenance({
+		category: 'obsidian',
+		metadata: {
+			memory_kind: 'note',
+			source: 'obsidian',
+			file_path: 'vault/architecture/auth-notes.md'
+		}
+	});
+
+	assert.equal(result, 'note · file: vault/architecture/auth-notes.md');
+});
+
+test('formats documents memory with file_path and non-redundant source', () => {
+	const result = formatProvenance({
+		category: 'documents',
+		metadata: {
+			file_path: '/ingest/docs/2026/network-topology.pdf',
+			source: 'onedrive'
+		}
+	});
+
+	assert.equal(result, 'file: /ingest/docs/2026/network-topology.pdf · source: onedrive');
+});
+
+test('formats emails memory with sender and omits redundant email source', () => {
+	const result = formatProvenance({
+		category: 'emails',
+		metadata: {
+			sender: 'Alice Example <alice@example.com>',
+			source: 'email'
+		}
+	});
+
+	assert.equal(result, 'from: Alice Example <alice@example.com>');
+});
+
+test('formats code memory with repo and path combined', () => {
+	const result = formatProvenance({
+		category: 'code',
+		metadata: {
+			repo: 'sgerner/memory-hub',
+			path: 'dashboard/src/routes/+page.svelte',
+			source: 'code'
+		}
+	});
+
+	assert.equal(result, 'repo: sgerner/memory-hub:…/src/routes/+page.svelte');
+});
+
+test('omits empty, null, undefined, and duplicate metadata values', () => {
+	assert.equal(formatProvenance({ category: 'agent', metadata: {} }), '');
+	assert.equal(formatProvenance({ category: 'agent', metadata: null }), '');
+
+	const deduped = provenanceTokens({
+		category: 'agent',
+		metadata: {
+			memory_kind: '  ',
+			source: 'codex',
+			created_by: 'codex',
+			file_path: null,
+			sender: '',
+			supersedes_id: '   '
+		}
+	});
+
+	assert.deepEqual(deduped, ['source: codex']);
+});
+
+test('clips long file_path, sender, and inactive audit reasons', () => {
+	const longPath = '/mnt/user/documents/projects/2026/infrastructure/reverse-proxy/authentik-forward-auth-migration-guide.pdf';
+	const clipped = clipPath(longPath, 44);
+	assert.ok(clipped.length <= 44, `expected <= 44 chars, got ${clipped.length}: ${clipped}`);
+	assert.ok(clipped.endsWith('authentik-forward-auth-migration-guide.pdf') || clipped.startsWith('…'));
+
+	const longSender = 'Very Long Automated Notification Service <notifications-noreply@subdomain.example.org>';
+	const longReason = 'Superseded by a newer architecture decision after migrating all internal services behind Authentik forward auth';
+	const formatted = formatProvenance({
+		category: 'emails',
+		metadata: {
+			sender: longSender,
+			lifecycle_status: 'archived',
+			modified_by: 'dashboard',
+			archive_reason: longReason
+		}
+	});
+
+	assert.ok(formatted.includes('from: '));
+	assert.ok(formatted.includes('archived by dashboard: '));
+	assert.ok(formatted.includes('…'));
+	assert.ok(clipText(longReason, 64).length <= 64);
+});
+
+test('renders inactive audit fields for archived and forgotten memories only', () => {
+	const active = formatProvenance({
+		category: 'agent',
+		metadata: {
+			memory_kind: 'decision',
+			source: 'dashboard',
+			created_by: 'sgerner',
+			lifecycle_status: 'active',
+			modified_by: 'dashboard',
+			archive_reason: 'Should not show on active'
+		}
+	});
+	assert.equal(active, 'decision · source: dashboard · by: sgerner');
+
+	const archived = formatProvenance({
+		category: 'agent',
+		metadata: {
+			memory_kind: 'decision',
+			source: 'dashboard',
+			created_by: 'sgerner',
+			lifecycle_status: 'archived',
+			modified_by: 'dashboard',
+			archive_reason: 'Superseded by Authentik decision'
+		}
+	});
+	assert.equal(
+		archived,
+		'decision · source: dashboard · by: sgerner · archived by dashboard: Superseded by Authentik decision'
+	);
+
+	const forgotten = formatProvenance({
+		category: 'agent',
+		metadata: {
+			memory_kind: 'fact',
+			lifecycle_status: 'forgotten',
+			modified_by: 'codex',
+			forget_reason: 'Contains stale test token'
+		}
+	});
+	assert.equal(forgotten, 'fact · forgotten by codex: Contains stale test token');
+});
+
+test('formatMemoryDate handles ISO strings, epoch seconds, and unparseable values safely', () => {
+	assert.equal(
+		formatMemoryDate({ metadata: { recorded_at: '2026-12-09T18:30:00Z' } }),
+		'Dec 9, 2026'
+	);
+	assert.equal(
+		formatMemoryDate({ metadata: { updated_at: 1731542400 } }),
+		'Nov 14, 2024'
+	);
+	assert.equal(formatMemoryDate({ metadata: { recorded_at: 'not-a-date' } }), null);
+	assert.equal(formatMemoryDate({ metadata: {} }), null);
+});
