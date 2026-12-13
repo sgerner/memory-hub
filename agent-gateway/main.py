@@ -275,10 +275,20 @@ PROFILES = {
 }
 
 
+def is_enrichment_pending(meta: dict[str, Any]) -> bool:
+    value = meta.get("needs_enrichment")
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"true", "1", "yes"}
+
+
 def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[str, Any]:
     meta = row.get("metadata") or {}
-    title = meta.get("enrichment_title") or meta.get("title") or ""
-    body = meta.get("enrichment_summary") or meta.get("summary") or row.get("document") or ""
+    pending = is_enrichment_pending(meta)
+    title = (None if pending else meta.get("enrichment_title")) or meta.get("title") or ""
+    body = (None if pending else meta.get("enrichment_summary")) or meta.get("summary") or row.get("document") or ""
     text = f"{str(title)[:90]}: {body}" if title and title != body else str(body)
     summary = " ".join(text.split())
     hit: dict[str, Any] = {
@@ -636,6 +646,7 @@ class MemoryService:
             "metadata": metadata,
         }
         if patch.content is not None:
+            metadata["needs_enrichment"] = True
             payload["content"] = patch.content
         if patch.related_to:
             payload["related_to"] = patch.related_to

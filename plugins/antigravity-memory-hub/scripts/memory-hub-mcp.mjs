@@ -233,13 +233,22 @@ function validateRecallScope(response, allowedCategories) {
   return rows;
 }
 
+function isEnrichmentPending(metadata) {
+  const value = metadata?.needs_enrichment;
+  if (typeof value === "boolean") return value;
+  if (value == null) return false;
+  const normalized = String(value).trim().toLowerCase();
+  return normalized === "true" || normalized === "1" || normalized === "yes";
+}
+
 function compactHit(row) {
   const category = row.category;
   const id = row?.id ?? row?.memory_id;
 
   const metadata = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
-  const title = String(metadata.enrichment_title || metadata.title || "").trim();
-  const body = String(row.summary ?? metadata.enrichment_summary ?? metadata.summary ?? row.document ?? row.content ?? "");
+  const pending = isEnrichmentPending(metadata);
+  const title = String((pending ? null : metadata.enrichment_title) || metadata.title || "").trim();
+  const body = String(row.summary ?? (pending ? null : metadata.enrichment_summary) ?? metadata.summary ?? row.document ?? row.content ?? "");
   const text = title && title !== body ? `${title}: ${body}` : body;
   const flattened = text.replace(/\s+/gu, " ").trim();
   const chars = [...flattened];

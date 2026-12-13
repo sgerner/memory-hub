@@ -1526,3 +1526,93 @@ def test_mail_proxy_is_opt_in_and_rejects_memory_tokens(monkeypatch):
         monkeypatch.setattr(httpx.AsyncClient, "post", post)
         result = client.post("/v1/mail/list", json={}, headers=headers)
         assert result.status_code == 403 and result.headers["cache-control"] == "private, no-store"
+
+
+def test_patch_marks_needs_enrichment_only_when_content_changes(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        resp_content = client.patch(
+            "/v1/memories/agent/42",
+            headers=headers,
+            json={"content": "Updated fact after correction", "source_agent": "tester"},
+        )
+        assert resp_content.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/update"
+        assert payload["content"] == "Updated fact after correction"
+        assert payload["metadata"]["needs_enrichment"] is True
+
+        resp_override = client.patch(
+            "/v1/memories/agent/42",
+            headers=headers,
+            json={
+                "content": "Another update",
+                "metadata": {"needs_enrichment": False},
+                "source_agent": "tester",
+            },
+        )
+        assert resp_override.status_code == 200
+        _, override_payload = module.service.backend.calls[-1]
+        assert override_payload["metadata"]["needs_enrichment"] is True
+
+        resp_meta_only = client.patch(
+            "/v1/memories/agent/42",
+            headers=headers,
+            json={"metadata": {"project": "demo"}, "source_agent": "tester"},
+        )
+        assert resp_meta_only.status_code == 200
+        _, meta_payload = module.service.backend.calls[-1]
+        assert "content" not in meta_payload
+        assert "needs_enrichment" not in meta_payload["metadata"]
+
+
+def test_compact_hit_skips_stale_enrichment_when_pending(monkeypatch):
+    module = app(monkeypatch)
+
+    for truthy in (True, "true", "TRUE", "1", "yes", " Yes "):
+        row = {
+            "category": "agent",
+            "id": "42",
+            "document": "Updated document text",
+            "metadata": {
+                "needs_enrichment": truthy,
+                "enrichment_title": "Stale Title",
+                "enrichment_summary": "Stale pre-patch summary",
+            },
+        }
+        hit = module.compact_hit(row)
+        assert hit["summary"] == "Updated document text"
+        assert "Stale" not in hit["summary"]
+
+    row_with_meta_title_summary = {
+        "category": "agent",
+        "id": "43",
+        "document": "Raw body",
+        "metadata": {
+            "needs_enrichment": "true",
+            "title": "Explicit Title",
+            "summary": "Explicit Summary",
+            "enrichment_title": "Stale Title",
+            "enrichment_summary": "Stale Summary",
+        },
+    }
+    assert module.compact_hit(row_with_meta_title_summary)["summary"] == "Explicit Title: Explicit Summary"
+
+    for falsy in (False, "False", "false", "0", "no", "", None):
+        meta = {
+            "enrichment_title": "Fresh Title",
+            "enrichment_summary": "Fresh post-enrichment summary",
+        }
+        if falsy is not None:
+            meta["needs_enrichment"] = falsy
+        row = {
+            "category": "agent",
+            "id": "44",
+            "document": "Updated document text",
+            "metadata": meta,
+        }
+        hit = module.compact_hit(row)
+        assert hit["summary"] == "Fresh Title: Fresh post-enrichment summary"
+
