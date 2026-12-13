@@ -1,0 +1,402 @@
+"""Tests for scripts/hub-agent.py against a real loopback fake bridge.
+
+Runnable from agent-gateway/ with:
+    /tmp/tmp.TRh88nHAr1/venv/bin/python -m pytest ../scripts/tests/test_hub_agent.py
+"""
+
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "hub-agent.py"
+TOKEN = "test-token-XYZ-secret"
+
+_spec = importlib.util.spec_from_file_location("hub_agent", SCRIPT)
+hub = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(hub)
+
+
+class BridgeHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):  # keep test output clean
+        pass
+
+    def _record(self, body):
+        self.server.records.append(
+            {
+                "method": self.command,
+                "path": self.path,
+                "authorization": self.headers.get("Authorization"),
+                "accept": self.headers.get("Accept"),
+                "content_type": self.headers.get("Content-Type"),
+                "body": body,
+                "json": json.loads(body) if body else None,
+            }
+        )
+
+    def _send(self, status, payload=None, content_type="application/json", raw=None, headers=None):
+        data = raw if raw is not None else json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def do_GET(self):
+        self._record(b"")
+        if self.path == "/capabilities":
+            self._send(200, {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]})
+        else:
+            self._send(404, {"detail": "not found"})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        self._record(body)
+        try:
+            payload = json.loads(body) if body else {}
+        except ValueError:
+            payload = {}
+        if self.path == "/tools/echo":
+            self._send(200, {"ok": True, "action": payload.get("action"), "args": payload.get("args")})
+        elif self.path == "/tools/fail":
+            # Deliberately echo the credential upstream: the client must scrub it.
+            auth = self.headers.get("Authorization") or ""
+            self._send(500, {"detail": f"boom for {auth}"})
+        elif self.path == "/tools/redir":
+            self._send(302, raw=b"", headers={"Location": "/tools/echo"})
+        elif self.path == "/mcp":
+            self._mcp(payload)
+        else:
+            self._send(404, {"detail": "not found"})
+
+    def _mcp(self, payload):
+        method = payload.get("method")
+        req_id = payload.get("id")
+        mode = getattr(self.server, "mcp_mode", "json")
+        if method == "notifications/initialized":
+            self._send(202, raw=b"")
+            return
+        if mode == "redirect":
+            self._send(302, raw=b"", headers={"Location": "/mcp"})
+            return
+        if mode == "error" and method == "ping":
+            auth = self.headers.get("Authorization") or ""
+            self._send(500, {"detail": f"mcp boom for {auth}"})
+            return
+        if method == "initialize":
+            result = {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake-bridge", "version": "1"},
+            }
+        elif method == "tools/list":
+            result = {"tools": [{"name": "echo"}]}
+        elif method == "ping":
+            result = {}
+        elif method == "tools/call":
+            result = {"content": [{"type": "text", "text": "hi"}]}
+        else:
+            self._send(200, {"jsonrpc": "2.0", "id": req_id,
+                             "error": {"code": -32601, "message": "method not found"}})
+            return
+        message = {"jsonrpc": "2.0", "id": req_id, "result": result}
+        if mode == "sse" and method == "ping":
+            raw = f"data: {json.dumps(message)}\n\n".encode()
+            self._send(200, raw=raw, content_type="text/event-stream")
+            return
+        self._send(200, message)
+
+
+@pytest.fixture()
+def bridge():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BridgeHandler)
+    server.records = []
+    server.mcp_mode = "json"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        yield server, base_url
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def env_for(base_url, token=TOKEN):
+    return {"HUB_AGENT_URL": base_url, "HUB_AGENT_TOKEN": token}
+
+
+def run_main(argv, base_url, stdin_text="", token=TOKEN):
+    out, err = io.StringIO(), io.StringIO()
+    code = hub.main(
+        argv, stdin=io.StringIO(stdin_text), stdout=out, stderr=err, env=env_for(base_url, token)
+    )
+    return code, out.getvalue(), err.getvalue()
+
+
+# -- URL validation ---------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:3122",
+        "http://127.0.0.1:3122/",
+        "http://localhost:3122",
+        "http://[::1]:3122",
+        "https://bridge.example.com",
+        "https://bridge.example.com:8443/prefix/",
+        "http://127.9.9.9:3122",
+    ],
+)
+def test_validate_base_url_accepts(url):
+    normalized = hub.validate_base_url(url)
+    assert normalized == url.rstrip("/")
+    assert normalized.startswith(("http://", "https://"))
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.com:3122",          # plain HTTP off loopback
+        "http://192.168.1.20:3122",         # plain HTTP to a LAN host
+        "ftp://127.0.0.1:3122",
+        "http://user:pass@127.0.0.1:3122",  # credentials in URL
+        "http://127.0.0.1:3122?token=x",    # query string
+        "http://127.0.0.1:3122#frag",
+        "127.0.0.1:3122",                   # no scheme
+        "http://",                          # no host
+        "http://127.0.0.1:notaport",
+    ],
+)
+def test_validate_base_url_rejects(url):
+    with pytest.raises(hub.HubError):
+        hub.validate_base_url(url)
+
+
+def test_default_url():
+    assert hub.validate_base_url("") == "http://127.0.0.1:3122"
+    assert hub.validate_base_url(None) == "http://127.0.0.1:3122"
+
+
+# -- CLI: capabilities / tool calls ----------------------------------------
+
+def test_cli_capabilities(bridge):
+    server, base_url = bridge
+    code, out, err = run_main(["capabilities"], base_url)
+    assert code == 0, err
+    assert json.loads(out) == {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}
+    assert TOKEN not in out and TOKEN not in err
+    (record,) = server.records
+    assert record["method"] == "GET" and record["path"] == "/capabilities"
+    assert record["authorization"] == f"Bearer {TOKEN}"
+
+
+def test_cli_tool_call_with_stdin_json(bridge):
+    server, base_url = bridge
+    code, out, err = run_main(["echo", "say",], base_url, '{"text": "hello"}')
+    assert code == 0, err
+    assert json.loads(out) == {"ok": True, "action": "say", "args": {"text": "hello"}}
+    (record,) = server.records
+    assert record["method"] == "POST" and record["path"] == "/tools/echo"
+    assert record["json"] == {"action": "say", "args": {"text": "hello"}}
+    assert record["content_type"] == "application/json"
+
+
+def test_cli_tool_call_empty_stdin_means_empty_args(bridge):
+    server, base_url = bridge
+    code, out, err = run_main(["echo", "ping"], base_url, "  \n")
+    assert code == 0, err
+    assert json.loads(out)["args"] == {}
+    assert server.records[0]["json"] == {"action": "ping", "args": {}}
+
+
+def test_cli_invalid_stdin_json_makes_no_request(bridge):
+    server, base_url = bridge
+    code, out, err = run_main(["echo", "say"], base_url, '{"secret": "SUPERSECRET",}')
+    assert code == 2
+    assert "SUPERSECRET" not in err and "SUPERSECRET" not in out
+    assert server.records == []
+
+
+def test_cli_non_object_stdin_json_rejected(bridge):
+    server, base_url = bridge
+    code, out, err = run_main(["echo", "say"], base_url, '["not", "an", "object"]')
+    assert code == 2
+    assert server.records == []
+
+
+def test_cli_upstream_error_exit1_and_no_token_leak(bridge):
+    server, base_url = bridge
+    code, out, err = run_main(["fail", "explode"], base_url)
+    assert code == 1
+    assert "500" in err
+    assert TOKEN not in err and TOKEN not in out
+
+
+def test_cli_redirect_not_followed(bridge):
+    server, base_url = bridge
+    code, out, err = run_main(["redir", "go"], base_url)
+    assert code == 1
+    assert "302" in err
+    # Exactly one request: the redirect target was never contacted.
+    assert [r["path"] for r in server.records] == ["/tools/redir"]
+    assert TOKEN not in err
+
+
+def test_cli_rejects_non_loopback_http_without_request(bridge):
+    server, base_url = bridge
+    out, err = io.StringIO(), io.StringIO()
+    code = hub.main(
+        ["capabilities"],
+        stdin=io.StringIO(""),
+        stdout=out,
+        stderr=err,
+        env={"HUB_AGENT_URL": "http://example.com:3122", "HUB_AGENT_TOKEN": TOKEN},
+    )
+    assert code == 2
+    assert TOKEN not in err.getvalue()
+    assert server.records == []
+
+
+def test_cli_no_token_sends_no_authorization(bridge):
+    server, base_url = bridge
+    code, out, err = run_main(["capabilities"], base_url, token="")
+    assert code == 0, err
+    assert server.records[0]["authorization"] is None
+
+
+def test_usage_errors():
+    out, err = io.StringIO(), io.StringIO()
+    env = {"HUB_AGENT_URL": "http://127.0.0.1:3122"}
+    assert hub.main([], stdin=io.StringIO(""), stdout=out, stderr=err, env=env) == 2
+    assert hub.main(["only-one"], stdin=io.StringIO(""), stdout=out, stderr=err, env=env) == 2
+    assert hub.main(["a", "b", "c"], stdin=io.StringIO(""), stdout=out, stderr=err, env=env) == 2
+
+
+def test_subprocess_capabilities(bridge):
+    server, base_url = bridge
+    env = {**os.environ, **env_for(base_url)}
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "capabilities"],
+        input="", capture_output=True, text=True, env=env, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["tools"][0]["name"] == "echo"
+    assert TOKEN not in proc.stdout and TOKEN not in proc.stderr
+
+
+# -- MCP stdio proxy ----------------------------------------------------------
+
+def mcp_lines(server, base_url, lines):
+    out, err = io.StringIO(), io.StringIO()
+    code = hub.main(
+        ["mcp"],
+        stdin=io.StringIO("\n".join(lines) + "\n"),
+        stdout=out,
+        stderr=err,
+        env=env_for(base_url),
+    )
+    assert code == 0, err.getvalue()
+    assert err.getvalue() == ""
+    return [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+
+
+def test_mcp_stdio_proxy_forwards_and_stays_silent_for_notifications(bridge):
+    server, base_url = bridge
+    responses = mcp_lines(
+        server,
+        base_url,
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                        "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                                   "clientInfo": {"name": "t", "version": "1"}}}),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            json.dumps({"jsonrpc": "2.0", "id": "call-3", "method": "tools/call",
+                        "params": {"name": "echo", "arguments": {}}}),
+        ],
+    )
+    # Notification produced no output; ids round-trip untouched.
+    assert [r["id"] for r in responses] == [1, 2, "call-3"]
+    assert responses[0]["result"]["serverInfo"]["name"] == "fake-bridge"
+    assert responses[1]["result"]["tools"] == [{"name": "echo"}]
+    # Every line was POSTed to /mcp with auth + JSON accept, bodies intact.
+    assert [r["path"] for r in server.records] == ["/mcp"] * 4
+    assert all(r["authorization"] == f"Bearer {TOKEN}" for r in server.records)
+    assert all("application/json" in (r["accept"] or "") for r in server.records)
+    assert server.records[1]["json"] == {"jsonrpc": "2.0", "method": "notifications/initialized"}
+
+
+def test_mcp_stdio_parse_error_then_recovers(bridge):
+    server, base_url = bridge
+    responses = mcp_lines(
+        server,
+        base_url,
+        ["this is not json", json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"})],
+    )
+    assert responses[0] == {
+        "jsonrpc": "2.0", "id": None,
+        "error": {"code": -32700, "message": "Parse error"},
+    }
+    assert responses[1]["id"] == 9 and responses[1]["result"] == {}
+    assert len(server.records) == 1  # malformed line was never forwarded
+
+
+def test_mcp_stdio_upstream_error_becomes_rpc_error(bridge):
+    server, base_url = bridge
+    server.mcp_mode = "error"
+    responses = mcp_lines(
+        server, base_url,
+        [json.dumps({"jsonrpc": "2.0", "id": 5, "method": "ping"})],
+    )
+    (response,) = responses
+    assert response["id"] == 5
+    assert response["error"]["code"] == -32603
+    assert "500" in response["error"]["message"]
+    assert TOKEN not in json.dumps(response)
+
+
+def test_mcp_stdio_redirect_not_followed(bridge):
+    server, base_url = bridge
+    server.mcp_mode = "redirect"
+    responses = mcp_lines(
+        server, base_url,
+        [json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"})],
+    )
+    assert responses[0]["id"] == 7
+    assert responses[0]["error"]["code"] == -32603
+    assert len(server.records) == 1
+
+
+def test_mcp_stdio_sse_response_is_translated_to_one_line(bridge):
+    server, base_url = bridge
+    server.mcp_mode = "sse"
+    responses = mcp_lines(
+        server, base_url,
+        [json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"})],
+    )
+    assert responses == [{"jsonrpc": "2.0", "id": 3, "result": {}}]
+
+
+def test_mcp_alias_stdio(bridge):
+    server, base_url = bridge
+    out, err = io.StringIO(), io.StringIO()
+    code = hub.main(
+        ["stdio"],
+        stdin=io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n"),
+        stdout=out, stderr=err, env=env_for(base_url),
+    )
+    assert code == 0 and json.loads(out.getvalue())["id"] == 1
