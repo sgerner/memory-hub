@@ -95,8 +95,350 @@ class DocsWorkerTests(unittest.TestCase):
                     worker.scan_directory({"content_limit": 100000, "source_paths": []})
 
             saved = json.loads(state_path.read_text(encoding="utf-8"))
-            self.assertEqual(len(saved), 3)
-            self.assertEqual(sorted(entry["id"] for entry in saved.values()), ["doc-mem-1", "doc-mem-2", "doc-mem-3"])
+            committed = {path: entry for path, entry in saved.items() if not entry.get("pending")}
+            pending = {path: entry for path, entry in saved.items() if entry.get("pending")}
+            self.assertEqual(len(committed), 3)
+            self.assertEqual(sorted(entry["id"] for entry in committed.values()), ["doc-mem-1", "doc-mem-2", "doc-mem-3"])
+            self.assertEqual(len(pending), 1)
+
+    def test_classify_http_status_and_push_errors(self):
+        for code in (400, 401, 403, 413, 422):
+            self.assertEqual(worker.classify_http_status(code), worker.PERMANENT_FAILURE)
+        for code in (404, 408, 429, 500, 502, 503, 504):
+            self.assertEqual(worker.classify_http_status(code), worker.TRANSIENT_FAILURE)
+
+        with patch.object(worker.session, "post", side_effect=TimeoutError("backend timeout")):
+            result = worker.push_to_memory("/data/ingest/a.txt", "hello", 100.0, 1000)
+        self.assertEqual(result.status, worker.TRANSIENT_FAILURE)
+
+        with patch.object(worker.session, "post", return_value=_FakeResponse(422, {"detail": "invalid content"})):
+            result = worker.push_to_memory("/data/ingest/a.txt", "hello", 100.0, 1000)
+        self.assertEqual(result.status, worker.PERMANENT_FAILURE)
+        self.assertIn("422", result.error)
+
+    def test_http_422_isolates_bad_file_ingests_valid_files_and_runs_deletions(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docs_dir = Path(tmpdir) / "ingest"
+            docs_dir.mkdir()
+            bad_doc = docs_dir / "01_bad.txt"
+            good_doc_a = docs_dir / "02_good_a.txt"
+            good_doc_b = docs_dir / "03_good_b.txt"
+            bad_doc.write_text("Rejected payload", encoding="utf-8")
+            good_doc_a.write_text("Valid document A", encoding="utf-8")
+            good_doc_b.write_text("Valid document B", encoding="utf-8")
+
+            removed_doc = str(docs_dir / "removed.txt")
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(
+                json.dumps({removed_doc: {"mtime": 100.0, "id": "mem-removed"}}),
+                encoding="utf-8",
+            )
+            status_path = Path(tmpdir) / "status" / "docs-worker.json"
+
+            deleted_ids = []
+            stored_paths = []
+            bad_path = {"value": None}
+            remember_calls = {"count": 0}
+
+            def fake_post(url, json=None, timeout=35):
+                if url.endswith("/delete"):
+                    deleted_ids.append(json["id"])
+                    return _FakeResponse(200, {"success": True})
+                if url.endswith("/remember"):
+                    remember_calls["count"] += 1
+                    file_path = json["metadata"]["file_path"]
+                    if remember_calls["count"] == 1:
+                        bad_path["value"] = file_path
+                        return _FakeResponse(422, {"detail": "validation error"})
+                    stored_paths.append(file_path)
+                    return _FakeResponse(200, {"memory": {"id": f"mem-{remember_calls['count']}"}})
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            with (
+                patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                worker.scan_directory({"content_limit": 100000, "source_paths": []})
+
+            all_paths = {str(bad_doc), str(good_doc_a), str(good_doc_b)}
+            self.assertIsNotNone(bad_path["value"])
+            self.assertEqual(set(stored_paths), all_paths - {bad_path["value"]})
+            self.assertEqual(deleted_ids, ["mem-removed"])
+
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            for path in all_paths - {bad_path["value"]}:
+                self.assertIn(path, saved)
+            self.assertNotIn(bad_path["value"], saved)
+            self.assertNotIn(removed_doc, saved)
+
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["status"], "idle")
+            self.assertEqual(status["items_processed"], 2)
+            self.assertEqual(status["items_deleted"], 1)
+            self.assertEqual(len(status["details"]["failed_files"]), 1)
+            self.assertEqual(status["details"]["failed_files"][0]["path"], bad_path["value"])
+            self.assertIn("422", status["details"]["failed_files"][0]["error"])
+
+    def test_transient_503_and_timeout_defer_writes_skip_deletions_and_write_deferred_status(self):
+        for failure_mode in ("http_503", "timeout"):
+            with self.subTest(failure_mode=failure_mode):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    docs_dir = Path(tmpdir) / "ingest"
+                    docs_dir.mkdir()
+                    doc_a = docs_dir / "a.txt"
+                    doc_b = docs_dir / "b.txt"
+                    doc_a.write_text("Doc A", encoding="utf-8")
+                    doc_b.write_text("Doc B", encoding="utf-8")
+
+                    removed_doc = str(docs_dir / "removed.txt")
+                    state_path = Path(tmpdir) / "config" / "state.json"
+                    state_path.parent.mkdir(parents=True, exist_ok=True)
+                    state_path.write_text(
+                        json.dumps({removed_doc: {"mtime": 100.0, "id": "mem-removed"}}),
+                        encoding="utf-8",
+                    )
+                    status_path = Path(tmpdir) / "status" / "docs-worker.json"
+
+                    post_calls = []
+
+                    def fake_post(url, json=None, timeout=35):
+                        post_calls.append(url)
+                        if failure_mode == "http_503":
+                            return _FakeResponse(503, {"detail": "service unavailable"})
+                        raise TimeoutError("request timed out")
+
+                    with (
+                        patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                        patch.object(worker, "STATE_PATH", str(state_path)),
+                        patch.object(worker, "STATUS_PATH", str(status_path)),
+                        patch.object(worker.session, "post", side_effect=fake_post),
+                    ):
+                        worker.scan_directory({"content_limit": 100000, "source_paths": []})
+
+                    self.assertEqual(len(post_calls), 1)
+                    self.assertTrue(post_calls[0].endswith("/remember"))
+
+                    saved = json.loads(state_path.read_text(encoding="utf-8"))
+                    self.assertIn(removed_doc, saved)
+
+                    status = json.loads(status_path.read_text(encoding="utf-8"))
+                    self.assertEqual(status["status"], "deferred")
+                    self.assertTrue(status.get("last_error"))
+
+    def test_corrupt_state_quarantines_paginates_memories_and_updates_without_remember(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docs_dir = Path(tmpdir) / "ingest"
+            docs_dir.mkdir()
+            changed_doc = docs_dir / "changed.txt"
+            unchanged_doc = docs_dir / "unchanged.txt"
+            changed_doc.write_text("Updated content", encoding="utf-8")
+            unchanged_doc.write_text("Same content", encoding="utf-8")
+            os.utime(changed_doc, (2000, 2000))
+            os.utime(unchanged_doc, (1000, 1000))
+
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text("{corrupt json", encoding="utf-8")
+            status_path = Path(tmpdir) / "status" / "docs-worker.json"
+
+            # Build 255 backend rows ordered DESC so limit=250 requires two pages via before_id.
+            backend_rows = []
+            for mem_id in range(255, 0, -1):
+                if mem_id == 250:
+                    path = str(unchanged_doc)
+                    mtime = "1000.0"
+                elif mem_id == 3:
+                    path = str(changed_doc)
+                    mtime = "1000.0"
+                else:
+                    path = str(docs_dir / f"other_{mem_id}.txt")
+                    mtime = "1000.0"
+                backend_rows.append({"id": mem_id, "document": "x", "metadata": {"file_path": path, "mtime": mtime}})
+
+            get_calls = []
+
+            def fake_get(url, params=None, timeout=35):
+                self.assertTrue(url.endswith("/memories/documents"))
+                get_calls.append(dict(params or {}))
+                limit = int(params["limit"])
+                self.assertLessEqual(limit, 250)
+                before_id = params.get("before_id")
+                rows = [r for r in backend_rows if before_id is None or r["id"] < int(before_id)]
+                return _FakeResponse(200, {"success": True, "memories": rows[:limit]})
+
+            post_calls = []
+
+            def fake_post(url, json=None, timeout=35):
+                post_calls.append((url, dict(json)))
+                if url.endswith("/update"):
+                    return _FakeResponse(200, {"success": True})
+                if url.endswith("/delete"):
+                    return _FakeResponse(200, {"success": True})
+                raise AssertionError(f"Unexpected POST URL: {url}")
+
+            with (
+                patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.session, "get", side_effect=fake_get),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                worker.scan_directory({"content_limit": 100000, "source_paths": []})
+
+            corrupt_backups = list(state_path.parent.glob("state.json.*.corrupt"))
+            self.assertEqual(len(corrupt_backups), 1)
+            self.assertEqual(corrupt_backups[0].read_text(encoding="utf-8"), "{corrupt json")
+
+            self.assertEqual(len(get_calls), 2)
+            self.assertNotIn("before_id", get_calls[0])
+            self.assertEqual(get_calls[0]["limit"], 250)
+            self.assertEqual(get_calls[1]["before_id"], 6)
+
+            update_calls = [(u, p) for u, p in post_calls if u.endswith("/update")]
+            remember_calls = [(u, p) for u, p in post_calls if u.endswith("/remember")]
+            self.assertEqual(len(remember_calls), 0)
+            self.assertEqual(len(update_calls), 1)
+            self.assertEqual(update_calls[0][1]["id"], "3")
+            self.assertEqual(update_calls[0][1]["metadata"]["file_path"], str(changed_doc))
+
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved[str(changed_doc)]["id"], "3")
+            self.assertEqual(saved[str(changed_doc)]["mtime"], 2000.0)
+            self.assertEqual(saved[str(unchanged_doc)]["id"], "250")
+
+    def test_corrupt_state_aborts_when_reconciliation_fails_and_retries_next_cycle(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docs_dir = Path(tmpdir) / "ingest"
+            docs_dir.mkdir()
+            doc_path = docs_dir / "report.txt"
+            doc_path.write_text("Updated report", encoding="utf-8")
+            os.utime(doc_path, (2000, 2000))
+
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text("not-json", encoding="utf-8")
+            status_path = Path(tmpdir) / "status" / "docs-worker.json"
+
+            get_attempts = {"count": 0}
+
+            def fake_get(url, params=None, timeout=35):
+                get_attempts["count"] += 1
+                if get_attempts["count"] == 1:
+                    return _FakeResponse(503, {"detail": "backend down"})
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "memories": [
+                            {"id": 77, "document": "old", "metadata": {"file_path": str(doc_path), "mtime": "1000.0"}}
+                        ],
+                    },
+                )
+
+            post_calls = []
+
+            def fake_post(url, json=None, timeout=35):
+                post_calls.append((url, dict(json)))
+                return _FakeResponse(200, {"success": True})
+
+            with (
+                patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.session, "get", side_effect=fake_get),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                # Cycle 1: reconciliation fails -> abort without POSTs or writing {}
+                worker.scan_directory({"content_limit": 100000, "source_paths": []})
+                self.assertEqual(post_calls, [])
+                self.assertFalse(state_path.exists())
+                status1 = json.loads(status_path.read_text(encoding="utf-8"))
+                self.assertEqual(status1["status"], "deferred")
+
+                # Cycle 2: reconciliation succeeds -> updates existing ID 77 without /remember
+                worker.scan_directory({"content_limit": 100000, "source_paths": []})
+                self.assertEqual(len(post_calls), 1)
+                self.assertTrue(post_calls[0][0].endswith("/update"))
+                self.assertEqual(post_calls[0][1]["id"], "77")
+                status2 = json.loads(status_path.read_text(encoding="utf-8"))
+                self.assertEqual(status2["status"], "idle")
+
+    def test_crash_after_remember_before_final_save_reconciles_pending_without_duplicate(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docs_dir = Path(tmpdir) / "ingest"
+            docs_dir.mkdir()
+            doc_path = docs_dir / "contract.txt"
+            doc_path.write_text("Contract body", encoding="utf-8")
+            os.utime(doc_path, (1500, 1500))
+
+            state_path = Path(tmpdir) / "config" / "state.json"
+            status_path = Path(tmpdir) / "status" / "docs-worker.json"
+
+            backend_memories = []
+            post_urls = []
+
+            def fake_post_cycle1(url, json=None, timeout=35):
+                post_urls.append(url)
+                self.assertTrue(url.endswith("/remember"))
+                backend_memories.append(
+                    {"id": 301, "document": json["content"], "metadata": dict(json["metadata"])}
+                )
+                return _FakeResponse(200, {"memory": {"id": 301}})
+
+            real_save_state = worker.save_state
+            save_calls = {"count": 0}
+
+            def crash_on_final_save(state):
+                save_calls["count"] += 1
+                if save_calls["count"] == 2:
+                    raise SystemExit("simulated crash after /remember before final save_state")
+                return real_save_state(state)
+
+            with (
+                patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.session, "post", side_effect=fake_post_cycle1),
+                patch.object(worker, "save_state", side_effect=crash_on_final_save),
+            ):
+                with self.assertRaises(SystemExit):
+                    worker.scan_directory({"content_limit": 100000, "source_paths": []})
+
+            # Pending marker was persisted before /remember and remained after crash.
+            crashed_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertTrue(crashed_state[str(doc_path)]["pending"])
+
+            def fake_get(url, params=None, timeout=35):
+                self.assertTrue(url.endswith("/memories/documents"))
+                return _FakeResponse(200, {"success": True, "memories": list(backend_memories)})
+
+            cycle2_posts = []
+
+            def fake_post_cycle2(url, json=None, timeout=35):
+                cycle2_posts.append((url, dict(json)))
+                if url.endswith("/update"):
+                    return _FakeResponse(200, {"success": True})
+                raise AssertionError(f"Expected /update without duplicate /remember, got {url}")
+
+            with (
+                patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.session, "get", side_effect=fake_get),
+                patch.object(worker.session, "post", side_effect=fake_post_cycle2),
+            ):
+                worker.scan_directory({"content_limit": 100000, "source_paths": []})
+
+            self.assertEqual(len(cycle2_posts), 1)
+            self.assertTrue(cycle2_posts[0][0].endswith("/update"))
+            self.assertEqual(cycle2_posts[0][1]["id"], "301")
+            self.assertEqual(len(backend_memories), 1)
+
+            recovered_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(recovered_state[str(doc_path)], {"mtime": 1500.0, "id": "301"})
 
     def test_update_404_falls_back_to_remember_and_persists_new_id(self):
         with tempfile.TemporaryDirectory() as tmpdir:
