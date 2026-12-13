@@ -14,7 +14,17 @@
 	--border-dim: rgba(255,255,255,0.04);
 	--scan-line:  rgba(255,255,255,0.015);
 
+	--text-muted: #9ca3af;
+	--text-subtle: #858e9b;
+	--text-accent-secondary: #b78bfa;
+
 	--font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', ui-monospace, monospace;
+}
+
+@theme inline {
+	--color-muted: var(--text-muted);
+	--color-subtle: var(--text-subtle);
+	--color-accent-secondary: var(--text-accent-secondary);
 }
 
 /* ─── Base ───────────────────────────────────────────────────────────────── */
@@ -229,9 +239,10 @@ body::after {
 	border: 1px solid;
 	border-radius: 0;
 }
-.status-pill.active   { color: var(--color-success-400); border-color: color-mix(in srgb, var(--color-success-400) 35%, transparent); }
-.status-pill.archived { color: var(--color-warning-400); border-color: color-mix(in srgb, var(--color-warning-400) 35%, transparent); }
-.status-pill.forgotten{ color: var(--color-error-400);   border-color: color-mix(in srgb, var(--color-error-400) 35%, transparent); }
+.status-pill.active   { color: var(--color-success-400);     border-color: color-mix(in srgb, var(--color-success-400) 35%, transparent); }
+.status-pill.running  { color: var(--text-accent-secondary); border-color: color-mix(in srgb, var(--text-accent-secondary) 35%, transparent); }
+.status-pill.archived { color: var(--color-warning-400);     border-color: color-mix(in srgb, var(--color-warning-400) 35%, transparent); }
+.status-pill.forgotten{ color: var(--color-error-400);       border-color: color-mix(in srgb, var(--color-error-400) 35%, transparent); }
 
 /* ─── Action buttons (minimal ghost) ────────────────────────────────────── */
 .ghost-btn {
@@ -400,6 +411,6 @@ body::after {
 .settings-meta {
 	font-family: var(--font-mono);
 	font-size: 0.72rem;
-	color: var(--color-surface-500);
+	color: var(--text-muted);
 	margin-top: 0.2rem;
 }

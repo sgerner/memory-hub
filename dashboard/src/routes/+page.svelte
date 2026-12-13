@@ -80,13 +80,13 @@
 		<div class="flex items-center gap-6 mb-8">
 			<button
 				onclick={() => { activeView = 'query'; }}
-				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all {activeView === 'query' ? 'text-primary-300 border-primary-400' : 'text-surface-600 border-transparent hover:text-surface-400'}"
+				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all {activeView === 'query' ? 'text-primary-300 border-primary-400' : 'text-subtle border-transparent hover:text-muted'}"
 			>
 				Query
 			</button>
 			<button
 				onclick={() => { activeView = 'store'; }}
-				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all {activeView === 'store' ? 'text-primary-300 border-primary-400' : 'text-surface-600 border-transparent hover:text-surface-400'}"
+				class="font-mono text-[0.65rem] font-bold tracking-[0.2em] uppercase pb-2 border-b-2 transition-all {activeView === 'store' ? 'text-primary-300 border-primary-400' : 'text-subtle border-transparent hover:text-muted'}"
 			>
 				Record
 			</button>
@@ -144,7 +144,7 @@
 			>
 				<div class="command-prompt">
 					<div class="command-input-wrap" style="border-color: color-mix(in srgb, var(--color-secondary-500) 60%, transparent)">
-						<span class="command-cursor" style="color: var(--color-secondary-400)">+</span>
+						<span class="command-cursor" style="color: var(--text-accent-secondary)">+</span>
 						<textarea
 							class="command-textarea min-h-[3.5rem] max-h-48"
 							name="content"
@@ -194,7 +194,7 @@
 				<div class="flex items-center gap-3">
 					<span class="section-label">Results</span>
 					{#if form?.recallResults}
-						<span class="font-mono text-[0.6rem] text-surface-500">
+						<span class="font-mono text-[0.6rem] text-muted">
 							{form.recallResults.length} match{form.recallResults.length === 1 ? '' : 'es'}
 						</span>
 					{/if}
@@ -212,7 +212,7 @@
 				</div>
 			{:else if form?.recallResults}
 				{#if form.recallResults.length === 0}
-					<p class="font-mono text-sm text-surface-500 py-8">No matches found.</p>
+					<p class="font-mono text-sm text-subtle py-8">No matches found.</p>
 				{:else}
 					<div>
 						{#each form.recallResults as memory (memory.id)}
@@ -221,9 +221,9 @@
 									<span class="status-pill {statusPillClass(lifecycle(memory))}">
 										{lifecycle(memory)}
 									</span>
-									<span class="font-mono text-[0.6rem] text-surface-600">{memory.category}</span>
+									<span class="font-mono text-[0.6rem] text-subtle">{memory.category}</span>
 									{#if memory.distance !== undefined}
-										<span class="font-mono text-[0.6rem] text-surface-600">
+										<span class="font-mono text-[0.6rem] text-subtle">
 											sim {(1 - memory.distance).toFixed(3)}
 										</span>
 										<div class="dist-bar" style="width: {Math.max(8, (1 - memory.distance) * 100)}%"></div>
@@ -268,8 +268,8 @@
 		{/if}
 
 		{#if data.memories.length === 0}
-			<p class="font-mono text-xs text-surface-600 py-16 text-center">
-				No records in <em class="not-italic text-surface-500">{data.category}</em>
+			<p class="font-mono text-xs text-subtle py-16 text-center">
+				No records in <em class="not-italic text-muted">{data.category}</em>
 				{#if !data.includeInactive} — try enabling inactive{/if}
 			</p>
 		{:else}
@@ -283,11 +283,11 @@
 									<span class="status-pill {statusPillClass(lifecycle(memory))}">
 										{lifecycle(memory)}
 									</span>
-									<span class="font-mono text-[0.58rem] text-surface-600 tracking-wider">
+									<span class="font-mono text-[0.58rem] text-subtle tracking-wider">
 										#{String(memory.id).slice(0, 12)}
 									</span>
 									{#if dateLabel(memory)}
-										<span class="font-mono text-[0.58rem] text-surface-600">
+										<span class="font-mono text-[0.58rem] text-subtle">
 											{dateLabel(memory)}
 										</span>
 									{/if}
