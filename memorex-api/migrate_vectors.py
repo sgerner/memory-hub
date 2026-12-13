@@ -129,6 +129,17 @@ def safe_rollback(conn):
         print(f"Rollback error: {exc}")
 
 
+_TABLE_SCHEMA_CACHE: dict[str, dict[str, bool]] = {}
+
+
+def _evict_table_schema_cache(table_name: str) -> None:
+    _TABLE_SCHEMA_CACHE.pop(table_name, None)
+
+
+def _clear_table_schema_cache() -> None:
+    _TABLE_SCHEMA_CACHE.clear()
+
+
 def table_has_column(cur, table_name: str, column_name: str) -> bool:
     cur.execute(
         "SELECT column_name FROM information_schema.columns WHERE table_name=%s AND column_name=%s",
@@ -138,12 +149,21 @@ def table_has_column(cur, table_name: str, column_name: str) -> bool:
 
 
 def enrichment_filter_sql(cur, table_name: str) -> str:
-    if table_has_column(cur, table_name, "needs_enrichment"):
-        return "AND COALESCE(LOWER(needs_enrichment), 'false') NOT IN ('true', '1', 'yes')"
+    entry = _TABLE_SCHEMA_CACHE.get(table_name)
+    if entry is not None and "has_needs_enrichment" in entry:
+        has_col = entry["has_needs_enrichment"]
+    else:
+        has_col = table_has_column(cur, table_name, "needs_enrichment")
+        _TABLE_SCHEMA_CACHE.setdefault(table_name, {})["has_needs_enrichment"] = has_col
+    if has_col:
+        return "AND (needs_enrichment IS NULL OR LOWER(needs_enrichment) NOT IN ('true', '1', 'yes'))"
     return ""
 
 
 def ensure_tracking_columns(conn, table_name: str):
+    entry = _TABLE_SCHEMA_CACHE.get(table_name)
+    if entry and entry.get("tracking_columns_ensured"):
+        return
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s", (table_name,))
@@ -153,8 +173,12 @@ def ensure_tracking_columns(conn, table_name: str):
                     cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
                     existing.add(column_name)
         conn.commit()
+        cache_entry = _TABLE_SCHEMA_CACHE.setdefault(table_name, {})
+        cache_entry["tracking_columns_ensured"] = True
+        cache_entry["has_needs_enrichment"] = "needs_enrichment" in existing
     except Exception:
-        conn.rollback()
+        _evict_table_schema_cache(table_name)
+        safe_rollback(conn)
         raise
 
 
@@ -314,12 +338,23 @@ def _update_row_retry(conn, table_name, next_status, failure_message, retry_afte
 
 
 def _table_exists(conn, table_name: str) -> bool:
+    entry = _TABLE_SCHEMA_CACHE.get(table_name)
+    if entry and entry.get("exists"):
+        return True
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
-        return bool(cur.fetchone()["to_regclass"])
+        exists = bool(cur.fetchone()["to_regclass"])
+    if exists:
+        _TABLE_SCHEMA_CACHE.setdefault(table_name, {})["exists"] = True
+    return exists
 
 
 def _get_enrichment_filter(conn, table_name: str) -> str:
+    entry = _TABLE_SCHEMA_CACHE.get(table_name)
+    if entry is not None and "has_needs_enrichment" in entry:
+        if entry["has_needs_enrichment"]:
+            return "AND (needs_enrichment IS NULL OR LOWER(needs_enrichment) NOT IN ('true', '1', 'yes'))"
+        return ""
     with conn.cursor() as cur:
         return enrichment_filter_sql(cur, table_name)
 
@@ -331,14 +366,20 @@ def _count_todo(conn, table_name: str, enrichment_filter: str) -> int:
             SELECT COUNT(*) as count
             FROM {table_name}
             WHERE (
-                (embedding IS NULL AND COALESCE(embedding_status, 'pending') <> 'processing')
-                OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry')
+                (
+                    embedding IS NULL
+                    AND (
+                        LOWER(embedding_status) IS NULL
+                        OR LOWER(embedding_status) NOT IN ('processing', 'failed')
+                    )
+                )
+                OR LOWER(embedding_status) IN ('pending', 'retry')
+                OR LOWER(embedding_status) IS NULL
                 OR (
-                    embedding_status = 'processing'
+                    LOWER(embedding_status) = 'processing'
                     AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
                 )
             )
-            AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
             {enrichment_filter}
             """
         )
@@ -354,14 +395,20 @@ def _claim_batch(conn, table_name: str, enrichment_filter: str, limit: int, star
                     SELECT id, document, embedding_source_text
                     FROM {table_name}
                     WHERE (
-                        (embedding IS NULL AND COALESCE(embedding_status, 'pending') <> 'processing')
-                        OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry')
+                        (
+                            embedding IS NULL
+                            AND (
+                                LOWER(embedding_status) IS NULL
+                                OR LOWER(embedding_status) NOT IN ('processing', 'failed')
+                            )
+                        )
+                        OR LOWER(embedding_status) IN ('pending', 'retry')
+                        OR LOWER(embedding_status) IS NULL
                         OR (
-                            embedding_status = 'processing'
+                            LOWER(embedding_status) = 'processing'
                             AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
                         )
                     )
-                      AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
                       AND CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
                       {enrichment_filter}
                     ORDER BY id DESC
@@ -397,10 +444,9 @@ def _check_remaining_work(conn, categories: List[str]):
     for category in categories:
         table_name = f"memory_{category}"
         try:
+            if not _table_exists(conn, table_name):
+                continue
             with conn.cursor() as cur:
-                cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
-                if not cur.fetchone()["to_regclass"]:
-                    continue
                 enrichment_filter = enrichment_filter_sql(cur, table_name)
                 cur.execute(
                     f"""
@@ -408,20 +454,26 @@ def _check_remaining_work(conn, categories: List[str]):
                         COUNT(*) AS total_count,
                         COUNT(*) FILTER (
                         WHERE (
-                            COALESCE(embedding_status, 'pending') <> 'processing'
+                            (LOWER(embedding_status) IS NULL OR LOWER(embedding_status) <> 'processing')
                             AND CAST(COALESCE(NULLIF(embedding_available_at, ''), '0') AS DOUBLE PRECISION) <= EXTRACT(EPOCH FROM NOW())
                         )
                            OR (
-                               embedding_status = 'processing'
+                               LOWER(embedding_status) = 'processing'
                                AND CAST(COALESCE(NULLIF(embedding_started_at, ''), '0') AS DOUBLE PRECISION) < EXTRACT(EPOCH FROM NOW()) - {PROCESSING_STALE_AFTER_SECONDS}
                            )
                     ) AS due_count
                     FROM {table_name}
                     WHERE (
-                        embedding IS NULL
-                        OR COALESCE(embedding_status, 'pending') IN ('pending', 'retry', 'processing')
+                        (
+                            embedding IS NULL
+                            AND (
+                                LOWER(embedding_status) IS NULL
+                                OR LOWER(embedding_status) != 'failed'
+                            )
+                        )
+                        OR LOWER(embedding_status) IN ('pending', 'retry', 'processing')
+                        OR LOWER(embedding_status) IS NULL
                     )
-                    AND COALESCE(LOWER(embedding_status), 'pending') != 'failed'
                     {enrichment_filter}
                     """
                 )
@@ -431,6 +483,7 @@ def _check_remaining_work(conn, categories: List[str]):
                 if counts["due_count"] > 0:
                     due_left = True
         except Exception as exc:
+            _evict_table_schema_cache(table_name)
             print(f"Error checking remaining rows in {table_name}: {exc}")
             safe_rollback(conn)
     return any_left, due_left
@@ -465,15 +518,18 @@ async def process_row(session, table_name, row, conn, db_lock):
         async with db_lock:
             await asyncio.to_thread(_update_row_retry, conn, table_name, next_status, failure_message, retry_after, now_str, *lease)
     except Exception as exc:
+        _evict_table_schema_cache(table_name)
         print(f"DB error updating row {row.get('id')} in {table_name}: {exc}")
     return False
 
 
-async def migrate_table(category):
+async def migrate_table(category, conn=None):
     table_name = f"memory_{category}"
     print(f"\n--- Processing {table_name} ---")
 
-    conn = await connect_db_with_retry()
+    owns_conn = conn is None
+    if owns_conn:
+        conn = await connect_db_with_retry()
     try:
         if not await asyncio.to_thread(_table_exists, conn, table_name):
             await save_status_async(
@@ -637,6 +693,7 @@ async def migrate_table(category):
             return success_count
 
     except Exception as exc:
+        _evict_table_schema_cache(table_name)
         await asyncio.to_thread(safe_rollback, conn)
         print(f"Error in table {table_name}: {exc}")
         await save_status_async(
@@ -650,7 +707,8 @@ async def migrate_table(category):
         )
         return 0
     finally:
-        await asyncio.to_thread(conn.close)
+        if owns_conn:
+            await asyncio.to_thread(conn.close)
 
 
 async def main():
@@ -674,11 +732,15 @@ async def main():
             }
         )
 
-        for category in categories:
-            total_processed += await migrate_table(category)
-
         conn = await connect_db_with_retry()
         try:
+            for category in categories:
+                if getattr(conn, "closed", 0):
+                    conn = await connect_db_with_retry()
+                total_processed += await migrate_table(category, conn=conn)
+
+            if getattr(conn, "closed", 0):
+                conn = await connect_db_with_retry()
             any_left, due_left = await asyncio.to_thread(_check_remaining_work, conn, categories)
         finally:
             await asyncio.to_thread(conn.close)

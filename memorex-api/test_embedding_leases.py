@@ -537,7 +537,7 @@ class EmbeddingLeaseTests(unittest.TestCase):
             sleep_durations.append(seconds)
             raise _StopLoop()
 
-        async def fake_migrate_table(category):
+        async def fake_migrate_table(category, conn=None):
             return 0
 
         async def fake_connect():

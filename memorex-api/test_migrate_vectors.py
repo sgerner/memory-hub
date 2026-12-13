@@ -151,6 +151,12 @@ class FakeHTTPSession:
 
 
 class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        mv._clear_table_schema_cache()
+
+    def tearDown(self):
+        mv._clear_table_schema_cache()
+
     def test_enrichment_filter_sql_guards_missing_column(self):
         cur_missing = FakeCursor(lambda q, p: None)
         self.assertEqual(mv.enrichment_filter_sql(cur_missing, "memory_agent"), "")
@@ -158,10 +164,12 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cur_missing.executed[0][1], ("memory_agent", "needs_enrichment"))
 
         cur_present = FakeCursor(lambda q, p: {"column_name": "needs_enrichment"})
+        filter_sql = mv.enrichment_filter_sql(cur_present, "memory_emails")
         self.assertEqual(
-            mv.enrichment_filter_sql(cur_present, "memory_emails"),
-            "AND COALESCE(LOWER(needs_enrichment), 'false') NOT IN ('true', '1', 'yes')",
+            filter_sql,
+            "AND (needs_enrichment IS NULL OR LOWER(needs_enrichment) NOT IN ('true', '1', 'yes'))",
         )
+        self.assertNotIn("COALESCE(LOWER(needs_enrichment)", filter_sql)
 
     async def test_process_row_empty_text_marks_failed_immediately(self):
         for doc in ["", "   \n\t ", None]:
@@ -325,7 +333,12 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(count_queries), 1)
         self.assertEqual(len(claim_queries), 1)
         for sql in count_queries + claim_queries:
-            self.assertIn("COALESCE(LOWER(embedding_status), 'pending') != 'failed'", sql)
+            self.assertIn("LOWER(embedding_status) NOT IN ('processing', 'failed')", sql)
+            self.assertIn("LOWER(embedding_status) IN ('pending', 'retry')", sql)
+            self.assertIn("LOWER(embedding_status) IS NULL", sql)
+            self.assertIn("LOWER(embedding_status) = 'processing'", sql)
+            self.assertNotIn("COALESCE(embedding_status", sql)
+            self.assertNotIn("COALESCE(LOWER(embedding_status)", sql)
             self.assertNotIn("needs_enrichment", sql)
 
     async def test_migrate_table_outer_except_rolls_back_before_close(self):
@@ -384,7 +397,11 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         cycle_queries = [q for q, _ in conn.executed if "AS total_count" in q]
         self.assertEqual(len(cycle_queries), 1)
         self.assertNotIn("needs_enrichment", cycle_queries[0])
-        self.assertIn("COALESCE(LOWER(embedding_status), 'pending') != 'failed'", cycle_queries[0])
+        self.assertIn("LOWER(embedding_status) != 'failed'", cycle_queries[0])
+        self.assertIn("LOWER(embedding_status) IN ('pending', 'retry', 'processing')", cycle_queries[0])
+        self.assertIn("LOWER(embedding_status) IS NULL", cycle_queries[0])
+        self.assertNotIn("COALESCE(embedding_status", cycle_queries[0])
+        self.assertNotIn("COALESCE(LOWER(embedding_status)", cycle_queries[0])
 
     async def test_main_cycle_end_rolls_back_per_table_error_and_continues(self):
         def db_handler(query, params):
@@ -420,6 +437,131 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         # Healthy table had due_count=1 so sleep was called with 5s, not 60s idle
         sleep_mock.assert_awaited_once_with(5)
         self.assertEqual(saved_statuses[-1]["status"], "running")
+
+    async def test_main_reuses_single_connection_per_cycle_and_skips_warm_catalog_checks(self):
+        cycle_conns = []
+
+        def make_conn():
+            def db_handler(query, params):
+                if "to_regclass" in query:
+                    return {"to_regclass": params[0].split(".", 1)[-1]}
+                if "information_schema.columns" in query and "column_name=%s" in query:
+                    return {"column_name": "needs_enrichment"}
+                if "information_schema.columns" in query:
+                    cols = list(mv.INTERNAL_CONTROL_COLUMNS) + ["needs_enrichment"]
+                    return [{"column_name": c} for c in cols]
+                if "SELECT COUNT(*) as count" in query:
+                    return {"count": 0}
+                if "AS total_count" in query:
+                    return {"total_count": 0, "due_count": 0}
+                return None
+
+            conn = FakeConnection(db_handler)
+            cycle_conns.append(conn)
+            return conn
+
+        async def fake_connect():
+            return make_conn()
+
+        sleep_calls = 0
+
+        class _StopLoop(Exception):
+            pass
+
+        async def fake_sleep(seconds):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls >= 2:
+                raise _StopLoop()
+
+        with (
+            patch.dict(os.environ, {"MEMORY_CATEGORIES": "agent,emails,documents,obsidian,code"}),
+            patch.object(mv, "connect_db_with_retry", side_effect=fake_connect),
+            patch.object(mv, "save_status", side_effect=lambda status: None),
+            patch.object(mv.asyncio, "sleep", side_effect=fake_sleep),
+        ):
+            with self.assertRaises(_StopLoop):
+                await mv.main()
+
+        # Exactly one connection opened and closed per cycle across all 5 tables + remaining check.
+        self.assertEqual(len(cycle_conns), 2)
+        cold_conn, warm_conn = cycle_conns
+        self.assertEqual(cold_conn.close_count, 1)
+        self.assertEqual(warm_conn.close_count, 1)
+
+        # Warm cycle runs zero catalog queries and zero non-sargable COALESCE predicates.
+        warm_info_schema = [q for q, _ in warm_conn.executed if "information_schema.columns" in q]
+        warm_regclass = [q for q, _ in warm_conn.executed if "to_regclass" in q]
+        self.assertEqual(warm_info_schema, [])
+        self.assertEqual(warm_regclass, [])
+        for q, _ in cold_conn.executed + warm_conn.executed:
+            self.assertNotIn("COALESCE(embedding_status", q)
+            self.assertNotIn("COALESCE(LOWER(embedding_status)", q)
+            self.assertNotIn("COALESCE(LOWER(needs_enrichment)", q)
+
+    async def test_missing_table_is_not_cached_and_appears_on_next_cycle(self):
+        table_created = False
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_newcat" if table_created else None}
+            if "information_schema.columns" in query:
+                return [{"column_name": c} for c in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": 0}
+            return None
+
+        conn1 = FakeConnection(db_handler)
+        conn2 = FakeConnection(db_handler)
+
+        with patch.object(mv, "save_status", side_effect=lambda status: None):
+            # First call: table missing -> not cached
+            res1 = await mv.migrate_table("newcat", conn=conn1)
+            self.assertEqual(res1, 0)
+            self.assertNotIn("memory_newcat", mv._TABLE_SCHEMA_CACHE)
+            self.assertEqual(conn1.close_count, 0)
+
+            # Second call: table now exists -> discovered and cached
+            table_created = True
+            res2 = await mv.migrate_table("newcat", conn=conn2)
+            self.assertEqual(res2, 0)
+            self.assertIn("memory_newcat", mv._TABLE_SCHEMA_CACHE)
+            self.assertTrue(any("SELECT COUNT(*) as count" in q for q, _ in conn2.executed))
+
+    async def test_schema_error_evicts_table_cache_entry(self):
+        fail_count_query = False
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query:
+                return [{"column_name": c} for c in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                if fail_count_query:
+                    raise RuntimeError('relation "memory_agent" does not exist')
+                return {"count": 0}
+            return None
+
+        with patch.object(mv, "save_status", side_effect=lambda status: None):
+            # Warm cache
+            conn1 = FakeConnection(db_handler)
+            await mv.migrate_table("agent", conn=conn1)
+            self.assertIn("memory_agent", mv._TABLE_SCHEMA_CACHE)
+
+            # Schema error evicts cache entry
+            fail_count_query = True
+            conn2 = FakeConnection(db_handler)
+            res2 = await mv.migrate_table("agent", conn=conn2)
+            self.assertEqual(res2, 0)
+            self.assertEqual(conn2.rollback_count, 1)
+            self.assertNotIn("memory_agent", mv._TABLE_SCHEMA_CACHE)
+
+            # Next cycle re-checks to_regclass and information_schema.columns
+            fail_count_query = False
+            conn3 = FakeConnection(db_handler)
+            await mv.migrate_table("agent", conn=conn3)
+            self.assertTrue(any("to_regclass" in q for q, _ in conn3.executed))
+            self.assertTrue(any("information_schema.columns" in q for q, _ in conn3.executed))
 
 if __name__ == "__main__":
     unittest.main()
