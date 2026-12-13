@@ -1,0 +1,142 @@
+<script lang="ts">
+	import { goto } from '$app/navigation';
+	import { fade, fly } from 'svelte/transition';
+	import { prefersReducedMotion } from 'svelte/motion';
+
+	let {data, form} = $props();
+	const reducedMotion = $derived(prefersReducedMotion.current);
+	const link = (category?:string,id?:string) => category && id &&
+		/^(agent|emails|documents|obsidian|code)$/.test(category) && /^[a-zA-Z0-9_-]+$/.test(id)
+		? '/memories/'+category+'/'+id : null;
+</script>
+
+<svelte:head><title>{data.view} · Personal Hub</title></svelte:head>
+
+<main id="main-content" tabindex="-1" class="mx-auto w-full max-w-5xl min-w-0">
+	<header class="border-b border-surface-800 pb-5" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
+		<small class="block text-sm font-semibold uppercase tracking-widest text-primary-300">PERSONAL HUB</small>
+		<h1 class="mt-3 text-3xl font-semibold tracking-tight text-surface-100">{data.view}</h1>
+		<nav aria-label="Personal workspace" class="mt-5 flex flex-wrap items-center gap-1">
+			{#each data.views.slice(0,3) as v}
+				<a href={'/personal?view='+v} aria-current={v===data.view?'page':undefined} class="btn min-h-11 px-2 text-sm sm:px-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 {v===data.view ? 'preset-filled-primary-500' : 'preset-tonal'}">{v}</a>
+			{/each}
+			<select aria-label="More personal views" class="select min-h-11 w-28 flex-auto text-sm sm:max-w-48" onchange={(e) => goto('/personal?view='+e.currentTarget.value)}>
+				<option value="" disabled selected={data.views.slice(0,3).includes(data.view)}>More views</option>
+				{#each data.views.slice(3) as v}
+					<option selected={v===data.view}>{v}</option>
+				{/each}
+			</select>
+		</nav>
+	</header>
+
+	{#if form?.message}<p role="status" class="mt-8 border-l-2 border-primary-500 pl-4 text-sm text-surface-200" in:fade={{ duration: reducedMotion ? 0 : 200 }}>{form.message}</p>{/if}
+
+	{#if data.error}
+		<p role="alert" class="mt-8 border-l-2 border-error-500 pl-4 text-sm leading-6 text-surface-200">This view is unavailable. Check the personal bridge and dashboard connection.</p>
+	{:else if data.view==='Agents'}
+		<section class="py-6" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300 }}>
+			<h2 class="mt-4 text-xl font-semibold tracking-tight text-surface-100">Personal bridge · past 30 days</h2>
+			<div class="mt-4 divide-y divide-surface-800 border-t border-surface-800">
+				{#each data.result.items || [] as agent, i}
+					<article class="py-10" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
+						<h2 class="text-lg font-semibold tracking-tight text-surface-100">{agent.name}</h2>
+						<dl class="mt-8 grid grid-cols-2 gap-x-6 gap-y-8 sm:grid-cols-3 lg:grid-cols-4">
+							{#each [['Calls',agent.calls],['Errors',agent.errors],['p95 latency (ms)',agent.p95_ms],['Result bytes',agent.bytes],['Adaptive recalls',agent.context_calls],['Abstentions',agent.abstained],['Helpful ratings',agent.helpful]] as metric}
+								<div>
+									<dt class="text-sm text-surface-300">{metric[0]}</dt>
+									<dd class="mt-1 text-xl font-semibold text-surface-100">{metric[1] ?? '—'}</dd>
+								</div>
+							{/each}
+						</dl>
+						<details class="mt-10">
+							<summary class="cursor-pointer text-sm font-medium text-primary-300 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-primary-400">Tool activity</summary>
+							<div class="mt-4 space-y-2">
+								{#each agent.actions || [] as entry}
+									<p class="text-sm text-surface-300">{entry.tool}.{entry.action} · {entry.calls} calls · {entry.errors} errors</p>
+								{/each}
+							</div>
+						</details>
+					</article>
+				{/each}
+			</div>
+		</section>
+	{:else}
+		{#if data.view==='Library'}
+			<form method="GET" class="flex flex-col gap-3 py-10 sm:flex-row sm:items-center" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
+				<input type="hidden" name="view" value="Library"/>
+				<input class="input min-w-0 flex-1 text-sm" name="query" aria-label="Filter sources" placeholder="Filter titles and excerpts"/>
+				<select class="select text-sm sm:w-auto" name="category" aria-label="Source type">
+					<option value="">All sources</option>
+					{#each ['agent','code','documents','obsidian','emails','contacts','calendar'] as category}
+						<option value={category}>{category}</option>
+					{/each}
+				</select>
+				<button class="btn preset-filled-primary-500 w-full text-sm sm:w-auto">Filter</button>
+			</form>
+		{/if}
+		{#if data.view==='Ask'||data.view==='Research'}
+			<form method="POST" class="flex flex-col gap-3 py-10 sm:flex-row sm:items-center" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
+				<input type="hidden" name="intent" value={data.view==='Ask'?'ask':'watch'}/>
+				<input class="input min-w-0 flex-1 text-sm" aria-label="Search terms" name="query" value={form?.query || ''} placeholder="Search your indexed sources" maxlength="500" required/>
+				{#if data.view==='Research'}
+					<select class="select text-sm sm:w-auto" name="days" aria-label="Frequency"><option value="7">Weekly</option><option value="1">Daily</option></select>
+				{/if}
+				<button class="btn preset-filled-primary-500 w-full text-sm sm:w-auto">{data.view==='Ask'?'Search':'Watch topic'}</button>
+			</form>
+		{/if}
+		{#if form?.answer?.partial}<p class="border-l-2 border-warning-400 pl-4 text-sm text-surface-300">Some sources did not respond.</p>{/if}
+		<div class="divide-y divide-surface-800 border-t border-surface-800">
+			{#each (data.view==='Ask'?form?.answer?.results:data.result.items) || [] as item, i}
+				{@const href=link(item.category,item.id)}
+				{@const meta=[item.category || item.kind || item.actor,item.occurred_at?.slice(0,10),item.status].filter(Boolean).join(' · ')}
+				<article class="py-10" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
+					{#if meta}<p><span class="badge preset-tonal-primary max-w-full text-left text-sm leading-6">{meta}</span></p>{/if}
+					<h2 class="mt-4 text-lg font-semibold leading-snug tracking-tight text-surface-100">{item.name || item.title || item.query || item.summary || item.body?.name}</h2>
+					{#if item.name && (data.view==='People' || data.view==='Projects')}
+						<p class="mt-3"><a href={'/personal?view=Timeline&'+(data.view==='People'?'person':'project')+'='+encodeURIComponent(item.name)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View timeline · {item.source_count} sources</a></p>
+					{/if}
+					{#if item.projects?.length || item.people?.length}
+						<p class="mt-3 text-sm text-surface-300">{[...(item.projects || []), ...(item.people || [])].join(' · ')}</p>
+					{/if}
+					{#if item.text}<p class="mt-4 max-w-3xl text-sm leading-7 text-surface-300">{item.text.slice(0,360)}</p>{/if}
+					{#if href}<p class="mt-5"><a href={href} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Open source ↗</a></p>{/if}
+					{#if item.evidence && !Array.isArray(item.evidence)}
+						<p class="mt-4 text-sm text-surface-300">{item.evidence.signals.map(s=>s.replaceAll('_',' ')).join(' · ')}
+							{item.evidence.plan_age_days ? ' · '+item.evidence.plan_age_days+' days old' : ''}</p>
+					{/if}
+					{#each (Array.isArray(item.evidence) ? item.evidence : item.results || []) as proof}
+						{@const source=link(proof.category,proof.id)}
+						<blockquote class="mt-5 max-w-3xl border-l-2 border-primary-500 pl-4 text-sm leading-7 text-surface-300">{proof.excerpt}</blockquote>
+						{#if source}<p class="mt-2"><a href={source} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View evidence ↗</a></p>{/if}
+					{/each}
+					{#if item.body}
+						<p class="mt-5 text-sm text-surface-300">{item.body.operation} · {item.body.root} / {item.body.name}</p>
+						<pre class="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words bg-surface-900 p-5 text-sm leading-6 text-surface-200">{item.body.content}</pre>
+					{/if}
+					{#if ['Inbox','Approvals','Research'].includes(data.view)}
+						<form method="POST" class="mt-6 flex flex-wrap gap-2">
+							<input type="hidden" name="id" value={item.id}/>
+							{#if data.view==='Research'}
+								<button name="intent" value="stop" class="btn preset-tonal text-sm">Stop watching</button>
+							{:else if data.view==='Approvals'}
+								<input type="hidden" name="intent" value="change"/>
+								<button name="decision" value="approve" class="btn preset-filled-primary-500 text-sm">Apply change</button><button name="decision" value="reject" class="btn preset-tonal text-sm">Reject</button>
+							{:else}
+								<input type="hidden" name="intent" value="review"/>
+								<button name="decision" value="accept" class="btn preset-filled-primary-500 text-sm">Accept</button><button name="decision" value="dismiss" class="btn preset-tonal text-sm">Dismiss</button>
+							{/if}
+						</form>
+					{/if}
+				</article>
+			{:else}
+				{#if data.view!=='Ask'||form?.answer}<p class="py-12 text-sm text-surface-300">{data.view==='Ask'?'No matching excerpts. Try different terms.':'Nothing here yet.'}</p>{/if}
+			{/each}
+		</div>
+		{#if data.view==='Ask' && form?.answer}
+			<form method="POST" class="flex flex-wrap gap-2 border-t border-surface-800 py-8">
+				<input type="hidden" name="intent" value="rate"/><input type="hidden" name="id" value={form.answer.id}/>
+				{#each ['helpful','missed','irrelevant','stale'] as rating}<button name="rating" value={rating} class="btn preset-tonal text-sm">{rating}</button>{/each}
+			</form>
+		{/if}
+	{/if}
+</main>

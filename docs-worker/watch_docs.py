@@ -1,10 +1,13 @@
 import errno
+import io
 import json
 import logging
 import os
 import stat
 import time
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import NamedTuple, Optional
 
 import docx2txt
 import requests
@@ -20,6 +23,43 @@ STATUS_PATH = os.getenv("STATUS_PATH", "/app/status/docs-worker.json")
 AGENTMEMORY_URL = os.getenv("AGENTMEMORY_URL", "http://agentmemory:3111")
 DEFAULT_SLEEP_INTERVAL = int(os.getenv("SLEEP_INTERVAL", "300"))
 DEFAULT_CONTENT_LIMIT = 100000
+RECONCILE_PAGE_LIMIT = 250
+MEMORY_CATEGORY = "documents"
+
+PUSH_OK = "ok"
+PERMANENT_FAILURE = "permanent"
+TRANSIENT_FAILURE = "transient"
+
+
+class ReconciliationError(RuntimeError):
+    """Raised when state reconciliation against /memories fails."""
+
+
+class PushResult(NamedTuple):
+    status: str
+    memory_id: Optional[str] = None
+    error: Optional[str] = None
+
+
+def classify_http_status(status_code):
+    # Auth and throttling failures are worker-wide, not per-file: defer the
+    # whole scan (and skip deletions) instead of isolating individual files.
+    if 400 <= status_code < 500 and status_code not in (401, 403, 404, 408, 429):
+        return PERMANENT_FAILURE
+    return TRANSIENT_FAILURE
+
+
+def _response_error_detail(response, status_code):
+    try:
+        payload = response.json()
+        if isinstance(payload, dict) and payload.get("detail"):
+            return f"HTTP {status_code}: {payload['detail']}"
+    except Exception:
+        pass
+    text = getattr(response, "text", None)
+    if isinstance(text, str) and text.strip():
+        return f"HTTP {status_code}: {text.strip()[:200]}"
+    return f"HTTP {status_code}"
 
 session = requests.Session()
 session.headers.update({"Authorization": f"Bearer {os.getenv('AGENTMEMORY_TOKEN', '')}"})
@@ -52,15 +92,144 @@ def load_settings():
     return settings
 
 
+def _reconcile_marker_path():
+    return f"{STATE_PATH}.reconcile"
+
+
+def _mark_reconcile_needed():
+    marker = _reconcile_marker_path()
+    marker_dir = os.path.dirname(marker)
+    if marker_dir:
+        os.makedirs(marker_dir, exist_ok=True)
+    with open(marker, "w", encoding="utf-8") as handle:
+        handle.write(utc_now())
+
+
+def _clear_reconcile_marker():
+    marker = _reconcile_marker_path()
+    try:
+        os.remove(marker)
+    except FileNotFoundError:
+        pass
+
+
+def quarantine_corrupt_state():
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup_path = f"{STATE_PATH}.{timestamp}.corrupt"
+    suffix = 1
+    while os.path.exists(backup_path):
+        backup_path = f"{STATE_PATH}.{timestamp}.{suffix}.corrupt"
+        suffix += 1
+    # Mark first: a crash between the rename and the marker would otherwise
+    # lose the rebuild signal and silently re-remember everything.
+    _mark_reconcile_needed()
+    os.replace(STATE_PATH, backup_path)
+    logger.error("Quarantined corrupt state file to %s", backup_path)
+    return backup_path
+
+
+def fetch_memories_from_api(category=MEMORY_CATEGORY, page_limit=RECONCILE_PAGE_LIMIT):
+    effective_limit = max(1, min(int(page_limit), 250))
+    rebuilt = {}
+    before_id = None
+
+    while True:
+        params = {"limit": effective_limit, "include_inactive": "false", "document_max_chars": 1}
+        if before_id is not None:
+            params["before_id"] = before_id
+        try:
+            response = session.get(
+                f"{AGENTMEMORY_URL}/memories/{category}",
+                params=params,
+                timeout=35,
+            )
+            status_code = getattr(response, "status_code", 200)
+            if status_code >= 400:
+                raise ReconciliationError(
+                    f"Failed to reconcile state from /memories/{category}: {_response_error_detail(response, status_code)}"
+                )
+            response.raise_for_status()
+            payload = response.json()
+        except ReconciliationError:
+            raise
+        except Exception as exc:
+            raise ReconciliationError(f"Failed to reconcile state from /memories/{category}: {exc}") from exc
+
+        memories = payload.get("memories") if isinstance(payload, dict) else None
+        if not isinstance(memories, list):
+            raise ReconciliationError(f"Unexpected /memories/{category} payload during state reconciliation")
+
+        if not memories:
+            break
+
+        page_ids = []
+        for item in memories:
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id")
+            if raw_id is None:
+                continue
+            try:
+                numeric_id = int(raw_id)
+            except (TypeError, ValueError):
+                numeric_id = None
+            if numeric_id is not None:
+                page_ids.append(numeric_id)
+
+            metadata = item.get("metadata") or {}
+            if not isinstance(metadata, dict):
+                continue
+            file_path = metadata.get("file_path")
+            if not file_path or file_path in rebuilt:
+                continue
+            raw_mtime = metadata.get("mtime")
+            try:
+                parsed_mtime = float(raw_mtime) if raw_mtime is not None else 0.0
+            except (TypeError, ValueError):
+                parsed_mtime = 0.0
+            rebuilt[str(file_path)] = {"mtime": parsed_mtime, "id": str(raw_id)}
+
+        if len(memories) < effective_limit:
+            break
+
+        if not page_ids:
+            raise ReconciliationError(f"Cannot advance before_id cursor for /memories/{category}: missing numeric IDs")
+        next_before_id = min(page_ids)
+        if before_id is not None and next_before_id >= before_id:
+            raise ReconciliationError(
+                f"Cursor before_id did not advance for /memories/{category}: {next_before_id} >= {before_id}"
+            )
+        before_id = next_before_id
+
+    return rebuilt
+
+
 def load_state():
     try:
         with open(STATE_PATH, "r", encoding="utf-8") as handle:
-            return json.load(handle)
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise json.JSONDecodeError("State root must be a JSON object", "", 0)
+        return data
     except FileNotFoundError:
+        if os.path.exists(_reconcile_marker_path()):
+            logger.warning("State file missing with pending reconciliation marker; rebuilding from /memories/%s", MEMORY_CATEGORY)
+            rebuilt = fetch_memories_from_api(MEMORY_CATEGORY)
+            save_state(rebuilt)
+            _clear_reconcile_marker()
+            return rebuilt
         return {}
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.error("Could not load state: %s", exc)
-        return {}
+    except json.JSONDecodeError as exc:
+        logger.error("Corrupt state JSON in %s: %s", STATE_PATH, exc)
+        quarantine_corrupt_state()
+        rebuilt = fetch_memories_from_api(MEMORY_CATEGORY)
+        save_state(rebuilt)
+        _clear_reconcile_marker()
+        logger.info("Rebuilt state with %d tracked documents from /memories/%s", len(rebuilt), MEMORY_CATEGORY)
+        return rebuilt
+    except OSError as exc:
+        logger.error("Could not load state %s: %s", STATE_PATH, exc)
+        raise ReconciliationError(f"Could not load state file: {exc}") from exc
 
 
 def save_state(state):
@@ -87,6 +256,31 @@ def state_mtime(entry):
 
 def state_id(entry):
     return entry.get("id") if isinstance(entry, dict) else None
+
+
+def state_is_pending(entry):
+    return isinstance(entry, dict) and bool(entry.get("pending"))
+
+
+def reconcile_pending_entries(state, category=MEMORY_CATEGORY):
+    pending_paths = [path for path, entry in state.items() if state_is_pending(entry)]
+    if not pending_paths:
+        return state
+    logger.warning(
+        "Reconciling %d pending document(s) against /memories/%s",
+        len(pending_paths),
+        category,
+    )
+    remote_state = fetch_memories_from_api(category)
+    for path in pending_paths:
+        remote_entry = remote_state.get(path)
+        if remote_entry is not None:
+            state[path] = {"mtime": 0, "id": remote_entry["id"]}
+            logger.info("Recovered existing memory %s for pending document %s", remote_entry["id"], path)
+        else:
+            state.pop(path, None)
+    save_state(state)
+    return state
 
 
 def is_within_root(base_dir, target_path):
@@ -157,30 +351,80 @@ def is_safe_regular_file(base_dir, file_path):
         return False
 
 
-def read_safe_text_file(base_dir, file_path):
-    if not is_safe_regular_file(base_dir, file_path):
+_SAFE_OPEN_REJECT_ERRNOS = frozenset(
+    err
+    for err in (
+        errno.ELOOP,
+        errno.ENOTDIR,
+        errno.ENOENT,
+        errno.ENXIO,
+        errno.EISDIR,
+        getattr(errno, "EOPNOTSUPP", None),
+    )
+    if err is not None
+)
+
+
+def open_safe_binary_file(base_dir, file_path):
+    base_path = Path(base_dir)
+    target_path = Path(file_path)
+    if base_path.is_absolute() != target_path.is_absolute():
+        base_path = Path(os.path.abspath(base_dir))
+        target_path = Path(os.path.abspath(file_path))
+    try:
+        rel_path = target_path.relative_to(base_path)
+    except ValueError:
         logger.warning("Skipping unsafe or symlinked file %s", file_path)
         return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    parts = [part for part in rel_path.parts if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        logger.warning("Skipping unsafe or symlinked file %s", file_path)
+        return None
+
+    base_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    dir_flags = base_flags | getattr(os, "O_DIRECTORY", 0)
+    file_flags = base_flags | getattr(os, "O_NONBLOCK", 0)
+
     try:
-        fd = os.open(file_path, flags)
+        folder_fd = os.open(base_dir, dir_flags)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            logger.warning("Refusing to follow symlink %s", file_path)
+        if exc.errno in _SAFE_OPEN_REJECT_ERRNOS:
+            logger.warning("Refusing to open unsafe base directory for %s: %s", file_path, exc)
             return None
         raise
+
+    try:
+        for part in parts[:-1]:
+            child_fd = os.open(part, dir_flags, dir_fd=folder_fd)
+            os.close(folder_fd)
+            folder_fd = child_fd
+        fd = os.open(parts[-1], file_flags, dir_fd=folder_fd)
+    except OSError as exc:
+        if exc.errno in _SAFE_OPEN_REJECT_ERRNOS:
+            logger.warning("Refusing to open unsafe or symlinked file %s: %s", file_path, exc)
+            return None
+        raise
+    finally:
+        os.close(folder_fd)
+
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             logger.warning("Skipping non-regular file %s", file_path)
             os.close(fd)
             return None
-        handle = os.fdopen(fd, "r", encoding="utf-8", errors="ignore")
+        return os.fdopen(fd, "rb")
     except Exception:
         os.close(fd)
         raise
-    with handle:
-        return handle.read()
+
+
+def read_safe_text_file(base_dir, file_path):
+    handle = open_safe_binary_file(base_dir, file_path)
+    if handle is None:
+        return None
+    with io.TextIOWrapper(handle, encoding="utf-8", errors="ignore") as text_handle:
+        return text_handle.read()
 
 
 def is_path_under_root(path, root):
@@ -194,28 +438,35 @@ def is_path_under_root(path, root):
 
 def extract_text(file_path):
     try:
-        if not is_safe_regular_file(DOCS_DIR, file_path):
-            logger.warning("Rejecting unsafe file path in extract_text: %s", file_path)
-            return None
         ext = os.path.splitext(file_path)[1].lower()
         if ext == ".txt":
             return read_safe_text_file(DOCS_DIR, file_path)
+        handle = open_safe_binary_file(DOCS_DIR, file_path)
+        if handle is None:
+            logger.warning("Rejecting unsafe file path in extract_text: %s", file_path)
+            return None
+        # Parse from the pinned descriptor itself: the fd refers to the
+        # validated inode, so no path is reopened and large files are not
+        # copied into memory first.
         if ext == ".pdf":
-            return "\n".join(page.extract_text() or "" for page in PdfReader(file_path).pages)
+            with handle:
+                return "\n".join(page.extract_text() or "" for page in PdfReader(handle).pages)
         if ext == ".docx":
-            return docx2txt.process(file_path) or ""
+            with handle:
+                return docx2txt.process(handle) or ""
+        handle.close()
         return ""
     except Exception as exc:
         logger.error("Failed to extract text from %s: %s", file_path, exc)
         return None
 
 
-def push_to_memory(file_path, content, mtime, content_limit, memory_id=None):
+def push_to_memory(file_path, content, mtime, content_limit, memory_id=None, on_before_remember=None):
     filename = os.path.basename(file_path)
     title = os.path.splitext(filename)[0]
     payload = {
         "content": f"Title: {title}\n\n{content[:content_limit]}",
-        "category": "documents",
+        "category": MEMORY_CATEGORY,
         "metadata": {
             "title": title,
             "file_path": file_path,
@@ -228,22 +479,42 @@ def push_to_memory(file_path, content, mtime, content_limit, memory_id=None):
         if memory_id:
             update_payload = {**payload, "id": str(memory_id)}
             response = session.post(f"{AGENTMEMORY_URL}/update", json=update_payload, timeout=35)
-            if response.status_code == 404:
+            status_code = getattr(response, "status_code", 200)
+            if status_code == 404:
                 logger.warning("Memory %s for %s not found; recreating via /remember", memory_id, filename)
                 memory_id = None
+            elif status_code >= 400:
+                detail = _response_error_detail(response, status_code)
+                classification = classify_http_status(status_code)
+                logger.error("Failed to update %s in memory (%s): %s", filename, classification, detail)
+                return PushResult(classification, None, detail)
             else:
                 response.raise_for_status()
                 logger.info("Updated document %s in memory", filename)
-                return str(memory_id)
+                return PushResult(PUSH_OK, str(memory_id), None)
 
+        if on_before_remember is not None:
+            on_before_remember()
         response = session.post(f"{AGENTMEMORY_URL}/remember", json=payload, timeout=35)
+        status_code = getattr(response, "status_code", 200)
+        if status_code >= 400:
+            detail = _response_error_detail(response, status_code)
+            classification = classify_http_status(status_code)
+            logger.error("Failed to save %s to memory (%s): %s", filename, classification, detail)
+            return PushResult(classification, None, detail)
         response.raise_for_status()
         new_id = response.json()["memory"]["id"]
         logger.info("Stored document %s in memory", filename)
-        return str(new_id)
+        return PushResult(PUSH_OK, str(new_id), None)
     except Exception as exc:
-        logger.error("Failed to save %s to memory: %s", filename, exc)
-        return None
+        resp = getattr(exc, "response", None)
+        resp_status = getattr(resp, "status_code", None)
+        if isinstance(resp_status, int) and resp_status >= 400:
+            classification = classify_http_status(resp_status)
+        else:
+            classification = TRANSIENT_FAILURE
+        logger.error("Failed to save %s to memory (%s): %s", filename, classification, exc)
+        return PushResult(classification, None, str(exc))
 
 
 def delete_from_memory(file_path, memory_id=None):
@@ -251,13 +522,13 @@ def delete_from_memory(file_path, memory_id=None):
         if memory_id:
             response = session.post(
                 f"{AGENTMEMORY_URL}/delete",
-                json={"category": "documents", "id": str(memory_id)},
+                json={"category": MEMORY_CATEGORY, "id": str(memory_id)},
                 timeout=10,
             )
         else:
             response = session.post(
                 f"{AGENTMEMORY_URL}/search",
-                json={"query": "*", "category": "documents", "metadata": {"file_path": file_path}, "limit": 1},
+                json={"query": "*", "category": MEMORY_CATEGORY, "metadata": {"file_path": file_path}, "limit": 1},
                 timeout=35,
             )
             response.raise_for_status()
@@ -266,7 +537,7 @@ def delete_from_memory(file_path, memory_id=None):
                 return True
             response = session.post(
                 f"{AGENTMEMORY_URL}/delete",
-                json={"category": "documents", "id": str(results[0]["id"])},
+                json={"category": MEMORY_CATEGORY, "id": str(results[0]["id"])},
                 timeout=10,
             )
         response.raise_for_status()
@@ -286,9 +557,34 @@ def scan_directory(settings):
             save_status({"service": "docs-worker", "status": "waiting", "updated_at": utc_now(),
                          "last_error": f"Required mount unavailable: {mount}"})
             return
-    state = load_state()
+    source_paths = settings["source_paths"] or [""]
+    try:
+        state = load_state()
+        state = reconcile_pending_entries(state, MEMORY_CATEGORY)
+    except (ReconciliationError, OSError) as exc:
+        logger.error("Aborting document scan because state reconciliation failed: %s", exc)
+        finished_at = utc_now()
+        save_status(
+            {
+                "service": "docs-worker",
+                "status": "deferred",
+                "last_cycle_started_at": cycle_started_at,
+                "last_cycle_finished_at": finished_at,
+                "last_error": str(exc),
+                "items_processed": 0,
+                "source_paths": source_paths,
+                "details": {
+                    "skipped_roots": [],
+                    "failed_files": [],
+                },
+                "updated_at": finished_at,
+            }
+        )
+        return
+
     current_files = set()
     protected_roots = {}
+    failed_files = []
     updated_count = 0
     supported_extensions = {".txt", ".pdf", ".docx", ".xls", ".xlsx"}
 
@@ -298,7 +594,6 @@ def scan_directory(settings):
             for root, reason in protected_roots.items()
         ]
 
-    source_paths = settings["source_paths"] or [""]
     for source_path in source_paths:
         docs_root = resolve_configured_root(DOCS_DIR, source_path)
         if docs_root is None:
@@ -366,7 +661,7 @@ def scan_directory(settings):
                     try:
                         mtime = os.lstat(file_path).st_mtime
                         previous = state.get(file_path)
-                        if previous is not None and state_mtime(previous) >= mtime:
+                        if previous is not None and not state_is_pending(previous) and state_mtime(previous) >= mtime:
                             continue
                         content = (
                             f"Spreadsheet Document: {filename}"
@@ -379,17 +674,34 @@ def scan_directory(settings):
                             state[file_path] = {"mtime": mtime, "id": state_id(previous)}
                             save_state(state)
                             continue
-                        memory_id = push_to_memory(
+
+                        def mark_pending(path=file_path):
+                            state[path] = {"mtime": 0, "id": None, "pending": True}
+                            save_state(state)
+
+                        result = push_to_memory(
                             file_path,
                             content,
                             mtime,
                             settings["content_limit"],
                             state_id(previous),
+                            on_before_remember=mark_pending,
                         )
-                        if memory_id:
-                            state[file_path] = {"mtime": mtime, "id": memory_id}
+                        if result.status == PUSH_OK and result.memory_id:
+                            state[file_path] = {"mtime": mtime, "id": result.memory_id}
                             updated_count += 1
                             save_state(state)
+                        elif result.status == PERMANENT_FAILURE:
+                            if state_is_pending(state.get(file_path)):
+                                state.pop(file_path, None)
+                                save_state(state)
+                            failed_files.append({"path": file_path, "error": result.error})
+                            logger.error(
+                                "Skipping document %s after permanent backend error: %s",
+                                file_path,
+                                result.error,
+                            )
+                            continue
                         else:
                             save_state(state)
                             logger.warning(
@@ -402,10 +714,12 @@ def scan_directory(settings):
                                     "status": "deferred",
                                     "last_cycle_started_at": cycle_started_at,
                                     "last_cycle_finished_at": finished_at,
+                                    "last_error": result.error,
                                     "items_processed": updated_count,
                                     "source_paths": source_paths,
                                     "details": {
                                         "skipped_roots": skipped_roots_details(),
+                                        "failed_files": failed_files,
                                     },
                                     "updated_at": finished_at,
                                 }
@@ -452,6 +766,7 @@ def scan_directory(settings):
             "details": {
                 "skipped_roots": skipped_roots_details(),
                 "protected_files": protected_count,
+                "failed_files": failed_files,
             },
             "updated_at": finished_at,
         }

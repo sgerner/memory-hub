@@ -1,0 +1,949 @@
+"""Shared source and entity registry for the Atlas pilot."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import unicodedata
+from contextlib import closing
+from datetime import datetime, timezone
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _time(value):
+    if value is None or value == "":
+        return _now()
+    if isinstance(value, (int, float)) or (
+        isinstance(value, str) and re.fullmatch(r"-?\d+(?:\.\d+)?", value.strip())
+    ):
+        return datetime.fromtimestamp(float(value), timezone.utc).isoformat()
+    if not isinstance(value, str):
+        raise ValueError("occurred_at must be an ISO date or epoch timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("occurred_at must be an ISO date or epoch timestamp") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
+def _norm(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).casefold()
+    return " ".join(re.findall(r"[\w]+", value, flags=re.UNICODE))
+
+
+def _schema(db):
+    db.executescript("""
+      CREATE TABLE IF NOT EXISTS sources(
+        category TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
+        url TEXT, occurred_at TEXT NOT NULL, ingested_by TEXT NOT NULL, ingested_at TEXT NOT NULL,
+        PRIMARY KEY(category,id));
+      CREATE TABLE IF NOT EXISTS entities(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, name TEXT NOT NULL,
+        normalized TEXT NOT NULL, merged_into INTEGER REFERENCES entities(id),
+        created_from_category TEXT, created_from_id TEXT,
+        UNIQUE(type,normalized));
+      CREATE TABLE IF NOT EXISTS aliases(
+        type TEXT NOT NULL, normalized TEXT NOT NULL, alias TEXT NOT NULL,
+        entity_id INTEGER NOT NULL REFERENCES entities(id), PRIMARY KEY(type,normalized));
+      CREATE TABLE IF NOT EXISTS source_entities(
+        category TEXT NOT NULL, source_id TEXT NOT NULL, type TEXT NOT NULL,
+        entity_id INTEGER NOT NULL REFERENCES entities(id),
+        PRIMARY KEY(category,source_id,type,entity_id),
+        FOREIGN KEY(category,source_id) REFERENCES sources(category,id) ON DELETE CASCADE);
+      CREATE TABLE IF NOT EXISTS records(
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
+        occurred_at TEXT NOT NULL, created_by TEXT NOT NULL,
+        source_category TEXT, source_id TEXT,
+        FOREIGN KEY(source_category,source_id) REFERENCES sources(category,id) ON DELETE SET NULL);
+      CREATE TABLE IF NOT EXISTS record_entities(
+        record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+        type TEXT NOT NULL, entity_id INTEGER NOT NULL REFERENCES entities(id),
+        PRIMARY KEY(record_id,type,entity_id));
+      CREATE INDEX IF NOT EXISTS alias_entity ON aliases(entity_id);
+      CREATE INDEX IF NOT EXISTS linked_entity ON source_entities(entity_id,type);
+      CREATE INDEX IF NOT EXISTS sources_time ON sources(occurred_at);
+      CREATE INDEX IF NOT EXISTS records_time ON records(occurred_at);
+    """)
+
+
+def _root(db, entity_id):
+    seen = set()
+    while entity_id is not None:
+        if entity_id in seen:
+            raise ValueError("Entity merge cycle")
+        seen.add(entity_id)
+        row = db.execute(
+            "SELECT merged_into FROM entities WHERE id=?", (entity_id,)
+        ).fetchone()
+        if row is None:
+            return entity_id
+        if row[0] is None:
+            return entity_id
+        entity_id = row[0]
+    return None
+
+
+def _resolve(db, kind, label, create=True, source=None):
+    if not isinstance(label, str) or not label.strip():
+        raise ValueError(f"{kind} names must be non-empty strings")
+    label = label.strip()
+    normalized = _norm(label)
+    row = db.execute(
+        "SELECT entity_id FROM aliases WHERE type=? AND normalized=?",
+        (kind, normalized),
+    ).fetchone()
+    if row:
+        return _root(db, row[0])
+    row = db.execute(
+        "SELECT id FROM entities WHERE type=? AND normalized=?", (kind, normalized)
+    ).fetchone()
+    if row:
+        entity_id = _root(db, row[0])
+        db.execute(
+            "INSERT OR IGNORE INTO aliases VALUES(?,?,?,?)",
+            (kind, normalized, label, entity_id),
+        )
+        return entity_id
+    if not create:
+        return None
+    src = source or (None, None)
+    cur = db.execute(
+        "INSERT INTO entities(type,name,normalized,created_from_category,created_from_id) VALUES(?,?,?,?,?)",
+        (kind, label, normalized, src[0], src[1]),
+    )
+    entity_id = cur.lastrowid
+    db.execute(
+        "INSERT OR IGNORE INTO aliases VALUES(?,?,?,?)",
+        (kind, normalized, label, entity_id),
+    )
+    return entity_id
+
+
+def _attach_names(db, table, category, sid, kind, names):
+    if names is None:
+        return
+    if not isinstance(names, list):
+        raise ValueError(f"{kind}s must be a list of strings")
+    db.execute(
+        f"DELETE FROM {table} WHERE category=? AND source_id=? AND type=?",
+        (category, sid, kind),
+    )
+    for name in dict.fromkeys(names):
+        entity_id = _resolve(db, kind, name, source=(category, sid))
+        db.execute(
+            f"INSERT OR IGNORE INTO {table}(category,source_id,type,entity_id) VALUES(?,?,?,?)",
+            (category, sid, kind, entity_id),
+        )
+
+
+def _limit(value, default=50, maximum=100):
+    if value is None:
+        return default
+    try:
+        return max(1, min(maximum, int(value)))
+    except (TypeError, ValueError):
+        raise ValueError("limit must be an integer")
+
+
+_OPPORTUNITY_PLAN_TERMS = frozenset(
+    {"plan", "plans", "roadmap", "proposal", "proposals", "strategy", "strategies"}
+)
+_OPPORTUNITY_NEED_TERMS = frozenset(
+    {
+        "need",
+        "needs",
+        "needed",
+        "missing",
+        "gap",
+        "blocked",
+        "workaround",
+        "repeatedly",
+        "waiting",
+    }
+)
+_STALE_PLAN_DAYS = 90
+
+
+def _stored_time(value):
+    try:
+        parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _like_clause(terms):
+    parts, params = [], []
+    for term in sorted(terms):
+        pattern = (
+            "%"
+            + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            + "%"
+        )
+        parts.append(
+            "(lower(title) LIKE ? ESCAPE '\\' OR lower(text) LIKE ? ESCAPE '\\')"
+        )
+        params.extend((pattern, pattern))
+    return " OR ".join(parts), params
+
+
+def _candidate_ref(key):
+    if key[0] == "record":
+        return {"entry_type": "record", "id": key[1]}
+    return {"entry_type": "source", "category": key[1], "id": key[2]}
+
+
+def _opportunity_candidates(db, terms):
+    candidates = []
+    seen = set()
+
+    def add_records(where, params, order="occurred_at DESC,id", suffix=""):
+        for rid, kind, title, text, occurred, cat, sid in db.execute(
+            "SELECT id,kind,title,text,occurred_at,source_category,source_id FROM records "
+            + where
+            + f" ORDER BY {order}{suffix}",
+            params,
+        ):
+            key = ("record", rid)
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(
+                {
+                    "key": key,
+                    "entry_type": "record",
+                    "id": rid,
+                    "kind": kind,
+                    "title": title,
+                    "text": text,
+                    "occurred_at": occurred,
+                    "category": cat,
+                    "source_id": sid,
+                }
+            )
+
+    def add_sources(where, params, order="occurred_at DESC,category,id", suffix=""):
+        for cat, sid, title, text, occurred in db.execute(
+            "SELECT category,id,title,text,occurred_at FROM sources "
+            + where
+            + f" ORDER BY {order}{suffix}",
+            params,
+        ):
+            key = ("source", cat, sid)
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(
+                {
+                    "key": key,
+                    "entry_type": "source",
+                    "id": sid,
+                    "kind": None,
+                    "title": title,
+                    "text": text,
+                    "occurred_at": occurred,
+                    "category": cat,
+                    "source_id": sid,
+                }
+            )
+
+    if terms:
+        clause, params = _like_clause(terms)
+        add_records(f"WHERE {clause}", params, suffix=" LIMIT 2000")
+        add_sources(f"WHERE {clause}", params, suffix=" LIMIT 2000")
+    else:
+        add_records("", (), suffix=" LIMIT 100")
+        add_sources("", (), suffix=" LIMIT 100")
+        add_records("WHERE kind='opportunity'", (), suffix=" LIMIT 1000")
+        clause, params = _like_clause(_OPPORTUNITY_PLAN_TERMS)
+        add_records(
+            f"WHERE {clause}", params, order="occurred_at ASC,id", suffix=" LIMIT 1000"
+        )
+        add_sources(
+            f"WHERE {clause}",
+            params,
+            order="occurred_at ASC,category,id",
+            suffix=" LIMIT 1000",
+        )
+    for candidate in candidates:
+        candidate["norm"] = _norm(f"{candidate['title']} {candidate['text']}")
+        candidate["words"] = set(candidate["norm"].split())
+    return candidates
+
+
+def _candidate_entity_ids(db, candidates):
+    for candidate in candidates:
+        candidate["person_ids"] = set()
+        candidate["project_ids"] = set()
+    by_record = {c["id"]: c for c in candidates if c["entry_type"] == "record"}
+    by_source = {
+        (c["category"], c["source_id"]): c
+        for c in candidates
+        if c["entry_type"] == "source"
+    }
+    record_ids = list(by_record)
+    for start in range(0, len(record_ids), 400):
+        chunk = record_ids[start : start + 400]
+        marks = ",".join("?" * len(chunk))
+        for rid, typ, entity_id in db.execute(
+            f"SELECT record_id,type,entity_id FROM record_entities WHERE record_id IN ({marks})",
+            chunk,
+        ):
+            target = by_record.get(rid)
+            if target is not None:
+                target["person_ids" if typ == "person" else "project_ids"].add(
+                    entity_id
+                )
+    source_keys = list(by_source)
+    for start in range(0, len(source_keys), 400):
+        chunk = source_keys[start : start + 400]
+        marks = ",".join("(?,?)" for _ in chunk)
+        params = [part for pair in chunk for part in pair]
+        for cat, sid, typ, entity_id in db.execute(
+            "SELECT category,source_id,type,entity_id FROM source_entities "
+            f"WHERE (category,source_id) IN (VALUES {marks})",
+            params,
+        ):
+            target = by_source.get((cat, sid))
+            if target is not None:
+                target["person_ids" if typ == "person" else "project_ids"].add(
+                    entity_id
+                )
+
+
+def _later_project_mentions(db, project_ids, occurred_at):
+    if not project_ids:
+        return None
+    ids = sorted({*project_ids} | {_root(db, entity_id) for entity_id in project_ids})
+    marks = ",".join("?" * len(ids))
+    sources = db.execute(
+        "SELECT COUNT(*) FROM sources s WHERE s.occurred_at>? AND (s.category,s.id) IN "
+        f"(SELECT category,source_id FROM source_entities WHERE type='project' AND entity_id IN ({marks}))",
+        (occurred_at, *ids),
+    ).fetchone()[0]
+    records = db.execute(
+        "SELECT COUNT(*) FROM records r WHERE r.occurred_at>? AND EXISTS "
+        f"(SELECT 1 FROM record_entities re WHERE re.record_id=r.id AND re.type='project' AND re.entity_id IN ({marks}))",
+        (occurred_at, *ids),
+    ).fetchone()[0]
+    return sources + records
+
+
+def _source_rows(db, where="", params=(), limit=50):
+    rows = db.execute(
+        "SELECT category,id,title,text,url,occurred_at,ingested_by FROM sources "
+        + where
+        + " ORDER BY occurred_at DESC,category,id LIMIT ?",
+        (*params, limit),
+    ).fetchall()
+    result = []
+    for cat, sid, title, text, url, occurred, ingested_by in rows:
+        people = [
+            r[0]
+            for r in db.execute(
+                "SELECT e.name FROM source_entities se JOIN entities e ON e.id=se.entity_id WHERE se.category=? AND se.source_id=? AND se.type='person' ORDER BY e.name",
+                (cat, sid),
+            )
+        ]
+        projects = [
+            r[0]
+            for r in db.execute(
+                "SELECT e.name FROM source_entities se JOIN entities e ON e.id=se.entity_id WHERE se.category=? AND se.source_id=? AND se.type='project' ORDER BY e.name",
+                (cat, sid),
+            )
+        ]
+        result.append(
+            {
+                "category": cat,
+                "id": sid,
+                "title": title[:300],
+                "text": text[:1200],
+                "url": url,
+                "occurred_at": occurred,
+                "ingested_by": ingested_by,
+                "people": people,
+                "projects": projects,
+            }
+        )
+    return result
+
+
+def _record_rows(db, where="", params=(), limit=50):
+    rows = db.execute(
+        "SELECT id,kind,title,text,occurred_at,created_by,source_category,source_id FROM records "
+        + where
+        + " ORDER BY occurred_at DESC,id LIMIT ?",
+        (*params, limit),
+    ).fetchall()
+    result = []
+    for rid, kind, title, text, occurred, by, cat, sid in rows:
+        links = db.execute(
+            "SELECT re.type,e.name FROM record_entities re JOIN entities e ON e.id=re.entity_id WHERE re.record_id=? ORDER BY re.type,e.name",
+            (rid,),
+        ).fetchall()
+        result.append(
+            {
+                "id": rid,
+                "kind": kind,
+                "title": title[:300],
+                "text": text[:1200],
+                "occurred_at": occurred,
+                "recorded_by": by,
+                "source": ({"category": cat, "id": sid} if cat else None),
+                "people": [name for typ, name in links if typ == "person"],
+                "projects": [name for typ, name in links if typ == "project"],
+            }
+        )
+    return result
+
+
+def _list_entities(db, kind, limit):
+    rows = db.execute(
+        "SELECT id,name FROM entities WHERE type=? AND merged_into IS NULL ORDER BY name COLLATE NOCASE LIMIT ?",
+        (kind, limit),
+    ).fetchall()
+    items = []
+    for entity_id, name in rows:
+        aliases = [
+            r[0]
+            for r in db.execute(
+                "SELECT alias FROM aliases WHERE type=? AND entity_id=? AND normalized<>? ORDER BY alias COLLATE NOCASE",
+                (kind, entity_id, _norm(name)),
+            )
+        ]
+        count = db.execute(
+            "SELECT count(DISTINCT category||':'||source_id) FROM source_entities WHERE type=? AND entity_id=?",
+            (kind, entity_id),
+        ).fetchone()[0]
+        items.append(
+            {"id": entity_id, "name": name, "aliases": aliases, "source_count": count}
+        )
+    return items
+
+
+def _ingest(db, actor, args):
+    category, sid = args.get("category"), args.get("id")
+    title, content = args.get("title"), args.get("text")
+    if not all(isinstance(v, str) and v.strip() for v in (category, sid, title)):
+        raise ValueError("category, id, and title are required strings")
+    if not isinstance(content, str):
+        raise ValueError("text is required as a string")
+    occurred = _time(args.get("occurred_at"))
+    existing = db.execute(
+        "SELECT occurred_at,ingested_by FROM sources WHERE category=? AND id=?",
+        (category, sid),
+    ).fetchone()
+    if existing and "occurred_at" not in args:
+        occurred = existing[0]
+    db.execute(
+        """INSERT INTO sources(category,id,title,text,url,occurred_at,ingested_by,ingested_at)
+      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(category,id) DO UPDATE SET title=excluded.title,text=excluded.text,
+      url=excluded.url,occurred_at=excluded.occurred_at""",
+        (
+            category,
+            sid,
+            title.strip(),
+            content,
+            args.get("url"),
+            occurred,
+            actor,
+            _now(),
+        ),
+    )
+    _attach_names(db, "source_entities", category, sid, "person", args.get("people"))
+    _attach_names(db, "source_entities", category, sid, "project", args.get("projects"))
+    return category, sid, existing
+
+
+def ingest_batch(path, actor, items):
+    """Apply a bounded local snapshot as one transaction without returning bodies."""
+    with closing(sqlite3.connect(path, timeout=15)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        _schema(db)
+        for item in items:
+            _ingest(db, actor, item)
+
+
+def run(path, actor, action, args):
+    """Run an Atlas operation. Data is shared by all actors using the same DB path."""
+    if not isinstance(args, dict):
+        raise ValueError("args must be an object")
+    with closing(sqlite3.connect(path, timeout=15)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        _schema(db)
+        if action == "ingest":
+            category, sid, existing = _ingest(db, actor, args)
+            return {
+                "source": _source_rows(
+                    db, "WHERE category=? AND id=?", (category, sid), 1
+                )[0],
+                "created": existing is None,
+            }
+
+        if action == "forget":
+            category, sid = args.get("category"), args.get("id")
+            if not isinstance(category, str) or not isinstance(sid, str):
+                raise ValueError("category and id are required strings")
+            derived_entities = [
+                r[0]
+                for r in db.execute(
+                    "SELECT DISTINCT re.entity_id FROM record_entities re JOIN records r ON r.id=re.record_id WHERE r.source_category=? AND r.source_id=?",
+                    (category, sid),
+                )
+            ]
+            db.execute(
+                "DELETE FROM records WHERE source_category=? AND source_id=?",
+                (category, sid),
+            )
+            deleted = db.execute(
+                "DELETE FROM sources WHERE category=? AND id=?", (category, sid)
+            ).rowcount
+            # Drop history and links derived from the deleted source, then clean up orphaned entities
+            # that were created solely while ingesting it.
+            for entity_id in derived_entities:
+                db.execute(
+                    "DELETE FROM aliases WHERE entity_id=? AND NOT EXISTS (SELECT 1 FROM source_entities WHERE entity_id=?) AND NOT EXISTS (SELECT 1 FROM record_entities WHERE entity_id=?)",
+                    (entity_id, entity_id, entity_id),
+                )
+                db.execute(
+                    "DELETE FROM entities WHERE id=? AND NOT EXISTS (SELECT 1 FROM source_entities WHERE entity_id=entities.id) AND NOT EXISTS (SELECT 1 FROM record_entities WHERE entity_id=entities.id)",
+                    (entity_id,),
+                )
+            db.execute(
+                "DELETE FROM aliases WHERE entity_id IN (SELECT id FROM entities WHERE created_from_category=? AND created_from_id=?) AND NOT EXISTS (SELECT 1 FROM source_entities WHERE entity_id=aliases.entity_id) AND NOT EXISTS (SELECT 1 FROM record_entities WHERE entity_id=aliases.entity_id)",
+                (category, sid),
+            )
+            db.execute(
+                "DELETE FROM entities WHERE created_from_category=? AND created_from_id=? AND NOT EXISTS (SELECT 1 FROM source_entities WHERE entity_id=entities.id) AND NOT EXISTS (SELECT 1 FROM record_entities WHERE entity_id=entities.id)",
+                (category, sid),
+            )
+            return {"forgotten": bool(deleted), "category": category, "id": sid}
+
+        if action == "sources":
+            clauses = []
+            params = []
+            for key in ("category", "id"):
+                if args.get(key) is not None:
+                    clauses.append(f"{key}=?")
+                    params.append(str(args[key]))
+            if args.get("query"):
+                query = args["query"]
+                if not isinstance(query, str):
+                    raise ValueError("query must be a string")
+                clauses.append("(lower(title) LIKE ? OR lower(text) LIKE ?)")
+                params.extend([f"%{query.casefold()}%", f"%{query.casefold()}%"])
+            if args.get("since"):
+                clauses.append("occurred_at>=?")
+                params.append(_time(args["since"]))
+            if args.get("until"):
+                clauses.append("occurred_at<=?")
+                params.append(_time(args["until"]))
+            for kind, key in (("person", "person"), ("project", "project")):
+                if args.get(key):
+                    entity_id = _resolve(db, kind, args[key], create=False)
+                    if entity_id is None:
+                        return {"items": []}
+                    clauses.append(
+                        "EXISTS (SELECT 1 FROM source_entities se JOIN entities e ON e.id=se.entity_id WHERE se.category=sources.category AND se.source_id=sources.id AND se.type=? AND (se.entity_id=? OR e.merged_into=?))"
+                    )
+                    params.extend([kind, entity_id, entity_id])
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            return {"items": _source_rows(db, where, params, _limit(args.get("limit")))}
+        if action in ("people", "projects"):
+            return {
+                "items": _list_entities(
+                    db,
+                    "person" if action == "people" else "project",
+                    _limit(args.get("limit")),
+                )
+            }
+        if action == "merge":
+            kind = args.get("type", args.get("entity_type"))
+            if kind in ("people", "person"):
+                kind = "person"
+            elif kind in ("projects", "project"):
+                kind = "project"
+            else:
+                raise ValueError("type must be person or project")
+            source = args.get("from", args.get("source", args.get("source_id")))
+            target = args.get("into", args.get("target", args.get("target_id")))
+
+            def entity_id(value):
+                if isinstance(value, bool):
+                    return None
+                if isinstance(value, int):
+                    row = db.execute(
+                        "SELECT id FROM entities WHERE id=? AND type=?", (value, kind)
+                    ).fetchone()
+                    return _root(db, row[0]) if row else None
+                row = db.execute(
+                    "SELECT id FROM entities WHERE type=? AND (CAST(id AS TEXT)=? OR normalized=?)",
+                    (kind, str(value), _norm(str(value))),
+                ).fetchone()
+                if row:
+                    return _root(db, row[0])
+                row = db.execute(
+                    "SELECT entity_id FROM aliases WHERE type=? AND normalized=?",
+                    (kind, _norm(str(value))),
+                ).fetchone()
+                return _root(db, row[0]) if row else None
+
+            src, dst = entity_id(source), entity_id(target)
+            if src is None or dst is None or src == dst:
+                raise ValueError("from and into must identify two distinct entities")
+            if _root(db, dst) == src:
+                raise ValueError("Merge would create a cycle")
+            src_name = db.execute(
+                "SELECT name FROM entities WHERE id=?", (src,)
+            ).fetchone()[0]
+            db.execute(
+                "INSERT OR IGNORE INTO aliases VALUES(?,?,?,?)",
+                (kind, _norm(src_name), src_name, dst),
+            )
+            for normalized, alias in db.execute(
+                "SELECT normalized,alias FROM aliases WHERE type=? AND entity_id=?",
+                (kind, src),
+            ).fetchall():
+                db.execute(
+                    "INSERT OR IGNORE INTO aliases VALUES(?,?,?,?)",
+                    (kind, normalized, alias, dst),
+                )
+            db.execute(
+                "INSERT OR IGNORE INTO source_entities(category,source_id,type,entity_id) SELECT category,source_id,type,? FROM source_entities WHERE type=? AND entity_id=?",
+                (dst, kind, src),
+            )
+            db.execute(
+                "DELETE FROM source_entities WHERE type=? AND entity_id=?", (kind, src)
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO record_entities(record_id,type,entity_id) SELECT record_id,type,? FROM record_entities WHERE type=? AND entity_id=?",
+                (dst, kind, src),
+            )
+            db.execute(
+                "DELETE FROM record_entities WHERE type=? AND entity_id=?", (kind, src)
+            )
+            db.execute(
+                "UPDATE aliases SET entity_id=? WHERE type=? AND entity_id=?",
+                (dst, kind, src),
+            )
+            db.execute("UPDATE entities SET merged_into=? WHERE id=?", (dst, src))
+            target_name = db.execute(
+                "SELECT name FROM entities WHERE id=?", (dst,)
+            ).fetchone()[0]
+            return {
+                "merged": True,
+                "type": kind,
+                "from": {"id": src, "name": src_name},
+                "into": {"id": dst, "name": target_name},
+                "aliases": [
+                    r[0]
+                    for r in db.execute(
+                        "SELECT alias FROM aliases WHERE type=? AND entity_id=? ORDER BY alias COLLATE NOCASE",
+                        (kind, dst),
+                    )
+                ],
+            }
+
+        if action in ("facts", "record"):
+            if action == "facts":
+                kind = args.get("kind")
+                where, params = ("WHERE kind=?", (kind,)) if kind else ("", ())
+                return {
+                    "items": _record_rows(db, where, params, _limit(args.get("limit")))
+                }
+            kind = args.get("kind", "fact")
+            if kind not in ("fact", "decision", "opportunity"):
+                raise ValueError("kind must be fact, decision, or opportunity")
+            title = args.get("title") or args.get("predicate")
+            content = args.get("text", args.get("value", ""))
+            if (
+                not isinstance(title, str)
+                or not title.strip()
+                or not isinstance(content, str)
+            ):
+                raise ValueError(
+                    "record requires a title (or predicate) and string text (or value)"
+                )
+            occurred = _time(args.get("occurred_at"))
+            category, sid = (
+                args.get("category"),
+                args.get("source_id", args.get("source")),
+            )
+            if isinstance(sid, dict):
+                category, sid = sid.get("category"), sid.get("id")
+            if (category is None) != (sid is None):
+                raise ValueError("source requires both category and id")
+            if (
+                category
+                and not db.execute(
+                    "SELECT 1 FROM sources WHERE category=? AND id=?", (category, sid)
+                ).fetchone()
+            ):
+                raise ValueError("source not found")
+            explicit_id = args.get("id") or None
+            if explicit_id is not None:
+                explicit_id = str(explicit_id)
+                existing = db.execute(
+                    "SELECT kind,title,text,occurred_at,source_category,source_id "
+                    "FROM records WHERE id=?",
+                    (explicit_id,),
+                ).fetchone()
+                if existing is not None:
+                    mismatch = (
+                        existing[0] != kind
+                        or existing[1] != title.strip()
+                        or existing[2] != content
+                        or existing[4] != category
+                        or existing[5] != sid
+                        or ("occurred_at" in args and existing[3] != occurred)
+                    )
+                    resolved_existing = {}
+                    if not mismatch:
+                        for entity_kind, key in (
+                            ("person", "people"),
+                            ("project", "projects"),
+                        ):
+                            names = args.get(key, [])
+                            if not isinstance(names, list):
+                                raise ValueError("people and projects must be lists")
+                            resolved = []
+                            for name in names:
+                                entity_id = _resolve(
+                                    db, entity_kind, name, create=False
+                                )
+                                if entity_id is None:
+                                    mismatch = True
+                                    break
+                                if entity_id not in resolved:
+                                    resolved.append(entity_id)
+                            resolved_existing[key] = set(resolved)
+                            if mismatch:
+                                break
+                    if not mismatch:
+                        stored = {"people": set(), "projects": set()}
+                        for typ, stored_id in db.execute(
+                            "SELECT type,entity_id FROM record_entities WHERE record_id=?",
+                            (explicit_id,),
+                        ):
+                            stored["people" if typ == "person" else "projects"].add(
+                                _root(db, stored_id)
+                            )
+                        mismatch = stored["people"] != resolved_existing.get(
+                            "people", set()
+                        ) or stored["projects"] != resolved_existing.get(
+                            "projects", set()
+                        )
+                    if mismatch:
+                        raise ValueError("id already exists with different content")
+                    return {
+                        "item": _record_rows(db, "WHERE id=?", (explicit_id,), 1)[0],
+                        "created": False,
+                    }
+            entity_ids = {}
+            for entity_kind, key in (("person", "people"), ("project", "projects")):
+                names = args.get(key, [])
+                if not isinstance(names, list):
+                    raise ValueError("people and projects must be lists")
+                resolved = []
+                for name in names:
+                    entity_id = _resolve(db, entity_kind, name)
+                    if entity_id not in resolved:
+                        resolved.append(entity_id)
+                entity_ids[key] = sorted(resolved)
+            payload = {
+                "kind": kind,
+                "title": title.strip(),
+                "text": content,
+                "source": [category, sid],
+                "people": entity_ids["people"],
+                "projects": entity_ids["projects"],
+            }
+            if "occurred_at" in args:
+                payload["occurred_at"] = occurred
+            rid = (
+                explicit_id
+                or hashlib.sha256(
+                    json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
+                ).hexdigest()[:24]
+            )
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO records VALUES(?,?,?,?,?,?,?,?)",
+                (rid, kind, title.strip(), content, occurred, actor, category, sid),
+            ).rowcount
+            if explicit_id is not None and not inserted:
+                raise ValueError("id already exists with different content")
+            for entity_kind, key in (("person", "people"), ("project", "projects")):
+                for entity_id in entity_ids[key]:
+                    db.execute(
+                        "INSERT OR IGNORE INTO record_entities VALUES(?,?,?)",
+                        (rid, entity_kind, entity_id),
+                    )
+            return {
+                "item": _record_rows(db, "WHERE id=?", (rid,), 1)[0],
+                "created": bool(inserted),
+            }
+
+        if action == "timeline":
+            person = args.get("person")
+            project = args.get("project")
+            if person or project:
+                kind, label = ("person", person) if person else ("project", project)
+                entity_id = _resolve(db, kind, label, create=False)
+                if entity_id is None:
+                    return {"items": []}
+                # Merge moves links to the root, so bound both reads in SQL.
+                limit = _limit(args.get("limit"))
+                recs = _record_rows(
+                    db,
+                    "WHERE id IN (SELECT record_id FROM record_entities WHERE type=? AND entity_id=?)",
+                    (kind, entity_id),
+                    limit,
+                )
+                sources = _source_rows(
+                    db,
+                    "WHERE (category,id) IN (SELECT category,source_id FROM source_entities WHERE type=? AND entity_id=?)",
+                    (kind, entity_id),
+                    limit,
+                )
+            else:
+                recs = _record_rows(db, limit=_limit(args.get("limit")))
+                sources = _source_rows(db, limit=_limit(args.get("limit")))
+            items = [dict(item, entry_type="record") for item in recs] + [
+                dict(item, entry_type="source") for item in sources
+            ]
+            if args.get("since"):
+                since = _time(args["since"])
+                items = [item for item in items if item["occurred_at"] >= since]
+            items.sort(
+                key=lambda item: (
+                    item["occurred_at"],
+                    item["entry_type"],
+                    item.get("id", ""),
+                )
+            )
+            return {"items": items[-_limit(args.get("limit")) :]}
+
+        if action == "opportunities":
+            query = args.get("query", "")
+            if not isinstance(query, str):
+                raise ValueError("query must be a string")
+            terms = set(_norm(query).split())
+            limit = _limit(args.get("limit"), default=20)
+            if len(terms) > 16:
+                raise ValueError("Use at most 16 terms")
+            candidates = _opportunity_candidates(db, terms)
+            _candidate_entity_ids(db, candidates)
+            focus_terms = terms or _OPPORTUNITY_NEED_TERMS
+            term_counts = {}
+            term_examples = {}
+            for candidate in candidates:
+                for term in focus_terms & candidate["words"]:
+                    term_counts[term] = term_counts.get(term, 0) + 1
+                    term_examples.setdefault(term, []).append(candidate["key"])
+            reference_row = db.execute(
+                "SELECT MAX(occurred_at) FROM ("
+                "SELECT occurred_at FROM records UNION ALL "
+                "SELECT occurred_at FROM sources)"
+            ).fetchone()
+            reference_raw = reference_row[0] if reference_row else None
+            reference = _stored_time(reference_raw) or datetime.now(timezone.utc)
+            scored = []
+            for candidate in candidates:
+                matched = sorted(terms & candidate["words"]) if terms else []
+                if terms and not matched:
+                    continue
+                score = float(len(matched))
+                if len(terms) > 1 and _norm(query) in candidate["norm"]:
+                    score += 1.0
+                signals = []
+                if candidate.get("kind") == "opportunity":
+                    score += 2.0
+                    signals.append("explicit_opportunity")
+                plan_terms = sorted(_OPPORTUNITY_PLAN_TERMS & candidate["words"])
+                occurred_dt = _stored_time(candidate["occurred_at"])
+                age_days = (reference - occurred_dt).days if occurred_dt else 0
+                if plan_terms and age_days >= _STALE_PLAN_DAYS:
+                    signals.append("stale_plan")
+                    score += 1.0
+
+                repeated_sources = (
+                    matched
+                    if terms
+                    else sorted(_OPPORTUNITY_NEED_TERMS & candidate["words"])
+                )
+                repeated_terms = [
+                    term for term in repeated_sources if term_counts.get(term, 0) >= 3
+                ]
+                if repeated_terms:
+                    signals.append("repeated_need")
+                    score += 0.75
+                if candidate["project_ids"]:
+                    score += 0.25
+                if candidate["person_ids"]:
+                    score += 0.1
+                evidence = {"matched_terms": matched, "signals": signals}
+                if repeated_terms:
+                    evidence["repeated_terms"] = {
+                        term: {
+                            "count": term_counts[term],
+                            "examples": [
+                                _candidate_ref(key)
+                                for key in term_examples.get(term, [])[:3]
+                            ],
+                        }
+                        for term in repeated_terms
+                    }
+                if "stale_plan" in signals:
+                    evidence["plan_age_days"] = age_days
+                    evidence["plan_terms"] = plan_terms
+                    evidence["as_of"] = reference.isoformat()
+                scored.append(
+                    {"candidate": candidate, "score": score, "evidence": evidence}
+                )
+            scored.sort(
+                key=lambda entry: (
+                    entry["score"],
+                    entry["candidate"]["occurred_at"],
+                ),
+                reverse=True,
+            )
+            items = []
+            for entry in scored[:limit]:
+                candidate = entry["candidate"]
+                if (
+                    "stale_plan" in entry["evidence"]["signals"]
+                    and candidate["project_ids"]
+                ):
+                    entry["evidence"]["later_project_mentions"] = (
+                        _later_project_mentions(
+                            db, candidate["project_ids"], candidate["occurred_at"]
+                        )
+                    )
+                if candidate["entry_type"] == "record":
+                    item = _record_rows(db, "WHERE id=?", (candidate["id"],), 1)[0]
+                else:
+                    item = _source_rows(
+                        db,
+                        "WHERE category=? AND id=?",
+                        (candidate["category"], candidate["source_id"]),
+                        1,
+                    )[0]
+                items.append(
+                    {
+                        **item,
+                        "score": entry["score"],
+                        "entry_type": candidate["entry_type"],
+                        "evidence": entry["evidence"],
+                    }
+                )
+            return {"items": items}
+        raise ValueError(f"Unknown Atlas action: {action}")

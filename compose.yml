@@ -272,6 +272,7 @@ services:
     restart: unless-stopped
     environment:
       MEMORY_PUBLIC_ORIGIN: ${MEMORY_PUBLIC_ORIGIN:-}
+      HUB_DASHBOARD_TOKEN: ${HUB_DASHBOARD_TOKEN:-}
       MEMORY_DASHBOARD_PASSWORD: ${MEMORY_DASHBOARD_PASSWORD:-}
       MEMORY_READER_TRUST_PROXY: ${MEMORY_READER_TRUST_PROXY:-false}
       MEMORY_GATEWAY_URL: ${MEMORY_GATEWAY_URL:-http://memory-agent-gateway:3112}
@@ -342,12 +343,13 @@ services:
     environment:
       AGENTMEMORY_URL: ${AGENTMEMORY_URL:-http://agentmemory:3111}
       AGENTMEMORY_TOKEN: ${AGENTMEMORY_TOKEN:?Set AGENTMEMORY_TOKEN in .env}
+      OBSIDIAN_REQUIRED_MOUNTS: ${OBSIDIAN_REQUIRED_MOUNTS:-}
       SLEEP_INTERVAL: ${OBSIDIAN_SLEEP_INTERVAL:-60}
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/obsidian-worker:/app/config
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings/obsidian.json:/app/config/settings.json:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
-      - ${MEMORY_OBSIDIAN_DIR:?Set MEMORY_OBSIDIAN_DIR in .env}:/data/obsidian:ro
+      - ${MEMORY_OBSIDIAN_DIR:?Set MEMORY_OBSIDIAN_DIR in .env}:/data/obsidian:ro,rslave
     networks:
       - memory-internal
     labels:

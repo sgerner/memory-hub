@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Deliver coalesced Postgres changes to the local personal bridge."""
+
+import argparse
+import fcntl
+import json
+from functools import cache
+import os
+import re
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone, timedelta
+import subprocess
+import sys
+from pathlib import Path
+
+CATEGORIES = ("agent", "emails", "documents", "obsidian", "code")
+ROOT = Path(__file__).resolve().parent
+
+
+def sql(statement):
+    output = subprocess.run(
+        [
+            "docker",
+            "exec",
+            "-i",
+            "memory-db",
+            "sh",
+            "-ec",
+            'exec psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+        ],
+        input=statement,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout
+    # Unicode line and paragraph separators are valid inside JSON strings.
+    return output.rstrip("\n").split("\n") if output else []
+
+
+def call(tool, action, **args):
+    command = [sys.executable, str(ROOT / "hub-agent.py"), tool, action]
+    return json.loads(
+        subprocess.run(
+            command,
+            input=json.dumps(args),
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=90,
+        ).stdout
+    )
+
+
+def names(value):
+    if not value:
+        return []
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        parsed = None
+    return [
+        x.strip()[:120]
+        for x in (parsed if isinstance(parsed, list) else [value])
+        if isinstance(x, str) and x.strip()
+    ][:12]
+
+
+@cache
+def columns(cat):
+    known = {
+        "created_at",
+        "date",
+        "lifecycle_status",
+        "title",
+        "subject",
+        "sender",
+        "project",
+        "enrichment_people",
+        "enrichment_project",
+    }
+    found = set(
+        sql(
+            f"SELECT attname FROM pg_attribute WHERE attrelid='memory_{cat}'::regclass AND NOT attisdropped"
+        )
+    )
+    return ", ".join(
+        "t." + key if key in found else "NULL AS " + key for key in sorted(known)
+    )
+
+
+def deliver(event):
+    cat, mid = event["category"], int(event["source_id"])
+    if cat not in CATEGORIES:
+        raise ValueError
+    ref = dict(category=cat, id=str(mid))
+    # Select only small metadata fields. Never serialize the vector column.
+    rows = sql(f"""SELECT json_build_object('body',left(document,6000),'meta',
+        (SELECT row_to_json(m) FROM (SELECT {columns(cat)}) m))
+        FROM memory_{cat} t WHERE id={mid};""")
+    row = json.loads(rows[0]) if rows else None
+    if not row or row["meta"]["lifecycle_status"] not in (None, "active"):
+        for tool in ("radar", "atlas"):
+            call(tool, "forget", **ref)
+        return
+    source, item = normalize(row, ref)
+    call("atlas", "ingest", **source)
+    if cat == "emails":
+        received = mail_date(row["meta"].get("date"))
+        if not received or received < datetime.now(timezone.utc) - timedelta(days=14):
+            return
+    if not event.get("historical"):
+        call("radar", "scan", items=[item])
+
+
+def mail_date(value):
+    try:
+        dt = datetime.fromisoformat(value)
+        return (
+            dt.replace(tzinfo=timezone.utc)
+            if not dt.tzinfo
+            else dt.astimezone(timezone.utc)
+        )
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def repair_dates(home):
+    """Update only timestamps for existing registry entries without reingestion."""
+    state = home / "state"
+    dates = sql(
+        "SELECT json_build_array(id,date) FROM memory_emails WHERE date IS NOT NULL"
+    )
+    with closing(sqlite3.connect(state / "atlas.sqlite", timeout=15)) as db:
+        for start in range(0, len(dates), 1000):
+            changes = []
+            for line in dates[start : start + 1000]:
+                mid, raw = json.loads(line)
+                dt = mail_date(raw)
+                if dt:
+                    changes.append((dt.isoformat(), str(mid), dt.isoformat()))
+            with db:
+                db.executemany(
+                    "UPDATE sources SET occurred_at=? WHERE category='emails' AND id=? AND occurred_at<>?",
+                    changes,
+                )
+        print("Corrected email dates", db.total_changes)
+        if (state / "radar.sqlite").is_file():
+            db.execute("ATTACH DATABASE ? AS radar", (str(state / "radar.sqlite"),))
+            with db:
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
+                db.execute(
+                    """DELETE FROM radar.radar_evidence WHERE category='emails'
+                  AND subscription_id IS NULL AND item_id IN
+                    (SELECT id FROM radar.radar_items WHERE status='needs_review')
+                  AND EXISTS (SELECT 1 FROM sources WHERE category='emails'
+                    AND id=radar_evidence.source_id AND occurred_at<?)""",
+                    (cutoff,),
+                )
+                db.execute("""DELETE FROM radar.radar_items WHERE status='needs_review'
+                  AND NOT EXISTS(SELECT 1 FROM radar.radar_evidence WHERE item_id=radar_items.id)""")
+
+
+def clean(value):
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", value)
+
+
+def normalize(row, ref):
+    cat, mid = ref["category"], ref["id"]
+    meta = row["meta"]
+    body = clean(row["body"] or "")
+    title = meta.get("subject") or meta.get("title") or body.strip().partition("\n")[0]
+    item = dict(
+        **ref,
+        title=(clean(title).strip() or f"{cat} {mid}")[:160],
+        text=body,
+        url=f"/memories/{cat}/{mid}",
+    )
+    source = dict(
+        {**item, "text": body[:420]},
+        people=names(meta.get("enrichment_people") or meta.get("sender")),
+        projects=names(meta.get("project") or meta.get("enrichment_project")),
+    )
+    if meta["created_at"]:
+        source["occurred_at"] = meta["created_at"]
+    if cat == "emails" and (dt := mail_date(meta.get("date"))):
+        source["occurred_at"] = dt.isoformat()
+    return source, item
+
+
+def history(home, size):
+    # Host-local import uses the same SQLite writer under the pump lock.
+    sys.path.insert(0, str(ROOT.parent / "agent-gateway"))
+    import atlas
+
+    total = 0
+    for cat in CATEGORIES:
+        if sql(
+            f"SELECT 1 FROM hub_pending WHERE category='{cat}' AND historical LIMIT 1"
+        ) != ["1"]:
+            continue
+        rows = sql(f"""SELECT json_build_object('revision',p.revision,'id',t.id,
+            'body',left(t.document,420),'meta',
+            (SELECT row_to_json(m) FROM (SELECT {columns(cat)}) m))
+            FROM hub_pending p LEFT JOIN memory_{cat} t ON t.id=p.source_id
+            WHERE p.category='{cat}' AND p.historical AND p.due<=now()
+            ORDER BY p.revision LIMIT {size}""")
+        items, revisions = [], []
+        for line in rows:
+            row = json.loads(line)
+            if row["id"] is None or row["meta"]["lifecycle_status"] not in (
+                None,
+                "active",
+            ):
+                sql(
+                    f"UPDATE hub_pending SET historical=false WHERE revision={int(row['revision'])}"
+                )
+                continue
+            ref = dict(category=cat, id=str(row["id"]))
+            items.append(normalize(row, ref)[0])
+            revisions.append(str(int(row["revision"])))
+        if items:
+            try:
+                atlas.ingest_batch(home / "state/atlas.sqlite", "operator", items)
+            except (ValueError, OverflowError, sqlite3.Error, OSError):
+                # Fall back to per-row delivery with independent backoff.
+                print("Batch deferred for individual delivery", file=sys.stderr)
+                continue
+            sql(
+                "DELETE FROM hub_pending WHERE historical AND revision IN ("
+                + ",".join(revisions)
+                + ")"
+            )
+            total += len(items)
+    return total
+
+
+def process(limit):
+    failed = 0
+    rows = sql(f"""SELECT row_to_json(p) FROM hub_pending p
+        WHERE due<=now() ORDER BY due,revision LIMIT {limit}""")
+    for line in rows:
+        event = json.loads(line)
+        revision = int(event["revision"])
+        try:
+            deliver(event)
+        except (ValueError, KeyError, subprocess.SubprocessError, OSError):
+            failed += 1
+            sql(f"""UPDATE hub_pending SET attempts=attempts+1,
+                due=now()+interval '1 minute' * (1 << least(attempts,10))
+                WHERE revision={revision}""")
+        else:
+            sql(f"DELETE FROM hub_pending WHERE revision={revision}")
+    return {"processed": len(rows), "failed": failed}
+
+
+def research():
+    count = 0
+    for monitor in call("radar", "research")["due"][:10]:
+        try:
+            response = call("knowledge", "search", query=monitor["query"], limit=10)
+            if response.get("partial"):
+                continue
+            items = [
+                dict(
+                    category=r["category"],
+                    id=str(r["id"]),
+                    title=clean(r["summary"]).strip()[:120] or r["category"],
+                    text=clean(r["summary"]),
+                    url=f"/memories/{r['category']}/{r['id']}",
+                )
+                for r in response["results"]
+            ]
+            call("radar", "scan", items=items, subscription_id=monitor["id"])
+            count += 1
+        except (ValueError, KeyError, subprocess.SubprocessError, OSError):
+            print("Research monitor deferred", file=sys.stderr)
+    return count
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--install", action="store_true")
+    cli.add_argument(
+        "--seed", type=int, default=0, help="Queue latest N per source for history only"
+    )
+    cli.add_argument("--limit", type=int, default=100)
+    cli.add_argument("--history-batches", type=int, default=0)
+    cli.add_argument("--repair-dates", action="store_true")
+    args = cli.parse_args()
+    if not 0 <= args.limit <= 10000 or args.seed < 0:
+        cli.error("Invalid count")
+    home = Path(os.getenv("HUB_HOME", "~/.local/share/personal-hub")).expanduser()
+    with (home / ".pump.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if args.repair_dates:
+            repair_dates(home)
+        if args.install:
+            sql((ROOT / "outbox.sql").read_text())
+        if args.seed:
+            for cat in CATEGORIES:
+                active = (
+                    "WHERE lifecycle_status IS NULL OR lifecycle_status='active'"
+                    if "t.lifecycle_status" in columns(cat)
+                    else ""
+                )
+                sql(f"""INSERT INTO hub_pending(category,source_id,historical)
+                    SELECT '{cat}',id,true FROM memory_{cat} {active} ORDER BY id DESC LIMIT {args.seed}
+                    ON CONFLICT DO NOTHING""")
+        for _ in range(args.history_batches):
+            count = history(home, 1000)
+            print("Indexed", count, flush=True)
+            if not count:
+                break
+        if args.limit:
+            os.environ["HUB_AGENT_TOKEN"] = (
+                (home / "clients/operator").read_text().strip()
+            )
+            os.environ["HUB_AGENT_URL"] = "http://127.0.0.1:3122"
+            result = process(args.limit)
+            result["monitors"] = research()
+            print(json.dumps(result))
+            if result["failed"]:
+                sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

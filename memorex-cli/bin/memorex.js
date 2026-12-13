@@ -30,7 +30,7 @@ function usage() {
   memorex open <category> <id>
   memorex store <content> [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--related-to <id1,id2>]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
-  memorex supersede <category> <id> <content> [--new-category agent] [--kind fact] [--reason <text>] [--agent <name>]
+  memorex supersede <category> <id> <content> [--new-category agent] [--kind fact] [--reason <text>] [--agent <name>] [--meta key=value]
   memorex archive <category> <id> --reason <text> [--agent <name>]
   memorex forget <category> <id> --reason <text> [--agent <name>]
   memorex restore <category> <id> --reason <text> [--agent <name>]
@@ -465,13 +465,22 @@ function formatProvenance(categoryRaw, metadata) {
   return clipProvenanceText(tokens.join(" · "), PROVENANCE_MAX_LEN);
 }
 
+function isEnrichmentPending(metadata) {
+  const value = metadata?.needs_enrichment;
+  if (typeof value === "boolean") return value;
+  if (value == null) return false;
+  const normalized = String(value).trim().toLowerCase();
+  return normalized === "true" || normalized === "1" || normalized === "yes";
+}
+
 function compactHit(row) {
   const category = row.category;
   const id = row?.id ?? row?.memory_id;
 
   const meta = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
-  const title = String(meta.enrichment_title || meta.title || "").trim();
-  const body = String(row.summary ?? meta.enrichment_summary ?? meta.summary ?? row.document ?? row.content ?? "");
+  const pending = isEnrichmentPending(meta);
+  const title = String((pending ? null : meta.enrichment_title) || meta.title || "").trim();
+  const body = String(row.summary ?? (pending ? null : meta.enrichment_summary) ?? meta.summary ?? row.document ?? row.content ?? "");
   const summaryText = title && title !== body ? `${title}: ${body}` : body;
   const flattened = summaryText.replace(/\s+/gu, " ").trim();
   const chars = [...flattened];
@@ -804,7 +813,7 @@ async function main() {
           kind: options.kind,
           reason: options.reason,
           source_agent: options.agent,
-          metadata: storeMetadata(targetCategory, options.meta),
+          metadata: metadata(options.meta),
         }, config);
       }
       break;

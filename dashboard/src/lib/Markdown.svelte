@@ -1,62 +1,79 @@
 <script lang="ts">
 	import type { InlineSegment, MarkdownBlock } from './markdown.ts';
 	import Markdown from './Markdown.svelte';
+	import { prefersReducedMotion } from 'svelte/motion';
+	import { fade } from 'svelte/transition';
 
 	let { blocks }: { blocks: MarkdownBlock[] } = $props();
 
 	const headingTag = (level: number): string => `h${Math.min(6, Math.max(2, level + 1))}`;
+
+	const reduceMotion = prefersReducedMotion.current;
+
+	const linkClass =
+		'text-primary-400 underline underline-offset-4 wrap-anywhere transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400';
+	const headingSizes: Record<number, string> = {
+		2: 'text-2xl',
+		3: 'text-xl',
+		4: 'text-lg',
+		5: 'text-base',
+		6: 'text-base'
+	};
+	const indentClasses = ['ml-0', 'ml-4', 'ml-8', 'ml-12'];
+	const indentClass = (level: number): string =>
+		indentClasses[Math.min(indentClasses.length - 1, Math.max(0, level))];
 </script>
 
 {#snippet inline(segments: InlineSegment[])}
 	{#each segments as segment, i (i)}
-		{#if segment.code}<code class="md-code">{segment.text}</code>{:else if segment.href}{#if segment.bold && segment.italic}<strong><em><a class="md-link" href={segment.href} rel="noopener noreferrer">{segment.text}</a></em></strong>{:else if segment.bold}<strong><a class="md-link" href={segment.href} rel="noopener noreferrer">{segment.text}</a></strong>{:else if segment.italic}<em><a class="md-link" href={segment.href} rel="noopener noreferrer">{segment.text}</a></em>{:else if segment.strike}<s><a class="md-link" href={segment.href} rel="noopener noreferrer">{segment.text}</a></s>{:else}<a class="md-link" href={segment.href} rel="noopener noreferrer">{segment.text}</a>{/if}{:else if segment.bold && segment.italic}<strong><em>{segment.text}</em></strong>{:else if segment.bold}<strong>{segment.text}</strong>{:else if segment.italic}<em>{segment.text}</em>{:else if segment.strike}<s>{segment.text}</s>{:else}{segment.text}{/if}
+		{#if segment.code}<code class="rounded bg-surface-800 px-1.5 py-0.5 font-mono text-sm text-primary-200 wrap-anywhere">{segment.text}</code>{:else if segment.href}{#if segment.bold && segment.italic}<strong><em><a class={linkClass} href={segment.href} rel="noopener noreferrer">{segment.text}</a></em></strong>{:else if segment.bold}<strong><a class={linkClass} href={segment.href} rel="noopener noreferrer">{segment.text}</a></strong>{:else if segment.italic}<em><a class={linkClass} href={segment.href} rel="noopener noreferrer">{segment.text}</a></em>{:else if segment.strike}<s><a class={linkClass} href={segment.href} rel="noopener noreferrer">{segment.text}</a></s>{:else}<a class={linkClass} href={segment.href} rel="noopener noreferrer">{segment.text}</a>{/if}{:else if segment.bold && segment.italic}<strong><em>{segment.text}</em></strong>{:else if segment.bold}<strong>{segment.text}</strong>{:else if segment.italic}<em>{segment.text}</em>{:else if segment.strike}<s>{segment.text}</s>{:else}{segment.text}{/if}
 	{/each}
 {/snippet}
 
-<div class="md">
+<div class="min-w-0 text-base leading-relaxed text-surface-100" transition:fade={{ duration: reduceMotion ? 0 : 240 }}>
 	{#each blocks as block, i (i)}
 		{#if block.type === 'heading'}
-			<svelte:element this={headingTag(block.level)} class="md-h md-h{Math.min(6, Math.max(2, block.level + 1))}">
+			<svelte:element this={headingTag(block.level)} class="mt-8 mb-3 font-semibold leading-snug tracking-tight text-surface-50 wrap-anywhere first:mt-0 {headingSizes[Math.min(6, Math.max(2, block.level + 1))]}">
 				{@render inline(block.segments)}
 			</svelte:element>
 		{:else if block.type === 'paragraph'}
-			<p class="md-p">{@render inline(block.segments)}</p>
+			<p class="mb-5 leading-7 wrap-anywhere last:mb-0">{@render inline(block.segments)}</p>
 		{:else if block.type === 'code'}
-			<pre class="md-pre"><code>{block.text}</code></pre>
+			<pre class="mb-5 overflow-x-auto rounded-lg border border-surface-800 bg-surface-900 p-4 last:mb-0"><code class="font-mono text-sm leading-6 text-surface-100">{block.text}</code></pre>
 		{:else if block.type === 'quote'}
-			<blockquote class="md-quote"><Markdown blocks={block.children} /></blockquote>
+			<blockquote class="mb-5 border-l-2 border-surface-700 pl-5 text-surface-300 last:mb-0"><Markdown blocks={block.children} /></blockquote>
 		{:else if block.type === 'hr'}
-			<hr class="md-hr" />
+			<hr class="my-8 border-t border-surface-800" />
 		{:else if block.type === 'list'}
 			{#if block.ordered}
-				<ol class="md-list" start={block.start}>
+				<ol class="mb-5 list-decimal space-y-1 pl-6 leading-7 marker:text-primary-400 last:mb-0" start={block.start}>
 					{#each block.items as item, j (j)}
-						<li class="md-li" style="--md-level: {item.level}">
-							{#if item.checked !== null}<span aria-hidden="true">{item.checked ? '☑ ' : '☐ '}</span><span class="sr-only">{item.checked ? 'Done:' : 'Not done:'}</span>{/if}{@render inline(item.segments)}
+						<li class="wrap-anywhere {indentClass(item.level)}">
+							{#if item.checked !== null}<span aria-hidden="true" class="text-primary-400">{item.checked ? '☑ ' : '☐ '}</span><span class="sr-only">{item.checked ? 'Done:' : 'Not done:'}</span>{/if}{@render inline(item.segments)}
 						</li>
 					{/each}
 				</ol>
 			{:else}
-				<ul class="md-list">
+				<ul class="mb-5 list-disc space-y-1 pl-6 leading-7 marker:text-primary-400 last:mb-0">
 					{#each block.items as item, j (j)}
-						<li class="md-li" style="--md-level: {item.level}">
-							{#if item.checked !== null}<span aria-hidden="true">{item.checked ? '☑ ' : '☐ '}</span><span class="sr-only">{item.checked ? 'Done:' : 'Not done:'}</span>{/if}{@render inline(item.segments)}
+						<li class="wrap-anywhere {indentClass(item.level)}">
+							{#if item.checked !== null}<span aria-hidden="true" class="text-primary-400">{item.checked ? '☑ ' : '☐ '}</span><span class="sr-only">{item.checked ? 'Done:' : 'Not done:'}</span>{/if}{@render inline(item.segments)}
 						</li>
 					{/each}
 				</ul>
 			{/if}
 		{:else if block.type === 'table'}
-			<div class="md-table-wrap">
-				<table class="md-table">
+			<div class="mb-5 overflow-x-auto last:mb-0">
+				<table class="w-full border-collapse text-sm">
 					<thead>
-						<tr>
-							{#each block.header as cell, j (j)}<th scope="col">{@render inline(cell)}</th>{/each}
+						<tr class="border-b border-surface-700">
+							{#each block.header as cell, j (j)}<th scope="col" class="px-3 py-2 text-left font-medium text-surface-200 wrap-anywhere">{@render inline(cell)}</th>{/each}
 						</tr>
 					</thead>
-					<tbody>
+					<tbody class="divide-y divide-surface-800">
 						{#each block.rows as row, r (r)}
 							<tr>
-								{#each row as cell, c (c)}<td>{@render inline(cell)}</td>{/each}
+								{#each row as cell, c (c)}<td class="px-3 py-2 align-top wrap-anywhere">{@render inline(cell)}</td>{/each}
 							</tr>
 						{/each}
 					</tbody>
@@ -65,30 +82,3 @@
 		{/if}
 	{/each}
 </div>
-
-<style>
-	.md { min-width: 0; }
-	.md-p { margin: 0 0 1.1rem; line-height: 1.75; overflow-wrap: anywhere; }
-	.md-p:last-child, .md-list:last-child { margin-bottom: 0; }
-	.md-h { margin: 1.75rem 0 0.75rem; line-height: 1.3; font-weight: 650; overflow-wrap: anywhere; }
-	.md-h:first-child { margin-top: 0; }
-	.md-h2 { font-size: 1.45rem; }
-	.md-h3 { font-size: 1.22rem; }
-	.md-h4 { font-size: 1.08rem; }
-	.md-h5, .md-h6 { font-size: 1rem; }
-	.md-list { margin: 0 0 1.1rem; padding-left: 1.4rem; line-height: 1.7; }
-	.md-li { margin-left: calc(var(--md-level, 0) * 1.25rem); overflow-wrap: anywhere; }
-	.md-li::marker { color: var(--color-primary-300); }
-	.md-quote { margin: 0 0 1.1rem; padding: 0.25rem 0 0.25rem 1rem; border-left: 3px solid var(--border); color: var(--color-surface-200); }
-	.md-hr { border: 0; border-top: 1px solid var(--border); margin: 1.5rem 0; }
-	.md-code { font-family: var(--font-mono); font-size: 0.85em; background: rgba(255,255,255,0.07); border: 1px solid var(--border-dim); padding: 0.08em 0.35em; overflow-wrap: anywhere; }
-	.md-pre { margin: 0 0 1.1rem; padding: 1rem; overflow-x: auto; background: rgba(255,255,255,0.035); border: 1px solid var(--border); font-family: var(--font-mono); font-size: 0.82rem; line-height: 1.65; }
-	.md-link { color: var(--color-primary-300); text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
-	.md-link:hover { color: var(--color-primary-200); }
-	.md-link:focus-visible { outline: 2px solid var(--color-primary-300); outline-offset: 2px; }
-	.md-table-wrap { overflow-x: auto; margin: 0 0 1.1rem; border: 1px solid var(--border); }
-	.md-table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }
-	.md-table th, .md-table td { padding: 0.55rem 0.75rem; text-align: left; vertical-align: top; border-bottom: 1px solid var(--border-dim); overflow-wrap: anywhere; }
-	.md-table th { font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--color-surface-200); background: rgba(255,255,255,0.04); }
-	.md-table tbody tr:last-child td { border-bottom: 0; }
-</style>

@@ -1,0 +1,88 @@
+import { env } from '$env/dynamic/private';
+import { fail } from '@sveltejs/kit';
+import type { Actions, PageServerLoad } from './$types';
+
+type Row = {
+    calls?:number; p95_ms?:number; errors?:number; bytes?:number; helpful?:number;
+    context_calls?:number; abstained?:number; source_count?:number;
+    actions?: {tool:string;action:string;calls:number;errors:number}[];
+    people?:string[]; projects?:string[];
+	id: string; title?: string; name?: string; text?: string; summary?: string; category?: string;
+	kind?: string; occurred_at?: string; status?: string; actor?: string; query?: string;
+	results?: {category:string; id:string; excerpt:string; title:string}[]; evidence?: {category:string; id:string; excerpt:string}[] | {signals:string[]; plan_age_days?:number};
+	body?: {name:string; root:string; operation:string; content:string; expectedSha256?:string};
+};
+type Result = {subscriptions?: Row[]; items?: Row[]; results?: Row[]; id?: string; partial?: boolean; status?: string;
+	calls?: number; abstained?: number; p95_ms?: number; bytes?: number; ratings?: Record<string,number>};
+
+async function call(tool:string, action:string, args:Record<string,unknown>={}):Promise<Result> {
+	if (!env.HUB_DASHBOARD_TOKEN) throw new Error('Unavailable');
+	const response = await fetch('http://personal-hub:3122/tools/'+tool,{
+		method:'POST', redirect:'error', signal:AbortSignal.timeout(25000),
+		headers:{Authorization:'Bearer '+env.HUB_DASHBOARD_TOKEN,'Content-Type':'application/json'},
+		body: JSON.stringify({action,args})
+	});
+	if (!response.ok) throw new Error('Unavailable');
+	return response.json();
+}
+
+const views: Record<string,string[]> = {
+	Today:['work','brief'], Inbox:['radar','inbox'], Ask:[], People:['atlas','people'],
+	Projects:['atlas','projects'], Library:['atlas','sources'], Timeline:['atlas','timeline'],
+	Opportunities:['atlas','opportunities'], Research:['radar','subscriptions'],
+	Agents:['operations','summary'], Approvals:['changes','pending'], History:['changes','history']
+};
+
+export const load:PageServerLoad = async ({url})=>{
+	const requested = url.searchParams.get('view') || 'Today';
+	const view = Object.hasOwn(views,requested) ? requested : 'Today';
+	const [tool,action] = views[view];
+	const base = {view,views:Object.keys(views)};
+	try {
+		const filters:Record<string,string>={};
+        if (view==='Timeline' || view==='Library') {
+            for(const key of ['person','project','query','category']) {
+                const value=url.searchParams.get(key);
+                if(value) filters[key]=value.slice(0,256);
+            }
+        }
+        const result = tool ? await call(tool,action,filters) : {};
+		return {...base,result:{...result,items:result.items ?? result.subscriptions},error:false};
+	} catch {
+		return {...base,result:{} as Result,error:true};
+	}
+};
+
+export const actions:Actions = {
+	default:async ({request})=>{
+		const form = await request.formData();
+		const get = (name:string)=>String(form.get(name) || '').trim();
+		const id = get('id'), query = get('query'), decision=get('decision');
+		try {
+			switch(get('intent')){
+				case 'ask':
+					if(!query || query.length>500) return fail(400,{message:'Enter a shorter search.'});
+					return {answer:await call('focus','context',{query,semantic:true}), query};
+				case 'rate':
+					await call('focus','rate',{id,rating:get('rating')});
+					return {message:'Feedback recorded.'};
+				case 'watch':
+					await call('radar','subscribe',{query,interval_days:Number(get('days'))});
+					return {message:'Saved research monitor.'};
+				case 'stop':
+					await call('radar','unsubscribe',{id});
+					return {message:'Monitor stopped.'};
+				case 'review':
+					await call('radar','review',{id,decision});
+					return {message:decision==='accept'?'Accepted.':'Dismissed.'};
+				case 'change': {
+					const result=await call('changes','review',{id,decision});
+					return {message:'Change status — '+result.status};
+				}
+			}
+			return fail(400,{message:'Unknown request.'});
+		} catch {
+			return fail(502,{message:'Could not confirm the result. Check the latest state before retrying.'});
+		}
+	}
+};

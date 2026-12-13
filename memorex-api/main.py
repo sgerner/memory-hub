@@ -134,25 +134,61 @@ except Exception as e:
     logger.warning(f"Failed to load cross-encoder: {e}")
     reranker_model = None
 
+def _sigmoid(logit: float) -> float:
+    if logit >= 0:
+        return 1.0 / (1.0 + math.exp(-logit))
+    exp_x = math.exp(logit)
+    return exp_x / (1.0 + exp_x)
+
+
+def _candidate_recency_multiplier(cand: Dict[str, Any], recency_decay: Optional[float] = None) -> float:
+    raw = cand.pop("_recency_multiplier", None)
+    if recency_decay is not None and recency_decay <= 0:
+        return 1.0
+    if raw is None and "recency_multiplier" in cand:
+        raw = cand.get("recency_multiplier")
+    if raw is None and isinstance(cand.get("explanation"), dict):
+        raw = cand["explanation"].get("recency_multiplier")
+    if raw is None:
+        return 1.0
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+
+
 def rerank_candidates(
     query_text: str,
     candidates: list[Dict[str, Any]],
     limit: int,
     explain: bool = False,
     diagnostics: Optional[Dict[str, Any]] = None,
+    recency_decay: Optional[float] = None,
 ) -> list[Dict[str, Any]]:
+    multipliers = [_candidate_recency_multiplier(cand, recency_decay=recency_decay) for cand in candidates]
+    decay_requested = bool(recency_decay is not None and recency_decay > 0)
     reranker_applied = False
     if reranker_model and candidates:
         pairs = [(query_text, str(cand.get("document", ""))) for cand in candidates]
         try:
             scores = [float(score) for score in reranker_model.predict(pairs)]
-            for cand, score in zip(candidates, scores):
+            for cand, score, multiplier in zip(candidates, scores, multipliers):
+                rerank_score = _sigmoid(score) * multiplier
                 cand["cross_encoder_score"] = score
+                cand["rerank_score"] = rerank_score
                 if explain:
+                    decay_applied = decay_requested or (recency_decay is None and multiplier != 1.0)
                     cand_explanation = cand.setdefault("explanation", {})
                     cand_explanation["cross_encoder_score"] = score
-                    cand_explanation["ranked_by"] = "cross_encoder"
-            candidates.sort(key=lambda item: item.get("cross_encoder_score", -9999), reverse=True)
+                    cand_explanation["rerank_score"] = rerank_score
+                    cand_explanation["ranked_by"] = "cross_encoder_recency" if decay_applied else "cross_encoder"
+            candidates.sort(
+                key=lambda item: (
+                    item.get("rerank_score", -9999),
+                    item.get("cross_encoder_score", -9999),
+                ),
+                reverse=True,
+            )
             reranker_applied = True
         except Exception as e:
             logger.error(f"Error during reranking: {e}")
@@ -165,6 +201,7 @@ def rerank_candidates(
         for cand in sliced:
             if isinstance(cand.get("explanation"), dict):
                 cand["explanation"]["cross_encoder_score"] = None
+                cand["explanation"]["rerank_score"] = None
                 cand["explanation"]["ranked_by"] = "hybrid"
     return sliced
 
@@ -242,6 +279,38 @@ def ensure_vector_indexes():
                             logger.info("Creating operational index %s on %s", index_name, table_name)
                             cur.execute(create_sql.format(name=index_name))
                             logger.info("Operational index ready: %s", index_name)
+
+                    if category == "emails" and {"in_reply_to", "references_ids"}.issubset(existing_cols):
+                        thread_parents_index_name = f"{table_name}_thread_parents_gin_idx"
+                        cur.execute(
+                            """
+                            SELECT i.indisvalid AND i.indisready AS ready
+                            FROM pg_index i
+                            JOIN pg_class c ON c.oid = i.indexrelid
+                            WHERE c.relname = %s
+                            """,
+                            (thread_parents_index_name,),
+                        )
+                        thread_parents_status = cur.fetchone()
+                        if thread_parents_status and not thread_parents_status["ready"]:
+                            logger.info(
+                                "Dropping invalid email thread index %s on %s",
+                                thread_parents_index_name,
+                                table_name,
+                            )
+                            cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {thread_parents_index_name}")
+                            thread_parents_status = None
+                        if not thread_parents_status:
+                            logger.info(
+                                "Creating email thread index %s on %s",
+                                thread_parents_index_name,
+                                table_name,
+                            )
+                            cur.execute(
+                                f"CREATE INDEX CONCURRENTLY {thread_parents_index_name} ON {table_name} "
+                                f"USING gin ({email_thread_parent_tokens_sql()})"
+                            )
+                            logger.info("Email thread index ready: %s", thread_parents_index_name)
 
                     index_name = f"{table_name}_embedding_halfvec_hnsw_idx"
                     cur.execute("SELECT to_regclass(%s)", (f"public.{index_name}",))
@@ -602,7 +671,12 @@ class MultiSearchQuery(BaseModel):
     def metadata_is_valid(cls, value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         return validate_search_metadata(value)
 
+MAIL_GUARD_FIELDS = ("account", "folder", "uid", "uidvalidity", "message_id",
+                     "sender", "subject", "date", "thread_headers_version")
+
+
 class MemoryUpdate(BaseModel):
+    expected_mail: Optional[Dict[str, Optional[str]]] = None
     id: str
     category: str
     content: Optional[str] = None
@@ -619,6 +693,7 @@ class MemorySupersede(BaseModel):
     previous_metadata: Optional[Dict[str, Any]] = None
     embedding_text: Optional[str] = None
     related_to: Optional[List[str]] = None
+    inherit_project_scope: bool = True
 
 class MemoryDelete(BaseModel):
     id: str
@@ -931,6 +1006,40 @@ def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, ali
         return None
     return f"({alias}.lifecycle_status IS NULL OR {alias}.lifecycle_status = 'active')"
 
+NUMERIC_METADATA_REGEX = r"^-?(0|[1-9][0-9]*)([.][0-9]+)?$"
+NUMERIC_METADATA_PATTERN = re.compile(NUMERIC_METADATA_REGEX)
+
+def parse_numeric_filter_value(value: Any, key: str) -> Optional[str]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return str(value) if math.isfinite(value) else None
+    # Keep exact matches for numeric-looking string identifiers, e.g. project names.
+    if isinstance(value, str) and key in {"score", "confidence", "importance", "priority", "delta"}:
+        trimmed = value.strip()
+        if trimmed and NUMERIC_METADATA_PATTERN.fullmatch(trimmed):
+            return trimmed
+    return None
+
+def _numeric_guarded_predicate(col_expr: str, op: str) -> str:
+    trimmed_col = f"btrim({col_expr})"
+    if op == "!=":
+        return (
+            f"(CASE WHEN {trimmed_col} ~ '{NUMERIC_METADATA_REGEX}' "
+            f"THEN {trimmed_col}::numeric IS DISTINCT FROM %s::numeric ELSE TRUE END)"
+        )
+    if op == "in":
+        return (
+            f"(CASE WHEN {trimmed_col} ~ '{NUMERIC_METADATA_REGEX}' "
+            f"THEN {trimmed_col}::numeric = ANY(%s::numeric[]) ELSE FALSE END)"
+        )
+    return (
+        f"(CASE WHEN {trimmed_col} ~ '{NUMERIC_METADATA_REGEX}' "
+        f"THEN {trimmed_col}::numeric {op} %s::numeric ELSE FALSE END)"
+    )
+
 def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t", include_inactive: bool = True, project: Optional[str] = None) -> tuple[str, list[Any]]:
     where_clauses: list[str] = []
     where_vals: list[Any] = []
@@ -959,8 +1068,13 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
             if value is None:
                 where_clauses.append(f"{alias}.{safe_key} IS NULL")
             else:
-                where_clauses.append(f"{alias}.{safe_key} = %s")
-                where_vals.append(str(value))
+                numeric_val = parse_numeric_filter_value(value, safe_key)
+                if numeric_val is not None:
+                    where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "="))
+                    where_vals.append(numeric_val)
+                else:
+                    where_clauses.append(f"{alias}.{safe_key} = %s")
+                    where_vals.append(str(value))
 
     if filters:
         for f in filters:
@@ -971,8 +1085,15 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                 if safe_key not in existing_cols:
                     unsatisfiable = True
                     continue
-                where_clauses.append(f"{alias}.{safe_key} = ANY(%s)")
-                where_vals.append(in_vals)
+                numeric_in_vals = [parse_numeric_filter_value(item, safe_key) for item in in_vals]
+                if isinstance(f.value, list) and all(type(v) in (int, float) for v in f.value):
+                    numeric_in_vals = [parse_numeric_filter_value(item, safe_key) for item in f.value]
+                if all(item is not None for item in numeric_in_vals):
+                    where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "in"))
+                    where_vals.append(numeric_in_vals)
+                else:
+                    where_clauses.append(f"{alias}.{safe_key} = ANY(%s)")
+                    where_vals.append(in_vals)
             elif op == "!=":
                 if f.value is not None and not isinstance(f.value, (str, int, float, bool)):
                     raise ValueError("Filter operator '!=' requires a scalar or null value")
@@ -980,8 +1101,13 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                     if f.value is None:
                         unsatisfiable = True
                     continue
-                where_clauses.append(f"{alias}.{safe_key} IS DISTINCT FROM %s")
-                where_vals.append(None if f.value is None else str(f.value))
+                numeric_val = parse_numeric_filter_value(f.value, safe_key)
+                if numeric_val is not None:
+                    where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "!="))
+                    where_vals.append(numeric_val)
+                else:
+                    where_clauses.append(f"{alias}.{safe_key} IS DISTINCT FROM %s")
+                    where_vals.append(None if f.value is None else str(f.value))
             elif op == "contains":
                 if f.value is None or not isinstance(f.value, (str, int, float, bool)):
                     raise ValueError("Filter operator 'contains' requires a non-null scalar value")
@@ -999,16 +1125,26 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                 if f.value is None:
                     where_clauses.append(f"{alias}.{safe_key} IS NULL")
                 else:
-                    where_clauses.append(f"{alias}.{safe_key} = %s")
-                    where_vals.append(str(f.value))
+                    numeric_val = parse_numeric_filter_value(f.value, safe_key)
+                    if numeric_val is not None:
+                        where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "="))
+                        where_vals.append(numeric_val)
+                    else:
+                        where_clauses.append(f"{alias}.{safe_key} = %s")
+                        where_vals.append(str(f.value))
             else:
                 if f.value is None or not isinstance(f.value, (str, int, float, bool)):
                     raise ValueError(f"Filter operator '{op}' requires a non-null scalar value")
                 if safe_key not in existing_cols:
                     unsatisfiable = True
                     continue
-                where_clauses.append(f"{alias}.{safe_key} {op} %s")
-                where_vals.append(str(f.value))
+                numeric_val = parse_numeric_filter_value(f.value, safe_key)
+                if numeric_val is not None:
+                    where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", op))
+                    where_vals.append(numeric_val)
+                else:
+                    where_clauses.append(f"{alias}.{safe_key} {op} %s")
+                    where_vals.append(str(f.value))
 
     if unsatisfiable:
         return ("WHERE FALSE", [])
@@ -1107,6 +1243,7 @@ def combine_candidates(
                 except Exception:
                     pass
         row["score"] = score
+        row["_recency_multiplier"] = recency_multiplier
         if explain:
             has_vector = row.get("distance") is not None
             has_lexical = float(row.get("lexical_rank") or 0) > 0 or not has_vector
@@ -1123,6 +1260,7 @@ def combine_candidates(
                 "recency_multiplier": recency_multiplier,
                 "hybrid_score": score,
                 "cross_encoder_score": None,
+                "rerank_score": None,
                 "ranked_by": "hybrid",
             }
         results.append(row)
@@ -1397,32 +1535,59 @@ def thread_reference_tokens(value: Any) -> List[str]:
     return tokens
 
 
+def email_thread_parent_tokens_sql(alias: str = "") -> str:
+    prefix = f"{alias}." if alias else ""
+    return (
+        "array_remove("
+        "regexp_split_to_array("
+        f"translate(lower(coalesce({prefix}in_reply_to, '') || ' ' || coalesce({prefix}references_ids, '')), '<>', '  '), "
+        "'\\s+'), "
+        "'')"
+    )
+
+
 def build_email_thread_sql(table_name: str, columns: set[str]) -> str:
     # Each ID enters the frontier once, even if every reply references all
     # earlier messages. A path-based UNION ALL would enumerate every route.
     active = active_lifecycle_clause(columns, False, alias="e")
+    active_sql = f"AND {active}" if active else ""
+    parent_tokens = email_thread_parent_tokens_sql("e")
+    msg_expr = "lower(btrim(coalesce(e.message_id, ''), ' <>'))"
     fields = columns & {"message_id", "in_reply_to", "references_ids", "date", "sent_at_epoch",
                         "created_at", "sender", "receiver", "subject", "thread_headers_version"}
     return f"""
-WITH RECURSIVE mailbox AS MATERIALIZED (
-    SELECT e.id, lower(btrim(e.message_id, ' <>')) AS msg,
-           regexp_split_to_array(translate(lower(concat_ws(' ', e.in_reply_to, e.references_ids)),
-                                            '<>', '  '), '\\s+') AS parents
+WITH RECURSIVE thread AS (
+    SELECT e.id, e.account, {msg_expr} AS msg, {parent_tokens} AS parents
     FROM {table_name} e
-    JOIN {table_name} seed ON seed.id = %s AND seed.account = e.account
-    WHERE btrim(e.account) <> '' AND btrim(e.message_id, ' <>') <> ''
-          {f"AND {active}" if active else ""}
-), thread AS (
-    SELECT * FROM mailbox WHERE id = %s
+    WHERE e.id = %s
+      AND btrim(coalesce(e.account, '')) <> ''
+      AND {msg_expr} <> ''
+      {active_sql}
     UNION
-    SELECT m.* FROM thread t JOIN mailbox m
-      ON m.msg = ANY(t.parents) OR t.msg = ANY(m.parents)
+    SELECT next_row.id, next_row.account, next_row.msg, next_row.parents
+    FROM thread t
+    CROSS JOIN LATERAL (
+        SELECT e.id, e.account, {msg_expr} AS msg, {parent_tokens} AS parents
+        FROM {table_name} e
+        WHERE e.account = t.account
+          AND {msg_expr} = ANY(t.parents)
+          {active_sql}
+        UNION ALL
+        SELECT e.id, e.account, {msg_expr} AS msg, {parent_tokens} AS parents
+        FROM {table_name} e
+        WHERE e.account = t.account
+          AND {parent_tokens} @> ARRAY[t.msg]
+          AND {msg_expr} <> ''
+          {active_sql}
+    ) AS next_row
 ), bounded AS MATERIALIZED (
     SELECT id FROM thread LIMIT %s
 )
 SELECT m.id, LEFT(m.document::text, %s) AS document,
        {metadata_projection_for_columns(fields, 'm')}
-FROM bounded JOIN {table_name} m USING (id)
+FROM {table_name} m
+WHERE m.id = ANY(ARRAY(SELECT id FROM bounded))
+ORDER BY m.id
 """
 
 
@@ -1517,6 +1682,30 @@ def email_message_id(metadata: Dict[str, Any]) -> Optional[str]:
         return None
     return normalize_message_id(metadata.get("message_id"))
 
+def bind_legacy_mail(cur, metadata, document, has_lifecycle=True):
+    """Claim only one unchanged, epoch-less row. Never infer identity from UID alone."""
+    account, folder, uid = email_identity(metadata)
+    validity = metadata.get("uidvalidity")
+    signature = [metadata.get(k) for k in ("sender", "subject", "date")]
+    if not (account and folder and uid and validity and "message_id" in metadata
+            and all(isinstance(f, str) and f.strip() for f in signature)):
+        return None
+    active = "AND (lifecycle_status IS NULL OR lifecycle_status='active')" if has_lifecycle else ""
+    cur.execute(f"""
+        SELECT id FROM memory_emails
+        WHERE account=%s AND folder=%s AND uid=%s AND sender=%s AND subject=%s AND date=%s
+        AND NULLIF(uidvalidity,'') IS NULL AND NULLIF(message_id,'') IS NULL
+        AND document=%s {active} LIMIT 2 FOR UPDATE
+    """, (account,folder,uid,*signature,document))
+    matches = cur.fetchall()
+    if len(matches) != 1:
+        return None
+    mid = matches[0]["id"]
+    cur.execute("UPDATE memory_emails SET uidvalidity=%s,message_id=%s WHERE id=%s",
+                (str(validity),email_message_id(metadata) or "",mid))
+    return mid
+
+
 @app.post("/remember")
 def remember(data: MemoryCreate, token: str = Depends(verify_token)):
     try:
@@ -1541,6 +1730,11 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                         account, folder, uid = email_identity(metadata)
                         message_id = email_message_id(metadata)
                         uidvalidity = str(metadata["uidvalidity"]) if metadata.get("uidvalidity") is not None else None
+                        if account and folder and uid and uidvalidity and metadata.get("date"):
+                            with conn.cursor() as cur:
+                                # Serialize concurrent replays before checking any identity.
+                                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                                            (json.dumps([account, message_id or [folder,uid]]),))
                         if account and message_id:
                             with conn.cursor() as cur:
                                 cur.execute(
@@ -1591,6 +1785,19 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                                             "deduplicated": True,
                                         },
                                     }
+
+                                claimed = bind_legacy_mail(
+                                    cur, metadata, clean_content,
+                                    "lifecycle_status" in existing_columns(cur, table_name)
+                                    if metadata.get("date") else False,
+                                )
+                                if claimed is not None:
+                                    conn.commit()
+                                    invalidate_search_cache()
+                                    return {"success": True, "memory": {
+                                        "id": claimed, "document": data.content,
+                                        "metadata": metadata, "deduplicated": True,
+                                    }}
 
                     cols = [
                         "document",
@@ -1695,6 +1902,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
             max(1, min(int(data.limit or 10), 100)),
             explain=data.explain,
             diagnostics=rerank_diag,
+            recency_decay=data.recency_decay,
         )
 
         response: Dict[str, Any] = {"success": True, "results": results}
@@ -1800,7 +2008,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             for category in categories
             if category not in completed_categories and category not in failed_set
         ]
-        partial = bool(failed_categories or timed_out_categories)
+        partial = bool(failed_categories or timed_out_categories or lexical_timed_out)
 
         combined = combine_candidates("multi", combined, fetch_limit, data.recency_decay, explain=data.explain)
         combined = hydrate_candidates(combined)
@@ -1811,6 +2019,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             result_limit,
             explain=data.explain,
             diagnostics=rerank_diag,
+            recency_decay=data.recency_decay,
         )
 
         latency_ms = round((time.time() - started_at) * 1000, 2)
@@ -1996,9 +2205,20 @@ def get_memories_endpoint(
     email_strategy: Optional[str] = None,
     email_max_chars: int = 1500,
     email_require_no_attachments: bool = True,
+    document_max_chars: Optional[int] = None,
     token: str = Depends(verify_token),
 ):
     try:
+        if document_max_chars is not None:
+            if (
+                isinstance(document_max_chars, bool)
+                or document_max_chars < 1
+                or document_max_chars > 500000
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="document_max_chars must be between 1 and 500000",
+                )
         limit = max(1, min(int(limit), 250))
         offset = max(0, int(offset))
         table_name = table_for(category)
@@ -2040,16 +2260,23 @@ def get_memories_endpoint(
 
                 where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
+                if document_max_chars is not None:
+                    document_select = "LEFT(t.document::text, %s) AS document"
+                    select_vals: list[Any] = [int(document_max_chars)]
+                else:
+                    document_select = "t.document"
+                    select_vals = []
+
                 if before_id is not None:
-                    query = f"""SELECT t.id, t.document,
+                    query = f"""SELECT t.id, {document_select},
                                  {metadata_projection_for_columns(existing_cols, 't')}
                                  FROM {table_name} t {join_sql} {where_sql} ORDER BY t.id DESC LIMIT %s"""
-                    params = where_vals + [limit]
+                    params = select_vals + where_vals + [limit]
                 else:
-                    query = f"""SELECT t.id, t.document,
+                    query = f"""SELECT t.id, {document_select},
                                  {metadata_projection_for_columns(existing_cols, 't')}
                                  FROM {table_name} t {join_sql} {where_sql} ORDER BY id DESC LIMIT %s OFFSET %s"""
-                    params = where_vals + [limit, offset]
+                    params = select_vals + where_vals + [limit, offset]
 
                 cur.execute(query, params)
                 rows = cur.fetchall()
@@ -2073,8 +2300,27 @@ def get_memories_endpoint(
 def get_memory_endpoint(
     category: str,
     memory_id: str,
+    include_document: bool = True,
+    document_offset: Optional[int] = None,
+    document_limit: Optional[int] = None,
     token: str = Depends(verify_token),
 ):
+    if not include_document and (document_offset is not None or document_limit is not None):
+        raise HTTPException(
+            status_code=422,
+            detail="Cannot combine include_document=false with document_offset or document_limit",
+        )
+    if (document_offset is None) != (document_limit is None):
+        raise HTTPException(
+            status_code=422,
+            detail="document_offset and document_limit must both be provided together",
+        )
+    if document_offset is not None and document_limit is not None:
+        if document_offset < 0 or not 1 <= document_limit <= 16000:
+            raise HTTPException(
+                status_code=422,
+                detail="Expected document_offset >= 0 and document_limit 1-16000",
+            )
     try:
         with get_db_connection() as conn:
             table_name = table_for(category)
@@ -2083,22 +2329,51 @@ def get_memory_endpoint(
                 if not cur.fetchone()['to_regclass']:
                     raise HTTPException(status_code=404, detail="Memory not found")
                 columns = existing_columns(cur, table_name)
+                metadata_sql = metadata_projection_for_columns(columns, 't')
 
-                query = f"""SELECT id, document,
-                             {metadata_projection_for_columns(columns, 't')}
-                             FROM {table_name} t WHERE id = %s LIMIT 1"""
-                cur.execute(query, (memory_id,))
+                if not include_document:
+                    query = f"""SELECT id,
+                                 {metadata_sql}
+                                 FROM {table_name} t WHERE id = %s LIMIT 1"""
+                    cur.execute(query, (memory_id,))
+                elif document_offset is not None and document_limit is not None:
+                    query = f"""SELECT id,
+                                 SUBSTRING(COALESCE(document, '') FROM %s FOR %s) AS document,
+                                 CHAR_LENGTH(COALESCE(document, '')) AS document_length,
+                                 {metadata_sql}
+                                 FROM {table_name} t WHERE id = %s LIMIT 1"""
+                    cur.execute(query, (document_offset + 1, document_limit, memory_id))
+                else:
+                    query = f"""SELECT id, document,
+                                 {metadata_sql}
+                                 FROM {table_name} t WHERE id = %s LIMIT 1"""
+                    cur.execute(query, (memory_id,))
                 row = cur.fetchone()
                 if not row:
                     raise HTTPException(status_code=404, detail="Memory not found")
 
-                return {
-                    "success": True,
-                    "memory": {
+                if not include_document:
+                    memory_payload = {
+                        "id": row['id'],
+                        "metadata": row['metadata'],
+                    }
+                elif document_offset is not None and document_limit is not None:
+                    memory_payload = {
+                        "id": row['id'],
+                        "document": row['document'],
+                        "document_length": row['document_length'],
+                        "metadata": row['metadata'],
+                    }
+                else:
+                    memory_payload = {
                         "id": row['id'],
                         "document": row['document'],
                         "metadata": row['metadata'],
-                    },
+                    }
+
+                return {
+                    "success": True,
+                    "memory": memory_payload,
                 }
     except HTTPException:
         raise
@@ -2135,7 +2410,7 @@ def get_email_thread_endpoint(
                 if EMAIL_THREAD_REQUIRED_COLUMNS.issubset(columns):
                     cur.execute("SET LOCAL statement_timeout = '4s'")
                     cur.execute(build_email_thread_sql(table_name, columns),
-                                (parsed_id, parsed_id, EMAIL_THREAD_MAX_NODES + 1, EMAIL_THREAD_PREVIEW_CHARS))
+                                (parsed_id, EMAIL_THREAD_MAX_NODES + 1, EMAIL_THREAD_PREVIEW_CHARS))
                     rows = cur.fetchall()
                 if not rows:
                     anchor = _fetch_single_active_email(cur, table_name, columns, parsed_id)
@@ -2228,12 +2503,29 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                     set_vals.append(sanitize(str(v)))
                 
             set_vals.append(memory_id)
+            guard = ""
+            if data.expected_mail is not None:
+                if data.category != "emails" or set(data.expected_mail) != set(MAIL_GUARD_FIELDS):
+                    raise HTTPException(422, "Incomplete email identity")
+                # Only trusted constant column names are interpolated.
+                with conn.cursor() as cur:
+                    columns = existing_columns(cur, table_name)
+                for key in MAIL_GUARD_FIELDS:
+                    if key in columns:
+                        guard += f" AND {key} IS NOT DISTINCT FROM %s"
+                        set_vals.append(data.expected_mail[key])
+                    elif data.expected_mail[key] is not None:
+                        raise HTTPException(409, "Mailbox identity changed")
+                if "lifecycle_status" in columns:
+                    guard += " AND coalesce(lifecycle_status,'active')='active'"
             set_sql = ", ".join(set_clauses)
             
             for attempt in range(2):
                 try:
                     with conn.cursor() as cur:
-                        cur.execute(f"UPDATE {table_name} SET {set_sql} WHERE id = %s", set_vals)
+                        cur.execute(f"UPDATE {table_name} SET {set_sql} WHERE id = %s{guard}", set_vals)
+                        if cur.rowcount == 0 and data.expected_mail is not None:
+                            raise HTTPException(409, "Mailbox identity changed")
                         if cur.rowcount == 0:
                             raise HTTPException(status_code=404, detail="Memory not found")
                     break
@@ -2282,12 +2574,43 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
         metadata.update(supersedes_category=data.previous_category, supersedes_id=str(previous_id))
         previous_metadata.update(superseded_by_category=data.category, superseded_by_id="")
 
+        explicit_scope_keys = ("project", "repo", "repository")
+        all_scope_keys = ("project", "repo", "repository", "enrichment_project")
+        has_explicit_scope = any(
+            safe_metadata_key(k) in explicit_scope_keys and v is not None and str(v).strip() != ""
+            for k, v in metadata.items()
+        )
+
         # Ensure schema columns before the write transaction because _ensure_table commits.
         with get_db_connection() as ddl_conn:
             with ddl_conn.cursor() as cur:
                 cur.execute("SELECT to_regclass(%s)", (prev_table_name,))
                 if not cur.fetchone()['to_regclass']:
                     raise HTTPException(status_code=404, detail="Memory not found")
+                if data.inherit_project_scope and not has_explicit_scope:
+                    prev_cols = existing_columns(cur, prev_table_name)
+                    scope_cols = [col for col in all_scope_keys if col in prev_cols]
+                    if scope_cols:
+                        cur.execute(
+                            f"SELECT {', '.join(scope_cols)} FROM {prev_table_name} WHERE id = %s",
+                            (previous_id,),
+                        )
+                        prev_row = cur.fetchone()
+                        if prev_row:
+                            inherited_scope: dict[str, str] = {}
+                            for key in explicit_scope_keys:
+                                if key in prev_row and prev_row[key] is not None:
+                                    cleaned = sanitize(str(prev_row[key])).strip()
+                                    if cleaned:
+                                        inherited_scope[key] = cleaned
+                            if not inherited_scope and "enrichment_project" in prev_row and prev_row["enrichment_project"] is not None:
+                                cleaned = sanitize(str(prev_row["enrichment_project"])).strip()
+                                if cleaned:
+                                    inherited_scope["project"] = cleaned
+                            for scope_key, scope_val in inherited_scope.items():
+                                for existing_key in [k for k in list(metadata.keys()) if safe_metadata_key(k) == scope_key]:
+                                    del metadata[existing_key]
+                                metadata[scope_key] = scope_val
             if data.previous_category == data.category:
                 _ensure_table(ddl_conn, data.category, {**previous_metadata, **metadata})
             else:

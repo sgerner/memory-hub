@@ -1,0 +1,27 @@
+# Standalone project on the existing gateway network. No public listener.
+name: hub-personal
+services:
+  personal-hub:
+    build:
+      context: ./agent-gateway
+      dockerfile: Dockerfile.personal
+    user: "${HUB_UID:-1000}:${HUB_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    environment:
+      MEMORY_GATEWAY_TOKEN: ${MEMORY_GATEWAY_TOKEN:?Set MEMORY_GATEWAY_TOKEN}
+      HUB_HOSTS: ${HUB_HOSTS:-127.0.0.1:3122,localhost:3122,personal-hub:3122}
+    ports: ["127.0.0.1:3122:3122"]
+    networks: [memory-internal, clients]
+    volumes:
+      - ${HUB_HOME:?Set HUB_HOME}/private:/private:ro
+      - ${HUB_HOME:?Set HUB_HOME}/state:/state
+networks:
+  memory-internal:
+    external: true
+    name: ${HUB_NETWORK:-memory-internal}
+  clients:
+    name: hub-clients
+    internal: true

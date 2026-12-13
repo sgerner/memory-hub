@@ -1,3 +1,4 @@
+import { error } from '@sveltejs/kit';
 import {
 	THREAD_LIMIT,
 	buildProvenanceDetails,
@@ -12,6 +13,7 @@ import {
 	type ThreadPage
 } from '../memory-reader.ts';
 import { formatMemoryDate, parseMemoryDate } from '../provenance.ts';
+import { validateMemoryReference } from './memory-reference.ts';
 
 export type GatewayGet = <T>(path: string) => Promise<T>;
 
@@ -53,21 +55,41 @@ export async function loadMemoryReader(
 	searchParams: { get(name: string): string | null },
 	originals = true
 ): Promise<MemoryReaderData> {
-	const raw = await get<unknown>(`/v1/memories/${enc(category)}/${enc(id)}`);
-	const memory = normalizeMemory(raw, category, id);
-	const isEmail = memory.category === 'emails';
+	validateMemoryReference(category, id, 400);
 	const offset = parseThreadOffset(searchParams);
+	let raw: unknown;
+	let threadResult: PromiseSettledResult<unknown> | null = null;
+	let attachmentsResult: PromiseSettledResult<unknown> | null = null;
+
+	if (category === 'emails') {
+		const encodedId = enc(id);
+		const [memoryResult, settledThread, settledAttachments] = await Promise.allSettled([
+			get<unknown>(`/v1/memories/emails/${encodedId}`),
+			get<unknown>(`/v1/memories/emails/${encodedId}/thread?limit=${THREAD_LIMIT}&offset=${offset}`),
+			originals ? get<unknown>(`/v1/memories/emails/${encodedId}/attachments`) : Promise.resolve({ attachments: [] })
+		]);
+		if (memoryResult.status === 'rejected') {
+			throw memoryResult.reason;
+		}
+		raw = memoryResult.value;
+		threadResult = settledThread;
+		attachmentsResult = settledAttachments;
+	} else {
+		raw = await get<unknown>(`/v1/memories/${enc(category)}/${enc(id)}`);
+	}
+
+	const memory = normalizeMemory(raw, category, id);
+	if (memory.category !== category || memory.id !== id) {
+		throw error(400, 'Invalid memory reference.');
+	}
+	const isEmail = memory.category === 'emails';
 
 	let thread: ThreadPage | null = null;
 	let threadUnavailable = false;
 	let attachments: Attachment[] = [];
 	let attachmentsUnavailable = false;
 
-	if (isEmail) {
-		const [threadResult, attachmentsResult] = await Promise.allSettled([
-			get<unknown>(`/v1/memories/emails/${enc(memory.id)}/thread?limit=${THREAD_LIMIT}&offset=${offset}`),
-			originals ? get<unknown>(`/v1/memories/emails/${enc(memory.id)}/attachments`) : Promise.resolve({ attachments: [] })
-		]);
+	if (isEmail && threadResult && attachmentsResult) {
 		if (threadResult.status === 'fulfilled') {
 			thread = normalizeThread(threadResult.value, offset, THREAD_LIMIT, memory.id);
 		} else {

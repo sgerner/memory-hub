@@ -1,0 +1,890 @@
+"""Temporal fact supersession and as-of history over the Atlas records store.
+
+Chronicle keeps one linear, valid-time chain per fact slot in the same SQLite
+database as Atlas. Each assertion is also an Atlas record created through the
+Atlas ``record`` action, so sources, entities, and records stay shared. A
+later assertion for the same slot supersedes the previous version: the
+previous interval closes at the new ``valid_from`` and the new row traces it
+through ``supersedes``. Evidence is required for every assertion, either an
+existing Atlas source reference or inline evidence text.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import unicodedata
+from contextlib import closing
+from datetime import datetime, timezone
+
+import atlas
+
+__all__ = ["run"]
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_time(value, field="occurred_at"):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"{field} must be an ISO date or epoch timestamp")
+    if isinstance(value, str) and not value.strip():
+        raise ValueError(f"{field} must be an ISO date or epoch timestamp")
+    if isinstance(value, (int, float)) or (
+        isinstance(value, str) and re.fullmatch(r"-?\d+(?:\.\d+)?", value.strip())
+    ):
+        try:
+            return datetime.fromtimestamp(float(value), timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError) as exc:
+            raise ValueError(f"{field} must be an ISO date or epoch timestamp") from exc
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{field} must be an ISO date or epoch timestamp") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
+def _dt(value):
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _norm(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).casefold()
+    return " ".join(re.findall(r"[\w]+", value, flags=re.UNICODE))
+
+
+def _limit(value, default=50, maximum=100):
+    if value is None:
+        return default
+    try:
+        return max(1, min(maximum, int(value)))
+    except (TypeError, ValueError):
+        raise ValueError("limit must be an integer")
+
+
+def _present(args, *names):
+    for name in names:
+        if name in args and args[name] is not None:
+            return True, args[name]
+    return False, None
+
+
+def _id_string(value, field):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ValueError(f"{field} must be a non-empty string")
+    text = str(value).strip()
+    if not text:
+        raise ValueError(f"{field} must be a non-empty string")
+    return text
+
+
+def _schema(db):
+    db.executescript(
+        """
+      CREATE TABLE IF NOT EXISTS chronicle_assertions(
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        assertion_id TEXT NOT NULL UNIQUE REFERENCES records(id) ON DELETE CASCADE,
+        fact_id TEXT NOT NULL, fact_key TEXT NOT NULL,
+        subject TEXT, subject_norm TEXT NOT NULL DEFAULT '',
+        subject_type TEXT,
+        predicate TEXT NOT NULL, predicate_norm TEXT NOT NULL,
+        kind TEXT NOT NULL, value_json TEXT NOT NULL, text TEXT NOT NULL,
+        valid_from TEXT NOT NULL, valid_to TEXT, explicit_valid_to TEXT,
+        recorded_at TEXT NOT NULL, recorded_by TEXT NOT NULL,
+        supersedes TEXT, conflict INTEGER NOT NULL DEFAULT 0,
+        evidence_json TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS predecessor ON chronicle_assertions(supersedes);
+      CREATE INDEX IF NOT EXISTS chronicle_slot
+        ON chronicle_assertions(fact_id,valid_from,recorded_at,seq);
+      CREATE INDEX IF NOT EXISTS chronicle_lookup
+        ON chronicle_assertions(subject_norm,predicate_norm);
+      CREATE INDEX IF NOT EXISTS chronicle_key
+        ON chronicle_assertions(fact_key);
+    """
+    )
+
+
+def _connect(path):
+    db = sqlite3.connect(path, timeout=15)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    return db
+
+
+def _rows(db, fact_id):
+    rows = [dict(r) for r in db.execute(
+        "SELECT * FROM chronicle_assertions WHERE fact_id=?", (fact_id,)
+    )]
+    rows.sort(key=lambda r: (_dt(r["valid_from"]), _dt(r["recorded_at"]), r["seq"]))
+    return rows
+
+
+def _recompute(db, rows):
+    for i, row in enumerate(rows):
+        computed_to = row["explicit_valid_to"]
+        if i + 1 < len(rows):
+            nxt_from = rows[i + 1]["valid_from"]
+            if computed_to is None or _dt(nxt_from) < _dt(computed_to):
+                computed_to = nxt_from
+        supersedes = rows[i - 1]["assertion_id"] if i else None
+        if row["valid_to"] != computed_to or row["supersedes"] != supersedes:
+            db.execute(
+                "UPDATE chronicle_assertions SET valid_to=?, supersedes=? WHERE assertion_id=?",
+                (computed_to, supersedes, row["assertion_id"]),
+            )
+            row["valid_to"] = computed_to
+            row["supersedes"] = supersedes
+
+
+def _repair(db):
+    orphans = [
+        r[0]
+        for r in db.execute(
+            "SELECT DISTINCT fact_id FROM chronicle_assertions a "
+            "WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.id=a.assertion_id) "
+            "OR (a.supersedes IS NOT NULL AND NOT EXISTS (SELECT 1 FROM chronicle_assertions b WHERE b.assertion_id=a.supersedes)) "
+            "OR (a.valid_to IS NOT a.explicit_valid_to AND NOT EXISTS (SELECT 1 FROM chronicle_assertions c WHERE c.supersedes=a.assertion_id))"
+        )
+    ]
+    if not orphans:
+        return
+    db.execute(
+        "DELETE FROM chronicle_assertions WHERE NOT EXISTS "
+        "(SELECT 1 FROM records r WHERE r.id=chronicle_assertions.assertion_id)"
+    )
+    for fact_id in orphans:
+        _recompute(db, _rows(db, fact_id))
+
+
+def _entity_names(db, ids):
+    result = {i: {"people": [], "projects": []} for i in ids}
+    if not ids:
+        return result
+    marks = ",".join("?" * len(ids))
+    for rid, typ, name in db.execute(
+        "SELECT re.record_id,re.type,e.name FROM record_entities re "
+        "JOIN entities e ON e.id=re.entity_id "
+        f"WHERE re.record_id IN ({marks}) ORDER BY re.type,e.name",
+        ids,
+    ):
+        key = "people" if typ == "person" else "projects" if typ == "project" else None
+        if key and name not in result[rid][key]:
+            result[rid][key].append(name)
+    return result
+
+
+def _version(row, chain, names_map):
+    index = {r["assertion_id"]: i for i, r in enumerate(chain)}
+    i = index[row["assertion_id"]]
+    superseded_by = chain[i + 1]["assertion_id"] if i + 1 < len(chain) else None
+    evidence = json.loads(row["evidence_json"])
+    names = names_map.get(row["assertion_id"], {"people": [], "projects": []})
+    return {
+        "id": row["assertion_id"],
+        "assertion_id": row["assertion_id"],
+        "fact_id": row["fact_id"],
+        "fact_key": row["fact_key"],
+        "subject": row["subject"],
+        "subject_type": row["subject_type"],
+        "predicate": row["predicate"],
+        "title": row["predicate"],
+        "kind": row["kind"],
+        "value": json.loads(row["value_json"]),
+        "text": row["text"],
+        "valid_from": row["valid_from"],
+        "valid_to": row["valid_to"],
+        "occurred_at": row["valid_from"],
+        "explicit_valid_to": row["explicit_valid_to"],
+        "recorded_at": row["recorded_at"],
+        "recorded_by": row["recorded_by"],
+        "created_by": row["recorded_by"],
+        "supersedes": row["supersedes"],
+        "previous_id": row["supersedes"],
+        "superseded_by": superseded_by,
+        "current": superseded_by is None,
+        "is_current": superseded_by is None,
+        "conflict": bool(row["conflict"]),
+        "evidence": evidence,
+        "source": evidence.get("source"),
+        "people": names["people"],
+        "projects": names["projects"],
+    }
+
+
+def _versions(db, rows, chain):
+    names_map = _entity_names(db, [r["assertion_id"] for r in rows])
+    return [_version(r, chain, names_map) for r in rows]
+
+
+def _canonical_value(raw):
+    if isinstance(raw, str):
+        value = raw.strip()
+        if not value:
+            raise ValueError("value is required as a non-empty string")
+        return value, json.dumps(value, ensure_ascii=False), value
+    if isinstance(raw, bool) or isinstance(raw, (int, float, dict, list)):
+        if isinstance(raw, (dict, list)) and not raw:
+            raise ValueError("value is required")
+        value_json = json.dumps(raw, sort_keys=True, ensure_ascii=False)
+        return raw, value_json, value_json
+    raise ValueError("value must be a string, number, boolean, object, or list")
+
+
+def _subject_from(args):
+    present, raw = _present(args, "subject")
+    if present:
+        if isinstance(raw, dict):
+            name = raw.get("name") or raw.get("label") or raw.get("value")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("subject name must be a non-empty string")
+            typ = raw.get("type") or raw.get("kind")
+            typ = {"person": "person", "people": "person",
+                   "project": "project", "projects": "project"}.get(typ, typ)
+            return name.strip(), typ if isinstance(typ, str) else None, True
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip(), None, True
+        raise ValueError("subject must be a non-empty string")
+    for key, typ in (("person", "person"), ("project", "project")):
+        present, raw = _present(args, key)
+        if present:
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError(f"{key} must be a non-empty string")
+            return raw.strip(), typ, True
+    for key, typ in (("people", "person"), ("projects", "project")):
+        raw = args.get(key)
+        if isinstance(raw, list) and raw and isinstance(raw[0], str) and raw[0].strip():
+            return raw[0].strip(), typ, True
+    return None, None, False
+
+
+def _lists(args, subject, subject_type):
+    people = args.get("people", [])
+    projects = args.get("projects", [])
+    if not isinstance(people, list):
+        raise ValueError("people must be a list of strings")
+    if not isinstance(projects, list):
+        raise ValueError("projects must be a list of strings")
+    for names, kind in ((people, "person"), (projects, "project")):
+        for name in names:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"{kind} names must be non-empty strings")
+    people = list(dict.fromkeys(p.strip() for p in people))
+    projects = list(dict.fromkeys(p.strip() for p in projects))
+    for key, target in (("person", people), ("project", projects)):
+        value = args.get(key)
+        if isinstance(value, str) and value.strip() and _norm(value) not in {
+            _norm(x) for x in target
+        }:
+            target.append(value.strip())
+    if subject and subject_type == "person" and _norm(subject) not in {
+        _norm(x) for x in people
+    }:
+        people.append(subject)
+    if subject and subject_type == "project" and _norm(subject) not in {
+        _norm(x) for x in projects
+    }:
+        projects.append(subject)
+    return people, projects
+
+
+def _predicate_from(args):
+    present, raw = _present(args, "predicate", "title")
+    if not present:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("predicate must be a non-empty string")
+    return raw.strip()
+
+
+def _ids_and_evidence(args):
+    """Split assertion-id arguments from evidence references.
+
+    ``id`` names the new assertion, except that ``category`` plus ``id`` with
+    no other source fields names an existing Atlas source as evidence,
+    mirroring Atlas ``ingest`` arguments.
+    """
+    _, assertion_id = _present(args, "assertion_id", "assertionId")
+    _, source_id = _present(args, "source_id", "sourceId")
+    _, id_value = _present(args, "id")
+    has_container = any(args.get(k) is not None for k in ("source", "evidence"))
+    category = args.get("category")
+    if assertion_id is None and id_value is not None:
+        if source_id is not None or has_container or category is None:
+            assertion_id = id_value
+    if assertion_id is not None:
+        assertion_id = _id_string(assertion_id, "id")
+    evidence_sid = source_id
+    if (
+        evidence_sid is None
+        and category is not None
+        and id_value is not None
+        and str(id_value) != str(assertion_id)
+    ):
+        evidence_sid = id_value
+
+    refs, texts, inline = [], [], []
+
+    def add_ref(cat, sid):
+        pair = (_id_string(cat, "category"), _id_string(sid, "id"))
+        if pair not in refs:
+            refs.append(pair)
+
+    def visit(item):
+        if isinstance(item, dict):
+            cat = item.get("category")
+            sid = item.get("id", item.get("source_id"))
+            if cat is not None or sid is not None:
+                add_ref(cat, sid)
+                body = item.get("text", item.get("content"))
+                if isinstance(item.get("title"), str) and isinstance(body, str):
+                    inline.append(item)
+                return
+            body = item.get("text", item.get("content", item.get("evidence")))
+            if isinstance(body, str) and body.strip():
+                texts.append(body.strip())
+            return
+        if isinstance(item, str):
+            text = item.strip()
+            if not text:
+                return
+            if ":" in text and " " not in text:
+                cat, sid = text.split(":", 1)
+                if cat and sid:
+                    add_ref(cat, sid)
+                    return
+            texts.append(text)
+            return
+        if isinstance(item, (list, tuple)):
+            for entry in item:
+                visit(entry)
+            return
+        raise ValueError("evidence must be a source reference or text")
+
+    if args.get("source") is not None:
+        visit(args["source"])
+    if args.get("evidence") is not None:
+        visit(args["evidence"])
+    if category is not None or evidence_sid is not None:
+        if not refs:
+            if category is None or evidence_sid is None:
+                raise ValueError("source requires both category and id")
+            add_ref(category, evidence_sid)
+    for key in ("evidence_text", "evidence_str"):
+        value = args.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise ValueError("evidence text must be a string")
+        if value.strip():
+            texts.append(value.strip())
+    return assertion_id, refs, texts, inline
+
+
+def _slot_ids(db, where, params):
+    return [
+        r[0]
+        for r in db.execute(
+            f"SELECT fact_id FROM chronicle_assertions WHERE {where} "
+            "GROUP BY fact_id ORDER BY MIN(seq)",
+            params,
+        )
+    ]
+
+
+def _resolve_query(db, args):
+    """Return (fact_ids or None for all slots, single assertion id or None)."""
+    present, fact_ref = _present(args, "fact_id", "fact_key", "key", "chain_id")
+    if present:
+        fact_ref = _id_string(fact_ref, "fact_id")
+        return _slot_ids(db, "fact_id=? OR fact_key=?", (fact_ref, fact_ref)), None
+    _, assertion_ref = _present(args, "assertion_id", "assertionId", "id")
+    subject, _, subject_supplied = _subject_from(args)
+    predicate = _predicate_from(args)
+    if assertion_ref is not None:
+        assertion_ref = _id_string(assertion_ref, "id")
+        row = db.execute(
+            "SELECT fact_id FROM chronicle_assertions WHERE assertion_id=?",
+            (assertion_ref,),
+        ).fetchone()
+        if row:
+            return [row[0]], assertion_ref
+        slots = _slot_ids(db, "fact_id=? OR fact_key=?", (assertion_ref, assertion_ref))
+        if slots:
+            return slots, None
+        if not subject_supplied and predicate is None:
+            return [], None
+    if not subject_supplied and predicate is None:
+        return None, None
+    clauses, params = [], []
+    if subject_supplied:
+        clauses.append("subject_norm=?")
+        params.append(_norm(subject))
+    if predicate is not None:
+        clauses.append("predicate_norm=?")
+        params.append(_norm(predicate))
+    return _slot_ids(db, " AND ".join(clauses), params), None
+
+
+def _valid_at(row, query, known):
+    if known is not None and _dt(row["recorded_at"]) > known:
+        return False
+    if query is None:
+        return True
+    if _dt(row["valid_from"]) > query:
+        return False
+    return row["valid_to"] is None or query < _dt(row["valid_to"])
+
+
+def _assert_response(db, row, chain, created, conflict, previous_row):
+    item = _versions(db, [row], chain)[0]
+    previous = _versions(db, [previous_row], chain)[0] if previous_row else None
+    return {
+        "item": item,
+        "assertion": item,
+        "fact": item,
+        "id": item["id"],
+        "assertion_id": item["id"],
+        "fact_id": item["fact_id"],
+        "fact_key": item["fact_key"],
+        "created": created,
+        "conflict": conflict,
+        "conflicting": conflict,
+        "changed": conflict,
+        "supersedes": item["supersedes"],
+        "previous_id": item["supersedes"],
+        "previous": previous,
+        "replaced": previous,
+        "value": item["value"],
+        "text": item["text"],
+        "predicate": item["predicate"],
+        "title": item["title"],
+        "subject": item["subject"],
+        "valid_from": item["valid_from"],
+        "valid_to": item["valid_to"],
+        "recorded_at": item["recorded_at"],
+        "source": item["source"],
+        "evidence": item["evidence"],
+    }
+
+
+def _resolve_assert_slot(db, explicit_fact, explicit_supersedes,
+                         subject, subject_supplied, subject_type, predicate):
+    """Find or create the fact slot for an assertion and inherit identity."""
+    def inherited(chain):
+        first = min(chain, key=lambda r: r["seq"]) if chain else None
+        return {
+            "predicate": predicate or (first["predicate"] if first else None),
+            "subject": subject or (first["subject"] if first else None),
+            "subject_type": subject_type or (first["subject_type"] if first else None),
+        }
+
+    def finish(fact_id, chain):
+        ident = inherited(chain)
+        if ident["predicate"] is None:
+            raise ValueError("predicate is required (or title)")
+        return fact_id, chain, ident
+
+    if explicit_supersedes is not None:
+        row = db.execute(
+            "SELECT fact_id FROM chronicle_assertions WHERE assertion_id=?",
+            (explicit_supersedes,),
+        ).fetchone()
+        if row:
+            return finish(row[0], _rows(db, row[0]))
+        slots = _slot_ids(
+            db, "fact_id=? OR fact_key=?", (explicit_supersedes, explicit_supersedes)
+        )
+        if slots:
+            return finish(slots[0], _rows(db, slots[0]))
+        raise ValueError("previous assertion not found")
+    if explicit_fact is not None:
+        slots = _slot_ids(db, "fact_id=? OR fact_key=?", (explicit_fact, explicit_fact))
+        if slots:
+            return finish(slots[0], _rows(db, slots[0]))
+        return finish(explicit_fact, [])
+    if predicate is None:
+        raise ValueError("predicate is required (or title)")
+    subject_norm = _norm(subject) if subject_supplied and subject else ""
+    predicate_norm = _norm(predicate)
+    slots = _slot_ids(
+        db, "subject_norm=? AND predicate_norm=?", (subject_norm, predicate_norm)
+    )
+    if slots:
+        return finish(slots[0], _rows(db, slots[0]))
+    if not subject_supplied:
+        pred_slots = _slot_ids(db, "predicate_norm=?", (predicate_norm,))
+        if len(pred_slots) == 1:
+            return finish(pred_slots[0], _rows(db, pred_slots[0]))
+    fact_key = f"{subject_norm}|{predicate_norm}" if subject_norm else predicate_norm
+    fact_id = "fact-" + hashlib.sha256(fact_key.encode()).hexdigest()[:24]
+    return finish(fact_id, [])
+
+
+def _assert(path, actor, args):
+    assertion_id, refs, texts, inline = _ids_and_evidence(args)
+    if not refs and not texts:
+        raise ValueError(
+            "evidence is required: supply a source reference or evidence text"
+        )
+    predicate = _predicate_from(args)
+    subject, subject_type, subject_supplied = _subject_from(args)
+    _lists(args, subject, subject_type)
+    kind_present, kind_raw = _present(args, "kind")
+    kind = _id_string(kind_raw, "kind") if kind_present else "fact"
+    atlas_kind = kind if kind in ("fact", "decision", "opportunity") else "fact"
+    value_present, raw_value = _present(args, "value", "text", "object")
+    if not value_present:
+        raise ValueError("value is required (or text)")
+    _, value_json, text_value = _canonical_value(raw_value)
+    vf_present, vf_raw = _present(
+        args, "valid_from", "effective_at", "occurred_at", "valid_at", "at",
+        "since", "timestamp",
+    )
+    valid_from = _parse_time(vf_raw, "valid_from") if vf_present else _now()
+    vt_present, vt_raw = _present(
+        args, "valid_to", "valid_until", "ends_at", "until", "expires_at"
+    )
+    explicit_valid_to = _parse_time(vt_raw, "valid_to") if vt_present else None
+    _, recorded_raw = _present(args, "recorded_at", "transaction_at")
+    recorded_at = _parse_time(recorded_raw, "recorded_at") if recorded_raw is not None else _now()
+    fact_present, fact_raw = _present(args, "fact_id", "fact_key", "key", "chain_id")
+    explicit_fact = _id_string(fact_raw, "fact_id") if fact_present else None
+    sup_present, sup_raw = _present(
+        args, "supersedes", "previous_id", "supersedes_id", "previous"
+    )
+    explicit_supersedes = None
+    if sup_present:
+        if isinstance(sup_raw, dict):
+            sup_raw = (
+                sup_raw.get("assertion_id") or sup_raw.get("id") or sup_raw.get("fact_id")
+            )
+        explicit_supersedes = _id_string(sup_raw, "supersedes")
+
+    plan = {}
+    with closing(_connect(path)) as db, db:
+        _schema(db)
+        _repair(db)
+        fact_id, chain, ident = _resolve_assert_slot(
+            db, explicit_fact, explicit_supersedes,
+            subject, subject_supplied, subject_type, predicate,
+        )
+        predicate_display = ident["predicate"]
+        subject_display = ident["subject"]
+        subject_type = ident["subject_type"]
+        subject_norm = _norm(subject_display) if subject_display else ""
+        predicate_norm = _norm(predicate_display)
+        fact_key = (
+            f"{subject_norm}|{predicate_norm}" if subject_norm else predicate_norm
+        )
+        people, projects = _lists(args, subject_display, subject_type)
+        head = chain[-1] if chain else None
+
+        if assertion_id is not None:
+            existing = db.execute(
+                "SELECT * FROM chronicle_assertions WHERE assertion_id=?",
+                (assertion_id,),
+            ).fetchone()
+            if existing:
+                existing = dict(existing)
+                if (
+                    existing["fact_id"] == fact_id
+                    and existing["value_json"] == value_json
+                    and existing["valid_from"] == valid_from
+                ):
+                    pos = [r["assertion_id"] for r in chain].index(assertion_id)
+                    prev = chain[pos - 1] if pos else None
+                    return _assert_response(db, existing, chain, False, False, prev)
+                raise ValueError("id already exists with different content")
+        if (
+            head is not None
+            and head["value_json"] == value_json
+            and (not vf_present or valid_from == head["valid_from"])
+            and (assertion_id is None or assertion_id == head["assertion_id"])
+        ):
+            return _assert_response(db, head, chain, False, False,
+                                    chain[-2] if len(chain) > 1 else None)
+        conflict = bool(
+            head is not None
+            and head["value_json"] != value_json
+            and _dt(valid_from) >= _dt(head["valid_from"])
+            and (head["valid_to"] is None or _dt(valid_from) < _dt(head["valid_to"]))
+        )
+
+        inline_by_ref = {
+            (str(d.get("category")), str(d.get("id", d.get("source_id")))): d
+            for d in inline
+        }
+        to_ingest, missing = [], []
+        for cat, sid in refs:
+            if db.execute(
+                "SELECT 1 FROM sources WHERE category=? AND id=?", (cat, sid)
+            ).fetchone():
+                continue
+            if (cat, sid) in inline_by_ref:
+                to_ingest.append(inline_by_ref[(cat, sid)])
+            else:
+                missing.append((cat, sid))
+        if missing:
+            raise ValueError("source not found")
+
+        primary = refs[0] if refs else None
+        if assertion_id is not None:
+            record = db.execute(
+                "SELECT title,text,source_category,source_id FROM records WHERE id=?",
+                (assertion_id,),
+            ).fetchone()
+            if record:
+                record_source = (
+                    None
+                    if record["source_category"] is None
+                    else (record["source_category"], record["source_id"])
+                )
+                if not (
+                    record["title"] == predicate_display
+                    and record["text"] == text_value
+                    and record_source == primary
+                ):
+                    raise ValueError("id already exists with different content")
+            final_id = assertion_id
+        else:
+            payload = json.dumps(
+                [fact_id, value_json, valid_from, recorded_at,
+                 head["assertion_id"] if head else ""],
+                sort_keys=True, ensure_ascii=False,
+            ).encode()
+            final_id = "assert-" + hashlib.sha256(payload).hexdigest()[:24]
+            counter = 2
+            while db.execute(
+                "SELECT 1 FROM records WHERE id=?", (final_id,)
+            ).fetchone():
+                final_id = f"assert-{hashlib.sha256(payload).hexdigest()[:24]}-{counter}"
+                counter += 1
+        evidence = {
+            "source": {"category": primary[0], "id": primary[1]} if primary else None,
+            "text": " ".join(texts) if texts else None,
+            "references": [{"category": c, "id": i} for c, i in refs],
+        }
+        plan = {
+            "fact_id": fact_id, "fact_key": fact_key,
+            "subject": subject_display, "subject_norm": subject_norm,
+            "subject_type": subject_type, "predicate": predicate_display,
+            "predicate_norm": predicate_norm, "kind": kind,
+            "atlas_kind": atlas_kind, "value_json": value_json,
+            "text_value": text_value, "valid_from": valid_from,
+            "explicit_valid_to": explicit_valid_to, "recorded_at": recorded_at,
+            "conflict": conflict, "evidence": evidence, "refs": refs,
+            "to_ingest": to_ingest, "people": people, "projects": projects,
+            "final_id": final_id, "primary": primary,
+        }
+
+    for source in plan["to_ingest"]:
+        atlas.run(path, actor, "ingest", {
+            "category": source.get("category"),
+            "id": source.get("id", source.get("source_id")),
+            "title": source.get("title"),
+            "text": source.get("text", source.get("content")),
+            "url": source.get("url"),
+            "occurred_at": source.get("occurred_at", plan["valid_from"]),
+            "people": source.get("people", plan["people"]),
+            "projects": source.get("projects", plan["projects"]),
+        })
+    record_args = {
+        "kind": plan["atlas_kind"], "title": plan["predicate"],
+        "text": plan["text_value"], "id": plan["final_id"],
+        "occurred_at": plan["valid_from"],
+        "people": plan["people"], "projects": plan["projects"],
+    }
+    if plan["primary"]:
+        record_args["source"] = {
+            "category": plan["primary"][0], "id": plan["primary"][1]
+        }
+    atlas.run(path, actor, "record", record_args)
+
+    with closing(_connect(path)) as db, db:
+        _schema(db)
+        _repair(db)
+        try:
+            db.execute(
+                "INSERT INTO chronicle_assertions(assertion_id,fact_id,fact_key,"
+                "subject,subject_norm,subject_type,predicate,predicate_norm,kind,"
+                "value_json,text,valid_from,valid_to,explicit_valid_to,recorded_at,"
+                "recorded_by,supersedes,conflict,evidence_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?)",
+                (
+                    plan["final_id"], plan["fact_id"], plan["fact_key"],
+                    plan["subject"], plan["subject_norm"], plan["subject_type"],
+                    plan["predicate"], plan["predicate_norm"], plan["kind"],
+                    plan["value_json"], plan["text_value"], plan["valid_from"],
+                    plan["explicit_valid_to"], plan["recorded_at"], actor,
+                    None,
+                    int(plan["conflict"]),
+                    json.dumps(plan["evidence"], ensure_ascii=False),
+                ),
+            )
+        except sqlite3.IntegrityError:
+            db.rollback()
+            chain = _rows(db, plan["fact_id"])
+            row = next(
+                (r for r in chain if r["assertion_id"] == plan["final_id"]), None
+            )
+            if (
+                row is not None
+                and row["value_json"] == plan["value_json"]
+                and row["valid_from"] == plan["valid_from"]
+            ):
+                pos = chain.index(row)
+                prev = chain[pos - 1] if pos else None
+                return _assert_response(db, row, chain, False, False, prev)
+            raise ValueError("id already exists with different content")
+        chain = _rows(db, plan["fact_id"])
+        _recompute(db, chain)
+        row = next(r for r in chain if r["assertion_id"] == plan["final_id"])
+        pos = chain.index(row)
+        prev = chain[pos - 1] if pos else None
+        return _assert_response(db, row, chain, True, plan["conflict"], prev)
+
+
+def _asof(path, actor, args):
+    _, at_raw = _present(
+        args, "at", "as_of", "asOf", "valid_at", "asof", "timestamp", "time",
+        "when", "occurred_at",
+    )
+    query_iso = _parse_time(at_raw, "at") if at_raw is not None else None
+    query = _dt(query_iso) if query_iso else None
+    _, known_raw = _present(args, "known_at", "recorded_before", "transaction_at")
+    known_iso = _parse_time(known_raw, "known_at") if known_raw is not None else None
+    known = _dt(known_iso) if known_iso else None
+    with closing(_connect(path)) as db, db:
+        _schema(db)
+        _repair(db)
+        slots, single_id = _resolve_query(db, args)
+        if slots is None:
+            slots = _slot_ids(db, "1=1", ())
+        picked = []
+        if single_id is not None:
+            row = dict(db.execute(
+                "SELECT * FROM chronicle_assertions WHERE assertion_id=?",
+                (single_id,),
+            ).fetchone())
+            chain = _rows(db, row["fact_id"])
+            if _valid_at(row, query, known):
+                picked.append((row, chain))
+        else:
+            for fact_id in slots:
+                chain = _rows(db, fact_id)
+                if known is not None:
+                    visible = [r for r in chain if _dt(r["recorded_at"]) <= known]
+                else:
+                    visible = chain
+                if query is None:
+                    chosen = visible[-1] if visible else None
+                else:
+                    chosen = next(
+                        (r for r in visible if _valid_at(r, query, None)), None
+                    )
+                if chosen is not None:
+                    picked.append((chosen, visible))
+        picked.sort(key=lambda pair: (
+            pair[0]["subject_norm"], pair[0]["predicate_norm"],
+            pair[0]["valid_from"], pair[0]["assertion_id"],
+        ))
+        items = []
+        for row, chain in picked:
+            items.extend(_versions(db, [row], chain))
+        items = items[:_limit(args.get("limit"))]
+        item = items[0] if len(items) == 1 else None
+        return {
+            "items": items,
+            "item": item,
+            "fact": item,
+            "id": item["id"] if item else None,
+            "assertion_id": item["assertion_id"] if item else None,
+            "fact_id": item["fact_id"] if item else None,
+            "value": item["value"] if item else None,
+            "text": item["text"] if item else None,
+            "at": query_iso,
+            "as_of": query_iso,
+            "known_at": known_iso,
+        }
+
+
+def _history(path, actor, args):
+    with closing(_connect(path)) as db, db:
+        _schema(db)
+        _repair(db)
+        slots, _single = _resolve_query(db, args)
+        if slots is None:
+            all_rows = [dict(r) for r in db.execute(
+                "SELECT * FROM chronicle_assertions"
+            )]
+            chains = {}
+            for row in all_rows:
+                chains.setdefault(row["fact_id"], []).append(row)
+            for chain in chains.values():
+                chain.sort(key=lambda r: (
+                    _dt(r["valid_from"]), _dt(r["recorded_at"]), r["seq"]
+                ))
+            ordered = sorted(
+                all_rows,
+                key=lambda r: (_dt(r["valid_from"]), _dt(r["recorded_at"]), r["seq"]),
+            )
+            items = []
+            names_map = _entity_names(db, [r["assertion_id"] for r in ordered])
+            for row in ordered:
+                items.append(_version(row, chains[row["fact_id"]], names_map))
+            items = items[:_limit(args.get("limit"))]
+            return {"items": items, "count": len(items), "fact_id": None,
+                    "fact_key": None, "current": None, "item": None}
+        picked = []
+        for fact_id in slots:
+            chain = _rows(db, fact_id)
+            picked.extend((row, chain) for row in chain)
+        picked.sort(key=lambda pair: (
+            pair[0]["subject_norm"], pair[0]["predicate_norm"],
+            _dt(pair[0]["valid_from"]), _dt(pair[0]["recorded_at"]), pair[0]["seq"],
+        ))
+        items = []
+        for row, chain in picked:
+            items.extend(_versions(db, [row], chain))
+        if "limit" in args:
+            items = items[:_limit(args.get("limit"), default=100)]
+        current = None
+        if len(slots) == 1:
+            chain = _rows(db, slots[0])
+            if chain:
+                current = _versions(db, [chain[-1]], chain)[0]
+        return {
+            "items": items,
+            "count": len(items),
+            "fact_id": current["fact_id"] if current else (slots[0] if len(slots) == 1 else None),
+            "fact_key": current["fact_key"] if current else None,
+            "current": current,
+            "item": current,
+        }
+
+
+def run(path, actor, action, args):
+    """Run a Chronicle operation. Data is shared via the Atlas database."""
+    if not isinstance(args, dict):
+        raise ValueError("args must be an object")
+    if not isinstance(actor, str) or not actor.strip():
+        raise ValueError("actor is required")
+    normalized = action.replace("-", "_") if isinstance(action, str) else action
+    if normalized == "as_of":
+        normalized = "asof"
+    if normalized not in ("assert", "asof", "history"):
+        raise ValueError(f"Unknown Chronicle action: {action}")
+    atlas.run(path, actor, "facts", {"limit": 1})
+    if normalized == "assert":
+        return _assert(path, actor, args)
+    if normalized == "asof":
+        return _asof(path, actor, args)
+    return _history(path, actor, args)

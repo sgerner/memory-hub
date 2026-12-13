@@ -4,12 +4,22 @@
 	import { fade } from 'svelte/transition';
 	import '../app.css';
 
+	import Icon from '$lib/Icon.svelte';
+	import { prefersReducedMotion } from 'svelte/motion';
+	import { slide } from 'svelte/transition';
+
+	let { children } = $props();
+	let expanded = $state(false);
 	const nav = [
-		{ href: '/', label: 'Overview', hint: 'Memory activity and recent records' },
-		{ href: '/mail', label: 'Mail', hint: 'Live mailbox, drafts, and confirmed sending' },
-		{ href: '/access', label: 'Access', hint: 'CLI, MCP, and agent instructions' },
-		{ href: '/settings', label: 'Settings', hint: 'Enrichment, sources, worker controls' }
-	];
+		{ href: '/', label: 'Memory', icon: 'hub' },
+		{ href: '/personal', label: 'Personal', icon: 'personal' },
+		{ href: '/mail', label: 'Mail', icon: 'mail' },
+		{ href: '/access', label: 'Access', icon: 'access' },
+		{ href: '/settings', label: 'Settings', icon: 'settings' }
+	] as const;
+	const workers: import("$lib/server/observability").ObservabilityCard[] = $derived(page.data.observability ?? []);
+	const issues = $derived(workers.filter((w) => w.data?.status === 'error'));
+	const duration = $derived(prefersReducedMotion.current ? 0 : 180);
 
 	function getWorkerSuggestion(label: string, error?: string): string {
 		const err = (error ?? '').toLowerCase();
@@ -50,84 +60,61 @@
 	<meta name="color-scheme" content="dark" />
 </svelte:head>
 
-<!-- Sticky header -->
-<header class="sticky top-0 z-50">
-	<a href="#main-content" class="skip-link">Skip to main content</a>
-	<!-- Nav bar -->
-	<div class="flex flex-col md:flex-row md:items-center justify-between gap-4 md:gap-6 px-6 py-3 border-b border-white/[0.06] bg-[#030508]/90 backdrop-blur-xl">
-		<div class="flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-8">
-			<div class="flex items-center gap-2.5">
-				<div class="w-1.5 h-1.5 rounded-full bg-primary-400" style="box-shadow: 0 0 8px var(--color-primary-400)"></div>
-				<span class="font-mono text-[0.6rem] font-bold tracking-[0.4em] uppercase text-surface-300">Memory Hub</span>
-			</div>
-			<nav aria-label="Primary" class="flex items-center gap-1 overflow-x-auto no-scrollbar p-1 -m-1">
-				{#each nav.filter((item) => item.href !== '/mail' || page.data.mailEnabled) as item}
-					<a
-						href={item.href}
-						aria-current={page.url.pathname === item.href ? 'page' : undefined}
-						class="font-mono text-[0.62rem] font-semibold tracking-[0.16em] uppercase px-3 py-1.5 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300 {page.url.pathname === item.href ? 'text-primary-300 bg-primary-500/10' : 'text-surface-500 hover:text-surface-200'}"
-					>
-						{item.label}
-					</a>
+<a class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:preset-filled focus:p-3" href="#main-content">Skip to main content</a>
+<div class="mx-auto min-h-dvh max-w-screen-2xl lg:grid lg:grid-cols-[15rem_minmax(0,1fr)]">
+	<header class="flex items-center justify-between gap-3 px-5 py-4 lg:sticky lg:top-0 lg:h-dvh lg:flex-col lg:items-stretch lg:justify-start lg:gap-10 lg:border-r lg:border-surface-800 lg:p-6 lg:pt-10">
+		<a href="/" class="flex items-center gap-3 text-lg font-semibold tracking-tight lg:px-2">
+			<svg class="size-8 text-primary-300" viewBox="0 0 34 34" fill="none" aria-hidden="true">
+				{#each [0,60,120] as angle}
+					<ellipse cx="17" cy="17" rx="7" ry="16" stroke="currentColor" stroke-width="2" transform={'rotate('+angle+' 17 17)'} />
 				{/each}
-			</nav>
-		</div>
-
-		{#if page.data?.backendError}
-			<span class="process-status error font-mono text-[0.58rem] self-start md:self-auto mt-1 md:mt-0">
-				<span class="pulse-dot mr-1.5"></span>
-				Backend offline
-			</span>
-		{:else if page.url.pathname === '/'}
-			<div class="flex flex-wrap items-center gap-2 self-start md:self-auto mt-1 md:mt-0">
-				<span class="process-status running font-mono text-[0.58rem]">
-					<span class="pulse-dot mr-1.5"></span>
-					Gateway online
-				</span>
-				{#if page.data?.queueStatus?.totals}
-					<span class="process-status idle font-mono text-[0.58rem]">
-						Embed {formatBacklog(page.data.queueStatus.totals.embedding_pending)}
-					</span>
-					<span class="process-status warn font-mono text-[0.58rem]">
-						Enrich {formatBacklog(page.data.queueStatus.totals.enrichment_pending)}
-					</span>
+			</svg>
+			Memory Hub
+		</a>
+		<nav aria-label="Primary" class="fixed inset-x-0 bottom-0 z-40 flex justify-around border-t border-surface-800 bg-surface-950 px-1 pt-1 pb-[max(env(safe-area-inset-bottom),0.25rem)] lg:static lg:flex-col lg:gap-2 lg:border-0 lg:p-0">
+			{#each nav.filter(item => item.href !== '/mail' || page.data.mailEnabled) as item}
+				{@const active = page.url.pathname === item.href || (item.href === '/' && page.url.pathname.startsWith('/memories/'))}
+				<a href={item.href} aria-current={active ? 'page' : undefined}
+					class="btn min-h-12 flex-1 flex-col gap-1 px-1 py-2 text-xs font-medium lg:flex-row lg:justify-start lg:gap-3 lg:px-4 lg:text-base {active ? 'preset-tonal-primary' : 'text-surface-200 hover:preset-tonal'}">
+					<Icon name={item.icon} />{item.label}
+				</a>
+			{/each}
+		</nav>
+		{#if page.url.pathname === '/'}
+			<button type="button" class="btn min-h-11 px-2 text-sm lg:mt-auto lg:justify-start lg:px-4 {page.data.backendError || issues.length ? 'preset-tonal-error' : 'preset-tonal'}" aria-expanded={expanded} aria-controls="health" onclick={() => expanded = !expanded}>
+				<Icon name="activity" size={18} />
+				{page.data.backendError ? 'Offline' : issues.length ? 'Worker errors' : 'Gateway online'}
+			</button>
+		{/if}
+	</header>
+	<div class="min-w-0 px-5 pt-5 pb-28 sm:px-9 lg:px-14 lg:py-12 xl:px-20">
+		{#if page.url.pathname === '/'}
+			<div id="health" class="mx-auto max-w-5xl">
+				{#if expanded}
+					<section class="mb-8 space-y-3 border-b border-surface-800 pb-6" transition:slide={{ duration }}>
+						<h2 class="text-xl font-semibold">System status</h2>
+						{#if page.data.queueStatus?.totals && !page.data.backendError}
+							<p class="text-sm text-surface-200">Pending embeddings · {formatBacklog(page.data.queueStatus.totals.embedding_pending)} &nbsp; Pending enrichment · {formatBacklog(page.data.queueStatus.totals.enrichment_pending)}</p>
+						{/if}
+						<ul class="grid gap-3 text-sm sm:grid-cols-2">
+							{#each workers as entry}
+								<li class="flex items-center justify-between gap-2">{entry.label}<span class="badge preset-tonal">{entry.data?.status ?? 'unknown'}</span></li>
+							{/each}
+						</ul>
+					</section>
 				{/if}
+				{#each issues as entry}
+					<div role="alert" class="card preset-tonal-error mb-4 space-y-2 p-4 text-sm wrap-anywhere" transition:fade={{ duration }}>
+						<strong>{entry.label} {entry.data?.current_account ?? ''}</strong>
+						<p>{entry.data?.last_error || 'An unexpected error was reported.'}</p>
+						<p>{getWorkerSuggestion(entry.label, entry.data?.last_error)}</p>
+						<a href="/settings" class="underline">Update settings</a>
+					</div>
+				{/each}
 			</div>
 		{/if}
+		{#key page.url.pathname}
+			<div in:fade={{ duration }}>{@render children()}</div>
+		{/key}
 	</div>
-
-	<!-- Worker process bar -->
-	<div class="process-bar no-scrollbar">
-		{#if (page.data?.observability ?? []).length > 0}
-			{#each (page.data?.observability ?? []) as entry}
-				{@const status = String(entry.data?.status ?? 'unknown')}
-				{@const dotClass = status === 'running' || status === 'healthy' || status === 'ok' || status === 'busy' ? 'running' : status === 'error' ? 'error' : status === 'deferred' || status === 'queued' || status === 'degraded' ? 'warn' : 'idle'}
-				<div class="process-entry" title={entry.label}>
-					<div class="process-dot {dotClass}"></div>
-					<span class="process-name">{entry.label.replace(/\s*worker$/i, '')}</span>
-					<span class="process-status {dotClass}">{status}</span>
-				</div>
-			{/each}
-		{/if}
-	</div>
-
-	<!-- Worker error alerts -->
-		{#if page.data?.observability}
-			{#each page.data.observability as entry}
-				{#if entry.data?.status === 'error'}
-					<div class="border-b border-error-500/25 bg-error-950/20 px-6 py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-4 font-mono text-xs" transition:fade>
-						<div class="flex items-start gap-3 min-w-0">
-							<span class="text-error-400 font-bold shrink-0 mt-0.5">[ERROR] {entry.label.toUpperCase()}{entry.data.current_account ? ` (${entry.data.current_account})` : ''}:</span>
-							<div class="min-w-0">
-								<p class="text-surface-100 font-medium break-words">{entry.data.last_error || 'An unexpected error was reported.'}</p>
-								<p class="text-surface-400 text-[10px] mt-1"><span class="text-muted font-bold">REMEDY:</span> {getWorkerSuggestion(entry.label, entry.data.last_error)}</p>
-							</div>
-					</div>
-					<a href="/settings" class="ghost-btn danger shrink-0 self-start md:self-center text-center">Update settings</a>
-				</div>
-			{/if}
-		{/each}
-	{/if}
-</header>
-
-<slot />
+</div>

@@ -1,0 +1,9 @@
+services:
+  personal-hub:
+    environment:
+      HUB_OAUTH_ENABLED: "true"
+      HUB_OAUTH_ISSUER: ${HUB_OAUTH_ISSUER:?Set the exact issuer}
+      HUB_OAUTH_AUDIENCE: ${HUB_OAUTH_AUDIENCE:?Set a dedicated API audience}
+      HUB_OAUTH_RESOURCE: ${HUB_OAUTH_RESOURCE:?Set the canonical private HTTPS MCP URL}
+      HUB_OAUTH_SUBJECT_MAP: ${HUB_OAUTH_SUBJECT_MAP:?Map subjects to existing actors}
+      HUB_OAUTH_JWKS_URL: ${HUB_OAUTH_JWKS_URL:?Set the issuer JWKS URL}

@@ -75,6 +75,24 @@ class StrictUpdateTests(unittest.TestCase):
         invalidate_cache.assert_not_called()
         self.assertIn("UPDATE ", cursor.execute.call_args.args[0])
 
+    def test_email_identity_conflict_is_atomic(self):
+        conn, cursor = self._mock_db(rowcount=0)
+        expected = dict.fromkeys(api.MAIL_GUARD_FIELDS)
+        expected.update(account="work", uid="4", folder="Inbox")
+        with (patch.object(api,"get_db_connection") as db,
+              patch.object(api,"_ensure_table"),
+              patch.object(api,"existing_columns",return_value=set(expected)|{"lifecycle_status"})):
+            db.return_value.__enter__.return_value = conn
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.update(api.MemoryUpdate(id="42",category="emails",metadata={"uid":"7"},
+                                            expected_mail=expected))
+        self.assertEqual(ctx.exception.status_code,409)
+        sql,values = cursor.execute.call_args.args
+        self.assertIn("uid IS NOT DISTINCT FROM %s",sql)
+        self.assertIn("lifecycle_status",sql)
+        self.assertIn("4",values)
+        conn.commit.assert_not_called()
+
     def test_update_existing_id_commits_and_returns_success(self):
         conn, cursor = self._mock_db(rowcount=1)
         with (
