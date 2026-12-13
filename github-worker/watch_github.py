@@ -97,7 +97,31 @@ def github_api_get(url, token):
         return None
 
 
-def push_to_memory(uid, title, content, category, metadata, content_limit):
+def normalize_file_state(entry):
+    if isinstance(entry, dict):
+        memory_id = entry.get("id")
+        return {
+            "sha": entry.get("sha"),
+            "id": str(memory_id) if memory_id is not None else None,
+        }
+    if isinstance(entry, str):
+        return {"sha": entry, "id": None}
+    return {"sha": None, "id": None}
+
+
+def normalize_issue_state(entry):
+    if isinstance(entry, dict):
+        memory_id = entry.get("id")
+        return {
+            "updated_at": entry.get("updated_at"),
+            "id": str(memory_id) if memory_id is not None else None,
+        }
+    if isinstance(entry, str):
+        return {"updated_at": entry, "id": None}
+    return {"updated_at": None, "id": None}
+
+
+def push_to_memory(uid, title, content, category, metadata, content_limit, memory_id=None):
     try:
         payload = {
             "content": f"Title: {title}\n\n{content[:content_limit]}",
@@ -110,14 +134,31 @@ def push_to_memory(uid, title, content, category, metadata, content_limit):
             },
         }
 
+        if memory_id:
+            update_payload = {**payload, "id": str(memory_id)}
+            response = memory_session.post(f"{AGENTMEMORY_URL}/update", json=update_payload, timeout=35)
+            if response.status_code in (200, 201):
+                return str(memory_id)
+            if response.status_code == 404:
+                logger.warning("Stored memory ID %s not found during /update; falling back to /remember", memory_id)
+            else:
+                logger.error("Agentmemory /update error %s: %s", response.status_code, response.text)
+                return None
+
         response = memory_session.post(f"{AGENTMEMORY_URL}/remember", json=payload, timeout=35)
         if response.status_code not in (200, 201):
             logger.error("Agentmemory error %s: %s", response.status_code, response.text)
-            return False
-        return True
+            return None
+
+        body = response.json()
+        new_id = body.get("memory", {}).get("id") if isinstance(body, dict) else None
+        if new_id is None:
+            logger.error("Agentmemory /remember response missing memory.id: %s", body)
+            return None
+        return str(new_id)
     except Exception as exc:
         logger.error("Failed to push to memory: %s", exc)
-        return False
+        return None
 
 
 def index_repo_content(repo, state, settings, token):
@@ -135,6 +176,11 @@ def index_repo_content(repo, state, settings, token):
     if not tree_data:
         return 0
 
+    scan_complete = True
+    if tree_data.get("truncated"):
+        logger.warning("Git tree for %s is truncated; checkpoint will not be advanced", repo_name)
+        scan_complete = False
+
     files_indexed = 0
     for item in tree_data.get('tree', []):
         if item['type'] != 'blob':
@@ -151,28 +197,46 @@ def index_repo_content(repo, state, settings, token):
 
         sha = item['sha']
         file_state_key = f"file_{repo_id}_{path}"
-        if state.get(file_state_key) == sha:
+        previous = normalize_file_state(state.get(file_state_key))
+        if previous["sha"] == sha:
             continue
 
         file_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/blobs/{sha}", token)
-        if file_data and 'content' in file_data:
-            try:
-                raw_content = base64.b64decode(file_data['content']).decode('utf-8', errors='ignore')
-                metadata = {
-                    "repo": repo_name,
-                    "path": path,
-                    "sha": sha,
-                    "language": repo.get('language'),
-                    "type": "source_code",
-                }
+        if not file_data or 'content' not in file_data:
+            logger.error("Failed to fetch blob %s (%s) in %s", path, sha, repo_name)
+            scan_complete = False
+            continue
 
-                if push_to_memory(f"{repo_id}_{sha}", f"File: {path} ({repo_name})", raw_content, "code", metadata, settings["content_limit"]):
-                    state[file_state_key] = sha
-                    files_indexed += 1
-            except Exception as exc:
-                logger.error("Error decoding/pushing %s: %s", path, exc)
+        try:
+            raw_content = base64.b64decode(file_data['content']).decode('utf-8', errors='ignore')
+            metadata = {
+                "repo": repo_name,
+                "path": path,
+                "sha": sha,
+                "language": repo.get('language'),
+                "type": "source_code",
+            }
 
-    state[f"repo_meta_{repo_id}"] = last_pushed
+            memory_id = push_to_memory(
+                file_state_key,
+                f"File: {path} ({repo_name})",
+                raw_content,
+                "code",
+                metadata,
+                settings["content_limit"],
+                memory_id=previous["id"],
+            )
+            if memory_id:
+                state[file_state_key] = {"sha": sha, "id": memory_id}
+                files_indexed += 1
+            else:
+                scan_complete = False
+        except Exception as exc:
+            logger.error("Error decoding/pushing %s: %s", path, exc)
+            scan_complete = False
+
+    if scan_complete:
+        state[f"repo_meta_{repo_id}"] = last_pushed
     return files_indexed
 
 
@@ -191,7 +255,8 @@ def index_issues_and_prs(repo, state, settings, token):
     for issue in issues:
         issue_id = f"issue_{issue['id']}"
         updated_at = issue['updated_at']
-        if state.get(issue_id) == updated_at:
+        previous = normalize_issue_state(state.get(issue_id))
+        if previous["updated_at"] == updated_at:
             continue
 
         is_pr = 'pull_request' in issue
@@ -209,8 +274,17 @@ def index_issues_and_prs(repo, state, settings, token):
             "url": issue['html_url'],
         }
 
-        if push_to_memory(issue_id, f"{type_str} #{issue['number']} in {repo_name}", content, "code", metadata, settings["content_limit"]):
-            state[issue_id] = updated_at
+        memory_id = push_to_memory(
+            issue_id,
+            f"{type_str} #{issue['number']} in {repo_name}",
+            content,
+            "code",
+            metadata,
+            settings["content_limit"],
+            memory_id=previous["id"],
+        )
+        if memory_id:
+            state[issue_id] = {"updated_at": updated_at, "id": memory_id}
             indexed += 1
 
     return indexed
@@ -259,8 +333,8 @@ def main():
                     discussions_indexed += index_issues_and_prs(repo, state, settings, token)
                 except Exception as exc:
                     logger.error("Failed to process repo %s: %s", repo.get('full_name', 'unknown'), exc)
-
-            save_state(state)
+                finally:
+                    save_state(state)
 
         finished_at = utc_now()
         save_status({

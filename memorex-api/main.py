@@ -944,6 +944,71 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                                     "deduplicated": True,
                                 },
                             }
+            elif data.category == "code":
+                source = sanitize(metadata.get("source"))
+                raw_uid = metadata.get("uid")
+                uid = sanitize(str(raw_uid)) if raw_uid is not None else None
+                if source == "github" and uid:
+                    with conn.cursor() as cur:
+                        if {"source", "uid"}.issubset(existing_columns(cur, table_name)):
+                            cur.execute(
+                                f"""
+                                SELECT id
+                                FROM {table_name}
+                                WHERE source = %s AND uid = %s
+                                ORDER BY id DESC
+                                LIMIT 1
+                                """,
+                                (source, uid),
+                            )
+                            existing = cur.fetchone()
+                            if existing:
+                                set_clauses = [
+                                    "document = %s",
+                                    "updated_at = %s",
+                                    "embedding_status = %s",
+                                    "embedding_source_text = %s",
+                                    "embedding_queued_at = %s",
+                                    "embedding_started_at = %s",
+                                    "embedding_finished_at = %s",
+                                    "embedding_available_at = %s",
+                                    "embedding_attempts = %s",
+                                    "embedding_error = %s",
+                                ]
+                                set_vals = [
+                                    clean_content,
+                                    now_str,
+                                    "pending",
+                                    embedding_source_override,
+                                    now_str,
+                                    None,
+                                    None,
+                                    now_str,
+                                    0,
+                                    None,
+                                ]
+                                for k, v in metadata.items():
+                                    safe_key = safe_metadata_key(k)
+                                    if safe_key and safe_key != "updated_at":
+                                        set_clauses.append(f"{safe_key} = %s")
+                                        set_vals.append(sanitize(str(v)))
+                                set_vals.append(existing["id"])
+                                set_sql = ", ".join(set_clauses)
+                                cur.execute(
+                                    f"UPDATE {table_name} SET {set_sql} WHERE id = %s",
+                                    set_vals,
+                                )
+                                conn.commit()
+                                invalidate_search_cache()
+                                return {
+                                    "success": True,
+                                    "memory": {
+                                        "id": existing["id"],
+                                        "document": data.content,
+                                        "metadata": metadata,
+                                        "deduplicated": True,
+                                    },
+                                }
             
             cols = [
                 "document",
