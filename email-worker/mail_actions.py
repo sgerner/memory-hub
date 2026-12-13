@@ -16,9 +16,20 @@ import ingest_emails as worker
 
 JOURNAL = "/journal/actions.sqlite"
 POLICY = "/etc/mail-actions.json"
-LOCK = threading.Lock()
+JOURNAL_LOCK = threading.Lock()
+ACCOUNT_LOCKS = {}
+ACCOUNT_LOCKS_GUARD = threading.Lock()
 READS = {"accounts", "list", "history", "preview"}
 WRITES = {"archive", "move", "flag", "draft", "undo", "send"}
+
+
+def account_lock(account):
+    with ACCOUNT_LOCKS_GUARD:
+        lock = ACCOUNT_LOCKS.get(account)
+        if lock is None:
+            lock = threading.Lock()
+            ACCOUNT_LOCKS[account] = lock
+        return lock
 
 
 class Error(Exception):
@@ -127,8 +138,10 @@ def inbox(client, account, data, limit, gmail=False):
 
 
 def journal():
-    db = sqlite3.connect(JOURNAL)
+    db = sqlite3.connect(JOURNAL, timeout=30)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA busy_timeout=5000")
     db.execute("""CREATE TABLE IF NOT EXISTS actions (
         action_id TEXT PRIMARY KEY, actor TEXT, account TEXT, action TEXT, request_id TEXT,
         fingerprint TEXT, target TEXT, status TEXT, result TEXT, reversal TEXT, relocation TEXT, sync_attempts INTEGER DEFAULT 0,
@@ -136,26 +149,34 @@ def journal():
     return db
 
 
-def reconcile(db, account, action_id=None):
+def _reconcile_locked(account, action_id=None):
     # A new move syncs its own row. History rotates through failed updates,
     # so an identity conflict cannot starve subsequent messages.
-    row = db.execute("""SELECT action_id, relocation FROM actions
-                        WHERE account=? AND relocation IS NOT NULL
-                        AND (? IS NULL OR action_id=?)
-                        ORDER BY sync_attempts, rowid LIMIT 1""",
-                     (account, action_id, action_id)).fetchone()
-    if not row:
-        return
-    with db:
-        db.execute("UPDATE actions SET sync_attempts=sync_attempts+1 WHERE action_id=?",
-                   (row["action_id"],))
+    with JOURNAL_LOCK, closing(journal()) as db:
+        row = db.execute("""SELECT action_id, relocation FROM actions
+                            WHERE account=? AND relocation IS NOT NULL
+                            AND (? IS NULL OR action_id=?)
+                            ORDER BY sync_attempts, rowid LIMIT 1""",
+                         (account, action_id, action_id)).fetchone()
+        if not row:
+            return
+        row_action_id = row["action_id"]
+        relocation_payload = json.loads(row["relocation"])
+        with db:
+            db.execute("UPDATE actions SET sync_attempts=sync_attempts+1 WHERE action_id=?",
+                       (row_action_id,))
     try:
-        backend("relocate", **json.loads(row["relocation"]))
+        backend("relocate", **relocation_payload)
     except Exception:
         return
-    with db:
+    with JOURNAL_LOCK, closing(journal()) as db, db:
         db.execute("UPDATE actions SET status='completed', relocation=NULL WHERE action_id=?",
-                   (row["action_id"],))
+                   (row_action_id,))
+
+
+def reconcile(account, action_id=None):
+    with account_lock(account):
+        _reconcile_locked(account, action_id)
 
 
 def history(db, actor, accounts, limit):
@@ -211,47 +232,55 @@ def mutate(client, action, data, account, current, reversal):
     return client.archive(current)
 
 
-def write(db, actor, allowed, account, config, action, data):
+def write(actor, allowed, account, config, action, data):
     request_id = field(data, "request_id", 128)
     fingerprint = digest(json.dumps([action, data], sort_keys=True))
-    old = db.execute("SELECT * FROM actions WHERE actor=? AND request_id=?", (actor, request_id)).fetchone()
-    if old:
-        if old["fingerprint"] == fingerprint and old["status"] == "completed":
-            return json.loads(old["result"])
-        raise Error(409, "Request already recorded. Check history before taking further action.")
-    reversal = current = None
+    reversal = current = expected = None
     mid = data.get("reply_to_id") if action == "draft" else data.get("memory_id")
+    with JOURNAL_LOCK, closing(journal()) as db:
+        old = db.execute("SELECT * FROM actions WHERE actor=? AND request_id=?", (actor, request_id)).fetchone()
+        if old:
+            if old["fingerprint"] == fingerprint and old["status"] == "completed":
+                return json.loads(old["result"])
+            raise Error(409, "Request already recorded. Check history before taking further action.")
+        if action == "undo":
+            row = db.execute("SELECT * FROM actions WHERE account=? AND action_id=? AND reversal IS NOT NULL AND status='completed'",
+                             (account, field(data, "action_id"))).fetchone()
+            if not row or (actor != "dashboard" and row["actor"] != actor) or row["action"] not in allowed:
+                raise Error(409, "Action cannot be undone")
+            mid, expected, reversal = json.loads(row["reversal"])
     if action == "undo":
-        row = db.execute("SELECT * FROM actions WHERE account=? AND action_id=? AND reversal IS NOT NULL AND status='completed'",
-                         (account, field(data, "action_id"))).fetchone()
-        if not row or (actor != "dashboard" and row["actor"] != actor) or row["action"] not in allowed:
-            raise Error(409, "Action cannot be undone")
-        mid, expected, reversal = json.loads(row["reversal"])
         current = identity(account, mid)
         if current != expected:
             raise Error(409, "Mailbox location changed")
     elif action in ("move", "archive", "flag") or mid is not None:
         current = identity(account, mid)
     target = "memory:" + str(mid) if current else None
-    if target and db.execute("SELECT 1 FROM actions WHERE account=? AND target=? AND relocation IS NOT NULL",
-                             (account, target)).fetchone():
-        raise Error(409, "Mailbox location update pending")
+    if target:
+        with JOURNAL_LOCK, closing(journal()) as db:
+            if db.execute("SELECT 1 FROM actions WHERE account=? AND target=? AND relocation IS NOT NULL",
+                          (account, target)).fetchone():
+                raise Error(409, "Mailbox location update pending")
     if action in ("send", "draft"):
         target = "draft:" + field(data, "draft_id", 1024) if "draft_id" in data else None
     if action == "send":
         version = field(data, "version", 1024)
         field(data, "draft_id", 1024)
-        if db.execute("SELECT 1 FROM actions WHERE account=? AND action='send' AND status <> 'rejected' AND target=?",
-                      (account, target)).fetchone():
-            raise Error(409, "Send already attempted for this draft")
+        with JOURNAL_LOCK, closing(journal()) as db:
+            if db.execute("SELECT 1 FROM actions WHERE account=? AND action='send' AND status <> 'rejected' AND target=?",
+                          (account, target)).fetchone():
+                raise Error(409, "Send already attempted for this draft")
         # Only a dashboard preview issues a matching short-lived approval challenge.
         data = dict(data, version=check_review(account, data["draft_id"], version))
     client = provider(account, config, action in ("draft", "send"))
     key = uuid.uuid4().hex
-    with db:
-        db.execute("""INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status)
-                      VALUES(?,?,?,?,?,?,?,'pending')""",
-                   (key, actor, account, action, request_id, fingerprint, target))
+    try:
+        with JOURNAL_LOCK, closing(journal()) as db, db:
+            db.execute("""INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status)
+                          VALUES(?,?,?,?,?,?,?,'pending')""",
+                       (key, actor, account, action, request_id, fingerprint, target))
+    except sqlite3.IntegrityError:
+        raise Error(409, "Request already recorded. Check history before taking further action.") from None
     try:
         outcome = mutate(client, action, data, account, current, reversal) or {}
         result = {"status": "completed", "action_id": key}
@@ -266,22 +295,23 @@ def write(db, actor, allowed, account, config, action, data):
                 relocation = json.dumps(dict(memory_id=mid, previous=current, **after))
             if action != "undo" and outcome.get("undo"):
                 undo = json.dumps([mid, after, outcome["undo"]])
-        with db:
+        with JOURNAL_LOCK, closing(journal()) as db, db:
             db.execute("UPDATE actions SET reversal=NULL WHERE account=? AND target=?", (account, target))
             db.execute("UPDATE actions SET status=?,result=?,reversal=?,relocation=? WHERE action_id=?",
                        ("sync_pending" if relocation else "completed", json.dumps(result), undo, relocation, key))
     except Exception as exc:
-        with db:
+        with JOURNAL_LOCK, closing(journal()) as db, db:
             db.execute("UPDATE actions SET status=? WHERE action_id=?",
                        ("rejected" if isinstance(exc, Error) else "uncertain", key))
         if isinstance(exc, Error):
             raise
         raise Error(409, "Could not verify completion. Check mailbox and history before retrying.") from None
 
-
     if relocation:
-        reconcile(db, account, key)
-        if db.execute("SELECT relocation FROM actions WHERE action_id=?", (key,)).fetchone()[0]:
+        _reconcile_locked(account, key)
+        with JOURNAL_LOCK, closing(journal()) as db:
+            still_pending = db.execute("SELECT relocation FROM actions WHERE action_id=?", (key,)).fetchone()[0]
+        if still_pending:
             raise Error(503, "Mailbox changed. Index update pending. Refresh history to retry sync.")
     return result
 
@@ -314,9 +344,9 @@ def dispatch(action, data, actor, grants, policy):
                  ("account" not in data or data["account"] == name)]
         if not names:
             raise Error(403, "Access denied")
-        with LOCK, closing(journal()) as db:
-            for name in names:
-                reconcile(db, name)
+        for name in names:
+            reconcile(name)
+        with JOURNAL_LOCK, closing(journal()) as db:
             return history(db, actor, names, limit)
     account = field(data, "account")
     if action not in grants.get(account, ()) or (action == "send" and actor != "dashboard"):
@@ -332,8 +362,8 @@ def dispatch(action, data, actor, grants, policy):
             version = result["version"]
             result["version"] = ".".join([minute, review(account, draft, version, minute), version])
         return result
-    with LOCK, closing(journal()) as db:
-        return write(db, actor, grants[account], account, config, action, data)
+    with account_lock(account):
+        return write(actor, grants[account], account, config, action, data)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -368,6 +398,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    with closing(journal()) as db, db:
+    with JOURNAL_LOCK, closing(journal()) as db, db:
         db.execute("UPDATE actions SET status='uncertain' WHERE status='pending'")
     ThreadingHTTPServer(("0.0.0.0", 3121), Handler).serve_forever()
