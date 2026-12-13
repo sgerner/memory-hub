@@ -58,12 +58,12 @@
 				<div class="w-1.5 h-1.5 rounded-full bg-primary-400" style="box-shadow: 0 0 8px var(--color-primary-400)"></div>
 				<span class="font-mono text-[0.6rem] font-bold tracking-[0.4em] uppercase text-surface-300">Memory Hub</span>
 			</div>
-			<nav aria-label="Primary" class="flex items-center gap-1 overflow-x-auto no-scrollbar">
+			<nav aria-label="Primary" class="flex items-center gap-1 overflow-x-auto no-scrollbar p-1 -m-1">
 				{#each nav as item}
 					<a
 						href={item.href}
 						aria-current={page.url.pathname === item.href ? 'page' : undefined}
-						class="font-mono text-[0.62rem] font-semibold tracking-[0.16em] uppercase px-3 py-1.5 transition-colors whitespace-nowrap {page.url.pathname === item.href ? 'text-primary-300 bg-primary-500/10' : 'text-surface-500 hover:text-surface-200'}"
+						class="font-mono text-[0.62rem] font-semibold tracking-[0.16em] uppercase px-3 py-1.5 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300 {page.url.pathname === item.href ? 'text-primary-300 bg-primary-500/10' : 'text-surface-500 hover:text-surface-200'}"
 					>
 						{item.label}
 					</a>

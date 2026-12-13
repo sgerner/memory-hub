@@ -375,6 +375,7 @@ Available tools:
 	:global(.group:focus-within) .access-copy-btn,
 	.access-code-block:hover .access-copy-btn,
 	.access-code-block:focus-within .access-copy-btn,
+	.access-copy-btn:focus,
 	.access-copy-btn:focus-visible {
 		opacity: 1;
 	}
@@ -385,7 +386,10 @@ Available tools:
 		color: var(--color-surface-100);
 	}
 	.access-copy-btn:focus-visible {
-		outline: 2px solid var(--color-primary-400);
+		background: rgba(255,255,255,0.12);
+		border-color: rgba(255,255,255,0.2);
+		color: var(--color-primary-300);
+		outline: 2px solid var(--color-primary-300);
 		outline-offset: 2px;
 	}
 

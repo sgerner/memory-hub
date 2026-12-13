@@ -180,7 +180,7 @@
 				<div class="pb-8 space-y-0" transition:fade={{ duration: 160 }}>
 					{#each data.emailAccounts as account}
 						<details class="border-b group" style="border-color: var(--border-dim)">
-							<summary class="flex cursor-pointer list-none items-center justify-between gap-4 py-4 [&::-webkit-details-marker]:hidden">
+							<summary class="flex cursor-pointer list-none items-center justify-between gap-4 py-4 [&::-webkit-details-marker]:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300">
 								<div>
 											<p class="text-sm font-semibold text-surface-100">{account.name}</p>
 											<p class="font-mono text-[0.62rem] text-surface-500 mt-0.5">
@@ -222,7 +222,7 @@
 
 					<!-- Add Account -->
 					<details class="group pt-2">
-						<summary class="flex cursor-pointer list-none items-center gap-3 py-3 [&::-webkit-details-marker]:hidden">
+						<summary class="flex cursor-pointer list-none items-center gap-3 py-3 [&::-webkit-details-marker]:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300">
 							<span class="section-label">Add IMAP account</span>
 							<svg class="w-3.5 h-3.5 text-surface-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="square" stroke-linejoin="miter" stroke-width="2" d="M12 5v14m-7-7h14"/></svg>
 						</summary>
@@ -348,7 +348,7 @@
 							<div class="flex flex-wrap items-center gap-1.5 px-4 py-2 border-b font-mono text-[0.6rem]" style="border-color: var(--border-dim)">
 								{#each data.documentBrowser.breadcrumbs as crumb, idx}
 									{#if idx > 0}<span class="text-surface-700">/</span>{/if}
-									<a class="text-surface-400 hover:text-surface-100 transition-colors" href={crumb.href}>{crumb.label}</a>
+									<a class="text-surface-400 hover:text-surface-100 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300" href={crumb.href}>{crumb.label}</a>
 								{/each}
 							</div>
 
@@ -411,7 +411,7 @@
 							<div class="flex flex-wrap items-center gap-1.5 px-4 py-2 border-b font-mono text-[0.6rem]" style="border-color: var(--border-dim)">
 								{#each data.obsidianBrowser.breadcrumbs as crumb, idx}
 									{#if idx > 0}<span class="text-surface-700">/</span>{/if}
-									<a class="text-surface-400 hover:text-surface-100 transition-colors" href={crumb.href}>{crumb.label}</a>
+									<a class="text-surface-400 hover:text-surface-100 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300" href={crumb.href}>{crumb.label}</a>
 								{/each}
 							</div>
 
