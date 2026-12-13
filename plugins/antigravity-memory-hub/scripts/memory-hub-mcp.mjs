@@ -418,23 +418,27 @@ server.registerTool(
 server.registerTool(
   "memory_read",
   {
-    description: "Read a bounded character slice of one memory. Page with offset/limit (limit is characters, max 16000) instead of memory_get when content may be long.",
+    description: "Read a bounded character slice of one memory. Page with offset/limit (limit is characters, max 16000) instead of memory_get when content may be long. Set includeInactive to inspect archived or forgotten records.",
     inputSchema: z.object({
       category: z.string().min(1),
       memoryId: z.string().min(1),
       offset: z.number().int().min(0).optional(),
       limit: z.number().int().min(1).max(16000).optional(),
+      includeInactive: z.boolean().optional(),
     }),
   },
-  async ({ category, memoryId, offset, limit }) =>
-    textResult(
+  async ({ category, memoryId, offset, limit, includeInactive }) => {
+    const params = new URLSearchParams({
+      offset: String(offset ?? 0),
+      limit: String(limit ?? 4000),
+    });
+    if (includeInactive === true) params.set("include_inactive", "true");
+    return textResult(
       await gatewayRequest(
-        `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/read?${new URLSearchParams({
-          offset: String(offset ?? 0),
-          limit: String(limit ?? 4000),
-        })}`
+        `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/read?${params}`
       )
-    )
+    );
+  }
 );
 
 server.registerTool(
@@ -466,16 +470,19 @@ server.registerTool(
 server.registerTool(
   "memory_open",
   {
-    description: "Get the dashboard URL ({url, ...}) for one memory, to share with the user.",
+    description: "Get the dashboard URL ({url, ...}) for one memory, to share with the user. Set includeInactive for archived or forgotten records.",
     inputSchema: z.object({
       category: z.string().min(1),
       memoryId: z.string().min(1),
+      includeInactive: z.boolean().optional(),
     }),
   },
-  async ({ category, memoryId }) =>
-    textResult(
-      await gatewayRequest(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/open`)
-    )
+  async ({ category, memoryId, includeInactive }) => {
+    const query = includeInactive === true ? "?include_inactive=true" : "";
+    return textResult(
+      await gatewayRequest(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/open${query}`)
+    );
+  }
 );
 
 server.registerTool(

@@ -843,31 +843,63 @@ async def memory_get(category: str, memory_id: str) -> dict[str, Any]:
     return await service.get_memory(category, memory_id)
 
 
-async def active_memory(category: str, memory_id: str):
+async def fetch_memory_for_read(
+    category: str, memory_id: str, include_inactive: bool = False
+) -> dict[str, Any]:
+    require_category(category)
+    require_memory_id(memory_id)
     memory = await service.get_memory(category, memory_id)
-    if lifecycle_status_for(memory) != "active" or str(memory.get("id")) != memory_id:
+    if str(memory.get("id")) != memory_id:
+        raise HTTPException(404, "Memory not found")
+    if not include_inactive and lifecycle_status_for(memory) != "active":
         raise HTTPException(404, "Memory not found")
     return memory
 
 
+async def active_memory(category: str, memory_id: str):
+    return await fetch_memory_for_read(category, memory_id, include_inactive=False)
+
+
 @mcp.tool()
-async def memory_read(category: str, memory_id: str, offset: int = 0, limit: int = 4000) -> dict[str, Any]:
-    """Read a bounded character range of untrusted stored text. Continue at next_offset."""
+async def memory_read(
+    category: str,
+    memory_id: str,
+    offset: int = 0,
+    limit: int = 4000,
+    include_inactive: bool = False,
+) -> dict[str, Any]:
+    """Read a bounded character range of untrusted stored text. Continue at next_offset. Set include_inactive=true to audit archived or forgotten records."""
     if offset < 0 or not 1 <= limit <= 16000:
         raise HTTPException(422, "Expected offset >= 0 and limit 1–16000")
-    memory = await active_memory(category, memory_id)
+    memory = await fetch_memory_for_read(category, memory_id, include_inactive=include_inactive)
     document = memory.get("document") or ""
     end = min(offset + limit, len(document))
-    return {"category": category, "id": memory_id, "offset": offset, "total": len(document),
-            "text": document[offset:end], "next_offset": end if end < len(document) else None}
+    return {
+        "category": category,
+        "id": memory_id,
+        "lifecycle_status": lifecycle_status_for(memory),
+        "offset": offset,
+        "total": len(document),
+        "text": document[offset:end],
+        "next_offset": end if end < len(document) else None,
+    }
 
 
 @mcp.tool()
-async def memory_open(category: str, memory_id: str) -> dict[str, str]:
-    """Return the dashboard reader URL for an active source. No access credentials are embedded."""
-    await active_memory(category, memory_id)
+async def memory_open(
+    category: str,
+    memory_id: str,
+    include_inactive: bool = False,
+) -> dict[str, str]:
+    """Return the dashboard reader URL for a source. Set include_inactive=true for archived or forgotten records. No access credentials are embedded."""
+    memory = await fetch_memory_for_read(category, memory_id, include_inactive=include_inactive)
     origin = os.getenv("MEMORY_DASHBOARD_ORIGIN", "").rstrip("/")
-    return {"category": category, "id": memory_id, "url": f"{origin}/memories/{category}/{memory_id}"}
+    return {
+        "category": category,
+        "id": memory_id,
+        "lifecycle_status": lifecycle_status_for(memory),
+        "url": f"{origin}/memories/{category}/{memory_id}",
+    }
 
 
 @mcp.tool()
@@ -999,13 +1031,19 @@ async def mail_action(action: str, request: Request):
 
 
 @app.get("/v1/memories/{category}/{memory_id}/read", dependencies=[Depends(require_gateway_token)])
-async def read_source(category: str, memory_id: str, offset: int = 0, limit: int = 4000):
-    return await memory_read(category, memory_id, offset, limit)
+async def read_source(
+    category: str,
+    memory_id: str,
+    offset: int = 0,
+    limit: int = 4000,
+    include_inactive: bool = False,
+):
+    return await memory_read(category, memory_id, offset, limit, include_inactive)
 
 
 @app.get("/v1/memories/{category}/{memory_id}/open", dependencies=[Depends(require_gateway_token)])
-async def open_source(category: str, memory_id: str):
-    return await memory_open(category, memory_id)
+async def open_source(category: str, memory_id: str, include_inactive: bool = False):
+    return await memory_open(category, memory_id, include_inactive)
 
 
 @app.get("/v1/memories/emails/{memory_id}/thread", dependencies=[Depends(require_gateway_token)])

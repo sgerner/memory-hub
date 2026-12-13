@@ -1,9 +1,10 @@
 <script lang="ts">
+	import { enhance } from '$app/forms';
 	import Markdown from '$lib/Markdown.svelte';
 	import { parseMarkdown } from '$lib/markdown';
 	import { formatProvenance } from '$lib/provenance';
 
-	let { data } = $props();
+	let { data, form } = $props();
 
 	const blocks = $derived(parseMarkdown(data.memory.document));
 	const provenance = $derived(formatProvenance(data.memory));
@@ -17,6 +18,22 @@
 	let copyStatus = $state('');
 	let copying = $state(false);
 	let copyTimer: ReturnType<typeof setTimeout> | undefined;
+	let pendingLifecycle = $state<string | null>(null);
+	let reasonInput = $state('');
+
+	const enhanceLifecycle = ({ action }: { action: URL }) => {
+		pendingLifecycle = action.search.replace(/^\?\//, '') || 'lifecycle';
+		return async ({ update, result }: { update: () => Promise<void>; result: { type: string } }) => {
+			try {
+				await update();
+				if (result.type === 'success') {
+					reasonInput = '';
+				}
+			} finally {
+				pendingLifecycle = null;
+			}
+		};
+	};
 
 	async function copyLink() {
 		if (copying) return;
@@ -91,11 +108,60 @@
 					<a class="ghost-btn reader-btn" href={data.originalPath + '?preview=pdf'} target="_blank" rel="noopener noreferrer">View PDF</a>
 				{/if}
 			{/if}
+			<form method="POST" class="reader-lifecycle-form" use:enhance={enhanceLifecycle} aria-busy={pendingLifecycle !== null}>
+				<label class="sr-only" for="reader-lifecycle-reason">Lifecycle reason</label>
+				<input
+					id="reader-lifecycle-reason"
+					class="reader-reason-input"
+					type="text"
+					name="reason"
+					bind:value={reasonInput}
+					maxlength="500"
+					placeholder="Reason (optional)"
+					disabled={pendingLifecycle !== null}
+				/>
+				{#if lifecycle === 'active'}
+					<button
+						type="submit"
+						formaction="?/archive"
+						class="ghost-btn warn reader-btn"
+						disabled={pendingLifecycle !== null}
+					>
+						{pendingLifecycle === 'archive' ? 'archiving…' : 'archive'}
+					</button>
+					<button
+						type="submit"
+						formaction="?/forget"
+						class="ghost-btn danger reader-btn"
+						disabled={pendingLifecycle !== null}
+					>
+						{pendingLifecycle === 'forget' ? 'forgetting…' : 'forget'}
+					</button>
+				{:else}
+					<button
+						type="submit"
+						formaction="?/restore"
+						class="ghost-btn restore reader-btn"
+						disabled={pendingLifecycle !== null}
+					>
+						{pendingLifecycle === 'restore' ? 'restoring…' : 'restore'}
+					</button>
+				{/if}
+			</form>
 			<span id="copy-status" role="status" aria-live="polite" class="copy-status">
 				{#if copyStatus}{copyStatus}{/if}
 			</span>
 		</div>
 	</header>
+
+	{#if form?.message}
+		<div
+			role="status"
+			class="font-mono text-xs px-4 py-3 mb-6 border {form.error ? 'text-error-400 border-error-400/20 bg-error-900/20' : 'text-primary-300 border-primary-400/20 bg-primary-900/10'}"
+		>
+			<span class="opacity-50 mr-2">{form.error ? '!' : '→'}</span>{form.message}
+		</div>
+	{/if}
 
 	<div class="reader-grid">
 		<div class="min-w-0">
@@ -184,7 +250,13 @@
 					{#each data.provenanceDetails as detail (detail.label)}
 						<div class="provenance-row">
 							<dt>{detail.label}</dt>
-							<dd>{detail.value}</dd>
+							<dd>
+								{#if detail.href}
+									<a class="reader-inline-link" href={detail.href}>{detail.value} <span aria-hidden="true">→</span></a>
+								{:else}
+									{detail.value}
+								{/if}
+							</dd>
 						</div>
 					{/each}
 				</dl>
@@ -229,6 +301,22 @@
 	.reader-title { font-size: clamp(1.5rem, 3.5vw, 2.25rem); font-weight: 700; line-height: 1.2; overflow-wrap: anywhere; margin-bottom: 0.6rem; }
 	.reader-provenance { white-space: normal; overflow: visible; text-overflow: clip; margin-bottom: 0.25rem; }
 	.reader-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+	.reader-lifecycle-form { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+	.reader-reason-input {
+		width: 11.5rem;
+		min-height: 2rem;
+		padding: 0.25rem 0.65rem;
+		font-family: var(--font-mono);
+		font-size: 0.72rem;
+		background: rgba(255,255,255,0.03);
+		border: 1px solid var(--border);
+		color: var(--color-surface-100);
+		border-radius: 0;
+		transition: border-color 0.15s;
+	}
+	.reader-reason-input::placeholder { color: var(--color-surface-500); }
+	.reader-reason-input:focus { border-color: color-mix(in srgb, var(--color-primary-400) 60%, transparent); outline: none; }
+	.reader-reason-input:focus-visible { outline: 2px solid var(--color-primary-300); outline-offset: 2px; border-color: var(--color-primary-300); }
 	.reader-btn { display: inline-flex; align-items: center; text-decoration: none; min-height: 2rem; }
 	.reader-btn.is-disabled { opacity: 0.45; cursor: not-allowed; pointer-events: none; }
 	.copy-status { font-family: var(--font-mono); font-size: 0.65rem; color: var(--color-primary-300); min-height: 1em; }

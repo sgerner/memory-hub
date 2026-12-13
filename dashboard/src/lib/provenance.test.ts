@@ -164,3 +164,37 @@ test('formatMemoryDate handles ISO strings, epoch seconds, and unparseable value
 	assert.equal(formatMemoryDate({ metadata: { recorded_at: 'not-a-date' } }), null);
 	assert.equal(formatMemoryDate({ metadata: {} }), null);
 });
+
+test('emits both supersedes and superseded by tokens with cross-category prefix when needed', () => {
+	const sameCategory = provenanceTokens({
+		category: 'agent',
+		metadata: {
+			memory_kind: 'decision',
+			source: 'opencode',
+			supersedes_category: 'agent',
+			supersedes_id: '4610',
+			superseded_by_category: 'agent',
+			superseded_by_id: '4905'
+		}
+	});
+	assert.deepEqual(sameCategory, [
+		'decision',
+		'source: opencode',
+		'supersedes: #4610',
+		'superseded by: #4905'
+	]);
+
+	const crossCategory = provenanceTokens({
+		category: 'documents',
+		metadata: {
+			supersedes_category: 'obsidian',
+			supersedes_id: 'note-123456',
+			superseded_by_category: 'agent',
+			superseded_by_id: 'mem-987654'
+		}
+	});
+	assert.deepEqual(crossCategory, [
+		'supersedes: obsidian/#note-1',
+		'superseded by: agent/#mem-98'
+	]);
+});

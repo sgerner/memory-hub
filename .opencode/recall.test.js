@@ -71,3 +71,41 @@ test("refuses unrelated content from a legacy gateway", async (t) => {
   const { tool } = await MemoryHubPlugin({});
   await assert.rejects(tool.memory_recall.execute({ query: "build", profile: "coding" }), /Unexpected/);
 });
+
+test("memory_read/open forward includeInactive and memory_restore posts to restore endpoint", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  const previousUrl = process.env.MEMORY_GATEWAY_URL;
+  process.env.MEMORY_GATEWAY_URL = "http://127.0.0.1:3112";
+  t.after(() => {
+    if (previousUrl === undefined) delete process.env.MEMORY_GATEWAY_URL;
+    else process.env.MEMORY_GATEWAY_URL = previousUrl;
+  });
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({ url: String(url), method: init?.method || "GET", body: init?.body ? JSON.parse(init.body) : null });
+    return Response.json({ id: "4821", category: "agent", lifecycle_status: "active", success: true });
+  });
+  const { tool } = await MemoryHubPlugin({});
+  assert.ok(tool.memory_restore, "memory_restore should be registered");
+
+  await tool.memory_read.execute({ category: "agent", memoryId: "4821", includeInactive: true });
+  assert.equal(calls.at(-1).url, "http://127.0.0.1:3112/v1/memories/agent/4821/read?offset=0&limit=4000&include_inactive=true");
+
+  await tool.memory_open.execute({ category: "agent", memoryId: "4821", includeInactive: true });
+  assert.equal(calls.at(-1).url, "http://127.0.0.1:3112/v1/memories/agent/4821/open?include_inactive=true");
+
+  const restored = JSON.parse(await tool.memory_restore.execute({
+    category: "agent",
+    memoryId: "4821",
+    reason: "Archived by mistake",
+    sourceAgent: "opencode-audit",
+  }));
+  assert.equal(restored.success, true);
+  assert.deepEqual(calls.at(-1), {
+    url: "http://127.0.0.1:3112/v1/memories/agent/4821/restore",
+    method: "POST",
+    body: { reason: "Archived by mistake", source_agent: "opencode-audit" },
+  });
+
+  await assert.rejects(tool.memory_restore.execute({ category: "", memoryId: "4821", reason: "nope" }));
+});

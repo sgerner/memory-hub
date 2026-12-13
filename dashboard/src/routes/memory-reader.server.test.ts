@@ -7,9 +7,15 @@ type LoadFn = (event: {
 	url: URL;
 }) => Promise<Record<string, unknown>>;
 
+type ActionFn = (event: {
+	params: { category: string; id: string };
+	request: Request;
+}) => Promise<Record<string, unknown>>;
+
 describe('memory reader route +page.server.ts load', () => {
 	let vite: ViteDevServer;
 	let load: LoadFn;
+	let actions: Record<'archive' | 'forget' | 'restore', ActionFn>;
 	const priorSources = process.env.MEMORY_ORIGINAL_CATEGORIES;
 	const originalFetch = globalThis.fetch;
 	const originalGatewayUrl = process.env.MEMORY_GATEWAY_URL;
@@ -27,8 +33,10 @@ describe('memory reader route +page.server.ts load', () => {
 		});
 		const mod = (await vite.ssrLoadModule('/src/routes/memories/[category]/[id]/+page.server.ts')) as {
 			load: LoadFn;
+			actions: Record<'archive' | 'forget' | 'restore', ActionFn>;
 		};
 		load = mod.load;
+		actions = mod.actions;
 	});
 
 	after(async () => {
@@ -116,5 +124,68 @@ describe('memory reader route +page.server.ts load', () => {
 			load({ params: { category: 'agent', id: 'missing' }, url: new URL('http://localhost/memories/agent/missing') }),
 			(cause: unknown) => (cause as { status?: number }).status === 404
 		);
+	});
+
+	it('submits archive, forget, and restore lifecycle actions with optional custom reason', async () => {
+		const calls: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			calls.push({
+				url: urlStr,
+				method: String(init?.method ?? 'GET'),
+				body: JSON.parse(String(init?.body ?? '{}'))
+			});
+			return json({ success: true });
+		}) as typeof fetch;
+
+		const makeRequest = (reason?: string) => {
+			const form = new URLSearchParams();
+			if (reason !== undefined) form.set('reason', reason);
+			return new Request('http://localhost/memories/agent/4821', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+				body: form.toString()
+			});
+		};
+
+		const restored = await actions.restore({
+			params: { category: 'agent', id: '4821' },
+			request: makeRequest('Re-enabling after audit')
+		});
+		assert.equal(restored.operation, 'restore');
+		assert.equal(restored.error, false);
+		assert.deepEqual(calls.at(-1), {
+			url: 'http://gateway.test/v1/memories/agent/4821/restore',
+			method: 'POST',
+			body: { reason: 'Re-enabling after audit', source_agent: 'dashboard' }
+		});
+
+		const archived = await actions.archive({
+			params: { category: 'agent', id: '4821' },
+			request: makeRequest('   ')
+		});
+		assert.equal(archived.operation, 'archive');
+		assert.deepEqual(calls.at(-1), {
+			url: 'http://gateway.test/v1/memories/agent/4821/archive',
+			method: 'POST',
+			body: { reason: 'Archived from dashboard', source_agent: 'dashboard' }
+		});
+
+		const forgotten = await actions.forget({
+			params: { category: 'agent', id: '4821' },
+			request: makeRequest('Duplicate')
+		});
+		assert.equal(forgotten.operation, 'forget');
+		assert.deepEqual(calls.at(-1), {
+			url: 'http://gateway.test/v1/memories/agent/4821/forget',
+			method: 'POST',
+			body: { reason: 'Duplicate', source_agent: 'dashboard' }
+		});
+
+		const invalid = (await actions.restore({
+			params: { category: 'invalid', id: '4821' },
+			request: makeRequest()
+		})) as { status?: number };
+		assert.equal(invalid.status, 400);
 	});
 });

@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { fade, fly } from 'svelte/transition';
 	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
-	import { memoryHref } from '$lib/memory-reader';
+	import { memoryHref, supersessionTarget } from '$lib/memory-reader';
 
 	let { data, form } = $props();
 
@@ -350,6 +350,8 @@
 				{#each data.memories as memory (memory.id)}
 					{@const provenance = formatProvenance(memory)}
 					{@const date = dateLabel(memory)}
+					{@const audit = auditSummary(memory)}
+					{@const replacement = supersessionTarget(memory, 'superseded_by')}
 					<div class="memory-row" transition:fly={{ y: 8, duration: 160 }}>
 						<div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
 							<!-- Left: meta + content -->
@@ -375,9 +377,18 @@
 									href={memoryHref(memory.category, memory.id)}
 									aria-label={`Read source: ${String(memory.document).replace(/\s+/g, ' ').trim().slice(0, 120)}`}
 								>{memory.document}</a>
-								{#if auditSummary(memory)}
-									<p class="font-mono text-[0.65rem] text-surface-500 mt-1.5">
-										{auditSummary(memory)}
+								{#if audit || replacement}
+									<p class="font-mono text-[0.65rem] text-surface-500 mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+										{#if audit}<span>{audit}</span>{/if}
+										{#if audit && replacement}<span aria-hidden="true">·</span>{/if}
+										{#if replacement}
+											<a
+												class="text-primary-300 underline underline-offset-3 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300"
+												href={replacement.href}
+											>
+												superseded by {replacement.label} <span aria-hidden="true">→</span>
+											</a>
+										{/if}
 									</p>
 								{/if}
 							</div>

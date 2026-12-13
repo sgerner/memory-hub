@@ -148,6 +148,12 @@ test("both MCP adapters expose bounded memory_read/memory_thread/memory_open alo
       assert.equal(JSON.parse(open.content[0].text).url, "https://dashboard.example/m/1");
       assert.equal(paths.at(-1), "/v1/memories/agent/1/open");
 
+      await call({ category: "agent", memoryId: "1", includeInactive: true }, "memory_read");
+      assert.equal(paths.at(-1), "/v1/memories/agent/1/read?offset=0&limit=4000&include_inactive=true");
+
+      await call({ category: "agent", memoryId: "1", includeInactive: true }, "memory_open");
+      assert.equal(paths.at(-1), "/v1/memories/agent/1/open?include_inactive=true");
+
       const sent = paths.length;
       assert.ok((await call({ category: "agent", memoryId: "1" }, "memory_thread")).isError);
       assert.ok((await call({ category: "emails", memoryId: "1", limit: 31 }, "memory_thread")).isError);

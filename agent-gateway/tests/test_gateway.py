@@ -1464,6 +1464,130 @@ def test_reader_ranges_links_and_thread_scope(monkeypatch):
             assert client.get("/v1/memories/emails/42/" + suffix, headers=headers).status_code == 422
 
 
+def test_read_and_open_include_inactive_opt_in_http_and_mcp(monkeypatch):
+    module = app(monkeypatch)
+    monkeypatch.setenv("MEMORY_DASHBOARD_ORIGIN", "https://reader.example/")
+    headers = {"Authorization": "Bearer gateway-test"}
+    mcp_headers = {
+        "Authorization": "Bearer gateway-test",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    records = {
+        ("agent", "active-1"): {
+            "id": "active-1",
+            "document": "active memory text",
+            "metadata": {"lifecycle_status": "active"},
+        },
+        ("agent", "arch-1"): {
+            "id": "arch-1",
+            "document": "archived audit text",
+            "metadata": {"lifecycle_status": "archived"},
+        },
+        ("agent", "forg-1"): {
+            "id": "forg-1",
+            "document": "forgotten audit text",
+            "metadata": {"lifecycle_status": "forgotten"},
+        },
+    }
+
+    async def fake_get(path, params=None):
+        parts = path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "memories":
+            rec = records.get((parts[1], parts[2]))
+            if rec:
+                return {"memory": rec}
+        raise HTTPException(404, "Memory not found")
+
+    monkeypatch.setattr(module.service.backend, "get", fake_get)
+
+    with TestClient(module.app) as client:
+        # Active record succeeds by default and returns lifecycle_status
+        active_read = client.get("/v1/memories/agent/active-1/read", headers=headers)
+        assert active_read.status_code == 200
+        assert active_read.json()["lifecycle_status"] == "active"
+        assert active_read.json()["text"] == "active memory text"
+
+        active_open = client.get("/v1/memories/agent/active-1/open", headers=headers)
+        assert active_open.status_code == 200
+        assert active_open.json()["lifecycle_status"] == "active"
+        assert active_open.json()["url"] == "https://reader.example/memories/agent/active-1"
+
+        # Archived and forgotten records return 404 by default, succeed with include_inactive=true
+        for mem_id, expected_status, expected_text in [
+            ("arch-1", "archived", "archived audit text"),
+            ("forg-1", "forgotten", "forgotten audit text"),
+        ]:
+            assert client.get(f"/v1/memories/agent/{mem_id}/read", headers=headers).status_code == 404
+            assert client.get(f"/v1/memories/agent/{mem_id}/open", headers=headers).status_code == 404
+
+            read_resp = client.get(
+                f"/v1/memories/agent/{mem_id}/read?include_inactive=true&offset=0&limit=10",
+                headers=headers,
+            )
+            assert read_resp.status_code == 200
+            read_body = read_resp.json()
+            assert read_body["lifecycle_status"] == expected_status
+            assert read_body["text"] == expected_text[:10]
+
+            open_resp = client.get(
+                f"/v1/memories/agent/{mem_id}/open?include_inactive=true",
+                headers=headers,
+            )
+            assert open_resp.status_code == 200
+            open_body = open_resp.json()
+            assert open_body["lifecycle_status"] == expected_status
+            assert open_body["url"] == f"https://reader.example/memories/agent/{mem_id}"
+
+        # MCP tools follow the same default-404 and include_inactive=True behavior
+        mcp_default = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {"name": "memory_read", "arguments": {"category": "agent", "memory_id": "arch-1"}},
+            },
+        ).json()
+        assert mcp_default["result"]["isError"] is True
+
+        mcp_read = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_read",
+                    "arguments": {"category": "agent", "memory_id": "arch-1", "include_inactive": True},
+                },
+            },
+        ).json()
+        assert mcp_read["result"].get("isError") is not True
+        assert mcp_read["result"]["structuredContent"]["lifecycle_status"] == "archived"
+        assert mcp_read["result"]["structuredContent"]["text"] == "archived audit text"
+
+        mcp_open = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_open",
+                    "arguments": {"category": "agent", "memory_id": "forg-1", "include_inactive": True},
+                },
+            },
+        ).json()
+        assert mcp_open["result"].get("isError") is not True
+        assert mcp_open["result"]["structuredContent"]["lifecycle_status"] == "forgotten"
+        assert mcp_open["result"]["structuredContent"]["url"] == "https://reader.example/memories/agent/forg-1"
+
+
 def test_original_requires_worker_binding_and_rejects_symlink(tmp_path, monkeypatch):
     import json
     import sources

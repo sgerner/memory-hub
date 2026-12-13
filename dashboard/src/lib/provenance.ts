@@ -185,9 +185,24 @@ export function provenanceTokens(memory: ProvenanceMemory): string[] {
 		pushToken(`file: ${clipPath(repoPath, MAX_PATH_LEN)}`);
 	}
 
-	const supersedes = shortRef(metadata.supersedes_id, 6);
+	const formatLinkedRef = (idValue: unknown, linkedCategoryValue: unknown): string => {
+		const ref = shortRef(idValue, 6);
+		if (!ref) return '';
+		const linkedCategory = cleanString(linkedCategoryValue).toLowerCase();
+		if (linkedCategory && category && linkedCategory !== category) {
+			return `${linkedCategory}/${ref}`;
+		}
+		return ref;
+	};
+
+	const supersedes = formatLinkedRef(metadata.supersedes_id, metadata.supersedes_category);
 	if (supersedes) {
 		pushToken(`supersedes: ${supersedes}`);
+	}
+
+	const supersededBy = formatLinkedRef(metadata.superseded_by_id, metadata.superseded_by_category);
+	if (supersededBy) {
+		pushToken(`superseded by: ${supersededBy}`);
 	}
 
 	const status = cleanString(metadata.lifecycle_status).toLowerCase() || 'active';

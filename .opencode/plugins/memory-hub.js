@@ -348,17 +348,19 @@ function memoryTools(worktree) {
       },
     }),
     memory_read: tool({
-      description: "Read a bounded character slice of one memory. Page with offset/limit (limit is characters, max 16000) instead of memory_get when content may be long.",
+      description: "Read a bounded character slice of one memory. Page with offset/limit (limit is characters, max 16000) instead of memory_get when content may be long. Set includeInactive to inspect archived or forgotten records.",
       args: {
         category: tool.schema.string(),
         memoryId: tool.schema.string(),
         offset: tool.schema.number().int().min(0).optional(),
         limit: tool.schema.number().int().min(1).max(16000).optional(),
+        includeInactive: tool.schema.boolean().optional(),
       },
       async execute(args) {
         const { category, memoryId } = memoryTarget(args);
         const { offset, limit } = pageArgs(args, 4000, 16000);
         const params = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+        if (args.includeInactive === true) params.set("include_inactive", "true");
         return memoryOutput(
           await gatewayRequest(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/read?${params}`)
         );
@@ -383,15 +385,17 @@ function memoryTools(worktree) {
       },
     }),
     memory_open: tool({
-      description: "Get the dashboard URL ({url, ...}) for one memory, to share with the user.",
+      description: "Get the dashboard URL ({url, ...}) for one memory, to share with the user. Set includeInactive for archived or forgotten records.",
       args: {
         category: tool.schema.string(),
         memoryId: tool.schema.string(),
+        includeInactive: tool.schema.boolean().optional(),
       },
       async execute(args) {
         const { category, memoryId } = memoryTarget(args);
+        const query = args.includeInactive === true ? "?include_inactive=true" : "";
         return memoryOutput(
-          await gatewayRequest(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/open`)
+          await gatewayRequest(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/open${query}`)
         );
       },
     }),
@@ -453,6 +457,30 @@ function memoryTools(worktree) {
         return memoryOutput(
           await gatewayRequest(
             `/v1/memories/${encodeURIComponent(args.category)}/${encodeURIComponent(args.memoryId)}/forget`,
+            {
+              method: "POST",
+              body: {
+                reason: args.reason,
+                source_agent: args.sourceAgent || gatewayConfig().agent,
+              },
+            }
+          )
+        );
+      },
+    }),
+    memory_restore: tool({
+      description: "Restore an archived or forgotten memory back to active recall.",
+      args: {
+        category: tool.schema.string(),
+        memoryId: tool.schema.string(),
+        reason: tool.schema.string(),
+        sourceAgent: tool.schema.string().optional(),
+      },
+      async execute(args) {
+        const { category, memoryId } = memoryTarget(args);
+        return memoryOutput(
+          await gatewayRequest(
+            `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/restore`,
             {
               method: "POST",
               body: {

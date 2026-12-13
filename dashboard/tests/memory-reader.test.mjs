@@ -49,7 +49,17 @@ const agentMemory = {
 	id: 'mem-1',
 	document:
 		'# Decision\n\n<script>alert(1)</script> **bold** [bad](javascript:alert(1)) [ok](https://example.com/page)',
-	metadata: { memory_kind: 'decision', source: 'test', recorded_at: '2026-12-09T18:30:00Z' }
+	metadata: {
+		memory_kind: 'decision',
+		source: 'test',
+		recorded_at: '2026-12-09T18:30:00Z',
+		lifecycle_status: 'archived',
+		archived_at: '2026-12-11T14:14:00Z',
+		archive_reason: 'Superseded by updated policy',
+		superseded_by_category: 'agent',
+		superseded_by_id: 'mem-2',
+		supersedes_id: 'mem-0'
+	}
 };
 const emailMemory = {
 	category: 'emails',
@@ -74,6 +84,12 @@ function startFakeGateway(port) {
 			});
 		}
 		if (pathname === '/v1/recall') return send(200, { results: [agentMemory] });
+		if (pathname === '/v1/memories/agent/mem-1/restore' && req.method === 'POST') {
+			agentMemory.metadata.lifecycle_status = 'active';
+			agentMemory.metadata.restored_at = '2026-12-12T10:00:00Z';
+			agentMemory.metadata.restore_reason = 'Audit restore';
+			return send(200, { success: true, memory: agentMemory });
+		}
 		if (pathname === '/v1/memories/agent/mem-1') return send(200, agentMemory);
 		if (pathname === '/v1/memories/agent') return send(200, { memories: [agentMemory] });
 		if (pathname === '/v1/memories/emails/e1/thread') {
@@ -125,11 +141,12 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 	try {
 		await waitForServer(baseUrl, proc);
 
-		// Records list links to the reader.
+		// Records list links to the reader and to superseded_by replacement.
 		const homeRes = await fetch(`${baseUrl}/`);
 		assert.equal(homeRes.status, 200, stderr);
 		const home = await homeRes.text();
 		assert.ok(home.includes('href="/memories/agent/mem-1"'), 'list should link to the reader');
+		assert.ok(home.includes('href="/memories/agent/mem-2"'), 'list should link to replacement memory');
 
 		// Recall results link to the reader too.
 		const form = new URLSearchParams({ query: 'decision', category: '' });
@@ -160,7 +177,24 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(reader.includes('<strong>bold</strong>'), 'markdown bold rendered');
 		assert.ok(reader.includes('decision'), 'provenance shown');
 		assert.ok(reader.includes('copy link'), 'copy link action shown');
+		assert.ok(reader.includes('href="/memories/agent/mem-2"'), 'sidebar should link to Superseded by target');
+		assert.ok(reader.includes('href="/memories/agent/mem-0"'), 'sidebar should link to Supersedes target');
+		assert.ok(reader.includes('Superseded by updated policy'), 'sidebar should include archive reason');
+		assert.ok(reader.includes('formaction="?/restore"'), 'archived reader should expose restore action');
 		assert.ok(!reader.includes('href="/memories/agent/mem-1/original"'), 'no original for agent notes');
+
+		// Submitting restore updates lifecycle status and reflects active on reload.
+		const restoreRes = await fetch(`${baseUrl}/memories/agent/mem-1?/restore`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
+			body: new URLSearchParams({ reason: 'Audit restore' }).toString()
+		});
+		assert.equal(restoreRes.status, 200, `restore action failed; stderr=${stderr}`);
+		const reloadedRes = await fetch(`${baseUrl}/memories/agent/mem-1`);
+		assert.equal(reloadedRes.status, 200, stderr);
+		const reloaded = await reloadedRes.text();
+		assert.ok(reloaded.includes('formaction="?/archive"'), 'reloaded active reader should expose archive action');
+		assert.ok(reloaded.includes('Audit restore'), 'reloaded reader should show restore reason');
 
 		// Email reader: thread preview + pagination survive attachments failure.
 		const emailRes = await fetch(`${baseUrl}/memories/emails/e1`);
