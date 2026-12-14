@@ -169,11 +169,57 @@ async function readJsonResponse(response, path) {
   }
 }
 
+const ALLOWED_FILTER_OPERATORS = ["=", "!=", ">", ">=", "<", "<=", "in", "contains"];
+
 function parseJson(value, fallback) {
   if (value == null) {
     return fallback;
   }
   return value;
+}
+
+function parseFilters(value) {
+  if (value == null || value === "") {
+    return undefined;
+  }
+  let parsed = value;
+  if (typeof value === "string") {
+    if (!value.trim()) {
+      return undefined;
+    }
+    try {
+      parsed = JSON.parse(value);
+    } catch (error) {
+      throw new Error(`Invalid filters JSON: ${error.message}`);
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error("filters must be an array of {key, op, value} objects");
+  }
+  if (parsed.length === 0) {
+    return undefined;
+  }
+  return parsed.map((entry, index) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`filters[${index}] must be an object with key, op, and value`);
+    }
+    if (typeof entry.key !== "string" || !entry.key.trim()) {
+      throw new Error(`filters[${index}].key must be a non-empty string`);
+    }
+    if (typeof entry.op !== "string") {
+      throw new Error(`filters[${index}].op must be a string`);
+    }
+    const op = entry.op.trim().toLowerCase();
+    if (!ALLOWED_FILTER_OPERATORS.includes(op)) {
+      throw new Error(
+        `Unsupported filter operator "${entry.op}" (allowed: ${ALLOWED_FILTER_OPERATORS.join(", ")})`
+      );
+    }
+    if (!Object.hasOwn(entry, "value") || entry.value === undefined) {
+      throw new Error(`filters[${index}].value is required`);
+    }
+    return { key: entry.key, op, value: entry.value };
+  });
 }
 
 function configuredProject() {
@@ -376,14 +422,16 @@ server.registerTool(
       includeInactive: z.boolean().optional(),
       explain: z.boolean().optional(),
       metadata: z.any().optional(),
+      filters: z.any().optional(),
     }),
   },
-  async ({ query, profile, project, categories, limit, full, includeInactive, explain, metadata }) => {
+  async ({ query, profile, project, categories, limit, full, includeInactive, explain, metadata, filters }) => {
     const selectedProfile = profile || DEFAULT_PROFILE;
     const requestedCategories = validateCategories(categories ?? PROFILE_CATEGORIES[selectedProfile]);
     const selectedProject = project !== undefined
       ? validateProject(project)
       : configuredProject();
+    const parsedFilters = parseFilters(filters);
     const response = await gatewayRequest("/v1/recall", {
       method: "POST",
       body: {
@@ -396,6 +444,7 @@ server.registerTool(
         include_inactive: includeInactive ?? false,
         ...(explain ? { explain: true } : {}),
         metadata: parseJson(metadata, {}),
+        ...(parsedFilters ? { filters: parsedFilters } : {}),
       },
     });
     return textResult(full ? fullRecall(response, requestedCategories) : compactRecall(response, requestedCategories));
