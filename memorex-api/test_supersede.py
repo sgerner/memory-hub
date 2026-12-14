@@ -703,6 +703,145 @@ class SupersedeTests(unittest.TestCase):
         self.assertNotIn("project", new_row)
         self.assertNotIn("project", result["memory"]["metadata"])
 
+    def test_supersede_defaults_lifecycle_status_when_custom_previous_metadata_omits_it(self):
+        for initial_status in ("active", None):
+            with self.subTest(initial_status=initial_status):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                row = {"id": 21, "document": "old fact"}
+                if initial_status is not None:
+                    row["lifecycle_status"] = initial_status
+                db = FakeTransactionalDB(tables={"memory_agent": {21: row}})
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+                    patch.object(api, "invalidate_search_cache") as invalidate,
+                ):
+                    result = api.supersede(
+                        api.MemorySupersede(
+                            previous_category="agent",
+                            previous_id="21",
+                            content="replacement fact",
+                            category="agent",
+                            previous_metadata={"archive_reason": "outdated", "modified_by": "tester"},
+                        ),
+                        token="test",
+                    )
+
+                self.assertEqual(result["previous"]["status"], "archived")
+                self.assertEqual(db.committed_tables["memory_agent"][21]["lifecycle_status"], "archived")
+                self.assertEqual(db.committed_tables["memory_agent"][21]["archive_reason"], "outdated")
+                self.assertEqual(db.committed_tables["memory_agent"][21]["modified_by"], "tester")
+                self.assertEqual(db.ensured_tables[0][1]["lifecycle_status"], "archived")
+                invalidate.assert_called_once()
+
+    def test_supersede_defaults_lifecycle_status_for_empty_dict_and_blank_values(self):
+        cases = [
+            ("empty_dict", {}),
+            ("none_value", {"lifecycle_status": None, "archive_reason": "replaced"}),
+            ("empty_string", {"lifecycle_status": ""}),
+            ("whitespace_only", {"lifecycle_status": "   \t  "}),
+            ("nul_only", {"lifecycle_status": "\x00  "}),
+            ("non_canonical_blank", {"Lifecycle_Status": "   "}),
+        ]
+        for label, prev_meta in cases:
+            with self.subTest(case=label):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                db = FakeTransactionalDB(
+                    tables={"memory_agent": {22: {"id": 22, "document": "old fact", "lifecycle_status": "active"}}}
+                )
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+                    patch.object(api, "invalidate_search_cache"),
+                ):
+                    result = api.supersede(
+                        api.MemorySupersede(
+                            previous_category="agent",
+                            previous_id="22",
+                            content="replacement fact",
+                            category="agent",
+                            previous_metadata=prev_meta,
+                        ),
+                        token="test",
+                    )
+
+                self.assertEqual(result["previous"]["status"], "archived")
+                self.assertEqual(db.committed_tables["memory_agent"][22]["lifecycle_status"], "archived")
+                write_conn = db.connections[1]
+                update_sql = [sql for sql, _ in write_conn.statements if sql.startswith("UPDATE memory_agent SET ")][0]
+                set_cols = [
+                    clause.split(" = ")[0].strip()
+                    for clause in update_sql.split(" SET ", 1)[1].split(" WHERE ", 1)[0].split(",")
+                ]
+                self.assertEqual(set_cols.count("lifecycle_status"), 1)
+
+    def test_supersede_normalizes_non_canonical_lifecycle_status_key_without_duplicate_assignment(self):
+        cases = [
+            ("single_mixed_case", {"Lifecycle_Status": "  forgotten  ", "archive_reason": "privacy"}, "forgotten"),
+            ("duplicate_variants", {"Lifecycle_Status": "archived", "lifecycle_status": "forgotten"}, "forgotten"),
+            ("non_blank_then_blank", {"lifecycle_status": "forgotten", "LIFECYCLE_STATUS": "   "}, "forgotten"),
+        ]
+        for label, prev_meta, expected_status in cases:
+            with self.subTest(case=label):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                db = FakeTransactionalDB(
+                    tables={"memory_agent": {23: {"id": 23, "document": "old fact", "lifecycle_status": "active"}}}
+                )
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+                    patch.object(api, "invalidate_search_cache"),
+                ):
+                    result = api.supersede(
+                        api.MemorySupersede(
+                            previous_category="agent",
+                            previous_id="23",
+                            content="replacement fact",
+                            category="agent",
+                            previous_metadata=prev_meta,
+                        ),
+                        token="test",
+                    )
+
+                self.assertEqual(result["previous"]["status"], expected_status)
+                self.assertEqual(db.committed_tables["memory_agent"][23]["lifecycle_status"], expected_status)
+                write_conn = db.connections[1]
+                update_sql = [sql for sql, _ in write_conn.statements if sql.startswith("UPDATE memory_agent SET ")][0]
+                set_cols = [
+                    clause.split(" = ")[0].strip()
+                    for clause in update_sql.split(" SET ", 1)[1].split(" WHERE ", 1)[0].split(",")
+                ]
+                self.assertEqual(set_cols.count("lifecycle_status"), 1)
+
+    def test_supersede_preserves_explicit_non_default_lifecycle_status(self):
+        db = FakeTransactionalDB(
+            tables={"memory_documents": {24: {"id": 24, "document": "old doc", "lifecycle_status": "active"}}}
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            result = api.supersede(
+                api.MemorySupersede(
+                    previous_category="documents",
+                    previous_id="24",
+                    content="replacement note",
+                    category="agent",
+                    previous_metadata={"lifecycle_status": "forgotten", "archive_reason": "user_request"},
+                ),
+                token="test",
+            )
+
+        self.assertEqual(result["previous"]["status"], "forgotten")
+        self.assertEqual(db.committed_tables["memory_documents"][24]["lifecycle_status"], "forgotten")
+        self.assertEqual(db.committed_tables["memory_documents"][24]["archive_reason"], "user_request")
+        ensured_by_cat = dict(db.ensured_tables)
+        self.assertEqual(ensured_by_cat["documents"]["lifecycle_status"], "forgotten")
+
 
 if __name__ == "__main__":
     unittest.main()

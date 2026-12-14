@@ -2568,11 +2568,15 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
         metadata = dict(data.metadata or {})
         if data.related_to:
             metadata["related_to"] = json.dumps(data.related_to)
-        previous_metadata = (
-            dict(data.previous_metadata)
-            if data.previous_metadata is not None
-            else {"lifecycle_status": "archived"}
-        )
+        previous_metadata = dict(data.previous_metadata or {})
+        resolved_lifecycle_status = ""
+        for existing_key in [k for k in list(previous_metadata.keys()) if safe_metadata_key(k) == "lifecycle_status"]:
+            raw_status = previous_metadata.pop(existing_key)
+            if raw_status is not None:
+                cleaned_status = sanitize(str(raw_status)).strip()
+                if cleaned_status:
+                    resolved_lifecycle_status = cleaned_status
+        previous_metadata["lifecycle_status"] = resolved_lifecycle_status or "archived"
 
         metadata.update(supersedes_category=data.previous_category, supersedes_id=str(previous_id))
         previous_metadata.update(superseded_by_category=data.category, superseded_by_id="")
@@ -2700,7 +2704,7 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             "previous": {
                 "id": data.previous_id,
                 "category": data.previous_category,
-                "status": previous_metadata.get("lifecycle_status", "archived"),
+                "status": previous_metadata["lifecycle_status"],
                 "success": True,
                 "embedding_queued": False,
             },
