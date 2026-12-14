@@ -8,9 +8,10 @@ import math
 import threading
 import hashlib
 import hmac
+import secrets
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Iterable, Union
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from fastapi import FastAPI, Header, HTTPException, Depends
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -118,7 +119,9 @@ search_cache_lock = threading.Lock()
 search_cache: dict[str, tuple[float, Dict[str, Any]]] = {}
 schema_cache_lock = threading.Lock()
 schema_cache: dict[str, tuple[set[str], bool]] = {}
+SEARCH_GEN_KEY_PREFIX = "memorex:search:gen:"
 search_generation = 0
+local_search_generations: dict[str, str] = {}
 redis_client = redis.Redis.from_url(REDIS_URL, decode_responses=True) if redis and REDIS_URL else None
 
 
@@ -955,27 +958,115 @@ def metadata_projection_for_columns(columns: set[str], alias: str = "t") -> str:
         "WHERE item.value <> 'null'::jsonb), '{}'::jsonb) AS metadata"
     )
 
-def invalidate_search_cache():
-    global search_generation
+def _new_search_generation_token() -> str:
+    return f"{time.time_ns()}-{secrets.token_hex(8)}"
+
+
+def _search_generation_key(category: str) -> str:
+    return f"{SEARCH_GEN_KEY_PREFIX}{category}"
+
+
+def _normalize_invalidation_categories(
+    categories: Optional[Union[str, Iterable[str]]] = None,
+) -> list[str]:
+    if categories is None:
+        return sorted(ALLOWED_CATEGORIES)
+    raw = [categories] if isinstance(categories, str) else list(categories)
+    return list(dict.fromkeys(str(cat).strip() for cat in raw if str(cat).strip()))
+
+
+def _local_search_generation_tokens(categories: list[str]) -> Dict[str, Any]:
     with search_cache_lock:
-        search_generation += 1
+        tokens = {cat: local_search_generations.get(cat, "0") for cat in categories}
+        gen = search_generation
+    return {"mode": "local", "generation": gen, "tokens": tokens}
+
+
+def _get_search_generation_tokens(categories: list[str]) -> tuple[Dict[str, Any], bool]:
+    unique_categories = list(dict.fromkeys(categories))
+    if not redis_client:
+        return _local_search_generation_tokens(unique_categories), False
+    if not unique_categories:
+        return {"mode": "redis", "tokens": {}}, True
+
+    gen_keys = [_search_generation_key(cat) for cat in unique_categories]
+    try:
+        raw_values = redis_client.mget(gen_keys)
+        if raw_values is None or len(raw_values) != len(unique_categories):
+            raise ValueError("Unexpected Redis MGET response length")
+
+        tokens: dict[str, str] = {}
+        for cat, gen_key, raw_val in zip(unique_categories, gen_keys, raw_values):
+            if isinstance(raw_val, bytes):
+                val = raw_val.decode("utf-8")
+            else:
+                val = raw_val
+            if not val:
+                candidate = _new_search_generation_token()
+                created = redis_client.set(gen_key, candidate, nx=True)
+                if created:
+                    val = candidate
+                else:
+                    existing = redis_client.get(gen_key)
+                    if isinstance(existing, bytes):
+                        existing = existing.decode("utf-8")
+                    val = existing if existing else candidate
+            tokens[cat] = str(val)
+        return {"mode": "redis", "tokens": tokens}, True
+    except Exception as exc:
+        logger.warning("Redis generation token lookup failed: %s", exc)
+        return _local_search_generation_tokens(unique_categories), False
+
+
+def invalidate_search_cache(categories: Optional[Union[str, Iterable[str]]] = None):
+    global search_generation
+    target_categories = _normalize_invalidation_categories(categories)
+    with search_cache_lock:
+        if categories is None:
+            search_generation += 1
+            local_search_generations.clear()
+        else:
+            for category in target_categories:
+                local_search_generations[category] = _new_search_generation_token()
         search_cache.clear()
 
-def search_cache_key(data: MultiSearchQuery, categories: list[str], limit: int) -> str:
+    if redis_client:
+        for category in target_categories:
+            try:
+                redis_client.set(_search_generation_key(category), _new_search_generation_token())
+            except Exception as exc:
+                logger.warning("Redis cache invalidation failed for category=%s: %s", category, exc)
+
+
+def search_cache_key(
+    data: MultiSearchQuery,
+    categories: list[str],
+    limit: int,
+    generation_tokens: Optional[Dict[str, Any]] = None,
+) -> str:
+    if generation_tokens is None:
+        generation_tokens, _ = _get_search_generation_tokens(categories)
     payload = json.dumps(
-        [search_generation, EPHEMERAL_RECALL_DAYS, data.model_dump(mode="json") if hasattr(data, "model_dump") else data.dict(), categories, limit],
+        [
+            generation_tokens,
+            EPHEMERAL_RECALL_DAYS,
+            data.model_dump(mode="json") if hasattr(data, "model_dump") else data.dict(),
+            categories,
+            limit,
+        ],
         sort_keys=True,
         separators=(",", ":"),
     )
     return "memorex:search:" + hashlib.sha256(payload.encode()).hexdigest()
 
-def get_cached_search(key: str) -> Optional[Dict[str, Any]]:
+
+def get_cached_search(key: str, *, use_redis: bool = True) -> Optional[Dict[str, Any]]:
     now = time.time()
     with search_cache_lock:
         cached = search_cache.get(key)
         if cached and now - cached[0] <= SEARCH_RESULT_CACHE_TTL_SECONDS:
             return cached[1]
-    if redis_client:
+    if use_redis and redis_client:
         try:
             value = redis_client.get(key)
             return json.loads(value) if value else None
@@ -983,13 +1074,14 @@ def get_cached_search(key: str) -> Optional[Dict[str, Any]]:
             logger.warning("Redis cache read failed: %s", exc)
     return None
 
-def put_cached_search(key: str, value: Dict[str, Any]):
+
+def put_cached_search(key: str, value: Dict[str, Any], *, use_redis: bool = True):
     with search_cache_lock:
         if len(search_cache) >= SEARCH_RESULT_CACHE_MAX_ITEMS:
             oldest = min(search_cache, key=lambda item: search_cache[item][0])
             search_cache.pop(oldest, None)
         search_cache[key] = (time.time(), value)
-    if redis_client:
+    if use_redis and redis_client:
         try:
             redis_client.setex(key, SEARCH_RESULT_CACHE_TTL_SECONDS, json.dumps(value))
         except Exception as exc:
@@ -1796,7 +1888,7 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                                 )
                                 if claimed is not None:
                                     conn.commit()
-                                    invalidate_search_cache()
+                                    invalidate_search_cache(data.category)
                                     return {"success": True, "memory": {
                                         "id": claimed, "document": data.content,
                                         "metadata": metadata, "deduplicated": True,
@@ -1854,7 +1946,7 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                     _invalidate_schema_cache(table_name)
                     _ensure_table(conn, data.category, metadata)
             conn.commit()
-        invalidate_search_cache()
+        invalidate_search_cache(data.category)
         return {"success": True, "memory": {"id": mem_id, "document": data.content, "metadata": metadata}}
     except Exception as e:
         logger.error(f"Error in /remember: {e}")
@@ -1937,8 +2029,9 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         per_category_limit = fetch_limit
         ef_search = data.ef_search or HNSW_EF_SEARCH
         started_at = time.time()
-        cache_key = search_cache_key(data, categories, result_limit)
-        cached = get_cached_search(cache_key)
+        generation_tokens, use_redis_cache = _get_search_generation_tokens(categories)
+        cache_key = search_cache_key(data, categories, result_limit, generation_tokens=generation_tokens)
+        cached = get_cached_search(cache_key, use_redis=use_redis_cache)
         if cached:
             response = dict(cached)
             latency_ms = round((time.time() - started_at) * 1000, 2)
@@ -2044,7 +2137,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                 "latency_ms": latency_ms,
             }
         if not partial:
-            put_cached_search(cache_key, response)
+            put_cached_search(cache_key, response, use_redis=use_redis_cache)
         return response
     except HTTPException:
         raise
@@ -2539,7 +2632,7 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                     _invalidate_schema_cache(table_name)
                     _ensure_table(conn, data.category, metadata)
             conn.commit()
-        invalidate_search_cache()
+        invalidate_search_cache(data.category)
         return {"success": True, "embedding_queued": needs_embedding_refresh}
     except HTTPException:
         raise
@@ -2692,7 +2785,7 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
                 )
             conn.commit()
 
-        invalidate_search_cache()
+        invalidate_search_cache([data.previous_category, data.category])
         return {
             "success": True,
             "memory": {
@@ -2724,7 +2817,7 @@ def delete_item(data: MemoryDelete, token: str = Depends(verify_token)):
             with conn.cursor() as cur:
                 cur.execute(f"DELETE FROM {table_name} WHERE id = %s", [data.id])
             conn.commit()
-        invalidate_search_cache()
+        invalidate_search_cache(data.category)
         return {"success": True}
     except Exception as e:
         logger.error(f"Error in /delete: {e}")
@@ -2794,7 +2887,7 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
                     cur.execute(f"DELETE FROM {table_name} WHERE {where_sql} RETURNING id", values)
                     deleted_ids.extend(row["id"] for row in cur.fetchall())
             conn.commit()
-        invalidate_search_cache()
+        invalidate_search_cache("emails")
         return {"success": True, "deleted_count": len(deleted_ids), "deleted_ids": deleted_ids}
     except HTTPException:
         raise
@@ -2901,7 +2994,7 @@ def mail_relocate(data: MailRelocateRequest, token: str = Depends(verify_token))
             raise HTTPException(409, "Conflicting email identity")
         cur.execute(f"UPDATE {table} SET folder = %s, uid = %s, uidvalidity = %s WHERE id = %s",
                     [*destination, memory_id])
-    invalidate_search_cache()
+    invalidate_search_cache("emails")
     return {"status": "relocated", "memory_id": str(memory_id)}
 
 

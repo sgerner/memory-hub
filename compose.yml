@@ -149,6 +149,7 @@ services:
       EMBED_CHUNK_SIZE: ${EMBED_CHUNK_SIZE:-1500}
       EMBED_CHUNK_OVERLAP: ${EMBED_CHUNK_OVERLAP:-150}
       EMBED_RETRY_MIN_CHUNK: ${EMBED_RETRY_MIN_CHUNK:-256}
+      REDIS_URL: ${REDIS_URL:-redis://search-cache:6379/0}
       STATUS_PATH: /app/status/embedding-worker.json
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
@@ -191,6 +192,7 @@ services:
       EMBED_CHUNK_SIZE: ${REMOTE_EMBED_CHUNK_SIZE:-8000}
       EMBED_CHUNK_OVERLAP: ${EMBED_CHUNK_OVERLAP:-150}
       EMBED_RETRY_MIN_CHUNK: ${EMBED_RETRY_MIN_CHUNK:-256}
+      REDIS_URL: ${REDIS_URL:-redis://search-cache:6379/0}
       STATUS_PATH: /app/status/embedding-worker-remote.json
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
