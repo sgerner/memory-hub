@@ -10,6 +10,8 @@ The dashboard also adapts to smaller screens. The screenshots use fictional samp
 
 Run the complete stack locally, or connect the gateway and workers to an existing backend. Your domain, storage and reverse proxy are configurable.
 
+For the project direction and how to evaluate the pilot, see the [two-week review guide](docs/pilot-review.md).
+
 ## What you can do
 
 - **Find useful context.** Search across agent memories, email, documents, Obsidian and code. Recall profiles, project filters and compact results help agents retrieve relevant context with less noise. Turn on ranking explanations in the dashboard when investigating a result.
