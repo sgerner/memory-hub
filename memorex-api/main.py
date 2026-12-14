@@ -1040,6 +1040,9 @@ def _numeric_guarded_predicate(col_expr: str, op: str) -> str:
         f"THEN {trimmed_col}::numeric {op} %s::numeric ELSE FALSE END)"
     )
 
+def _escape_like_pattern(value: Any) -> str:
+    return str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
 def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t", include_inactive: bool = True, project: Optional[str] = None) -> tuple[str, list[Any]]:
     where_clauses: list[str] = []
     where_vals: list[Any] = []
@@ -1114,8 +1117,8 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                 if safe_key not in existing_cols:
                     unsatisfiable = True
                     continue
-                where_clauses.append(f"{alias}.{safe_key} ILIKE %s")
-                where_vals.append(f"%{f.value}%")
+                where_clauses.append(f"{alias}.{safe_key} ILIKE %s ESCAPE '\\'")
+                where_vals.append(f"%{_escape_like_pattern(f.value)}%")
             elif op == "=":
                 if f.value is not None and not isinstance(f.value, (str, int, float, bool)):
                     raise ValueError("Filter operator '=' requires a scalar or null value")
