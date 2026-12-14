@@ -164,6 +164,8 @@ async function readJsonResponse(response, path) {
   }
 }
 
+const ALLOWED_FILTER_OPERATORS = ["=", "!=", ">", ">=", "<", "<=", "in", "contains"];
+
 function parseJsonValue(value, fallback) {
   if (value == null || value === "") {
     return fallback;
@@ -173,6 +175,50 @@ function parseJsonValue(value, fallback) {
   } catch (error) {
     throw new Error(`Invalid JSON: ${error.message}`);
   }
+}
+
+function parseFilters(value) {
+  if (value == null || value === "") {
+    return undefined;
+  }
+  let parsed = value;
+  if (typeof value === "string") {
+    if (!value.trim()) {
+      return undefined;
+    }
+    try {
+      parsed = JSON.parse(value);
+    } catch (error) {
+      throw new Error(`Invalid filters JSON: ${error.message}`);
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error("filters must be an array of {key, op, value} objects");
+  }
+  if (parsed.length === 0) {
+    return undefined;
+  }
+  return parsed.map((entry, index) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`filters[${index}] must be an object with key, op, and value`);
+    }
+    if (typeof entry.key !== "string" || !entry.key.trim()) {
+      throw new Error(`filters[${index}].key must be a non-empty string`);
+    }
+    if (typeof entry.op !== "string") {
+      throw new Error(`filters[${index}].op must be a string`);
+    }
+    const op = entry.op.trim().toLowerCase();
+    if (!ALLOWED_FILTER_OPERATORS.includes(op)) {
+      throw new Error(
+        `Unsupported filter operator "${entry.op}" (allowed: ${ALLOWED_FILTER_OPERATORS.join(", ")})`
+      );
+    }
+    if (!Object.hasOwn(entry, "value") || entry.value === undefined) {
+      throw new Error(`filters[${index}].value is required`);
+    }
+    return { key: entry.key, op, value: entry.value };
+  });
 }
 
 function parseCategories(value) {
@@ -260,6 +306,7 @@ function memoryTools(worktree) {
         includeInactive: tool.schema.boolean().optional(),
         explain: tool.schema.boolean().optional(),
         metadata: tool.schema.string().optional(),
+        filters: tool.schema.any().optional(),
       },
       async execute(args) {
         const profile = args.profile ?? defaultProfile;
@@ -269,6 +316,7 @@ function memoryTools(worktree) {
         const scope = args.project ?? (profile === "coding" && !explicit.length ? project : configuredProject);
         const query = args.query.trim();
         if (!query || [...query].length > 1000) throw new Error("Use a query of 1 to 1000 characters");
+        const parsedFilters = parseFilters(args.filters);
         const result = await gatewayRequest("/v1/recall", {
           method: "POST",
           body: {
@@ -277,6 +325,7 @@ function memoryTools(worktree) {
             include_inactive: args.includeInactive ?? false,
             ...(args.explain ? { explain: true } : {}),
             metadata: parseJsonValue(args.metadata, {}),
+            ...(parsedFilters ? { filters: parsedFilters } : {}),
           },
         });
         if (!Array.isArray(result.results) || result.results.some(row =>

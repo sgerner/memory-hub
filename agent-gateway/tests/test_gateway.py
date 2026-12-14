@@ -2476,3 +2476,201 @@ def test_memory_get_forwards_no_projection_or_slicing_params(monkeypatch):
     result = asyncio.run(module.memory_get("agent", "42"))
     assert result["document"] == "full body"
     assert seen == [("/memories/agent/42", None)]
+
+
+def test_recall_accepts_all_managed_metadata_and_normalizes_uppercase_keys(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    assert len(module.MANAGED_METADATA) == 20
+
+    with TestClient(module.app) as client:
+        for managed_key in sorted(module.MANAGED_METADATA):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={
+                    "query": "x",
+                    "categories": ["agent"],
+                    "metadata": {managed_key: "synthetic-val"},
+                },
+            )
+            assert resp.status_code == 200, f"Expected 200 for managed key {managed_key}, got {resp.status_code}: {resp.text}"
+            path, payload = module.service.backend.calls[-1]
+            assert path == "/search"
+            assert payload["metadata"] == {managed_key: "synthetic-val"}
+
+        # Uppercase and mixed-case keys (managed and custom) normalize to lowercase, and scalar/null values succeed
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "x",
+                "categories": ["agent"],
+                "metadata": {
+                    "MEMORY_KIND": "procedure",
+                    "Retention": "durable",
+                    "IMPORTANCE": 0.9,
+                    "Custom_Flag": True,
+                    "Nullable_Field": None,
+                },
+            },
+        )
+        assert resp.status_code == 200
+        _, payload = module.service.backend.calls[-1]
+        assert payload["metadata"] == {
+            "memory_kind": "procedure",
+            "retention": "durable",
+            "importance": 0.9,
+            "custom_flag": True,
+            "nullable_field": None,
+        }
+
+        # Disallowed internal keys (including uppercase) and non-scalar values fail with 422
+        for bad_key in ("ID", "Document", "EMBEDDING", "EMBEDDING_STATUS", "123bad", "bad-key"):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "x", "categories": ["agent"], "metadata": {bad_key: "val"}},
+            )
+            assert resp.status_code == 422, f"Expected 422 for bad metadata key {bad_key!r}"
+
+        for bad_val in (["a", "b"], {"nested": 1}):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "x", "categories": ["agent"], "metadata": {"memory_kind": bad_val}},
+            )
+            assert resp.status_code == 422
+
+        # Write-side MemoryStore and MemoryPatch still reject all MANAGED_METADATA keys with 422
+        for managed_key in sorted(module.MANAGED_METADATA):
+            store_resp = client.post(
+                "/v1/memories",
+                headers=headers,
+                json={"content": "synthetic", "metadata": {managed_key: "tampered"}},
+            )
+            assert store_resp.status_code == 422, f"MemoryStore should reject {managed_key}"
+
+            patch_resp = client.patch(
+                "/v1/memories/agent/recent-1",
+                headers=headers,
+                json={"metadata": {managed_key: "tampered"}},
+            )
+            assert patch_resp.status_code == 422, f"MemoryPatch should reject {managed_key}"
+
+
+def test_mcp_memory_recall_supports_managed_metadata_and_filters(monkeypatch):
+    module = app(monkeypatch)
+
+    with TestClient(module.app) as client:
+        headers = {
+            "Authorization": "Bearer gateway-test",
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+
+        # Tool schema exposes optional filters without breaking legacy callers
+        tools_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}},
+        )
+        assert tools_resp.status_code == 200
+        recall_tool = next(t for t in tools_resp.json()["result"]["tools"] if t["name"] == "memory_recall")
+        assert "filters" in recall_tool["inputSchema"]["properties"]
+        assert "filters" not in recall_tool["inputSchema"].get("required", [])
+
+        # Managed metadata + uppercase key + structured filters across supported operators
+        res_filtered = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_recall",
+                    "arguments": {
+                        "query": "deploy checklist",
+                        "categories": ["agent"],
+                        "metadata": {"MEMORY_KIND": "procedure", "retention": "durable"},
+                        "filters": [
+                            {"key": "importance", "op": ">=", "value": 0.8},
+                            {"key": "confidence", "op": ">", "value": 0.5},
+                            {"key": "importance", "op": "<=", "value": 1.0},
+                            {"key": "confidence", "op": "<", "value": 1.0},
+                            {"key": "MEMORY_KIND", "op": "in", "value": ["decision", "procedure"]},
+                            {"key": "lifecycle_status", "op": "!=", "value": "archived"},
+                            {"key": "retention", "op": "=", "value": "durable"},
+                            {"key": "created_by", "op": "contains", "value": "agent"},
+                        ],
+                    },
+                },
+            },
+        )
+        assert res_filtered.status_code == 200
+        body = res_filtered.json()
+        assert not body["result"].get("isError"), body
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search"
+        assert payload["metadata"] == {"memory_kind": "procedure", "retention": "durable"}
+        assert payload["filters"] == [
+            {"key": "importance", "op": ">=", "value": 0.8},
+            {"key": "confidence", "op": ">", "value": 0.5},
+            {"key": "importance", "op": "<=", "value": 1.0},
+            {"key": "confidence", "op": "<", "value": 1.0},
+            {"key": "memory_kind", "op": "in", "value": ["decision", "procedure"]},
+            {"key": "lifecycle_status", "op": "!=", "value": "archived"},
+            {"key": "retention", "op": "=", "value": "durable"},
+            {"key": "created_by", "op": "contains", "value": "agent"},
+        ]
+
+        # Legacy call omitting filters still succeeds with filters=None
+        res_legacy = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_recall",
+                    "arguments": {
+                        "query": "deploy checklist",
+                        "categories": ["agent"],
+                        "metadata": {"memory_kind": "procedure"},
+                    },
+                },
+            },
+        )
+        assert res_legacy.status_code == 200
+        assert not res_legacy.json()["result"].get("isError")
+        _, legacy_payload = module.service.backend.calls[-1]
+        assert legacy_payload["metadata"] == {"memory_kind": "procedure"}
+        assert legacy_payload["filters"] is None
+
+        # Invalid filters (unsupported operator, disallowed key, non-scalar value) fail validation
+        for bad_args in (
+            {"query": "x", "filters": [{"key": "importance", "op": "eq", "value": 0.8}]},
+            {"query": "x", "filters": [{"key": "embedding_status", "op": "=", "value": "done"}]},
+            {"query": "x", "filters": [{"key": "importance", "op": ">=", "value": [0.8]}]},
+            {"query": "x", "metadata": {"embedding_status": "done"}},
+            {"query": "x", "metadata": {"memory_kind": ["procedure"]}},
+        ):
+            res_bad = client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "tools/call",
+                    "params": {"name": "memory_recall", "arguments": bad_args},
+                },
+            )
+            assert res_bad.status_code == 200
+            bad_body = res_bad.json()
+            assert bad_body.get("error") or bad_body.get("result", {}).get("isError"), (
+                f"Expected MCP validation error for {bad_args}, got {bad_body}"
+            )
+

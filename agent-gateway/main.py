@@ -188,6 +188,16 @@ def validate_filter_key(key: str) -> str:
     return cleaned
 
 
+def validate_search_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
+    normalized: dict[str, Any] = {}
+    for key, value in (metadata or {}).items():
+        safe_key = validate_filter_key(key)
+        if value is not None and not isinstance(value, (str, int, float, bool)):
+            raise ValueError(f"Metadata filter value must be scalar: {key}")
+        normalized[safe_key] = value
+    return normalized
+
+
 def validate_filter_operator(op: str) -> str:
     if not isinstance(op, str):
         raise ValueError("Filter operator must be a string")
@@ -610,7 +620,7 @@ class MemoryRecall(BaseModel):
     @field_validator("metadata")
     @classmethod
     def metadata_is_valid(cls, value: dict[str, Any]) -> dict[str, Any]:
-        return validate_metadata(value)
+        return validate_search_metadata(value)
 
 
 class MemoryPatch(BaseModel):
@@ -1090,6 +1100,7 @@ async def memory_recall(
     limit: int = 3,
     include_inactive: bool = False,
     metadata: dict[str, Any] | None = None,
+    filters: list[FilterCriteria] | None = None,
     explain: bool = False,
 ) -> dict[str, Any]:
     """Search compact, untrusted memory snippets. Choose coding, personal, email or all. Explicit categories override the profile. Use memory_get for details."""
@@ -1101,6 +1112,7 @@ async def memory_recall(
             limit=limit,
             include_inactive=include_inactive,
             metadata=metadata or {},
+            filters=filters,
             explain=explain,
         )
     )
