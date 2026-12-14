@@ -1,0 +1,587 @@
+import contextlib
+import importlib.util
+import os
+import re
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+
+def _ensure_stub_modules():
+    if "aiohttp" not in sys.modules:
+        try:
+            import aiohttp  # noqa: F401
+        except ModuleNotFoundError:
+            aiohttp_stub = types.ModuleType("aiohttp")
+
+            class _DummyClientSession:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, exc_type, exc, tb):
+                    return False
+
+            aiohttp_stub.ClientSession = _DummyClientSession
+            sys.modules["aiohttp"] = aiohttp_stub
+
+    if "psycopg2" not in sys.modules:
+        try:
+            import psycopg2  # noqa: F401
+        except ModuleNotFoundError:
+            psycopg2_stub = types.ModuleType("psycopg2")
+            psycopg2_stub.__path__ = []
+
+            class _UndefinedTable(Exception):
+                pass
+
+            class _UndefinedColumn(Exception):
+                pass
+
+            class _QueryCanceled(Exception):
+                pass
+
+            errors_stub = types.SimpleNamespace(
+                UndefinedTable=_UndefinedTable,
+                UndefinedColumn=_UndefinedColumn,
+                QueryCanceled=_QueryCanceled,
+            )
+            extras_stub = types.ModuleType("psycopg2.extras")
+            extras_stub.RealDictCursor = object
+            pool_stub = types.ModuleType("psycopg2.pool")
+            pool_stub.ThreadedConnectionPool = MagicMock()
+
+            psycopg2_stub.errors = errors_stub
+            psycopg2_stub.extras = extras_stub
+            psycopg2_stub.pool = pool_stub
+            psycopg2_stub.connect = MagicMock()
+            sys.modules["psycopg2"] = psycopg2_stub
+            sys.modules["psycopg2.extras"] = extras_stub
+            sys.modules["psycopg2.pool"] = pool_stub
+
+    if "requests" not in sys.modules:
+        try:
+            import requests  # noqa: F401
+        except ModuleNotFoundError:
+            requests_stub = types.ModuleType("requests")
+            requests_stub.post = MagicMock()
+            requests_stub.get = MagicMock()
+            sys.modules["requests"] = requests_stub
+
+
+_ensure_stub_modules()
+os.environ.setdefault("POSTGRES_PASSWORD", "test")
+os.environ.setdefault("AGENTMEMORY_TOKEN", "test-token")
+os.environ.setdefault("REDIS_URL", "")
+os.environ.setdefault("RERANKER_ENABLED", "false")
+
+
+def _load_module(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+api = _load_module("memorex_api_main_cache_test", "main.py")
+mv = _load_module("migrate_vectors_cache_test", "migrate_vectors.py")
+
+
+class FakeRedis:
+    """Minimal in-memory Redis stub supporting MGET, GET, SET (with NX), SETEX, and DELETE."""
+
+    def __init__(self):
+        self.store: dict[str, str] = {}
+        self.mget_calls: list[list[str]] = []
+        self.get_calls: list[str] = []
+        self.set_calls: list[tuple[str, str, bool]] = []
+        self.setex_calls: list[tuple[str, int, str]] = []
+        self.fail_on: set[str] = set()
+        self.fail_next_set_nx_with: dict[str, str] = {}
+
+    def mget(self, keys):
+        key_list = list(keys)
+        self.mget_calls.append(key_list)
+        if "mget" in self.fail_on:
+            raise RuntimeError("Redis MGET unavailable")
+        return [self.store.get(k) for k in key_list]
+
+    def get(self, key: str):
+        self.get_calls.append(key)
+        if "get" in self.fail_on:
+            raise RuntimeError("Redis GET unavailable")
+        return self.store.get(key)
+
+    def set(self, key: str, value: str, nx: bool = False):
+        self.set_calls.append((key, value, nx))
+        if "set" in self.fail_on:
+            raise RuntimeError("Redis SET unavailable")
+        if nx:
+            if key in self.fail_next_set_nx_with:
+                self.store[key] = self.fail_next_set_nx_with.pop(key)
+                return False
+            if key in self.store:
+                return False
+        self.store[key] = str(value)
+        return True
+
+    def setex(self, key: str, ttl: int, value: str):
+        self.setex_calls.append((key, ttl, value))
+        if "setex" in self.fail_on:
+            raise RuntimeError("Redis SETEX unavailable")
+        self.store[key] = str(value)
+        return True
+
+    def delete(self, key: str):
+        return 1 if self.store.pop(key, None) is not None else 0
+
+
+class _SimpleCursor:
+    def __init__(self, rowcount: int = 1, fetchone_results=None, fetchall_results=None):
+        self.rowcount = rowcount
+        self._fetchone_results = list(fetchone_results or [])
+        self._fetchall_results = list(fetchall_results or [])
+        self.executed: list[tuple[str, object]] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, sql, params=None):
+        self.executed.append((sql, params))
+
+    def fetchone(self):
+        if self._fetchone_results:
+            return self._fetchone_results.pop(0)
+        return {"id": 101, "to_regclass": "memory_agent"}
+
+    def fetchall(self):
+        if self._fetchall_results:
+            return self._fetchall_results.pop(0)
+        return []
+
+
+class _SimpleConnection:
+    def __init__(self, cursor: _SimpleCursor):
+        self._cursor = cursor
+        self.commit_count = 0
+        self.rollback_count = 0
+        self.closed = 0
+
+    def cursor(self):
+        return self._cursor
+
+    def commit(self):
+        self.commit_count += 1
+
+    def rollback(self):
+        self.rollback_count += 1
+
+
+def _make_candidate(mem_id: int, category: str, document: str) -> dict:
+    return {
+        "id": mem_id,
+        "category": category,
+        "document": document,
+        "metadata": {"lifecycle_status": "active"},
+        "similarity": 0.91,
+        "distance": 0.09,
+        "lexical_score": 0.5,
+        "combined_score": 0.85,
+    }
+
+
+def _simulate_worker_restart(module):
+    with module.search_cache_lock:
+        module.search_generation = 0
+        module.local_search_generations.clear()
+        module.search_cache.clear()
+
+
+class SearchCacheGenerationTokenTests(unittest.TestCase):
+    def setUp(self):
+        self.fake_redis = FakeRedis()
+        _simulate_worker_restart(api)
+        self._orig_api_redis = api.redis_client
+        self._orig_mv_redis = mv.redis_client
+        api.redis_client = self.fake_redis
+        mv.redis_client = self.fake_redis
+
+    def tearDown(self):
+        api.redis_client = self._orig_api_redis
+        mv.redis_client = self._orig_mv_redis
+        _simulate_worker_restart(api)
+
+    def _run_search_multi(self, query_obj, db_state_by_category: dict[str, list[dict]], call_log: list[str]):
+        def fake_search_category_parallel(category, *args, **kwargs):
+            call_log.append(category)
+            return [dict(item) for item in db_state_by_category.get(category, [])]
+
+        with patch.object(api, "get_cached_embedding", return_value=[0.1, 0.2, 0.3]), \
+             patch.object(api, "search_category_parallel", side_effect=fake_search_category_parallel), \
+             patch.object(api, "hydrate_candidates", side_effect=lambda items: items), \
+             patch.object(api, "rerank_candidates", side_effect=lambda q, items, limit, **kw: items[:limit]):
+            return api.search_multi(query_obj, token="test-token")
+
+    def test_search_cache_key_uses_single_batched_mget_and_set_nx(self):
+        q = api.MultiSearchQuery(query="deployment checklist", categories=["agent", "emails", "code"])
+        key1 = api.search_cache_key(q, ["agent", "emails", "code"], 10)
+
+        self.assertEqual(
+            self.fake_redis.mget_calls,
+            [["memorex:search:gen:agent", "memorex:search:gen:emails", "memorex:search:gen:code"]],
+        )
+        # All three missing tokens were initialized with SET ... NX.
+        nx_keys = [k for k, _v, nx in self.fake_redis.set_calls if nx]
+        self.assertEqual(
+            nx_keys,
+            ["memorex:search:gen:agent", "memorex:search:gen:emails", "memorex:search:gen:code"],
+        )
+
+        # Second call uses existing tokens with one MGET and no additional SET calls.
+        prev_set_count = len(self.fake_redis.set_calls)
+        key2 = api.search_cache_key(q, ["agent", "emails", "code"], 10)
+        self.assertEqual(key1, key2)
+        self.assertEqual(len(self.fake_redis.mget_calls), 2)
+        self.assertEqual(len(self.fake_redis.set_calls), prev_set_count)
+
+    def test_set_nx_race_uses_existing_token_from_winning_worker(self):
+        self.fake_redis.fail_next_set_nx_with["memorex:search:gen:agent"] = "winner-token-123"
+        tokens, use_redis = api._get_search_generation_tokens(["agent"])
+        self.assertTrue(use_redis)
+        self.assertEqual(tokens, {"mode": "redis", "tokens": {"agent": "winner-token-123"}})
+        self.assertIn("memorex:search:gen:agent", self.fake_redis.get_calls)
+
+    def test_evicted_generation_key_never_collides_with_older_cached_entry(self):
+        q = api.MultiSearchQuery(query="release notes", categories=["agent"])
+        key_before = api.search_cache_key(q, ["agent"], 5)
+        token_before = self.fake_redis.store["memorex:search:gen:agent"]
+
+        # Simulate Redis allkeys-lfu evicting the generation key while leaving cached entry intact.
+        self.fake_redis.delete("memorex:search:gen:agent")
+        self.assertNotIn("memorex:search:gen:agent", self.fake_redis.store)
+
+        key_after = api.search_cache_key(q, ["agent"], 5)
+        token_after = self.fake_redis.store["memorex:search:gen:agent"]
+
+        self.assertNotEqual(token_before, token_after)
+        self.assertNotEqual(key_before, key_after)
+
+    def test_worker_restart_misses_stale_redis_after_delete_update_and_supersede(self):
+        q = api.MultiSearchQuery(query="rotate credentials", categories=["agent"])
+        db_state = {"agent": [_make_candidate(1, "agent", "old secret"), _make_candidate(2, "agent", "active note")]}
+        db_calls: list[str] = []
+
+        # Populate Redis cache via Worker 1.
+        res1 = self._run_search_multi(q, db_state, db_calls)
+        self.assertFalse(res1["cache_hit"])
+        self.assertEqual([r["id"] for r in res1["results"]], [1, 2])
+
+        # Simulated restart / peer worker hits Redis before mutation.
+        _simulate_worker_restart(api)
+        res2 = self._run_search_multi(q, db_state, db_calls)
+        self.assertTrue(res2["cache_hit"])
+        self.assertEqual(len(db_calls), 1)
+
+        # 1) /delete mutates agent and rotates Redis token.
+        conn = _SimpleConnection(_SimpleCursor(rowcount=1))
+
+        @contextlib.contextmanager
+        def fake_db():
+            yield conn
+
+        with patch.object(api, "get_db_connection", fake_db):
+            api.delete_item(api.MemoryDelete(id="1", category="agent"), token="test-token")
+
+        db_state["agent"] = [_make_candidate(2, "agent", "active note")]
+        _simulate_worker_restart(api)
+        res_after_delete = self._run_search_multi(q, db_state, db_calls)
+        self.assertFalse(res_after_delete["cache_hit"])
+        self.assertEqual([r["id"] for r in res_after_delete["results"]], [2])
+
+        # 2) /update archives memory 2 and rotates Redis token.
+        update_conn = _SimpleConnection(_SimpleCursor(rowcount=1))
+
+        @contextlib.contextmanager
+        def fake_update_db():
+            yield update_conn
+
+        with patch.object(api, "get_db_connection", fake_update_db), \
+             patch.object(api, "_ensure_table"):
+            api.update(
+                api.MemoryUpdate(id="2", category="agent", metadata={"lifecycle_status": "archived"}),
+                token="test-token",
+            )
+
+        db_state["agent"] = []
+        _simulate_worker_restart(api)
+        res_after_update = self._run_search_multi(q, db_state, db_calls)
+        self.assertFalse(res_after_update["cache_hit"])
+        self.assertEqual(res_after_update["results"], [])
+
+        # 3) /supersede across categories rotates both previous_category and category tokens.
+        q_docs = api.MultiSearchQuery(query="rotate credentials", categories=["documents"])
+        db_state["documents"] = [_make_candidate(10, "documents", "v1 doc")]
+        self._run_search_multi(q_docs, db_state, db_calls)
+        tok_agent_before = self.fake_redis.store["memorex:search:gen:agent"]
+        tok_docs_before = self.fake_redis.store["memorex:search:gen:documents"]
+
+        sup_cur = _SimpleCursor(
+            rowcount=1,
+            fetchone_results=[
+                {"to_regclass": "memory_agent", "id": 99},
+                {"to_regclass": "memory_agent", "id": 99},
+                {"to_regclass": "memory_agent", "id": 99},
+            ],
+        )
+        sup_conn = _SimpleConnection(sup_cur)
+
+        @contextlib.contextmanager
+        def fake_sup_db():
+            yield sup_conn
+
+        with patch.object(api, "get_db_connection", fake_sup_db), \
+             patch.object(api, "_ensure_table"):
+            api.supersede(
+                api.MemorySupersede(
+                    previous_id="2",
+                    previous_category="agent",
+                    category="documents",
+                    content="v2 doc",
+                ),
+                token="test-token",
+            )
+
+        self.assertNotEqual(self.fake_redis.store["memorex:search:gen:agent"], tok_agent_before)
+        self.assertNotEqual(self.fake_redis.store["memorex:search:gen:documents"], tok_docs_before)
+
+        db_state["documents"] = [_make_candidate(99, "documents", "v2 doc")]
+        _simulate_worker_restart(api)
+        res_after_supersede = self._run_search_multi(q_docs, db_state, db_calls)
+        self.assertFalse(res_after_supersede["cache_hit"])
+        self.assertEqual([r["id"] for r in res_after_supersede["results"]], [99])
+
+    def test_remember_delete_email_and_mail_relocate_invalidate_target_categories_only(self):
+        self.fake_redis.store["memorex:search:gen:agent"] = "agent-tok-0"
+        self.fake_redis.store["memorex:search:gen:emails"] = "emails-tok-0"
+        self.fake_redis.store["memorex:search:gen:code"] = "code-tok-0"
+
+        # /remember on code rotates only code.
+        rem_conn = _SimpleConnection(_SimpleCursor(rowcount=1, fetchone_results=[{"id": 55}]))
+
+        @contextlib.contextmanager
+        def fake_rem_db():
+            yield rem_conn
+
+        with patch.object(api, "get_db_connection", fake_rem_db), \
+             patch.object(api, "_ensure_table"):
+            api.remember(api.MemoryCreate(category="code", content="new snippet"), token="test-token")
+
+        self.assertNotEqual(self.fake_redis.store["memorex:search:gen:code"], "code-tok-0")
+        self.assertEqual(self.fake_redis.store["memorex:search:gen:agent"], "agent-tok-0")
+        self.assertEqual(self.fake_redis.store["memorex:search:gen:emails"], "emails-tok-0")
+
+        # /delete-email rotates only emails.
+        del_email_conn = _SimpleConnection(_SimpleCursor(rowcount=1, fetchall_results=[[{"id": 7}]]))
+
+        @contextlib.contextmanager
+        def fake_del_email_db():
+            yield del_email_conn
+
+        with patch.object(api, "get_db_connection", fake_del_email_db), \
+             patch.object(api, "existing_columns", return_value={"account", "message_id"}):
+            api.delete_email(
+                api.EmailDelete(account="acct@example.com", message_id="<m1@example.com>"),
+                token="test-token",
+            )
+
+        emails_tok_1 = self.fake_redis.store["memorex:search:gen:emails"]
+        self.assertNotEqual(emails_tok_1, "emails-tok-0")
+        self.assertEqual(self.fake_redis.store["memorex:search:gen:agent"], "agent-tok-0")
+
+        # /mail/relocate rotates only emails.
+        reloc_cur = _SimpleCursor(
+            rowcount=1,
+            fetchone_results=[
+                {
+                    "account": "acct@example.com",
+                    "message_id": "<m2@example.com>",
+                    "folder": "INBOX",
+                    "uid": "10",
+                    "uidvalidity": "1",
+                }
+            ],
+            fetchall_results=[[]],
+        )
+        reloc_conn = _SimpleConnection(reloc_cur)
+
+        @contextlib.contextmanager
+        def fake_reloc_db():
+            yield reloc_conn
+
+        with patch.object(api, "get_db_connection", fake_reloc_db), \
+             patch.object(
+                 api,
+                 "_mail_columns",
+                 return_value={"account", "message_id", "folder", "uid", "uidvalidity"},
+             ):
+            api.mail_relocate(
+                api.MailRelocateRequest(
+                    memory_id="12",
+                    account="acct@example.com",
+                    message_id="<m2@example.com>",
+                    folder="Archive",
+                    uid="20",
+                    uidvalidity="1",
+                ),
+                token="test-token",
+            )
+
+        self.assertNotEqual(self.fake_redis.store["memorex:search:gen:emails"], emails_tok_1)
+        self.assertEqual(self.fake_redis.store["memorex:search:gen:agent"], "agent-tok-0")
+
+    def test_cached_empty_search_bypassed_after_migrate_vectors_commits_embedding(self):
+        q = api.MultiSearchQuery(query="freshly remembered fact", categories=["agent"])
+        db_state = {"agent": []}
+        db_calls: list[str] = []
+
+        # While embedding_status='pending', /search-multi caches empty results.
+        res1 = self._run_search_multi(q, db_state, db_calls)
+        self.assertFalse(res1["cache_hit"])
+        self.assertEqual(res1["results"], [])
+
+        res2 = self._run_search_multi(q, db_state, db_calls)
+        self.assertTrue(res2["cache_hit"])
+        self.assertEqual(len(db_calls), 1)
+
+        # embedding-worker commits embedding_status='done' for memory_agent.
+        mv_conn = _SimpleConnection(_SimpleCursor(rowcount=1))
+        updated = mv._update_row_embedding(
+            mv_conn, "memory_agent", "[0.1,0.2]", "1700000000.0", 42, "1699999999.0", 1
+        )
+        self.assertTrue(updated)
+        self.assertEqual(mv_conn.commit_count, 1)
+
+        # Now the row is visible in Postgres and immediately returned (bypassing stale empty cache).
+        db_state["agent"] = [_make_candidate(42, "agent", "freshly remembered fact")]
+        res3 = self._run_search_multi(q, db_state, db_calls)
+        self.assertFalse(res3["cache_hit"])
+        self.assertEqual([r["id"] for r in res3["results"]], [42])
+
+    def test_migrate_vectors_does_not_rotate_token_when_lease_not_updated(self):
+        self.fake_redis.store["memorex:search:gen:agent"] = "unchanged-token"
+        mv_conn = _SimpleConnection(_SimpleCursor(rowcount=0))
+        updated = mv._update_row_embedding(
+            mv_conn, "memory_agent", "[0.1,0.2]", "1700000000.0", 42, "stale", 1
+        )
+        self.assertFalse(updated)
+        self.assertEqual(self.fake_redis.store["memorex:search:gen:agent"], "unchanged-token")
+
+    def test_invalidating_emails_does_not_invalidate_agent_cache(self):
+        q_agent = api.MultiSearchQuery(query="project status", categories=["agent"])
+        q_emails = api.MultiSearchQuery(query="project status", categories=["emails"])
+        db_state = {
+            "agent": [_make_candidate(1, "agent", "agent status")],
+            "emails": [_make_candidate(2, "emails", "email status")],
+        }
+        db_calls: list[str] = []
+
+        self._run_search_multi(q_agent, db_state, db_calls)
+        self._run_search_multi(q_emails, db_state, db_calls)
+        self.assertEqual(db_calls, ["agent", "emails"])
+
+        # Invalidate only emails (both via API helper and via embedding worker).
+        api.invalidate_search_cache("emails")
+
+        # Agent-scoped search still hits Redis without hitting Postgres.
+        res_agent = self._run_search_multi(q_agent, db_state, db_calls)
+        self.assertTrue(res_agent["cache_hit"])
+        self.assertEqual(db_calls, ["agent", "emails"])
+
+        # Emails-scoped search misses and queries Postgres.
+        res_emails = self._run_search_multi(q_emails, db_state, db_calls)
+        self.assertFalse(res_emails["cache_hit"])
+        self.assertEqual(db_calls, ["agent", "emails", "emails"])
+
+    def test_redis_error_during_token_lookup_skips_redis_reads_and_writes(self):
+        q = api.MultiSearchQuery(query="incident report", categories=["agent"])
+        db_state = {"agent": [_make_candidate(1, "agent", "stale entry")]}
+        db_calls: list[str] = []
+
+        # Prime Redis cache while healthy.
+        self._run_search_multi(q, db_state, db_calls)
+        get_count_before = len(self.fake_redis.get_calls)
+        setex_count_before = len(self.fake_redis.setex_calls)
+
+        # Simulate Redis outage during token lookup.
+        self.fake_redis.fail_on.add("mget")
+        db_state["agent"] = [_make_candidate(2, "agent", "fresh entry")]
+
+        res = self._run_search_multi(q, db_state, db_calls)
+        self.assertFalse(res["cache_hit"])
+        self.assertEqual([r["id"] for r in res["results"]], [2])
+        # Redis GET and SETEX were completely skipped for this request.
+        self.assertEqual(len(self.fake_redis.get_calls), get_count_before)
+        self.assertEqual(len(self.fake_redis.setex_calls), setex_count_before)
+
+    def test_redis_unset_and_migrate_vectors_redis_error_are_resilient(self):
+        # 1) REDIS_URL unset (redis_client is None)
+        api.redis_client = None
+        mv.redis_client = None
+        q = api.MultiSearchQuery(query="local fallback", categories=["agent"])
+        db_state = {"agent": [_make_candidate(1, "agent", "local doc")]}
+        db_calls: list[str] = []
+
+        res1 = self._run_search_multi(q, db_state, db_calls)
+        self.assertFalse(res1["cache_hit"])
+        res2 = self._run_search_multi(q, db_state, db_calls)
+        self.assertTrue(res2["cache_hit"])
+
+        api.invalidate_search_cache("agent")
+        res3 = self._run_search_multi(q, db_state, db_calls)
+        self.assertFalse(res3["cache_hit"])
+
+        # migrate_vectors completes cleanly with redis_client=None.
+        mv_conn_no_redis = _SimpleConnection(_SimpleCursor(rowcount=1))
+        self.assertTrue(
+            mv._update_row_embedding(
+                mv_conn_no_redis, "memory_agent", "[0.1]", "1700000000.0", 1, "1699999999.0", 1
+            )
+        )
+        self.assertEqual(mv_conn_no_redis.commit_count, 1)
+        self.assertEqual(mv_conn_no_redis.rollback_count, 0)
+
+        # 2) migrate_vectors with failing Redis logs a warning and does NOT roll back committed DB write.
+        self.fake_redis.fail_on.add("set")
+        mv.redis_client = self.fake_redis
+        mv_conn_fail_redis = _SimpleConnection(_SimpleCursor(rowcount=1))
+        with self.assertLogs(mv.logger, level="WARNING") as logs:
+            updated = mv._update_row_embedding(
+                mv_conn_fail_redis, "memory_agent", "[0.1]", "1700000000.0", 2, "1699999999.0", 1
+            )
+        self.assertTrue(updated)
+        self.assertEqual(mv_conn_fail_redis.commit_count, 1)
+        self.assertEqual(mv_conn_fail_redis.rollback_count, 0)
+        self.assertTrue(any("Redis search cache invalidation failed" in msg for msg in logs.output))
+
+    def test_compose_wires_redis_url_to_both_embedding_workers_without_auth_token(self):
+        compose_text = (Path(__file__).resolve().parent.parent / "compose.yml").read_text(encoding="utf-8")
+
+        def service_block(service_name: str) -> str:
+            pattern = rf"^  {re.escape(service_name)}:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|^networks:\n|\Z)"
+            match = re.search(pattern, compose_text, flags=re.MULTILINE | re.DOTALL)
+            self.assertIsNotNone(match, f"Service {service_name} not found in compose.yml")
+            return match.group(1)
+
+        for svc in ("embedding-worker", "embedding-worker-remote"):
+            block = service_block(svc)
+            self.assertIn("REDIS_URL: ${REDIS_URL:-redis://search-cache:6379/0}", block)
+            self.assertNotIn("AGENTMEMORY_TOKEN", block)
+
+
+if __name__ == "__main__":
+    unittest.main()

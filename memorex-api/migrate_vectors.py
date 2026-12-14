@@ -1,8 +1,10 @@
 import asyncio
 import json
+import logging
 import os
 import math
 import random
+import secrets
 import time
 import uuid
 import weakref
@@ -12,6 +14,12 @@ from typing import List, Optional
 import aiohttp
 import psycopg2
 from psycopg2.extras import RealDictCursor
+try:
+    import redis
+except ImportError:
+    redis = None
+
+logger = logging.getLogger(__name__)
 
 print("Async Embedding Worker started.")
 
@@ -76,6 +84,9 @@ REQUEST_TIMEOUT_SECONDS = int(os.getenv("REQUEST_TIMEOUT_SECONDS", "120"))
 GEMINI_RETRY_SLEEP_SECONDS = 0.0
 DB_RETRY_INITIAL_DELAY_SECONDS = float(os.getenv("DB_RETRY_INITIAL_DELAY_SECONDS", "2"))
 DB_RETRY_MAX_DELAY_SECONDS = float(os.getenv("DB_RETRY_MAX_DELAY_SECONDS", "30"))
+REDIS_URL = os.getenv("REDIS_URL", "").strip()
+SEARCH_GEN_KEY_PREFIX = "memorex:search:gen:"
+redis_client = redis.Redis.from_url(REDIS_URL, decode_responses=True) if redis and REDIS_URL else None
 INTERNAL_CONTROL_COLUMNS = {
     "embedding_source_text": "TEXT",
     "embedding_status": "TEXT",
@@ -438,6 +449,25 @@ async def get_embedding(session, text):
         raise TransientEmbeddingError(f"Ollama connection error: {exc}") from exc
 
 
+def _new_search_generation_token() -> str:
+    return f"{time.time_ns()}-{secrets.token_hex(8)}"
+
+
+def _category_from_table_name(table_name: str) -> str:
+    if table_name.startswith("memory_"):
+        return table_name[len("memory_"):]
+    return table_name
+
+
+def invalidate_search_cache_category(category: str) -> None:
+    if not redis_client or not category:
+        return
+    try:
+        redis_client.set(f"{SEARCH_GEN_KEY_PREFIX}{category}", _new_search_generation_token())
+    except Exception as exc:
+        logger.warning("Redis search cache invalidation failed for category=%s: %s", category, exc)
+
+
 def _update_row_embedding(conn, table_name, emb_str, now_str, row_id, started, attempts):
     try:
         with conn.cursor() as cur:
@@ -458,10 +488,12 @@ def _update_row_embedding(conn, table_name, emb_str, now_str, row_id, started, a
             )
             updated = cur.rowcount == 1
         conn.commit()
-        return updated
     except Exception:
         safe_rollback(conn)
         raise
+    if updated:
+        invalidate_search_cache_category(_category_from_table_name(table_name))
+    return updated
 
 
 def _update_row_retry(conn, table_name, next_status, failure_message, retry_after, now_str, row_id, started, attempts):
