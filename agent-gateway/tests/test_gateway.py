@@ -2673,4 +2673,72 @@ def test_mcp_memory_recall_supports_managed_metadata_and_filters(monkeypatch):
             assert bad_body.get("error") or bad_body.get("result", {}).get("isError"), (
                 f"Expected MCP validation error for {bad_args}, got {bad_body}"
             )
+def test_matches_project_falls_back_when_project_is_none_or_absent(monkeypatch):
+    module = app(monkeypatch)
+
+    assert module.matches_project(
+        {"metadata": {"project": None, "repo": "owner/my-app"}},
+        "my-app",
+    )
+    assert module.matches_project(
+        {"metadata": {"project": None, "repo": "owner/my-app"}},
+        "owner/my-app",
+    )
+    assert module.matches_project(
+        {"metadata": {"project": None, "repo": None, "repository": "owner/my-app"}},
+        "my-app",
+    )
+    assert module.matches_project(
+        {"metadata": {"project": None, "enrichment_project": "my-app"}},
+        "my-app",
+    )
+    assert not module.matches_project(
+        {"metadata": {"project": None, "repo": "owner/other-app"}},
+        "my-app",
+    )
+    assert not module.matches_project(
+        {"metadata": {"project": None, "repo": None}},
+        "my-app",
+    )
+
+
+def test_format_provenance_omits_unset_or_none_locator_fields(monkeypatch):
+    module = app(monkeypatch)
+
+    # None or absent project/repo/file_path never renders "None"
+    prov_repo_only = module.format_provenance(
+        "agent",
+        {"project": None, "repo": "owner/my-app", "file_path": None, "source": "codex"},
+    )
+    assert "repo: owner/my-app" in prov_repo_only
+    assert "None" not in prov_repo_only
+    assert "file:" not in prov_repo_only
+
+    prov_all_none = module.format_provenance(
+        "code",
+        {"project": None, "repo": None, "file_path": None, "path": None, "source": "codex-hook"},
+    )
+    assert prov_all_none == "source: codex-hook"
+    assert "None" not in prov_all_none
+
+    prov_empty = module.format_provenance(
+        "documents",
+        {"project": None, "repo": None, "file_path": None},
+    )
+    assert prov_empty == ""
+
+
+def test_validate_metadata_preserves_none_values(monkeypatch):
+    module = app(monkeypatch)
+
+    validated = module.validate_metadata(
+        {"project": None, "file_path": None, "repo": "owner/my-app", "priority": 2, "verified": True}
+    )
+    assert validated == {
+        "project": None,
+        "file_path": None,
+        "repo": "owner/my-app",
+        "priority": 2,
+        "verified": True,
+    }
 

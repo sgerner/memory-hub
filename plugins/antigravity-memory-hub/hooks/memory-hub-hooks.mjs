@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:3112';
 const DEFAULT_AGENT = 'antigravity';
@@ -487,6 +488,21 @@ async function preInvocation(input) {
   return { injectSteps: recallText ? [{ ephemeralMessage: recallText }] : [] };
 }
 
+export function buildStopMetadata({ input, project, memory, prompt, assistantSummary }) {
+  const conversationId = String(input?.conversationId || '').trim();
+  return {
+    source: HOOK_SOURCE,
+    hook_event: 'Stop',
+    ...(conversationId ? { conversation_id: conversationId } : {}),
+    ...(project ? { project } : {}),
+    title: memory.title,
+    summary: memory.summary,
+    agent_value: memory.agentValue,
+    prompt_excerpt: clip(prompt, 240),
+    assistant_excerpt: clip(assistantSummary, 240),
+  };
+}
+
 async function stop(input) {
   const { stateDir, agent } = config();
   const fullyIdle = Boolean(input?.fullyIdle);
@@ -518,17 +534,7 @@ async function stop(input) {
           confidence: 0.75,
           retention: 'normal',
           source_agent: agent,
-          metadata: {
-            source: HOOK_SOURCE,
-            hook_event: 'Stop',
-            conversation_id: input?.conversationId || null,
-            ...(project ? { project } : {}),
-            title: memory.title,
-            summary: memory.summary,
-            agent_value: memory.agentValue,
-            prompt_excerpt: clip(prompt, 240),
-            assistant_excerpt: clip(assistantSummary, 240),
-          },
+          metadata: buildStopMetadata({ input, project, memory, prompt, assistantSummary }),
         },
       });
     }
@@ -561,7 +567,18 @@ async function main() {
   process.stdout.write(JSON.stringify(output));
 }
 
-main().catch((error) => {
-  console.error(error?.stack || error?.message || String(error));
-  process.stdout.write(JSON.stringify({}));
-});
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isMainModule()) {
+  main().catch((error) => {
+    console.error(error?.stack || error?.message || String(error));
+    process.stdout.write(JSON.stringify({}));
+  });
+}

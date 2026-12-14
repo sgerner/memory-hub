@@ -1600,6 +1600,11 @@ def sanitize(val):
         return val.replace('\x00', '')
     return val
 
+def normalize_metadata_value(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    return sanitize(str(val))
+
 def normalize_message_id(value: Optional[str]) -> Optional[str]:
     message_id = sanitize(value)
     if not message_id:
@@ -1927,7 +1932,7 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                         safe_key = safe_metadata_key(k)
                         if safe_key:
                             cols.append(safe_key)
-                            vals.append(sanitize(str(v)))
+                            vals.append(normalize_metadata_value(v))
 
                     placeholders = ", ".join(["%s"] * len(vals))
                     col_str = ", ".join(cols)
@@ -1947,7 +1952,8 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                     _ensure_table(conn, data.category, metadata)
             conn.commit()
         invalidate_search_cache(data.category)
-        return {"success": True, "memory": {"id": mem_id, "document": data.content, "metadata": metadata}}
+        response_metadata = {k: v for k, v in metadata.items() if v is not None}
+        return {"success": True, "memory": {"id": mem_id, "document": data.content, "metadata": response_metadata}}
     except Exception as e:
         logger.error(f"Error in /remember: {e}")
         logger.error(traceback.format_exc())
@@ -2596,7 +2602,7 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                 safe_key = safe_metadata_key(k)
                 if safe_key:
                     set_clauses.append(f"{safe_key} = %s")
-                    set_vals.append(sanitize(str(v)))
+                    set_vals.append(normalize_metadata_value(v))
                 
             set_vals.append(memory_id)
             guard = ""
@@ -2723,7 +2729,7 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             safe_key = safe_metadata_key(k)
             if safe_key:
                 set_clauses.append(f"{safe_key} = %s")
-                set_vals.append(sanitize(str(v)))
+                set_vals.append(normalize_metadata_value(v))
         set_vals.append(previous_id)
         set_sql = ", ".join(set_clauses)
 
@@ -2759,7 +2765,7 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             safe_key = safe_metadata_key(k)
             if safe_key:
                 cols.append(safe_key)
-                vals.append(sanitize(str(v)))
+                vals.append(normalize_metadata_value(v))
 
         placeholders = ", ".join(["%s"] * len(vals))
         col_str = ", ".join(cols)
@@ -2786,13 +2792,14 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             conn.commit()
 
         invalidate_search_cache([data.previous_category, data.category])
+        response_metadata = {k: v for k, v in metadata.items() if v is not None}
         return {
             "success": True,
             "memory": {
                 "id": mem_id,
                 "category": data.category,
                 "document": data.content,
-                "metadata": metadata,
+                "metadata": response_metadata,
             },
             "previous": {
                 "id": data.previous_id,

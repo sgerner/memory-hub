@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:3112';
 const DEFAULT_AGENT = 'codex';
@@ -440,6 +441,23 @@ async function userPromptSubmit(input) {
   }
 }
 
+export function buildStopMetadata({ input, turnId, project, memory, prompt, lastAssistantMessage }) {
+  const sessionId = String(input?.session_id || '').trim();
+  const cleanTurnId = String(turnId || '').trim();
+  return {
+    source: HOOK_SOURCE,
+    hook_event: 'Stop',
+    ...(sessionId ? { session_id: sessionId } : {}),
+    ...(cleanTurnId ? { turn_id: cleanTurnId } : {}),
+    ...(project ? { project } : {}),
+    title: memory.title,
+    summary: memory.summary,
+    agent_value: memory.agentValue,
+    prompt_excerpt: clip(prompt, 240),
+    assistant_excerpt: clip(lastAssistantMessage, 240),
+  };
+}
+
 async function stop(input) {
   const { pluginData, agent } = config();
   const turnId = String(input?.turn_id || input?.session_id || '');
@@ -462,18 +480,7 @@ async function stop(input) {
           confidence: 0.75,
           retention: 'normal',
           source_agent: agent,
-          metadata: {
-            source: HOOK_SOURCE,
-            hook_event: 'Stop',
-            session_id: input?.session_id || null,
-            turn_id: turnId || null,
-            ...(project ? { project } : {}),
-            title: memory.title,
-            summary: memory.summary,
-            agent_value: memory.agentValue,
-            prompt_excerpt: clip(prompt, 240),
-            assistant_excerpt: clip(lastAssistantMessage, 240),
-          },
+          metadata: buildStopMetadata({ input, turnId, project, memory, prompt, lastAssistantMessage }),
         },
       });
     }
@@ -510,7 +517,18 @@ async function main() {
   process.stdout.write(JSON.stringify(output));
 }
 
-main().catch((error) => {
-  console.error(error?.stack || error?.message || String(error));
-  process.stdout.write(JSON.stringify({ continue: true }));
-});
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isMainModule()) {
+  main().catch((error) => {
+    console.error(error?.stack || error?.message || String(error));
+    process.stdout.write(JSON.stringify({ continue: true }));
+  });
+}
