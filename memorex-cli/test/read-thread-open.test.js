@@ -11,15 +11,29 @@ const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../b
 
 function startMockGateway() {
   const requests = [];
+  const inactiveIds = new Set(["inactive-1", "a/b inactive?1"]);
   const server = http.createServer((req, res) => {
     requests.push({ method: req.method, url: req.url });
+    const parsed = new URL(req.url, "http://127.0.0.1");
+    const match = parsed.pathname.match(/^\/v1\/memories\/([^/]+)\/([^/]+)\/(read|thread|open)$/);
+    const category = match ? decodeURIComponent(match[1]) : null;
+    const id = match ? decodeURIComponent(match[2]) : null;
+    const action = match ? match[3] : null;
+    const includeInactive = parsed.searchParams.get("include_inactive") === "true";
+
+    if ((action === "read" || action === "open") && inactiveIds.has(id) && !includeInactive) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ detail: "Memory not found" }));
+      return;
+    }
+
     res.writeHead(200, { "Content-Type": "application/json" });
-    if (req.url.endsWith("/read") || req.url.includes("/read?")) {
+    if (action === "read") {
       res.end(JSON.stringify({ text: "slice", total_chars: 9000 }));
-    } else if (req.url.includes("/thread?")) {
+    } else if (action === "thread") {
       res.end(JSON.stringify({ messages: [{ id: "9" }], total: 12 }));
-    } else if (req.url.endsWith("/open")) {
-      res.end(JSON.stringify({ url: "https://dashboard.example/m/123", category: "agent", id: "123" }));
+    } else if (action === "open") {
+      res.end(JSON.stringify({ url: `https://dashboard.example/m/${encodeURIComponent(id)}`, category, id }));
     } else {
       res.end(JSON.stringify({ ok: true }));
     }
@@ -82,9 +96,52 @@ test("memorex read/thread reject invalid paging and non-email threads before req
   }
 });
 
+test("memorex read and open forward include_inactive=true only with --inactive", async () => {
+  const gateway = await startMockGateway();
+  try {
+    const run = (...args) =>
+      execFileAsync(process.execPath, [cliPath, ...args, "--url", gateway.url, "--token", "test-token"]);
+
+    await assert.rejects(run("read", "agent", "inactive-1"), /404 Memory not found/);
+    assert.equal(gateway.requests.at(-1).url, "/v1/memories/agent/inactive-1/read?offset=0&limit=4000");
+
+    const readInactive = JSON.parse((await run("read", "agent", "inactive-1", "--inactive")).stdout);
+    assert.equal(readInactive.text, "slice");
+    assert.equal(
+      gateway.requests.at(-1).url,
+      "/v1/memories/agent/inactive-1/read?offset=0&limit=4000&include_inactive=true",
+    );
+
+    const readEncoded = JSON.parse(
+      (await run("read", "emails", "a/b inactive?1", "--offset", "200", "--limit", "500", "--inactive")).stdout,
+    );
+    assert.equal(readEncoded.text, "slice");
+    assert.equal(
+      gateway.requests.at(-1).url,
+      "/v1/memories/emails/a%2Fb%20inactive%3F1/read?offset=200&limit=500&include_inactive=true",
+    );
+
+    await assert.rejects(run("open", "agent", "inactive-1"), /404 Memory not found/);
+    assert.equal(gateway.requests.at(-1).url, "/v1/memories/agent/inactive-1/open");
+
+    const openInactive = JSON.parse((await run("open", "agent", "inactive-1", "--inactive")).stdout);
+    assert.equal(openInactive.id, "inactive-1");
+    assert.equal(gateway.requests.at(-1).url, "/v1/memories/agent/inactive-1/open?include_inactive=true");
+
+    const openEncoded = JSON.parse((await run("open", "emails", "a/b inactive?1", "--inactive")).stdout);
+    assert.equal(openEncoded.id, "a/b inactive?1");
+    assert.equal(
+      gateway.requests.at(-1).url,
+      "/v1/memories/emails/a%2Fb%20inactive%3F1/open?include_inactive=true",
+    );
+  } finally {
+    await gateway.close();
+  }
+});
+
 test("memorex --help documents read, thread, and open", async () => {
   const { stdout } = await execFileAsync(process.execPath, [cliPath, "--help"]);
-  assert.match(stdout, /memorex read <category> <id>/);
+  assert.match(stdout, /memorex read <category> <id>.*\[--inactive\]/);
   assert.match(stdout, /memorex thread <category> <id>/);
-  assert.match(stdout, /memorex open <category> <id>/);
+  assert.match(stdout, /memorex open <category> <id> \[--inactive\]/);
 });

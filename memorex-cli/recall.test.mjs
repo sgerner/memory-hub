@@ -498,3 +498,63 @@ test("CLI and both MCP adapters pass through bounded gateway provenance/dates on
   // 3 CLI recalls + 3 recalls per MCP adapter, and nothing else.
   assert.equal(requestCount, 9);
 });
+
+for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
+  test(plugin + " MCP memory_recall forwards optional filters (array or JSON) and managed metadata", async t => {
+    const { calls, env } = await fixture(t);
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    t.after(() => client.close());
+
+    const tools = (await client.listTools()).tools;
+    const recallTool = tools.find(tool => tool.name === "memory_recall");
+    assert.ok(recallTool, "memory_recall tool should be registered");
+    assert.ok("filters" in recallTool.inputSchema.properties, "filters should be in inputSchema");
+    assert.ok(!(recallTool.inputSchema.required || []).includes("filters"), "filters must be optional");
+
+    const call = args => client.callTool({ name: "memory_recall", arguments: args });
+
+    // Omitting filters omits the key from POST /v1/recall
+    const legacy = await call({ query: "policy", metadata: { memory_kind: "procedure", retention: "durable" } });
+    assert.ok(!legacy.isError, legacy.content[0].text);
+    assert.equal("filters" in calls[0], false);
+    assert.deepEqual(calls[0].metadata, { memory_kind: "procedure", retention: "durable" });
+
+    // Array filters normalize operator casing and forward cleanly
+    const arrayFilters = [
+      { key: "importance", op: ">=", value: 0.8 },
+      { key: "memory_kind", op: "IN", value: ["decision", "procedure"] },
+      { key: "archive_reason", op: "=", value: null },
+    ];
+    const withArray = await call({ query: "policy", filters: arrayFilters });
+    assert.ok(!withArray.isError, withArray.content[0].text);
+    assert.deepEqual(calls[1].filters, [
+      { key: "importance", op: ">=", value: 0.8 },
+      { key: "memory_kind", op: "in", value: ["decision", "procedure"] },
+      { key: "archive_reason", op: "=", value: null },
+    ]);
+
+    // JSON string filters parse and forward cleanly
+    const withJson = await call({
+      query: "policy",
+      filters: JSON.stringify([{ key: "confidence", op: ">", value: 0.7 }, { key: "tag", op: "contains", value: "sec" }]),
+    });
+    assert.ok(!withJson.isError, withJson.content[0].text);
+    assert.deepEqual(calls[2].filters, [
+      { key: "confidence", op: ">", value: 0.7 },
+      { key: "tag", op: "contains", value: "sec" },
+    ]);
+
+    // Invalid filters fail before calling gateway
+    const sentBeforeErrors = calls.length;
+    assert.ok((await call({ query: "policy", filters: "{not-json" })).isError);
+    assert.ok((await call({ query: "policy", filters: { key: "importance", op: ">=", value: 0.8 } })).isError);
+    assert.ok((await call({ query: "policy", filters: [{ key: "importance", op: "eq", value: 0.8 }] })).isError);
+    assert.ok((await call({ query: "policy", filters: [{ key: "importance", op: ">=" }] })).isError);
+    assert.equal(calls.length, sentBeforeErrors);
+  });
+}

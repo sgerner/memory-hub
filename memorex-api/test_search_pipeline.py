@@ -398,13 +398,13 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertEqual(where_sql_csv, "WHERE t.tag = ANY(%s)")
         self.assertEqual(where_vals_csv, [["ai", "ml"]])
 
-        # contains stays ILIKE substring matching
+        # contains stays ILIKE substring matching with LIKE wildcard escaping
         where_sql_contains, where_vals_contains = main.build_metadata_where(
             None,
             [main.FilterCriteria(key="tag", op="contains", value="ai")],
             existing,
         )
-        self.assertEqual(where_sql_contains, "WHERE t.tag ILIKE %s")
+        self.assertEqual(where_sql_contains, "WHERE t.tag ILIKE %s ESCAPE '\\'")
         self.assertEqual(where_vals_contains, ["%ai%"])
 
     def test_build_metadata_where_rejects_disallowed_keys_unknown_ops_and_empty_in(self):
@@ -568,8 +568,90 @@ class SearchPipelineTests(unittest.TestCase):
                 [main.FilterCriteria(key="score", op="contains", value=10)],
                 existing,
             ),
-            ("WHERE t.score ILIKE %s", ["%10%"]),
+            ("WHERE t.score ILIKE %s ESCAPE '\\'", ["%10%"]),
         )
+
+    def test_build_metadata_where_contains_escapes_like_wildcards(self):
+        existing = {"id", "document", "embedding", "tag", "score"}
+        cases = [
+            ("user_id", "%user\\_id%"),
+            ("100%", "%100\\%%"),
+            ("a\\b", "%a\\\\b%"),
+            ("\\%", "%\\\\\\%%"),
+            ("\\_", "%\\\\\\_%"),
+            ("a\\%_b", "%a\\\\\\%\\_b%"),
+            ("", "%%"),
+            (10, "%10%"),
+            (3.14, "%3.14%"),
+            (True, "%True%"),
+            (False, "%False%"),
+        ]
+        for raw_value, expected_pattern in cases:
+            with self.subTest(value=raw_value):
+                where_sql, where_vals = main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="tag", op="contains", value=raw_value)],
+                    existing,
+                )
+                self.assertEqual(where_sql, "WHERE t.tag ILIKE %s ESCAPE '\\'")
+                self.assertEqual(where_vals, [expected_pattern])
+
+        # Non-null scalar validation and missing-column fail-closed remain intact
+        for invalid in (None, ["a"], {"a": 1}):
+            with self.assertRaises(ValueError):
+                main.build_metadata_where(
+                    None,
+                    [SimpleNamespace(key="tag", op="contains", value=invalid)],
+                    existing,
+                )
+        self.assertEqual(
+            main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="missing_col", op="contains", value="user_id")],
+                existing,
+            ),
+            ("WHERE FALSE", []),
+        )
+
+    def test_contains_escaped_like_pattern_literal_matching_semantics(self):
+        import sqlite3
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE items (val TEXT)")
+            rows = [
+                "user_id",
+                "USER_ID_123",
+                "userXid",
+                "100%",
+                "100% done",
+                "1000",
+                "path/a\\b/file",
+                "path/ab/file",
+                "literal \\% and \\_ here",
+                "literal % and _ here",
+            ]
+            conn.executemany("INSERT INTO items (val) VALUES (?)", [(r,) for r in rows])
+
+            def query_contains(needle):
+                where_sql, where_vals = main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="val", op="contains", value=needle)],
+                    {"val"},
+                    alias="items",
+                )
+                # Translate PostgreSQL ILIKE %s to SQLite case-insensitive LIKE ?
+                sqlite_sql = where_sql.replace("ILIKE %s", "LIKE ?")
+                cur = conn.execute(f"SELECT val FROM items {sqlite_sql}", where_vals)
+                return {r[0] for r in cur.fetchall()}
+
+            self.assertEqual(query_contains("user_id"), {"user_id", "USER_ID_123"})
+            self.assertEqual(query_contains("100%"), {"100%", "100% done"})
+            self.assertEqual(query_contains("a\\b"), {"path/a\\b/file"})
+            self.assertEqual(query_contains("\\%"), {"literal \\% and \\_ here"})
+            self.assertEqual(query_contains("\\_"), {"literal \\% and \\_ here"})
+        finally:
+            conn.close()
 
     def test_numeric_metadata_guard_semantics_on_mixed_rows(self):
         from decimal import Decimal

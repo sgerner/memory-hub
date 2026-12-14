@@ -25,9 +25,9 @@ function usage() {
   memorex recall <query> [--project <name>] [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--explain] [--recency-decay <number>] [--filter key:op:value]
   memorex list <category> [--limit <number>] [--offset <number>] [--inactive]
   memorex get <category> <id>
-  memorex read <category> <id> [--offset <number>] [--limit <number>]
+  memorex read <category> <id> [--offset <number>] [--limit <number>] [--inactive]
   memorex thread <category> <id> [--offset <number>] [--limit <number>]
-  memorex open <category> <id>
+  memorex open <category> <id> [--inactive]
   memorex store <content> [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--related-to <id1,id2>]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex supersede <category> <id> <content> [--new-category agent] [--kind fact] [--reason <text>] [--agent <name>] [--meta key=value]
@@ -578,8 +578,10 @@ async function main() {
       const { category, id } = memoryTarget(positional, command);
       const offset = optionInteger(options, "offset", 0, { min: 0 });
       const limit = optionInteger(options, "limit", READ_DEFAULT_LIMIT, { min: 1, max: READ_MAX_LIMIT });
+      const params = { offset: String(offset), limit: String(limit) };
+      if (options.inactive) params.include_inactive = "true";
       result = await request(
-        memoryPath(category, id, "/read", { offset: String(offset), limit: String(limit) }),
+        memoryPath(category, id, "/read", params),
         "GET",
         undefined,
         config,
@@ -601,7 +603,8 @@ async function main() {
     }
     case "open": {
       const { category, id } = memoryTarget(positional, command);
-      result = await request(memoryPath(category, id, "/open"), "GET", undefined, config);
+      const params = options.inactive ? { include_inactive: "true" } : undefined;
+      result = await request(memoryPath(category, id, "/open", params), "GET", undefined, config);
       break;
     }
     case "store":

@@ -190,3 +190,60 @@ test("memory_read/open forward includeInactive and memory_restore posts to resto
 
   await assert.rejects(tool.memory_restore.execute({ category: "", memoryId: "4821", reason: "nope" }));
 });
+
+test("OpenCode memory_recall parses optional filters (array or JSON) and forwards managed metadata", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  delete process.env.MEMORY_HUB_PROFILE;
+  delete process.env.MEMORY_HUB_PROJECT;
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ results: [] });
+  });
+
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+
+  // Omitting filters preserves legacy payload without a filters key
+  await tool.memory_recall.execute({
+    query: "policy",
+    metadata: JSON.stringify({ memory_kind: "procedure", retention: "durable" }),
+  });
+  assert.equal("filters" in requests[0], false);
+  assert.deepEqual(requests[0].metadata, { memory_kind: "procedure", retention: "durable" });
+
+  // Array filters normalize operator casing and forward to POST /v1/recall
+  await tool.memory_recall.execute({
+    query: "policy",
+    filters: [
+      { key: "importance", op: ">=", value: 0.8 },
+      { key: "memory_kind", op: "IN", value: ["decision", "procedure"] },
+      { key: "archive_reason", op: "=", value: null },
+    ],
+  });
+  assert.deepEqual(requests[1].filters, [
+    { key: "importance", op: ">=", value: 0.8 },
+    { key: "memory_kind", op: "in", value: ["decision", "procedure"] },
+    { key: "archive_reason", op: "=", value: null },
+  ]);
+
+  // JSON string filters parse and forward cleanly
+  await tool.memory_recall.execute({
+    query: "policy",
+    filters: JSON.stringify([
+      { key: "confidence", op: ">", value: 0.7 },
+      { key: "tag", op: "contains", value: "sec" },
+    ]),
+  });
+  assert.deepEqual(requests[2].filters, [
+    { key: "confidence", op: ">", value: 0.7 },
+    { key: "tag", op: "contains", value: "sec" },
+  ]);
+
+  // Invalid filters reject before calling fetch
+  const sentBeforeErrors = requests.length;
+  await assert.rejects(tool.memory_recall.execute({ query: "policy", filters: "{bad-json" }), /Invalid filters JSON/);
+  await assert.rejects(tool.memory_recall.execute({ query: "policy", filters: { key: "importance", op: ">=", value: 0.8 } }), /array/);
+  await assert.rejects(tool.memory_recall.execute({ query: "policy", filters: [{ key: "importance", op: "eq", value: 0.8 }] }), /Unsupported filter operator/);
+  await assert.rejects(tool.memory_recall.execute({ query: "policy", filters: [{ key: "importance", op: ">=" }] }), /value is required/);
+  assert.equal(requests.length, sentBeforeErrors);
+});
