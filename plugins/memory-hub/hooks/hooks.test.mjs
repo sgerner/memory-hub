@@ -472,3 +472,124 @@ test('Codex and Antigravity hooks render inline gateway provenance/dates only an
   assert.ok([...agAttribution].length <= 140 + 3 + 10);
   assert.equal(agLines[2], '2. [emails#62] (2026-12-01) Date only email.');
 });
+
+test('Stop hook payloads omit unset session_id, turn_id, and conversation_id and include them when present', async (t) => {
+  const { buildStopMetadata: buildCodexStopMetadata } = await import('./memory-hub-hook.mjs');
+  const { buildStopMetadata: buildAntigravityStopMetadata } = await import(
+    '../../antigravity-memory-hub/hooks/memory-hub-hooks.mjs'
+  );
+
+  const sampleMemory = {
+    title: 'Proxy workaround',
+    summary: 'Use staging proxy pinned chain',
+    agentValue: 'procedure',
+  };
+
+  // Direct metadata builder checks for Codex hook
+  const codexOmitted = buildCodexStopMetadata({
+    input: { session_id: '', turn_id: '' },
+    turnId: '',
+    project: null,
+    memory: sampleMemory,
+    prompt: 'Preserve workaround',
+    lastAssistantMessage: 'Use staging proxy',
+  });
+  assert.equal(Object.hasOwn(codexOmitted, 'session_id'), false);
+  assert.equal(Object.hasOwn(codexOmitted, 'turn_id'), false);
+  assert.equal(Object.hasOwn(codexOmitted, 'project'), false);
+
+  const codexPresent = buildCodexStopMetadata({
+    input: { session_id: 'sess-42', turn_id: 'turn-99' },
+    turnId: 'turn-99',
+    project: 'my-app',
+    memory: sampleMemory,
+    prompt: 'Preserve workaround',
+    lastAssistantMessage: 'Use staging proxy',
+  });
+  assert.equal(codexPresent.session_id, 'sess-42');
+  assert.equal(codexPresent.turn_id, 'turn-99');
+  assert.equal(codexPresent.project, 'my-app');
+
+  // Direct metadata builder checks for Antigravity hook
+  const agOmitted = buildAntigravityStopMetadata({
+    input: { conversationId: '   ' },
+    project: null,
+    memory: sampleMemory,
+    prompt: 'Preserve workaround',
+    assistantSummary: 'Use staging proxy',
+  });
+  assert.equal(Object.hasOwn(agOmitted, 'conversation_id'), false);
+  assert.equal(Object.hasOwn(agOmitted, 'project'), false);
+
+  const agPresent = buildAntigravityStopMetadata({
+    input: { conversationId: 'conv-77' },
+    project: 'my-app',
+    memory: sampleMemory,
+    prompt: 'Preserve workaround',
+    assistantSummary: 'Use staging proxy',
+  });
+  assert.equal(agPresent.conversation_id, 'conv-77');
+  assert.equal(agPresent.project, 'my-app');
+
+  // End-to-end subprocess checks via Stop hook execution
+  const durablePrompt =
+    'Please preserve the deployment workaround for repeated certificate validation failures and explain how future releases should use it.';
+  const durableOutcome =
+    'The workaround is to use the staging proxy with its pinned certificate chain while the legacy proxy certificate is repaired. This restores deployments and keeps production validation enabled.';
+
+  const codexHarness = await makeHarness(t);
+  await runHook(codexHarness, codexHook, 'UserPromptSubmit', {
+    hook_event_name: 'UserPromptSubmit',
+    prompt: durablePrompt,
+    cwd: codexHarness.root,
+    turn_id: 'turn-only',
+  });
+  await runHook(codexHarness, codexHook, 'Stop', {
+    hook_event_name: 'Stop',
+    turn_id: 'turn-only',
+    last_assistant_message: durableOutcome,
+  });
+  const codexStoresWithoutSession = codexHarness.requests.filter((r) => r.path === '/v1/memories');
+  assert.equal(codexStoresWithoutSession.length, 1);
+  assert.equal(Object.hasOwn(codexStoresWithoutSession[0].body.metadata, 'session_id'), false);
+  assert.equal(codexStoresWithoutSession[0].body.metadata.turn_id, 'turn-only');
+
+  await runHook(codexHarness, codexHook, 'UserPromptSubmit', {
+    hook_event_name: 'UserPromptSubmit',
+    prompt: durablePrompt,
+    cwd: codexHarness.root,
+    session_id: 'sess-present',
+    turn_id: 'turn-present',
+  });
+  await runHook(codexHarness, codexHook, 'Stop', {
+    hook_event_name: 'Stop',
+    session_id: 'sess-present',
+    turn_id: 'turn-present',
+    last_assistant_message: durableOutcome,
+  });
+  const codexStoresWithSession = codexHarness.requests.filter((r) => r.path === '/v1/memories');
+  assert.equal(codexStoresWithSession.length, 2);
+  assert.equal(codexStoresWithSession[1].body.metadata.session_id, 'sess-present');
+  assert.equal(codexStoresWithSession[1].body.metadata.turn_id, 'turn-present');
+
+  const agHarness = await makeHarness(t);
+  const transcriptPath = path.join(agHarness.root, 'conv-present.jsonl');
+  await writeTranscript(transcriptPath, [
+    { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${durablePrompt}</USER_REQUEST>` },
+    { source: 'MODEL', type: 'PLANNER_RESPONSE', content: durableOutcome },
+  ]);
+  await runHook(agHarness, antigravityHook, 'pre-invocation', {
+    conversationId: 'conv-present',
+    transcriptPath,
+    cwd: agHarness.root,
+  });
+  await runHook(agHarness, antigravityHook, 'stop', {
+    fullyIdle: true,
+    conversationId: 'conv-present',
+    transcriptPath,
+  });
+  const agStores = agHarness.requests.filter((r) => r.path === '/v1/memories');
+  assert.equal(agStores.length, 1);
+  assert.equal(agStores[0].body.metadata.conversation_id, 'conv-present');
+});
+
