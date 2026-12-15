@@ -2742,3 +2742,341 @@ def test_validate_metadata_preserves_none_values(monkeypatch):
         "verified": True,
     }
 
+
+def test_supersede_forwards_backend_409_conflict_detail(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    conflict_detail = "Memory agent/7 has already been superseded by agent/42"
+
+    class ConflictBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/supersede":
+                response = httpx.Response(
+                    status_code=409,
+                    json={"detail": conflict_detail},
+                    request=httpx.Request("POST", "http://backend/supersede"),
+                )
+                return module.Backend._response(response)
+            return await super().post(path, payload)
+
+    module.service.backend = ConflictBackend()
+
+    with TestClient(module.app) as client:
+        resp = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "agent",
+                "previous_id": "7",
+                "content": "stale replacement",
+                "category": "agent",
+            },
+        )
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == conflict_detail
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(
+            module.memory_supersede(
+                previous_category="agent",
+                previous_id="7",
+                content="stale replacement",
+            )
+        )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == conflict_detail
+
+
+def test_compact_hit_provenance_includes_superseded_by_and_cross_category_prefixes(monkeypatch):
+    module = app(monkeypatch)
+
+    same_cat_archived = module.compact_hit(
+        {
+            "category": "agent",
+            "id": "7",
+            "document": "old architectural note",
+            "metadata": {
+                "kind": "decision",
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "2",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "42",
+            },
+        }
+    )
+    assert "supersedes: #2" in same_cat_archived["provenance"]
+    assert "superseded by: #42" in same_cat_archived["provenance"]
+    assert "agent/#" not in same_cat_archived["provenance"]
+
+    cross_cat_archived = module.compact_hit(
+        {
+            "category": "documents",
+            "id": "5",
+            "document": "legacy spec document",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "obsidian",
+                "supersedes_id": "abcdef1234",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "99887766",
+            },
+        }
+    )
+    assert cross_cat_archived["provenance"] == "supersedes: obsidian/#abcdef · superseded by: agent/#998877"
+
+
+def test_memory_history_rest_and_mcp_traverses_multi_hop_cross_category_chain(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    records = {
+        ("documents", "1"): {
+            "id": "1",
+            "document": "v1 initial spec",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "recorded_at": "2026-01-01T00:00:00Z",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "2",
+            },
+        },
+        ("agent", "2"): {
+            "id": "2",
+            "document": "v2 middle revision",
+            "metadata": {
+                "kind": "decision",
+                "lifecycle_status": "forgotten",
+                "recorded_at": "2026-02-01T00:00:00Z",
+                "supersedes_category": "documents",
+                "supersedes_id": "1",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "3",
+            },
+        },
+        ("agent", "3"): {
+            "id": "3",
+            "document": "v3 active head",
+            "metadata": {
+                "kind": "decision",
+                "lifecycle_status": "active",
+                "recorded_at": "2026-03-01T00:00:00Z",
+                "supersedes_category": "agent",
+                "supersedes_id": "2",
+            },
+        },
+    }
+
+    class ChainBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            self.calls.append((path, params or {}))
+            if path.startswith("/memories/"):
+                parts = path.split("/")
+                if len(parts) == 4:
+                    key = (parts[2], parts[3])
+                    if key in records:
+                        return {"memory": records[key]}
+                    raise HTTPException(status_code=404, detail="Memory not found")
+            return await super().get(path, params)
+
+    backend = ChainBackend()
+    module.service.backend = backend
+
+    with TestClient(module.app) as client:
+        # Unauthenticated request rejected
+        assert client.get("/v1/memories/agent/2/history").status_code == 401
+
+        # Traverse from oldest, middle (inactive), and active head
+        for start_cat, start_id, expected_index in (
+            ("documents", "1", 0),
+            ("agent", "2", 1),
+            ("agent", "3", 2),
+        ):
+            resp = client.get(f"/v1/memories/{start_cat}/{start_id}/history", headers=headers)
+            assert resp.status_code == 200
+            body = resp.json()
+            assert [(item["category"], item["id"]) for item in body["items"]] == [
+                ("documents", "1"),
+                ("agent", "2"),
+                ("agent", "3"),
+            ]
+            assert body["requested"] == {"category": start_cat, "id": start_id}
+            assert body["requested_index"] == expected_index
+            assert body["head"] == {"category": "agent", "id": "3", "lifecycle_status": "active"}
+            assert body["count"] == 3
+            assert body["truncated"] is False
+            assert body["broken_link"] is False
+
+            # Check compact revision item fields
+            middle = body["items"][1]
+            assert middle["lifecycle_status"] == "forgotten"
+            assert middle["recorded_at"] == "2026-02-01"
+            assert middle["summary"] == "v2 middle revision"
+            assert "supersedes: documents/#1" in middle["provenance"]
+            assert "superseded by: #3" in middle["provenance"]
+            assert middle["supersedes"] == {"category": "documents", "id": "1"}
+            assert middle["superseded_by"] == {"category": "agent", "id": "3"}
+
+        # Verify per-hop document fetches are bounded
+        memory_get_calls = [params for path, params in backend.calls if path.startswith("/memories/")]
+        assert memory_get_calls
+        for params in memory_get_calls:
+            assert params.get("document_offset") == 0
+            assert isinstance(params.get("document_limit"), int) and params["document_limit"] <= 512
+
+        # Verify memory_history is exposed in MCP tools/list
+        mcp_headers = {
+            "Authorization": "Bearer gateway-test",
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+        init_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "history-test", "version": "1"},
+                },
+            },
+        )
+        assert init_resp.status_code == 200
+        tools_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert tools_resp.status_code == 200
+        assert "memory_history" in tools_resp.text
+
+    # Direct MCP tool call matches REST contract
+    mcp_result = asyncio.run(module.memory_history("agent", "2"))
+    assert mcp_result["requested_index"] == 1
+    assert [item["id"] for item in mcp_result["items"]] == ["1", "2", "3"]
+
+
+def test_memory_history_handles_max_hops_cycles_broken_links_and_validation(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    records = {
+        # Long chain: 1 -> 2 -> 3 -> 4
+        ("agent", "1"): {
+            "id": "1",
+            "document": "hop 1",
+            "metadata": {"lifecycle_status": "archived", "superseded_by_category": "agent", "superseded_by_id": "2"},
+        },
+        ("agent", "2"): {
+            "id": "2",
+            "document": "hop 2",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "1",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "3",
+            },
+        },
+        ("agent", "3"): {
+            "id": "3",
+            "document": "hop 3",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "2",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "4",
+            },
+        },
+        ("agent", "4"): {
+            "id": "4",
+            "document": "hop 4",
+            "metadata": {"lifecycle_status": "active", "supersedes_category": "agent", "supersedes_id": "3"},
+        },
+        # Cycle: c1 <-> c2
+        ("agent", "c1"): {
+            "id": "c1",
+            "document": "cycle 1",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "c2",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "c2",
+            },
+        },
+        ("agent", "c2"): {
+            "id": "c2",
+            "document": "cycle 2",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "c1",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "c1",
+            },
+        },
+        # Broken link: b1 -> purged-99 (404)
+        ("agent", "b1"): {
+            "id": "b1",
+            "document": "before purge",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "purged-99",
+            },
+        },
+    }
+
+    class EdgeCaseBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            self.calls.append((path, params or {}))
+            parts = path.split("/")
+            if len(parts) == 4 and parts[1] == "memories":
+                key = (parts[2], parts[3])
+                if key in records:
+                    return {"memory": records[key]}
+                raise HTTPException(status_code=404, detail="Memory not found")
+            return await super().get(path, params)
+
+    module.service.backend = EdgeCaseBackend()
+
+    with TestClient(module.app) as client:
+        # max_hops truncation
+        trunc = client.get("/v1/memories/agent/1/history?max_hops=2", headers=headers)
+        assert trunc.status_code == 200
+        trunc_body = trunc.json()
+        assert [item["id"] for item in trunc_body["items"]] == ["1", "2", "3"]
+        assert trunc_body["truncated"] is True
+        assert trunc_body["broken_link"] is False
+
+        # Cycle terminates cleanly with HTTP 200 and truncated=True
+        cyc = client.get("/v1/memories/agent/c1/history", headers=headers)
+        assert cyc.status_code == 200
+        cyc_body = cyc.json()
+        assert [item["id"] for item in cyc_body["items"]] == ["c1", "c2"]
+        assert cyc_body["truncated"] is True
+        assert cyc_body["broken_link"] is False
+
+        # Broken link degrades gracefully with HTTP 200 and broken_link=True
+        broken = client.get("/v1/memories/agent/b1/history", headers=headers)
+        assert broken.status_code == 200
+        broken_body = broken.json()
+        assert [item["id"] for item in broken_body["items"]] == ["b1"]
+        assert broken_body["truncated"] is False
+        assert broken_body["broken_link"] is True
+
+        # Missing starting record returns 404
+        missing = client.get("/v1/memories/agent/does-not-exist/history", headers=headers)
+        assert missing.status_code == 404
+
+        # Validation on max_hops bounds
+        assert client.get("/v1/memories/agent/1/history?max_hops=0", headers=headers).status_code == 422
+        assert client.get("/v1/memories/agent/1/history?max_hops=51", headers=headers).status_code == 422
+
+
