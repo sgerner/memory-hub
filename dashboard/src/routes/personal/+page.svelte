@@ -111,7 +111,8 @@
 					{/each}
 					{#if item.body}
 						<p class="mt-5 text-sm text-surface-300">{item.body.operation} · {item.body.root} / {item.body.name}</p>
-						<pre class="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words bg-surface-900 p-5 text-sm leading-6 text-surface-200">{item.body.content}</pre>
+						<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+						<pre tabindex="0" role="region" aria-label={item.body.name ? `Proposed file change for ${item.body.name}` : 'Proposed file change preview'} class="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words bg-surface-900 p-5 text-sm leading-6 text-surface-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">{item.body.content}</pre>
 					{/if}
 					{#if ['Inbox','Approvals','Research'].includes(data.view)}
 						<form method="POST" class="mt-6 flex flex-wrap gap-2">
