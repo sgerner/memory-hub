@@ -558,3 +558,63 @@ for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
     assert.equal(calls.length, sentBeforeErrors);
   });
 }
+
+test("CLI recall forwards optional --min-score and rejects out-of-range or non-numeric values", async t => {
+  const { calls, env } = await fixture(t);
+  const command = (...args) => run(process.execPath, [cli, "recall", "policy", ...args], { env });
+
+  await command();
+  assert.equal("min_score" in calls[0], false);
+
+  await command("--min-score", "0.65");
+  assert.equal(calls[1].min_score, 0.65);
+
+  await command("--min-score", "0");
+  assert.equal(calls[2].min_score, 0);
+
+  const sentBeforeErrors = calls.length;
+  await assert.rejects(command("--min-score", "-0.1"), /between 0 and 1/);
+  await assert.rejects(command("--min-score", "1.1"), /between 0 and 1/);
+  await assert.rejects(command("--min-score", "abc"), /number/);
+  await assert.rejects(command("--min-score", ""), /number/);
+  assert.equal(calls.length, sentBeforeErrors);
+});
+
+for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
+  test(plugin + " MCP memory_recall forwards optional minScore and rejects invalid values", async t => {
+    const { calls, env } = await fixture(t);
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    t.after(() => client.close());
+
+    const tools = (await client.listTools()).tools;
+    const recallTool = tools.find(tool => tool.name === "memory_recall");
+    assert.ok("minScore" in recallTool.inputSchema.properties, "minScore should be in inputSchema");
+    assert.ok(!(recallTool.inputSchema.required || []).includes("minScore"), "minScore must be optional");
+
+    const call = args => client.callTool({ name: "memory_recall", arguments: args });
+
+    const withoutCutoff = await call({ query: "policy" });
+    assert.ok(!withoutCutoff.isError, withoutCutoff.content[0].text);
+    assert.equal("min_score" in calls[0], false);
+
+    const withCutoff = await call({ query: "policy", minScore: 0.7 });
+    assert.ok(!withCutoff.isError, withCutoff.content[0].text);
+    assert.equal(calls[1].min_score, 0.7);
+
+    const withZero = await call({ query: "policy", minScore: 0 });
+    assert.ok(!withZero.isError, withZero.content[0].text);
+    assert.equal(calls[2].min_score, 0);
+
+    const sentBeforeErrors = calls.length;
+    assert.ok((await call({ query: "policy", minScore: -0.1 })).isError);
+    assert.ok((await call({ query: "policy", minScore: 1.1 })).isError);
+    assert.ok((await call({ query: "policy", minScore: "0.5" })).isError);
+    assert.equal(calls.length, sentBeforeErrors);
+  });
+}
+

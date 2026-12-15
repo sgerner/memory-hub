@@ -339,15 +339,24 @@ def build_opener() -> urllib.request.OpenerDirector:
 
 
 def search_knowledge(endpoint_url: str, token: str | None, query: str, *,
-                     limit: int = DEFAULT_LIMIT, timeout: float = DEFAULT_TIMEOUT,
+                     limit: int = DEFAULT_LIMIT, min_score: float | None = None,
+                     timeout: float = DEFAULT_TIMEOUT,
                      opener: Any | None = None) -> FetchResult:
     """POST one search request and return parsed refs, latency, context bytes.
 
     Raises ReplayError with a report-safe ``kind``; response bodies are
     never included in the exception.
     """
+    search_args: dict[str, Any] = {"query": query, "limit": limit}
+    if min_score is not None:
+        if isinstance(min_score, bool) or not isinstance(min_score, (int, float)):
+            raise ReplayError("min_score must be between 0.0 and 1.0", kind="invalid_argument")
+        cutoff = float(min_score)
+        if not math.isfinite(cutoff) or not 0.0 <= cutoff <= 1.0:
+            raise ReplayError("min_score must be between 0.0 and 1.0", kind="invalid_argument")
+        search_args["min_score"] = cutoff
     body = json.dumps(
-        {"action": "search", "args": {"query": query, "limit": limit}},
+        {"action": "search", "args": search_args},
         ensure_ascii=False, separators=(",", ":"),
     ).encode("utf-8")
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -616,6 +625,8 @@ def main(argv: list[str] | None = None) -> int:
                              f"{DEFAULT_BASE_URL})")
     parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT,
                         help=f"results per search (default: {DEFAULT_LIMIT})")
+    parser.add_argument("--min-score", type=float, default=None,
+                        help="optional minimum score cutoff between 0.0 and 1.0")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                         help=f"per-request timeout in seconds (default: {DEFAULT_TIMEOUT:g})")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
@@ -629,6 +640,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("give the case file positionally or with --cases, not both")
     if not 1 <= args.limit <= 50:
         parser.error("--limit must be between 1 and 50")
+    if args.min_score is not None and (not math.isfinite(args.min_score) or not 0.0 <= args.min_score <= 1.0):
+        parser.error("--min-score must be between 0.0 and 1.0")
     if not 0 < args.timeout <= 300:
         parser.error("--timeout must be greater than 0 and at most 300 seconds")
 
@@ -656,7 +669,8 @@ def main(argv: list[str] | None = None) -> int:
 
     def fetch(query: str) -> FetchResult:
         return search_knowledge(endpoint_url, token or None, query,
-                                limit=args.limit, timeout=args.timeout, opener=opener)
+                                limit=args.limit, min_score=args.min_score,
+                                timeout=args.timeout, opener=opener)
 
     report = evaluate_cases(cases, fetch, limit=args.limit)
 

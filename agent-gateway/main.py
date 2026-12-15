@@ -676,6 +676,19 @@ def matches_project(row: dict[str, Any], project: str) -> bool:
     return False
 
 
+def effective_recall_score(row: dict[str, Any]) -> float | None:
+    raw = row.get("rerank_score")
+    if raw is None:
+        raw = row.get("score")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 class MemoryRecall(BaseModel):
     profile: RecallProfile = "all"  # Preserve the existing REST/dashboard contract.
     project: str | None = Field(default=None, min_length=1, max_length=200, pattern=r"^\S(?:.*\S)?$")
@@ -687,8 +700,18 @@ class MemoryRecall(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     filters: list[FilterCriteria] | None = None
     recency_decay: float | None = None
+    min_score: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     explain: bool = False
     document_max_chars: int | None = Field(default=None, ge=1, le=500_000)
+
+    @field_validator("min_score", mode="before")
+    @classmethod
+    def min_score_is_numeric(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("min_score must be a number between 0.0 and 1.0")
+        return float(value)
 
     @field_validator("categories")
     @classmethod
@@ -827,7 +850,7 @@ class MemoryService:
             candidate_limit = request.limit
         else:
             candidate_limit = min(100, request.limit + max(5, request.limit // 2))
-        payload = request.model_dump(exclude={"categories", "profile", "compact", "document_max_chars"})
+        payload = request.model_dump(exclude={"categories", "profile", "compact", "document_max_chars", "min_score"})
         if request.project is None:
             payload.pop("project")
         if not request.explain:
@@ -909,12 +932,14 @@ class MemoryService:
                 "category_excluded": 0,
                 "inactive": 0,
                 "project_mismatch": 0,
+                "below_min_score": 0,
                 "duplicate_summary": 0,
                 "limit_trimmed": 0,
             }
             if request.explain
             else None
         )
+        score_cutoff = request.min_score if request.min_score is not None and request.min_score > 0.0 else None
         for row in rows:
             if row.get("category") not in searched:
                 if dropped is not None:
@@ -928,6 +953,12 @@ class MemoryService:
                 if dropped is not None:
                     dropped["project_mismatch"] += 1
                 continue
+            if score_cutoff is not None:
+                effective_score = effective_recall_score(row)
+                if effective_score is None or effective_score < score_cutoff:
+                    if dropped is not None:
+                        dropped["below_min_score"] += 1
+                    continue
             if request.compact:
                 # Different emails and files can share an identical introduction.
                 meta = row.get("metadata") or {}
@@ -982,6 +1013,7 @@ class MemoryService:
                 "metadata": dict(request.metadata) if request.metadata else None,
                 "filters": payload["filters"],
                 "recency_decay": request.recency_decay,
+                "min_score": request.min_score,
             }
             explanation["dropped"] = dropped
             response["explanation"] = explanation
@@ -1331,6 +1363,7 @@ async def memory_recall(
     include_inactive: bool = False,
     metadata: dict[str, Any] | None = None,
     filters: list[FilterCriteria] | None = None,
+    min_score: float | None = None,
     explain: bool = False,
 ) -> dict[str, Any]:
     """Search compact, untrusted memory snippets. Choose coding, personal, email or all. Explicit categories override the profile. Use memory_get for details."""
@@ -1343,6 +1376,7 @@ async def memory_recall(
             include_inactive=include_inactive,
             metadata=metadata or {},
             filters=filters,
+            min_score=min_score,
             explain=explain,
         )
     )

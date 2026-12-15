@@ -421,11 +421,12 @@ server.registerTool(
       full: z.boolean().optional(),
       includeInactive: z.boolean().optional(),
       explain: z.boolean().optional(),
+      minScore: z.number().min(0).max(1).optional(),
       metadata: z.any().optional(),
       filters: z.any().optional(),
     }),
   },
-  async ({ query, profile, project, categories, limit, full, includeInactive, explain, metadata, filters }) => {
+  async ({ query, profile, project, categories, limit, full, includeInactive, explain, minScore, metadata, filters }) => {
     const selectedProfile = profile || DEFAULT_PROFILE;
     const requestedCategories = validateCategories(categories ?? PROFILE_CATEGORIES[selectedProfile]);
     const selectedProject = project !== undefined
@@ -443,6 +444,7 @@ server.registerTool(
         limit: limit ?? 3,
         include_inactive: includeInactive ?? false,
         ...(explain ? { explain: true } : {}),
+        ...(minScore !== undefined ? { min_score: minScore } : {}),
         metadata: parseJson(metadata, {}),
         ...(parsedFilters ? { filters: parsedFilters } : {}),
       },

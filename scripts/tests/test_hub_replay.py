@@ -394,3 +394,75 @@ def test_cli_rejects_bad_limit(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as excinfo:
         hub.main([str(cases), "--limit", "0"])
     assert excinfo.value.code == 2
+
+
+def test_cli_min_score_forwarding_abstention_and_validation(tmp_path, monkeypatch, capsys):
+    class ScoredStubHandler(StubHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length)
+            body = json.loads(raw) if raw else None
+            self.server.requests.append({
+                "path": self.path,
+                "authorization": self.headers.get("Authorization"),
+                "body": body,
+            })
+            args = (body or {}).get("args") or {}
+            cutoff = args.get("min_score")
+            if args.get("query") == SECRET_QUERY:
+                rows = [{"category": "agent", "id": 123, "summary": SECRET_TEXT, "score": 0.9}]
+            else:
+                rows = [{"category": "agent", "id": 999, "summary": SECRET_TEXT, "score": 0.2}]
+            if cutoff is not None and cutoff > 0.0:
+                rows = [r for r in rows if r["score"] >= cutoff]
+            self._json(200, {"results": rows})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ScoredStubHandler)
+    server.requests = []
+    server.target_hits = 0
+    server.mode = "ok"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cases = write_cases(tmp_path, [
+            {"case_id": "hit1", "query": SECRET_QUERY, "expected_ids": ["agent:123"]},
+            {"case_id": "abs1", "query": "unrelated-secret-query", "abstain": True},
+        ])
+        monkeypatch.setenv("HUB_AGENT_URL", stub_url(server))
+        monkeypatch.setenv("HUB_AGENT_TOKEN", SECRET_TOKEN)
+
+        # Without --min-score: min_score is omitted and abstain case is false positive
+        rc_no_cutoff = hub.main([str(cases), "--format", "json"])
+        out_no_cutoff = capsys.readouterr().out
+        assert rc_no_cutoff == 1
+        assert "min_score" not in server.requests[-1]["body"]["args"]
+        report_no_cutoff = json.loads(out_no_cutoff)
+        assert report_no_cutoff["abstain_correct"] == 0
+        assert report_no_cutoff["abstain_accuracy"] == 0.0
+
+        # With --min-score 0.5: min_score is forwarded and abstain case succeeds
+        rc_cutoff = hub.main([str(cases), "--format", "json", "--min-score", "0.5"])
+        captured = capsys.readouterr()
+        assert rc_cutoff == 0
+        assert server.requests[-1]["body"]["args"]["min_score"] == 0.5
+        report_cutoff = json.loads(captured.out)
+        assert report_cutoff["hits"] == 1
+        assert report_cutoff["abstain_correct"] == 1
+        assert report_cutoff["abstain_accuracy"] == 1.0
+        per = {row["case_id"]: row for row in report_cutoff["per_case"]}
+        assert per["abs1"]["status"] == "abstain_correct"
+        for secret in (SECRET_QUERY, SECRET_TEXT, SECRET_TOKEN, "unrelated-secret-query"):
+            assert secret not in captured.out
+            assert secret not in captured.err
+
+        # Invalid --min-score values exit with code 2
+        for bad in ("-0.1", "1.1", "nan", "inf", "abc"):
+            with pytest.raises(SystemExit) as excinfo:
+                hub.main([str(cases), "--min-score", bad])
+            assert excinfo.value.code == 2
+            capsys.readouterr()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
