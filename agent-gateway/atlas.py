@@ -38,7 +38,36 @@ def _norm(value: str) -> str:
     return " ".join(re.findall(r"[\w]+", value, flags=re.UNICODE))
 
 
+_SQL_CHUNK = 400
+
+_REQUIRED_SCHEMA_OBJECTS = frozenset(
+    {
+        ("table", "sources"),
+        ("table", "entities"),
+        ("table", "aliases"),
+        ("table", "source_entities"),
+        ("table", "records"),
+        ("table", "record_entities"),
+        ("index", "alias_entity"),
+        ("index", "linked_entity"),
+        ("index", "sources_time"),
+        ("index", "records_time"),
+        ("index", "record_linked_entity"),
+        ("index", "records_source"),
+        ("index", "entities_created_from"),
+    }
+)
+
+
 def _schema(db):
+    existing = {
+        (row[0], row[1])
+        for row in db.execute(
+            "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')"
+        )
+    }
+    if _REQUIRED_SCHEMA_OBJECTS.issubset(existing):
+        return
     db.executescript("""
       CREATE TABLE IF NOT EXISTS sources(
         category TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
@@ -70,6 +99,9 @@ def _schema(db):
       CREATE INDEX IF NOT EXISTS linked_entity ON source_entities(entity_id,type);
       CREATE INDEX IF NOT EXISTS sources_time ON sources(occurred_at);
       CREATE INDEX IF NOT EXISTS records_time ON records(occurred_at);
+      CREATE INDEX IF NOT EXISTS record_linked_entity ON record_entities(entity_id,type);
+      CREATE INDEX IF NOT EXISTS records_source ON records(source_category,source_id);
+      CREATE INDEX IF NOT EXISTS entities_created_from ON entities(created_from_category,created_from_id);
     """)
 
 
@@ -96,11 +128,13 @@ def _resolve(db, kind, label, create=True, source=None):
     label = label.strip()
     normalized = _norm(label)
     row = db.execute(
-        "SELECT entity_id FROM aliases WHERE type=? AND normalized=?",
+        "SELECT a.entity_id, e.merged_into FROM aliases a "
+        "LEFT JOIN entities e ON e.id=a.entity_id "
+        "WHERE a.type=? AND a.normalized=?",
         (kind, normalized),
     ).fetchone()
     if row:
-        return _root(db, row[0])
+        return row[0] if row[1] is None else _root(db, row[0])
     row = db.execute(
         "SELECT id FROM entities WHERE type=? AND normalized=?", (kind, normalized)
     ).fetchone()
@@ -291,8 +325,8 @@ def _candidate_entity_ids(db, candidates):
         if c["entry_type"] == "source"
     }
     record_ids = list(by_record)
-    for start in range(0, len(record_ids), 400):
-        chunk = record_ids[start : start + 400]
+    for start in range(0, len(record_ids), _SQL_CHUNK):
+        chunk = record_ids[start : start + _SQL_CHUNK]
         marks = ",".join("?" * len(chunk))
         for rid, typ, entity_id in db.execute(
             f"SELECT record_id,type,entity_id FROM record_entities WHERE record_id IN ({marks})",
@@ -304,8 +338,8 @@ def _candidate_entity_ids(db, candidates):
                     entity_id
                 )
     source_keys = list(by_source)
-    for start in range(0, len(source_keys), 400):
-        chunk = source_keys[start : start + 400]
+    for start in range(0, len(source_keys), _SQL_CHUNK):
+        chunk = source_keys[start : start + _SQL_CHUNK]
         marks = ",".join("(?,?)" for _ in chunk)
         params = [part for pair in chunk for part in pair]
         for cat, sid, typ, entity_id in db.execute(
@@ -320,22 +354,155 @@ def _candidate_entity_ids(db, candidates):
                 )
 
 
+def _roots(db, entity_ids):
+    if not entity_ids:
+        return {}
+    merged_into = {}
+    pending = set(entity_ids)
+    while pending:
+        batch = sorted(pending)
+        pending = set()
+        for start in range(0, len(batch), _SQL_CHUNK):
+            chunk = batch[start : start + _SQL_CHUNK]
+            marks = ",".join("?" * len(chunk))
+            for eid, target in db.execute(
+                f"SELECT id,merged_into FROM entities WHERE id IN ({marks})",
+                chunk,
+            ):
+                merged_into[eid] = target
+                if target is not None and target not in merged_into:
+                    pending.add(target)
+    result = {}
+    for eid in entity_ids:
+        cur = eid
+        seen = set()
+        while cur is not None:
+            if cur in seen:
+                raise ValueError("Entity merge cycle")
+            seen.add(cur)
+            nxt = merged_into.get(cur)
+            if nxt is None:
+                break
+            cur = nxt
+        result[eid] = cur
+    return result
+
+
 def _later_project_mentions(db, project_ids, occurred_at):
     if not project_ids:
         return None
-    ids = sorted({*project_ids} | {_root(db, entity_id) for entity_id in project_ids})
-    marks = ",".join("?" * len(ids))
-    sources = db.execute(
-        "SELECT COUNT(*) FROM sources s WHERE s.occurred_at>? AND (s.category,s.id) IN "
-        f"(SELECT category,source_id FROM source_entities WHERE type='project' AND entity_id IN ({marks}))",
-        (occurred_at, *ids),
-    ).fetchone()[0]
-    records = db.execute(
-        "SELECT COUNT(*) FROM records r WHERE r.occurred_at>? AND EXISTS "
-        f"(SELECT 1 FROM record_entities re WHERE re.record_id=r.id AND re.type='project' AND re.entity_id IN ({marks}))",
-        (occurred_at, *ids),
-    ).fetchone()[0]
-    return sources + records
+    root_map = _roots(db, project_ids)
+    ids = sorted({*project_ids} | set(root_map.values()))
+    seen_sources = set()
+    seen_records = set()
+    for start in range(0, len(ids), _SQL_CHUNK):
+        chunk = ids[start : start + _SQL_CHUNK]
+        marks = ",".join("?" * len(chunk))
+        for cat, sid in db.execute(
+            "SELECT DISTINCT s.category,s.id FROM source_entities se "
+            "JOIN sources s ON s.category=se.category AND s.id=se.source_id "
+            f"WHERE se.type='project' AND se.entity_id IN ({marks}) AND s.occurred_at>?",
+            (*chunk, occurred_at),
+        ):
+            seen_sources.add((cat, sid))
+        for (rid,) in db.execute(
+            "SELECT DISTINCT r.id FROM record_entities re "
+            "JOIN records r ON r.id=re.record_id "
+            f"WHERE re.type='project' AND re.entity_id IN ({marks}) AND r.occurred_at>?",
+            (*chunk, occurred_at),
+        ):
+            seen_records.add(rid)
+    return len(seen_sources) + len(seen_records)
+
+
+def _later_project_mentions_batch(db, stale_entries):
+    if not stale_entries:
+        return
+    all_pids = {
+        pid for entry in stale_entries for pid in entry["candidate"]["project_ids"]
+    }
+    root_map = _roots(db, all_pids)
+    entry_pids = [
+        {*entry["candidate"]["project_ids"]}
+        | {root_map[pid] for pid in entry["candidate"]["project_ids"]}
+        for entry in stale_entries
+    ]
+    expanded_pids = sorted({pid for pids in entry_pids for pid in pids})
+    min_occurred = min(entry["candidate"]["occurred_at"] for entry in stale_entries)
+
+    source_mentions = {}
+    record_mentions = {}
+    for start in range(0, len(expanded_pids), _SQL_CHUNK):
+        chunk = expanded_pids[start : start + _SQL_CHUNK]
+        marks = ",".join("?" * len(chunk))
+        for eid, cat, sid, occurred in db.execute(
+            "SELECT se.entity_id,s.category,s.id,s.occurred_at "
+            "FROM source_entities se "
+            "JOIN sources s ON s.category=se.category AND s.id=se.source_id "
+            f"WHERE se.type='project' AND se.entity_id IN ({marks}) AND s.occurred_at>?",
+            (*chunk, min_occurred),
+        ):
+            source_mentions.setdefault(eid, []).append((cat, sid, occurred))
+        for eid, rid, occurred in db.execute(
+            "SELECT re.entity_id,r.id,r.occurred_at "
+            "FROM record_entities re "
+            "JOIN records r ON r.id=re.record_id "
+            f"WHERE re.type='project' AND re.entity_id IN ({marks}) AND r.occurred_at>?",
+            (*chunk, min_occurred),
+        ):
+            record_mentions.setdefault(eid, []).append((rid, occurred))
+
+    for entry, pids in zip(stale_entries, entry_pids):
+        occurred_at = entry["candidate"]["occurred_at"]
+        seen_sources = {
+            (cat, sid)
+            for pid in pids
+            for cat, sid, s_occ in source_mentions.get(pid, ())
+            if s_occ > occurred_at
+        }
+        seen_records = {
+            rid
+            for pid in pids
+            for rid, r_occ in record_mentions.get(pid, ())
+            if r_occ > occurred_at
+        }
+        entry["evidence"]["later_project_mentions"] = len(seen_sources) + len(
+            seen_records
+        )
+
+
+def _hydrate_source_rows(db, rows):
+    if not rows:
+        return []
+    keys = list(dict.fromkeys((cat, sid) for cat, sid, *_ in rows))
+    links = {key: {"person": [], "project": []} for key in keys}
+    for start in range(0, len(keys), _SQL_CHUNK):
+        chunk = keys[start : start + _SQL_CHUNK]
+        marks = ",".join("(?,?)" for _ in chunk)
+        flat = [part for pair in chunk for part in pair]
+        for cat, sid, typ, name in db.execute(
+            "SELECT se.category,se.source_id,se.type,e.name "
+            "FROM source_entities se JOIN entities e ON e.id=se.entity_id "
+            f"WHERE (se.category,se.source_id) IN (VALUES {marks}) "
+            "AND se.type IN ('person','project') "
+            "ORDER BY se.category,se.source_id,se.type,e.name",
+            flat,
+        ):
+            links[(cat, sid)][typ].append(name)
+    return [
+        {
+            "category": cat,
+            "id": sid,
+            "title": title[:300],
+            "text": text[:1200],
+            "url": url,
+            "occurred_at": occurred,
+            "ingested_by": ingested_by,
+            "people": links[(cat, sid)]["person"],
+            "projects": links[(cat, sid)]["project"],
+        }
+        for cat, sid, title, text, url, occurred, ingested_by in rows
+    ]
 
 
 def _source_rows(db, where="", params=(), limit=50):
@@ -345,36 +512,60 @@ def _source_rows(db, where="", params=(), limit=50):
         + " ORDER BY occurred_at DESC,category,id LIMIT ?",
         (*params, limit),
     ).fetchall()
-    result = []
-    for cat, sid, title, text, url, occurred, ingested_by in rows:
-        people = [
-            r[0]
-            for r in db.execute(
-                "SELECT e.name FROM source_entities se JOIN entities e ON e.id=se.entity_id WHERE se.category=? AND se.source_id=? AND se.type='person' ORDER BY e.name",
-                (cat, sid),
-            )
-        ]
-        projects = [
-            r[0]
-            for r in db.execute(
-                "SELECT e.name FROM source_entities se JOIN entities e ON e.id=se.entity_id WHERE se.category=? AND se.source_id=? AND se.type='project' ORDER BY e.name",
-                (cat, sid),
-            )
-        ]
-        result.append(
-            {
-                "category": cat,
-                "id": sid,
-                "title": title[:300],
-                "text": text[:1200],
-                "url": url,
-                "occurred_at": occurred,
-                "ingested_by": ingested_by,
-                "people": people,
-                "projects": projects,
-            }
+    return _hydrate_source_rows(db, rows)
+
+
+def _source_rows_by_keys(db, keys):
+    unique_keys = list(dict.fromkeys(keys))
+    if not unique_keys:
+        return {}
+    rows = []
+    for start in range(0, len(unique_keys), _SQL_CHUNK):
+        chunk = unique_keys[start : start + _SQL_CHUNK]
+        marks = ",".join("(?,?)" for _ in chunk)
+        flat = [part for pair in chunk for part in pair]
+        rows.extend(
+            db.execute(
+                "SELECT category,id,title,text,url,occurred_at,ingested_by "
+                f"FROM sources WHERE (category,id) IN (VALUES {marks})",
+                flat,
+            ).fetchall()
         )
-    return result
+    return {
+        (item["category"], item["id"]): item for item in _hydrate_source_rows(db, rows)
+    }
+
+
+def _hydrate_record_rows(db, rows):
+    if not rows:
+        return []
+    rids = list(dict.fromkeys(row[0] for row in rows))
+    links = {rid: {"person": [], "project": []} for rid in rids}
+    for start in range(0, len(rids), _SQL_CHUNK):
+        chunk = rids[start : start + _SQL_CHUNK]
+        marks = ",".join("?" * len(chunk))
+        for rid, typ, name in db.execute(
+            "SELECT re.record_id,re.type,e.name "
+            "FROM record_entities re JOIN entities e ON e.id=re.entity_id "
+            f"WHERE re.record_id IN ({marks}) AND re.type IN ('person','project') "
+            "ORDER BY re.record_id,re.type,e.name",
+            chunk,
+        ):
+            links[rid][typ].append(name)
+    return [
+        {
+            "id": rid,
+            "kind": kind,
+            "title": title[:300],
+            "text": text[:1200],
+            "occurred_at": occurred,
+            "recorded_by": by,
+            "source": ({"category": cat, "id": sid} if cat else None),
+            "people": links[rid]["person"],
+            "projects": links[rid]["project"],
+        }
+        for rid, kind, title, text, occurred, by, cat, sid in rows
+    ]
 
 
 def _record_rows(db, where="", params=(), limit=50):
@@ -384,26 +575,25 @@ def _record_rows(db, where="", params=(), limit=50):
         + " ORDER BY occurred_at DESC,id LIMIT ?",
         (*params, limit),
     ).fetchall()
-    result = []
-    for rid, kind, title, text, occurred, by, cat, sid in rows:
-        links = db.execute(
-            "SELECT re.type,e.name FROM record_entities re JOIN entities e ON e.id=re.entity_id WHERE re.record_id=? ORDER BY re.type,e.name",
-            (rid,),
-        ).fetchall()
-        result.append(
-            {
-                "id": rid,
-                "kind": kind,
-                "title": title[:300],
-                "text": text[:1200],
-                "occurred_at": occurred,
-                "recorded_by": by,
-                "source": ({"category": cat, "id": sid} if cat else None),
-                "people": [name for typ, name in links if typ == "person"],
-                "projects": [name for typ, name in links if typ == "project"],
-            }
+    return _hydrate_record_rows(db, rows)
+
+
+def _record_rows_by_ids(db, rids):
+    unique_rids = list(dict.fromkeys(rids))
+    if not unique_rids:
+        return {}
+    rows = []
+    for start in range(0, len(unique_rids), _SQL_CHUNK):
+        chunk = unique_rids[start : start + _SQL_CHUNK]
+        marks = ",".join("?" * len(chunk))
+        rows.extend(
+            db.execute(
+                "SELECT id,kind,title,text,occurred_at,created_by,source_category,source_id "
+                f"FROM records WHERE id IN ({marks})",
+                chunk,
+            ).fetchall()
         )
-    return result
+    return {item["id"]: item for item in _hydrate_record_rows(db, rows)}
 
 
 def _list_entities(db, kind, limit):
@@ -411,23 +601,40 @@ def _list_entities(db, kind, limit):
         "SELECT id,name FROM entities WHERE type=? AND merged_into IS NULL ORDER BY name COLLATE NOCASE LIMIT ?",
         (kind, limit),
     ).fetchall()
-    items = []
-    for entity_id, name in rows:
-        aliases = [
-            r[0]
-            for r in db.execute(
-                "SELECT alias FROM aliases WHERE type=? AND entity_id=? AND normalized<>? ORDER BY alias COLLATE NOCASE",
-                (kind, entity_id, _norm(name)),
-            )
-        ]
-        count = db.execute(
-            "SELECT count(DISTINCT category||':'||source_id) FROM source_entities WHERE type=? AND entity_id=?",
-            (kind, entity_id),
-        ).fetchone()[0]
-        items.append(
-            {"id": entity_id, "name": name, "aliases": aliases, "source_count": count}
-        )
-    return items
+    if not rows:
+        return []
+    entity_ids = [entity_id for entity_id, _ in rows]
+    norm_by_id = {entity_id: _norm(name) for entity_id, name in rows}
+    aliases_by_id = {entity_id: [] for entity_id in entity_ids}
+    counts_by_id = {entity_id: 0 for entity_id in entity_ids}
+    for start in range(0, len(entity_ids), _SQL_CHUNK):
+        chunk = entity_ids[start : start + _SQL_CHUNK]
+        marks = ",".join("?" * len(chunk))
+        for entity_id, normalized, alias in db.execute(
+            "SELECT entity_id,normalized,alias FROM aliases "
+            f"WHERE type=? AND entity_id IN ({marks}) "
+            "ORDER BY entity_id,alias COLLATE NOCASE",
+            (kind, *chunk),
+        ):
+            if normalized != norm_by_id[entity_id]:
+                aliases_by_id[entity_id].append(alias)
+        for entity_id, count in db.execute(
+            "SELECT entity_id,count(DISTINCT category||':'||source_id) "
+            "FROM source_entities "
+            f"WHERE type=? AND entity_id IN ({marks}) "
+            "GROUP BY entity_id",
+            (kind, *chunk),
+        ):
+            counts_by_id[entity_id] = count
+    return [
+        {
+            "id": entity_id,
+            "name": name,
+            "aliases": aliases_by_id[entity_id],
+            "source_count": counts_by_id[entity_id],
+        }
+        for entity_id, name in rows
+    ]
 
 
 def _ingest(db, actor, args):
@@ -916,27 +1123,37 @@ def run(path, actor, action, args):
                 ),
                 reverse=True,
             )
+            winners = scored[:limit]
+            stale_entries = [
+                entry
+                for entry in winners
+                if "stale_plan" in entry["evidence"]["signals"]
+                and entry["candidate"]["project_ids"]
+            ]
+            _later_project_mentions_batch(db, stale_entries)
+            record_map = _record_rows_by_ids(
+                db,
+                [
+                    entry["candidate"]["id"]
+                    for entry in winners
+                    if entry["candidate"]["entry_type"] == "record"
+                ],
+            )
+            source_map = _source_rows_by_keys(
+                db,
+                [
+                    (entry["candidate"]["category"], entry["candidate"]["source_id"])
+                    for entry in winners
+                    if entry["candidate"]["entry_type"] == "source"
+                ],
+            )
             items = []
-            for entry in scored[:limit]:
+            for entry in winners:
                 candidate = entry["candidate"]
-                if (
-                    "stale_plan" in entry["evidence"]["signals"]
-                    and candidate["project_ids"]
-                ):
-                    entry["evidence"]["later_project_mentions"] = (
-                        _later_project_mentions(
-                            db, candidate["project_ids"], candidate["occurred_at"]
-                        )
-                    )
                 if candidate["entry_type"] == "record":
-                    item = _record_rows(db, "WHERE id=?", (candidate["id"],), 1)[0]
+                    item = record_map[candidate["id"]]
                 else:
-                    item = _source_rows(
-                        db,
-                        "WHERE category=? AND id=?",
-                        (candidate["category"], candidate["source_id"]),
-                        1,
-                    )[0]
+                    item = source_map[(candidate["category"], candidate["source_id"])]
                 items.append(
                     {
                         **item,
