@@ -83,15 +83,21 @@ export const actions: Actions = {
 				categories: categories.includes(category) ? [category] : undefined,
 				limit: 12,
 				include_inactive: input.get('include_inactive') === 'true',
+				document_max_chars: OVERVIEW_DOCUMENT_MAX_CHARS,
 				...(explain ? { explain: true } : {})
 			})
 		});
+		const recallResults = result.results.map((memory) =>
+			typeof memory.document === 'string' && memory.document.length > OVERVIEW_DOCUMENT_MAX_CHARS
+				? { ...memory, document: memory.document.slice(0, OVERVIEW_DOCUMENT_MAX_CHARS) }
+				: memory
+		);
 		return {
 			operation: 'recall',
 			query,
 			category,
 			explain,
-			recallResults: result.results,
+			recallResults,
 			recallExplanation: explain ? (result.explanation ?? null) : null
 		};
 	},
