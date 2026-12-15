@@ -62,6 +62,23 @@ def _parse_positive_float_env(name: str, default: float) -> float:
     return value
 
 
+def _parse_positive_int_env(name: str, default: Optional[int]) -> Optional[int]:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return default
+    if value <= 0:
+        return default
+    return value
+
+
+DB_POOL_MAX_CONNECTIONS = _parse_positive_int_env("DB_POOL_MAX_CONNECTIONS", 50)
+SEARCH_EXECUTOR_MAX_WORKERS = _parse_positive_int_env("SEARCH_EXECUTOR_MAX_WORKERS", None)
+
+
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
 REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS = _parse_positive_float_env(
     "REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS", 0.25
@@ -422,7 +439,13 @@ search_executor: Optional[ThreadPoolExecutor] = None
 
 
 def _search_executor_workers() -> int:
-    return max(len(ALLOWED_CATEGORIES), max(2, os.cpu_count() or 4))
+    pool_max = max(1, int(DB_POOL_MAX_CONNECTIONS or 50))
+    headroom = max(5, pool_max // 5)
+    category_count = max(1, len(ALLOWED_CATEGORIES))
+    max_workers_cap = max(1, pool_max - headroom)
+    if SEARCH_EXECUTOR_MAX_WORKERS is not None and SEARCH_EXECUTOR_MAX_WORKERS > 0:
+        return min(max(int(SEARCH_EXECUTOR_MAX_WORKERS), category_count), max_workers_cap)
+    return min(max(category_count * 6, 20), max(category_count, pool_max - headroom))
 
 
 def get_search_executor() -> ThreadPoolExecutor:
@@ -441,7 +464,7 @@ def get_search_executor() -> ThreadPoolExecutor:
 async def bootstrap_background_tasks():
     global db_pool
     db_pool = ThreadedConnectionPool(
-        1, 50,
+        1, DB_POOL_MAX_CONNECTIONS,
         dbname=POSTGRES_DB,
         user=POSTGRES_USER,
         password=POSTGRES_PASSWORD,
@@ -1606,11 +1629,21 @@ def search_category_parallel(
     base_limit: Optional[int] = None,
     explain: bool = False,
     diagnostics: Optional[Dict[str, Any]] = None,
+    deadline: Optional[float] = None,
 ) -> list[Dict[str, Any]]:
     started_at = time.time()
+    statement_timeout_ms = SEARCH_TOTAL_BUDGET_MS
+    if deadline is not None:
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            if diagnostics is not None:
+                diagnostics["budget_timed_out"] = True
+            logger.warning("Search category %s skipped after budget expired", category)
+            return []
+        statement_timeout_ms = remaining_ms
     with get_db_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(f"SET LOCAL statement_timeout = {SEARCH_TOTAL_BUDGET_MS}")
+            cur.execute(f"SET LOCAL statement_timeout = {statement_timeout_ms}")
             if ef_search is not None:
                 cur.execute(f"SET LOCAL hnsw.ef_search = {ef_search}")
             results = search_category(
@@ -2171,6 +2204,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         lexical_timed_out = False
         budget_timed_out = False
         executor = get_search_executor()
+        deadline = time.monotonic() + SEARCH_TOTAL_BUDGET_MS / 1000.0
         futures: dict[Any, tuple[str, Dict[str, Any]]] = {}
         for category in categories:
             cat_diag: Dict[str, Any] = {}
@@ -2188,14 +2222,19 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                 project=data.project,
                 explain=False, base_limit=result_limit,
                 diagnostics=cat_diag,
+                deadline=deadline,
             )
             futures[future] = (category, cat_diag)
         try:
             for future in as_completed(futures, timeout=SEARCH_TOTAL_BUDGET_MS / 1000):
                 category, cat_diag = futures[future]
                 try:
-                    combined.extend(future.result())
-                    completed_categories.add(category)
+                    cat_results = future.result()
+                    if cat_diag.get("budget_timed_out"):
+                        budget_timed_out = True
+                    else:
+                        combined.extend(cat_results)
+                        completed_categories.add(category)
                 except HTTPException:
                     raise
                 except Exception as exc:
