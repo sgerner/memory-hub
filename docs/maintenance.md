@@ -40,15 +40,14 @@ per-step results (return code and truncated stdout and stderr).
 
 ## Commands
 
-Run from the repository root so `docker compose` resolves the
-checked-in Compose files. Use Python 3.10 or newer.
+Run from the repository root with Python 3.10 or newer.
 
 | Command | Executes (fixed argv template) |
 |---|---|
 | `snapshot` | `python backup-personal-state.py backup <source> <target> [--mail-journal <dir>]` |
 | `pump` | `python hub-pump.py [--install] [--seed N] --limit N` |
 | `worker-health` | `docker inspect --format {{json .State}} <container>` per worker |
-| `worker-restart` | `docker compose restart <worker>` (exactly one worker) |
+| `worker-restart` | `docker restart <container>` (exactly one worker) |
 
 ### Snapshot
 
@@ -91,45 +90,56 @@ python3 scripts/hub-maintenance.py pump --install --seed 100 --limit 100
 
 ### Worker health
 
-Plan health probes for every allowlisted worker, or one worker
-with `--worker`:
+Plan health probes for all 9 default local workers, or one
+allowlisted worker (including optional profiled workers) with
+`--worker`:
 
 ```sh
 python3 scripts/hub-maintenance.py worker-health
 python3 scripts/hub-maintenance.py worker-health --worker email-worker
+python3 scripts/hub-maintenance.py worker-health --worker embedding-worker-remote
 ```
 
 Each probe runs `docker inspect` and reads `.State`, including
 the Docker health status when the container defines one. A
 worker is healthy when its status is `running` and its health
-status is absent or `healthy`. Probes cannot reach Docker
+status is absent or `healthy`. Probes that cannot reach Docker
 (`docker` missing, container absent) are reported per worker
-instead of crashing the run. The exit code is 1 if any worker
-is unhealthy. Health checks are read-only, but they use the
-same plan-and-confirm flow as the mutating commands so a dry
-run never touches Docker and a live run is always deliberate.
+instead of crashing the run. The exit code is 1 if any inspected
+worker is unhealthy. Optional profiled workers such as
+`embedding-worker-remote` are excluded from default
+`worker-health` so a healthy default local stack exits 0; pass
+`--worker embedding-worker-remote` explicitly to inspect it.
+Health checks are read-only, but they use the same
+plan-and-confirm flow as the mutating commands so a dry run
+never touches Docker and a live run is always deliberate.
 
 ### Worker restart
 
-Plan a targeted restart of exactly one worker:
+Plan a targeted restart of exactly one worker container:
 
 ```sh
 python3 scripts/hub-maintenance.py worker-restart --worker email-worker
 ```
 
-This runs `docker compose restart <worker>` for that single
-service only; it never restarts the whole stack. After a
-restart, confirm recovery with a planned `worker-health` run
-for the same worker. There is deliberately no option to
-restart core services (`memory-db`, `agentmemory`, `ollama`)
-or the standalone `personal-hub` project through this tool.
+This runs `docker restart <container>` directly against that
+single container, independent of Compose profile flags; it never
+restarts the whole stack, and exits 1 if the container does not
+exist. After a restart, confirm recovery with a planned
+`worker-health` run for the same worker. There is deliberately no
+option to restart core services (`memory-db`, `agentmemory`,
+`ollama`) or the standalone `personal-hub` project through this
+tool.
 
-Allowlisted workers (service and container names match in
-`compose.yml`): `docs-worker`, `email-worker`,
-`embedding-worker`, `embedding-worker-remote`,
+Default local workers (checked by default `worker-health`;
+service and container names match in `compose.yml`):
+`docs-worker`, `email-worker`, `embedding-worker`,
 `enricher-worker`, `enricher-worker-email-remote`,
 `enricher-worker-opencode`, `github-worker`, `obsidian-worker`,
 `reflection-worker`.
+
+Optional profiled workers (allowlisted for explicit `--worker`
+health checks and restarts only): `embedding-worker-remote`.
 
 ## Confirming a plan
 

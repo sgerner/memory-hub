@@ -34,11 +34,15 @@ ACTION_ALIASES = {"health": "worker-health"}
 # these in compose.yml (verified against the checked-in file). Core
 # services such as memory-db and agentmemory are deliberately not
 # restart targets of this tool.
-WORKERS = (
+#
+# DEFAULT_WORKERS are the 9 standard local-stack workers checked by
+# default `worker-health`. OPTIONAL_WORKERS (behind optional Compose
+# profiles) remain allowlisted for explicit `--worker` checks and
+# restarts, but are omitted from default `worker-health`.
+DEFAULT_WORKERS = (
     "docs-worker",
     "email-worker",
     "embedding-worker",
-    "embedding-worker-remote",
     "enricher-worker",
     "enricher-worker-email-remote",
     "enricher-worker-opencode",
@@ -46,6 +50,8 @@ WORKERS = (
     "obsidian-worker",
     "reflection-worker",
 )
+OPTIONAL_WORKERS = ("embedding-worker-remote",)
+WORKERS = tuple(sorted(DEFAULT_WORKERS + OPTIONAL_WORKERS))
 WORKER_SET = frozenset(WORKERS)
 WORKER_CONTAINERS = {name: name for name in WORKERS}
 
@@ -192,7 +198,7 @@ def _pump_plan(limit, seed, install):
 
 def _health_plan(worker):
     validate_worker(worker)
-    targets = [worker] if worker is not None else list(WORKERS)
+    targets = [worker] if worker is not None else list(DEFAULT_WORKERS)
     steps = []
     for name in targets:
         container = WORKER_CONTAINERS[name]
@@ -213,11 +219,12 @@ def _health_plan(worker):
 
 def _restart_plan(worker):
     validate_worker(worker, required=True)
+    container = WORKER_CONTAINERS[worker]
     params = {"worker": worker}
     steps = [
         {
-            "label": f"restart {worker}",
-            "argv": ["docker", "compose", "restart", worker],
+            "label": f"restart {container}",
+            "argv": ["docker", "restart", container],
         }
     ]
     return params, steps
@@ -353,14 +360,18 @@ def build_parser():
         "worker-health",
         aliases=["health"],
         parents=[common],
-        help="plan docker inspect health probes for one or all workers",
+        help="plan docker inspect health probes for one or all default local workers",
     )
-    health.add_argument("--worker", choices=WORKERS, help="single worker (default: all)")
+    health.add_argument(
+        "--worker",
+        choices=WORKERS,
+        help="single worker (default: all default local workers; pass optional workers explicitly)",
+    )
 
     restart = commands.add_parser(
         "worker-restart",
         parents=[common],
-        help="plan a targeted docker compose restart of one worker",
+        help="plan a targeted docker restart of one worker container",
     )
     restart.add_argument("--worker", required=True, choices=WORKERS)
     return parser
