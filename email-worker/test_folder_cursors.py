@@ -422,6 +422,250 @@ class EmailWorkerTests(unittest.TestCase):
 
         self.assertEqual(state_replaces["count"], 0)
 
+    def test_corrupt_state_quarantines_paginates_memories_and_rebuilds_newest_uidvalidity(self):
+        class _FakeResponse:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        # Build 255 active memories in DESC order so limit=250 spans two pages via before_id.
+        backend_rows = []
+        for mem_id in range(255, 0, -1):
+            if mem_id == 255:
+                metadata = {"account": "test", "folder": "INBOX", "uid": "10", "uidvalidity": "2"}
+            elif mem_id == 200:
+                metadata = {"account": "test", "folder": "INBOX", "uid": "15", "uidvalidity": "2"}
+            elif mem_id == 100:
+                # Older UIDVALIDITY epoch with higher UID must be ignored.
+                metadata = {"account": "test", "folder": "INBOX", "uid": "999", "uidvalidity": "1"}
+            elif mem_id == 3:
+                metadata = {"account": "other", "folder": "Archive", "uid": "42", "uidvalidity": "7"}
+            else:
+                metadata = {"account": "other", "folder": "INBOX", "uid": str(mem_id), "uidvalidity": "5"}
+            backend_rows.append({"id": mem_id, "document": "x", "metadata": metadata})
+
+        get_calls = []
+
+        def fake_get(url, params=None, headers=None, timeout=35):
+            self.assertTrue(url.endswith("/memories/emails"))
+            get_calls.append(dict(params or {}))
+            limit = int(params["limit"])
+            self.assertEqual(params.get("document_max_chars"), 1)
+            self.assertEqual(params.get("include_inactive"), "false")
+            before_id = params.get("before_id")
+            rows = [r for r in backend_rows if before_id is None or r["id"] < int(before_id)]
+            return _FakeResponse(200, {"success": True, "memories": rows[:limit]})
+
+        fake_client = FakeIMAPClient(
+            [("INBOX", [b"\\Inbox"])],
+            folder_uids={"INBOX": [15, 16]},
+            headers_by_folder={"INBOX": {16: make_header("<msg-16@example.test>", "Msg 16")}},
+        )
+        fake_client.select_folder = lambda name, readonly=True: (
+            setattr(fake_client, "current_folder", name) or {b"UIDVALIDITY": 2}
+        )
+        pushed = []
+        statuses = []
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            state_path.write_text("{corrupt json", encoding="utf-8")
+
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "save_status", side_effect=statuses.append), \
+                 patch.object(worker.session, "get", side_effect=fake_get), \
+                 patch.object(worker, "push_to_memory", side_effect=lambda data: pushed.append(data) or True):
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000},
+                ))
+
+            corrupt_backups = list(state_path.parent.glob("state.json.*.corrupt"))
+            self.assertEqual(len(corrupt_backups), 1)
+            self.assertEqual(corrupt_backups[0].read_text(encoding="utf-8"), "{corrupt json")
+            self.assertFalse(Path(f"{state_path}.reconcile").exists())
+
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(len(get_calls), 2)
+        self.assertNotIn("before_id", get_calls[0])
+        self.assertEqual(get_calls[1]["before_id"], 6)
+        self.assertEqual([item["uid"] for item in pushed], [16])
+        self.assertEqual(saved_state["test"]["INBOX"], {"uid": 16, "uidvalidity": "2"})
+        self.assertEqual(saved_state["other"]["Archive"], {"uid": 42, "uidvalidity": "7"})
+        self.assertEqual(saved_state["other"]["INBOX"], {"uid": 254, "uidvalidity": "5"})
+        self.assertEqual(statuses[-1]["status"], "idle")
+
+    def test_non_object_json_root_quarantines_and_rebuilds_without_crashing(self):
+        class _FakeResponse:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        for raw_root in ("[]", '"not-an-object"', "123", "null"):
+            with self.subTest(raw_root=raw_root):
+                fake_client = FakeIMAPClient(
+                    [("INBOX", [b"\\Inbox"])],
+                    folder_uids={"INBOX": [20]},
+                )
+                statuses = []
+
+                def fake_get(url, params=None, headers=None, timeout=35):
+                    return _FakeResponse(
+                        200,
+                        {
+                            "success": True,
+                            "memories": [
+                                {
+                                    "id": 10,
+                                    "document": "x",
+                                    "metadata": {
+                                        "account": "test",
+                                        "folder": "INBOX",
+                                        "uid": "20",
+                                        "uidvalidity": "1",
+                                    },
+                                }
+                            ],
+                        },
+                    )
+
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    state_path = Path(temp_dir) / "state.json"
+                    state_path.write_text(raw_root, encoding="utf-8")
+
+                    with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                         patch.object(worker, "STATE_PATH", str(state_path)), \
+                         patch.object(worker, "save_status", side_effect=statuses.append), \
+                         patch.object(worker.session, "get", side_effect=fake_get):
+                        self.assertTrue(worker.process_account(
+                            {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                            {"batch_size": 200, "attachment_text_limit": 50000},
+                        ))
+
+                    corrupt_backups = list(state_path.parent.glob("state.json.*.corrupt"))
+                    self.assertEqual(len(corrupt_backups), 1)
+                    self.assertEqual(corrupt_backups[0].read_text(encoding="utf-8"), raw_root)
+                    self.assertFalse(Path(f"{state_path}.reconcile").exists())
+                    saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+
+                self.assertEqual(saved_state, {"test": {"INBOX": {"uid": 20, "uidvalidity": "1"}}})
+                self.assertEqual(fake_client.full_fetches, [])
+                self.assertEqual(statuses[-1]["status"], "idle")
+
+    def test_failed_rebuild_defers_and_retries_via_reconcile_marker(self):
+        class _FakeResponse:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        attempts = {"count": 0}
+
+        def fake_get(url, params=None, headers=None, timeout=35):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                return _FakeResponse(503, {"detail": "backend unavailable"})
+            return _FakeResponse(
+                200,
+                {
+                    "success": True,
+                    "memories": [
+                        {
+                            "id": 50,
+                            "document": "x",
+                            "metadata": {
+                                "account": "test",
+                                "folder": "INBOX",
+                                "uid": "30",
+                                "uidvalidity": "1",
+                            },
+                        }
+                    ],
+                },
+            )
+
+        fake_client = FakeIMAPClient(
+            [("INBOX", [b"\\Inbox"])],
+            folder_uids={"INBOX": [30]},
+        )
+        statuses = []
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            state_path.write_text("{broken", encoding="utf-8")
+            marker_path = Path(f"{state_path}.reconcile")
+
+            with patch.object(worker, "IMAPClient", return_value=fake_client) as mock_imap, \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "save_status", side_effect=statuses.append), \
+                 patch.object(worker.session, "get", side_effect=fake_get):
+                # Cycle 1: corrupt state quarantined, backend fails -> defer without touching IMAP or writing {}
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000},
+                ))
+                self.assertFalse(mock_imap.called)
+                self.assertFalse(state_path.exists())
+                self.assertTrue(marker_path.exists())
+                self.assertEqual(len(list(state_path.parent.glob("state.json.*.corrupt"))), 1)
+                self.assertEqual(statuses[-1]["status"], "deferred")
+                self.assertIn("503", statuses[-1]["last_error"])
+
+                # Cycle 2: marker triggers rebuild from /memories/emails, clears marker, and runs IMAP
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000},
+                ))
+                self.assertTrue(mock_imap.called)
+                self.assertTrue(state_path.exists())
+                self.assertFalse(marker_path.exists())
+                saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(saved_state, {"test": {"INBOX": {"uid": 30, "uidvalidity": "1"}}})
+        self.assertEqual(fake_client.full_fetches, [])
+        self.assertEqual(statuses[-1]["status"], "idle")
+
+    def test_transient_oserror_on_state_read_defers_without_touching_state_file(self):
+        statuses = []
+        original_state = json.dumps({"other": {"INBOX": {"uid": 99, "uidvalidity": "1"}}})
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            state_path.write_text(original_state, encoding="utf-8")
+            real_open = open
+
+            def flaky_open(file, *args, **kwargs):
+                if os.path.abspath(str(file)) == os.path.abspath(str(state_path)):
+                    raise PermissionError("temporary EACCES reading state.json")
+                return real_open(file, *args, **kwargs)
+
+            with patch.object(worker, "IMAPClient") as mock_imap, \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "save_status", side_effect=statuses.append), \
+                 patch("builtins.open", side_effect=flaky_open):
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000},
+                ))
+
+            self.assertFalse(mock_imap.called)
+            self.assertEqual(state_path.read_text(encoding="utf-8"), original_state)
+            self.assertEqual(list(state_path.parent.glob("state.json.*.corrupt")), [])
+            self.assertFalse(Path(f"{state_path}.reconcile").exists())
+
+        self.assertEqual(statuses[-1]["status"], "deferred")
+        self.assertIn("temporary EACCES", statuses[-1]["last_error"])
+
 
 if __name__ == "__main__":
     unittest.main()
