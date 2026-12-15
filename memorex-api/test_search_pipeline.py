@@ -571,6 +571,84 @@ class SearchPipelineTests(unittest.TestCase):
             ("WHERE t.score ILIKE %s ESCAPE '\\'", ["%10%"]),
         )
 
+    def test_build_metadata_where_custom_key_numeric_in_preserves_scalar_types(self):
+        existing = {"id", "document", "embedding", "rating", "project_id", "flag"}
+        regex = main.NUMERIC_METADATA_REGEX
+
+        # FilterCriteria preserves native scalar types for `in` lists and strips strings
+        numeric_filter = main.FilterCriteria(key="rating", op="in", value=[10, 20.0])
+        self.assertEqual(numeric_filter.value, [10, 20.0])
+        self.assertEqual([type(v) for v in numeric_filter.value], [int, float])
+
+        mixed_filter = main.FilterCriteria(key="rating", op="in", value=[10, " 20 ", True, False])
+        self.assertEqual(mixed_filter.value, [10, "20", True, False])
+        self.assertEqual([type(v) for v in mixed_filter.value], [int, str, bool, bool])
+
+        # Empty lists, null elements, and whitespace-only strings still raise ValueError
+        for invalid in ([], [None], [1, None], [" "], ["", "  "], " , "):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    main.FilterCriteria(key="rating", op="in", value=invalid)
+
+        # Custom metadata key with numeric `in` list compiles to numeric ANY(%s::numeric[])
+        where_sql, where_vals = main.build_metadata_where(None, [numeric_filter], existing)
+        self.assertEqual(
+            where_sql,
+            f"WHERE (CASE WHEN btrim(t.rating) ~ '{regex}' "
+            "THEN btrim(t.rating)::numeric = ANY(%s::numeric[]) ELSE FALSE END)",
+        )
+        self.assertEqual(where_vals, [["10", "20.0"]])
+
+        # Raw tuple and set numeric sequences also compile to numeric ANY(%s::numeric[])
+        tuple_sql, tuple_vals = main.build_metadata_where(
+            None,
+            [SimpleNamespace(key="rating", op="in", value=(10, 20.0))],
+            existing,
+        )
+        self.assertEqual(tuple_sql, where_sql)
+        self.assertEqual(tuple_vals, [["10", "20.0"]])
+
+        set_sql, set_vals = main.build_metadata_where(
+            None,
+            [SimpleNamespace(key="rating", op="in", value={10, 20})],
+            existing,
+        )
+        self.assertEqual(set_sql, where_sql)
+        self.assertEqual(len(set_vals), 1)
+        self.assertEqual(sorted(set_vals[0]), ["10", "20"])
+
+        # String IDs and CSV strings on custom keys stay text ANY(%s)
+        for text_in, expected in (
+            (["007", "20"], ["007", "20"]),
+            ("10, 20.0", ["10", "20.0"]),
+        ):
+            with self.subTest(text_in=text_in):
+                sql, vals = main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="project_id", op="in", value=text_in)],
+                    existing,
+                )
+                self.assertEqual(sql, "WHERE t.project_id = ANY(%s)")
+                self.assertEqual(vals, [expected])
+
+        # Mixed lists, booleans, and non-finite floats on custom keys fall back to text ANY(%s)
+        for fallback_vals in (
+            [10, "20"],
+            [True, 1],
+            [False, 0],
+            [1, float("nan")],
+            [1, float("inf")],
+            [1, float("-inf")],
+        ):
+            with self.subTest(fallback_vals=fallback_vals):
+                sql, vals = main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="rating", op="in", value=fallback_vals)],
+                    existing,
+                )
+                self.assertEqual(sql, "WHERE t.rating = ANY(%s)")
+                self.assertEqual(vals, [main.normalize_in_values(fallback_vals)])
+
     def test_build_metadata_where_contains_escapes_like_wildcards(self):
         existing = {"id", "document", "embedding", "tag", "score"}
         cases = [

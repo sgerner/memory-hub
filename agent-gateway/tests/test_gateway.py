@@ -1383,6 +1383,85 @@ def test_recall_rejects_invalid_filters_and_disallowed_keys(monkeypatch):
             {"key": "tag", "op": "in", "value": ["prod", "staging"]},
         ]
 
+
+def test_recall_preserves_scalar_types_in_filters(monkeypatch):
+    import math
+
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    # Direct FilterCriteria validation preserves native scalar types including non-finite floats
+    numeric_fc = module.FilterCriteria(key="rating", op="in", value=[10, 20.0])
+    assert numeric_fc.value == [10, 20.0]
+    assert [type(v) for v in numeric_fc.value] == [int, float]
+
+    nan_fc = module.FilterCriteria(key="rating", op="in", value=[1, float("nan")])
+    assert type(nan_fc.value[0]) is int and nan_fc.value[0] == 1
+    assert type(nan_fc.value[1]) is float and math.isnan(nan_fc.value[1])
+
+    for invalid in ([], [1, None], [" "], " , "):
+        with pytest.raises(ValueError):
+            module.FilterCriteria(key="rating", op="in", value=invalid)
+
+    with TestClient(module.app) as client:
+        # Invalid `in` lists still return 422
+        for invalid in ([], [1, None], [" "]):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "x", "filters": [{"key": "rating", "op": "in", "value": invalid}]},
+            )
+            assert resp.status_code == 422
+
+        # Single-category /v1/recall -> /search preserves native numbers, strings, booleans, mixed lists, and CSV
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "x",
+                "categories": ["agent"],
+                "filters": [
+                    {"key": "rating", "op": "in", "value": [10, 20.0]},
+                    {"key": "project_id", "op": "in", "value": [" 007 ", "20"]},
+                    {"key": "mixed", "op": "in", "value": [10, "20"]},
+                    {"key": "flag", "op": "in", "value": [True, 1]},
+                    {"key": "tag", "op": "in", "value": "prod, staging"},
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search"
+        forwarded = payload["filters"]
+        assert forwarded == [
+            {"key": "rating", "op": "in", "value": [10, 20.0]},
+            {"key": "project_id", "op": "in", "value": ["007", "20"]},
+            {"key": "mixed", "op": "in", "value": [10, "20"]},
+            {"key": "flag", "op": "in", "value": [True, 1]},
+            {"key": "tag", "op": "in", "value": ["prod", "staging"]},
+        ]
+        assert [type(v) for v in forwarded[0]["value"]] == [int, float]
+        assert [type(v) for v in forwarded[1]["value"]] == [str, str]
+        assert [type(v) for v in forwarded[2]["value"]] == [int, str]
+        assert [type(v) for v in forwarded[3]["value"]] == [bool, int]
+        assert [type(v) for v in forwarded[4]["value"]] == [str, str]
+
+        # Multi-category /v1/recall -> /search-multi also preserves scalar types
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "x",
+                "categories": ["agent", "code"],
+                "filters": [{"key": "rating", "op": "in", "value": [10, 20.0]}],
+            },
+        )
+        assert resp.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search-multi"
+        assert payload["filters"] == [{"key": "rating", "op": "in", "value": [10, 20.0]}]
+        assert [type(v) for v in payload["filters"][0]["value"]] == [int, float]
+
 def test_recall_preserves_backend_4xx_instead_of_swallowing(monkeypatch):
     import httpx
     from fastapi import HTTPException
