@@ -29,7 +29,16 @@ REFLECTION_BATCH_SIZE = 20
 MAX_SYNTHESIS_BATCHES_PER_PASS = 5
 
 
-def get_memories(category, limit=MEMORY_PAGE_SIZE, max_pages=MAX_MEMORY_PAGES):
+def get_memories(
+    category,
+    limit=MEMORY_PAGE_SIZE,
+    max_pages=MAX_MEMORY_PAGES,
+    reflected=None,
+    source=None,
+    exclude_source=None,
+    exclude_retention=None,
+    document_max_chars=1000,
+):
     headers = {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"}
     page_size = max(1, min(int(limit), MEMORY_PAGE_SIZE))
     page_cap = max(0, int(max_pages))
@@ -37,7 +46,17 @@ def get_memories(category, limit=MEMORY_PAGE_SIZE, max_pages=MAX_MEMORY_PAGES):
     before_id = None
 
     for _ in range(page_cap):
-        params = {"limit": page_size, "include_inactive": "false", "document_max_chars": 1000}
+        params = {"limit": page_size, "include_inactive": "false"}
+        if document_max_chars is not None:
+            params["document_max_chars"] = document_max_chars
+        if reflected is not None:
+            params["reflected"] = reflected
+        if source is not None:
+            params["source"] = source
+        if exclude_source is not None:
+            params["exclude_source"] = exclude_source
+        if exclude_retention is not None:
+            params["exclude_retention"] = exclude_retention
         if before_id is not None:
             params["before_id"] = before_id
         resp = requests.get(
@@ -213,13 +232,35 @@ def reflection_groups(memories, synthesized_ids=None):
 
 
 async def reflection_pass():
-    memories = get_memories("agent")
-    synthesized_ids = synthesized_memory_ids(memories)
-    for memory in unreflected_synthesized_memories(memories, synthesized_ids):
+    candidates = get_memories(
+        "agent",
+        reflected="false",
+        exclude_source="reflection_worker",
+        exclude_retention="ephemeral",
+        document_max_chars=1000,
+    )
+    if not candidates:
+        return
+
+    has_synthesis_rows = any(
+        (memory.get("metadata") or {}).get("source") == "reflection_worker"
+        for memory in candidates
+    )
+    if has_synthesis_rows:
+        synthesis_rows = candidates
+    else:
+        synthesis_rows = get_memories(
+            "agent",
+            source="reflection_worker",
+            document_max_chars=1,
+        )
+
+    synthesized_ids = synthesized_memory_ids(synthesis_rows)
+    for memory in unreflected_synthesized_memories(candidates, synthesized_ids):
         mark_memory_reflected(memory["id"])
 
     remaining = MAX_SYNTHESIS_BATCHES_PER_PASS
-    for project, group in reflection_groups(memories, synthesized_ids=synthesized_ids).items():
+    for project, group in reflection_groups(candidates, synthesized_ids=synthesized_ids).items():
         for start in range(0, len(group), REFLECTION_BATCH_SIZE):
             batch = group[start : start + REFLECTION_BATCH_SIZE]
             if len(batch) < MIN_REFLECTION_GROUP_SIZE:
