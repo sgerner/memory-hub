@@ -256,6 +256,208 @@ class GetMemoriesEndpointTests(unittest.TestCase):
                     self.assertEqual(ctx.exception.status_code, 422)
         db.assert_not_called()
 
+    def test_reflection_filters_sql_generation_and_before_id_pagination(self):
+        conn, cursor = self._mock_db(
+            rows=[{"id": 42, "document": "candidate", "metadata": {"project": "alpha"}}]
+        )
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api,
+            "existing_columns",
+            return_value={"id", "document", "reflected", "source", "retention", "lifecycle_status"},
+        ):
+            db.return_value.__enter__.return_value = conn
+            result = api.get_memories_endpoint(
+                category="agent",
+                limit=250,
+                include_inactive=False,
+                before_id=100,
+                document_max_chars=1000,
+                reflected="FALSE",
+                exclude_source="reflection_worker",
+                exclude_retention="ephemeral",
+                token="test",
+            )
+
+        self.assertTrue(result["success"])
+        self.assertEqual([item["id"] for item in result["memories"]], [42])
+        select_calls = [
+            call for call in cursor.execute.call_args_list if "FROM memory_agent" in call.args[0]
+        ]
+        self.assertEqual(len(select_calls), 1)
+        sql, params = select_calls[0].args
+        self.assertIn("LEFT(t.document::text, %s) AS document", sql)
+        self.assertIn("(t.reflected IS NULL OR LOWER(t.reflected) NOT IN ('true', '1'))", sql)
+        self.assertIn("(t.source IS NULL OR t.source != %s)", sql)
+        self.assertIn("(t.retention IS NULL OR t.retention != %s)", sql)
+        self.assertIn("t.id < %s", sql)
+        self.assertIn("ORDER BY t.id DESC LIMIT %s", sql)
+        self.assertNotIn("OFFSET", sql.upper())
+        self.assertEqual(params, [1000, "reflection_worker", "ephemeral", 100, 250])
+
+    def test_reflected_true_and_source_filter_sql_generation(self):
+        conn, cursor = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api,
+            "existing_columns",
+            return_value={"id", "document", "reflected", "source"},
+        ):
+            db.return_value.__enter__.return_value = conn
+            result = api.get_memories_endpoint(
+                category="agent",
+                limit=50,
+                offset=0,
+                document_max_chars=1,
+                reflected=" True ",
+                source="reflection_worker",
+                token="test",
+            )
+
+        self.assertTrue(result["success"])
+        select_calls = [
+            call for call in cursor.execute.call_args_list if "FROM memory_agent" in call.args[0]
+        ]
+        self.assertEqual(len(select_calls), 1)
+        sql, params = select_calls[0].args
+        self.assertIn("LOWER(COALESCE(t.reflected, '')) IN ('true', '1')", sql)
+        self.assertIn("t.source = %s", sql)
+        self.assertEqual(params, [1, "reflection_worker", 50, 0])
+
+    def test_reflection_filters_handle_missing_columns(self):
+        # reflected=false, exclude_source, exclude_retention skip predicates when columns are missing
+        conn, cursor = self._mock_db(rows=[{"id": 7, "document": "note", "metadata": {}}])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document"}
+        ):
+            db.return_value.__enter__.return_value = conn
+            result = api.get_memories_endpoint(
+                category="agent",
+                limit=50,
+                reflected="false",
+                exclude_source="reflection_worker",
+                exclude_retention="ephemeral",
+                token="test",
+            )
+
+        self.assertTrue(result["success"])
+        self.assertEqual([item["id"] for item in result["memories"]], [7])
+        select_calls = [
+            call for call in cursor.execute.call_args_list if "FROM memory_agent" in call.args[0]
+        ]
+        self.assertEqual(len(select_calls), 1)
+        sql, params = select_calls[0].args
+        self.assertNotIn("WHERE", sql)
+        self.assertEqual(params, [50, 0])
+
+        # reflected=true returns empty without running SELECT when reflected column is missing
+        conn2, cursor2 = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document"}
+        ):
+            db.return_value.__enter__.return_value = conn2
+            result2 = api.get_memories_endpoint(
+                category="agent",
+                limit=50,
+                reflected="true",
+                token="test",
+            )
+        self.assertEqual(result2, {"success": True, "memories": []})
+        self.assertFalse(
+            any("FROM memory_agent" in call.args[0] for call in cursor2.execute.call_args_list)
+        )
+
+        # source=... returns empty without running SELECT when source column is missing
+        conn3, cursor3 = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document"}
+        ):
+            db.return_value.__enter__.return_value = conn3
+            result3 = api.get_memories_endpoint(
+                category="agent",
+                limit=50,
+                source="reflection_worker",
+                token="test",
+            )
+        self.assertEqual(result3, {"success": True, "memories": []})
+        self.assertFalse(
+            any("FROM memory_agent" in call.args[0] for call in cursor3.execute.call_args_list)
+        )
+
+    def test_reflected_rejects_invalid_values_with_422(self):
+        with patch.object(api, "get_db_connection") as db:
+            for invalid in ("yes", "1", "0", "", "  ", "invalid", True):
+                with self.subTest(reflected=invalid):
+                    with self.assertRaises(api.HTTPException) as ctx:
+                        api.get_memories_endpoint(
+                            category="agent",
+                            limit=50,
+                            reflected=invalid,
+                            token="test",
+                        )
+                    self.assertEqual(ctx.exception.status_code, 422)
+        db.assert_not_called()
+
+    def test_ensure_vector_indexes_creates_agent_reflection_indexes(self):
+        def run_bootstrap(agent_cols):
+            executed_sql = []
+
+            class BootstrapCursor:
+                def __init__(self):
+                    self._one = None
+                    self._all = []
+
+                def execute(self, query, params=None):
+                    executed_sql.append((query, params))
+                    normalized = " ".join(query.split())
+                    if "SELECT to_regclass(%s)" in normalized and params == ("public.memory_agent",):
+                        self._one = {"to_regclass": "memory_agent"}
+                    elif "SELECT to_regclass(%s)" in normalized:
+                        self._one = {"to_regclass": None}
+                    elif "FROM information_schema.columns" in normalized:
+                        self._all = [{"column_name": col} for col in sorted(agent_cols)]
+                    elif "FROM pg_index i" in normalized:
+                        self._one = None
+
+                def fetchone(self):
+                    return self._one
+
+                def fetchall(self):
+                    return list(self._all)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+            api.schema_cache.clear()
+            conn = MagicMock()
+            conn.cursor.return_value = BootstrapCursor()
+            with patch.object(api, "get_db_connection") as db:
+                db.return_value.__enter__.return_value = conn
+                api.ensure_vector_indexes()
+            api.schema_cache.clear()
+            return executed_sql
+
+        with_cols = run_bootstrap({"id", "document", "reflected", "source"})
+        unreflected_creates = [
+            sql
+            for sql, _ in with_cols
+            if "CREATE INDEX CONCURRENTLY memory_agent_unreflected_id_idx ON memory_agent (id DESC) "
+            "WHERE (reflected IS NULL OR LOWER(reflected) NOT IN ('true', '1'))" in sql
+        ]
+        source_creates = [
+            sql
+            for sql, _ in with_cols
+            if "CREATE INDEX CONCURRENTLY memory_agent_source_id_idx ON memory_agent (source, id DESC)" in sql
+        ]
+        self.assertEqual(len(unreflected_creates), 1)
+        self.assertEqual(len(source_creates), 1)
+
+        without_cols = run_bootstrap({"id", "document"})
+        self.assertFalse(
+            any("memory_agent_unreflected_id_idx" in sql or "memory_agent_source_id_idx" in sql for sql, _ in without_cols)
+        )
+
 
 class EmailStrategySqlParityTests(unittest.TestCase):
     MAX_CHARS = 100

@@ -275,6 +275,21 @@ def ensure_vector_indexes():
                                 f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (lifecycle_status, id DESC)",
                             )
                         )
+                    if category == "agent" and "reflected" in existing_cols:
+                        operational_indexes.append(
+                            (
+                                f"{table_name}_unreflected_id_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (id DESC) "
+                                "WHERE (reflected IS NULL OR LOWER(reflected) NOT IN ('true', '1'))",
+                            )
+                        )
+                    if category == "agent" and "source" in existing_cols:
+                        operational_indexes.append(
+                            (
+                                f"{table_name}_source_id_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (source, id DESC)",
+                            )
+                        )
 
                     for index_name, create_sql in operational_indexes:
                         cur.execute("SELECT to_regclass(%s)", (f"public.{index_name}",))
@@ -2308,6 +2323,10 @@ def get_memories_endpoint(
     email_max_chars: int = 1500,
     email_require_no_attachments: bool = True,
     document_max_chars: Optional[int] = None,
+    reflected: Optional[str] = None,
+    source: Optional[str] = None,
+    exclude_source: Optional[str] = None,
+    exclude_retention: Optional[str] = None,
     token: str = Depends(verify_token),
 ):
     try:
@@ -2320,6 +2339,19 @@ def get_memories_endpoint(
                 raise HTTPException(
                     status_code=422,
                     detail="document_max_chars must be between 1 and 500000",
+                )
+        normalized_reflected: Optional[str] = None
+        if reflected is not None:
+            if not isinstance(reflected, str):
+                raise HTTPException(
+                    status_code=422,
+                    detail="reflected must be 'true' or 'false'",
+                )
+            normalized_reflected = reflected.strip().lower()
+            if normalized_reflected not in {"true", "false"}:
+                raise HTTPException(
+                    status_code=422,
+                    detail="reflected must be 'true' or 'false'",
                 )
         limit = max(1, min(int(limit), 250))
         offset = max(0, int(offset))
@@ -2343,6 +2375,24 @@ def get_memories_endpoint(
                 if needs_enrichment is not None and "needs_enrichment" in existing_cols:
                     where_clauses.append("LOWER(t.needs_enrichment) = LOWER(%s)")
                     where_vals.append(needs_enrichment)
+                if normalized_reflected == "false":
+                    if "reflected" in existing_cols:
+                        where_clauses.append("(t.reflected IS NULL OR LOWER(t.reflected) NOT IN ('true', '1'))")
+                elif normalized_reflected == "true":
+                    if "reflected" not in existing_cols:
+                        return {"success": True, "memories": []}
+                    where_clauses.append("LOWER(COALESCE(t.reflected, '')) IN ('true', '1')")
+                if source is not None:
+                    if "source" not in existing_cols:
+                        return {"success": True, "memories": []}
+                    where_clauses.append("t.source = %s")
+                    where_vals.append(source)
+                if exclude_source is not None and "source" in existing_cols:
+                    where_clauses.append("(t.source IS NULL OR t.source != %s)")
+                    where_vals.append(exclude_source)
+                if exclude_retention is not None and "retention" in existing_cols:
+                    where_clauses.append("(t.retention IS NULL OR t.retention != %s)")
+                    where_vals.append(exclude_retention)
                 lifecycle_clause = active_lifecycle_clause(existing_cols, include_inactive, alias="t")
                 if lifecycle_clause:
                     where_clauses.append(lifecycle_clause)
