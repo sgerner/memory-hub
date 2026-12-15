@@ -11,23 +11,41 @@ CREATE TABLE IF NOT EXISTS hub_pending (
 CREATE UNIQUE INDEX IF NOT EXISTS hub_revision ON hub_pending(revision);
 CREATE INDEX IF NOT EXISTS hub_due ON hub_pending(due,revision);
 CREATE OR REPLACE FUNCTION hub_notify() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    old_row jsonb;
+    new_row jsonb;
+    col text;
+    changed boolean := false;
 BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        old_row := to_jsonb(OLD);
+        new_row := to_jsonb(NEW);
+        FOREACH col IN ARRAY ARRAY[
+            'document','lifecycle_status','date','title','subject',
+            'project','sender','enrichment_project','enrichment_people'
+        ] LOOP
+            IF (old_row -> col) IS DISTINCT FROM (new_row -> col) THEN
+                changed := true;
+                EXIT;
+            END IF;
+        END LOOP;
+        IF NOT changed THEN
+            RETURN NULL;
+        END IF;
+    END IF;
     INSERT INTO hub_pending(category,source_id) VALUES (TG_ARGV[0],COALESCE(NEW.id, OLD.id))
     ON CONFLICT(category,source_id) DO UPDATE SET
       revision=excluded.revision, historical=false, attempts=0, due=now();
     RETURN NULL;
 END $$;
 DO $$
-DECLARE cat text; tbl text; fields text;
+DECLARE cat text; tbl text;
 BEGIN
     FOREACH cat IN ARRAY ARRAY['agent','emails','documents','obsidian','code'] LOOP
         tbl := 'memory_' || cat;
         IF to_regclass(tbl) IS NULL THEN CONTINUE; END IF;
-        SELECT string_agg(quote_ident(attname),',') INTO fields FROM pg_attribute
-        WHERE attrelid=to_regclass(tbl) AND NOT attisdropped AND attname IN
-          ('document','lifecycle_status','title','subject','project','sender','enrichment_project','enrichment_people');
-        EXECUTE format('CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE OR UPDATE OF %s ON %I
-            FOR EACH ROW EXECUTE FUNCTION %I.hub_notify(%L)',fields,tbl,current_schema(),cat);
+        EXECUTE format('CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE OR UPDATE ON %I
+            FOR EACH ROW EXECUTE FUNCTION %I.hub_notify(%L)',tbl,current_schema(),cat);
     END LOOP;
 END $$;
 COMMIT;

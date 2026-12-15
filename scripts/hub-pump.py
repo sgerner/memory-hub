@@ -66,6 +66,10 @@ def names(value):
     ][:12]
 
 
+def table_exists(name):
+    return sql(f"SELECT 1 WHERE to_regclass('{name}') IS NOT NULL") == ["1"]
+
+
 @cache
 def columns(cat):
     known = {
@@ -81,7 +85,7 @@ def columns(cat):
     }
     found = set(
         sql(
-            f"SELECT attname FROM pg_attribute WHERE attrelid='memory_{cat}'::regclass AND NOT attisdropped"
+            f"SELECT attname FROM pg_attribute WHERE attrelid=to_regclass('memory_{cat}') AND NOT attisdropped"
         )
     )
     return ", ".join(
@@ -128,10 +132,14 @@ def mail_date(value):
 def repair_dates(home):
     """Update only timestamps for existing registry entries without reingestion."""
     state = home / "state"
+    atlas_db = state / "atlas.sqlite"
+    if not atlas_db.is_file() or "NULL AS date" in columns("emails"):
+        print("Corrected email dates", 0)
+        return
     dates = sql(
         "SELECT json_build_array(id,date) FROM memory_emails WHERE date IS NOT NULL"
     )
-    with closing(sqlite3.connect(state / "atlas.sqlite", timeout=15)) as db:
+    with closing(sqlite3.connect(atlas_db, timeout=15)) as db:
         for start in range(0, len(dates), 1000):
             changes = []
             for line in dates[start : start + 1000]:
@@ -302,6 +310,8 @@ def main():
             sql((ROOT / "outbox.sql").read_text())
         if args.seed:
             for cat in CATEGORIES:
+                if not table_exists(f"memory_{cat}"):
+                    continue
                 active = (
                     "WHERE lifecycle_status IS NULL OR lifecycle_status='active'"
                     if "t.lifecycle_status" in columns(cat)

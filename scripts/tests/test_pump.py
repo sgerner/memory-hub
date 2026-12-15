@@ -110,3 +110,88 @@ def test_old_mail_is_not_new_work(tmp_path, monkeypatch):
     assert atlas.run(state / "atlas.sqlite", "operator", "sources", {})["items"][0][
         "occurred_at"
     ].startswith("2006")
+
+
+def test_columns_uses_to_regclass_for_missing_table(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["main"].__globals__
+    queries = []
+
+    def fake_sql(statement):
+        queries.append(statement)
+        return []
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    cols = pump["columns"]("code")
+    assert "to_regclass('memory_code')" in queries[0]
+    assert "::regclass" not in queries[0]
+    assert "NULL AS date" in cols
+    assert "NULL AS lifecycle_status" in cols
+
+
+def test_install_seed_partial_schema(tmp_path, monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["main"].__globals__
+    queries = []
+
+    def fake_sql(statement):
+        queries.append(statement)
+        if "to_regclass('memory_emails') IS NOT NULL" in statement:
+            return ["1"]
+        if "to_regclass('memory_" in statement and "IS NOT NULL" in statement:
+            return []
+        if "pg_attribute" in statement:
+            if "memory_emails" in statement:
+                return ["id", "document", "created_at", "updated_at"]
+            return []
+        return []
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    monkeypatch.setenv("HUB_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "sys.argv", ["hub-pump.py", "--install", "--seed", "100", "--limit", "0"]
+    )
+    pump["main"]()
+
+    assert any("CREATE OR REPLACE FUNCTION hub_notify()" in q for q in queries)
+    inserts = [q for q in queries if q.lstrip().startswith("INSERT INTO hub_pending")]
+    assert len(inserts) == 1
+    assert "FROM memory_emails" in inserts[0]
+    assert "lifecycle_status" not in inserts[0]
+
+
+def test_repair_dates_guards_missing_schema_and_atlas(tmp_path, monkeypatch, capsys):
+    # Missing atlas.sqlite returns cleanly without querying Postgres or creating the file.
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["repair_dates"].__globals__
+    queries = []
+    monkeypatch.setitem(env, "sql", lambda q: queries.append(q) or [])
+    pump["repair_dates"](tmp_path)
+    assert capsys.readouterr().out.strip() == "Corrected email dates 0"
+    assert not (tmp_path / "state" / "atlas.sqlite").exists()
+    assert not queries
+
+    # Existing atlas.sqlite but missing memory_emails table (or missing date column).
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "atlas.sqlite").write_bytes(b"")
+
+    for found_cols in ([], ["id", "document", "created_at", "updated_at"]):
+        pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+        env = pump["repair_dates"].__globals__
+        queries = []
+
+        def fake_sql(q, cols=found_cols):
+            queries.append(q)
+            if "pg_attribute" in q:
+                return cols
+            raise AssertionError(f"Unexpected query: {q}")
+
+        monkeypatch.setitem(env, "sql", fake_sql)
+        monkeypatch.setenv("HUB_HOME", str(tmp_path))
+        monkeypatch.setattr(
+            "sys.argv", ["hub-pump.py", "--repair-dates", "--limit", "0"]
+        )
+        pump["main"]()
+        assert capsys.readouterr().out.strip() == "Corrected email dates 0"
+        assert len(queries) == 1 and "to_regclass('memory_emails')" in queries[0]

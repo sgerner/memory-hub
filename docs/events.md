@@ -5,8 +5,10 @@ On the Compose host, after enabling atlas and radar for operator, run
 when adding source tables. Schedule `python3 scripts/hub-pump.py --limit 100`
 each minute under the same account. Installation requires PostgreSQL 14+,
 the memory-db container and the default private bridge on loopback.
-The seed count is per table, newest first. Seed records populate history
-without generating follow-ups. An ordinary edit supersedes a pending seed.
+The seed count is per table, newest first, skipping source tables that do not
+exist yet. Seed records populate history without generating follow-ups. An
+ordinary edit supersedes a pending seed. Metadata columns added later via
+`ALTER TABLE` are watched automatically without reinstalling triggers.
 
 The trigger commits a reference alongside each change. The queue coalesces
 edits per source. Acknowledgements match the delivered revision, so a
