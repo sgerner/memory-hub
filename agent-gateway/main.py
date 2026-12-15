@@ -209,6 +209,29 @@ def validate_filter_operator(op: str) -> str:
     return normalized
 
 
+def normalize_in_scalar_values(value: Any) -> list[str | int | float | bool]:
+    if isinstance(value, (list, tuple, set)):
+        items: list[str | int | float | bool] = []
+        for item in value:
+            if item is None or not isinstance(item, (str, int, float, bool)):
+                raise ValueError("Filter operator 'in' values must be non-null scalars")
+            if isinstance(item, str):
+                text = item.strip()
+                if text:
+                    items.append(text)
+            else:
+                items.append(item)
+        if not items:
+            raise ValueError("Filter operator 'in' requires at least one non-empty value")
+        return items
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+        if not items:
+            raise ValueError("Filter operator 'in' requires at least one non-empty value")
+        return items
+    raise ValueError("Filter operator 'in' requires a non-empty list of scalars or comma-separated string")
+
+
 def normalize_in_values(value: Any) -> list[str]:
     if isinstance(value, (list, tuple, set)):
         items: list[str] = []
@@ -247,7 +270,7 @@ class FilterCriteria(BaseModel):
     @model_validator(mode="after")
     def value_is_valid(self) -> "FilterCriteria":
         if self.op == "in":
-            self.value = normalize_in_values(self.value)
+            self.value = normalize_in_scalar_values(self.value)
         elif self.op in ("=", "!="):
             if self.value is not None and not isinstance(self.value, (str, int, float, bool)):
                 raise ValueError(f"Filter operator '{self.op}' requires a scalar or null value")
@@ -608,6 +631,7 @@ class MemoryRecall(BaseModel):
     filters: list[FilterCriteria] | None = None
     recency_decay: float | None = None
     explain: bool = False
+    document_max_chars: int | None = Field(default=None, ge=1, le=500_000)
 
     @field_validator("categories")
     @classmethod
@@ -746,7 +770,7 @@ class MemoryService:
             candidate_limit = request.limit
         else:
             candidate_limit = min(100, request.limit + max(5, request.limit // 2))
-        payload = request.model_dump(exclude={"categories", "profile", "compact"})
+        payload = request.model_dump(exclude={"categories", "profile", "compact", "document_max_chars"})
         if request.project is None:
             payload.pop("project")
         if not request.explain:
@@ -823,12 +847,29 @@ class MemoryService:
         # The backend has already applied cross-encoder reranking.
         hits = []
         seen = set()
+        dropped: dict[str, int] | None = (
+            {
+                "category_excluded": 0,
+                "inactive": 0,
+                "project_mismatch": 0,
+                "duplicate_summary": 0,
+                "limit_trimmed": 0,
+            }
+            if request.explain
+            else None
+        )
         for row in rows:
             if row.get("category") not in searched:
+                if dropped is not None:
+                    dropped["category_excluded"] += 1
                 continue
             if not request.include_inactive and lifecycle_status_for(row) != "active":
+                if dropped is not None:
+                    dropped["inactive"] += 1
                 continue
             if request.project and not matches_project(row, request.project):
+                if dropped is not None:
+                    dropped["project_mismatch"] += 1
                 continue
             if request.compact:
                 # Different emails and files can share an identical introduction.
@@ -842,21 +883,51 @@ class MemoryService:
                             hashlib.sha256(full_summary.encode("utf-8")).digest(),
                         )
                         if key in seen:
+                            if dropped is not None:
+                                dropped["duplicate_summary"] += 1
                             continue
                         seen.add(key)
+                if len(hits) >= request.limit:
+                    if dropped is not None:
+                        dropped["limit_trimmed"] += 1
+                    continue
                 row = compact_hit(row, include_explanation=request.explain)
-            elif not request.explain and "explanation" in row:
-                row = dict(row)
-                row.pop("explanation", None)
+            elif len(hits) >= request.limit:
+                if dropped is not None:
+                    dropped["limit_trimmed"] += 1
+                continue
+            else:
+                if not request.explain and "explanation" in row:
+                    row = dict(row)
+                    row.pop("explanation", None)
+                if request.document_max_chars is not None:
+                    doc = row.get("document")
+                    if isinstance(doc, str) and len(doc) > request.document_max_chars:
+                        row = dict(row)
+                        row["document"] = doc[:request.document_max_chars]
             hits.append(row)
-            if len(hits) == request.limit:
+            if not request.explain and len(hits) == request.limit:
                 break
         partial = bool(backend_partial or failed or timed_out)
         response: dict[str, Any] = {"results": hits, "searched_categories": searched}
         if partial:
             response.update(partial=True, failed_categories=failed, timed_out_categories=timed_out)
-        if request.explain and top_explanation is not None:
-            response["explanation"] = top_explanation
+        if request.explain:
+            explanation = dict(top_explanation) if top_explanation is not None else {}
+            explanation["scope"] = {
+                "profile": request.profile,
+                "categories": list(categories),
+                "project": request.project,
+                "include_inactive": request.include_inactive,
+                "compact": request.compact,
+                "limit": request.limit,
+                "candidate_limit": candidate_limit,
+                "metadata": dict(request.metadata) if request.metadata else None,
+                "filters": payload["filters"],
+                "recency_decay": request.recency_decay,
+            }
+            explanation["dropped"] = dropped
+            response["explanation"] = explanation
         if logger.isEnabledFor(logging.INFO):
             logger.info("recall profile=%s compact=%s hits=%d partial=%s chars=%d latency_ms=%d",
                         request.profile, request.compact, len(hits), partial,

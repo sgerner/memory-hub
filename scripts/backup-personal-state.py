@@ -9,9 +9,14 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import sys
 import tempfile
 
 DATABASES = {"activity.sqlite", "changes.sqlite", "atlas.sqlite", "radar.sqlite", "focus.sqlite", "work.sqlite", "mail/actions.sqlite"}
+MAIL_JOURNAL_HINT = (
+    'Stage a readable SQLite snapshot in "$MEMORY_DATA_DIR/backups/mail-journal" '
+    '(see docs/mail.md) and pass --mail-journal "$MEMORY_DATA_DIR/backups/mail-journal".'
+)
 
 
 def checksum(path):
@@ -26,6 +31,35 @@ def regular(path):
     if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
         raise ValueError("Expected a private regular file")
     return path
+
+
+def mail_journal_source(mail):
+    src = mail / "actions.sqlite"
+    try:
+        if mail.is_symlink():
+            raise ValueError("Expected a private regular directory for --mail-journal")
+        if not mail.exists():
+            raise FileNotFoundError(
+                f"Mail journal directory not found at {mail}. {MAIL_JOURNAL_HINT}"
+            )
+        if not mail.is_dir():
+            raise ValueError(
+                f"Mail journal path is not a directory: {mail}. {MAIL_JOURNAL_HINT}"
+            )
+        if src.is_symlink():
+            return regular(src)
+        if not src.exists():
+            raise FileNotFoundError(
+                f"Mail journal database not found at {src}. {MAIL_JOURNAL_HINT}"
+            )
+        regular(src)
+        with src.open("rb"):
+            pass
+    except PermissionError as exc:
+        raise PermissionError(
+            f"Cannot read mail journal at {src}: {exc}. {MAIL_JOURNAL_HINT}"
+        ) from exc
+    return src
 
 
 def database(path):
@@ -72,13 +106,14 @@ def snapshot(root, stage, mail):
         if name.startswith("mail/"):
             if not mail:
                 continue
-            src = mail / "actions.sqlite"
+            src = mail_journal_source(mail)
             (stage / "mail").mkdir()
         else:
             src = root / name
             if name in {"work.sqlite", "changes.sqlite", "atlas.sqlite", "radar.sqlite", "focus.sqlite"} and not src.exists() and not src.is_symlink():
                 continue
-        with database(regular(src)) as source, contextlib.closing(sqlite3.connect(stage / name)) as dest:
+            src = regular(src)
+        with database(src) as source, contextlib.closing(sqlite3.connect(stage / name)) as dest:
             source.backup(dest)
             dest.execute("PRAGMA journal_mode=DELETE")
         names.append(name)
@@ -91,7 +126,11 @@ def main():
     parser.add_argument("mode", choices=["backup", "restore", "verify"])
     parser.add_argument("source", type=Path)
     parser.add_argument("target", type=Path, nargs="?")
-    parser.add_argument("--mail-journal", type=Path)
+    parser.add_argument(
+        "--mail-journal",
+        type=Path,
+        help='Directory containing staged actions.sqlite (e.g. "$MEMORY_DATA_DIR/backups/mail-journal")',
+    )
     args = parser.parse_args()
     os.umask(0o077)
     if args.mode == "verify":
@@ -105,7 +144,11 @@ def main():
         stage = Path(temp) / "state"
         stage.mkdir()
         if args.mode == "backup":
-            manifest = snapshot(args.source, stage, args.mail_journal)
+            try:
+                manifest = snapshot(args.source, stage, args.mail_journal)
+            except (FileNotFoundError, PermissionError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                raise SystemExit(1) from exc
         else:
             manifest = verify(args.source)
             (stage / "files").mkdir()

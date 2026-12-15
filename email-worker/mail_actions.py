@@ -26,7 +26,7 @@ _GMAIL_CACHE = {}
 _GMAIL_CACHE_LOCK = threading.Lock()
 READS = {"accounts", "list", "history", "preview"}
 WRITES = {"archive", "move", "flag", "draft", "undo", "send"}
-PERMANENT_RELOCATE_STATUSES = {404, 409}
+PERMANENT_RELOCATE_STATUSES = {400, 404, 409, 422}
 RECONCILE_BATCH_SIZE = 20
 RECONCILE_INTERVAL = 30.0
 
@@ -222,7 +222,19 @@ def _reconcile_one(account, action_id=None):
         if not row:
             return "empty"
         row_action_id = row["action_id"]
-        relocation_payload = json.loads(row["relocation"])
+        try:
+            relocation_payload = json.loads(row["relocation"])
+        except (json.JSONDecodeError, TypeError):
+            relocation_payload = None
+        if not isinstance(relocation_payload, dict):
+            with db:
+                db.execute(
+                    """UPDATE actions
+                       SET sync_attempts=sync_attempts+1, status='sync_failed', relocation=NULL, reversal=NULL
+                       WHERE action_id=?""",
+                    (row_action_id,),
+                )
+            return "sync_failed"
         with db:
             db.execute("UPDATE actions SET sync_attempts=sync_attempts+1 WHERE action_id=?",
                        (row_action_id,))
@@ -264,8 +276,7 @@ def reconcile_pending_accounts(limit=None):
         accounts = [row[0] for row in db.execute(
             "SELECT DISTINCT account FROM actions WHERE relocation IS NOT NULL ORDER BY account")]
     for account in accounts:
-        if reconcile(account, limit=limit) == "transient":
-            return
+        reconcile(account, limit=limit)
 
 
 def _reconcile_loop(interval=None, stop_event=None):
@@ -485,8 +496,7 @@ def dispatch(action, data, actor, grants, policy):
         if not names:
             raise Error(403, "Access denied")
         for name in names:
-            if reconcile(name) == "transient":
-                break
+            reconcile(name)
         with JOURNAL_LOCK, closing(journal()) as db:
             return history(db, actor, names, limit)
     account = field(data, "account")

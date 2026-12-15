@@ -484,6 +484,25 @@ def test_recall_fallback_aggregates_explanations(monkeypatch):
             "budget_timed_out": False,
             "cache_hit": False,
             "latency_ms": 24.8,
+            "scope": {
+                "profile": "all",
+                "categories": ["agent", "code"],
+                "project": None,
+                "include_inactive": False,
+                "compact": False,
+                "limit": 5,
+                "candidate_limit": 10,
+                "metadata": None,
+                "filters": None,
+                "recency_decay": None,
+            },
+            "dropped": {
+                "category_excluded": 0,
+                "inactive": 0,
+                "project_mismatch": 0,
+                "duplicate_summary": 0,
+                "limit_trimmed": 0,
+            },
         }
         assert len(explained["results"]) == 2
         assert all("explanation" in item for item in explained["results"])
@@ -495,6 +514,340 @@ def test_recall_fallback_aggregates_explanations(monkeypatch):
         ).json()
         assert "explanation" not in default
         assert all("explanation" not in item for item in default["results"])
+
+
+def test_recall_explain_scope_and_drop_counts_single_multi_and_fallback(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class DropCountingBackend(FakeBackend):
+        def __init__(self, *, fail_multi: bool = False, include_backend_explanation: bool = True) -> None:
+            super().__init__()
+            self.fail_multi = fail_multi
+            self.include_backend_explanation = include_backend_explanation
+
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                if self.fail_multi:
+                    raise HTTPException(404, "Not found")
+                response: dict = {
+                    "results": [
+                        # Excluded because "emails" was not requested in searched categories
+                        {
+                            "id": "excluded-cat-1",
+                            "category": "emails",
+                            "document": "email hit",
+                            "metadata": {"project": "memory-hub"},
+                            "score": 0.99,
+                        },
+                        # Inactive row
+                        {
+                            "id": "inactive-1",
+                            "category": "agent",
+                            "document": "archived note",
+                            "metadata": {"project": "memory-hub", "lifecycle_status": "archived"},
+                            "score": 0.98,
+                        },
+                        # Project mismatch
+                        {
+                            "id": "other-proj-1",
+                            "category": "agent",
+                            "document": "other repo note",
+                            "metadata": {"project": "other-repo"},
+                            "score": 0.97,
+                        },
+                        # Kept #1
+                        {
+                            "id": "keep-1",
+                            "category": "agent",
+                            "document": "Deploy checklist for memory-hub",
+                            "metadata": {"project": "memory-hub"},
+                            "score": 0.96,
+                        },
+                        # Duplicate agent summary in compact mode
+                        {
+                            "id": "dup-1",
+                            "category": "agent",
+                            "document": "Deploy checklist for memory-hub",
+                            "metadata": {"project": "memory-hub"},
+                            "score": 0.95,
+                        },
+                        # Kept #2 (fills limit=2)
+                        {
+                            "id": "keep-2",
+                            "category": "code",
+                            "document": "gateway main.py",
+                            "metadata": {"repo": "sgerner/memory-hub"},
+                            "score": 0.94,
+                        },
+                        # Beyond limit=2: valid hit -> limit_trimmed
+                        {
+                            "id": "trimmed-1",
+                            "category": "agent",
+                            "document": "Another unique note",
+                            "metadata": {"project": "memory-hub"},
+                            "score": 0.93,
+                        },
+                        # Beyond limit=2: inactive -> counted as inactive, not limit_trimmed
+                        {
+                            "id": "inactive-after-limit",
+                            "category": "agent",
+                            "document": "forgotten note",
+                            "metadata": {"project": "memory-hub", "lifecycle_status": "forgotten"},
+                            "score": 0.92,
+                        },
+                        # Beyond limit=2: project mismatch -> counted as project_mismatch
+                        {
+                            "id": "mismatch-after-limit",
+                            "category": "code",
+                            "document": "other repo code",
+                            "metadata": {"repo": "org/elsewhere"},
+                            "score": 0.91,
+                        },
+                        # Beyond limit=2: duplicate of keep-1 -> counted as duplicate_summary
+                        {
+                            "id": "dup-after-limit",
+                            "category": "agent",
+                            "document": "Deploy checklist for memory-hub",
+                            "metadata": {"project": "memory-hub"},
+                            "score": 0.90,
+                        },
+                        # Beyond limit=2: valid hit -> limit_trimmed
+                        {
+                            "id": "trimmed-2",
+                            "category": "code",
+                            "document": "second trimmed code hit",
+                            "metadata": {"repo": "sgerner/memory-hub"},
+                            "score": 0.89,
+                        },
+                    ]
+                }
+                if payload.get("explain") and self.include_backend_explanation:
+                    response["explanation"] = {
+                        "reranker_applied": True,
+                        "lexical_timed_out": False,
+                        "budget_timed_out": False,
+                        "cache_hit": True,
+                        "latency_ms": 11.4,
+                    }
+                return response
+
+            if path == "/search":
+                category = payload["category"]
+                if category == "agent":
+                    rows = [
+                        {
+                            "id": "a-inactive",
+                            "document": "archived",
+                            "metadata": {"project": "memory-hub", "lifecycle_status": "archived"},
+                            "score": 0.95,
+                        },
+                        {
+                            "id": "a-keep",
+                            "document": "Same summary",
+                            "metadata": {"project": "memory-hub"},
+                            "score": 0.90,
+                        },
+                        {
+                            "id": "a-dup",
+                            "document": "Same summary",
+                            "metadata": {"project": "memory-hub"},
+                            "score": 0.85,
+                        },
+                        {
+                            "id": "a-mismatch",
+                            "document": "other",
+                            "metadata": {"project": "other-repo"},
+                            "score": 0.80,
+                        },
+                        {
+                            "id": "a-trimmed",
+                            "document": "Unique second agent note",
+                            "metadata": {"project": "memory-hub"},
+                            "score": 0.70,
+                        },
+                    ]
+                else:
+                    rows = [
+                        {
+                            "id": "c-keep",
+                            "document": "code match",
+                            "metadata": {"repo": "sgerner/memory-hub"},
+                            "score": 0.88,
+                        },
+                        {
+                            "id": "c-trimmed",
+                            "document": "extra code match",
+                            "metadata": {"repo": "sgerner/memory-hub"},
+                            "score": 0.60,
+                        },
+                    ]
+                response = {"results": rows}
+                if payload.get("explain") and self.include_backend_explanation:
+                    response["explanation"] = {
+                        "reranker_applied": category == "agent",
+                        "lexical_timed_out": category == "code",
+                        "budget_timed_out": False,
+                        "cache_hit": False,
+                        "latency_ms": 9.5 if category == "agent" else 15.2,
+                    }
+                return response
+
+            return await super().post(path, payload)
+
+    with TestClient(module.app) as client:
+        # 1. Multi-category with explain=True vs explain=False
+        module.service.backend = DropCountingBackend(fail_multi=False, include_backend_explanation=True)
+        multi_request = {
+            "query": "deploy checklist",
+            "profile": "coding",
+            "project": "memory-hub",
+            "compact": True,
+            "limit": 2,
+            "metadata": {"source": "agent"},
+            "filters": [{"key": "importance", "op": ">=", "value": 0.5}],
+            "recency_decay": 14.0,
+        }
+        multi_plain = client.post("/v1/recall", headers=headers, json={**multi_request, "explain": False}).json()
+        multi_explained = client.post("/v1/recall", headers=headers, json={**multi_request, "explain": True}).json()
+
+        assert "explanation" not in multi_plain
+        assert [hit["id"] for hit in multi_plain["results"]] == ["keep-1", "keep-2"]
+        assert [hit["id"] for hit in multi_explained["results"]] == ["keep-1", "keep-2"]
+        assert multi_explained["explanation"] == {
+            "reranker_applied": True,
+            "lexical_timed_out": False,
+            "budget_timed_out": False,
+            "cache_hit": True,
+            "latency_ms": 11.4,
+            "scope": {
+                "profile": "coding",
+                "categories": ["agent", "code"],
+                "project": "memory-hub",
+                "include_inactive": False,
+                "compact": True,
+                "limit": 2,
+                "candidate_limit": 7,
+                "metadata": {"source": "agent"},
+                "filters": [{"key": "importance", "op": ">=", "value": 0.5}],
+                "recency_decay": 14.0,
+            },
+            "dropped": {
+                "category_excluded": 1,
+                "inactive": 2,
+                "project_mismatch": 2,
+                "duplicate_summary": 2,
+                "limit_trimmed": 2,
+            },
+        }
+
+        # 2. Single-category with explain=True vs explain=False
+        single_request = {
+            "query": "deploy checklist",
+            "categories": ["agent"],
+            "project": "memory-hub",
+            "compact": True,
+            "limit": 1,
+            "include_inactive": False,
+        }
+        single_plain = client.post("/v1/recall", headers=headers, json={**single_request, "explain": False}).json()
+        single_explained = client.post("/v1/recall", headers=headers, json={**single_request, "explain": True}).json()
+
+        assert "explanation" not in single_plain
+        assert [hit["id"] for hit in single_plain["results"]] == ["a-keep"]
+        assert [hit["id"] for hit in single_explained["results"]] == ["a-keep"]
+        assert single_explained["explanation"] == {
+            "reranker_applied": True,
+            "lexical_timed_out": False,
+            "budget_timed_out": False,
+            "cache_hit": False,
+            "latency_ms": 9.5,
+            "scope": {
+                "profile": "all",
+                "categories": ["agent"],
+                "project": "memory-hub",
+                "include_inactive": False,
+                "compact": True,
+                "limit": 1,
+                "candidate_limit": 6,
+                "metadata": None,
+                "filters": None,
+                "recency_decay": None,
+            },
+            "dropped": {
+                "category_excluded": 0,
+                "inactive": 1,
+                "project_mismatch": 1,
+                "duplicate_summary": 1,
+                "limit_trimmed": 1,
+            },
+        }
+
+        # 3. Legacy 404 fallback path when backend omits explanation completely
+        module.service.backend = DropCountingBackend(fail_multi=True, include_backend_explanation=False)
+        fallback_request = {
+            "query": "deploy checklist",
+            "categories": ["agent", "code"],
+            "project": "memory-hub",
+            "compact": True,
+            "limit": 2,
+        }
+        fallback_plain = client.post("/v1/recall", headers=headers, json={**fallback_request, "explain": False}).json()
+        fallback_explained = client.post("/v1/recall", headers=headers, json={**fallback_request, "explain": True}).json()
+
+        assert "explanation" not in fallback_plain
+        assert [hit["id"] for hit in fallback_plain["results"]] == ["a-keep", "c-keep"]
+        assert [hit["id"] for hit in fallback_explained["results"]] == ["a-keep", "c-keep"]
+        assert fallback_explained["explanation"] == {
+            "scope": {
+                "profile": "all",
+                "categories": ["agent", "code"],
+                "project": "memory-hub",
+                "include_inactive": False,
+                "compact": True,
+                "limit": 2,
+                "candidate_limit": 7,
+                "metadata": None,
+                "filters": None,
+                "recency_decay": None,
+            },
+            "dropped": {
+                "category_excluded": 0,
+                "inactive": 1,
+                "project_mismatch": 1,
+                "duplicate_summary": 1,
+                "limit_trimmed": 2,
+            },
+        }
+
+        # 4. Single-category when backend omits explanation still initializes explanation on explain=True
+        single_no_backend_exp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "deploy checklist", "categories": ["agent"], "include_inactive": True, "limit": 2, "explain": True},
+        ).json()
+        assert single_no_backend_exp["explanation"] == {
+            "scope": {
+                "profile": "all",
+                "categories": ["agent"],
+                "project": None,
+                "include_inactive": True,
+                "compact": False,
+                "limit": 2,
+                "candidate_limit": 2,
+                "metadata": None,
+                "filters": None,
+                "recency_decay": None,
+            },
+            "dropped": {
+                "category_excluded": 0,
+                "inactive": 0,
+                "project_mismatch": 0,
+                "duplicate_summary": 0,
+                "limit_trimmed": 3,
+            },
+        }
 
 
 def test_mcp_memory_recall_explain(monkeypatch):
@@ -1382,6 +1735,85 @@ def test_recall_rejects_invalid_filters_and_disallowed_keys(monkeypatch):
             {"key": "lifecycle_status", "op": "!=", "value": "archived"},
             {"key": "tag", "op": "in", "value": ["prod", "staging"]},
         ]
+
+
+def test_recall_preserves_scalar_types_in_filters(monkeypatch):
+    import math
+
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    # Direct FilterCriteria validation preserves native scalar types including non-finite floats
+    numeric_fc = module.FilterCriteria(key="rating", op="in", value=[10, 20.0])
+    assert numeric_fc.value == [10, 20.0]
+    assert [type(v) for v in numeric_fc.value] == [int, float]
+
+    nan_fc = module.FilterCriteria(key="rating", op="in", value=[1, float("nan")])
+    assert type(nan_fc.value[0]) is int and nan_fc.value[0] == 1
+    assert type(nan_fc.value[1]) is float and math.isnan(nan_fc.value[1])
+
+    for invalid in ([], [1, None], [" "], " , "):
+        with pytest.raises(ValueError):
+            module.FilterCriteria(key="rating", op="in", value=invalid)
+
+    with TestClient(module.app) as client:
+        # Invalid `in` lists still return 422
+        for invalid in ([], [1, None], [" "]):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "x", "filters": [{"key": "rating", "op": "in", "value": invalid}]},
+            )
+            assert resp.status_code == 422
+
+        # Single-category /v1/recall -> /search preserves native numbers, strings, booleans, mixed lists, and CSV
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "x",
+                "categories": ["agent"],
+                "filters": [
+                    {"key": "rating", "op": "in", "value": [10, 20.0]},
+                    {"key": "project_id", "op": "in", "value": [" 007 ", "20"]},
+                    {"key": "mixed", "op": "in", "value": [10, "20"]},
+                    {"key": "flag", "op": "in", "value": [True, 1]},
+                    {"key": "tag", "op": "in", "value": "prod, staging"},
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search"
+        forwarded = payload["filters"]
+        assert forwarded == [
+            {"key": "rating", "op": "in", "value": [10, 20.0]},
+            {"key": "project_id", "op": "in", "value": ["007", "20"]},
+            {"key": "mixed", "op": "in", "value": [10, "20"]},
+            {"key": "flag", "op": "in", "value": [True, 1]},
+            {"key": "tag", "op": "in", "value": ["prod", "staging"]},
+        ]
+        assert [type(v) for v in forwarded[0]["value"]] == [int, float]
+        assert [type(v) for v in forwarded[1]["value"]] == [str, str]
+        assert [type(v) for v in forwarded[2]["value"]] == [int, str]
+        assert [type(v) for v in forwarded[3]["value"]] == [bool, int]
+        assert [type(v) for v in forwarded[4]["value"]] == [str, str]
+
+        # Multi-category /v1/recall -> /search-multi also preserves scalar types
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "x",
+                "categories": ["agent", "code"],
+                "filters": [{"key": "rating", "op": "in", "value": [10, 20.0]}],
+            },
+        )
+        assert resp.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search-multi"
+        assert payload["filters"] == [{"key": "rating", "op": "in", "value": [10, 20.0]}]
+        assert [type(v) for v in payload["filters"][0]["value"]] == [int, float]
 
 def test_recall_preserves_backend_4xx_instead_of_swallowing(monkeypatch):
     import httpx
@@ -2281,6 +2713,112 @@ def test_list_memories_document_max_chars_forwarding_and_validation(monkeypatch)
             res_bad = client.get(
                 f"/v1/memories/documents?document_max_chars={invalid}",
                 headers=headers,
+            )
+            assert res_bad.status_code == 422
+
+
+def test_recall_document_max_chars_truncation_and_validation(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    long_doc = "A" * 2000 + "TAIL_MARKER"
+    short_doc = "Short preview"
+    hit_explanation = {"matched_via": "hybrid", "hybrid_score": 0.88}
+
+    class LongDocBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path in ("/search", "/search-multi"):
+                return {
+                    "results": [
+                        {
+                            "id": "long-1",
+                            "category": "documents",
+                            "document": long_doc,
+                            "metadata": {"source": "gdrive", "title": "Spec"},
+                            "distance": 0.12,
+                            "score": 0.91,
+                            "cross_encoder_score": 0.95,
+                            "explanation": hit_explanation,
+                        },
+                        {
+                            "id": "short-1",
+                            "category": "documents",
+                            "document": short_doc,
+                            "metadata": {"source": "gdrive"},
+                            "distance": 0.25,
+                        },
+                        {
+                            "id": "non-str-1",
+                            "category": "documents",
+                            "document": None,
+                            "metadata": {"source": "gdrive"},
+                            "distance": 0.3,
+                        },
+                    ]
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = LongDocBackend()
+
+    with TestClient(module.app) as client:
+        res_truncated = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "spec", "categories": ["documents"], "document_max_chars": 1500, "explain": True},
+        )
+        assert res_truncated.status_code == 200
+        _, backend_payload = module.service.backend.calls[-1]
+        assert "document_max_chars" not in backend_payload
+        results = res_truncated.json()["results"]
+        assert len(results) == 3
+        assert results[0]["document"] == long_doc[:1500]
+        assert len(results[0]["document"]) == 1500
+        assert "TAIL_MARKER" not in results[0]["document"]
+        assert results[0]["metadata"] == {"source": "gdrive", "title": "Spec"}
+        assert results[0]["distance"] == 0.12
+        assert results[0]["score"] == 0.91
+        assert results[0]["cross_encoder_score"] == 0.95
+        assert results[0]["explanation"] == hit_explanation
+        assert results[1]["document"] == short_doc
+        assert results[2]["document"] is None
+
+        # Also verify truncation still applies when explain is False and row has explanation
+        res_no_explain = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "spec", "categories": ["documents"], "document_max_chars": 1500},
+        )
+        assert res_no_explain.status_code == 200
+        first_no_explain = res_no_explain.json()["results"][0]
+        assert len(first_no_explain["document"]) == 1500
+        assert "explanation" not in first_no_explain
+
+        # Omitting document_max_chars preserves the full document
+        res_full = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "spec", "categories": ["documents"]},
+        )
+        assert res_full.status_code == 200
+        assert res_full.json()["results"][0]["document"] == long_doc
+
+        # Boundary values: 1 and 500000 succeed
+        for boundary in (1, 500000):
+            res_ok = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "spec", "categories": ["documents"], "document_max_chars": boundary},
+            )
+            assert res_ok.status_code == 200
+            expected_len = min(len(long_doc), boundary)
+            assert len(res_ok.json()["results"][0]["document"]) == expected_len
+
+        # Out-of-range values return 422
+        for invalid in (0, -5, 500001):
+            res_bad = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "spec", "categories": ["documents"], "document_max_chars": invalid},
             )
             assert res_bad.status_code == 422
 

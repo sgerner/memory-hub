@@ -49,7 +49,29 @@ SEARCH_RESULT_CACHE_TTL_SECONDS = int(os.getenv("SEARCH_RESULT_CACHE_TTL_SECONDS
 SEARCH_RESULT_CACHE_MAX_ITEMS = int(os.getenv("SEARCH_RESULT_CACHE_MAX_ITEMS", "256"))
 EPHEMERAL_RECALL_DAYS = max(0, int(os.getenv("EPHEMERAL_RECALL_DAYS", "7")))
 SEARCH_DOCUMENT_MAX_CHARS = int(os.getenv("SEARCH_DOCUMENT_MAX_CHARS", "12000"))
+def _parse_positive_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
+
+
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
+REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS = _parse_positive_float_env(
+    "REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS", 0.25
+)
+REDIS_SOCKET_TIMEOUT_SECONDS = _parse_positive_float_env(
+    "REDIS_SOCKET_TIMEOUT_SECONDS", 0.25
+)
+REDIS_FAILURE_COOLDOWN_SECONDS = _parse_positive_float_env(
+    "REDIS_FAILURE_COOLDOWN_SECONDS", 10.0
+)
 RERANKER_ENABLED = os.getenv("RERANKER_ENABLED", "true").lower() in {"1", "true", "yes"}
 LEXICAL_INDEX_CATEGORIES = {
     item.strip()
@@ -122,7 +144,28 @@ schema_cache: dict[str, tuple[set[str], bool]] = {}
 SEARCH_GEN_KEY_PREFIX = "memorex:search:gen:"
 search_generation = 0
 local_search_generations: dict[str, str] = {}
-redis_client = redis.Redis.from_url(REDIS_URL, decode_responses=True) if redis and REDIS_URL else None
+redis_cooldown_until = 0.0
+
+
+def _create_redis_client(
+    url: str = REDIS_URL,
+    *,
+    connect_timeout: float = REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS,
+    socket_timeout: float = REDIS_SOCKET_TIMEOUT_SECONDS,
+):
+    cleaned_url = (url or "").strip()
+    if not redis or not cleaned_url:
+        return None
+    return redis.Redis.from_url(
+        cleaned_url,
+        decode_responses=True,
+        socket_connect_timeout=connect_timeout,
+        socket_timeout=socket_timeout,
+        retry_on_timeout=False,
+    )
+
+
+redis_client = _create_redis_client()
 
 
 def utc_now() -> str:
@@ -273,6 +316,21 @@ def ensure_vector_indexes():
                             (
                                 f"{table_name}_lifecycle_status_id_idx",
                                 f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (lifecycle_status, id DESC)",
+                            )
+                        )
+                    if category == "agent" and "reflected" in existing_cols:
+                        operational_indexes.append(
+                            (
+                                f"{table_name}_unreflected_id_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (id DESC) "
+                                "WHERE (reflected IS NULL OR LOWER(reflected) NOT IN ('true', '1'))",
+                            )
+                        )
+                    if category == "agent" and "source" in existing_cols:
+                        operational_indexes.append(
+                            (
+                                f"{table_name}_source_id_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (source, id DESC)",
                             )
                         )
 
@@ -583,6 +641,28 @@ def validate_filter_operator(op: str) -> str:
         )
     return normalized
 
+def normalize_in_scalar_values(value: Any) -> list[str | int | float | bool]:
+    if isinstance(value, (list, tuple, set)):
+        items: list[str | int | float | bool] = []
+        for item in value:
+            if item is None or not isinstance(item, (str, int, float, bool)):
+                raise ValueError("Filter operator 'in' values must be non-null scalars")
+            if isinstance(item, str):
+                text = item.strip()
+                if text:
+                    items.append(text)
+            else:
+                items.append(item)
+        if not items:
+            raise ValueError("Filter operator 'in' requires at least one non-empty value")
+        return items
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+        if not items:
+            raise ValueError("Filter operator 'in' requires at least one non-empty value")
+        return items
+    raise ValueError("Filter operator 'in' requires a non-empty list of scalars or comma-separated string")
+
 def normalize_in_values(value: Any) -> list[str]:
     if isinstance(value, (list, tuple, set)):
         items: list[str] = []
@@ -631,7 +711,7 @@ class FilterCriteria(BaseModel):
     @model_validator(mode="after")
     def value_is_valid(self) -> "FilterCriteria":
         if self.op == "in":
-            self.value = normalize_in_values(self.value)
+            self.value = normalize_in_scalar_values(self.value)
         elif self.op in ("=", "!="):
             if self.value is not None and not isinstance(self.value, (str, int, float, bool)):
                 raise ValueError(f"Filter operator '{self.op}' requires a scalar or null value")
@@ -902,7 +982,7 @@ def build_queue_status_query(
             if "embedding_status" in existing_cols:
                 embedding_conditions[0] = "(embedding IS NULL AND COALESCE(LOWER(embedding_status), 'pending') != 'failed')"
                 embedding_conditions.append(
-                    "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL)"
+                    "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR LOWER(embedding_status) IS NULL)"
                 )
             embedding_expr = f"(SELECT COUNT(*) FROM {table_name} WHERE {' OR '.join(embedding_conditions)})"
         else:
@@ -982,9 +1062,28 @@ def _local_search_generation_tokens(categories: list[str]) -> Dict[str, Any]:
     return {"mode": "local", "generation": gen, "tokens": tokens}
 
 
+def _redis_in_cooldown(now: Optional[float] = None) -> bool:
+    current = time.monotonic() if now is None else now
+    with search_cache_lock:
+        return current < redis_cooldown_until
+
+
+def _mark_redis_failure(now: Optional[float] = None) -> None:
+    global redis_cooldown_until
+    current = time.monotonic() if now is None else now
+    with search_cache_lock:
+        redis_cooldown_until = max(redis_cooldown_until, current + REDIS_FAILURE_COOLDOWN_SECONDS)
+
+
+def _reset_redis_cooldown() -> None:
+    global redis_cooldown_until
+    with search_cache_lock:
+        redis_cooldown_until = 0.0
+
+
 def _get_search_generation_tokens(categories: list[str]) -> tuple[Dict[str, Any], bool]:
     unique_categories = list(dict.fromkeys(categories))
-    if not redis_client:
+    if not redis_client or _redis_in_cooldown():
         return _local_search_generation_tokens(unique_categories), False
     if not unique_categories:
         return {"mode": "redis", "tokens": {}}, True
@@ -1014,6 +1113,7 @@ def _get_search_generation_tokens(categories: list[str]) -> tuple[Dict[str, Any]
             tokens[cat] = str(val)
         return {"mode": "redis", "tokens": tokens}, True
     except Exception as exc:
+        _mark_redis_failure()
         logger.warning("Redis generation token lookup failed: %s", exc)
         return _local_search_generation_tokens(unique_categories), False
 
@@ -1030,12 +1130,14 @@ def invalidate_search_cache(categories: Optional[Union[str, Iterable[str]]] = No
                 local_search_generations[category] = _new_search_generation_token()
         search_cache.clear()
 
-    if redis_client:
+    if redis_client and not _redis_in_cooldown():
         for category in target_categories:
             try:
                 redis_client.set(_search_generation_key(category), _new_search_generation_token())
             except Exception as exc:
+                _mark_redis_failure()
                 logger.warning("Redis cache invalidation failed for category=%s: %s", category, exc)
+                break
 
 
 def search_cache_key(
@@ -1066,11 +1168,12 @@ def get_cached_search(key: str, *, use_redis: bool = True) -> Optional[Dict[str,
         cached = search_cache.get(key)
         if cached and now - cached[0] <= SEARCH_RESULT_CACHE_TTL_SECONDS:
             return cached[1]
-    if use_redis and redis_client:
+    if use_redis and redis_client and not _redis_in_cooldown():
         try:
             value = redis_client.get(key)
             return json.loads(value) if value else None
         except Exception as exc:
+            _mark_redis_failure()
             logger.warning("Redis cache read failed: %s", exc)
     return None
 
@@ -1081,10 +1184,11 @@ def put_cached_search(key: str, value: Dict[str, Any], *, use_redis: bool = True
             oldest = min(search_cache, key=lambda item: search_cache[item][0])
             search_cache.pop(oldest, None)
         search_cache[key] = (time.time(), value)
-    if use_redis and redis_client:
+    if use_redis and redis_client and not _redis_in_cooldown():
         try:
             redis_client.setex(key, SEARCH_RESULT_CACHE_TTL_SECONDS, json.dumps(value))
         except Exception as exc:
+            _mark_redis_failure()
             logger.warning("Redis cache write failed: %s", exc)
 
 def safe_metadata_key(key: str) -> Optional[str]:
@@ -1181,7 +1285,7 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                     unsatisfiable = True
                     continue
                 numeric_in_vals = [parse_numeric_filter_value(item, safe_key) for item in in_vals]
-                if isinstance(f.value, list) and all(type(v) in (int, float) for v in f.value):
+                if isinstance(f.value, (list, tuple, set)) and all(type(v) in (int, float) for v in f.value):
                     numeric_in_vals = [parse_numeric_filter_value(item, safe_key) for item in f.value]
                 if all(item is not None for item in numeric_in_vals):
                     where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "in"))
@@ -2308,6 +2412,10 @@ def get_memories_endpoint(
     email_max_chars: int = 1500,
     email_require_no_attachments: bool = True,
     document_max_chars: Optional[int] = None,
+    reflected: Optional[str] = None,
+    source: Optional[str] = None,
+    exclude_source: Optional[str] = None,
+    exclude_retention: Optional[str] = None,
     token: str = Depends(verify_token),
 ):
     try:
@@ -2320,6 +2428,19 @@ def get_memories_endpoint(
                 raise HTTPException(
                     status_code=422,
                     detail="document_max_chars must be between 1 and 500000",
+                )
+        normalized_reflected: Optional[str] = None
+        if reflected is not None:
+            if not isinstance(reflected, str):
+                raise HTTPException(
+                    status_code=422,
+                    detail="reflected must be 'true' or 'false'",
+                )
+            normalized_reflected = reflected.strip().lower()
+            if normalized_reflected not in {"true", "false"}:
+                raise HTTPException(
+                    status_code=422,
+                    detail="reflected must be 'true' or 'false'",
                 )
         limit = max(1, min(int(limit), 250))
         offset = max(0, int(offset))
@@ -2343,6 +2464,24 @@ def get_memories_endpoint(
                 if needs_enrichment is not None and "needs_enrichment" in existing_cols:
                     where_clauses.append("LOWER(t.needs_enrichment) = LOWER(%s)")
                     where_vals.append(needs_enrichment)
+                if normalized_reflected == "false":
+                    if "reflected" in existing_cols:
+                        where_clauses.append("(t.reflected IS NULL OR LOWER(t.reflected) NOT IN ('true', '1'))")
+                elif normalized_reflected == "true":
+                    if "reflected" not in existing_cols:
+                        return {"success": True, "memories": []}
+                    where_clauses.append("LOWER(COALESCE(t.reflected, '')) IN ('true', '1')")
+                if source is not None:
+                    if "source" not in existing_cols:
+                        return {"success": True, "memories": []}
+                    where_clauses.append("t.source = %s")
+                    where_vals.append(source)
+                if exclude_source is not None and "source" in existing_cols:
+                    where_clauses.append("(t.source IS NULL OR t.source != %s)")
+                    where_vals.append(exclude_source)
+                if exclude_retention is not None and "retention" in existing_cols:
+                    where_clauses.append("(t.retention IS NULL OR t.retention != %s)")
+                    where_vals.append(exclude_retention)
                 lifecycle_clause = active_lifecycle_clause(existing_cols, include_inactive, alias="t")
                 if lifecycle_clause:
                     where_clauses.append(lifecycle_clause)

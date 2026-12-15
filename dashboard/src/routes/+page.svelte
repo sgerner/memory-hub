@@ -2,12 +2,13 @@
 	import { enhance } from '$app/forms';
 	import { goto } from '$app/navigation';
 	import Icon from '$lib/Icon.svelte';
-	import { untrack } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade, fly } from 'svelte/transition';
 	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
 	import { memoryHref, supersessionTarget } from '$lib/memory-reader';
 	import { formatRecallDiagnostics, formatScoreBreakdown, resolveRowScore } from '$lib/recall-explain';
+	import { formatFocusShortcut, isMemoryFocusShortcut } from '$lib/shortcuts';
 
 	let { data, form } = $props();
 
@@ -28,13 +29,21 @@
 		if (!target) menu.querySelector('summary')?.focus();
 	}
 
-	const makeEnhancer = (action: string) => {
+	const makeEnhancer = (action: string, options?: { invalidateAll?: boolean }) => {
 		return () => {
 			pendingAction = action;
 			if (action === 'recall') expandedBreakdowns = {};
 			closeMenu();
-			return async ({ update }: { update: () => Promise<void> }) => {
-				try { await update(); } finally { pendingAction = null; }
+			return async ({
+				update
+			}: {
+				update: (options?: { reset?: boolean; invalidateAll?: boolean }) => Promise<void>;
+			}) => {
+				try {
+					await update({ invalidateAll: options?.invalidateAll ?? true });
+				} finally {
+					pendingAction = null;
+				}
 			};
 		};
 	};
@@ -95,9 +104,13 @@
 		documents: { title: 'Documents', icon: 'file' },
 		code: { title: 'Code', icon: 'code' }
 	};
+	let shortcutLabel = $state<'⌘K' | 'Ctrl+K'>('Ctrl+K');
+	onMount(() => {
+		const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+		shortcutLabel = formatFocusShortcut(nav.userAgentData?.platform || navigator.platform || navigator.userAgent);
+	});
 	function shortcut(event: KeyboardEvent) {
-		if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey ||
-			(event.target instanceof HTMLElement && event.target.closest('textarea, input, select, [contenteditable]'))) return;
+		if (!isMemoryFocusShortcut(event)) return;
 		event.preventDefault();
 		(recording ? recordInput : queryInput)?.focus();
 	}
@@ -137,21 +150,21 @@
 	{/if}
 
 	{#if !recording}
-		<form method="POST" action="?/recall" use:enhance={makeEnhancer('recall')} aria-busy={actionBusy('recall')}
+		<form method="POST" action="?/recall" use:enhance={makeEnhancer('recall', { invalidateAll: false })} aria-busy={actionBusy('recall')}
 			class="card preset-filled-surface-100-900 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 p-3 shadow-lg focus-within:ring-2 focus-within:ring-primary-400 sm:grid-cols-[1fr_auto_auto_auto]"
 			in:fly={{ y: 6, duration }}>
 			<label class="col-span-2 flex min-w-0 items-center gap-3 px-2 sm:col-span-1">
 				<span class="text-surface-300"><Icon name="search" size={22}/></span>
 				<span class="sr-only">Search query</span>
 				<textarea bind:this={queryInput} id="query-input" class="field-sizing-content min-h-11 max-h-32 w-full resize-none bg-transparent py-2.5 outline-none placeholder:text-surface-300"
-					name="query" rows="1" placeholder="Search your memories…" required
+					name="query" rows="1" placeholder="Search your memories…" aria-keyshortcuts="Control+K Meta+K" required
 					onkeydown={(e) => {
 						if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
 							e.preventDefault();
 							if (!pendingAction) e.currentTarget.form?.requestSubmit();
 						}
 					}}>{form?.operation === 'recall' ? form.query : ''}</textarea>
-				<kbd class="badge preset-tonal hidden lg:inline-flex">/</kbd>
+				<kbd aria-hidden="true" class="badge preset-tonal hidden shrink-0 whitespace-nowrap select-none lg:inline-flex">{shortcutLabel}</kbd>
 			</label>
 			<select bind:value={searchCategory} id="query-category" class="select min-h-11 min-w-0 text-sm" aria-label="Search category" name="category">
 				<option value="">All categories</option>
@@ -170,7 +183,7 @@
 		<form method="POST" action="?/store" use:enhance={makeEnhancer('store')} aria-busy={actionBusy('store')} class="space-y-4" in:fly={{ y: 6, duration }}>
 			<label class="label">
 				<span>Memory content</span>
-				<textarea bind:this={recordInput} bind:value={draft} id="record-content" class="textarea min-h-28" name="content" placeholder="What should your agents remember?" required></textarea>
+				<textarea bind:this={recordInput} bind:value={draft} id="record-content" class="textarea min-h-28" name="content" placeholder="What should your agents remember?" aria-keyshortcuts="Control+K Meta+K" required></textarea>
 			</label>
 			<div class="grid gap-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
 				<label class="label">Memory kind

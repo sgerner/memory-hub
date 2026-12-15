@@ -1,8 +1,12 @@
+import asyncio
 import contextlib
 import importlib.util
 import os
 import re
+import socket
 import sys
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -200,12 +204,54 @@ def _simulate_worker_restart(module):
         module.search_generation = 0
         module.local_search_generations.clear()
         module.search_cache.clear()
+    module._reset_redis_cooldown()
+
+
+@contextlib.contextmanager
+def _blackhole_tcp_server():
+    """Local TCP listener that accepts connections and never replies."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(16)
+    server.settimeout(0.05)
+    port = server.getsockname()[1]
+    stop_event = threading.Event()
+    accepted: list[socket.socket] = []
+
+    def _accept_loop():
+        while not stop_event.is_set():
+            try:
+                conn, _addr = server.accept()
+                accepted.append(conn)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    thread = threading.Thread(target=_accept_loop, daemon=True)
+    thread.start()
+    try:
+        yield f"redis://127.0.0.1:{port}/0"
+    finally:
+        stop_event.set()
+        thread.join(timeout=1.0)
+        for conn in accepted:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        try:
+            server.close()
+        except OSError:
+            pass
 
 
 class SearchCacheGenerationTokenTests(unittest.TestCase):
     def setUp(self):
         self.fake_redis = FakeRedis()
         _simulate_worker_restart(api)
+        mv._reset_redis_cooldown()
         self._orig_api_redis = api.redis_client
         self._orig_mv_redis = mv.redis_client
         api.redis_client = self.fake_redis
@@ -215,6 +261,7 @@ class SearchCacheGenerationTokenTests(unittest.TestCase):
         api.redis_client = self._orig_api_redis
         mv.redis_client = self._orig_mv_redis
         _simulate_worker_restart(api)
+        mv._reset_redis_cooldown()
 
     def _run_search_multi(self, query_obj, db_state_by_category: dict[str, list[dict]], call_log: list[str]):
         def fake_search_category_parallel(category, *args, **kwargs):
@@ -581,6 +628,215 @@ class SearchCacheGenerationTokenTests(unittest.TestCase):
             block = service_block(svc)
             self.assertIn("REDIS_URL: ${REDIS_URL:-redis://search-cache:6379/0}", block)
             self.assertNotIn("AGENTMEMORY_TOKEN", block)
+
+    def test_redis_client_timeout_arguments_and_env_clamping(self):
+        for mod in (api, mv):
+            self.assertEqual(mod.REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS, 0.25)
+            self.assertEqual(mod.REDIS_SOCKET_TIMEOUT_SECONDS, 0.25)
+            self.assertEqual(mod.REDIS_FAILURE_COOLDOWN_SECONDS, 10.0)
+
+            # Empty/whitespace REDIS_URL disables Redis cleanly.
+            self.assertIsNone(mod._create_redis_client(""))
+            self.assertIsNone(mod._create_redis_client("   "))
+
+            # Invalid, non-finite, or non-positive env values clamp to safe defaults.
+            for bad_val in ("", "   ", "0", "-1", "-0.5", "not-a-number", "nan", "inf", "-inf"):
+                with patch.dict(os.environ, {"TEST_REDIS_FLOAT_ENV": bad_val}, clear=False):
+                    self.assertEqual(mod._parse_positive_float_env("TEST_REDIS_FLOAT_ENV", 0.25), 0.25)
+                    self.assertEqual(mod._parse_positive_float_env("TEST_REDIS_FLOAT_ENV", 10.0), 10.0)
+
+            with patch.dict(os.environ, {"TEST_REDIS_FLOAT_ENV": "0.75"}, clear=False):
+                self.assertEqual(mod._parse_positive_float_env("TEST_REDIS_FLOAT_ENV", 0.25), 0.75)
+
+            # Client factory passes bounded timeout kwargs and retry_on_timeout=False.
+            fake_redis_mod = types.SimpleNamespace(
+                Redis=types.SimpleNamespace(from_url=MagicMock(return_value="client-sentinel"))
+            )
+            with patch.object(mod, "redis", fake_redis_mod):
+                client = mod._create_redis_client(
+                    "redis://search-cache:6379/0",
+                    connect_timeout=0.25,
+                    socket_timeout=0.25,
+                )
+            self.assertEqual(client, "client-sentinel")
+            fake_redis_mod.Redis.from_url.assert_called_once_with(
+                "redis://search-cache:6379/0",
+                decode_responses=True,
+                socket_connect_timeout=0.25,
+                socket_timeout=0.25,
+                retry_on_timeout=False,
+            )
+
+    def test_blackhole_tcp_socket_bounds_api_and_worker_stalls_under_threshold(self):
+        if api.redis is None or mv.redis is None:
+            self.skipTest("redis package not installed")
+
+        with _blackhole_tcp_server() as blackhole_url:
+            api_client = api._create_redis_client(
+                blackhole_url, connect_timeout=0.25, socket_timeout=0.25
+            )
+            mv_client = mv._create_redis_client(
+                blackhole_url, connect_timeout=0.25, socket_timeout=0.25
+            )
+            try:
+                api.redis_client = api_client
+                mv.redis_client = mv_client
+
+                # Multi-category invalidation times out on first category, activates cooldown, and breaks.
+                api._reset_redis_cooldown()
+                t0 = time.monotonic()
+                with self.assertLogs(api.logger, level="WARNING"):
+                    api.invalidate_search_cache(["agent", "emails", "code"])
+                api_inv_elapsed = time.monotonic() - t0
+                self.assertLess(api_inv_elapsed, 1.5)
+                self.assertTrue(api._redis_in_cooldown())
+
+                # Token lookup also bounds stall and falls back to local tokens.
+                api._reset_redis_cooldown()
+                t1 = time.monotonic()
+                with self.assertLogs(api.logger, level="WARNING"):
+                    tokens, use_redis = api._get_search_generation_tokens(["agent", "emails"])
+                api_tok_elapsed = time.monotonic() - t1
+                self.assertLess(api_tok_elapsed, 1.5)
+                self.assertFalse(use_redis)
+                self.assertEqual(tokens["mode"], "local")
+                self.assertTrue(api._redis_in_cooldown())
+
+                # Embedding worker invalidation also bounds stall and activates cooldown.
+                mv._reset_redis_cooldown()
+                t2 = time.monotonic()
+                with self.assertLogs(mv.logger, level="WARNING"):
+                    mv.invalidate_search_cache_category("agent")
+                mv_elapsed = time.monotonic() - t2
+                self.assertLess(mv_elapsed, 1.5)
+                self.assertTrue(mv._redis_in_cooldown())
+            finally:
+                api_client.close()
+                mv_client.close()
+
+    def test_cooldown_short_circuits_multi_category_invalidation_and_recovers_after_expiry(self):
+        # 1) API multi-category invalidation breaks after first failure and updates all local tokens.
+        self.fake_redis.fail_on.add("set")
+        with self.assertLogs(api.logger, level="WARNING"):
+            api.invalidate_search_cache(["agent", "emails", "code"])
+
+        # Only the first category attempted Redis SET before breaking out of the loop.
+        self.assertEqual(len(self.fake_redis.set_calls), 1)
+        self.assertEqual(self.fake_redis.set_calls[0][0], "memorex:search:gen:agent")
+        self.assertTrue(api._redis_in_cooldown())
+
+        # Local tokens were updated for every requested category.
+        local_tokens = api._local_search_generation_tokens(["agent", "emails", "code"])["tokens"]
+        self.assertNotEqual(local_tokens["agent"], "0")
+        self.assertNotEqual(local_tokens["emails"], "0")
+        self.assertNotEqual(local_tokens["code"], "0")
+
+        # Subsequent calls during cooldown short-circuit without touching Redis.
+        api.invalidate_search_cache(["documents", "obsidian"])
+        tokens, use_redis = api._get_search_generation_tokens(["agent"])
+        self.assertFalse(use_redis)
+        self.assertEqual(tokens["mode"], "local")
+        self.assertIsNone(api.get_cached_search("memorex:search:missing-key", use_redis=True))
+        api.put_cached_search("memorex:search:local-only", {"results": []}, use_redis=True)
+
+        self.assertEqual(len(self.fake_redis.set_calls), 1)
+        self.assertEqual(len(self.fake_redis.mget_calls), 0)
+        self.assertEqual(len(self.fake_redis.get_calls), 0)
+        self.assertEqual(len(self.fake_redis.setex_calls), 0)
+
+        # Once cooldown expires and Redis recovers, Redis calls resume.
+        self.fake_redis.fail_on.clear()
+        with api.search_cache_lock:
+            api.redis_cooldown_until = time.monotonic() - 1.0
+        api.invalidate_search_cache(["agent", "emails"])
+        self.assertEqual(len(self.fake_redis.set_calls), 3)
+
+        # 2) Worker invalidation short-circuits during cooldown and resumes after expiry.
+        self.fake_redis.set_calls.clear()
+        self.fake_redis.fail_on.add("set")
+        with self.assertLogs(mv.logger, level="WARNING"):
+            mv.invalidate_search_cache_category("agent")
+        self.assertEqual(len(self.fake_redis.set_calls), 1)
+        self.assertTrue(mv._redis_in_cooldown())
+
+        mv.invalidate_search_cache_category("emails")
+        self.assertEqual(len(self.fake_redis.set_calls), 1)
+
+        self.fake_redis.fail_on.clear()
+        with mv._redis_cooldown_lock:
+            mv.redis_cooldown_until = time.monotonic() - 1.0
+        mv.invalidate_search_cache_category("emails")
+        self.assertEqual(len(self.fake_redis.set_calls), 2)
+
+    def test_process_row_releases_db_lock_before_cache_invalidation(self):
+        invalidation_started = threading.Event()
+        allow_invalidation_finish = threading.Event()
+        invalidated_categories: list[str] = []
+
+        def blocking_invalidate(category: str) -> None:
+            invalidated_categories.append(category)
+            invalidation_started.set()
+            allow_invalidation_finish.wait(timeout=2.0)
+
+        async def _scenario():
+            db_lock = asyncio.Lock()
+            conn = _SimpleConnection(_SimpleCursor(rowcount=1))
+            row = {
+                "id": 77,
+                "document": "hello world",
+                "embedding_started_at": "1699999999.0",
+                "embedding_attempts": 1,
+            }
+
+            with patch.object(mv, "get_embedding", return_value=[0.1, 0.2]), \
+                 patch.object(mv, "invalidate_search_cache_category", side_effect=blocking_invalidate):
+                task = asyncio.create_task(
+                    mv.process_row(None, "memory_agent", row, conn, db_lock)
+                )
+
+                # Wait until DB update finished and invalidation has started in thread pool.
+                deadline = time.monotonic() + 2.0
+                while not invalidation_started.is_set():
+                    if time.monotonic() > deadline:
+                        self.fail("Timed out waiting for cache invalidation to start")
+                    await asyncio.sleep(0.01)
+
+                # db_lock MUST already be unlocked while Redis invalidation is blocked.
+                acquired_while_invalidating = False
+                try:
+                    await asyncio.wait_for(db_lock.acquire(), timeout=0.5)
+                    acquired_while_invalidating = True
+                finally:
+                    if acquired_while_invalidating:
+                        db_lock.release()
+
+                allow_invalidation_finish.set()
+                updated = await task
+
+            self.assertTrue(acquired_while_invalidating)
+            self.assertTrue(updated)
+            self.assertEqual(conn.commit_count, 1)
+            self.assertEqual(invalidated_categories, ["agent"])
+
+        asyncio.run(_scenario())
+
+    def test_process_row_skips_cache_invalidation_when_lease_not_updated(self):
+        async def _scenario():
+            db_lock = asyncio.Lock()
+            conn = _SimpleConnection(_SimpleCursor(rowcount=0))
+            row = {
+                "id": 78,
+                "document": "stale lease doc",
+                "embedding_started_at": "1699999999.0",
+                "embedding_attempts": 1,
+            }
+            with patch.object(mv, "get_embedding", return_value=[0.1, 0.2]), \
+                 patch.object(mv, "invalidate_search_cache_category") as mock_invalidate:
+                updated = await mv.process_row(None, "memory_agent", row, conn, db_lock)
+            self.assertFalse(updated)
+            mock_invalidate.assert_not_called()
+
+        asyncio.run(_scenario())
 
 
 if __name__ == "__main__":

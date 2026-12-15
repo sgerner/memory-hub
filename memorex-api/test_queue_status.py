@@ -172,13 +172,30 @@ class QueueStatusTests(unittest.TestCase):
         self.assertIn("UNION ALL", sql)
         self.assertEqual(params, sorted(categories))
         self.assertIn(
-            "(embedding IS NULL AND COALESCE(LOWER(embedding_status), 'pending') != 'failed') OR (LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL)",
+            "(embedding IS NULL AND COALESCE(LOWER(embedding_status), 'pending') != 'failed') OR (LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR LOWER(embedding_status) IS NULL)",
             sql,
         )
         self.assertIn("LOWER(needs_enrichment) IN ('true', '1', 'yes')", sql)
 
         self.assertEqual(result["categories"], counts_map)
         self.assertEqual(result["totals"], {"embedding_pending": 14, "enrichment_pending": 11})
+
+    def test_queue_status_query_uses_indexed_lower_null_predicate_per_category(self):
+        categories = ["agent", "code", "documents", "emails", "obsidian"]
+        category_tables = [(cat, f"memory_{cat}") for cat in categories]
+        tables_columns = {f"memory_{cat}": set(self.FULL_COLS) for cat in categories}
+
+        sql, params = main.build_queue_status_query(category_tables, tables_columns)
+
+        self.assertIsNotNone(sql)
+        self.assertEqual(params, categories)
+        self.assertNotIn("OR embedding_status IS NULL", sql)
+        self.assertEqual(sql.count("LOWER(embedding_status) IS NULL"), len(categories))
+        branches = sql.split(" UNION ALL ")
+        self.assertEqual(len(branches), len(categories))
+        for branch in branches:
+            self.assertEqual(branch.count("LOWER(embedding_status) IS NULL"), 1)
+            self.assertNotIn("OR embedding_status IS NULL", branch)
 
     def test_missing_tables_omitted_and_not_cached(self):
         categories = {"agent", "emails", "obsidian", "documents", "code"}

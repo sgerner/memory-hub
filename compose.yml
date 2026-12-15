@@ -239,13 +239,28 @@ services:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/obsidian-worker:/obsidian-worker:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/github-worker:/github-worker:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
-    depends_on:
-      - memory-db
     networks:
       - memory-internal
     labels:
       - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
+  db-restore:
+    image: pgvector/pgvector:pg16
+    profiles: ["tools"]
+    restart: "no"
+    environment:
+      PGHOST: ${POSTGRES_HOST:-memory-db}
+      PGPORT: ${POSTGRES_PORT:-5432}
+      PGDATABASE: ${POSTGRES_DB:-agentmemory}
+      PGUSER: ${POSTGRES_USER:-admin}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - 'pg_restore --dbname="$$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges /backups/agentmemory-db'
+    volumes:
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/backups:/backups:ro
+    networks:
+      - memory-internal
   memory-agent-gateway:
     build: ./agent-gateway
     container_name: memory-agent-gateway

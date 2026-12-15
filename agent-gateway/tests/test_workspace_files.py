@@ -540,3 +540,178 @@ def test_concurrent_sequential_appends_with_fresh_sha(root):
     lines = [line for line in final.splitlines() if line]
     assert len(lines) == len(set(lines))
     assert all(line in {"0", "1", "2", "3"} for line in lines)
+
+
+def test_list_single_pass_and_warm_cache_reads(root, monkeypatch):
+    for index in range(50):
+        create(root, f"file_{index:02d}.txt", f"payload-{index}")
+
+    if hasattr(workspace_files, "_UTF8_CACHE_LOCK"):
+        with workspace_files._UTF8_CACHE_LOCK:
+            workspace_files._UTF8_VALIDATION_CACHE.clear()
+
+    read_calls = 0
+    decode_calls = 0
+    orig_read = workspace_files._read_existing
+    orig_decode = workspace_files._decode
+
+    def counting_read(root_fd, name):
+        nonlocal read_calls
+        read_calls += 1
+        return orig_read(root_fd, name)
+
+    def counting_decode(data):
+        nonlocal decode_calls
+        decode_calls += 1
+        return orig_decode(data)
+
+    monkeypatch.setattr(workspace_files, "_read_existing", counting_read)
+    monkeypatch.setattr(workspace_files, "_decode", counting_decode)
+
+    cold = run(str(root), "list", {"offset": 0, "limit": 10})
+    assert cold["total"] == 50
+    assert len(cold["files"]) == 10
+    assert cold["next_offset"] == 10
+    assert [f["name"] for f in cold["files"]] == [f"file_{i:02d}.txt" for i in range(10)]
+    assert read_calls <= 50
+    assert decode_calls <= 50
+
+    read_calls = 0
+    decode_calls = 0
+    warm = run(str(root), "list", {"offset": 0, "limit": 10})
+    assert warm == cold
+    assert read_calls == 10
+    assert decode_calls == 10
+
+
+def test_list_excludes_off_page_invalid_utf8_from_total(root):
+    for index in range(15):
+        create(root, f"file_{index:02d}.txt", f"ok-{index}")
+    # Invalid UTF-8 before offset and after offset + limit
+    (root / "file_00.txt").write_bytes(b"\xff\xfe bad-before")
+    (root / "file_14.txt").write_bytes(b"\xff\xfe bad-after")
+
+    page = run(str(root), "list", {"offset": 2, "limit": 5})
+    assert page["total"] == 13
+    assert [f["name"] for f in page["files"]] == [
+        "file_03.txt",
+        "file_04.txt",
+        "file_05.txt",
+        "file_06.txt",
+        "file_07.txt",
+    ]
+    assert page["next_offset"] == 7
+
+    # Warm call must return the exact same result and total
+    warm = run(str(root), "list", {"offset": 2, "limit": 5})
+    assert warm == page
+
+
+def test_list_cache_invalidates_on_overwrite_and_replace(root):
+    for index in range(12):
+        create(root, f"file_{index:02d}.txt", f"v1-{index}")
+
+    first = run(str(root), "list", {"offset": 0, "limit": 5})
+    assert first["total"] == 12
+
+    # Overwrite an off-page file with invalid UTF-8 bytes
+    (root / "file_10.txt").write_bytes(b"\x80\x81 invalid")
+    second = run(str(root), "list", {"offset": 0, "limit": 5})
+    assert second["total"] == 11
+
+    # Overwrite it back to valid UTF-8
+    (root / "file_10.txt").write_text("valid again", encoding="utf-8")
+    third = run(str(root), "list", {"offset": 0, "limit": 5})
+    assert third["total"] == 12
+
+    # Replace an on-page file via workspace_files.run and verify fresh sha256/size
+    replace_res = run(
+        str(root),
+        "replace",
+        {
+            "name": "file_00.txt",
+            "content": "updated-content",
+            "expectedSha256": sha("v1-0"),
+        },
+    )
+    assert replace_res["sha256"] == sha("updated-content")
+    fourth = run(str(root), "list", {"offset": 0, "limit": 5})
+    assert fourth["total"] == 12
+    assert fourth["files"][0]["sha256"] == sha("updated-content")
+    assert fourth["files"][0]["size"] == len("updated-content")
+
+
+def test_list_rejects_symlinks_hardlinks_and_oversized_live_after_warm_cache(
+    root, tmp_path
+):
+    for index in range(12):
+        create(root, f"file_{index:02d}.txt", f"ok-{index}")
+
+    # Warm the cache for all 12 files
+    initial = run(str(root), "list", {"offset": 0, "limit": 5})
+    assert initial["total"] == 12
+
+    # 1. Replace an off-page cached file with a symlink
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    (root / "file_09.txt").unlink()
+    (root / "file_09.txt").symlink_to(outside)
+
+    # 2. Add a hard link to an off-page cached file (st_nlink becomes 2)
+    os.link(root / "file_10.txt", tmp_path / "extra_hardlink.txt")
+
+    # 3. Grow an off-page cached file beyond MAX_FILE_BYTES
+    (root / "file_11.txt").write_bytes(b"x" * (workspace_files.MAX_FILE_BYTES + 1))
+
+    listed = run(str(root), "list", {"offset": 0, "limit": 5})
+    assert listed["total"] == 9
+    all_listed = run(str(root), "list", {"offset": 0, "limit": 20})
+    listed_names = [f["name"] for f in all_listed["files"]]
+    assert "file_09.txt" not in listed_names
+    assert "file_10.txt" not in listed_names
+    assert "file_11.txt" not in listed_names
+
+
+def test_list_does_not_cache_transient_read_errors(root, monkeypatch):
+    for index in range(12):
+        create(root, f"file_{index:02d}.txt", f"ok-{index}")
+
+    with workspace_files._UTF8_CACHE_LOCK:
+        workspace_files._UTF8_VALIDATION_CACHE.clear()
+
+    orig_read = workspace_files._read_existing
+    failed_once = False
+
+    def flaky_read(root_fd, name):
+        nonlocal failed_once
+        if name == "file_10.txt" and not failed_once:
+            failed_once = True
+            raise OSError("transient I/O error")
+        return orig_read(root_fd, name)
+
+    monkeypatch.setattr(workspace_files, "_read_existing", flaky_read)
+
+    first = run(str(root), "list", {"offset": 0, "limit": 5})
+    assert first["total"] == 11
+
+    second = run(str(root), "list", {"offset": 0, "limit": 5})
+    assert second["total"] == 12
+
+
+def test_utf8_validation_cache_lru_eviction(monkeypatch):
+    monkeypatch.setattr(workspace_files, "_UTF8_CACHE_MAX_ENTRIES", 3)
+    with workspace_files._UTF8_CACHE_LOCK:
+        workspace_files._UTF8_VALIDATION_CACHE.clear()
+
+    workspace_files._cache_set(("k1",), True)
+    workspace_files._cache_set(("k2",), True)
+    workspace_files._cache_set(("k3",), False)
+    # Touch k1 so k2 becomes least recently used
+    assert workspace_files._cache_get(("k1",)) is True
+    workspace_files._cache_set(("k4",), True)
+
+    assert workspace_files._cache_get(("k2",)) is None
+    assert workspace_files._cache_get(("k1",)) is True
+    assert workspace_files._cache_get(("k3",)) is False
+    assert workspace_files._cache_get(("k4",)) is True
+
