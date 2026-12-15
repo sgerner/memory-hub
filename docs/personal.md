@@ -101,13 +101,14 @@ Check the runtime can call work brief with an empty args object. It returns unre
 Use Python 3.10+ as the state owner with private, trusted source and target directories.
 
 ```sh
-snapshot="$HOME/private-snapshots/$(date +%Y%m%d-%H%M%S)"
+stamp="$(date +%Y%m%d-%H%M%S)"
+snapshot="$HUB_HOME/snapshots/$stamp"
 python3 scripts/backup-personal-state.py backup "$HUB_HOME/state" "$snapshot"
 python3 scripts/backup-personal-state.py verify "$snapshot"
-python3 scripts/backup-personal-state.py restore "$snapshot" "$snapshot-check"
+python3 scripts/backup-personal-state.py restore "$snapshot" "$HUB_HOME/restore-checks/$stamp"
 ```
 
-If mailbox actions are active add --mail-journal /path/to/journal-volume to backup. The isolated target contains activity.sqlite, optional work.sqlite, files/ and optional mail/actions.sqlite. Each database uses its own SQLite online snapshot. The workspace is locked during file copying. Stop writers first if you require a single point in time across services. Restore only to a new directory, inspect it and stop services before switching state. Keep the existing journal safe and reconcile pending actions before resuming mail. Credentials, grants, original sources and the main database require separate recovery. Snapshots contain private data. Use encrypted off-host storage. Checksums detect corruption and do not authenticate a maliciously replaced snapshot.
+Keep restore checks outside `"$HUB_HOME/snapshots"` so off-host pulls only see completed snapshots. If mailbox actions are active add `--mail-journal "$MEMORY_DATA_DIR/backups/mail-journal"` to backup (see [mail recovery](mail.md#agent-access-and-recovery) for staging instructions). The isolated target contains activity.sqlite, optional work.sqlite, files/ and optional mail/actions.sqlite. Each database uses its own SQLite online snapshot. The workspace is locked during file copying. Stop writers first if you require a single point in time across services. Restore only to a new directory, inspect it and stop services before switching state. Keep the existing journal safe and reconcile pending actions before resuming mail. Credentials, grants, original sources and the main database require separate recovery. Snapshots contain private data. Use encrypted off-host storage. Checksums detect corruption and do not authenticate a maliciously replaced snapshot.
 
 ### Adaptive recall
 
@@ -139,15 +140,21 @@ Existing direct workspace actions are unchanged. Mail sending remains in Mail.
 ### Off-host personal recovery
 
 Run `scripts/pull-personal-backup.sh user@host` from a second trusted machine.
-The script pulls the latest completed personal snapshot using SSH into a
-user-private directory under ~/.local/share/personal-hub/offsite. It verifies
-checksums, SQLite integrity, and an isolated restore on every run. These
-snapshots contain private plaintext. Use an encrypted disk. They exclude client
-secrets, external vault data and the primary PostgreSQL database. Retention is
-manual on the second host. The optional systemd user timer assumes a checkout
-at ~/code/memory-hub and unattended SSH access. Copy deploy/systemd/personal-backup@.*
-to ~/.config/systemd/user, reload and enable the timer with an escaped SSH host
-as instance. Check journal output for recent restore dates.
+By default the script searches `.local/share/personal-hub/snapshots` on the remote
+host (matching `"$HUB_HOME/snapshots"`) and pulls the latest completed personal
+snapshot using SSH into a user-private directory under
+`~/.local/share/personal-hub/offsite`. To pull from a different remote snapshot
+directory, pass it as the third argument (`scripts/pull-personal-backup.sh user@host "$HOME/.local/share/personal-hub/offsite" /path/to/snapshots`)
+or set `PERSONAL_BACKUP_REMOTE_DIR`. It verifies checksums, SQLite integrity,
+and an isolated restore on every run. These snapshots contain private plaintext.
+Use an encrypted disk. They exclude client secrets, external vault data and the
+primary PostgreSQL database. Retention is manual on the second host. The optional
+systemd user timer assumes a checkout at `~/code/memory-hub` and unattended SSH
+access. Copy `deploy/systemd/personal-backup@.*` to `~/.config/systemd/user`,
+reload and enable the timer with an escaped SSH host as instance; use a systemd
+drop-in (`systemctl --user edit personal-backup@<host>.service`) to set
+`PERSONAL_BACKUP_REMOTE_DIR` when using a custom remote path. Check journal
+output for recent restore dates.
 
 ## Personal pilot
 

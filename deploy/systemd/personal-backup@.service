@@ -4,5 +4,9 @@ Description=Pull and verify Memory Hub snapshot from %I
 [Service]
 Type=oneshot
 UMask=0077
+# To override the remote snapshot directory (default: .local/share/personal-hub/snapshots),
+# add a drop-in via `systemctl --user edit personal-backup@<host>.service`:
+#   [Service]
+#   Environment=PERSONAL_BACKUP_REMOTE_DIR=/path/to/snapshots
 ExecStart=%h/code/memory-hub/scripts/pull-personal-backup.sh %I
 TimeoutStartSec=30min
