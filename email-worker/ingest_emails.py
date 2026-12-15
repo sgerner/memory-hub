@@ -26,6 +26,7 @@ from pypdf import PdfReader
 import docx2txt
 from dotenv import load_dotenv
 from datetime import datetime, timezone
+from typing import NamedTuple, Optional
 
 load_dotenv()
 
@@ -88,7 +89,13 @@ STATE_PATH = "/app/config/state.json"
 ACCOUNTS_PATH = "/app/config/accounts.json"
 SETTINGS_PATH = "/app/config/settings.json"
 HEADER_REPAIR_STATE_PATH = os.getenv("HEADER_REPAIR_STATE_PATH", "/app/config/header-repair-state.json")
+DEAD_LETTER_PATH = os.getenv("DEAD_LETTER_PATH", "/app/config/dead-letter.json")
 STATUS_PATH = os.getenv("STATUS_PATH", "/app/status/email-worker.json")
+DEFAULT_CONTENT_LIMIT = _parse_positive_int_env("CONTENT_LIMIT", 100000)
+DEFAULT_DEAD_LETTER_MAX_ENTRIES = _parse_positive_int_env("DEAD_LETTER_MAX_ENTRIES", 500)
+PUSH_OK = "ok"
+PERMANENT_FAILURE = "permanent"
+TRANSIENT_FAILURE = "transient"
 QUARANTINE_FLAGS = {'\\trash', '\\spam', '\\junk', '\\deleted'}
 QUARANTINE_NAMES = {'spam', 'junk', 'junk e-mail', 'trash', 'deleted', 'deleted items', 'deleted messages', 'bulk mail'}
 DRAFT_FLAGS = {'\\drafts'}
@@ -103,6 +110,46 @@ _MAX_REFERENCES = 200
 
 session = requests.Session()
 session.headers.update({"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"})
+
+
+class PushResult(NamedTuple):
+    status: str
+    memory_id: Optional[str] = None
+    error: Optional[str] = None
+
+    def __bool__(self):
+        return self.status == PUSH_OK
+
+
+def classify_http_status(status_code):
+    # Auth and throttling failures are worker-wide, not per-message: defer the
+    # account instead of isolating individual emails.
+    if 400 <= status_code < 500 and status_code not in (401, 403, 404, 408, 429):
+        return PERMANENT_FAILURE
+    return TRANSIENT_FAILURE
+
+
+def _response_error_detail(response, status_code):
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            detail = payload.get("detail") or payload.get("message")
+            if detail:
+                return f"HTTP {status_code}: {detail}"
+    except Exception:
+        pass
+    text = getattr(response, "text", None)
+    if isinstance(text, str) and text.strip():
+        return f"HTTP {status_code}: {text.strip()[:200]}"
+    return f"HTTP {status_code}"
+
+
+def _normalize_push_result(result):
+    if isinstance(result, PushResult):
+        return result
+    if result:
+        return PushResult(PUSH_OK, None, None)
+    return PushResult(TRANSIENT_FAILURE, None, None)
 
 
 class DisallowedIMAPHostError(ValueError):
@@ -472,7 +519,9 @@ def load_settings():
     settings = {
         "batch_size": DEFAULT_BATCH_SIZE,
         "sleep_interval": DEFAULT_SLEEP_INTERVAL,
-        "attachment_text_limit": 50000
+        "attachment_text_limit": 50000,
+        "content_limit": DEFAULT_CONTENT_LIMIT,
+        "dead_letter_max_entries": DEFAULT_DEAD_LETTER_MAX_ENTRIES,
     }
     try:
         with open(SETTINGS_PATH, 'r', encoding='utf-8') as f:
@@ -493,6 +542,185 @@ def save_state(state):
     with open(temp_path, 'w', encoding='utf-8') as f:
         f.write(payload)
     os.replace(temp_path, STATE_PATH)
+
+
+def load_dead_letters(path=None):
+    target_path = path or DEAD_LETTER_PATH
+    try:
+        with open(target_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {"version": 1, "accounts": {}}
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        logger.warning("Could not load dead-letter ledger %s: %s", target_path, exc)
+        return {"version": 1, "accounts": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
+        return {"version": 1, "accounts": {}}
+    return data
+
+
+def save_dead_letters(ledger, path=None):
+    target_path = path or DEAD_LETTER_PATH
+    target_dir = os.path.dirname(os.path.abspath(target_path))
+    if target_dir:
+        os.makedirs(target_dir, exist_ok=True)
+    temp_path = f"{target_path}.tmp"
+    payload = json.dumps(ledger)
+    with open(temp_path, 'w', encoding='utf-8') as f:
+        f.write(payload)
+    os.replace(temp_path, target_path)
+
+
+def _iter_account_dead_letters(ledger, account_name):
+    accounts = ledger.get("accounts")
+    if not isinstance(accounts, dict):
+        return
+    account_bucket = accounts.get(account_name)
+    if not isinstance(account_bucket, dict):
+        return
+    for folder_name, folder_bucket in account_bucket.items():
+        if not isinstance(folder_bucket, dict):
+            continue
+        for uidvalidity, epoch_bucket in folder_bucket.items():
+            if not isinstance(epoch_bucket, dict):
+                continue
+            for uid_key, entry in epoch_bucket.items():
+                if isinstance(entry, dict):
+                    yield folder_name, uidvalidity, uid_key, entry
+
+
+def count_dead_letters(ledger, account_name=None):
+    accounts = ledger.get("accounts")
+    if not isinstance(accounts, dict):
+        return 0
+    if account_name is not None:
+        return sum(1 for _ in _iter_account_dead_letters(ledger, account_name))
+    return sum(
+        sum(1 for _ in _iter_account_dead_letters(ledger, acct))
+        for acct in accounts
+    )
+
+
+def _cleanup_dead_letter_hierarchy(ledger, account_name, folder_name=None, uidvalidity=None):
+    accounts = ledger.get("accounts")
+    if not isinstance(accounts, dict):
+        return
+    account_bucket = accounts.get(account_name)
+    if not isinstance(account_bucket, dict):
+        return
+    if folder_name is not None:
+        folder_bucket = account_bucket.get(folder_name)
+        if isinstance(folder_bucket, dict):
+            if uidvalidity is not None:
+                epoch_bucket = folder_bucket.get(uidvalidity)
+                if isinstance(epoch_bucket, dict) and not epoch_bucket:
+                    del folder_bucket[uidvalidity]
+            if not folder_bucket:
+                del account_bucket[folder_name]
+    if not account_bucket:
+        del accounts[account_name]
+
+
+def remove_dead_letter(ledger, account_name, folder_name, uidvalidity, uid):
+    accounts = ledger.get("accounts")
+    if not isinstance(accounts, dict):
+        return False
+    account_bucket = accounts.get(account_name)
+    if not isinstance(account_bucket, dict):
+        return False
+    folder_bucket = account_bucket.get(folder_name)
+    if not isinstance(folder_bucket, dict):
+        return False
+    epoch_key = str(uidvalidity)
+    epoch_bucket = folder_bucket.get(epoch_key)
+    if not isinstance(epoch_bucket, dict):
+        return False
+    uid_key = str(int(uid)) if str(uid).isdigit() else str(uid)
+    if uid_key not in epoch_bucket:
+        return False
+    del epoch_bucket[uid_key]
+    _cleanup_dead_letter_hierarchy(ledger, account_name, folder_name, epoch_key)
+    return True
+
+
+def prune_dead_letters_for_uidvalidity(ledger, account_name, folder_name, current_uidvalidity):
+    accounts = ledger.get("accounts")
+    if not isinstance(accounts, dict):
+        return 0
+    account_bucket = accounts.get(account_name)
+    if not isinstance(account_bucket, dict):
+        return 0
+    folder_bucket = account_bucket.get(folder_name)
+    if not isinstance(folder_bucket, dict):
+        return 0
+    stale_epochs = [
+        stored_validity
+        for stored_validity in list(folder_bucket.keys())
+        if not _same_uidvalidity(stored_validity, current_uidvalidity)
+    ]
+    pruned = 0
+    for stale_validity in stale_epochs:
+        epoch_bucket = folder_bucket.pop(stale_validity, None)
+        if isinstance(epoch_bucket, dict):
+            pruned += len(epoch_bucket)
+    if stale_epochs:
+        _cleanup_dead_letter_hierarchy(ledger, account_name, folder_name)
+    return pruned
+
+
+def record_dead_letter(
+    ledger,
+    *,
+    account_name,
+    folder_name,
+    uidvalidity,
+    uid,
+    operation,
+    error,
+    subject="",
+    message_id="",
+    max_entries=None,
+):
+    accounts = ledger.setdefault("accounts", {})
+    account_bucket = accounts.setdefault(account_name, {})
+    folder_bucket = account_bucket.setdefault(folder_name, {})
+    epoch_key = str(uidvalidity)
+    epoch_bucket = folder_bucket.setdefault(epoch_key, {})
+    uid_int = int(uid)
+    uid_key = str(uid_int)
+
+    epoch_bucket[uid_key] = {
+        "account": sanitize_str(account_name),
+        "folder": sanitize_str(folder_name),
+        "uidvalidity": epoch_key,
+        "uid": uid_int,
+        "operation": sanitize_str(operation) or "ingest",
+        "error": sanitize_str(error),
+        "subject": sanitize_str(subject),
+        "message_id": normalize_message_id(message_id),
+        "recorded_at": utc_now(),
+    }
+
+    cap = max(1, int(max_entries if max_entries is not None else DEFAULT_DEAD_LETTER_MAX_ENTRIES))
+    entries = list(_iter_account_dead_letters(ledger, account_name))
+    excess = len(entries) - cap
+    if excess > 0:
+        newest_key = (folder_name, epoch_key, uid_key)
+        evictable = [
+            item for item in entries
+            if (item[0], item[1], item[2]) != newest_key
+        ]
+        evictable.sort(
+            key=lambda item: (
+                str(item[3].get("recorded_at", "")),
+                item[0],
+                item[1],
+                int(item[2]) if str(item[2]).isdigit() else 0,
+            )
+        )
+        for evict_folder, evict_validity, evict_uid, _entry in evictable[:excess]:
+            remove_dead_letter(ledger, account_name, evict_folder, evict_validity, evict_uid)
+    return True
 
 
 class StateCheckpointer:
@@ -763,14 +991,22 @@ def classify_folder(flags, folder_name, delimiter=None, special_use_flags=()):
         return "quarantine"
     return "normal"
 
-def push_to_memory(email_data):
+def push_to_memory(email_data, content_limit=None):
     try:
         # Construct content
         content = f"Subject: {sanitize_str(email_data['subject'])}\n"
         content += f"From: {sanitize_str(email_data['from'])}\n"
         content += f"Date: {sanitize_str(email_data['date'])}\n\n"
-        
-        body_clean = sanitize_str(email_data['body'])
+
+        raw_limit = content_limit if content_limit is not None else email_data.get("content_limit", DEFAULT_CONTENT_LIMIT)
+        try:
+            effective_limit = int(raw_limit)
+        except (TypeError, ValueError):
+            effective_limit = DEFAULT_CONTENT_LIMIT
+        if effective_limit < 0:
+            effective_limit = DEFAULT_CONTENT_LIMIT
+
+        body_clean = sanitize_str(email_data['body'])[:effective_limit]
         content += f"Body:\n{body_clean}"
 
         payload = {
@@ -793,22 +1029,34 @@ def push_to_memory(email_data):
         }
 
         resp = session.post(f"{AGENTMEMORY_URL}/remember", json=payload, timeout=35)
-        if resp.status_code not in [200, 201]:
-            logger.error(f"Agentmemory error {resp.status_code}: {resp.text}")
-            return False
+        status_code = getattr(resp, "status_code", 200)
+        if status_code not in (200, 201):
+            detail = _response_error_detail(resp, status_code)
+            classification = classify_http_status(status_code)
+            logger.error("Agentmemory error (%s): %s", classification, detail)
+            return PushResult(classification, None, detail)
         try:
             result = resp.json()
         except (AttributeError, ValueError):
             result = None
         memory = result.get("memory") if isinstance(result, dict) else None
+        memory_id = str(memory.get("id")) if isinstance(memory, dict) and memory.get("id") is not None else None
         if isinstance(memory, dict) and memory.get("deduplicated"):
-            memory_id = memory.get("id")
-            if memory_id is not None and not reconcile_deduplicated_email(memory_id, email_data):
-                return False
-        return True
+            raw_memory_id = memory.get("id")
+            if raw_memory_id is not None and not reconcile_deduplicated_email(raw_memory_id, email_data):
+                return PushResult(TRANSIENT_FAILURE, None, "Failed to reconcile deduplicated email metadata")
+        return PushResult(PUSH_OK, memory_id, None)
     except Exception as e:
-        logger.error(f"Failed to push to memory: {e}")
-        return False
+        resp = getattr(e, "response", None)
+        resp_status = getattr(resp, "status_code", None)
+        if isinstance(resp_status, int) and resp_status >= 400:
+            classification = classify_http_status(resp_status)
+            detail = _response_error_detail(resp, resp_status)
+        else:
+            classification = TRANSIENT_FAILURE
+            detail = str(e)
+        logger.error("Failed to push to memory (%s): %s", classification, detail)
+        return PushResult(classification, None, detail)
 
 def delete_from_memory(email_data):
     try:
@@ -825,13 +1073,24 @@ def delete_from_memory(email_data):
             "reason": sanitize_str(email_data.get('reason', 'quarantine folder')),
         }
         resp = session.post(f"{AGENTMEMORY_URL}/delete-email", json=payload, timeout=35)
-        if resp.status_code not in [200, 201, 204]:
-            logger.error(f"Agentmemory delete error {resp.status_code}: {resp.text}")
-            return False
-        return True
+        status_code = getattr(resp, "status_code", 200)
+        if status_code not in (200, 201, 204):
+            detail = _response_error_detail(resp, status_code)
+            classification = classify_http_status(status_code)
+            logger.error("Agentmemory delete error (%s): %s", classification, detail)
+            return PushResult(classification, None, detail)
+        return PushResult(PUSH_OK, None, None)
     except Exception as e:
-        logger.error(f"Failed to delete memory: {e}")
-        return False
+        resp = getattr(e, "response", None)
+        resp_status = getattr(resp, "status_code", None)
+        if isinstance(resp_status, int) and resp_status >= 400:
+            classification = classify_http_status(resp_status)
+            detail = _response_error_detail(resp, resp_status)
+        else:
+            classification = TRANSIENT_FAILURE
+            detail = str(e)
+        logger.error("Failed to delete memory (%s): %s", classification, detail)
+        return PushResult(classification, None, detail)
 
 def save_account_cursor(state, account_name, account_state, folder_name, uid, uidvalidity, checkpointer=None):
     account_state[folder_name] = {"uid": int(uid), "uidvalidity": str(uidvalidity)}
@@ -842,7 +1101,94 @@ def save_account_cursor(state, account_name, account_state, folder_name, uid, ui
         save_state(state)
 
 
-def deferred_status(account_name, started_at, folders_seen, items_processed, items_total, deduplicated, reason=None):
+def _parse_rfc822_email(msg_data, attachment_text_limit):
+    raw_email = msg_data[b'RFC822']
+    msg = email.message_from_bytes(raw_email)
+    subject = decode_header_value(msg.get("Subject", "No Subject"))
+    from_ = msg.get("From")
+    to_ = msg.get("To")
+    date_ = str(msg_data[b'INTERNALDATE'])
+    message_id = normalize_message_id(msg.get("Message-ID"))
+    thread_headers = extract_thread_headers(msg)
+
+    body = ""
+    attachments = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            content_disposition = str(part.get("Content-Disposition", ""))
+            if "attachment" in content_disposition or part.get_filename():
+                filename = part.get_filename()
+                if filename:
+                    filename_str = decode_header_value(filename)
+                    attachments.append(filename_str)
+
+                    payload_bytes = part.get_payload(decode=True)
+                    if payload_bytes:
+                        ext = filename_str.lower().split('.')[-1]
+                        extracted_text = ""
+                        try:
+                            if ext == 'txt':
+                                extracted_text = payload_bytes.decode(errors='ignore')
+                            elif ext == 'pdf':
+                                pdf_file = io.BytesIO(payload_bytes)
+                                reader = PdfReader(pdf_file)
+                                extracted_text = "\n".join(
+                                    page.extract_text() or "" for page in reader.pages
+                                )
+                            elif ext == 'docx':
+                                docx_file = io.BytesIO(payload_bytes)
+                                extracted_text = docx2txt.process(docx_file)
+                        except Exception:
+                            pass
+
+                        if extracted_text.strip():
+                            body += f"\n\n--- Attachment Content: {filename_str} ---\n"
+                            body += extracted_text[:attachment_text_limit]
+                            body += "\n--- End Attachment ---"
+                continue
+
+            if part.get_content_type() == "text/plain" and not body:
+                try:
+                    body = part.get_payload(decode=True).decode(errors='ignore')
+                except Exception:
+                    pass
+            elif part.get_content_type() == "text/html" and not body:
+                try:
+                    html_body = part.get_payload(decode=True).decode(errors='ignore')
+                    body = clean_text(html_body)
+                except Exception:
+                    pass
+    else:
+        try:
+            body = msg.get_payload(decode=True).decode(errors='ignore')
+        except Exception:
+            pass
+
+    if attachments:
+        body += "\n\nAttachments: " + ", ".join(attachments)
+
+    return {
+        "subject": subject,
+        "from": from_,
+        "to": to_,
+        "date": date_,
+        "body": body,
+        "message_id": message_id,
+        **thread_headers,
+    }
+
+
+def deferred_status(
+    account_name,
+    started_at,
+    folders_seen,
+    items_processed,
+    items_total,
+    deduplicated,
+    reason=None,
+    failed_messages=None,
+    dead_letter_count=0,
+):
     save_status({
         "service": "email-worker",
         "status": "deferred",
@@ -856,6 +1202,8 @@ def deferred_status(account_name, started_at, folders_seen, items_processed, ite
             "folders_seen": folders_seen,
             "headers_fetched": items_total,
             "deduplicated": deduplicated,
+            "failed_messages": list(failed_messages or []),
+            "dead_letter_count": int(dead_letter_count),
         },
         "updated_at": utc_now(),
     })
@@ -875,6 +1223,17 @@ def process_account(account, settings):
     folders_seen = 0
     headers_fetched = 0
     deduplicated = 0
+    failed_messages = []
+    dead_letters = load_dead_letters()
+    dead_letters_dirty = False
+    dead_letter_max = max(1, int(settings.get("dead_letter_max_entries", DEFAULT_DEAD_LETTER_MAX_ENTRIES)))
+    content_limit = settings.get("content_limit", DEFAULT_CONTENT_LIMIT)
+
+    def flush_dead_letters():
+        nonlocal dead_letters_dirty
+        if dead_letters_dirty:
+            save_dead_letters(dead_letters)
+            dead_letters_dirty = False
 
     save_status({
         "service": "email-worker",
@@ -935,6 +1294,16 @@ def process_account(account, settings):
                     try:
                         selected = client.select_folder(folder_name, readonly=True)
                         uidvalidity = str(selected[b'UIDVALIDITY'])
+                        pruned = prune_dead_letters_for_uidvalidity(dead_letters, name, folder_name, uidvalidity)
+                        if pruned > 0:
+                            dead_letters_dirty = True
+                            logger.info(
+                                "Pruned %s stale dead-letter entries for %s/%s after UIDVALIDITY change to %s",
+                                pruned,
+                                name,
+                                folder_name,
+                                uidvalidity,
+                            )
                         cursor = account_state.get(folder_name)
                         # Legacy bare UIDs have no trusted epoch: rescan once safely.
                         last_uid = int(cursor.get("uid", 0)) if isinstance(cursor, dict) and str(cursor.get("uidvalidity")) == uidvalidity else 0
@@ -980,10 +1349,13 @@ def process_account(account, settings):
                     selected = client.select_folder(folder_name, readonly=True)
                     if str(selected[b'UIDVALIDITY']) != uidvalidity:
                         logger.warning("UIDVALIDITY changed while scanning %s; deferring account", folder_name)
+                        flush_dead_letters()
                         checkpointer.flush()
                         deferred_status(
                             name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
                             "UIDVALIDITY changed during scan; remaining email messages were deferred.",
+                            failed_messages=failed_messages,
+                            dead_letter_count=count_dead_letters(dead_letters, name),
                         )
                         return True
 
@@ -1039,7 +1411,7 @@ def process_account(account, settings):
                             save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
                             deduplicated += 1
                             continue
-                        if delete_from_memory({
+                        delete_result = _normalize_push_result(delete_from_memory({
                             "account_name": name,
                             "uid": uid,
                             "uidvalidity": uidvalidity,
@@ -1050,15 +1422,51 @@ def process_account(account, settings):
                             "folder": folder_name,
                             "message_id": summary["message_id"],
                             "reason": "quarantine folder",
-                        }):
+                        }))
+                        if delete_result.status == PUSH_OK:
                             save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
                             if key:
                                 purged_message_ids.add(key)
                             messages_processed += 1
                             continue
+                        if delete_result.status == PERMANENT_FAILURE:
+                            record_dead_letter(
+                                dead_letters,
+                                account_name=name,
+                                folder_name=folder_name,
+                                uidvalidity=uidvalidity,
+                                uid=uid,
+                                operation="delete",
+                                error=delete_result.error,
+                                subject=summary["subject"],
+                                message_id=summary["message_id"],
+                                max_entries=dead_letter_max,
+                            )
+                            dead_letters_dirty = True
+                            failed_messages.append({
+                                "folder": folder_name,
+                                "uid": uid,
+                                "uidvalidity": uidvalidity,
+                                "operation": "delete",
+                                "error": delete_result.error,
+                            })
+                            save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                            logger.error(
+                                "Dead-lettered quarantine email UID %s in %s after permanent backend error: %s",
+                                uid,
+                                folder_name,
+                                delete_result.error,
+                            )
+                            continue
 
+                        flush_dead_letters()
                         checkpointer.flush()
-                        deferred_status(name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated)
+                        deferred_status(
+                            name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
+                            reason=delete_result.error,
+                            failed_messages=failed_messages,
+                            dead_letter_count=count_dead_letters(dead_letters, name),
+                        )
                         return True
 
                     if key and (key in seen_message_ids or key in quarantine_keys):
@@ -1070,10 +1478,13 @@ def process_account(account, settings):
                         selected = client.select_folder(folder_name, readonly=True)
                         if str(selected[b'UIDVALIDITY']) != uidvalidity:
                             logger.warning("UIDVALIDITY changed during scan of %s; deferring account", folder_name)
+                            flush_dead_letters()
                             checkpointer.flush()
                             deferred_status(
                                 name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
                                 "UIDVALIDITY changed during scan; remaining email messages were deferred.",
+                                failed_messages=failed_messages,
+                                dead_letter_count=count_dead_letters(dead_letters, name),
                             )
                             return True
                         selected_folder = folder_name
@@ -1120,91 +1531,59 @@ def process_account(account, settings):
                         msg_data = body_cache.pop(uid, None)
                         if msg_data is None:
                             msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
-                        raw_email = msg_data[b'RFC822']
-                        msg = email.message_from_bytes(raw_email)
-                        subject = decode_header_value(msg.get("Subject", "No Subject"))
-                        from_ = msg.get("From")
-                        to_ = msg.get("To")
-                        date_ = str(msg_data[b'INTERNALDATE'])
-                        message_id = normalize_message_id(msg.get("Message-ID"))
-                        thread_headers = extract_thread_headers(msg)
+                        parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
+                        message_id = parsed_email["message_id"]
 
-                        body = ""
-                        attachments = []
-                        if msg.is_multipart():
-                            for part in msg.walk():
-                                content_disposition = str(part.get("Content-Disposition", ""))
-                                if "attachment" in content_disposition or part.get_filename():
-                                    filename = part.get_filename()
-                                    if filename:
-                                        filename_str = decode_header_value(filename)
-                                        attachments.append(filename_str)
-
-                                        payload_bytes = part.get_payload(decode=True)
-                                        if payload_bytes:
-                                            ext = filename_str.lower().split('.')[-1]
-                                            extracted_text = ""
-                                            try:
-                                                if ext == 'txt':
-                                                    extracted_text = payload_bytes.decode(errors='ignore')
-                                                elif ext == 'pdf':
-                                                    pdf_file = io.BytesIO(payload_bytes)
-                                                    reader = PdfReader(pdf_file)
-                                                    extracted_text = "\n".join(
-                                                        page.extract_text() or "" for page in reader.pages
-                                                    )
-                                                elif ext == 'docx':
-                                                    docx_file = io.BytesIO(payload_bytes)
-                                                    extracted_text = docx2txt.process(docx_file)
-                                            except Exception:
-                                                pass
-
-                                            if extracted_text.strip():
-                                                body += f"\n\n--- Attachment Content: {filename_str} ---\n"
-                                                body += extracted_text[:settings["attachment_text_limit"]]
-                                                body += "\n--- End Attachment ---"
-                                    continue
-
-                                if part.get_content_type() == "text/plain" and not body:
-                                    try:
-                                        body = part.get_payload(decode=True).decode(errors='ignore')
-                                    except Exception:
-                                        pass
-                                elif part.get_content_type() == "text/html" and not body:
-                                    try:
-                                        html_body = part.get_payload(decode=True).decode(errors='ignore')
-                                        body = clean_text(html_body)
-                                    except Exception:
-                                        pass
-                        else:
-                            try:
-                                body = msg.get_payload(decode=True).decode(errors='ignore')
-                            except Exception:
-                                pass
-
-                        if attachments:
-                            body += "\n\nAttachments: " + ", ".join(attachments)
-
-                        if push_to_memory({
+                        push_result = _normalize_push_result(push_to_memory({
                             "account_name": name,
                             "uid": uid,
                             "uidvalidity": uidvalidity,
-                            "subject": subject,
-                            "from": from_,
-                            "to": to_,
-                            "date": date_,
-                            "body": body,
                             "folder": folder_name,
-                            "message_id": message_id,
-                            **thread_headers,
-                        }):
+                            "content_limit": content_limit,
+                            **parsed_email,
+                        }))
+                        if push_result.status == PUSH_OK:
                             save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
                             if key or message_id:
                                 seen_message_ids.add(key or message_id)
                             messages_processed += 1
+                        elif push_result.status == PERMANENT_FAILURE:
+                            record_dead_letter(
+                                dead_letters,
+                                account_name=name,
+                                folder_name=folder_name,
+                                uidvalidity=uidvalidity,
+                                uid=uid,
+                                operation="ingest",
+                                error=push_result.error,
+                                subject=parsed_email["subject"],
+                                message_id=message_id,
+                                max_entries=dead_letter_max,
+                            )
+                            dead_letters_dirty = True
+                            failed_messages.append({
+                                "folder": folder_name,
+                                "uid": uid,
+                                "uidvalidity": uidvalidity,
+                                "operation": "ingest",
+                                "error": push_result.error,
+                            })
+                            save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                            logger.error(
+                                "Dead-lettered email UID %s in %s after permanent backend error: %s",
+                                uid,
+                                folder_name,
+                                push_result.error,
+                            )
                         else:
+                            flush_dead_letters()
                             checkpointer.flush()
-                            deferred_status(name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated)
+                            deferred_status(
+                                name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
+                                reason=push_result.error,
+                                failed_messages=failed_messages,
+                                dead_letter_count=count_dead_letters(dead_letters, name),
+                            )
                             return True
                     except Exception as error:
                         logger.error("Error processing email UID %s in %s: %s", uid, folder_name, type(error).__name__)
@@ -1212,6 +1591,7 @@ def process_account(account, settings):
                         blocked_from_uid[folder_name] = uid
 
         except Exception as error:
+            flush_dead_letters()
             checkpointer.flush()
             human_error = sanitize_worker_error(name, error)
             logger.error("Error connecting to account %s: %s", name, error)
@@ -1227,11 +1607,14 @@ def process_account(account, settings):
                     "folders_seen": folders_seen,
                     "headers_fetched": headers_fetched,
                     "deduplicated": deduplicated,
+                    "failed_messages": failed_messages,
+                    "dead_letter_count": count_dead_letters(dead_letters, name),
                 },
                 "updated_at": utc_now(),
             })
             return False
 
+        flush_dead_letters()
         checkpointer.flush()
 
         if blocked_folders:
@@ -1246,6 +1629,8 @@ def process_account(account, settings):
                 headers_fetched,
                 deduplicated,
                 f"Halted folder cursor advancement due to per-UID errors: {summary_text}",
+                failed_messages=failed_messages,
+                dead_letter_count=count_dead_letters(dead_letters, name),
             )
             return True
 
@@ -1261,11 +1646,14 @@ def process_account(account, settings):
                 "folders_seen": folders_seen,
                 "headers_fetched": headers_fetched,
                 "deduplicated": deduplicated,
+                "failed_messages": failed_messages,
+                "dead_letter_count": count_dead_letters(dead_letters, name),
             },
             "updated_at": utc_now(),
         })
         return True
     finally:
+        flush_dead_letters()
         checkpointer.flush()
 
 def load_accounts(path=None):
@@ -1976,6 +2364,265 @@ def run_backfill_cli(argv=None):
     return 0
 
 
+def replay_dead_letters(
+    *,
+    account_name=None,
+    folder_name=None,
+    limit=None,
+    dead_letter_path=None,
+    settings=None,
+):
+    """Fetch and retry recorded dead-letter UIDs for matching UIDVALIDITY epochs."""
+    if limit is not None and int(limit) < 0:
+        raise ValueError("limit must not be negative")
+    active_settings = load_settings() if settings is None else settings
+    content_limit = active_settings.get("content_limit", DEFAULT_CONTENT_LIMIT)
+    attachment_text_limit = active_settings.get("attachment_text_limit", 50000)
+
+    ledger = load_dead_letters(dead_letter_path)
+    stats = {
+        "attempted": 0,
+        "replayed": 0,
+        "removed": 0,
+        "pruned": 0,
+        "permanent_failures": 0,
+        "transient_failures": 0,
+        "skipped": 0,
+        "remaining": count_dead_letters(ledger, account_name),
+    }
+    if limit == 0 or stats["remaining"] == 0:
+        return stats
+
+    accounts_by_name = {}
+    for account in load_accounts():
+        acct_name = account.get("name")
+        if acct_name and acct_name not in accounts_by_name:
+            accounts_by_name[acct_name] = account
+
+    ledger_accounts = ledger.get("accounts", {})
+    target_accounts = (
+        [account_name] if account_name is not None else list(ledger_accounts.keys())
+    )
+    dirty = False
+
+    for acct_name in target_accounts:
+        if acct_name not in ledger_accounts:
+            continue
+        account = accounts_by_name.get(acct_name)
+        if account is None:
+            logger.warning("Replay: no configured account %s; skipping dead-letter entries", acct_name)
+            stats["skipped"] += count_dead_letters(ledger, acct_name)
+            continue
+
+        host = account["host"]
+        port = int(account.get("port") or 993)
+        use_ssl = parse_bool(account.get("ssl"), True)
+        user = account["user"]
+        password = account["password"]
+
+        with open_imap_client(host, port, ssl=use_ssl, timeout=IMAP_TIMEOUT_SECONDS) as client:
+            client.login(user, password)
+            account_bucket = ledger_accounts.get(acct_name, {})
+            target_folders = (
+                [folder_name] if folder_name is not None else list(account_bucket.keys())
+            )
+            transient_abort = False
+
+            for current_folder in target_folders:
+                if transient_abort:
+                    break
+                if current_folder not in account_bucket:
+                    continue
+                if limit is not None and stats["attempted"] >= limit:
+                    break
+
+                selected = client.select_folder(current_folder, readonly=True)
+                live_uidvalidity = sanitize_str(
+                    selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")
+                ).strip()
+                if not live_uidvalidity:
+                    logger.warning("Replay: missing UIDVALIDITY for %s/%s; skipping folder", acct_name, current_folder)
+                    continue
+
+                pruned = prune_dead_letters_for_uidvalidity(ledger, acct_name, current_folder, live_uidvalidity)
+                if pruned > 0:
+                    dirty = True
+                    stats["pruned"] += pruned
+
+                folder_bucket = ledger.get("accounts", {}).get(acct_name, {}).get(current_folder)
+                if not isinstance(folder_bucket, dict):
+                    continue
+
+                matching_epochs = [
+                    stored_validity
+                    for stored_validity in list(folder_bucket.keys())
+                    if _same_uidvalidity(stored_validity, live_uidvalidity)
+                ]
+                for stored_validity in matching_epochs:
+                    if transient_abort:
+                        break
+                    epoch_bucket = folder_bucket.get(stored_validity)
+                    if not isinstance(epoch_bucket, dict):
+                        continue
+                    uid_keys = sorted(
+                        epoch_bucket.keys(),
+                        key=lambda val: int(val) if str(val).isdigit() else 0,
+                    )
+                    for uid_key in uid_keys:
+                        if limit is not None and stats["attempted"] >= limit:
+                            break
+                        entry = epoch_bucket.get(uid_key)
+                        if not isinstance(entry, dict):
+                            continue
+                        try:
+                            uid = int(entry.get("uid", uid_key))
+                        except (TypeError, ValueError):
+                            stats["skipped"] += 1
+                            continue
+
+                        stats["attempted"] += 1
+                        operation = entry.get("operation") or "ingest"
+
+                        if operation == "delete":
+                            header_map = fetch_message_headers(client, [uid])
+                            selected_after = client.select_folder(current_folder, readonly=True)
+                            after_uidvalidity = sanitize_str(
+                                selected_after.get(b"UIDVALIDITY") or selected_after.get("UIDVALIDITY")
+                            ).strip()
+                            if not _same_uidvalidity(after_uidvalidity, live_uidvalidity):
+                                pruned_now = prune_dead_letters_for_uidvalidity(
+                                    ledger, acct_name, current_folder, after_uidvalidity
+                                )
+                                if pruned_now > 0:
+                                    dirty = True
+                                    stats["pruned"] += pruned_now
+                                break
+                            summary = header_map.get(uid) or {}
+                            result = _normalize_push_result(delete_from_memory({
+                                "account_name": acct_name,
+                                "uid": uid,
+                                "uidvalidity": live_uidvalidity,
+                                "subject": summary.get("subject", entry.get("subject", "")),
+                                "from": summary.get("from", ""),
+                                "to": summary.get("to", ""),
+                                "date": summary.get("date", ""),
+                                "folder": current_folder,
+                                "message_id": summary.get("message_id", entry.get("message_id", "")),
+                                "reason": "quarantine folder",
+                            }))
+                        else:
+                            fetched = fetch_message_bodies(client, [uid])
+                            selected_after = client.select_folder(current_folder, readonly=True)
+                            after_uidvalidity = sanitize_str(
+                                selected_after.get(b"UIDVALIDITY") or selected_after.get("UIDVALIDITY")
+                            ).strip()
+                            if not _same_uidvalidity(after_uidvalidity, live_uidvalidity):
+                                pruned_now = prune_dead_letters_for_uidvalidity(
+                                    ledger, acct_name, current_folder, after_uidvalidity
+                                )
+                                if pruned_now > 0:
+                                    dirty = True
+                                    stats["pruned"] += pruned_now
+                                break
+                            msg_data = fetched.get(uid) if isinstance(fetched, dict) else None
+                            if msg_data is None:
+                                logger.warning(
+                                    "Replay: UID %s not found in %s/%s; skipping",
+                                    uid,
+                                    acct_name,
+                                    current_folder,
+                                )
+                                stats["skipped"] += 1
+                                continue
+                            parsed_email = _parse_rfc822_email(msg_data, attachment_text_limit)
+                            result = _normalize_push_result(push_to_memory({
+                                "account_name": acct_name,
+                                "uid": uid,
+                                "uidvalidity": live_uidvalidity,
+                                "folder": current_folder,
+                                "content_limit": content_limit,
+                                **parsed_email,
+                            }))
+
+                        if result.status == PUSH_OK:
+                            if remove_dead_letter(ledger, acct_name, current_folder, stored_validity, uid):
+                                dirty = True
+                                stats["removed"] += 1
+                            stats["replayed"] += 1
+                        elif result.status == PERMANENT_FAILURE:
+                            entry["error"] = sanitize_str(result.error)
+                            entry["recorded_at"] = utc_now()
+                            dirty = True
+                            stats["permanent_failures"] += 1
+                        else:
+                            stats["transient_failures"] += 1
+                            transient_abort = True
+                            break
+
+    if dirty:
+        save_dead_letters(ledger, dead_letter_path)
+    stats["remaining"] = count_dead_letters(ledger, account_name)
+    return stats
+
+
+def build_replay_parser():
+    parser = argparse.ArgumentParser(
+        prog="ingest_emails.py --replay-dead-letters",
+        description="Fetch and retry permanently failed email UIDs stored in the dead-letter ledger.",
+    )
+    parser.add_argument(
+        "--replay-dead-letters",
+        action="store_true",
+        dest="replay_dead_letters",
+        help="Replay stored dead-letter UIDs instead of running the ingest loop",
+    )
+    parser.add_argument(
+        "--account",
+        dest="account_name",
+        default=None,
+        help="Only replay dead-letter entries for this account name",
+    )
+    parser.add_argument(
+        "--folder",
+        dest="folder_name",
+        default=None,
+        help="Only replay dead-letter entries for this folder",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Maximum number of dead-letter entries to attempt",
+    )
+    parser.add_argument(
+        "--dead-letter-file",
+        dest="dead_letter_path",
+        default=DEAD_LETTER_PATH,
+        help="Dead-letter ledger file path (default: worker config directory)",
+    )
+    return parser
+
+
+def run_replay_cli(argv=None):
+    parser = build_replay_parser()
+    args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must not be negative")
+    try:
+        stats = replay_dead_letters(
+            account_name=args.account_name,
+            folder_name=args.folder_name,
+            limit=args.limit,
+            dead_letter_path=args.dead_letter_path,
+        )
+    except Exception as error:
+        logger.error("Dead-letter replay failed: %s", type(error).__name__)
+        print(json.dumps({"error": type(error).__name__}, sort_keys=True))
+        return 1
+    print(json.dumps(stats, sort_keys=True))
+    return 0
+
+
 def main():
     _install_signal_handlers()
     while not _shutdown_requested:
@@ -2027,4 +2674,6 @@ def main():
 if __name__ == "__main__":
     if any(arg in ("--backfill-thread-headers", "--backfill") for arg in sys.argv[1:]):
         raise SystemExit(run_backfill_cli(sys.argv[1:]))
+    if "--replay-dead-letters" in sys.argv[1:]:
+        raise SystemExit(run_replay_cli(sys.argv[1:]))
     main()
