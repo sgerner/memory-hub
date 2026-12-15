@@ -308,7 +308,7 @@ test('coding ignores unrelated requests and invalid profiles never broaden scope
   assert.equal(harness.requests.length, 0);
 });
 
-test('both hooks ignore stale enrichment fields while needs_enrichment is truthy and resume when False', async (t) => {
+test('both hooks ignore stale enrichment and metadata fields while needs_enrichment is truthy and prefer enrichment_summary when False', async (t) => {
   const pendingResults = {
     results: [
       {
@@ -317,6 +317,8 @@ test('both hooks ignore stale enrichment fields while needs_enrichment is truthy
         document: 'Updated deployment policy after patch.',
         metadata: {
           needs_enrichment: 'true',
+          title: 'Stale Metadata Deployment Title',
+          summary: 'Outdated metadata summary.',
           enrichment_title: 'Stale Deployment Title',
           enrichment_summary: 'Outdated pre-patch summary.',
         },
@@ -327,6 +329,8 @@ test('both hooks ignore stale enrichment fields while needs_enrichment is truthy
         document: 'Updated code rule for YES flag.',
         metadata: {
           needs_enrichment: 'YES',
+          title: 'Stale Metadata Code Title',
+          summary: 'Outdated metadata code summary.',
           enrichment_title: 'Stale Code Title',
           enrichment_summary: 'Outdated code summary.',
         },
@@ -337,6 +341,8 @@ test('both hooks ignore stale enrichment fields while needs_enrichment is truthy
         document: 'Document body after re-enrichment.',
         metadata: {
           needs_enrichment: 'False',
+          title: 'Older Metadata Title',
+          summary: 'Older metadata summary.',
           enrichment_title: 'Fresh Title',
           enrichment_summary: 'Fresh re-enriched summary.',
         },
@@ -355,7 +361,10 @@ test('both hooks ignore stale enrichment fields while needs_enrichment is truthy
   assert.match(codexContext, /Updated deployment policy after patch\./);
   assert.match(codexContext, /Updated code rule for YES flag\./);
   assert.match(codexContext, /Fresh re-enriched summary\./);
-  assert.doesNotMatch(codexContext, /Stale Deployment Title|Outdated pre-patch summary|Stale Code Title|Outdated code summary/);
+  assert.doesNotMatch(
+    codexContext,
+    /Stale Deployment Title|Outdated pre-patch summary|Stale Code Title|Outdated code summary|Stale Metadata Deployment Title|Outdated metadata summary|Stale Metadata Code Title|Outdated metadata code summary|Older metadata summary/
+  );
 
   const antigravityHarness = await makeHarness(t, () => pendingResults);
   const transcriptPath = path.join(antigravityHarness.root, 'pending-enrichment.jsonl');
@@ -375,7 +384,10 @@ test('both hooks ignore stale enrichment fields while needs_enrichment is truthy
   assert.match(antigravityContext, /Updated deployment policy after patch\./);
   assert.match(antigravityContext, /Updated code rule for YES flag\./);
   assert.match(antigravityContext, /Fresh re-enriched summary\./);
-  assert.doesNotMatch(antigravityContext, /Stale Deployment Title|Outdated pre-patch summary|Stale Code Title|Outdated code summary/);
+  assert.doesNotMatch(
+    antigravityContext,
+    /Stale Deployment Title|Outdated pre-patch summary|Stale Code Title|Outdated code summary|Stale Metadata Deployment Title|Outdated metadata summary|Stale Metadata Code Title|Outdated metadata code summary|Older metadata summary/
+  );
 });
 
 

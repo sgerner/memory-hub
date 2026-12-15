@@ -323,8 +323,12 @@ def is_enrichment_pending(meta: dict[str, Any]) -> bool:
 def summary_parts(row: dict[str, Any]) -> tuple[str, str]:
     meta = row.get("metadata") or {}
     pending = is_enrichment_pending(meta)
-    title = (None if pending else meta.get("enrichment_title")) or meta.get("title") or ""
-    body = (None if pending else meta.get("enrichment_summary")) or meta.get("summary") or row.get("document") or ""
+    if pending:
+        title = ""
+        body = row.get("document") or ""
+    else:
+        title = meta.get("enrichment_title") or meta.get("title") or ""
+        body = meta.get("enrichment_summary") or meta.get("summary") or row.get("document") or ""
     return " ".join(str(title).split()), " ".join(str(body).split())
 
 
