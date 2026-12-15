@@ -3,10 +3,34 @@ import { formatMemoryDate, parseMemoryDate } from './provenance.ts';
 export const MEMORY_CATEGORIES = ['agent', 'emails', 'obsidian', 'documents', 'code'] as const;
 export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number];
 
+export const MEMORY_KINDS = [
+	'fact',
+	'preference',
+	'decision',
+	'procedure',
+	'observation',
+	'episode'
+] as const;
+export type MemoryKind = (typeof MEMORY_KINDS)[number];
+
+export const RETENTION_TIERS = ['normal', 'durable', 'ephemeral'] as const;
+export type RetentionTier = (typeof RETENTION_TIERS)[number];
+
+export const MAX_SUPERSEDE_CONTENT_CHARS = 500_000;
+export const MAX_SUPERSEDE_REASON_CHARS = 500;
+
 export const MEMORY_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 
 export function isValidMemoryCategory(category: string): category is MemoryCategory {
 	return (MEMORY_CATEGORIES as readonly string[]).includes(category);
+}
+
+export function isValidMemoryKind(kind: string): kind is MemoryKind {
+	return (MEMORY_KINDS as readonly string[]).includes(kind);
+}
+
+export function isValidRetentionTier(retention: string): retention is RetentionTier {
+	return (RETENTION_TIERS as readonly string[]).includes(retention);
 }
 
 export function isValidMemoryId(id: string): boolean {
