@@ -29,13 +29,21 @@
 		if (!target) menu.querySelector('summary')?.focus();
 	}
 
-	const makeEnhancer = (action: string) => {
+	const makeEnhancer = (action: string, options?: { invalidateAll?: boolean }) => {
 		return () => {
 			pendingAction = action;
 			if (action === 'recall') expandedBreakdowns = {};
 			closeMenu();
-			return async ({ update }: { update: () => Promise<void> }) => {
-				try { await update(); } finally { pendingAction = null; }
+			return async ({
+				update
+			}: {
+				update: (options?: { reset?: boolean; invalidateAll?: boolean }) => Promise<void>;
+			}) => {
+				try {
+					await update({ invalidateAll: options?.invalidateAll ?? true });
+				} finally {
+					pendingAction = null;
+				}
 			};
 		};
 	};
@@ -142,7 +150,7 @@
 	{/if}
 
 	{#if !recording}
-		<form method="POST" action="?/recall" use:enhance={makeEnhancer('recall')} aria-busy={actionBusy('recall')}
+		<form method="POST" action="?/recall" use:enhance={makeEnhancer('recall', { invalidateAll: false })} aria-busy={actionBusy('recall')}
 			class="card preset-filled-surface-100-900 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 p-3 shadow-lg focus-within:ring-2 focus-within:ring-primary-400 sm:grid-cols-[1fr_auto_auto_auto]"
 			in:fly={{ y: 6, duration }}>
 			<label class="col-span-2 flex min-w-0 items-center gap-3 px-2 sm:col-span-1">

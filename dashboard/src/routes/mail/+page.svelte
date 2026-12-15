@@ -34,11 +34,19 @@
 	const result = $derived((form ?? null) as FormResult | null);
 
 	let pendingAction = $state<string | null>(null);
-	const makeEnhancer = (action: string) => {
+	const makeEnhancer = (action: string, options?: { invalidateAll?: boolean }) => {
 		return () => {
 			pendingAction = action;
-			return async ({ update }: { update: () => Promise<void> }) => {
-				try { await update(); } finally { pendingAction = null; }
+			return async ({
+				update
+			}: {
+				update: (options?: { reset?: boolean; invalidateAll?: boolean }) => Promise<void>;
+			}) => {
+				try {
+					await update({ invalidateAll: options?.invalidateAll ?? true });
+				} finally {
+					pendingAction = null;
+				}
 			};
 		};
 	};
@@ -435,7 +443,7 @@
 			below — a draft is never sent by saving or previewing it.
 		</p>
 
-		<form method="POST" action="?/preview" use:enhance={makeEnhancer('preview')} class="mt-8 flex flex-wrap items-end gap-4" aria-busy={busy('preview')}>
+		<form method="POST" action="?/preview" use:enhance={makeEnhancer('preview', { invalidateAll: false })} class="mt-8 flex flex-wrap items-end gap-4" aria-busy={busy('preview')}>
 			<div class="col-span-full min-w-0 md:col-span-1">
 				<label class="mb-2 block text-sm font-medium text-surface-300" for="preview-account">Account</label>
 				<select id="preview-account" class="select" name="account" required disabled={data.accounts.length === 0}>
