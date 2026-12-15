@@ -141,6 +141,204 @@ class MailRelocateMockTests(unittest.TestCase):
         self.assertEqual(params, ["Archive", "42", "10", 5])
 
 
+class MailReplayLookupRelocateMockTests(unittest.TestCase):
+    def test_replay_variants_dedup_then_lookup_relocate_and_delete(self):
+        rows = []
+        next_id = [100]
+
+        class FakeCursor:
+            def __init__(self):
+                self._one = None
+                self._all = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=None):
+                params = list(params or [])
+                normalized_sql = " ".join(sql.split())
+                if normalized_sql.startswith("SELECT to_regclass"):
+                    self._one = {"to_regclass": "memory_emails"}
+                    self._all = []
+                elif "pg_advisory_xact_lock" in normalized_sql:
+                    self._one = None
+                    self._all = []
+                elif normalized_sql.startswith("SELECT id FROM memory_emails WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s"):
+                    account, msg_key = params
+                    matches = [
+                        r for r in rows
+                        if r["account"] == account and api._mail_message_key(r.get("message_id")) == msg_key
+                    ]
+                    matches.sort(key=lambda r: r["id"], reverse=True)
+                    self._one = {"id": matches[0]["id"]} if matches else None
+                    self._all = []
+                elif normalized_sql.startswith("SELECT id FROM memory_emails WHERE account = %s AND folder = %s AND uid = %s"):
+                    account, folder, uid = params[:3]
+                    uidvalidity = params[3] if len(params) > 3 else None
+                    matches = [
+                        r for r in rows
+                        if r["account"] == account and r.get("folder") == folder and r.get("uid") == uid
+                        and (uidvalidity is None or r.get("uidvalidity") == uidvalidity)
+                    ]
+                    self._one = {"id": matches[0]["id"]} if matches else None
+                    self._all = []
+                elif normalized_sql.startswith("INSERT INTO memory_emails"):
+                    cols = [c.strip() for c in normalized_sql.split("(", 1)[1].split(")", 1)[0].split(",")]
+                    row = dict(zip(cols, params))
+                    row["id"] = next_id[0]
+                    next_id[0] += 1
+                    row.setdefault("lifecycle_status", "active")
+                    rows.append(row)
+                    self._one = {"id": row["id"]}
+                    self._all = []
+                elif "AS msg_key FROM memory_emails t" in normalized_sql:
+                    account, keys = params
+                    key_set = set(keys)
+                    self._all = [
+                        {
+                            "id": r["id"],
+                            "message_id": r.get("message_id"),
+                            "msg_key": api._mail_message_key(r.get("message_id")),
+                        }
+                        for r in rows
+                        if r["account"] == account
+                        and r.get("lifecycle_status", "active") == "active"
+                        and api._mail_message_key(r.get("message_id")) in key_set
+                    ]
+                    self._one = None
+                elif normalized_sql.startswith("SELECT t.account, t.message_id, t.folder, t.uid, t.uidvalidity FROM memory_emails t"):
+                    memory_id, account = params
+                    match = next(
+                        (r for r in rows if r["id"] == memory_id and r["account"] == account and r.get("lifecycle_status", "active") == "active"),
+                        None,
+                    )
+                    self._one = dict(match) if match else None
+                    self._all = []
+                elif normalized_sql.startswith("SELECT t.id FROM memory_emails t WHERE t.account = %s AND t.id <> %s"):
+                    account, memory_id, msg_key, folder, uid, uidvalidity = params
+                    self._all = [
+                        {"id": r["id"]}
+                        for r in rows
+                        if r["account"] == account
+                        and r["id"] != memory_id
+                        and r.get("lifecycle_status", "active") == "active"
+                        and (
+                            api._mail_message_key(r.get("message_id")) == msg_key
+                            or (r.get("folder") == folder and r.get("uid") == uid and r.get("uidvalidity") == uidvalidity)
+                        )
+                    ]
+                    self._one = None
+                elif normalized_sql.startswith("UPDATE memory_emails SET folder = %s, uid = %s, uidvalidity = %s WHERE id = %s"):
+                    folder, uid, uidvalidity, memory_id = params
+                    for r in rows:
+                        if r["id"] == memory_id:
+                            r["folder"] = folder
+                            r["uid"] = uid
+                            r["uidvalidity"] = uidvalidity
+                    self._one = None
+                    self._all = []
+                elif normalized_sql.startswith("DELETE FROM memory_emails WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s"):
+                    account, msg_key = params
+                    deleted = [
+                        r for r in rows
+                        if r["account"] == account and api._mail_message_key(r.get("message_id")) == msg_key
+                    ]
+                    for r in deleted:
+                        rows.remove(r)
+                    self._all = [{"id": r["id"]} for r in deleted]
+                    self._one = None
+                else:
+                    raise AssertionError(f"Unexpected SQL: {normalized_sql}")
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return list(self._all)
+
+        conn = MagicMock()
+        conn.cursor.side_effect = lambda: FakeCursor()
+
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "_ensure_table"), \
+             patch.object(api, "existing_columns", return_value=set(FULL_COLS)), \
+             patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+
+            # Insert an email in another account to ensure isolation.
+            other = api.remember(api.MemoryCreate(
+                content="other account mail",
+                category="emails",
+                metadata=dict(
+                    account="other@example.test", folder="INBOX", uid="1", uidvalidity="11",
+                    message_id="<abc-123@example.com>",
+                ),
+            ))
+            self.assertFalse(other["memory"].get("deduplicated", False))
+
+            # Replay bracketed, lowercase, and mixed-case variants across folders for target account.
+            first = api.remember(api.MemoryCreate(
+                content="hello world",
+                category="emails",
+                metadata=dict(
+                    account="mine@example.test", folder="INBOX", uid="10", uidvalidity="11",
+                    message_id="<Abc-123@Example.com>",
+                ),
+            ))
+            second = api.remember(api.MemoryCreate(
+                content="hello world",
+                category="emails",
+                metadata=dict(
+                    account="mine@example.test", folder="Archive", uid="20", uidvalidity="12",
+                    message_id="abc-123@example.com",
+                ),
+            ))
+            third = api.remember(api.MemoryCreate(
+                content="hello world",
+                category="emails",
+                metadata=dict(
+                    account="mine@example.test", folder="All Mail", uid="30", uidvalidity="13",
+                    message_id="Abc-123@Example.com",
+                ),
+            ))
+
+            self.assertFalse(first["memory"].get("deduplicated", False))
+            self.assertTrue(second["memory"]["deduplicated"])
+            self.assertTrue(third["memory"]["deduplicated"])
+            self.assertEqual(second["memory"]["id"], first["memory"]["id"])
+            self.assertEqual(third["memory"]["id"], first["memory"]["id"])
+
+            mine_rows = [r for r in rows if r["account"] == "mine@example.test"]
+            self.assertEqual(len(mine_rows), 1)
+            self.assertEqual(mine_rows[0]["message_id"], "Abc-123@Example.com")
+
+            # Lookup returns single row ID and relocate succeeds without HTTP 409.
+            lookup = api.mail_lookup(_lookup_request(["<abc-123@example.com>"]), token="test")
+            self.assertEqual(lookup, {"ids": [str(first["memory"]["id"])]})
+
+            relocated = api.mail_relocate(
+                api.MailRelocateRequest(
+                    account="mine@example.test",
+                    memory_id=str(first["memory"]["id"]),
+                    message_id="ABC-123@EXAMPLE.COM",
+                    folder="Archive",
+                    uid=20,
+                    uidvalidity="12",
+                ),
+                token="test",
+            )
+            self.assertEqual(relocated, {"status": "relocated", "memory_id": str(first["memory"]["id"])})
+            self.assertEqual(mine_rows[0]["folder"], "Archive")
+
+            # Deleting with uppercase variant removes target account row and preserves other account.
+            deleted = api.delete_email(api.EmailDelete(account="mine@example.test", message_id="ABC-123@EXAMPLE.COM"))
+            self.assertEqual(deleted["deleted_ids"], [first["memory"]["id"]])
+            self.assertEqual([r["account"] for r in rows], ["other@example.test"])
+
+
 def _pg_conn():
     import psycopg2
     from psycopg2.extras import RealDictCursor
@@ -295,6 +493,142 @@ class MailPostgresTests(unittest.TestCase):
                         token="test",
                     )
                 self.assertEqual(ctx.exception.status_code, 404)
+
+    def test_delete_email_normalized_message_id_against_postgres(self):
+        with patch.object(api, "invalidate_search_cache"):
+            result = api.delete_email(
+                api.EmailDelete(account="mine@example.test", message_id="ABC@EXAMPLE.TEST"),
+                token="test",
+            )
+        self.assertEqual(sorted(result["deleted_ids"]), [1, 2])
+        self.assertIsNone(self._row(1))
+        self.assertIsNone(self._row(2))
+        # Row 5 belongs to other@example.test and must remain untouched.
+        self.assertIsNotNone(self._row(5))
+
+    def test_remember_replay_lookup_relocate_delete_and_index_usage_against_postgres(self):
+        with self.conn.cursor() as cur:
+            cur.execute("DROP TABLE memory_emails")
+            cur.execute(
+                """
+                CREATE TEMP TABLE memory_emails (
+                    id SERIAL PRIMARY KEY,
+                    document TEXT NOT NULL,
+                    embedding TEXT,
+                    embedding_source_text TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    embedding_status TEXT,
+                    embedding_queued_at TEXT,
+                    embedding_started_at TEXT,
+                    embedding_finished_at TEXT,
+                    embedding_available_at TEXT,
+                    embedding_attempts INTEGER,
+                    embedding_error TEXT,
+                    account TEXT,
+                    message_id TEXT,
+                    folder TEXT,
+                    uid TEXT,
+                    uidvalidity TEXT,
+                    date TEXT,
+                    lifecycle_status TEXT DEFAULT 'active'
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX memory_emails_mail_lookup_idx ON memory_emails "
+                "(account, lower(btrim(coalesce(message_id, ''), ' <>')))"
+            )
+        self.conn.commit()
+
+        with patch.object(api, "_ensure_table"), patch.object(api, "invalidate_search_cache"):
+            other = api.remember(api.MemoryCreate(
+                content="other account body",
+                category="emails",
+                metadata=dict(
+                    account="other@example.test", folder="INBOX", uid="1", uidvalidity="11",
+                    date="2026-03-01", message_id="<Abc-123@Example.com>",
+                ),
+            ))
+            first = api.remember(api.MemoryCreate(
+                content="target body",
+                category="emails",
+                metadata=dict(
+                    account="mine@example.test", folder="INBOX", uid="10", uidvalidity="11",
+                    date="2026-03-01", message_id="<Abc-123@Example.com>",
+                ),
+            ))
+            second = api.remember(api.MemoryCreate(
+                content="target body",
+                category="emails",
+                metadata=dict(
+                    account="mine@example.test", folder="Archive", uid="20", uidvalidity="12",
+                    date="2026-03-01", message_id="abc-123@example.com",
+                ),
+            ))
+            third = api.remember(api.MemoryCreate(
+                content="target body",
+                category="emails",
+                metadata=dict(
+                    account="mine@example.test", folder="All Mail", uid="30", uidvalidity="13",
+                    date="2026-03-01", message_id="Abc-123@Example.com",
+                ),
+            ))
+
+            self.assertFalse(first["memory"].get("deduplicated", False))
+            self.assertTrue(second["memory"]["deduplicated"])
+            self.assertTrue(third["memory"]["deduplicated"])
+            self.assertEqual(second["memory"]["id"], first["memory"]["id"])
+            self.assertEqual(third["memory"]["id"], first["memory"]["id"])
+
+            stored = self._row(first["memory"]["id"])
+            self.assertEqual(stored["message_id"], "Abc-123@Example.com")
+
+            lookup = api.mail_lookup(_lookup_request(["<abc-123@example.com>"]), token="test")
+            self.assertEqual(lookup, {"ids": [str(first["memory"]["id"])]})
+
+            relocated = api.mail_relocate(
+                api.MailRelocateRequest(
+                    account="mine@example.test",
+                    memory_id=str(first["memory"]["id"]),
+                    message_id="abc-123@example.com",
+                    folder="Archive",
+                    uid=20,
+                    uidvalidity="12",
+                ),
+                token="test",
+            )
+            self.assertEqual(relocated, {"status": "relocated", "memory_id": str(first["memory"]["id"])})
+            self.assertEqual(self._row(first["memory"]["id"])["folder"], "Archive")
+
+            # Verify PostgreSQL planner uses memory_emails_mail_lookup_idx for both queries.
+            with self.conn.cursor() as cur:
+                cur.execute("SET LOCAL enable_seqscan = off")
+                cur.execute(
+                    "EXPLAIN SELECT id FROM memory_emails "
+                    "WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s "
+                    "ORDER BY id DESC LIMIT 1",
+                    ("mine@example.test", "abc-123@example.com"),
+                )
+                select_plan = "\n".join(row["QUERY PLAN"] for row in cur.fetchall())
+                self.assertIn("memory_emails_mail_lookup_idx", select_plan)
+
+                cur.execute(
+                    "EXPLAIN DELETE FROM memory_emails "
+                    "WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s RETURNING id",
+                    ("mine@example.test", "abc-123@example.com"),
+                )
+                delete_plan = "\n".join(row["QUERY PLAN"] for row in cur.fetchall())
+                self.assertIn("memory_emails_mail_lookup_idx", delete_plan)
+            self.conn.commit()
+
+            deleted = api.delete_email(
+                api.EmailDelete(account="mine@example.test", message_id="ABC-123@EXAMPLE.COM"),
+                token="test",
+            )
+            self.assertEqual(deleted["deleted_ids"], [first["memory"]["id"]])
+            self.assertIsNone(self._row(first["memory"]["id"]))
+            self.assertIsNotNone(self._row(other["memory"]["id"]))
 
 
 if __name__ == "__main__":
