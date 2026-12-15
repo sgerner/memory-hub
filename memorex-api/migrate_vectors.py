@@ -4,6 +4,7 @@ import logging
 import os
 import math
 import random
+import re
 import secrets
 import threading
 import time
@@ -115,8 +116,11 @@ REDIS_FAILURE_COOLDOWN_SECONDS = _parse_positive_float_env(
     "REDIS_FAILURE_COOLDOWN_SECONDS", 10.0
 )
 SEARCH_GEN_KEY_PREFIX = "memorex:search:gen:"
+SAFE_CATEGORY = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 _redis_cooldown_lock = threading.Lock()
 redis_cooldown_until = 0.0
+pending_dirty_search_categories: set[str] = set()
+_pending_dirty_search_versions: dict[str, int] = {}
 
 
 def _create_redis_client(
@@ -593,14 +597,69 @@ def _reset_redis_cooldown() -> None:
         redis_cooldown_until = 0.0
 
 
+def _normalize_dirty_category(category: Optional[str]) -> Optional[str]:
+    if not category:
+        return None
+    cleaned = str(category).strip()
+    if not cleaned or not SAFE_CATEGORY.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _mark_dirty_search_categories_locked(categories) -> None:
+    for category in categories:
+        cleaned = _normalize_dirty_category(category)
+        if cleaned:
+            pending_dirty_search_categories.add(cleaned)
+            _pending_dirty_search_versions[cleaned] = _pending_dirty_search_versions.get(cleaned, 0) + 1
+
+
+def _has_pending_dirty_search_categories() -> bool:
+    with _redis_cooldown_lock:
+        return bool(pending_dirty_search_categories)
+
+
+def _cycle_sleep_seconds(default_sleep: float) -> float:
+    if _has_pending_dirty_search_categories():
+        return min(float(default_sleep), float(REDIS_FAILURE_COOLDOWN_SECONDS))
+    return float(default_sleep)
+
+
+def flush_pending_dirty_search_categories(extra_category: Optional[str] = None) -> bool:
+    if not redis_client:
+        return False
+    cleaned = _normalize_dirty_category(extra_category)
+    with _redis_cooldown_lock:
+        if time.monotonic() < redis_cooldown_until:
+            if cleaned:
+                _mark_dirty_search_categories_locked([cleaned])
+            return False
+        pending_snapshot = sorted(pending_dirty_search_categories)
+        ordered = list(dict.fromkeys(([cleaned] if cleaned else []) + pending_snapshot))
+        if not ordered:
+            return True
+        versions = {cat: _pending_dirty_search_versions.get(cat, 0) for cat in ordered}
+
+    for idx, category in enumerate(ordered):
+        try:
+            redis_client.set(f"{SEARCH_GEN_KEY_PREFIX}{category}", _new_search_generation_token())
+        except Exception as exc:
+            _mark_redis_failure()
+            with _redis_cooldown_lock:
+                _mark_dirty_search_categories_locked(ordered[idx:])
+            logger.warning("Redis search cache invalidation failed for category=%s: %s", category, exc)
+            return False
+        with _redis_cooldown_lock:
+            if _pending_dirty_search_versions.get(category, 0) == versions[category]:
+                pending_dirty_search_categories.discard(category)
+                _pending_dirty_search_versions.pop(category, None)
+    return True
+
+
 def invalidate_search_cache_category(category: str) -> None:
-    if not redis_client or not category or _redis_in_cooldown():
+    if not redis_client or not category:
         return
-    try:
-        redis_client.set(f"{SEARCH_GEN_KEY_PREFIX}{category}", _new_search_generation_token())
-    except Exception as exc:
-        _mark_redis_failure()
-        logger.warning("Redis search cache invalidation failed for category=%s: %s", category, exc)
+    flush_pending_dirty_search_categories(extra_category=category)
 
 
 def _write_row_embedding(conn, table_name, emb_str, now_str, row_id, started, attempts):
@@ -1279,6 +1338,8 @@ async def main():
                 except Exception:
                     pass
 
+        await asyncio.to_thread(flush_pending_dirty_search_categories)
+
         if not any_left:
             finished_at = utc_now()
             if failed_count > 0:
@@ -1310,10 +1371,10 @@ async def main():
                         "updated_at": finished_at,
                     }
                 )
-            await asyncio.sleep(60)
+            await asyncio.sleep(_cycle_sleep_seconds(60))
             continue
 
-        sleep_seconds = 5 if due_left else 30
+        sleep_seconds = _cycle_sleep_seconds(5 if due_left else 30)
         print(f"Completed a cycle. Starting next batch in {sleep_seconds}s...")
         status_payload = {
             "service": "embedding-worker",

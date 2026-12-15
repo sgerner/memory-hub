@@ -204,6 +204,15 @@ def _simulate_worker_restart(module):
         module.search_generation = 0
         module.local_search_generations.clear()
         module.search_cache.clear()
+        module.pending_dirty_search_categories.clear()
+        module._pending_dirty_search_versions.clear()
+    module._reset_redis_cooldown()
+
+
+def _reset_mv_redis_state(module):
+    with module._redis_cooldown_lock:
+        module.pending_dirty_search_categories.clear()
+        module._pending_dirty_search_versions.clear()
     module._reset_redis_cooldown()
 
 
@@ -251,7 +260,7 @@ class SearchCacheGenerationTokenTests(unittest.TestCase):
     def setUp(self):
         self.fake_redis = FakeRedis()
         _simulate_worker_restart(api)
-        mv._reset_redis_cooldown()
+        _reset_mv_redis_state(mv)
         self._orig_api_redis = api.redis_client
         self._orig_mv_redis = mv.redis_client
         api.redis_client = self.fake_redis
@@ -261,7 +270,7 @@ class SearchCacheGenerationTokenTests(unittest.TestCase):
         api.redis_client = self._orig_api_redis
         mv.redis_client = self._orig_mv_redis
         _simulate_worker_restart(api)
-        mv._reset_redis_cooldown()
+        _reset_mv_redis_state(mv)
 
     def _run_search_multi(self, query_obj, db_state_by_category: dict[str, list[dict]], call_log: list[str]):
         def fake_search_category_parallel(category, *args, **kwargs):
@@ -744,29 +753,49 @@ class SearchCacheGenerationTokenTests(unittest.TestCase):
         self.assertEqual(len(self.fake_redis.get_calls), 0)
         self.assertEqual(len(self.fake_redis.setex_calls), 0)
 
-        # Once cooldown expires and Redis recovers, Redis calls resume.
+        # Once cooldown expires and Redis recovers, Redis calls resume and flush all queued dirty categories.
         self.fake_redis.fail_on.clear()
         with api.search_cache_lock:
             api.redis_cooldown_until = time.monotonic() - 1.0
         api.invalidate_search_cache(["agent", "emails"])
-        self.assertEqual(len(self.fake_redis.set_calls), 3)
+        # 1 initial failed SET + 5 flushed categories (agent, emails, code, documents, obsidian).
+        self.assertEqual(len(self.fake_redis.set_calls), 6)
+        self.assertEqual(
+            {k for k, _v, _nx in self.fake_redis.set_calls[1:]},
+            {
+                "memorex:search:gen:agent",
+                "memorex:search:gen:emails",
+                "memorex:search:gen:code",
+                "memorex:search:gen:documents",
+                "memorex:search:gen:obsidian",
+            },
+        )
+        self.assertEqual(api.pending_dirty_search_categories, set())
 
-        # 2) Worker invalidation short-circuits during cooldown and resumes after expiry.
+        # 2) Worker invalidation short-circuits during cooldown and flushes all queued categories after expiry.
         self.fake_redis.set_calls.clear()
         self.fake_redis.fail_on.add("set")
         with self.assertLogs(mv.logger, level="WARNING"):
             mv.invalidate_search_cache_category("agent")
         self.assertEqual(len(self.fake_redis.set_calls), 1)
         self.assertTrue(mv._redis_in_cooldown())
+        self.assertEqual(mv.pending_dirty_search_categories, {"agent"})
 
         mv.invalidate_search_cache_category("emails")
         self.assertEqual(len(self.fake_redis.set_calls), 1)
+        self.assertEqual(mv.pending_dirty_search_categories, {"agent", "emails"})
 
         self.fake_redis.fail_on.clear()
         with mv._redis_cooldown_lock:
             mv.redis_cooldown_until = time.monotonic() - 1.0
         mv.invalidate_search_cache_category("emails")
-        self.assertEqual(len(self.fake_redis.set_calls), 2)
+        # 1 initial failed SET + 2 flushed categories (emails, agent).
+        self.assertEqual(len(self.fake_redis.set_calls), 3)
+        self.assertEqual(
+            {k for k, _v, _nx in self.fake_redis.set_calls[1:]},
+            {"memorex:search:gen:agent", "memorex:search:gen:emails"},
+        )
+        self.assertEqual(mv.pending_dirty_search_categories, set())
 
     def test_process_row_releases_db_lock_before_cache_invalidation(self):
         invalidation_started = threading.Event()
@@ -837,6 +866,216 @@ class SearchCacheGenerationTokenTests(unittest.TestCase):
             mock_invalidate.assert_not_called()
 
         asyncio.run(_scenario())
+
+    def test_single_category_cooldown_write_flushes_on_recovery_without_extra_normal_round_trips(self):
+        q = api.MultiSearchQuery(query="rotate credentials", categories=["agent"])
+        db_state = {"agent": [_make_candidate(1, "agent", "old secret"), _make_candidate(2, "agent", "active note")]}
+        db_calls: list[str] = []
+
+        # Populate and verify Redis cache hit.
+        res1 = self._run_search_multi(q, db_state, db_calls)
+        self.assertFalse(res1["cache_hit"])
+        res2 = self._run_search_multi(q, db_state, db_calls)
+        self.assertTrue(res2["cache_hit"])
+        token_before = self.fake_redis.store["memorex:search:gen:agent"]
+
+        # Enter cooldown and perform a single-category /delete.
+        api._mark_redis_failure()
+        set_calls_before_delete = len(self.fake_redis.set_calls)
+        conn = _SimpleConnection(_SimpleCursor(rowcount=1))
+
+        @contextlib.contextmanager
+        def fake_db():
+            yield conn
+
+        with patch.object(api, "get_db_connection", fake_db):
+            api.delete_item(api.MemoryDelete(id="1", category="agent"), token="test-token")
+
+        self.assertEqual(len(self.fake_redis.set_calls), set_calls_before_delete)
+        self.assertEqual(self.fake_redis.store["memorex:search:gen:agent"], token_before)
+        self.assertEqual(api.pending_dirty_search_categories, {"agent"})
+
+        # Cooldown expires; search must flush dirty token before MGET and miss stale Redis entry.
+        db_state["agent"] = [_make_candidate(2, "agent", "active note")]
+        with api.search_cache_lock:
+            api.redis_cooldown_until = time.monotonic() - 1.0
+
+        res3 = self._run_search_multi(q, db_state, db_calls)
+        self.assertFalse(res3["cache_hit"])
+        self.assertEqual([r["id"] for r in res3["results"]], [2])
+        self.assertNotEqual(self.fake_redis.store["memorex:search:gen:agent"], token_before)
+        self.assertEqual(api.pending_dirty_search_categories, set())
+
+        # Subsequent normal search hits Redis with zero extra SET round trips.
+        set_calls_after_recovery = len(self.fake_redis.set_calls)
+        res4 = self._run_search_multi(q, db_state, db_calls)
+        self.assertTrue(res4["cache_hit"])
+        self.assertEqual(len(self.fake_redis.set_calls), set_calls_after_recovery)
+
+    def test_multi_category_set_error_queues_remaining_categories_and_flushes_on_recovery(self):
+        q_agent = api.MultiSearchQuery(query="policy doc", categories=["agent"])
+        q_docs = api.MultiSearchQuery(query="policy doc", categories=["documents"])
+        db_state = {
+            "agent": [_make_candidate(1, "agent", "v1 agent")],
+            "documents": [_make_candidate(10, "documents", "v1 doc")],
+        }
+        db_calls: list[str] = []
+
+        self._run_search_multi(q_agent, db_state, db_calls)
+        self._run_search_multi(q_docs, db_state, db_calls)
+        tok_agent_before = self.fake_redis.store["memorex:search:gen:agent"]
+        tok_docs_before = self.fake_redis.store["memorex:search:gen:documents"]
+
+        # Fail Redis SET on the first write of a multi-category invalidation.
+        self.fake_redis.fail_on.add("set")
+        with self.assertLogs(api.logger, level="WARNING"):
+            api.invalidate_search_cache(["agent", "documents"])
+
+        self.assertTrue(api._redis_in_cooldown())
+        self.assertEqual(api.pending_dirty_search_categories, {"agent", "documents"})
+        self.assertEqual(self.fake_redis.store["memorex:search:gen:agent"], tok_agent_before)
+        self.assertEqual(self.fake_redis.store["memorex:search:gen:documents"], tok_docs_before)
+
+        # Recover Redis and expire cooldown; searching documents must flush BOTH agent and documents.
+        self.fake_redis.fail_on.clear()
+        with api.search_cache_lock:
+            api.redis_cooldown_until = time.monotonic() - 1.0
+        db_state["agent"] = []
+        db_state["documents"] = [_make_candidate(99, "documents", "v2 doc")]
+
+        res_docs = self._run_search_multi(q_docs, db_state, db_calls)
+        self.assertFalse(res_docs["cache_hit"])
+        self.assertEqual([r["id"] for r in res_docs["results"]], [99])
+        self.assertNotEqual(self.fake_redis.store["memorex:search:gen:agent"], tok_agent_before)
+        self.assertNotEqual(self.fake_redis.store["memorex:search:gen:documents"], tok_docs_before)
+        self.assertEqual(api.pending_dirty_search_categories, set())
+
+        res_agent = self._run_search_multi(q_agent, db_state, db_calls)
+        self.assertFalse(res_agent["cache_hit"])
+        self.assertEqual(res_agent["results"], [])
+
+    def test_failed_recovery_flush_keeps_unflushed_categories_queued_and_forces_local_fallback(self):
+        # Queue 3 categories during cooldown.
+        api._mark_redis_failure()
+        api.invalidate_search_cache(["agent", "code", "emails"])
+        self.assertEqual(api.pending_dirty_search_categories, {"agent", "code", "emails"})
+
+        # Expire cooldown, but make Redis fail on the 2nd SET ("code") after succeeding on "agent".
+        with api.search_cache_lock:
+            api.redis_cooldown_until = time.monotonic() - 1.0
+
+        orig_set = self.fake_redis.set
+
+        def fail_on_code(key: str, value: str, nx: bool = False):
+            if key == "memorex:search:gen:code":
+                raise RuntimeError("Redis SET failed mid-recovery")
+            return orig_set(key, value, nx=nx)
+
+        mget_before = len(self.fake_redis.mget_calls)
+        with patch.object(self.fake_redis, "set", side_effect=fail_on_code), \
+             self.assertLogs(api.logger, level="WARNING"):
+            tokens, use_redis = api._get_search_generation_tokens(["agent", "emails"])
+
+        self.assertFalse(use_redis)
+        self.assertEqual(tokens["mode"], "local")
+        self.assertTrue(api._redis_in_cooldown())
+        # MGET was not attempted because recovery flush failed.
+        self.assertEqual(len(self.fake_redis.mget_calls), mget_before)
+        # "agent" succeeded and was removed; "code" and "emails" remain queued.
+        self.assertEqual(api.pending_dirty_search_categories, {"code", "emails"})
+        self.assertIn("memorex:search:gen:agent", self.fake_redis.store)
+        self.assertNotIn("memorex:search:gen:code", self.fake_redis.store)
+        self.assertNotIn("memorex:search:gen:emails", self.fake_redis.store)
+
+        # Once cooldown expires again and Redis accepts writes, remaining categories flush and Redis resumes.
+        with api.search_cache_lock:
+            api.redis_cooldown_until = time.monotonic() - 1.0
+        tokens_recovered, use_redis_recovered = api._get_search_generation_tokens(["agent", "emails"])
+        self.assertTrue(use_redis_recovered)
+        self.assertEqual(tokens_recovered["mode"], "redis")
+        self.assertEqual(api.pending_dirty_search_categories, set())
+        self.assertIn("memorex:search:gen:code", self.fake_redis.store)
+        self.assertIn("memorex:search:gen:emails", self.fake_redis.store)
+
+    def test_worker_flushes_pending_dirty_categories_at_cycle_end_with_bounded_sleep_when_idle(self):
+        q = api.MultiSearchQuery(query="freshly embedded fact", categories=["agent"])
+        db_state = {"agent": []}
+        db_calls: list[str] = []
+
+        # Populate empty search result in Redis while row is pending embedding.
+        res1 = self._run_search_multi(q, db_state, db_calls)
+        self.assertFalse(res1["cache_hit"])
+        res2 = self._run_search_multi(q, db_state, db_calls)
+        self.assertTrue(res2["cache_hit"])
+        token_before = self.fake_redis.store["memorex:search:gen:agent"]
+
+        # Worker finishes embedding during Redis cooldown; category is queued as dirty.
+        mv._mark_redis_failure()
+        mv_conn = _SimpleConnection(_SimpleCursor(rowcount=1))
+        updated = mv._update_row_embedding(
+            mv_conn, "memory_agent", "[0.1,0.2]", "1700000000.0", 42, "1699999999.0", 1
+        )
+        self.assertTrue(updated)
+        self.assertEqual(mv.pending_dirty_search_categories, {"agent"})
+        self.assertEqual(self.fake_redis.store["memorex:search:gen:agent"], token_before)
+
+        # Run worker main() loop with zero remaining rows to embed across 2 idle cycles.
+        sleep_durations: list[float] = []
+
+        class _StopWorkerLoop(BaseException):
+            pass
+
+        async def fake_connect():
+            return _SimpleConnection(_SimpleCursor(rowcount=0))
+
+        async def fake_migrate_table(category, conn=None):
+            return 0
+
+        async def fake_save_status(payload):
+            return None
+
+        async def fake_sleep(seconds):
+            sleep_durations.append(seconds)
+            if len(sleep_durations) == 1:
+                # Simulate cooldown expiring during the short sleep.
+                with mv._redis_cooldown_lock:
+                    mv.redis_cooldown_until = time.monotonic() - 1.0
+            else:
+                raise _StopWorkerLoop()
+
+        async def _run_worker():
+            with patch.object(mv, "connect_db_with_retry", side_effect=fake_connect), \
+                 patch.object(mv, "migrate_table", side_effect=fake_migrate_table), \
+                 patch.object(mv, "_check_remaining_work", return_value=(False, False, 0)), \
+                 patch.object(mv, "save_status_async", side_effect=fake_save_status), \
+                 patch.object(mv.asyncio, "sleep", side_effect=fake_sleep):
+                with self.assertRaises(_StopWorkerLoop):
+                    await mv.main()
+
+        asyncio.run(_run_worker())
+
+        # Cycle 1 slept bounded by REDIS_FAILURE_COOLDOWN_SECONDS; Cycle 2 flushed dirty category and slept 60s.
+        self.assertEqual(sleep_durations, [mv.REDIS_FAILURE_COOLDOWN_SECONDS, 60.0])
+        self.assertEqual(mv.pending_dirty_search_categories, set())
+        self.assertNotEqual(self.fake_redis.store["memorex:search:gen:agent"], token_before)
+
+        # /search-multi now misses the stale empty Redis cache and returns the newly embedded row.
+        db_state["agent"] = [_make_candidate(42, "agent", "freshly embedded fact")]
+        res3 = self._run_search_multi(q, db_state, db_calls)
+        self.assertFalse(res3["cache_hit"])
+        self.assertEqual([r["id"] for r in res3["results"]], [42])
+
+    def test_pending_dirty_categories_bounded_to_valid_category_names(self):
+        api._mark_redis_failure()
+        api.invalidate_search_cache(["agent", "not_allowed_cat", "bad!cat", "../etc", ""])
+        self.assertEqual(api.pending_dirty_search_categories, {"agent"})
+
+        mv._mark_redis_failure()
+        mv.invalidate_search_cache_category("agent")
+        mv.invalidate_search_cache_category("bad!cat")
+        mv.invalidate_search_cache_category("../etc")
+        mv.invalidate_search_cache_category("")
+        self.assertEqual(mv.pending_dirty_search_categories, {"agent"})
 
 
 if __name__ == "__main__":
