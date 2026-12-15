@@ -4,6 +4,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
+from typing import NamedTuple, Optional
 
 import requests
 
@@ -19,6 +20,12 @@ AGENTMEMORY_URL = os.getenv("AGENTMEMORY_URL", "http://agentmemory:3111")
 AGENTMEMORY_TOKEN = os.getenv("AGENTMEMORY_TOKEN")
 GITHUB_USERNAME = os.getenv("GITHUB_USERNAME", "").strip() or "unknown"
 DEFAULT_SLEEP_INTERVAL = int(os.getenv("SLEEP_INTERVAL", "3600"))
+RECONCILE_PAGE_LIMIT = 250
+MEMORY_CATEGORY = "code"
+
+PUSH_OK = "ok"
+PERMANENT_FAILURE = "permanent"
+TRANSIENT_FAILURE = "transient"
 
 SOURCE_EXTENSIONS = {
     '.svelte', '.ts', '.tsx', '.js', '.jsx', '.py',
@@ -34,12 +41,55 @@ if AGENTMEMORY_TOKEN:
     memory_session.headers.update({"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"})
 
 
+class ReconciliationError(RuntimeError):
+    """Raised when state loading or reconciliation against /memories fails."""
+
+
+class TransientWorkerError(RuntimeError):
+    """Raised when a transient GitHub or memory backend error requires deferring the cycle."""
+
+
+class GitHubRateLimitError(TransientWorkerError):
+    """Raised when GitHub returns an HTTP 403 rate-limit or HTTP 429 throttling response."""
+
+
+class PushResult(NamedTuple):
+    status: str
+    memory_id: Optional[str] = None
+    error: Optional[str] = None
+
+
+def classify_http_status(status_code):
+    # Auth and throttling failures are worker-wide, not per-item: defer the
+    # whole scan instead of isolating individual items.
+    if 400 <= status_code < 500 and status_code not in (401, 403, 404, 408, 429):
+        return PERMANENT_FAILURE
+    return TRANSIENT_FAILURE
+
+
+def _response_error_detail(response, status_code):
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            detail = payload.get("detail") or payload.get("message")
+            if detail:
+                return f"HTTP {status_code}: {detail}"
+    except Exception:
+        pass
+    text = getattr(response, "text", None)
+    if isinstance(text, str) and text.strip():
+        return f"HTTP {status_code}: {text.strip()[:200]}"
+    return f"HTTP {status_code}"
+
+
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
 def save_status(status):
-    os.makedirs(os.path.dirname(STATUS_PATH), exist_ok=True)
+    status_dir = os.path.dirname(STATUS_PATH)
+    if status_dir:
+        os.makedirs(status_dir, exist_ok=True)
     temp_path = f"{STATUS_PATH}.tmp"
     with open(temp_path, 'w', encoding='utf-8') as handle:
         json.dump(status, handle)
@@ -72,6 +122,181 @@ def load_github_token():
     return secret_token or os.getenv("GITHUB_TOKEN", "").strip()
 
 
+def _reconcile_marker_path():
+    return f"{STATE_PATH}.reconcile"
+
+
+def _mark_reconcile_needed():
+    marker = _reconcile_marker_path()
+    marker_dir = os.path.dirname(marker)
+    if marker_dir:
+        os.makedirs(marker_dir, exist_ok=True)
+    with open(marker, "w", encoding="utf-8") as handle:
+        handle.write(utc_now())
+
+
+def _clear_reconcile_marker():
+    marker = _reconcile_marker_path()
+    try:
+        os.remove(marker)
+    except FileNotFoundError:
+        pass
+
+
+def quarantine_corrupt_state():
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup_path = f"{STATE_PATH}.{timestamp}.corrupt"
+    suffix = 1
+    while os.path.exists(backup_path):
+        backup_path = f"{STATE_PATH}.{timestamp}.{suffix}.corrupt"
+        suffix += 1
+    # Mark first: a crash between the rename and the marker would otherwise
+    # lose the rebuild signal and silently re-remember everything.
+    _mark_reconcile_needed()
+    os.replace(STATE_PATH, backup_path)
+    logger.error("Quarantined corrupt state file to %s", backup_path)
+    return backup_path
+
+
+def _extract_repo_id_from_metadata(metadata):
+    repo_id = metadata.get("repo_id")
+    if repo_id is not None and str(repo_id).strip():
+        return str(repo_id).strip()
+    uid = str(metadata.get("uid") or "").strip()
+    if "_" in uid:
+        candidate = uid.split("_", 1)[0].strip()
+        if candidate:
+            return candidate
+    return None
+
+
+def fetch_memories_from_api(category=MEMORY_CATEGORY, page_limit=RECONCILE_PAGE_LIMIT):
+    effective_limit = max(1, min(int(page_limit), 250))
+    rebuilt = {}
+    before_id = None
+
+    while True:
+        params = {"limit": effective_limit, "include_inactive": "false", "document_max_chars": 1}
+        if before_id is not None:
+            params["before_id"] = before_id
+        try:
+            response = memory_session.get(
+                f"{AGENTMEMORY_URL}/memories/{category}",
+                params=params,
+                timeout=35,
+            )
+            status_code = getattr(response, "status_code", 200)
+            if status_code >= 400:
+                raise ReconciliationError(
+                    f"Failed to reconcile state from /memories/{category}: {_response_error_detail(response, status_code)}"
+                )
+            if hasattr(response, "raise_for_status"):
+                response.raise_for_status()
+            payload = response.json()
+        except ReconciliationError:
+            raise
+        except Exception as exc:
+            raise ReconciliationError(f"Failed to reconcile state from /memories/{category}: {exc}") from exc
+
+        memories = payload.get("memories") if isinstance(payload, dict) else None
+        if not isinstance(memories, list):
+            raise ReconciliationError(f"Unexpected /memories/{category} payload during state reconciliation")
+
+        if not memories:
+            break
+
+        page_ids = []
+        for item in memories:
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id")
+            if raw_id is None:
+                continue
+            try:
+                numeric_id = int(raw_id)
+            except (TypeError, ValueError):
+                numeric_id = None
+            if numeric_id is not None:
+                page_ids.append(numeric_id)
+
+            metadata = item.get("metadata") or {}
+            if not isinstance(metadata, dict):
+                continue
+            if metadata.get("source") != "github":
+                continue
+
+            item_type = metadata.get("type")
+            if item_type == "source_code":
+                path = metadata.get("path")
+                repo_id = _extract_repo_id_from_metadata(metadata)
+                if not path or not repo_id:
+                    continue
+                state_key = f"file_{repo_id}_{path}"
+                if state_key in rebuilt:
+                    continue
+                sha = metadata.get("sha")
+                rebuilt[state_key] = {
+                    "sha": str(sha) if sha is not None else None,
+                    "memory_id": str(raw_id),
+                }
+            elif item_type == "github_discussion":
+                uid = str(metadata.get("uid") or "").strip()
+                if not uid.startswith("issue_") or len(uid) <= len("issue_"):
+                    continue
+                if uid in rebuilt:
+                    continue
+                updated_at = metadata.get("updated_at")
+                rebuilt[uid] = {
+                    "updated_at": str(updated_at) if updated_at is not None else None,
+                    "memory_id": str(raw_id),
+                }
+
+        if len(memories) < effective_limit:
+            break
+
+        if not page_ids:
+            raise ReconciliationError(f"Cannot advance before_id cursor for /memories/{category}: missing numeric IDs")
+        next_before_id = min(page_ids)
+        if before_id is not None and next_before_id >= before_id:
+            raise ReconciliationError(
+                f"Cursor before_id did not advance for /memories/{category}: {next_before_id} >= {before_id}"
+            )
+        before_id = next_before_id
+
+    return rebuilt
+
+
+def load_state():
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise json.JSONDecodeError("State root must be a JSON object", "", 0)
+        return data
+    except FileNotFoundError:
+        if os.path.exists(_reconcile_marker_path()):
+            logger.warning(
+                "State file missing with pending reconciliation marker; rebuilding from /memories/%s",
+                MEMORY_CATEGORY,
+            )
+            rebuilt = fetch_memories_from_api(MEMORY_CATEGORY)
+            save_state(rebuilt)
+            _clear_reconcile_marker()
+            return rebuilt
+        return {}
+    except json.JSONDecodeError as exc:
+        logger.error("Corrupt state JSON in %s: %s", STATE_PATH, exc)
+        quarantine_corrupt_state()
+        rebuilt = fetch_memories_from_api(MEMORY_CATEGORY)
+        save_state(rebuilt)
+        _clear_reconcile_marker()
+        logger.info("Rebuilt state with %d tracked GitHub items from /memories/%s", len(rebuilt), MEMORY_CATEGORY)
+        return rebuilt
+    except OSError as exc:
+        logger.error("Could not load state %s: %s", STATE_PATH, exc)
+        raise ReconciliationError(f"Could not load state file: {exc}") from exc
+
+
 def save_state(state):
     state_dir = os.path.dirname(STATE_PATH)
     if state_dir:
@@ -97,6 +322,31 @@ def state_memory_id(entry):
     return None
 
 
+def state_is_pending(entry):
+    return isinstance(entry, dict) and bool(entry.get("pending"))
+
+
+def reconcile_pending_entries(state, category=MEMORY_CATEGORY):
+    pending_keys = [key for key, entry in state.items() if state_is_pending(entry)]
+    if not pending_keys:
+        return state
+    logger.warning(
+        "Reconciling %d pending GitHub item(s) against /memories/%s",
+        len(pending_keys),
+        category,
+    )
+    remote_state = fetch_memories_from_api(category)
+    for key in pending_keys:
+        remote_entry = remote_state.get(key)
+        if remote_entry is not None:
+            state[key] = dict(remote_entry)
+            logger.info("Recovered existing memory %s for pending GitHub item %s", remote_entry["memory_id"], key)
+        else:
+            state.pop(key, None)
+    save_state(state)
+    return state
+
+
 def github_api_get(url, token):
     try:
         headers = {
@@ -104,58 +354,109 @@ def github_api_get(url, token):
             "Authorization": f"token {token}",
         }
         response = github_session.get(url, headers=headers, timeout=20)
-        if response.status_code == 403 and 'rate limit' in response.text.lower():
-            logger.warning("GitHub rate limit hit. Waiting...")
-            time.sleep(60)
+        status_code = getattr(response, "status_code", 200)
+        response_headers = {
+            str(k).lower(): str(v)
+            for k, v in (getattr(response, "headers", None) or {}).items()
+        }
+        body_text = getattr(response, "text", "") or ""
+        if status_code == 429 or (
+            status_code == 403
+            and (
+                "rate limit" in body_text.lower()
+                or "abuse detection" in body_text.lower()
+                or response_headers.get("x-ratelimit-remaining") == "0"
+                or "retry-after" in response_headers
+            )
+        ):
+            detail = _response_error_detail(response, status_code)
+            logger.warning("GitHub rate limit hit on %s: %s", url, detail)
+            raise GitHubRateLimitError(f"GitHub rate limit hit: {detail}")
+        if status_code in (401, 408) or status_code >= 500:
+            detail = _response_error_detail(response, status_code)
+            logger.error("GitHub API transient error on %s: %s", url, detail)
+            raise TransientWorkerError(f"GitHub API transient error: {detail}")
+        if status_code >= 400:
+            detail = _response_error_detail(response, status_code)
+            logger.error("GitHub API error on %s: %s", url, detail)
             return None
-        response.raise_for_status()
+        if hasattr(response, "raise_for_status"):
+            response.raise_for_status()
         return response.json()
+    except TransientWorkerError:
+        raise
     except Exception as exc:
         logger.error("GitHub API error on %s: %s", url, exc)
-        return None
+        raise TransientWorkerError(f"GitHub API error on {url}: {exc}") from exc
 
 
-def push_to_memory(uid, title, content, category, metadata, content_limit, memory_id=None):
+def push_to_memory(uid, title, content, category, metadata, content_limit, memory_id=None, on_before_remember=None):
+    payload = {
+        "content": f"Title: {title}\n\n{content[:content_limit]}",
+        "category": category,
+        "metadata": {
+            **metadata,
+            "uid": str(uid),
+            "needs_enrichment": True,
+            "source": "github",
+        },
+    }
     try:
-        payload = {
-            "content": f"Title: {title}\n\n{content[:content_limit]}",
-            "category": category,
-            "metadata": {
-                **metadata,
-                "uid": str(uid),
-                "needs_enrichment": True,
-                "source": "github",
-            },
-        }
-
         if memory_id:
             update_payload = {**payload, "id": str(memory_id)}
             response = memory_session.post(f"{AGENTMEMORY_URL}/update", json=update_payload, timeout=35)
-            if response.status_code == 404:
+            status_code = getattr(response, "status_code", 200)
+            if status_code == 404:
                 logger.warning("Memory %s for %s not found; recreating via /remember", memory_id, title)
                 memory_id = None
-            elif response.status_code not in (200, 201):
-                logger.error("Agentmemory error %s: %s", response.status_code, response.text)
-                return None
+            elif status_code >= 400:
+                detail = _response_error_detail(response, status_code)
+                classification = classify_http_status(status_code)
+                logger.error("Agentmemory update error (%s) for %s: %s", classification, title, detail)
+                return PushResult(classification, None, detail)
             else:
-                return str(memory_id)
+                if hasattr(response, "raise_for_status"):
+                    response.raise_for_status()
+                return PushResult(PUSH_OK, str(memory_id), None)
 
+        if on_before_remember is not None:
+            on_before_remember()
         response = memory_session.post(f"{AGENTMEMORY_URL}/remember", json=payload, timeout=35)
-        if response.status_code not in (200, 201):
-            logger.error("Agentmemory error %s: %s", response.status_code, response.text)
-            return None
+        status_code = getattr(response, "status_code", 200)
+        if status_code >= 400:
+            detail = _response_error_detail(response, status_code)
+            classification = classify_http_status(status_code)
+            logger.error("Agentmemory error (%s) for %s: %s", classification, title, detail)
+            return PushResult(classification, None, detail)
+        if hasattr(response, "raise_for_status"):
+            response.raise_for_status()
         body = response.json()
         new_id = (body.get("memory") or {}).get("id") or body.get("id")
         if not new_id:
-            logger.error("Agentmemory response missing memory id for %s: %s", title, body)
-            return None
-        return str(new_id)
+            detail = f"Agentmemory response missing memory id for {title}: {body}"
+            logger.error("%s", detail)
+            return PushResult(TRANSIENT_FAILURE, None, detail)
+        return PushResult(PUSH_OK, str(new_id), None)
     except Exception as exc:
-        logger.error("Failed to push to memory: %s", exc)
-        return None
+        resp = getattr(exc, "response", None)
+        resp_status = getattr(resp, "status_code", None)
+        if isinstance(resp_status, int) and resp_status >= 400:
+            classification = classify_http_status(resp_status)
+        else:
+            classification = TRANSIENT_FAILURE
+        logger.error("Failed to push %s to memory (%s): %s", title, classification, exc)
+        return PushResult(classification, None, str(exc))
 
 
-def index_repo_content(repo, state, settings, token):
+def _normalize_push_result(result):
+    if isinstance(result, PushResult):
+        return result
+    if isinstance(result, str) and result:
+        return PushResult(PUSH_OK, result, None)
+    return None
+
+
+def index_repo_content(repo, state, settings, token, failed_items=None, progress=None):
     repo_name = repo['full_name']
     repo_id = str(repo['id'])
     last_pushed = repo['pushed_at']
@@ -188,36 +489,72 @@ def index_repo_content(repo, state, settings, token):
         sha = item['sha']
         file_state_key = f"file_{repo_id}_{path}"
         previous = state.get(file_state_key)
-        if state_marker(previous, "sha") == sha:
+        if previous is not None and not state_is_pending(previous) and state_marker(previous, "sha") == sha:
             continue
 
-        file_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/blobs/{sha}", token)
+        try:
+            file_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/blobs/{sha}", token)
+        except TransientWorkerError:
+            save_state(state)
+            raise
+
         if file_data and 'content' in file_data:
             try:
                 raw_content = base64.b64decode(file_data['content']).decode('utf-8', errors='ignore')
                 metadata = {
                     "repo": repo_name,
+                    "repo_id": repo_id,
                     "path": path,
                     "sha": sha,
                     "language": repo.get('language'),
                     "type": "source_code",
                 }
 
-                memory_id = push_to_memory(
+                def mark_pending(key=file_state_key):
+                    state[key] = {"sha": None, "memory_id": None, "pending": True}
+                    save_state(state)
+
+                raw_result = push_to_memory(
                     f"{repo_id}_{sha}",
                     f"File: {path} ({repo_name})",
                     raw_content,
-                    "code",
+                    MEMORY_CATEGORY,
                     metadata,
                     settings["content_limit"],
                     memory_id=state_memory_id(previous),
+                    on_before_remember=mark_pending,
                 )
-                if memory_id:
-                    state[file_state_key] = {"sha": sha, "memory_id": memory_id}
+                result = _normalize_push_result(raw_result)
+                if result is None:
+                    scan_complete = False
+                elif result.status == PUSH_OK and result.memory_id:
+                    state[file_state_key] = {"sha": sha, "memory_id": result.memory_id}
                     save_state(state)
                     files_indexed += 1
-                else:
+                    if progress is not None:
+                        progress["files_indexed"] = progress.get("files_indexed", 0) + 1
+                elif result.status == PERMANENT_FAILURE:
                     scan_complete = False
+                    if state_is_pending(state.get(file_state_key)):
+                        state.pop(file_state_key, None)
+                        save_state(state)
+                    if failed_items is not None:
+                        failed_items.append(
+                            {"key": file_state_key, "repo": repo_name, "path": path, "error": result.error}
+                        )
+                    logger.error(
+                        "Skipping file %s in %s after permanent backend error: %s",
+                        path,
+                        repo_name,
+                        result.error,
+                    )
+                else:
+                    save_state(state)
+                    raise TransientWorkerError(
+                        result.error or f"Transient memory backend error while indexing {path}"
+                    )
+            except TransientWorkerError:
+                raise
             except Exception as exc:
                 scan_complete = False
                 logger.error("Error decoding/pushing %s: %s", path, exc)
@@ -231,14 +568,19 @@ def index_repo_content(repo, state, settings, token):
     return files_indexed
 
 
-def index_issues_and_prs(repo, state, settings, token):
+def index_issues_and_prs(repo, state, settings, token, failed_items=None, progress=None):
     repo_name = repo['full_name']
     logger.info("Checking issues and PRs for %s...", repo_name)
 
-    issues = github_api_get(
-        f"https://api.github.com/repos/{repo_name}/issues?state=all&per_page={settings['issues_per_repo']}",
-        token,
-    )
+    try:
+        issues = github_api_get(
+            f"https://api.github.com/repos/{repo_name}/issues?state=all&per_page={settings['issues_per_repo']}",
+            token,
+        )
+    except TransientWorkerError:
+        save_state(state)
+        raise
+
     if not issues:
         return 0
 
@@ -247,7 +589,7 @@ def index_issues_and_prs(repo, state, settings, token):
         issue_id = f"issue_{issue['id']}"
         updated_at = issue['updated_at']
         previous = state.get(issue_id)
-        if state_marker(previous, "updated_at") == updated_at:
+        if previous is not None and not state_is_pending(previous) and state_marker(previous, "updated_at") == updated_at:
             continue
 
         is_pr = 'pull_request' in issue
@@ -263,94 +605,191 @@ def index_issues_and_prs(repo, state, settings, token):
             "type": "github_discussion",
             "is_pr": is_pr,
             "url": issue['html_url'],
+            "updated_at": updated_at,
         }
 
-        memory_id = push_to_memory(
+        def mark_pending(key=issue_id):
+            state[key] = {"updated_at": None, "memory_id": None, "pending": True}
+            save_state(state)
+
+        raw_result = push_to_memory(
             issue_id,
             f"{type_str} #{issue['number']} in {repo_name}",
             content,
-            "code",
+            MEMORY_CATEGORY,
             metadata,
             settings["content_limit"],
             memory_id=state_memory_id(previous),
+            on_before_remember=mark_pending,
         )
-        if memory_id:
-            state[issue_id] = {"updated_at": updated_at, "memory_id": memory_id}
+        result = _normalize_push_result(raw_result)
+        if result is None:
+            continue
+        if result.status == PUSH_OK and result.memory_id:
+            state[issue_id] = {"updated_at": updated_at, "memory_id": result.memory_id}
             save_state(state)
             indexed += 1
+            if progress is not None:
+                progress["discussions_indexed"] = progress.get("discussions_indexed", 0) + 1
+        elif result.status == PERMANENT_FAILURE:
+            if state_is_pending(state.get(issue_id)):
+                state.pop(issue_id, None)
+                save_state(state)
+            if failed_items is not None:
+                failed_items.append(
+                    {"key": issue_id, "repo": repo_name, "number": issue['number'], "error": result.error}
+                )
+            logger.error(
+                "Skipping %s #%s in %s after permanent backend error: %s",
+                type_str,
+                issue['number'],
+                repo_name,
+                result.error,
+            )
+        else:
+            save_state(state)
+            raise TransientWorkerError(
+                result.error or f"Transient memory backend error while indexing {issue_id}"
+            )
 
     return indexed
 
 
-def main():
-    while True:
-        settings = load_settings()
-        token = load_github_token()
+def run_cycle(settings=None, token=None):
+    settings = settings if settings is not None else load_settings()
+    token = token if token is not None else load_github_token()
 
-        if not token:
-            logger.error("GitHub token missing. Sleeping...")
-            save_status({
-                "service": "github-worker",
-                "status": "waiting",
-                "last_cycle_started_at": utc_now(),
-                "last_cycle_finished_at": utc_now(),
-                "last_error": "GitHub token missing.",
-                "updated_at": utc_now(),
-            })
-            time.sleep(settings["sleep_interval"])
-            continue
-
-        logger.info("Starting GitHub deep index cycle...")
-        state = load_json(STATE_PATH, {})
-        started_at = utc_now()
-        repos_scanned = 0
-        files_indexed = 0
-        discussions_indexed = 0
-
+    if not token:
+        logger.error("GitHub token missing. Sleeping...")
+        now = utc_now()
         save_status({
             "service": "github-worker",
-            "status": "running",
+            "status": "waiting",
+            "last_cycle_started_at": now,
+            "last_cycle_finished_at": now,
+            "last_error": "GitHub token missing.",
+            "updated_at": now,
+        })
+        return "waiting"
+
+    logger.info("Starting GitHub deep index cycle...")
+    started_at = utc_now()
+    repos_scanned = 0
+    progress = {"files_indexed": 0, "discussions_indexed": 0}
+    failed_items = []
+
+    save_status({
+        "service": "github-worker",
+        "status": "running",
+        "last_cycle_started_at": started_at,
+        "updated_at": started_at,
+        "primary_provider": "github",
+        "source": GITHUB_USERNAME,
+    })
+
+    try:
+        state = load_state()
+        state = reconcile_pending_entries(state, MEMORY_CATEGORY)
+    except (ReconciliationError, OSError) as exc:
+        logger.error("Aborting GitHub scan because state reconciliation failed: %s", exc)
+        finished_at = utc_now()
+        save_status({
+            "service": "github-worker",
+            "status": "deferred",
             "last_cycle_started_at": started_at,
-            "updated_at": started_at,
+            "last_cycle_finished_at": finished_at,
+            "last_error": str(exc),
+            "items_processed": 0,
             "primary_provider": "github",
             "source": GITHUB_USERNAME,
+            "details": {
+                "repos_scanned": 0,
+                "files_indexed": 0,
+                "discussions_indexed": 0,
+                "failed_items": [],
+                "source": GITHUB_USERNAME,
+            },
+            "updated_at": finished_at,
         })
+        return "deferred"
 
+    try:
         repos = github_api_get("https://api.github.com/user/repos?affiliation=owner&sort=updated", token)
         if repos:
             for repo in repos:
                 try:
                     repos_scanned += 1
-                    files_indexed += index_repo_content(repo, state, settings, token)
-                    discussions_indexed += index_issues_and_prs(repo, state, settings, token)
+                    index_repo_content(repo, state, settings, token, failed_items=failed_items, progress=progress)
+                    index_issues_and_prs(repo, state, settings, token, failed_items=failed_items, progress=progress)
+                except TransientWorkerError:
+                    raise
                 except Exception as exc:
                     logger.error("Failed to process repo %s: %s", repo.get('full_name', 'unknown'), exc)
 
             save_state(state)
-
+    except TransientWorkerError as exc:
+        logger.warning("Deferring GitHub cycle after transient error: %s", exc)
+        try:
+            save_state(state)
+        except OSError as save_exc:
+            logger.error("Failed to save partial state on deferral: %s", save_exc)
         finished_at = utc_now()
+        files_indexed = progress["files_indexed"]
+        discussions_indexed = progress["discussions_indexed"]
         save_status({
             "service": "github-worker",
-            "status": "idle",
+            "status": "deferred",
             "last_cycle_started_at": started_at,
             "last_cycle_finished_at": finished_at,
-            "last_success_at": finished_at,
+            "last_error": str(exc),
             "items_processed": files_indexed + discussions_indexed,
+            "primary_provider": "github",
+            "source": GITHUB_USERNAME,
             "details": {
                 "repos_scanned": repos_scanned,
                 "files_indexed": files_indexed,
                 "discussions_indexed": discussions_indexed,
+                "failed_items": failed_items,
                 "source": GITHUB_USERNAME,
             },
             "updated_at": finished_at,
         })
+        return "deferred"
 
-        logger.info(
-            "Cycle complete. Indexed %s new files and %s discussions.",
-            files_indexed,
-            discussions_indexed,
-        )
+    finished_at = utc_now()
+    files_indexed = progress["files_indexed"]
+    discussions_indexed = progress["discussions_indexed"]
+    save_status({
+        "service": "github-worker",
+        "status": "idle",
+        "last_cycle_started_at": started_at,
+        "last_cycle_finished_at": finished_at,
+        "last_success_at": finished_at,
+        "items_processed": files_indexed + discussions_indexed,
+        "primary_provider": "github",
+        "source": GITHUB_USERNAME,
+        "details": {
+            "repos_scanned": repos_scanned,
+            "files_indexed": files_indexed,
+            "discussions_indexed": discussions_indexed,
+            "failed_items": failed_items,
+            "source": GITHUB_USERNAME,
+        },
+        "updated_at": finished_at,
+    })
 
+    logger.info(
+        "Cycle complete. Indexed %s new files and %s discussions.",
+        files_indexed,
+        discussions_indexed,
+    )
+    return "idle"
+
+
+def main():
+    while True:
+        settings = load_settings()
+        run_cycle(settings=settings)
         logger.info("Sleeping for %s seconds...", settings["sleep_interval"])
         time.sleep(settings["sleep_interval"])
 
