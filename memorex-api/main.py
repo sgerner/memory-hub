@@ -1932,24 +1932,24 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                 try:
                     if data.category == "emails":
                         account, folder, uid = email_identity(metadata)
-                        message_id = email_message_id(metadata)
+                        message_key = _mail_message_key(metadata.get("message_id"))
                         uidvalidity = str(metadata["uidvalidity"]) if metadata.get("uidvalidity") is not None else None
                         if account and folder and uid and uidvalidity and metadata.get("date"):
                             with conn.cursor() as cur:
                                 # Serialize concurrent replays before checking any identity.
                                 cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
-                                            (json.dumps([account, message_id or [folder,uid]]),))
-                        if account and message_id:
+                                            (json.dumps([account, message_key or [folder,uid]]),))
+                        if account and message_key:
                             with conn.cursor() as cur:
                                 cur.execute(
                                     f"""
                                     SELECT id
                                     FROM {table_name}
-                                    WHERE account = %s AND message_id = %s
+                                    WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s
                                     ORDER BY id DESC
                                     LIMIT 1
                                     """,
-                                    (account, message_id),
+                                    (account, message_key),
                                 )
                                 existing = cur.fetchone()
                                 if existing:
@@ -2036,7 +2036,10 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                         safe_key = safe_metadata_key(k)
                         if safe_key:
                             cols.append(safe_key)
-                            vals.append(normalize_metadata_value(v))
+                            if data.category == "emails" and safe_key == "message_id":
+                                vals.append(normalize_message_id(v))
+                            else:
+                                vals.append(normalize_metadata_value(v))
 
                     placeholders = ", ".join(["%s"] * len(vals))
                     col_str = ", ".join(cols)
@@ -2915,6 +2918,27 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
                 if not cur.fetchone()['to_regclass']:
                     raise HTTPException(status_code=404, detail="Memory not found")
 
+                cur.execute(
+                    f"SELECT superseded_by_category, superseded_by_id FROM {prev_table_name} WHERE id = %s FOR UPDATE",
+                    (previous_id,),
+                )
+                prev_lock_row = cur.fetchone()
+                if not prev_lock_row:
+                    raise HTTPException(status_code=404, detail="Memory not found")
+                existing_superseded_by_id = str(prev_lock_row.get("superseded_by_id") or "").strip()
+                if existing_superseded_by_id:
+                    existing_superseded_by_category = (
+                        str(prev_lock_row.get("superseded_by_category") or "").strip()
+                        or data.previous_category
+                    )
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Memory {data.previous_category}/{data.previous_id} has already been superseded by "
+                            f"{existing_superseded_by_category}/{existing_superseded_by_id}"
+                        ),
+                    )
+
                 cur.execute(f"UPDATE {prev_table_name} SET {set_sql} WHERE id = %s", set_vals)
                 if cur.rowcount == 0:
                     raise HTTPException(status_code=404, detail="Memory not found")
@@ -2982,7 +3006,7 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
             with conn.cursor() as cur:
                 existing_cols = existing_columns(cur, table_name)
 
-            message_id = normalize_message_id(data.message_id)
+            message_key = _mail_message_key(data.message_id)
             fallback_fields = [
                 ("subject", sanitize(data.subject)),
                 ("sender", sanitize(data.sender)),
@@ -2992,8 +3016,11 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
             matched = [(field, value) for field, value in fallback_fields if value]
 
             delete_attempts: list[tuple[str, list[Any]]] = []
-            if message_id and "message_id" in existing_cols:
-                delete_attempts.append(("account = %s AND message_id = %s", [account, message_id]))
+            if message_key and "message_id" in existing_cols:
+                delete_attempts.append((
+                    "account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s",
+                    [account, message_key],
+                ))
                 if len(matched) >= 2:
                     delete_attempts.append(
                         (
@@ -3001,7 +3028,7 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
                             [account, *[value for _, value in matched]],
                         )
                     )
-            elif message_id and len(matched) >= 2:
+            elif message_key and len(matched) >= 2:
                 delete_attempts.append(
                     (
                         " AND ".join(["account = %s", *[f"{field} = %s" for field, _ in matched]]),
@@ -3016,7 +3043,7 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
                     # Legacy clients do not know the mailbox epoch.
                     delete_attempts.append(("account = %s AND folder = %s AND uid = %s", [account, sanitize(data.folder), sanitize(data.uid)]))
 
-            if not message_id and len(matched) >= 2:
+            if not message_key and len(matched) >= 2:
                 delete_attempts.append(
                     (
                         " AND ".join(["account = %s", *[f"{field} = %s" for field, _ in matched]]),

@@ -1,4 +1,6 @@
 import json
+import math
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -349,6 +351,76 @@ class EmailWorkerTests(unittest.TestCase):
         self.assertNotIn("last_success_at", statuses[-1])
         self.assertIn("INBOX", statuses[-1]["last_error"])
         self.assertNotIn("Archive", statuses[-1]["last_error"])
+
+    def test_batched_state_flushes_bound_os_replace_count(self):
+        n_emails = 120
+        uids = list(range(1, n_emails + 1))
+        headers = {
+            uid: make_header(f"<msg-{uid:03d}@example.test>", f"Msg {uid}")
+            for uid in uids
+        }
+        fake_client = FakeIMAPClient(
+            [("INBOX", [b"\\Inbox"])],
+            folder_uids={"INBOX": uids},
+            headers_by_folder={"INBOX": headers},
+        )
+        pushed = []
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            real_replace = os.replace
+            state_replaces = {"count": 0}
+
+            def spy_replace(src, dst):
+                if os.path.abspath(dst) == os.path.abspath(str(state_path)):
+                    state_replaces["count"] += 1
+                return real_replace(src, dst)
+
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "STATE_FLUSH_INTERVAL", 50), \
+                 patch.object(worker, "STATE_FLUSH_MAX_SECONDS", 60.0), \
+                 patch.object(worker, "save_status"), \
+                 patch.object(worker, "push_to_memory", side_effect=lambda data: pushed.append(data) or True), \
+                 patch.object(worker.os, "replace", side_effect=spy_replace):
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000},
+                ))
+            saved_state = json.loads(state_path.read_text())
+
+        self.assertEqual(len(pushed), n_emails)
+        self.assertLessEqual(state_replaces["count"], math.ceil(n_emails / 50) + 1)
+        self.assertGreaterEqual(state_replaces["count"], math.ceil(n_emails / 50))
+        self.assertEqual(saved_state["test"]["INBOX"], {"uid": n_emails, "uidvalidity": "1"})
+
+    def test_idle_scan_performs_zero_state_os_replace_calls(self):
+        fake_client = FakeIMAPClient(
+            [("INBOX", [b"\\Inbox"])],
+            folder_uids={"INBOX": [10]},
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            state_path.write_text(json.dumps({"test": {"INBOX": {"uid": 10, "uidvalidity": "1"}}}))
+            real_replace = os.replace
+            state_replaces = {"count": 0}
+
+            def spy_replace(src, dst):
+                if os.path.abspath(dst) == os.path.abspath(str(state_path)):
+                    state_replaces["count"] += 1
+                return real_replace(src, dst)
+
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "save_status"), \
+                 patch.object(worker.os, "replace", side_effect=spy_replace):
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000},
+                ))
+
+        self.assertEqual(state_replaces["count"], 0)
 
 
 if __name__ == "__main__":

@@ -57,10 +57,67 @@ class EmailIdentityTests(unittest.TestCase):
             ))
 
         query, values = cursor.execute.call_args.args
-        self.assertIn("account = %s AND message_id = %s", query)
+        self.assertIn("account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s", query)
         self.assertEqual(values, ("mine", "message-1@example.test"))
         self.assertTrue(result["memory"]["deduplicated"])
         self.assertEqual(cursor.execute.call_count, 1)
+
+    def test_message_id_dedup_and_advisory_lock_normalize_brackets_and_case(self):
+        lock_keys = []
+        dedup_params = []
+        for variant in ("<Abc-123@Example.com>", "abc-123@example.com", "ABC-123@EXAMPLE.COM"):
+            cursor = MagicMock()
+            cursor.fetchone.return_value = {"id": 9}
+            conn = MagicMock()
+            conn.cursor.return_value.__enter__.return_value = cursor
+            with patch.object(api, "get_db_connection") as db, patch.object(api, "_ensure_table"):
+                db.return_value.__enter__.return_value = conn
+                result = api.remember(api.MemoryCreate(
+                    content="replayed mail",
+                    category="emails",
+                    metadata=dict(
+                        account="mine", folder="Archive", uid="42", uidvalidity="12",
+                        date="2026-03-01", message_id=variant,
+                    ),
+                ))
+            self.assertTrue(result["memory"]["deduplicated"])
+            self.assertEqual(result["memory"]["id"], 9)
+            self.assertEqual(cursor.execute.call_count, 2)
+            lock_sql, lock_vals = cursor.execute.call_args_list[0].args
+            self.assertIn("pg_advisory_xact_lock", lock_sql)
+            lock_keys.append(lock_vals[0])
+            dedup_sql, dedup_vals = cursor.execute.call_args_list[1].args
+            self.assertIn("account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s", dedup_sql)
+            dedup_params.append(dedup_vals)
+
+        self.assertEqual(set(lock_keys), {'["mine", "abc-123@example.com"]'})
+        self.assertEqual(set(dedup_params), {("mine", "abc-123@example.com")})
+
+    def test_remember_email_strips_outer_angle_brackets_and_preserves_case_on_insert(self):
+        cursor = MagicMock()
+        # No message_id match, no folder/uid match, then inserted row ID.
+        cursor.fetchone.side_effect = [None, None, {"id": 15}]
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "_ensure_table"), \
+             patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+            result = api.remember(api.MemoryCreate(
+                content="fresh mail",
+                category="emails",
+                metadata=dict(
+                    account="mine", folder="INBOX", uid="5", uidvalidity="11",
+                    message_id=" <Abc-123@Example.com> ",
+                ),
+            ))
+        self.assertFalse(result["memory"].get("deduplicated", False))
+        self.assertEqual(result["memory"]["id"], 15)
+        insert_sql, insert_vals = cursor.execute.call_args_list[-1].args
+        self.assertIn("INSERT INTO memory_emails", insert_sql)
+        cols = [c.strip() for c in insert_sql.split("(")[1].split(")")[0].split(",")]
+        inserted = dict(zip(cols, insert_vals))
+        self.assertEqual(inserted["message_id"], "Abc-123@Example.com")
 
     def test_legacy_client_only_matches_rows_without_uidvalidity(self):
         cursor = MagicMock()

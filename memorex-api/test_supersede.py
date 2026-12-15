@@ -4,6 +4,7 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -21,12 +22,29 @@ spec.loader.exec_module(api)
 class FakeTransactionalDB:
     """In-memory transactional store emulating get_db_connection() commit/rollback."""
 
-    def __init__(self, tables: dict[str, dict[int, dict]], fail_on: str | None = None):
+    def __init__(
+        self,
+        tables: dict[str, dict[int, dict]],
+        fail_on: str | None = None,
+        on_row_locked=None,
+    ):
         self.committed_tables = copy.deepcopy(tables)
         self.next_id = 100
         self.fail_on = fail_on
+        self.on_row_locked = on_row_locked
         self.connections: list["FakeConnection"] = []
         self.ensured_tables: list[tuple[str, dict]] = []
+        self._meta_lock = threading.Lock()
+        self._row_locks: dict[tuple[str, int], threading.Lock] = {}
+
+    def row_lock(self, table_name: str, row_id: int) -> threading.Lock:
+        with self._meta_lock:
+            key = (table_name, row_id)
+            lock = self._row_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._row_locks[key] = lock
+            return lock
 
     @contextmanager
     def connection(self):
@@ -54,19 +72,28 @@ class FakeConnection:
         self.statements: list[tuple[str, list]] = []
         self.commit_count = 0
         self.rollback_count = 0
+        self._held_locks: list[threading.Lock] = []
 
     def cursor(self):
         return FakeCursor(self)
 
+    def _release_locks(self):
+        while self._held_locks:
+            self._held_locks.pop().release()
+
     def commit(self):
         self.commit_count += 1
-        self.db.committed_tables = copy.deepcopy(self.working_tables)
-        self.db.next_id = self.working_next_id
+        with self.db._meta_lock:
+            self.db.committed_tables = copy.deepcopy(self.working_tables)
+            self.db.next_id = self.working_next_id
+        self._release_locks()
 
     def rollback(self):
         self.rollback_count += 1
-        self.working_tables = copy.deepcopy(self.db.committed_tables)
-        self.working_next_id = self.db.next_id
+        with self.db._meta_lock:
+            self.working_tables = copy.deepcopy(self.db.committed_tables)
+            self.working_next_id = self.db.next_id
+        self._release_locks()
 
 
 class FakeCursor:
@@ -111,6 +138,16 @@ class FakeCursor:
             after_from = normalized[normalized.index(" FROM ") + len(" FROM "):]
             table_name = after_from.split(" WHERE ", 1)[0].strip()
             row_id = values[0]
+            if normalized.endswith(" FOR UPDATE"):
+                lock = self.conn.db.row_lock(table_name, row_id)
+                lock.acquire()
+                self.conn._held_locks.append(lock)
+                # Emulate PostgreSQL READ COMMITTED visibility after acquiring FOR UPDATE.
+                with self.conn.db._meta_lock:
+                    self.conn.working_tables = copy.deepcopy(self.conn.db.committed_tables)
+                    self.conn.working_next_id = self.conn.db.next_id
+                if self.conn.db.on_row_locked is not None:
+                    self.conn.db.on_row_locked(table_name, row_id)
             table = self.conn.working_tables.get(table_name, {})
             row = table.get(row_id)
             if row is not None:
@@ -300,11 +337,12 @@ class SupersedeTests(unittest.TestCase):
         self.assertEqual(db.committed_tables["memory_agent"][100]["supersedes_id"], "7")
         self.assertEqual(db.committed_tables["memory_agent"][7]["superseded_by_id"], "100")
 
-        # Write transaction ran UPDATE and INSERT in one connection after DDL prep.
+        # Write transaction ran FOR UPDATE lock, UPDATE, and INSERT in one connection after DDL prep.
         self.assertEqual(len(db.connections), 2)
         write_conn = db.connections[1]
         sql_ops = [stmt.split()[0] for stmt, _ in write_conn.statements]
-        self.assertEqual(sql_ops, ["SELECT", "UPDATE", "INSERT", "UPDATE"])
+        self.assertEqual(sql_ops, ["SELECT", "SELECT", "UPDATE", "INSERT", "UPDATE"])
+        self.assertIn("FOR UPDATE", write_conn.statements[1][0])
         self.assertEqual(write_conn.rollback_count, 0)
         invalidate.assert_called_once()
 
@@ -385,7 +423,7 @@ class SupersedeTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 404)
         write_conn = db.connections[1]
         sql_ops = [stmt.split()[0] for stmt, _ in write_conn.statements]
-        self.assertEqual(sql_ops, ["SELECT", "UPDATE"])
+        self.assertEqual(sql_ops, ["SELECT", "SELECT"])
         self.assertEqual(write_conn.commit_count, 0)
         self.assertEqual(write_conn.rollback_count, 1)
         self.assertEqual(set(db.committed_tables["memory_agent"].keys()), {1})
@@ -449,7 +487,7 @@ class SupersedeTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 500)
         write_conn = db.connections[1]
         sql_ops = [stmt.split()[0] for stmt, _ in write_conn.statements]
-        self.assertEqual(sql_ops, ["SELECT", "UPDATE"])
+        self.assertEqual(sql_ops, ["SELECT", "SELECT", "UPDATE"])
         self.assertEqual(write_conn.commit_count, 0)
         self.assertEqual(write_conn.rollback_count, 1)
         self.assertEqual(db.committed_tables["memory_agent"][7]["lifecycle_status"], "active")
@@ -491,7 +529,6 @@ class SupersedeTests(unittest.TestCase):
                         "project": "memory-hub",
                         "archived_at": "2026-01-01T00:00:00Z",
                         "supersedes_id": "2",
-                        "superseded_by_id": "3",
                     }
                 }
             }
@@ -841,6 +878,155 @@ class SupersedeTests(unittest.TestCase):
         self.assertEqual(db.committed_tables["memory_documents"][24]["archive_reason"], "user_request")
         ensured_by_cat = dict(db.ensured_tables)
         self.assertEqual(ensured_by_cat["documents"]["lifecycle_status"], "forgotten")
+
+    def test_supersede_already_superseded_returns_409_and_preserves_state(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    7: {
+                        "id": 7,
+                        "document": "old fact",
+                        "lifecycle_status": "archived",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "42",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.supersede(
+                    api.MemorySupersede(
+                        previous_category="agent",
+                        previous_id="7",
+                        content="conflicting replacement",
+                        category="agent",
+                        metadata={"lifecycle_status": "active"},
+                        previous_metadata={"lifecycle_status": "archived"},
+                    ),
+                    token="test",
+                )
+
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertIn("agent/42", str(ctx.exception.detail))
+        write_conn = db.connections[1]
+        self.assertEqual(write_conn.commit_count, 0)
+        self.assertEqual(write_conn.rollback_count, 1)
+        self.assertIn("FOR UPDATE", write_conn.statements[1][0])
+        self.assertEqual(set(db.committed_tables["memory_agent"].keys()), {7})
+        self.assertEqual(db.committed_tables["memory_agent"][7]["superseded_by_id"], "42")
+        self.assertEqual(db.committed_tables["memory_agent"][7]["superseded_by_category"], "agent")
+        invalidate.assert_not_called()
+
+    def test_supersede_already_superseded_cross_category_names_category_in_409(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_documents": {
+                    5: {
+                        "id": 5,
+                        "document": "old doc",
+                        "lifecycle_status": "archived",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "99",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.supersede(
+                    api.MemorySupersede(
+                        previous_category="documents",
+                        previous_id="5",
+                        content="another replacement",
+                        category="agent",
+                        metadata={"lifecycle_status": "active"},
+                        previous_metadata={"lifecycle_status": "archived"},
+                    ),
+                    token="test",
+                )
+
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertIn("agent/99", str(ctx.exception.detail))
+        self.assertEqual(db.committed_tables["memory_documents"][5]["superseded_by_id"], "99")
+        invalidate.assert_not_called()
+
+    def test_supersede_concurrent_requests_allow_only_one_winner(self):
+        first_locked = threading.Event()
+        release_first = threading.Event()
+        lock_calls = 0
+
+        def on_row_locked(table_name, row_id):
+            nonlocal lock_calls
+            lock_calls += 1
+            if lock_calls == 1:
+                first_locked.set()
+                release_first.wait(timeout=5)
+
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    7: {"id": 7, "document": "active fact", "lifecycle_status": "active"}
+                }
+            },
+            on_row_locked=on_row_locked,
+        )
+        outcomes: list[tuple[str, object]] = []
+        outcomes_lock = threading.Lock()
+
+        def worker(content: str):
+            try:
+                res = api.supersede(
+                    api.MemorySupersede(
+                        previous_category="agent",
+                        previous_id="7",
+                        content=content,
+                        category="agent",
+                        metadata={"lifecycle_status": "active"},
+                        previous_metadata={"lifecycle_status": "archived"},
+                    ),
+                    token="test",
+                )
+                with outcomes_lock:
+                    outcomes.append(("ok", res))
+            except api.HTTPException as exc:
+                with outcomes_lock:
+                    outcomes.append(("err", exc))
+
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            t1 = threading.Thread(target=worker, args=("winner fact",))
+            t2 = threading.Thread(target=worker, args=("loser fact",))
+            t1.start()
+            self.assertTrue(first_locked.wait(timeout=5))
+            t2.start()
+            # Give t2 a brief moment to block on FOR UPDATE before releasing t1.
+            t2.join(timeout=0.05)
+            self.assertTrue(t2.is_alive())
+            release_first.set()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+        ok_results = [payload for kind, payload in outcomes if kind == "ok"]
+        err_results = [payload for kind, payload in outcomes if kind == "err"]
+        self.assertEqual(len(ok_results), 1)
+        self.assertEqual(len(err_results), 1)
+        self.assertEqual(err_results[0].status_code, 409)
+        winner_id = str(ok_results[0]["memory"]["id"])
+        self.assertIn(f"agent/{winner_id}", str(err_results[0].detail))
+        self.assertEqual(db.committed_tables["memory_agent"][7]["superseded_by_id"], winner_id)
+        self.assertEqual(len(db.committed_tables["memory_agent"]), 2)
 
 
 if __name__ == "__main__":

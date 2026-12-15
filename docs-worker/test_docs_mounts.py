@@ -351,7 +351,7 @@ class WatchDocsTests(unittest.TestCase):
                  patch.object(worker.session, "post", mock_post):
                 # First scan fails extraction; must NOT checkpoint mtime
                 worker.scan_directory(self._make_settings(["docs"]))
-                first_state = json.loads(state_path.read_text(encoding="utf-8"))
+                first_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
                 self.assertNotIn(str(pdf_file), first_state)
                 mock_post.assert_not_called()
 

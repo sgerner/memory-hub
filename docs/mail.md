@@ -49,7 +49,7 @@ MEMORY_MAIL_ADMIN_TOKEN=replace-with-random-mail-admin-token
 MEMORY_DASHBOARD_PASSWORD=replace-with-distinct-dashboard-password
 ```
 
-5. Run `docker compose config -q` and rebuild the affected services with `docker compose up -d --build agentmemory mail-actions memory-agent-gateway memory-dashboard` using the stack's usual profiles. If running an external backend, upgrade it separately and omit agentmemory. Include mail-actions if the updater uses a service allowlist. Restart the service when replacing the mounted config file.
+5. Run `docker compose config -q` and rebuild the affected services with `docker compose up -d --build agentmemory backup-stager mail-actions memory-agent-gateway memory-dashboard` using the stack's usual profiles. If running an external backend (`LOCAL_BACKEND=0`), upgrade it separately and omit `agentmemory` and `backup-stager`. Include `mail-actions` and `backup-stager` (omit `backup-stager` only when `LOCAL_BACKEND=0`) if the updater uses a service allowlist. Restart the service when replacing the mounted config file.
 6. Sign into `/mail`. Check the intended mailbox and try a flag change and undo on a test message. Test a draft before enabling any agent writes.
 
 ## Providers
