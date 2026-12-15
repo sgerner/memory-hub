@@ -84,5 +84,149 @@ class PurgeTests(unittest.TestCase):
                 self.assertEqual([r["id"] for r in rows], [3])
                 self.assertEqual(executed_sql[0][1], ["mine", "abc-123@example.com"])
 
+    @staticmethod
+    def _run_synthetic_delete(rows, existing_cols, payload):
+        executed_sql = []
+        cursor = MagicMock()
+
+        def row_matches(row, where_sql, values):
+            clauses = where_sql.split(" AND ")
+            val_iter = iter(values)
+            for clause in clauses:
+                if clause == "lower(btrim(coalesce(message_id, ''), ' <>')) = %s":
+                    expected = next(val_iter)
+                    if api._mail_message_key(row.get("message_id")) != expected:
+                        return False
+                elif clause == "btrim(coalesce(message_id, ''), ' <>') = ''":
+                    if api._mail_message_key(row.get("message_id")) != "":
+                        return False
+                else:
+                    field = clause.split(" = ")[0]
+                    expected = next(val_iter)
+                    if row.get(field) != expected:
+                        return False
+            return True
+
+        def execute(sql, values):
+            executed_sql.append((sql, list(values)))
+            where_sql = sql.split(" WHERE ", 1)[1].split(" RETURNING", 1)[0]
+            deleted = [row for row in rows if row_matches(row, where_sql, values)]
+            cursor.fetchall.return_value = [{"id": row["id"]} for row in deleted]
+            for row in deleted:
+                rows.remove(row)
+
+        cursor.execute.side_effect = execute
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "existing_columns", return_value=existing_cols), \
+             patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+            result = api.delete_email(payload)
+        return result, executed_sql
+
+    def test_matched_message_id_skips_metadata_fallback_and_preserves_inbox_rows(self):
+        rows = [
+            dict(
+                id=1, account="mine", folder="Trash", uid="301", uidvalidity="10",
+                message_id="<target@example.com>",
+                subject="Weekly Digest", sender="news@example.com", receiver="me@example.com", date="2026-03-01",
+            ),
+            dict(
+                id=2, account="mine", folder="INBOX", uid="401", uidvalidity="11",
+                message_id="<other-inbox@example.com>",
+                subject="Weekly Digest", sender="news@example.com", receiver="me@example.com", date="2026-03-01",
+            ),
+            dict(
+                id=3, account="mine", folder="INBOX", uid="402", uidvalidity="11",
+                message_id=None,
+                subject="Weekly Digest", sender="news@example.com", receiver="me@example.com", date="2026-03-01",
+            ),
+        ]
+        existing_cols = {"account", "folder", "uid", "uidvalidity", "message_id", "subject", "sender", "receiver", "date"}
+        payload = api.EmailDelete(
+            account="mine", folder="Trash", uid="301", uidvalidity="10",
+            message_id="<target@example.com>",
+            subject="Weekly Digest", sender="news@example.com", receiver="me@example.com", date="2026-03-01",
+        )
+
+        result, executed_sql = self._run_synthetic_delete(rows, existing_cols, payload)
+
+        self.assertEqual(result["deleted_ids"], [1])
+        self.assertEqual([r["id"] for r in rows], [2, 3])
+        self.assertEqual(len(executed_sql), 2)
+        self.assertIn("lower(btrim(coalesce(message_id, ''), ' <>')) = %s", executed_sql[0][0])
+        self.assertIn("folder = %s AND uid = %s AND uidvalidity = %s", executed_sql[1][0])
+        self.assertTrue(all("subject = %s" not in sql for sql, _ in executed_sql))
+
+    def test_matched_folder_uid_uidvalidity_skips_metadata_fallback(self):
+        rows = [
+            dict(
+                id=1, account="mine", folder="Trash", uid="301", uidvalidity="10",
+                message_id=None,
+                subject="Receipt", sender="billing@example.com", receiver="me@example.com", date="2026-03-02",
+            ),
+            dict(
+                id=2, account="mine", folder="INBOX", uid="401", uidvalidity="11",
+                message_id="<inbox-receipt@example.com>",
+                subject="Receipt", sender="billing@example.com", receiver="me@example.com", date="2026-03-02",
+            ),
+            dict(
+                id=3, account="mine", folder="INBOX", uid="402", uidvalidity="11",
+                message_id="",
+                subject="Receipt", sender="billing@example.com", receiver="me@example.com", date="2026-03-02",
+            ),
+        ]
+        existing_cols = {"account", "folder", "uid", "uidvalidity", "message_id", "subject", "sender", "receiver", "date"}
+        payload = api.EmailDelete(
+            account="mine", folder="Trash", uid="301", uidvalidity="10",
+            message_id="<quarantine-only@example.com>",
+            subject="Receipt", sender="billing@example.com", receiver="me@example.com", date="2026-03-02",
+        )
+
+        result, executed_sql = self._run_synthetic_delete(rows, existing_cols, payload)
+
+        self.assertEqual(result["deleted_ids"], [1])
+        self.assertEqual([r["id"] for r in rows], [2, 3])
+        self.assertEqual(len(executed_sql), 2)
+        self.assertTrue(all("subject = %s" not in sql for sql, _ in executed_sql))
+
+    def test_unmatched_exact_delete_fallback_only_deletes_legacy_rows_without_message_id(self):
+        rows = [
+            dict(
+                id=1, account="mine", folder="INBOX", uid="501", uidvalidity="11",
+                message_id="<distinct-inbox@example.com>",
+                subject="Alert", sender="alerts@example.com", receiver="me@example.com", date="2026-03-03",
+            ),
+            dict(
+                id=2, account="mine", folder="INBOX", uid="502", uidvalidity="11",
+                message_id=None,
+                subject="Alert", sender="alerts@example.com", receiver="me@example.com", date="2026-03-03",
+            ),
+            dict(
+                id=3, account="mine", folder="All Mail", uid="503", uidvalidity="11",
+                message_id=" <> ",
+                subject="Alert", sender="alerts@example.com", receiver="me@example.com", date="2026-03-03",
+            ),
+            dict(
+                id=4, account="other", folder="INBOX", uid="504", uidvalidity="11",
+                message_id=None,
+                subject="Alert", sender="alerts@example.com", receiver="me@example.com", date="2026-03-03",
+            ),
+        ]
+        existing_cols = {"account", "folder", "uid", "uidvalidity", "message_id", "subject", "sender", "receiver", "date"}
+        payload = api.EmailDelete(
+            account="mine", folder="Spam", uid="999", uidvalidity="10",
+            message_id="<never-ingested@example.com>",
+            subject="Alert", sender="alerts@example.com", receiver="me@example.com", date="2026-03-03",
+        )
+
+        result, executed_sql = self._run_synthetic_delete(rows, existing_cols, payload)
+
+        self.assertEqual(result["deleted_ids"], [2, 3])
+        self.assertEqual([r["id"] for r in rows], [1, 4])
+        self.assertEqual(len(executed_sql), 3)
+        self.assertIn("btrim(coalesce(message_id, ''), ' <>') = ''", executed_sql[2][0])
+
 if __name__ == "__main__":
     unittest.main()
