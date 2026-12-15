@@ -1620,7 +1620,9 @@ def search_category(
         lexical_timed_out = True
         cur.execute("ROLLBACK TO SAVEPOINT lexical_search")
         cur.execute("RELEASE SAVEPOINT lexical_search")
-        if deadline is not None and _remaining_deadline_ms(deadline) <= 0:
+        if deadline is not None and (
+            lexical_timeout_ms < SEARCH_LEXICAL_TIMEOUT_MS or _remaining_deadline_ms(deadline) <= 0
+        ):
             if diagnostics is not None:
                 diagnostics["budget_timed_out"] = True
         logger.warning("Lexical search timed out for category=%s", category)
@@ -2302,6 +2304,9 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                         completed_categories.add(category)
                 except HTTPException:
                     raise
+                except psycopg2.errors.QueryCanceled:
+                    budget_timed_out = True
+                    logger.warning("Search category %s timed out after budget expired", category)
                 except Exception as exc:
                     failed_set.add(category)
                     logger.warning("Search failed for category=%s: %s", category, type(exc).__name__)
