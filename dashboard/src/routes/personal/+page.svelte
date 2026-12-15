@@ -1,31 +1,58 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 
 	let {data, form} = $props();
 	const reducedMotion = $derived(prefersReducedMotion.current);
+	const overflowViews = $derived(data.views.slice(3));
+	const activeOverflowView = $derived(overflowViews.includes(data.view) ? data.view : null);
+	let moreOpen = $state(false);
+	let detailsEl = $state<HTMLDetailsElement | null>(null);
+	let summaryEl = $state<HTMLElement | null>(null);
+
+	function handleWindowKeydown(e: KeyboardEvent) {
+		if (e.key === 'Escape' && moreOpen) {
+			e.preventDefault();
+			moreOpen = false;
+			summaryEl?.focus();
+		}
+	}
+
+	function handleWindowClick(e: MouseEvent) {
+		if (moreOpen && detailsEl && e.target instanceof Node && !detailsEl.contains(e.target)) {
+			moreOpen = false;
+		}
+	}
+
 	const link = (category?:string,id?:string) => category && id &&
 		/^(agent|emails|documents|obsidian|code)$/.test(category) && /^[a-zA-Z0-9_-]+$/.test(id)
 		? '/memories/'+category+'/'+id : null;
 </script>
 
+<svelte:window onkeydown={handleWindowKeydown} onclick={handleWindowClick} />
 <svelte:head><title>{data.view} · Personal Hub</title></svelte:head>
 
 <main id="main-content" tabindex="-1" class="mx-auto w-full max-w-5xl min-w-0">
 	<header class="border-b border-surface-800 pb-5" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
 		<small class="block text-sm font-semibold uppercase tracking-widest text-primary-300">PERSONAL HUB</small>
 		<h1 class="mt-3 text-3xl font-semibold tracking-tight text-surface-100">{data.view}</h1>
-		<nav aria-label="Personal workspace" class="mt-5 flex flex-wrap items-center gap-1">
+		<nav aria-label="Personal workspace" class="relative mt-5 flex flex-wrap items-center gap-1">
 			{#each data.views.slice(0,3) as v}
 				<a href={'/personal?view='+v} aria-current={v===data.view?'page':undefined} class="btn min-h-11 px-2 text-sm sm:px-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 {v===data.view ? 'preset-filled-primary-500' : 'preset-tonal'}">{v}</a>
 			{/each}
-			<select aria-label="More personal views" class="select min-h-11 w-28 flex-auto text-sm sm:max-w-48" onchange={(e) => goto('/personal?view='+e.currentTarget.value)}>
-				<option value="" disabled selected={data.views.slice(0,3).includes(data.view)}>More views</option>
-				{#each data.views.slice(3) as v}
-					<option selected={v===data.view}>{v}</option>
-				{/each}
-			</select>
+			<details bind:this={detailsEl} bind:open={moreOpen} class="group sm:relative">
+				<summary bind:this={summaryEl} class="btn min-h-11 cursor-pointer list-none gap-1.5 px-3 text-sm sm:px-4 [&::-webkit-details-marker]:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 {activeOverflowView ? 'preset-filled-primary-500' : 'preset-tonal'}">
+					<span>{activeOverflowView ?? 'More views'}</span>
+					<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0 transition-transform duration-150 group-open:rotate-180">
+						<path d="m6 9 6 6 6-6" />
+					</svg>
+				</summary>
+				<div class="card preset-filled-surface-100-900 absolute left-0 top-full z-20 mt-1.5 w-56 max-w-full border border-surface-800 p-1.5 shadow-xl">
+					{#each overflowViews as v}
+						<a href={'/personal?view='+v} aria-current={v===data.view?'page':undefined} onclick={() => (moreOpen = false)} class="btn min-h-11 w-full justify-start px-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 {v===data.view ? 'preset-filled-primary-500' : 'hover:preset-tonal'}">{v}</a>
+					{/each}
+				</div>
+			</details>
 		</nav>
 	</header>
 
