@@ -462,22 +462,6 @@ def test_query_plans_avoid_temp_btree_and_table_scans(db):
             (100,),
         ),
         (
-            """WITH ranked AS (
-                SELECT rowid AS rid,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY subscription_id
-                           ORDER BY scanned_at DESC,category,source_id
-                       ) AS rn
-                FROM radar_monitor_results
-                WHERE subscription_id IN (?,?)
-            )
-            SELECT m.subscription_id,m.category,m.source_id,m.source_title,m.url,m.excerpt,m.scanned_at
-            FROM ranked
-            JOIN radar_monitor_results m ON m.rowid = ranked.rid
-            WHERE ranked.rn <= ?""",
-            ("s1", "s2", 10),
-        ),
-        (
             "DELETE FROM radar_monitor_results WHERE category=? AND source_id=?",
             ("emails", "1"),
         ),
@@ -487,6 +471,25 @@ def test_query_plans_avoid_temp_btree_and_table_scans(db):
             ("a", "b"),
         ),
     ]
+
+    batched_monitor_query = (
+        """WITH ranked AS (
+            SELECT rowid AS rid,
+                   subscription_id,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY subscription_id
+                       ORDER BY scanned_at DESC,category,source_id
+                   ) AS rn
+            FROM radar_monitor_results
+            WHERE subscription_id IN (?,?)
+        )
+        SELECT m.subscription_id,m.category,m.source_id,m.source_title,m.url,m.excerpt,m.scanned_at
+        FROM ranked
+        JOIN radar_monitor_results m ON m.rowid = ranked.rid
+        WHERE ranked.rn <= ?
+        ORDER BY ranked.subscription_id,ranked.rn""",
+        ("s1", "s2", 10),
+    )
 
     conn = sqlite3.connect(db)
     try:
@@ -499,6 +502,24 @@ def test_query_plans_avoid_temp_btree_and_table_scans(db):
                 assert "TEMP B-TREE" not in line, f"Unexpected TEMP B-TREE in {sql}: {line}"
                 assert not line.startswith("SCAN radar_"), (
                     f"Unexpected table SCAN in {sql}: {line}"
+                )
+
+        # For the batched monitor-results query, the window function must use
+        # the covering index without a TEMP B-TREE or table scan; only the
+        # top-level outer ORDER BY over the <=10-per-subscription filtered rows
+        # may use a TEMP B-TREE.
+        sql, params = batched_monitor_query
+        plan_rows = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+        assert any(
+            "COVERING INDEX radar_monitor_results_recent" in row[3] for row in plan_rows
+        ), f"Expected covering index usage in {sql}: {plan_rows}"
+        for _id, parent, _notused, detail in plan_rows:
+            assert not detail.startswith("SCAN radar_"), (
+                f"Unexpected table SCAN in {sql}: {detail}"
+            )
+            if "TEMP B-TREE" in detail:
+                assert parent == 0 and detail == "USE TEMP B-TREE FOR ORDER BY", (
+                    f"Unexpected inner TEMP B-TREE in {sql}: {plan_rows}"
                 )
     finally:
         conn.close()
@@ -665,4 +686,141 @@ def test_forget_chunked_orphan_deletion(db, monkeypatch):
         "I will send draft 0.",
         "I will send draft 4.",
     }
+
+
+def test_subscriptions_preserves_monitor_result_order_with_shuffled_inserts_and_ties(
+    db, monkeypatch
+):
+    sub_a = radar.run(
+        db,
+        "alice",
+        "subscribe",
+        {"query": "alpha monitor", "now": "2026-08-01T00:00:00Z"},
+    )["id"]
+    sub_b = radar.run(
+        db,
+        "alice",
+        "subscribe",
+        {"query": "beta monitor", "now": "2026-08-01T00:00:00Z"},
+    )["id"]
+
+    # Insert monitor results in intentionally shuffled order across timestamps,
+    # categories, source_ids, and subscriptions, including ties on scanned_at
+    # and on (scanned_at, category), plus >10 rows per subscription.
+    entries_a = [
+        ("2026-08-05T10:00:00Z", "notes", "n-2"),
+        ("2026-08-01T10:00:00Z", "emails", "e-old-2"),
+        ("2026-08-07T10:00:00Z", "notes", "n-tie-b"),
+        ("2026-08-07T10:00:00Z", "docs", "d-tie-b"),
+        ("2026-08-07T10:00:00Z", "docs", "d-tie-a"),
+        ("2026-08-07T10:00:00Z", "notes", "n-tie-a"),
+        ("2026-08-03T10:00:00Z", "emails", "e-mid"),
+        ("2026-08-09T10:00:00Z", "emails", "e-newest"),
+        ("2026-08-02T10:00:00Z", "docs", "d-early"),
+        ("2026-08-06T10:00:00Z", "docs", "d-6b"),
+        ("2026-08-06T10:00:00Z", "docs", "d-6a"),
+        ("2026-08-01T10:00:00Z", "docs", "d-old-1"),
+        ("2026-08-08T10:00:00Z", "chats", "c-8"),
+    ]
+    entries_b = [
+        ("2026-08-04T00:00:00Z", "notes", "b-2"),
+        ("2026-08-04T00:00:00Z", "docs", "b-1"),
+        ("2026-08-04T00:00:00Z", "docs", "b-0"),
+        ("2026-08-01T00:00:00Z", "emails", "b-old"),
+        ("2026-08-10T00:00:00Z", "notes", "b-top-2"),
+        ("2026-08-10T00:00:00Z", "docs", "b-top-1"),
+    ]
+
+    for idx in range(max(len(entries_a), len(entries_b))):
+        if idx < len(entries_a):
+            ts, category, src_id = entries_a[idx]
+            radar.run(
+                db,
+                "alice",
+                "scan",
+                {
+                    "items": [
+                        {
+                            "category": category,
+                            "id": src_id,
+                            "title": f"Title {src_id}",
+                            "text": f"Excerpt {src_id}",
+                        }
+                    ],
+                    "subscription_id": sub_a,
+                    "now": ts,
+                },
+            )
+        if idx < len(entries_b):
+            ts, category, src_id = entries_b[idx]
+            radar.run(
+                db,
+                "alice",
+                "scan",
+                {
+                    "items": [
+                        {
+                            "category": category,
+                            "id": src_id,
+                            "title": f"Title {src_id}",
+                            "text": f"Excerpt {src_id}",
+                        }
+                    ],
+                    "subscription_id": sub_b,
+                    "now": ts,
+                },
+            )
+
+    # Also update an older row to a newer timestamp via ON CONFLICT DO UPDATE
+    # so its rowid stays early while its rank moves to the front.
+    radar.run(
+        db,
+        "alice",
+        "scan",
+        {
+            "items": [
+                {
+                    "category": "emails",
+                    "id": "e-old-2",
+                    "title": "Title e-old-2 refreshed",
+                    "text": "Excerpt e-old-2 refreshed",
+                }
+            ],
+            "subscription_id": sub_a,
+            "now": "2026-08-11T10:00:00Z",
+        },
+    )
+    entries_a = [
+        ("2026-08-11T10:00:00Z", "emails", "e-old-2")
+        if (cat, sid) == ("emails", "e-old-2")
+        else (ts, cat, sid)
+        for ts, cat, sid in entries_a
+    ]
+
+    response, _, read_queries = _trace_sql(
+        monkeypatch, lambda: radar.run(db, "bob", "subscriptions", {})
+    )
+    monitor_query = next(
+        q for q in read_queries if "radar_monitor_results" in q
+    )
+    assert "ORDER BY ranked.subscription_id,ranked.rn" in monitor_query
+
+    subs = {sub["id"]: sub["results"] for sub in response["subscriptions"]}
+
+    expected_a = sorted(
+        entries_a,
+        key=lambda e: (-radar._now({"now": e[0]}), e[1], e[2]),
+    )[:10]
+    expected_b = sorted(
+        entries_b,
+        key=lambda e: (-radar._now({"now": e[0]}), e[1], e[2]),
+    )[:10]
+
+    assert [
+        (r["scanned_at"], r["category"], r["id"]) for r in subs[sub_a]
+    ] == expected_a
+    assert [
+        (r["scanned_at"], r["category"], r["id"]) for r in subs[sub_b]
+    ] == expected_b
+
 

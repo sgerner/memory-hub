@@ -306,6 +306,7 @@ def _monitor_results_by_subscriptions(db, subscription_ids, limit=10):
     rows = db.execute(
         f"""WITH ranked AS (
                 SELECT rowid AS rid,
+                       subscription_id,
                        ROW_NUMBER() OVER (
                            PARTITION BY subscription_id
                            ORDER BY scanned_at DESC,category,source_id
@@ -316,7 +317,8 @@ def _monitor_results_by_subscriptions(db, subscription_ids, limit=10):
             SELECT m.subscription_id,m.category,m.source_id,m.source_title,m.url,m.excerpt,m.scanned_at
             FROM ranked
             JOIN radar_monitor_results m ON m.rowid = ranked.rid
-            WHERE ranked.rn <= ?""",
+            WHERE ranked.rn <= ?
+            ORDER BY ranked.subscription_id,ranked.rn""",
         (*subscription_ids, limit),
     ).fetchall()
     grouped = {sub_id: [] for sub_id in subscription_ids}
