@@ -1,3 +1,6 @@
+import json
+import sqlite3
+
 import pytest
 
 import atlas
@@ -358,3 +361,268 @@ def test_forget_latest_reopens_previous_version(tmp_path):
     atlas.run(path, "two", "forget", {"category":"emails","id":"e1"})
     result = chronicle.run(path,"one","history",{"subject":"Atlas","predicate":"owner"})
     assert len(result["items"]) == 1 and result["items"][0]["valid_to"] is None
+
+
+def _seed_slots(path, count, subject="Atlas"):
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "category": "emails",
+            "id": "e1",
+            "title": "Seed",
+            "text": "Seed text",
+            "occurred_at": "2026-01-01",
+            "people": ["Riley"],
+            "projects": [subject],
+        },
+    )
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        chronicle._schema(db)
+        ev = json.dumps(
+            {
+                "source": {"category": "emails", "id": "e1"},
+                "text": None,
+                "references": [{"category": "emails", "id": "e1"}],
+            }
+        )
+        subj_norm = chronicle._norm(subject)
+        for i in range(count):
+            pred = f"metric_{i:04d}"
+            fid = f"fact-{i:04d}"
+            fkey = f"{subj_norm}|{pred}"
+            a1 = f"assert-{i:04d}-1"
+            a2 = f"assert-{i:04d}-2"
+            vf1 = f"2026-01-01T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}+00:00"
+            vf2 = f"2026-02-01T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}+00:00"
+            db.execute(
+                "INSERT INTO records(id,kind,title,text,occurred_at,created_by,source_category,source_id) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (a1, "fact", pred, "v1", vf1, "one", "emails", "e1"),
+            )
+            db.execute(
+                "INSERT INTO records(id,kind,title,text,occurred_at,created_by,source_category,source_id) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (a2, "fact", pred, "v2", vf2, "one", "emails", "e1"),
+            )
+            db.execute(
+                "INSERT INTO chronicle_assertions("
+                "assertion_id,fact_id,fact_key,subject,subject_norm,subject_type,"
+                "predicate,predicate_norm,kind,value_json,text,valid_from,valid_to,"
+                "explicit_valid_to,recorded_at,recorded_by,supersedes,conflict,evidence_json"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    a1, fid, fkey, subject, subj_norm, "project",
+                    pred, pred, "fact", '"v1"', "v1", vf1, vf2,
+                    None, vf1, "one", None, 0, ev,
+                ),
+            )
+            db.execute(
+                "INSERT INTO chronicle_assertions("
+                "assertion_id,fact_id,fact_key,subject,subject_norm,subject_type,"
+                "predicate,predicate_norm,kind,value_json,text,valid_from,valid_to,"
+                "explicit_valid_to,recorded_at,recorded_by,supersedes,conflict,evidence_json"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    a2, fid, fkey, subject, subj_norm, "project",
+                    pred, pred, "fact", '"v2"', "v2", vf2, None,
+                    None, vf2, "one", a1, 1, ev,
+                ),
+            )
+
+
+def _count_selects(monkeypatch, fn):
+    selects = []
+    orig_connect = sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        conn = orig_connect(*args, **kwargs)
+
+        def trace(sql):
+            if sql.lstrip().upper().startswith("SELECT"):
+                selects.append(sql)
+
+        conn.set_trace_callback(trace)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    result = fn()
+    return result, len(selects)
+
+
+def test_asof_and_history_select_counts_are_constant_and_bounded(tmp_path, monkeypatch):
+    small = tmp_path / "small.sqlite"
+    large = tmp_path / "large.sqlite"
+    _seed_slots(small, 20)
+    _seed_slots(large, 120)
+
+    for action, args in (
+        ("asof", {"limit": 10}),
+        ("asof", {"subject": "Atlas", "limit": 10}),
+        ("history", {"subject": "Atlas", "limit": 10}),
+        ("history", {"limit": 10}),
+    ):
+        res_small, count_small = _count_selects(
+            monkeypatch, lambda: chronicle.run(small, "one", action, args)
+        )
+        res_large, count_large = _count_selects(
+            monkeypatch, lambda: chronicle.run(large, "one", action, args)
+        )
+        assert len(res_small["items"]) == 10
+        assert len(res_large["items"]) == 10
+        assert count_small == count_large
+        assert count_large <= 6
+
+
+def test_asof_known_at_respects_recorded_at_visibility(tmp_path):
+    path = _path_with_source(tmp_path)
+    first = _assert_owner(
+        path,
+        "Riley",
+        "2026-03-01",
+        recorded_at="2026-03-02T00:00:00+00:00",
+    )
+    second = _assert_owner(
+        path,
+        "Morgan",
+        "2026-05-01",
+        recorded_at="2026-05-02T00:00:00+00:00",
+    )
+
+    early_known = chronicle.run(
+        path,
+        "one",
+        "asof",
+        {
+            "subject": "Atlas",
+            "predicate": "owner",
+            "known_at": "2026-04-01T00:00:00+00:00",
+        },
+    )
+    assert early_known["item"]["id"] == first["id"]
+    assert early_known["item"]["value"] == "Riley"
+    assert early_known["item"]["current"] is True
+    assert early_known["item"]["superseded_by"] is None
+
+    late_known = chronicle.run(
+        path,
+        "one",
+        "asof",
+        {
+            "subject": "Atlas",
+            "predicate": "owner",
+            "at": "2026-04-01T00:00:00+00:00",
+            "known_at": "2026-06-01T00:00:00+00:00",
+        },
+    )
+    assert late_known["item"]["id"] == first["id"]
+    assert late_known["item"]["current"] is False
+    assert late_known["item"]["superseded_by"] == second["id"]
+
+
+def test_single_slot_history_with_limit_1_populates_current_from_chain_end(tmp_path):
+    path = _path_with_source(tmp_path)
+    first = _assert_owner(path, "Riley", "2026-03-01", people=["Riley"])
+    second = _assert_owner(path, "Morgan", "2026-05-01", people=["Morgan"])
+    third = _assert_owner(path, "Taylor", "2026-07-01", people=["Taylor"], projects=["Atlas"])
+
+    result = chronicle.run(
+        path,
+        "one",
+        "history",
+        {"subject": "Atlas", "predicate": "owner", "limit": 1},
+    )
+    assert result["count"] == 1
+    assert len(result["items"]) == 1
+    assert result["items"][0]["id"] == first["id"]
+    assert result["items"][0]["value"] == "Riley"
+    assert result["items"][0]["superseded_by"] == second["id"]
+    assert result["items"][0]["current"] is False
+    assert result["items"][0]["people"] == ["Riley"]
+
+    assert result["current"] is not None
+    assert result["current"]["id"] == third["id"]
+    assert result["current"]["value"] == "Taylor"
+    assert result["current"]["current"] is True
+    assert result["current"]["superseded_by"] is None
+    assert result["current"]["people"] == ["Taylor"]
+    assert result["current"]["projects"] == ["Atlas"]
+    assert result["fact_id"] == first["fact_id"]
+    assert result["fact_key"] == first["fact_key"]
+
+
+def test_forget_triggers_dirty_slot_repair_and_clears_dirty_table(tmp_path):
+    path = _path_with_source(tmp_path)
+    first = _assert_owner(
+        path, "Riley", "2026-01-01", source=None, evidence_text="Original minutes"
+    )
+    _assert_owner(path, "Alex", "2026-02-01")
+
+    atlas.run(path, "two", "forget", {"category": "emails", "id": "e1"})
+
+    with sqlite3.connect(path) as db:
+        dirty_before = [
+            r[0] for r in db.execute("SELECT fact_id FROM chronicle_dirty_slots")
+        ]
+    assert dirty_before == [first["fact_id"]]
+
+    result = chronicle.run(
+        path, "one", "history", {"subject": "Atlas", "predicate": "owner"}
+    )
+    assert len(result["items"]) == 1
+    assert result["items"][0]["id"] == first["id"]
+    assert result["items"][0]["valid_to"] is None
+    assert result["items"][0]["current"] is True
+
+    with sqlite3.connect(path) as db:
+        dirty_after = [
+            r[0] for r in db.execute("SELECT fact_id FROM chronicle_dirty_slots")
+        ]
+    assert dirty_after == []
+
+
+def test_schema_migration_runs_initial_orphan_scan(tmp_path):
+    path = _path_with_source(tmp_path)
+    first = _assert_owner(
+        path, "Riley", "2026-01-01", source=None, evidence_text="Original minutes"
+    )
+    second = _assert_owner(path, "Alex", "2026-02-01")
+
+    # Simulate a legacy database before chronicle_dirty_slots/triggers existed,
+    # with an already-deleted second assertion leaving first.valid_to stale.
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("DROP TRIGGER chronicle_records_before_delete")
+        db.execute("DROP TRIGGER chronicle_assertions_after_delete")
+        db.execute("DROP TABLE chronicle_dirty_slots")
+        db.execute("DELETE FROM records WHERE id=?", (second["id"],))
+
+    result = chronicle.run(
+        path, "one", "history", {"subject": "Atlas", "predicate": "owner"}
+    )
+    assert len(result["items"]) == 1
+    assert result["items"][0]["id"] == first["id"]
+    assert result["items"][0]["valid_to"] is None
+    assert result["items"][0]["current"] is True
+
+
+def test_chunked_in_clauses_handle_over_900_slots(tmp_path):
+    path = tmp_path / "many.sqlite"
+    _seed_slots(path, 950)
+
+    history = chronicle.run(path, "one", "history", {"subject": "Atlas"})
+    assert history["count"] == 1900
+
+    asof = chronicle.run(path, "one", "asof", {"subject": "Atlas", "limit": 100})
+    assert len(asof["items"]) == 100
+
+
+def test_chronicle_bootstraps_fresh_database_without_prior_atlas_call(tmp_path):
+    path = tmp_path / "fresh.sqlite"
+    asof = chronicle.run(path, "one", "asof", {})
+    assert asof["items"] == []
+    history = chronicle.run(path, "one", "history", {})
+    assert history["items"] == []
+
