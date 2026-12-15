@@ -87,20 +87,40 @@ def summary(state: Path):
         with closing(_connect_readonly(focus_path)) as db:
             if _has_table(db, "impressions"):
                 rows = db.execute(
-                    """SELECT actor,count,bytes,rating FROM impressions
-                       WHERE ts>=? ORDER BY actor,ts""",
+                    """SELECT actor,
+                              COUNT(*),
+                              COALESCE(SUM(CASE WHEN CAST(count AS INTEGER) > 0 THEN CAST(count AS INTEGER) ELSE 0 END), 0),
+                              COALESCE(SUM(CASE WHEN CAST(bytes AS INTEGER) > 0 THEN CAST(bytes AS INTEGER) ELSE 0 END), 0),
+                              COALESCE(SUM(CASE WHEN count = 0 THEN 1 ELSE 0 END), 0),
+                              COALESCE(SUM(CASE WHEN rating = 'helpful' THEN 1 ELSE 0 END), 0),
+                              COALESCE(SUM(CASE WHEN rating = 'missed' THEN 1 ELSE 0 END), 0),
+                              COALESCE(SUM(CASE WHEN rating = 'irrelevant' THEN 1 ELSE 0 END), 0),
+                              COALESCE(SUM(CASE WHEN rating = 'stale' THEN 1 ELSE 0 END), 0)
+                       FROM impressions
+                       WHERE ts >= ? AND typeof(actor) = 'text' AND actor != ''
+                       GROUP BY actor""",
                     (cutoff,),
                 )
-                for actor, count, byte_count, rating in rows:
-                    if not isinstance(actor, str) or not actor:
-                        continue
+                for (
+                    actor,
+                    context_calls,
+                    context_results,
+                    context_bytes,
+                    abstained,
+                    helpful,
+                    missed,
+                    irrelevant,
+                    stale,
+                ) in rows:
                     item = actors.setdefault(actor, _empty(actor))
-                    item["context_calls"] += 1
-                    item["context_results"] += max(0, int(count or 0))
-                    item["context_bytes"] += max(0, int(byte_count or 0))
-                    item["abstained"] += int(count == 0)
-                    if isinstance(rating, str) and rating in RATINGS:
-                        item["ratings"][rating] += 1
+                    item["context_calls"] += int(context_calls)
+                    item["context_results"] += int(context_results)
+                    item["context_bytes"] += int(context_bytes)
+                    item["abstained"] += int(abstained)
+                    item["ratings"]["helpful"] += int(helpful)
+                    item["ratings"]["missed"] += int(missed)
+                    item["ratings"]["irrelevant"] += int(irrelevant)
+                    item["ratings"]["stale"] += int(stale)
 
     for actor, values in latencies.items():
         values.sort()
