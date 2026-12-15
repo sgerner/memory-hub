@@ -1,3 +1,4 @@
+import concurrent.futures
 import json
 import sqlite3
 import sys
@@ -7,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from insights import WINDOW_SECONDS, summary
+import personal
 
 
 def test_summary_aggregates_recent_audit_and_focus_outcomes_without_content(tmp_path):
@@ -107,3 +109,42 @@ def test_summary_includes_focus_only_actors_and_missing_databases(tmp_path):
     assert item["context_calls"] == 1
     assert item["abstained"] == 1
     assert item["p95_ms"] is None
+
+
+def test_summary_reads_wal_activity_concurrently_with_writes(tmp_path, monkeypatch):
+    monkeypatch.setattr(personal, "STATE", tmp_path)
+    try:
+        personal.audit("alpha", "knowledge", "search", 200, 25, 100)
+        with sqlite3.connect(tmp_path / "activity.sqlite") as db:
+            assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+
+        def writer():
+            for i in range(40):
+                personal.audit("alpha", "knowledge", "search", 200, 10 + (i % 5), 64)
+
+        def reader():
+            snapshots = []
+            for _ in range(20):
+                result = summary(tmp_path)
+                assert result["items"]
+                assert result["items"][0]["name"] == "alpha"
+                snapshots.append(result["items"][0]["calls"])
+            return snapshots
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [
+                executor.submit(writer),
+                executor.submit(writer),
+                executor.submit(reader),
+                executor.submit(reader),
+            ]
+            for fut in futures:
+                fut.result()
+
+        final = summary(tmp_path)
+        assert len(final["items"]) == 1
+        assert final["items"][0]["name"] == "alpha"
+        assert final["items"][0]["calls"] == 81
+    finally:
+        personal._close_audit()
+
