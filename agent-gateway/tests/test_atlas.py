@@ -377,3 +377,256 @@ def test_chronicle_replay_reuses_atlas_record(tmp_path):
     assert second["created"] is False
     facts = atlas.run(path, "one", "facts", {"kind": "fact"})["items"]
     assert [item["id"] for item in facts] == [first["id"]]
+
+
+def _trace_run(monkeypatch, path, actor, action, args):
+    orig_connect = atlas.sqlite3.connect
+    statements = []
+
+    def traced_connect(*cargs, **ckwargs):
+        conn = orig_connect(*cargs, **ckwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(atlas.sqlite3, "connect", traced_connect)
+    result = atlas.run(path, actor, action, args)
+    data_selects = [
+        sql
+        for sql in statements
+        if sql.lstrip().upper().startswith("SELECT") and "sqlite_master" not in sql
+    ]
+    ddl = [sql for sql in statements if sql.lstrip().upper().startswith("CREATE ")]
+    return result, data_selects, ddl
+
+
+def test_read_actions_use_constant_selects_and_skip_redundant_ddl(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "atlas.sqlite"
+    sources = []
+    for i in range(120):
+        day = (
+            "2024-12-29"
+            if i < 5
+            else f"2024-{(i % 12) + 1:02d}-{(i % 28) + 1:02d}"
+            if i < 60
+            else f"2026-{(i % 6) + 1:02d}-{(i % 28) + 1:02d}"
+        )
+        sources.append(
+            {
+                "category": "documents" if i % 2 == 0 else "emails",
+                "id": f"src-{i:03d}",
+                "title": f"Atlas plan {i}" if i < 60 else f"Update {i}",
+                "text": (
+                    f"Roadmap plan needs automation {i}."
+                    if i < 60
+                    else f"Still needs automation {i}."
+                ),
+                "occurred_at": day,
+                "people": [f"Person {i % 110:03d}"],
+                "projects": [f"Project {i % 105:03d}"],
+            }
+        )
+    atlas.ingest_batch(path, "one", sources)
+    # Add aliases so _list_entities exercises alias hydration too.
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "category": "documents",
+            "id": "alias-seed",
+            "title": "Alias seed",
+            "text": "Seed",
+            "occurred_at": "2026-01-01",
+            "people": ["P0 Alias"],
+            "projects": ["Proj0 Alias"],
+        },
+    )
+    atlas.run(
+        path,
+        "one",
+        "merge",
+        {"type": "person", "from": "P0 Alias", "into": "Person 000"},
+    )
+    atlas.run(
+        path,
+        "one",
+        "merge",
+        {"type": "project", "from": "Proj0 Alias", "into": "Project 000"},
+    )
+    for i in range(110):
+        atlas.run(
+            path,
+            "one",
+            "record",
+            {
+                "id": f"rec-{i:03d}",
+                "kind": "opportunity" if i < 5 else "fact",
+                "title": f"Plan record {i}" if i < 50 else f"Fact {i}",
+                "text": (
+                    f"Plan needs follow-up {i}"
+                    if i < 50
+                    else f"Fact needs follow-up {i}"
+                ),
+                "occurred_at": (
+                    f"2024-{(i % 12) + 1:02d}-{(i % 28) + 1:02d}"
+                    if i < 50
+                    else f"2026-{(i % 6) + 1:02d}-{(i % 28) + 1:02d}"
+                ),
+                "people": [f"Person {i % 110:03d}"],
+                "projects": [f"Project {i % 105:03d}"],
+                "source": {
+                    "category": "documents" if i % 2 == 0 else "emails",
+                    "id": f"src-{i:03d}",
+                },
+            },
+        )
+
+    cases = [
+        ("sources", {}, 2),
+        ("facts", {}, 2),
+        ("people", {}, 3),
+        ("projects", {}, 3),
+        ("timeline", {}, 4),
+        ("timeline", {"person": "Person 000"}, 5),
+        ("opportunities", {}, 15),
+    ]
+    for action, base_args, max_selects in cases:
+        res10, sel10, ddl10 = _trace_run(
+            monkeypatch, path, "one", action, {**base_args, "limit": 10}
+        )
+        res100, sel100, ddl100 = _trace_run(
+            monkeypatch, path, "one", action, {**base_args, "limit": 100}
+        )
+        assert ddl10 == []
+        assert ddl100 == []
+        assert len(sel10) == len(sel100), (
+            f"{action} SELECT count scaled with limit: "
+            f"limit=10 ran {len(sel10)}, limit=100 ran {len(sel100)}"
+        )
+        assert len(sel100) <= max_selects, (
+            f"{action} ran {len(sel100)} SELECTs (expected <= {max_selects})"
+        )
+        assert res10["items"]
+        assert len(res100["items"]) >= len(res10["items"])
+
+
+def test_secondary_indexes_eliminate_table_scans(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "atlas.sqlite"
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "category": "documents",
+            "id": "d1",
+            "title": "Doc",
+            "text": "Body",
+            "occurred_at": "2026-01-01",
+            "people": ["Riley"],
+            "projects": ["Atlas"],
+        },
+    )
+    atlas.run(
+        path,
+        "one",
+        "record",
+        {
+            "id": "r1",
+            "kind": "fact",
+            "title": "Fact",
+            "text": "Body",
+            "occurred_at": "2026-01-02",
+            "people": ["Riley"],
+            "projects": ["Atlas"],
+            "source": {"category": "documents", "id": "d1"},
+        },
+    )
+    audited = [
+        (
+            "SELECT record_id FROM record_entities WHERE type=? AND entity_id=?",
+            ("person", 1),
+        ),
+        (
+            "SELECT 1 FROM record_entities WHERE entity_id=?",
+            (1,),
+        ),
+        (
+            "SELECT DISTINCT re.entity_id FROM record_entities re "
+            "JOIN records r ON r.id=re.record_id "
+            "WHERE r.source_category=? AND r.source_id=?",
+            ("documents", "d1"),
+        ),
+        (
+            "DELETE FROM records WHERE source_category=? AND source_id=?",
+            ("documents", "d1"),
+        ),
+        (
+            "SELECT id FROM entities WHERE created_from_category=? AND created_from_id=?",
+            ("documents", "d1"),
+        ),
+    ]
+    conn = sqlite3.connect(path)
+    try:
+        for sql, params in audited:
+            plan = [
+                row[3]
+                for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+            ]
+            assert not any("SCAN " in detail for detail in plan), (
+                f"Unexpected full table SCAN for {sql}: {plan}"
+            )
+    finally:
+        conn.close()
+
+
+def test_opportunities_later_project_mentions_deduplicates_multi_project_items(tmp_path):
+    path = tmp_path / "atlas.sqlite"
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "category": "documents",
+            "id": "stale-plan",
+            "title": "Joint roadmap plan",
+            "text": "Plan covering Alpha and Beta.",
+            "occurred_at": "2025-01-01",
+            "projects": ["Alpha", "Beta"],
+        },
+    )
+    # Later source mentioning BOTH Alpha and Beta should only count once.
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "category": "emails",
+            "id": "later-both",
+            "title": "Status",
+            "text": "Update on Alpha and Beta.",
+            "occurred_at": "2026-06-01",
+            "projects": ["Alpha", "Beta"],
+        },
+    )
+    # Later record mentioning BOTH Alpha and Beta should also only count once.
+    atlas.run(
+        path,
+        "one",
+        "record",
+        {
+            "id": "later-rec",
+            "kind": "fact",
+            "title": "Milestone",
+            "text": "Alpha and Beta shipped.",
+            "occurred_at": "2026-06-02",
+            "projects": ["Alpha", "Beta"],
+        },
+    )
+    items = atlas.run(path, "one", "opportunities", {"query": "roadmap plan"})["items"]
+    assert items[0]["id"] == "stale-plan"
+    assert items[0]["evidence"]["later_project_mentions"] == 2
+
