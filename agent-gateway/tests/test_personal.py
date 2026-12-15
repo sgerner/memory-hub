@@ -1,5 +1,6 @@
 import hashlib
 import json
+import sqlite3
 import time
 
 import pytest
@@ -141,3 +142,100 @@ def test_audit_failure_preserves_result(client, monkeypatch):
         raise OSError
     monkeypatch.setattr(p,"audit",unavailable)
     assert client.post("/tools/operations",json={"action":"feedback","args":{"rating":"helpful"}}).json() == {"recorded":True}
+
+
+def test_audit_wal_indexes_query_plans_and_retention(client):
+    db_path = p.STATE / "activity.sqlite"
+    with sqlite3.connect(db_path) as db:
+        mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+        assert mode.lower() == "wal"
+
+        indexes = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='activity'"
+            ).fetchall()
+        }
+        assert {"idx_activity_ts", "idx_activity_actor_ts"}.issubset(indexes)
+
+        delete_plan = [
+            row[3]
+            for row in db.execute(
+                "EXPLAIN QUERY PLAN DELETE FROM activity WHERE ts < unixepoch('now','-90 days')"
+            ).fetchall()
+        ]
+        assert any("SEARCH activity USING INDEX idx_activity_ts" in step for step in delete_plan)
+        assert not any("SCAN activity" in step for step in delete_plan)
+
+        usage_plan = [
+            row[3]
+            for row in db.execute(
+                """EXPLAIN QUERY PLAN SELECT tool, action, status, feedback, count(*) calls,
+                   round(avg(ms)) mean_ms, sum(bytes) result_bytes FROM activity
+                   WHERE actor=? AND ts >= unixepoch('now','-30 days')
+                   GROUP BY tool,action,status,feedback ORDER BY calls DESC""",
+                ("one",),
+            ).fetchall()
+        ]
+        assert any("idx_activity_actor_ts" in step for step in usage_plan)
+        assert not any("SCAN activity" in step for step in usage_plan)
+
+        now = int(time.time())
+        db.execute(
+            "INSERT INTO activity VALUES (?,?,?,?,?,?,?,?)",
+            (now - 91 * 86400, "one", "knowledge", "old_action", 200, 10, 50, None),
+        )
+        db.execute(
+            "INSERT INTO activity VALUES (?,?,?,?,?,?,?,?)",
+            (now - 10 * 86400, "one", "knowledge", "recent_action", 200, 15, 75, None),
+        )
+
+    p.audit("one", "knowledge", "search", 200, 20, 100)
+
+    with sqlite3.connect(db_path) as db:
+        actions = {
+            row[0]
+            for row in db.execute(
+                "SELECT action FROM activity WHERE actor='one'"
+            ).fetchall()
+        }
+        assert "old_action" not in actions
+        assert "recent_action" in actions
+        assert "search" in actions
+
+    usage_actions = {row["action"] for row in p.usage("one")["activity"]}
+    assert "old_action" not in usage_actions
+    assert {"recent_action", "search"}.issubset(usage_actions)
+
+
+def test_audit_connection_resets_on_state_change_and_error(tmp_path, monkeypatch):
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    try:
+        monkeypatch.setattr(p, "STATE", dir_a)
+        p.audit("one", "operations", "usage", 200, 5, 10)
+        first_conn = p._audit_conn
+        assert first_conn is not None
+        assert p._audit_path == dir_a / "activity.sqlite"
+
+        monkeypatch.setattr(p, "STATE", dir_b)
+        p.audit("one", "operations", "usage", 200, 5, 10)
+        assert p._audit_conn is not None
+        assert p._audit_conn is not first_conn
+        assert p._audit_path == dir_b / "activity.sqlite"
+
+        # Closing the underlying connection triggers a sqlite3.Error on next audit,
+        # which must reset the cache so subsequent calls recover cleanly.
+        p._audit_conn.close()
+        with pytest.raises(sqlite3.Error):
+            p.audit("one", "operations", "usage", 200, 5, 10)
+        assert p._audit_conn is None
+        assert p._audit_path is None
+
+        p.audit("one", "operations", "usage", 200, 5, 10)
+        assert p._audit_conn is not None
+    finally:
+        p._close_audit()
+
