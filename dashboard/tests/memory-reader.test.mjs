@@ -184,6 +184,10 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		const recallBody = await recallRes.text();
 		const links = recallBody.split('href="/memories/agent/mem-1"').length - 1;
 		assert.ok(links >= 2, 'both recall and recent memories should link to the reader');
+		assert.ok(
+			!recallBody.includes(fullTailMarker),
+			'recall results should truncate preview documents to 1500 characters'
+		);
 
 		// Agent reader: markdown rendered safely, provenance + copy without an original.
 		const readerRes = await fetch(`${baseUrl}/memories/agent/mem-1`);

@@ -631,6 +631,7 @@ class MemoryRecall(BaseModel):
     filters: list[FilterCriteria] | None = None
     recency_decay: float | None = None
     explain: bool = False
+    document_max_chars: int | None = Field(default=None, ge=1, le=500_000)
 
     @field_validator("categories")
     @classmethod
@@ -769,7 +770,7 @@ class MemoryService:
             candidate_limit = request.limit
         else:
             candidate_limit = min(100, request.limit + max(5, request.limit // 2))
-        payload = request.model_dump(exclude={"categories", "profile", "compact"})
+        payload = request.model_dump(exclude={"categories", "profile", "compact", "document_max_chars"})
         if request.project is None:
             payload.pop("project")
         if not request.explain:
@@ -895,9 +896,15 @@ class MemoryService:
                 if dropped is not None:
                     dropped["limit_trimmed"] += 1
                 continue
-            elif not request.explain and "explanation" in row:
-                row = dict(row)
-                row.pop("explanation", None)
+            else:
+                if not request.explain and "explanation" in row:
+                    row = dict(row)
+                    row.pop("explanation", None)
+                if request.document_max_chars is not None:
+                    doc = row.get("document")
+                    if isinstance(doc, str) and len(doc) > request.document_max_chars:
+                        row = dict(row)
+                        row["document"] = doc[:request.document_max_chars]
             hits.append(row)
             if not request.explain and len(hits) == request.limit:
                 break

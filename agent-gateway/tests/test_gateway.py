@@ -2717,6 +2717,112 @@ def test_list_memories_document_max_chars_forwarding_and_validation(monkeypatch)
             assert res_bad.status_code == 422
 
 
+def test_recall_document_max_chars_truncation_and_validation(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    long_doc = "A" * 2000 + "TAIL_MARKER"
+    short_doc = "Short preview"
+    hit_explanation = {"matched_via": "hybrid", "hybrid_score": 0.88}
+
+    class LongDocBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path in ("/search", "/search-multi"):
+                return {
+                    "results": [
+                        {
+                            "id": "long-1",
+                            "category": "documents",
+                            "document": long_doc,
+                            "metadata": {"source": "gdrive", "title": "Spec"},
+                            "distance": 0.12,
+                            "score": 0.91,
+                            "cross_encoder_score": 0.95,
+                            "explanation": hit_explanation,
+                        },
+                        {
+                            "id": "short-1",
+                            "category": "documents",
+                            "document": short_doc,
+                            "metadata": {"source": "gdrive"},
+                            "distance": 0.25,
+                        },
+                        {
+                            "id": "non-str-1",
+                            "category": "documents",
+                            "document": None,
+                            "metadata": {"source": "gdrive"},
+                            "distance": 0.3,
+                        },
+                    ]
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = LongDocBackend()
+
+    with TestClient(module.app) as client:
+        res_truncated = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "spec", "categories": ["documents"], "document_max_chars": 1500, "explain": True},
+        )
+        assert res_truncated.status_code == 200
+        _, backend_payload = module.service.backend.calls[-1]
+        assert "document_max_chars" not in backend_payload
+        results = res_truncated.json()["results"]
+        assert len(results) == 3
+        assert results[0]["document"] == long_doc[:1500]
+        assert len(results[0]["document"]) == 1500
+        assert "TAIL_MARKER" not in results[0]["document"]
+        assert results[0]["metadata"] == {"source": "gdrive", "title": "Spec"}
+        assert results[0]["distance"] == 0.12
+        assert results[0]["score"] == 0.91
+        assert results[0]["cross_encoder_score"] == 0.95
+        assert results[0]["explanation"] == hit_explanation
+        assert results[1]["document"] == short_doc
+        assert results[2]["document"] is None
+
+        # Also verify truncation still applies when explain is False and row has explanation
+        res_no_explain = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "spec", "categories": ["documents"], "document_max_chars": 1500},
+        )
+        assert res_no_explain.status_code == 200
+        first_no_explain = res_no_explain.json()["results"][0]
+        assert len(first_no_explain["document"]) == 1500
+        assert "explanation" not in first_no_explain
+
+        # Omitting document_max_chars preserves the full document
+        res_full = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "spec", "categories": ["documents"]},
+        )
+        assert res_full.status_code == 200
+        assert res_full.json()["results"][0]["document"] == long_doc
+
+        # Boundary values: 1 and 500000 succeed
+        for boundary in (1, 500000):
+            res_ok = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "spec", "categories": ["documents"], "document_max_chars": boundary},
+            )
+            assert res_ok.status_code == 200
+            expected_len = min(len(long_doc), boundary)
+            assert len(res_ok.json()["results"][0]["document"]) == expected_len
+
+        # Out-of-range values return 422
+        for invalid in (0, -5, 500001):
+            res_bad = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "spec", "categories": ["documents"], "document_max_chars": invalid},
+            )
+            assert res_bad.status_code == 422
+
+
 
 def test_memory_read_uses_backend_slicing_and_preserves_pagination_math(monkeypatch):
     module = app(monkeypatch)

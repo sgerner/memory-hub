@@ -339,4 +339,75 @@ describe('home route +page.server.ts load', () => {
 			hitExplanation
 		);
 	});
+
+	it('recall action sends document_max_chars: 1500 and defensively clamps oversized documents', async () => {
+		const bodies: Array<Record<string, unknown>> = [];
+		const oversizedDoc = 'X'.repeat(2400) + 'TAIL_SHOULD_BE_CLAMPED';
+		const shortDoc = 'Short recall preview.';
+		const hitExplanation = {
+			matched_via: 'hybrid',
+			vector_score: 0.85,
+			hybrid_score: 0.81,
+			ranked_by: 'hybrid'
+		};
+
+		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			bodies.push(JSON.parse(String(init?.body ?? '{}')));
+			return new Response(
+				JSON.stringify({
+					results: [
+						{
+							category: 'documents',
+							id: 'doc-1',
+							document: oversizedDoc,
+							metadata: { lifecycle_status: 'active', source: 'gdrive', title: 'Big Doc' },
+							distance: 0.12,
+							score: 0.91,
+							cross_encoder_score: 0.94,
+							explanation: hitExplanation
+						},
+						{
+							category: 'agent',
+							id: 'mem-short',
+							document: shortDoc,
+							metadata: { lifecycle_status: 'active' },
+							distance: 0.2
+						}
+					]
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } }
+			);
+		}) as typeof fetch;
+
+		const formData = new FormData();
+		formData.set('query', 'big doc');
+		const request = new Request('http://localhost/?/recall', { method: 'POST', body: formData });
+		const result = await recallAction({ request });
+
+		assert.equal(bodies.length, 1);
+		assert.equal(bodies[0].document_max_chars, 1500);
+		const recallResults = result.recallResults as Array<{
+			id: string;
+			document: string;
+			metadata: Record<string, unknown>;
+			distance?: number;
+			score?: number;
+			cross_encoder_score?: number;
+			explanation?: unknown;
+		}>;
+		assert.equal(recallResults.length, 2);
+		assert.equal(recallResults[0].document.length, 1500);
+		assert.equal(recallResults[0].document, oversizedDoc.slice(0, 1500));
+		assert.equal(recallResults[0].document.includes('TAIL_SHOULD_BE_CLAMPED'), false);
+		assert.deepEqual(recallResults[0].metadata, {
+			lifecycle_status: 'active',
+			source: 'gdrive',
+			title: 'Big Doc'
+		});
+		assert.equal(recallResults[0].distance, 0.12);
+		assert.equal(recallResults[0].score, 0.91);
+		assert.equal(recallResults[0].cross_encoder_score, 0.94);
+		assert.deepEqual(recallResults[0].explanation, hitExplanation);
+		assert.equal(recallResults[1].document, shortDoc);
+	});
 });
