@@ -72,6 +72,12 @@ EMBEDDING_BACKOFF_MAX_SECONDS = _parse_float_env(
 )
 EMBEDDING_BACKOFF_JITTER_RATIO = _parse_float_env("EMBEDDING_BACKOFF_JITTER_RATIO", 0.2, minimum=0.0, maximum=1.0)
 EMBEDDING_FAILED_COOLDOWN_SECONDS = _parse_float_env("EMBEDDING_FAILED_COOLDOWN_SECONDS", 1800.0, minimum=60.0)
+EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD = _parse_positive_int_env(
+    "EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD", 3, minimum=1
+)
+EMBEDDING_CIRCUIT_BREAKER_RELEASE_DELAY_SECONDS = _parse_float_env(
+    "EMBEDDING_CIRCUIT_BREAKER_RELEASE_DELAY_SECONDS", 30.0, minimum=1.0
+)
 DB_RECONNECT_MAX_ATTEMPTS = _parse_positive_int_env("DB_RECONNECT_MAX_ATTEMPTS", 3, minimum=1)
 
 BATCH_SIZE = int(os.getenv("MIGRATION_BATCH_SIZE", "1000"))
@@ -406,19 +412,70 @@ def average_embeddings(vectors: List[List[float]]) -> List[float]:
 
 
 class EmbeddingError(Exception):
-    def __init__(self, message: str, *, transient: bool):
+    def __init__(
+        self,
+        message: str,
+        *,
+        transient: bool,
+        cooldown: bool = False,
+        status_code: Optional[int] = None,
+    ):
         super().__init__(message)
         self.transient = transient
+        self.cooldown = cooldown
+        self.status_code = status_code
 
 
 class TransientEmbeddingError(EmbeddingError):
-    def __init__(self, message: str):
-        super().__init__(message, transient=True)
+    def __init__(self, message: str, *, status_code: Optional[int] = None):
+        super().__init__(message, transient=True, cooldown=False, status_code=status_code)
 
 
 class PermanentEmbeddingError(EmbeddingError):
-    def __init__(self, message: str):
-        super().__init__(message, transient=False)
+    def __init__(self, message: str, *, status_code: Optional[int] = None):
+        super().__init__(message, transient=False, cooldown=False, status_code=status_code)
+
+
+class ProviderClientEmbeddingError(EmbeddingError):
+    """Provider-level HTTP 4xx error eligible for cooldown recovery rather than permanent stranding."""
+
+    def __init__(self, message: str, *, status_code: Optional[int] = None):
+        super().__init__(message, transient=False, cooldown=True, status_code=status_code)
+
+
+def _is_provider_4xx_error(error: Optional[EmbeddingError]) -> bool:
+    if isinstance(error, ProviderClientEmbeddingError):
+        return True
+    if isinstance(error, TransientEmbeddingError) and error.status_code is not None:
+        return 400 <= error.status_code < 500
+    return False
+
+
+class _BatchCircuitBreaker:
+    """Tracks consecutive provider-level 4xx failures within a batch and trips early."""
+
+    def __init__(self, threshold: int):
+        self.threshold = max(1, int(threshold))
+        self.consecutive_failures = 0
+        self.tripped = False
+        self.trigger_error: Optional[str] = None
+        self.released_count = 0
+
+    def record_success(self) -> None:
+        if not self.tripped:
+            self.consecutive_failures = 0
+
+    def record_error(self, error: Optional[EmbeddingError]) -> bool:
+        if error is None or isinstance(error, PermanentEmbeddingError):
+            return self.tripped
+        if _is_provider_4xx_error(error):
+            self.consecutive_failures += 1
+            if self.consecutive_failures >= self.threshold and not self.tripped:
+                self.tripped = True
+                self.trigger_error = str(error)
+        elif not self.tripped:
+            self.consecutive_failures = 0
+        return self.tripped
 
 
 def _compute_retry_delay(attempts: int) -> float:
@@ -446,7 +503,11 @@ async def _embed_chunk(session, chunk):
             return vector
 
         body = await response.text()
-        if "context length" in body.lower() and len(chunk) > EMBED_RETRY_MIN_CHUNK:
+        if "context length" in body.lower():
+            if len(chunk) <= EMBED_RETRY_MIN_CHUNK:
+                raise PermanentEmbeddingError(
+                    f"Ollama context length error: unable to shrink chunk of length {len(chunk)}."
+                )
             smaller_size = max(1, EMBED_RETRY_MIN_CHUNK, len(chunk) // 2)
             if smaller_size >= len(chunk):
                 raise PermanentEmbeddingError(
@@ -466,11 +527,20 @@ async def _embed_chunk(session, chunk):
 
         print(f"Ollama error {response.status}: {body}")
         snippet = body.strip()[:200]
-        if response.status in (408, 429) or response.status >= 500:
-            raise TransientEmbeddingError(f"Ollama transient error {response.status}: {snippet}")
+        if response.status in (404, 408, 429) or response.status >= 500:
+            raise TransientEmbeddingError(
+                f"Ollama transient error {response.status}: {snippet}",
+                status_code=response.status,
+            )
         if 400 <= response.status < 500:
-            raise PermanentEmbeddingError(f"Ollama permanent error {response.status}: {snippet}")
-        raise TransientEmbeddingError(f"Ollama unexpected status {response.status}: {snippet}")
+            raise ProviderClientEmbeddingError(
+                f"Ollama provider client error {response.status}: {snippet}",
+                status_code=response.status,
+            )
+        raise TransientEmbeddingError(
+            f"Ollama unexpected status {response.status}: {snippet}",
+            status_code=response.status,
+        )
 
 
 async def get_embedding(session, text):
@@ -582,6 +652,42 @@ def _update_row_retry(conn, table_name, next_status, failure_message, retry_afte
                   AND embedding_attempts = %s
                 """,
                 (next_status, failure_message, retry_after, now_str, row_id, started, attempts),
+            )
+            updated = cur.rowcount == 1
+        conn.commit()
+        return updated
+    except Exception:
+        safe_rollback(conn)
+        raise
+
+
+def _release_row_for_retry(
+    conn,
+    table_name,
+    failure_message,
+    retry_after,
+    now_str,
+    row_id,
+    started,
+    attempts,
+    restored_attempts,
+):
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                UPDATE {table_name}
+                SET embedding_status = 'retry',
+                    embedding_error = %s,
+                    embedding_available_at = %s,
+                    embedding_finished_at = %s,
+                    embedding_attempts = %s
+                WHERE id = %s
+                  AND embedding_status = 'processing'
+                  AND embedding_started_at = %s
+                  AND embedding_attempts = %s
+                """,
+                (failure_message, retry_after, now_str, restored_attempts, row_id, started, attempts),
             )
             updated = cur.rowcount == 1
         conn.commit()
@@ -746,8 +852,45 @@ async def _run_db_update_with_reconnect(conn_or_holder, db_lock, update_fn, *arg
             return await asyncio.to_thread(update_fn, active_conn, *args)
 
 
-async def process_row(session, table_name, row, conn, db_lock):
+async def _release_unprocessed_row(table_name, row, conn, db_lock, circuit_breaker: _BatchCircuitBreaker) -> bool:
     is_holder = isinstance(conn, _ConnectionHolder)
+    if is_holder and conn.aborted:
+        return False
+
+    now = time.time()
+    now_str = str(now)
+    retry_after = str(now + EMBEDDING_CIRCUIT_BREAKER_RELEASE_DELAY_SECONDS)
+    attempts = row.get("embedding_attempts")
+    restored_attempts = max(0, int(attempts or 0) - 1)
+    lease = (row["id"], row.get("embedding_started_at"), attempts)
+    try:
+        updated = await _run_db_update_with_reconnect(
+            conn,
+            db_lock,
+            _release_row_for_retry,
+            table_name,
+            circuit_breaker.trigger_error,
+            retry_after,
+            now_str,
+            *lease,
+            restored_attempts,
+        )
+        if updated:
+            circuit_breaker.released_count += 1
+        return bool(updated)
+    except Exception as exc:
+        _evict_table_schema_cache(table_name)
+        print(f"DB error releasing row {row.get('id')} in {table_name}: {exc}")
+        return False
+
+
+async def process_row(session, table_name, row, conn, db_lock, circuit_breaker: Optional[_BatchCircuitBreaker] = None):
+    is_holder = isinstance(conn, _ConnectionHolder)
+    active_breaker = (
+        circuit_breaker
+        if circuit_breaker is not None
+        else (getattr(conn, "circuit_breaker", None) if is_holder else None)
+    )
     if is_holder:
         if conn.aborted:
             return False
@@ -773,6 +916,12 @@ async def process_row(session, table_name, row, conn, db_lock):
         except Exception as exc:
             embed_error = TransientEmbeddingError(f"Ollama connection error: {exc}")
 
+    if active_breaker is not None:
+        if emb:
+            active_breaker.record_success()
+        elif not is_empty_text:
+            active_breaker.record_error(embed_error)
+
     now_str = str(time.time())
     lease = (row["id"], row.get("embedding_started_at"), row.get("embedding_attempts"))
     try:
@@ -796,6 +945,10 @@ async def process_row(session, table_name, row, conn, db_lock):
             next_status = "failed"
             failure_message = str(embed_error)
             retry_after = None
+        elif isinstance(embed_error, ProviderClientEmbeddingError) or getattr(embed_error, "cooldown", False):
+            next_status = "failed"
+            failure_message = str(embed_error)
+            retry_after = str(time.time() + EMBEDDING_FAILED_COOLDOWN_SECONDS)
         elif attempts >= EMBEDDING_MAX_ATTEMPTS:
             next_status = "failed"
             failure_message = (
@@ -928,11 +1081,19 @@ async def migrate_table(category, conn=None):
             completed_in_batch = 0
             successful_in_batch = 0
             last_written_completed = 0
+            circuit_breaker = _BatchCircuitBreaker(EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD)
+            prev_circuit_breaker = getattr(conn_holder, "circuit_breaker", None)
+            conn_holder.circuit_breaker = circuit_breaker
 
             async def throttled_process(row):
                 nonlocal completed_in_batch, successful_in_batch, last_written_completed
                 async with semaphore:
                     if conn_holder.aborted:
+                        return False
+                    if circuit_breaker.tripped:
+                        await _release_unprocessed_row(
+                            table_name, row, conn_holder, db_lock, circuit_breaker
+                        )
                         return False
                     result = await process_row(session, table_name, row, conn_holder, db_lock)
 
@@ -942,7 +1103,10 @@ async def migrate_table(category, conn=None):
                     completed_in_batch += 1
                     if result is True:
                         successful_in_batch += 1
-                    if completed_in_batch % status_update_every == 0 or completed_in_batch == len(rows):
+                    if (
+                        not circuit_breaker.tripped
+                        and (completed_in_batch % status_update_every == 0 or completed_in_batch == len(rows))
+                    ):
                         snapshot_completed = completed_in_batch
                         now_iso = utc_now()
                         snapshot = {
@@ -969,8 +1133,11 @@ async def migrate_table(category, conn=None):
                             last_written_completed = snapshot_completed
                 return result
 
-            tasks = [throttled_process(row) for row in rows]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                tasks = [throttled_process(row) for row in rows]
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                conn_holder.circuit_breaker = prev_circuit_breaker
 
             for result in results:
                 if isinstance(result, Exception):
@@ -996,6 +1163,35 @@ async def migrate_table(category, conn=None):
                             "batch_size": len(rows),
                             "concurrency": max(1, provider_concurrency),
                             "aborted": True,
+                        },
+                    }
+                )
+                return success_count
+
+            if circuit_breaker.tripped:
+                print(
+                    f"Batch circuit breaker tripped in {table_name} after "
+                    f"{circuit_breaker.consecutive_failures} consecutive provider 4xx failure(s): "
+                    f"{circuit_breaker.trigger_error}. Success: {success_count}/{len(rows)}, "
+                    f"released: {circuit_breaker.released_count}"
+                )
+                await save_status_async(
+                    {
+                        "service": "embedding-worker",
+                        "status": "degraded",
+                        "current_table": table_name,
+                        "items_total": total_todo,
+                        "items_processed": total_todo - len(rows) + success_count,
+                        "items_remaining": max(0, total_todo - (total_todo - len(rows) + success_count)),
+                        "last_success_at": utc_now() if success_count else None,
+                        "last_error": circuit_breaker.trigger_error,
+                        "updated_at": utc_now(),
+                        "details": {
+                            "batch_size": len(rows),
+                            "concurrency": max(1, provider_concurrency),
+                            "circuit_breaker_tripped": True,
+                            "consecutive_provider_4xx_failures": circuit_breaker.consecutive_failures,
+                            "released_in_batch": circuit_breaker.released_count,
                         },
                     }
                 )
