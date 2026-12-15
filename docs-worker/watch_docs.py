@@ -794,20 +794,21 @@ def scan_directory(settings):
                 protected_roots[current_root] = "walk_error"
 
             try:
-                for root, dirs, files in os.walk(docs_root, onerror=handle_walk_error):
+                for root, dirs, files in os.walk(docs_root, followlinks=False, onerror=handle_walk_error):
                     if _shutdown_requested:
                         break
                     if any(part.startswith(".") for part in root.split(os.sep)):
                         dirs[:] = []
                         continue
-                    if os.path.islink(root) or not is_within_root(DOCS_DIR, root):
-                        logger.warning("Skipping symlinked or out-of-root directory %s", root)
-                        dirs[:] = []
-                        continue
                     safe_dirs = []
                     for dirname in dirs:
                         dir_path = os.path.join(root, dirname)
-                        if os.path.islink(dir_path) or not is_within_root(DOCS_DIR, dir_path):
+                        try:
+                            dir_stat = os.lstat(dir_path)
+                        except OSError:
+                            logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)
+                            continue
+                        if not stat.S_ISDIR(dir_stat.st_mode):
                             logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)
                             continue
                         safe_dirs.append(dirname)
@@ -819,12 +820,17 @@ def scan_directory(settings):
                         if ext not in supported_extensions:
                             continue
                         file_path = os.path.join(root, filename)
-                        if os.path.islink(file_path) or not is_safe_regular_file(DOCS_DIR, file_path):
+                        try:
+                            file_stat = os.lstat(file_path)
+                        except OSError:
+                            logger.warning("Skipping symlinked or out-of-root file %s", file_path)
+                            continue
+                        if not stat.S_ISREG(file_stat.st_mode):
                             logger.warning("Skipping symlinked or out-of-root file %s", file_path)
                             continue
                         current_files.add(file_path)
                         try:
-                            mtime = os.lstat(file_path).st_mtime
+                            mtime = file_stat.st_mtime
                             previous = state.get(file_path)
                             if previous is not None and not state_is_pending(previous) and state_mtime(previous) >= mtime:
                                 continue

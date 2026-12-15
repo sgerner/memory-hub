@@ -264,7 +264,8 @@ class WatchDocsTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            def fake_walk(_root, onerror=None):
+            def fake_walk(_root, followlinks=False, onerror=None):
+                self.assertFalse(followlinks)
                 if onerror is not None:
                     onerror(PermissionError("unreadable subdir"))
                 return iter([])
