@@ -19,6 +19,12 @@ def _ensure_optional_stubs():
             def __init__(self):
                 self.headers = {}
 
+            def get(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def post(self, *args, **kwargs):
+                raise NotImplementedError
+
         requests_mod.Session = _DummySession
         sys.modules["requests"] = requests_mod
 
@@ -31,13 +37,18 @@ spec.loader.exec_module(worker)
 
 
 class _FakeResponse:
-    def __init__(self, status_code=200, payload=None, text=""):
+    def __init__(self, status_code=200, payload=None, text="", headers=None):
         self.status_code = status_code
-        self._payload = payload or {}
+        self._payload = payload if payload is not None else {}
         self.text = text
+        self.headers = headers or {}
 
     def json(self):
         return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
 
 
 class GitHubWorkerTests(unittest.TestCase):
@@ -280,6 +291,557 @@ class GitHubWorkerTests(unittest.TestCase):
                 persisted["issue_2"],
                 {"updated_at": "2026-05-03T00:00:00Z", "memory_id": "upgraded-2"},
             )
+
+    def test_corrupt_and_non_object_state_quarantine_paginates_rebuilds_and_avoids_duplicates(self):
+        for raw_state in ("{corrupt json", "[]", '"not-an-object"'):
+            with self.subTest(raw_state=raw_state):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    state_path = Path(tmpdir) / "config" / "state.json"
+                    status_path = Path(tmpdir) / "status" / "github-worker.json"
+                    state_path.parent.mkdir(parents=True, exist_ok=True)
+                    state_path.write_text(raw_state, encoding="utf-8")
+
+                    repo = self._sample_repo()
+                    encoded = base64.b64encode(b"print('hello')").decode("ascii")
+
+                    # Build >250 rows ordered DESC so limit=250 paginates via before_id.
+                    backend_rows = [
+                        {
+                            "id": 260,
+                            "document": "x",
+                            "metadata": {
+                                "source": "github",
+                                "type": "source_code",
+                                "repo": "octo/demo",
+                                "repo_id": "101",
+                                "path": "src/tracked.py",
+                                "sha": "sha-tracked",
+                                "uid": "101_sha-tracked",
+                            },
+                        },
+                        {
+                            "id": 259,
+                            "document": "x",
+                            "metadata": {
+                                "source": "github",
+                                "type": "source_code",
+                                "repo": "octo/demo",
+                                # Legacy row without repo_id: must parse repo_id from uid.
+                                "path": "src/legacy.py",
+                                "sha": "sha-legacy",
+                                "uid": "101_sha-legacy",
+                            },
+                        },
+                        {
+                            "id": 258,
+                            "document": "x",
+                            "metadata": {
+                                "source": "other-tool",
+                                "type": "source_code",
+                                "repo_id": "101",
+                                "path": "src/ignored.py",
+                                "sha": "sha-other",
+                                "uid": "101_sha-other",
+                            },
+                        },
+                    ]
+                    for mem_id in range(257, 3, -1):
+                        backend_rows.append(
+                            {
+                                "id": mem_id,
+                                "document": "x",
+                                "metadata": {
+                                    "source": "other-tool",
+                                    "type": "source_code",
+                                    "path": f"filler/{mem_id}.py",
+                                },
+                            }
+                        )
+                    # Put discussions on page 2 (id <= 3) to verify pagination reaches them.
+                    backend_rows.extend(
+                        [
+                            {
+                                "id": 3,
+                                "document": "x",
+                                "metadata": {
+                                    "source": "github",
+                                    "type": "github_discussion",
+                                    "uid": "issue_501",
+                                    "updated_at": "2026-05-01T12:00:00Z",
+                                },
+                            },
+                            {
+                                "id": 2,
+                                "document": "x",
+                                "metadata": {
+                                    "source": "github",
+                                    "type": "github_discussion",
+                                    # Legacy discussion without updated_at: must preserve memory_id for /update.
+                                    "uid": "issue_502",
+                                },
+                            },
+                        ]
+                    )
+
+                    get_calls = []
+
+                    def fake_memory_get(url, params=None, timeout=35):
+                        self.assertTrue(url.endswith("/memories/code"))
+                        self.assertEqual(params["limit"], 250)
+                        self.assertEqual(params["include_inactive"], "false")
+                        self.assertEqual(params["document_max_chars"], 1)
+                        get_calls.append(dict(params))
+                        before_id = params.get("before_id")
+                        rows = [r for r in backend_rows if before_id is None or r["id"] < before_id]
+                        return _FakeResponse(200, {"success": True, "memories": rows[: params["limit"]]})
+
+                    post_calls = []
+
+                    def fake_memory_post(url, json=None, timeout=35):
+                        post_calls.append((url, dict(json)))
+                        if url.endswith("/update"):
+                            return _FakeResponse(200, {"success": True})
+                        raise AssertionError(f"Unexpected POST during corrupt-state recovery: {url}")
+
+                    def fake_github_get(url, headers=None, timeout=20):
+                        if "/user/repos" in url:
+                            return _FakeResponse(200, [repo])
+                        if "/git/trees/" in url:
+                            return _FakeResponse(
+                                200,
+                                {
+                                    "tree": [
+                                        {"type": "blob", "path": "src/tracked.py", "sha": "sha-tracked"},
+                                        {"type": "blob", "path": "src/legacy.py", "sha": "sha-legacy"},
+                                    ]
+                                },
+                            )
+                        if "/git/blobs/" in url:
+                            return _FakeResponse(200, {"content": encoded})
+                        if "/issues?" in url:
+                            return _FakeResponse(
+                                200,
+                                [
+                                    {
+                                        "id": 501,
+                                        "number": 1,
+                                        "title": "Tracked issue",
+                                        "state": "open",
+                                        "updated_at": "2026-05-01T12:00:00Z",
+                                        "user": {"login": "octocat"},
+                                        "body": "Unchanged",
+                                        "html_url": "https://github.com/octo/demo/issues/1",
+                                    },
+                                    {
+                                        "id": 502,
+                                        "number": 2,
+                                        "title": "Legacy issue",
+                                        "state": "open",
+                                        "updated_at": "2026-05-02T12:00:00Z",
+                                        "user": {"login": "octocat"},
+                                        "body": "Legacy without updated_at",
+                                        "html_url": "https://github.com/octo/demo/issues/2",
+                                    },
+                                ],
+                            )
+                        raise AssertionError(f"Unexpected GitHub URL: {url}")
+
+                    with (
+                        patch.object(worker, "STATE_PATH", str(state_path)),
+                        patch.object(worker, "STATUS_PATH", str(status_path)),
+                        patch.object(worker.memory_session, "get", side_effect=fake_memory_get),
+                        patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
+                        patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                    ):
+                        outcome = worker.run_cycle(
+                            settings={"content_limit": 100000, "issues_per_repo": 50},
+                            token="tok",
+                        )
+
+                    self.assertEqual(outcome, "idle")
+                    # Two pages were fetched via before_id cursor.
+                    self.assertEqual(len(get_calls), 2)
+                    self.assertNotIn("before_id", get_calls[0])
+                    self.assertIn("before_id", get_calls[1])
+
+                    # Corrupt file quarantined and .reconcile marker cleaned up.
+                    corrupt_backups = list(state_path.parent.glob("state.json.*.corrupt"))
+                    self.assertEqual(len(corrupt_backups), 1)
+                    self.assertEqual(corrupt_backups[0].read_text(encoding="utf-8"), raw_state)
+                    self.assertFalse(Path(f"{state_path}.reconcile").exists())
+
+                    # Zero /remember calls; only legacy issue_502 routed to /update with id="2".
+                    self.assertEqual(len(post_calls), 1)
+                    self.assertTrue(post_calls[0][0].endswith("/update"))
+                    self.assertEqual(post_calls[0][1]["id"], "2")
+                    self.assertEqual(post_calls[0][1]["metadata"]["updated_at"], "2026-05-02T12:00:00Z")
+
+                    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+                    self.assertEqual(persisted["file_101_src/tracked.py"], {"sha": "sha-tracked", "memory_id": "260"})
+                    self.assertEqual(persisted["file_101_src/legacy.py"], {"sha": "sha-legacy", "memory_id": "259"})
+                    self.assertEqual(
+                        persisted["issue_501"],
+                        {"updated_at": "2026-05-01T12:00:00Z", "memory_id": "3"},
+                    )
+                    self.assertEqual(
+                        persisted["issue_502"],
+                        {"updated_at": "2026-05-02T12:00:00Z", "memory_id": "2"},
+                    )
+                    self.assertNotIn("file_101_src/ignored.py", persisted)
+
+    def test_reconcile_marker_survives_crash_after_quarantine_and_rebuilds_on_next_start(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text("{truncated", encoding="utf-8")
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(
+                    worker.memory_session,
+                    "get",
+                    side_effect=ConnectionError("backend unavailable during crash"),
+                ),
+            ):
+                with self.assertRaises(worker.ReconciliationError):
+                    worker.load_state()
+
+            # Corrupt state moved away, state.json absent, .reconcile marker remains on disk.
+            self.assertFalse(state_path.exists())
+            self.assertTrue(Path(f"{state_path}.reconcile").exists())
+            self.assertEqual(len(list(state_path.parent.glob("state.json.*.corrupt"))), 1)
+
+            def fake_memory_get(url, params=None, timeout=35):
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "memories": [
+                            {
+                                "id": 77,
+                                "document": "x",
+                                "metadata": {
+                                    "source": "github",
+                                    "type": "source_code",
+                                    "repo_id": "101",
+                                    "path": "main.py",
+                                    "sha": "sha-77",
+                                    "uid": "101_sha-77",
+                                },
+                            }
+                        ],
+                    },
+                )
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker.memory_session, "get", side_effect=fake_memory_get),
+            ):
+                rebuilt = worker.load_state()
+
+            self.assertEqual(rebuilt, {"file_101_main.py": {"sha": "sha-77", "memory_id": "77"}})
+            self.assertTrue(state_path.exists())
+            self.assertFalse(Path(f"{state_path}.reconcile").exists())
+
+    def test_state_oserror_or_reconciliation_failure_defers_cycle_without_falling_back_to_empty(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            status_path = Path(tmpdir) / "status" / "github-worker.json"
+            # Point STATE_PATH at a directory to trigger IsADirectoryError (OSError).
+            state_path.mkdir(parents=True, exist_ok=True)
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.github_session, "get") as gh_get,
+            ):
+                outcome = worker.run_cycle(
+                    settings={"content_limit": 100000, "issues_per_repo": 50},
+                    token="tok",
+                )
+
+            self.assertEqual(outcome, "deferred")
+            gh_get.assert_not_called()
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["status"], "deferred")
+            self.assertTrue(status.get("last_error"))
+            self.assertNotIn("last_success_at", status)
+
+        # Also verify API failure during reconciliation defers cleanly.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            status_path = Path(tmpdir) / "status" / "github-worker.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text("{broken", encoding="utf-8")
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.memory_session, "get", return_value=_FakeResponse(503, {"detail": "db down"})),
+                patch.object(worker.github_session, "get") as gh_get,
+            ):
+                outcome = worker.run_cycle(
+                    settings={"content_limit": 100000, "issues_per_repo": 50},
+                    token="tok",
+                )
+
+            self.assertEqual(outcome, "deferred")
+            gh_get.assert_not_called()
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["status"], "deferred")
+            self.assertIn("503", status["last_error"])
+            self.assertNotIn("last_success_at", status)
+
+    def test_post_remember_read_timeout_persists_pending_sentinel_and_recovers_without_duplicate(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            status_path = Path(tmpdir) / "status" / "github-worker.json"
+            repo = self._sample_repo()
+            encoded = base64.b64encode(b"print('v1')").decode("ascii")
+            backend_rows = []
+            post_calls = []
+
+            def fake_github_get(url, headers=None, timeout=20):
+                if "/user/repos" in url:
+                    return _FakeResponse(200, [repo])
+                if "/git/trees/" in url:
+                    return _FakeResponse(
+                        200,
+                        {"tree": [{"type": "blob", "path": "app.py", "sha": "sha-v1"}]},
+                    )
+                if "/git/blobs/" in url:
+                    return _FakeResponse(200, {"content": encoded})
+                if "/issues?" in url:
+                    return _FakeResponse(200, [])
+                raise AssertionError(f"Unexpected GitHub URL: {url}")
+
+            def fake_memory_post_timeout(url, json=None, timeout=35):
+                post_calls.append((url, dict(json)))
+                # Simulate backend committing the row right before the client ReadTimeout.
+                backend_rows.append(
+                    {
+                        "id": 901,
+                        "document": "x",
+                        "metadata": dict(json["metadata"]),
+                    }
+                )
+                raise TimeoutError("ReadTimeout after commit")
+
+            def fake_memory_get(url, params=None, timeout=35):
+                return _FakeResponse(200, {"success": True, "memories": list(backend_rows)})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                patch.object(worker.memory_session, "post", side_effect=fake_memory_post_timeout),
+                patch.object(worker.memory_session, "get", side_effect=fake_memory_get),
+            ):
+                outcome_1 = worker.run_cycle(
+                    settings={"content_limit": 100000, "issues_per_repo": 50},
+                    token="tok",
+                )
+
+            self.assertEqual(outcome_1, "deferred")
+            self.assertEqual(len(post_calls), 1)
+            self.assertEqual(post_calls[0][1]["metadata"]["repo_id"], "101")
+
+            saved_after_timeout = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertTrue(saved_after_timeout["file_101_app.py"]["pending"])
+            self.assertNotIn("repo_meta_101", saved_after_timeout)
+
+            status_1 = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status_1["status"], "deferred")
+            self.assertIn("ReadTimeout", status_1["last_error"])
+            self.assertNotIn("last_success_at", status_1)
+
+            # Cycle 2: pending sentinel is reconciled against GET /memories/code; zero duplicate /remember calls.
+            post_calls_cycle2 = []
+
+            def fake_memory_post_cycle2(url, json=None, timeout=35):
+                post_calls_cycle2.append((url, dict(json)))
+                return _FakeResponse(200, {"success": True})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                patch.object(worker.memory_session, "post", side_effect=fake_memory_post_cycle2),
+                patch.object(worker.memory_session, "get", side_effect=fake_memory_get),
+            ):
+                outcome_2 = worker.run_cycle(
+                    settings={"content_limit": 100000, "issues_per_repo": 50},
+                    token="tok",
+                )
+
+            self.assertEqual(outcome_2, "idle")
+            self.assertEqual(post_calls_cycle2, [])
+            saved_after_recovery = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved_after_recovery["file_101_app.py"],
+                {"sha": "sha-v1", "memory_id": "901"},
+            )
+            self.assertEqual(saved_after_recovery["repo_meta_101"], repo["pushed_at"])
+
+            # Verify that if the file subsequently changes, it routes to /update with recovered memory_id 901.
+            repo_v2 = {**repo, "pushed_at": "2026-05-02T12:00:00Z"}
+
+            def fake_github_get_v2(url, headers=None, timeout=20):
+                if "/user/repos" in url:
+                    return _FakeResponse(200, [repo_v2])
+                if "/git/trees/" in url:
+                    return _FakeResponse(
+                        200,
+                        {"tree": [{"type": "blob", "path": "app.py", "sha": "sha-v2"}]},
+                    )
+                if "/git/blobs/" in url:
+                    return _FakeResponse(200, {"content": encoded})
+                if "/issues?" in url:
+                    return _FakeResponse(200, [])
+                raise AssertionError(f"Unexpected GitHub URL: {url}")
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.github_session, "get", side_effect=fake_github_get_v2),
+                patch.object(worker.memory_session, "post", side_effect=fake_memory_post_cycle2),
+                patch.object(worker.memory_session, "get", side_effect=fake_memory_get),
+            ):
+                outcome_3 = worker.run_cycle(
+                    settings={"content_limit": 100000, "issues_per_repo": 50},
+                    token="tok",
+                )
+
+            self.assertEqual(outcome_3, "idle")
+            self.assertEqual(len(post_calls_cycle2), 1)
+            self.assertTrue(post_calls_cycle2[0][0].endswith("/update"))
+            self.assertEqual(post_calls_cycle2[0][1]["id"], "901")
+
+    def test_classify_http_status_and_permanent_vs_transient_backend_errors(self):
+        for code in (400, 413, 422):
+            self.assertEqual(worker.classify_http_status(code), worker.PERMANENT_FAILURE)
+        for code in (401, 403, 404, 408, 429, 500, 502, 503, 504):
+            self.assertEqual(worker.classify_http_status(code), worker.TRANSIENT_FAILURE)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            status_path = Path(tmpdir) / "status" / "github-worker.json"
+            repo = self._sample_repo()
+            encoded = base64.b64encode(b"x = 1").decode("ascii")
+
+            def fake_github_get(url, headers=None, timeout=20):
+                if "/user/repos" in url:
+                    return _FakeResponse(200, [repo])
+                if "/git/trees/" in url:
+                    return _FakeResponse(
+                        200,
+                        {
+                            "tree": [
+                                {"type": "blob", "path": "bad.py", "sha": "sha-bad"},
+                                {"type": "blob", "path": "good.py", "sha": "sha-good"},
+                            ]
+                        },
+                    )
+                if "/git/blobs/" in url:
+                    return _FakeResponse(200, {"content": encoded})
+                if "/issues?" in url:
+                    return _FakeResponse(200, [])
+                raise AssertionError(f"Unexpected GitHub URL: {url}")
+
+            def fake_memory_post(url, json=None, timeout=35):
+                if json["metadata"]["path"] == "bad.py":
+                    return _FakeResponse(422, {"detail": "payload rejected"})
+                return _FakeResponse(201, {"memory": {"id": "mem-good"}})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
+            ):
+                outcome = worker.run_cycle(
+                    settings={"content_limit": 100000, "issues_per_repo": 50},
+                    token="tok",
+                )
+
+            self.assertEqual(outcome, "idle")
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertNotIn("file_101_bad.py", saved)
+            self.assertEqual(saved["file_101_good.py"], {"sha": "sha-good", "memory_id": "mem-good"})
+
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["status"], "idle")
+            self.assertEqual(status["items_processed"], 1)
+            self.assertEqual(len(status["details"]["failed_items"]), 1)
+            self.assertEqual(status["details"]["failed_items"][0]["path"], "bad.py")
+            self.assertIn("422", status["details"]["failed_items"][0]["error"])
+
+    def test_github_rate_limit_403_and_429_abort_immediately_without_sleep_and_defer(self):
+        cases = [
+            ("http_403_body", _FakeResponse(403, {"message": "API rate limit exceeded"}, text="API rate limit exceeded")),
+            ("http_403_header", _FakeResponse(403, {"message": "Forbidden"}, text="Forbidden", headers={"X-RateLimit-Remaining": "0"})),
+            ("http_429", _FakeResponse(429, {"message": "Too Many Requests"}, text="Too Many Requests", headers={"Retry-After": "60"})),
+            ("http_503", _FakeResponse(503, {"message": "Service Unavailable"}, text="Service Unavailable")),
+        ]
+        for case_name, error_response in cases:
+            with self.subTest(case=case_name):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    state_path = Path(tmpdir) / "config" / "state.json"
+                    status_path = Path(tmpdir) / "status" / "github-worker.json"
+                    repo = self._sample_repo()
+                    encoded = base64.b64encode(b"print('ok')").decode("ascii")
+                    blob_calls = []
+
+                    def fake_github_get(url, headers=None, timeout=20):
+                        if "/user/repos" in url:
+                            return _FakeResponse(200, [repo])
+                        if "/git/trees/" in url:
+                            return _FakeResponse(
+                                200,
+                                {
+                                    "tree": [
+                                        {"type": "blob", "path": "first.py", "sha": "sha-1"},
+                                        {"type": "blob", "path": "second.py", "sha": "sha-2"},
+                                        {"type": "blob", "path": "third.py", "sha": "sha-3"},
+                                    ]
+                                },
+                            )
+                        if "/git/blobs/" in url:
+                            blob_calls.append(url)
+                            if len(blob_calls) == 1:
+                                return _FakeResponse(200, {"content": encoded})
+                            return error_response
+                        raise AssertionError(f"Should have aborted before calling {url}")
+
+                    def fake_memory_post(url, json=None, timeout=35):
+                        return _FakeResponse(201, {"memory": {"id": "mem-1"}})
+
+                    with (
+                        patch.object(worker, "STATE_PATH", str(state_path)),
+                        patch.object(worker, "STATUS_PATH", str(status_path)),
+                        patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                        patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
+                        patch.object(worker.time, "sleep") as sleep_mock,
+                    ):
+                        outcome = worker.run_cycle(
+                            settings={"content_limit": 100000, "issues_per_repo": 50},
+                            token="tok",
+                        )
+
+                    self.assertEqual(outcome, "deferred")
+                    sleep_mock.assert_not_called()
+                    # Aborted on the 2nd blob; 3rd blob was never requested.
+                    self.assertEqual(len(blob_calls), 2)
+
+                    saved = json.loads(state_path.read_text(encoding="utf-8"))
+                    self.assertEqual(saved["file_101_first.py"], {"sha": "sha-1", "memory_id": "mem-1"})
+                    self.assertNotIn("repo_meta_101", saved)
+
+                    status = json.loads(status_path.read_text(encoding="utf-8"))
+                    self.assertEqual(status["status"], "deferred")
+                    self.assertTrue(status.get("last_error"))
+                    self.assertEqual(status["items_processed"], 1)
+                    self.assertNotIn("last_success_at", status)
 
 
 if __name__ == "__main__":
