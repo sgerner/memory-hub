@@ -351,9 +351,10 @@ The backup stager runs daily by default. Historical versions are retained by Kop
 
 Staged backup artifacts (`backups/agentmemory-db/`, `backups/memory-hub-settings.tar.gz`, `backups/manifest.json`, and `backups/mail-journal/` when mail is enabled) and entries inside `memory-hub-settings.tar.gz` are handed off to `BACKUP_OWNER_UID:BACKUP_OWNER_GID` (default `1000:1000`) while keeping private `0700`/`0600` modes, so non-root operators and host backup tools such as Kopia can read and extract them without `sudo`.
 
-To restore the database dump against an empty or disposable target database, run `pg_restore` with `--dbname` through the dedicated `db-restore` one-shot service (in the `tools` profile, which shares the PostgreSQL connection variables and `/backups` mount without pulling in `agentmemory` or `ollama`), then extract `backups/memory-hub-settings.tar.gz` directly into `MEMORY_DATA_DIR` (using `--no-same-owner` as defense-in-depth so restored files always match the operator UID even when restoring older root-owned archives):
+To restore the database dump, first stop active database writers (`agentmemory`, `embedding-worker`, `backup-stager`, and ingestion workers) if the stack is running so no live process mutates tables or holds locks during recovery. Then run the dedicated `db-restore` one-shot service (in the `tools` profile, which shares the PostgreSQL connection variables and `/backups` mount without pulling in `agentmemory` or `ollama`; it validates `/backups/agentmemory-db` with `pg_restore --list`, waits for PostgreSQL readiness up to `RESTORE_DB_READY_TIMEOUT_SECONDS`, and runs `pg_restore` atomically with `--single-transaction --exit-on-error`), and extract `backups/memory-hub-settings.tar.gz` directly into `MEMORY_DATA_DIR` (using `--no-same-owner` as defense-in-depth so restored files always match the operator UID even when restoring older root-owned archives):
 
 ```bash
+docker compose --profile local-backend --profile local-db --profile local-ollama stop agentmemory embedding-worker backup-stager docs-worker email-worker obsidian-worker github-worker enricher-worker enricher-worker-opencode enricher-worker-email-remote reflection-worker
 docker compose --profile tools run --rm db-restore
 tar --no-same-owner -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
 ```
@@ -396,8 +397,10 @@ Restore order:
 1. Restore the runtime data (including `MEMORY_DATA_DIR/backups/`) and any local source trees.
 2. Restore or recreate `.env`.
 3. Restore `/etc/docker/daemon.json` if you use a custom Docker daemon config.
-4. Start `memory-db` (if using the local backend) and restore the PostgreSQL dump with the dedicated `db-restore` service (which runs `pg_restore --dbname="$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges /backups/agentmemory-db`):
+4. If the stack is already running, stop active database writers (`agentmemory`, `embedding-worker`, `backup-stager`, and ingestion workers) before restoring so no live writers hold locks or mutate tables. Ensure `memory-db` is started (if using the local backend), then restore the PostgreSQL dump with the dedicated `db-restore` service (which validates `/backups/agentmemory-db` with `pg_restore --list`, waits for PostgreSQL readiness with `pg_isready`, and runs `pg_restore --dbname="$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges --single-transaction --exit-on-error /backups/agentmemory-db`):
    ```bash
+   docker compose --profile local-backend --profile local-db --profile local-ollama stop agentmemory embedding-worker backup-stager docs-worker email-worker obsidian-worker github-worker enricher-worker enricher-worker-opencode enricher-worker-email-remote reflection-worker
+   docker compose --profile local-db up -d memory-db
    docker compose --profile tools run --rm db-restore
    ```
 5. Extract `backups/memory-hub-settings.tar.gz` into `MEMORY_DATA_DIR` to restore `settings/`, `email-worker/accounts.json`, and present worker `state.json` files with their relative paths intact (and restore `status/` if present from host backups). Staged archives carry `BACKUP_OWNER_UID:BACKUP_OWNER_GID` (default `1000:1000`), and `--no-same-owner` provides defense-in-depth against older root-owned archives:
