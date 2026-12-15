@@ -1,14 +1,21 @@
 import os
 import psycopg2
+import pytest
 from psycopg2.extras import RealDictCursor
 
-conn = psycopg2.connect(
-    dbname=os.getenv("POSTGRES_DB", "agentmemory"),
-    user=os.getenv("POSTGRES_USER", "admin"),
-    password=os.environ["POSTGRES_PASSWORD"],
-    host=os.getenv("POSTGRES_HOST", "memory-db"),
-    port=int(os.getenv("POSTGRES_PORT", "5432"))
-)
+if "POSTGRES_PASSWORD" not in os.environ:
+    pytest.skip("requires a live Postgres (POSTGRES_PASSWORD unset)", allow_module_level=True)
+
+try:
+    conn = psycopg2.connect(
+        dbname=os.getenv("POSTGRES_DB", "agentmemory"),
+        user=os.getenv("POSTGRES_USER", "admin"),
+        password=os.environ["POSTGRES_PASSWORD"],
+        host=os.getenv("POSTGRES_HOST", "memory-db"),
+        port=int(os.getenv("POSTGRES_PORT", "5432"))
+    )
+except psycopg2.OperationalError as exc:
+    pytest.skip(f"requires a live Postgres: {exc}", allow_module_level=True)
 conn.autocommit = True
 
 cur = conn.cursor()
