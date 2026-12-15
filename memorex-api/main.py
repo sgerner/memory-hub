@@ -290,6 +290,11 @@ def ensure_vector_indexes():
                             f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} "
                             "(account, lower(btrim(coalesce(message_id, ''), ' <>')))",
                         ))
+                    if category == "emails" and {"account", "date"}.issubset(existing_cols):
+                        operational_indexes.append((
+                            f"{table_name}_account_date_idx",
+                            f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (account, date)",
+                        ))
                     if "embedding_status" in existing_cols:
                         operational_indexes.append(
                             (
@@ -3021,20 +3026,6 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
                     "account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s",
                     [account, message_key],
                 ))
-                if len(matched) >= 2:
-                    delete_attempts.append(
-                        (
-                            " AND ".join(["account = %s", *[f"{field} = %s" for field, _ in matched]]),
-                            [account, *[value for _, value in matched]],
-                        )
-                    )
-            elif message_key and len(matched) >= 2:
-                delete_attempts.append(
-                    (
-                        " AND ".join(["account = %s", *[f"{field} = %s" for field, _ in matched]]),
-                        [account, *[value for _, value in matched]],
-                    )
-                )
 
             if data.folder and data.uid:
                 if data.uidvalidity and "uidvalidity" in existing_cols:
@@ -3043,7 +3034,7 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
                     # Legacy clients do not know the mailbox epoch.
                     delete_attempts.append(("account = %s AND folder = %s AND uid = %s", [account, sanitize(data.folder), sanitize(data.uid)]))
 
-            if not message_key and len(matched) >= 2:
+            if len(matched) >= 2:
                 delete_attempts.append(
                     (
                         " AND ".join(["account = %s", *[f"{field} = %s" for field, _ in matched]]),
@@ -3059,6 +3050,8 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
                 for where_sql, values in delete_attempts:
                     cur.execute(f"DELETE FROM {table_name} WHERE {where_sql} RETURNING id", values)
                     deleted_ids.extend(row["id"] for row in cur.fetchall())
+                    if deleted_ids:
+                        break
             conn.commit()
         invalidate_search_cache("emails")
         return {"success": True, "deleted_count": len(deleted_ids), "deleted_ids": deleted_ids}

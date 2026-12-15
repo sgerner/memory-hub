@@ -84,5 +84,152 @@ class PurgeTests(unittest.TestCase):
                 self.assertEqual([r["id"] for r in rows], [3])
                 self.assertEqual(executed_sql[0][1], ["mine", "abc-123@example.com"])
 
+    def test_delete_email_short_circuits_on_message_id_hit(self):
+        cursor = MagicMock()
+        cursor.fetchall.return_value = [{"id": 10}]
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        cols = {"account", "folder", "uid", "uidvalidity", "message_id", "subject", "sender", "receiver", "date"}
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "existing_columns", return_value=cols), \
+             patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+            result = api.delete_email(api.EmailDelete(
+                account="mine",
+                folder="Spam",
+                uid="42",
+                uidvalidity="12",
+                message_id="<hit@example.com>",
+                subject="Spam",
+                sender="spam@example.com",
+                receiver="me@example.com",
+                date="2026-03-01",
+            ))
+
+        self.assertEqual(result["deleted_ids"], [10])
+        self.assertEqual(result["deleted_count"], 1)
+        self.assertEqual(cursor.execute.call_count, 1)
+        sql, values = cursor.execute.call_args_list[0].args
+        self.assertIn("account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s", sql)
+        self.assertEqual(values, ["mine", "hit@example.com"])
+
+    def test_delete_email_short_circuits_on_folder_uid_hit_after_message_id_miss(self):
+        cursor = MagicMock()
+        cursor.fetchall.side_effect = [[], [{"id": 20}]]
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        cols = {"account", "folder", "uid", "uidvalidity", "message_id", "subject", "sender", "receiver", "date"}
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "existing_columns", return_value=cols), \
+             patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+            result = api.delete_email(api.EmailDelete(
+                account="mine",
+                folder="Spam",
+                uid="42",
+                uidvalidity="12",
+                message_id="<miss@example.com>",
+                subject="Spam",
+                sender="spam@example.com",
+                receiver="me@example.com",
+                date="2026-03-01",
+            ))
+
+        self.assertEqual(result["deleted_ids"], [20])
+        self.assertEqual(result["deleted_count"], 1)
+        self.assertEqual(cursor.execute.call_count, 2)
+        first_sql = cursor.execute.call_args_list[0].args[0]
+        second_sql, second_values = cursor.execute.call_args_list[1].args
+        self.assertIn("message_id", first_sql)
+        self.assertIn("account = %s AND folder = %s AND uid = %s AND uidvalidity = %s", second_sql)
+        self.assertEqual(second_values, ["mine", "Spam", "42", "12"])
+
+    def test_delete_email_runs_metadata_fallback_after_indexed_double_miss(self):
+        cursor = MagicMock()
+        cursor.fetchall.side_effect = [[], [], [{"id": 30}]]
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        cols = {"account", "folder", "uid", "uidvalidity", "message_id", "subject", "sender", "receiver", "date"}
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "existing_columns", return_value=cols), \
+             patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+            result = api.delete_email(api.EmailDelete(
+                account="mine",
+                folder="Spam",
+                uid="42",
+                uidvalidity="12",
+                message_id="<miss@example.com>",
+                subject="Spam",
+                sender="spam@example.com",
+                receiver="me@example.com",
+                date="2026-03-01",
+            ))
+
+        self.assertEqual(result["deleted_ids"], [30])
+        self.assertEqual(result["deleted_count"], 1)
+        self.assertEqual(cursor.execute.call_count, 3)
+        self.assertIn("message_id", cursor.execute.call_args_list[0].args[0])
+        self.assertIn("folder = %s AND uid = %s AND uidvalidity = %s", cursor.execute.call_args_list[1].args[0])
+        fallback_sql, fallback_values = cursor.execute.call_args_list[2].args
+        self.assertIn("account = %s AND subject = %s AND sender = %s AND receiver = %s AND date = %s", fallback_sql)
+        self.assertEqual(fallback_values, ["mine", "Spam", "spam@example.com", "me@example.com", "2026-03-01"])
+
+    def test_ensure_vector_indexes_creates_account_date_index_for_emails(self):
+        def run_bootstrap(email_cols):
+            executed_sql = []
+
+            class BootstrapCursor:
+                def __init__(self):
+                    self._one = None
+                    self._all = []
+
+                def execute(self, query, params=None):
+                    executed_sql.append((query, params))
+                    normalized = " ".join(query.split())
+                    if "SELECT to_regclass(%s)" in normalized and params == ("public.memory_emails",):
+                        self._one = {"to_regclass": "memory_emails"}
+                    elif "SELECT to_regclass(%s)" in normalized:
+                        self._one = {"to_regclass": None}
+                    elif "FROM information_schema.columns" in normalized:
+                        self._all = [{"column_name": col} for col in sorted(email_cols)]
+                    elif "FROM pg_index i" in normalized:
+                        self._one = None
+
+                def fetchone(self):
+                    return self._one
+
+                def fetchall(self):
+                    return list(self._all)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+            api.schema_cache.clear()
+            conn = MagicMock()
+            conn.cursor.return_value = BootstrapCursor()
+            with patch.object(api, "get_db_connection") as db:
+                db.return_value.__enter__.return_value = conn
+                api.ensure_vector_indexes()
+            api.schema_cache.clear()
+            return executed_sql
+
+        with_date = run_bootstrap({"id", "document", "account", "date"})
+        created = [
+            sql for sql, _ in with_date
+            if "CREATE INDEX CONCURRENTLY memory_emails_account_date_idx ON memory_emails (account, date)" in sql
+        ]
+        self.assertEqual(len(created), 1)
+
+        without_date = run_bootstrap({"id", "document", "account"})
+        skipped = [
+            sql for sql, _ in without_date
+            if "memory_emails_account_date_idx" in sql
+        ]
+        self.assertEqual(skipped, [])
+
 if __name__ == "__main__":
     unittest.main()

@@ -530,6 +530,9 @@ class MailPostgresTests(unittest.TestCase):
                     folder TEXT,
                     uid TEXT,
                     uidvalidity TEXT,
+                    subject TEXT,
+                    sender TEXT,
+                    receiver TEXT,
                     date TEXT,
                     lifecycle_status TEXT DEFAULT 'active'
                 )
@@ -538,6 +541,9 @@ class MailPostgresTests(unittest.TestCase):
             cur.execute(
                 "CREATE INDEX memory_emails_mail_lookup_idx ON memory_emails "
                 "(account, lower(btrim(coalesce(message_id, ''), ' <>')))"
+            )
+            cur.execute(
+                "CREATE INDEX memory_emails_account_date_idx ON memory_emails (account, date)"
             )
         self.conn.commit()
 
@@ -620,6 +626,14 @@ class MailPostgresTests(unittest.TestCase):
                 )
                 delete_plan = "\n".join(row["QUERY PLAN"] for row in cur.fetchall())
                 self.assertIn("memory_emails_mail_lookup_idx", delete_plan)
+
+                cur.execute(
+                    "EXPLAIN DELETE FROM memory_emails "
+                    "WHERE account = %s AND subject = %s AND sender = %s AND receiver = %s AND date = %s RETURNING id",
+                    ("mine@example.test", "Subject", "sender@example.test", "mine@example.test", "2026-03-01"),
+                )
+                fallback_delete_plan = "\n".join(row["QUERY PLAN"] for row in cur.fetchall())
+                self.assertIn("memory_emails_account_date_idx", fallback_delete_plan)
             self.conn.commit()
 
             deleted = api.delete_email(
