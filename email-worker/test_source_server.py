@@ -1,11 +1,15 @@
 import base64
+import email
 import http.client
 import json
+import quopri
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+from imapclient.response_types import BodyData
 
 import ingest_emails as worker
 import source_server
@@ -47,10 +51,86 @@ def make_metadata(**overrides):
     return metadata
 
 
+def _params_tuple(pairs):
+    if not pairs:
+        return None
+    flat = []
+    for key, val in pairs:
+        if isinstance(val, tuple) and len(val) == 3:
+            charset, lang, text = val
+            from urllib.parse import quote
+            encoded = f"{charset or ''}'{lang or ''}'{quote(str(text), safe='')}"
+            flat.append(f"{key}*".upper().encode("latin-1"))
+            flat.append(encoded.encode("latin-1"))
+        else:
+            flat.append(str(key).upper().encode("latin-1"))
+            flat.append(str(val).encode("latin-1"))
+    return tuple(flat)
+
+
+def _part_to_bodystructure(part, section, sections):
+    mtype = (part.get_content_maintype() or "application").upper().encode("latin-1")
+    subtype = (part.get_content_subtype() or "octet-stream").upper().encode("latin-1")
+    if part.is_multipart() and not (mtype == b"MESSAGE" and subtype == b"RFC822"):
+        children = []
+        for idx, sub in enumerate(part.get_payload(), start=1):
+            child_sec = f"{section}.{idx}" if section else str(idx)
+            children.append(_part_to_bodystructure(sub, child_sec, sections))
+        params = _params_tuple((part.get_params() or [])[1:])
+        return BodyData((children, subtype, params, None, None, None))
+
+    leaf_sec = section or "1"
+    raw_payload = part.get_payload(decode=False)
+    if isinstance(raw_payload, list):
+        raw_bytes = b"".join(sub.as_bytes() for sub in raw_payload)
+    elif isinstance(raw_payload, str):
+        raw_bytes = raw_payload.encode("latin-1", errors="ignore")
+    elif isinstance(raw_payload, bytes):
+        raw_bytes = raw_payload
+    else:
+        raw_bytes = b""
+    sections[leaf_sec] = raw_bytes
+
+    ct_params = _params_tuple((part.get_params() or [])[1:])
+    encoding = (part.get("Content-Transfer-Encoding") or "7BIT").strip().upper().encode("latin-1")
+
+    disp_header = part.get_content_disposition()
+    disp = None
+    if disp_header:
+        disp_params = _params_tuple((part.get_params(header="content-disposition") or [])[1:])
+        disp = (disp_header.upper().encode("latin-1"), disp_params)
+
+    if mtype == b"TEXT":
+        lines = raw_bytes.count(b"\n") + (1 if raw_bytes and not raw_bytes.endswith(b"\n") else 0)
+        return BodyData((mtype, subtype, ct_params, None, None, encoding, len(raw_bytes), lines, None, disp, None, None))
+    if mtype == b"MESSAGE" and subtype == b"RFC822":
+        return BodyData((mtype, subtype, ct_params, None, None, encoding, len(raw_bytes), None, None, 0, None, disp, None, None))
+    return BodyData((mtype, subtype, ct_params, None, None, encoding, len(raw_bytes), None, disp, None, None))
+
+
+def _build_bodystructure_and_sections(raw):
+    msg = email.message_from_bytes(raw)
+    sections = {}
+    bs = _part_to_bodystructure(msg, "", sections)
+    msg_id = msg.get("Message-ID")
+    header_bytes = f"Message-ID: {msg_id}\r\n\r\n".encode("utf-8") if msg_id is not None else b"\r\n"
+    return bs, sections, header_bytes
+
+
 class FakeIMAPClient:
-    def __init__(self, validity=99, raw=ORIGINAL):
+    def __init__(
+        self,
+        validity=99,
+        raw=ORIGINAL,
+        include_bodystructure=True,
+        bodystructure_override=None,
+        section_overrides=None,
+    ):
         self.validity = validity
         self.raw = raw
+        self.include_bodystructure = include_bodystructure
+        self.bodystructure_override = bodystructure_override
+        self.section_overrides = dict(section_overrides or {})
         self.fetches = []
         self.selects = []
 
@@ -64,17 +144,43 @@ class FakeIMAPClient:
         return None
 
     def select_folder(self, name, readonly=True):
+        idx = len(self.selects)
         self.selects.append((name, readonly))
-        return {b"UIDVALIDITY": self.validity}
+        if isinstance(self.validity, (list, tuple)):
+            val = self.validity[min(idx, len(self.validity) - 1)]
+        else:
+            val = self.validity
+        return {b"UIDVALIDITY": val}
 
     def fetch(self, uids, items):
         self.fetches.append((list(uids), list(items)))
-        if items == ["RFC822.SIZE"]:
-            return {uid: {b"RFC822.SIZE": len(self.raw)} for uid in uids}
-        return {
-            uid: {b"RFC822": self.raw, b"INTERNALDATE": "2026-01-01 00:00:00+00:00"}
-            for uid in uids
-        }
+        bs, sections, header_bytes = _build_bodystructure_and_sections(self.raw)
+        if self.bodystructure_override is not None:
+            bs = self.bodystructure_override
+        sections.update(self.section_overrides)
+        result = {}
+        for uid in uids:
+            row = {}
+            for item in items:
+                text = str(item)
+                upper = text.upper()
+                if upper == "RFC822.SIZE":
+                    row[b"RFC822.SIZE"] = len(self.raw)
+                elif upper == "RFC822":
+                    row[b"RFC822"] = self.raw
+                elif upper == "INTERNALDATE":
+                    row[b"INTERNALDATE"] = "2026-01-01 00:00:00+00:00"
+                elif upper == "BODYSTRUCTURE":
+                    if self.include_bodystructure:
+                        row[b"BODYSTRUCTURE"] = bs
+                elif upper == "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]":
+                    row[b"BODY[HEADER.FIELDS (MESSAGE-ID)]"] = header_bytes
+                elif upper.startswith("BODY.PEEK[") and upper.endswith("]"):
+                    sec = text[len("BODY.PEEK["):-1]
+                    if sec in sections:
+                        row[f"BODY[{sec}]".encode("ascii")] = sections[sec]
+            result[uid] = row
+        return result
 
 
 class SourceServerTests(unittest.TestCase):
@@ -116,9 +222,20 @@ class SourceServerTests(unittest.TestCase):
         instance = FakeIMAPClient(
             validity=getattr(self, "imap_validity", 99),
             raw=getattr(self, "imap_raw", ORIGINAL),
+            include_bodystructure=getattr(self, "imap_include_bodystructure", True),
+            bodystructure_override=getattr(self, "imap_bodystructure_override", None),
+            section_overrides=getattr(self, "imap_section_overrides", None),
         )
         self.imap_instances.append(instance)
         return instance
+
+    def _all_fetched_items(self):
+        return [
+            item
+            for client in self.imap_instances
+            for _uids, items in client.fetches
+            for item in items
+        ]
 
     def request(self, method, path, token="test-token"):
         headers = {}
@@ -155,14 +272,237 @@ class SourceServerTests(unittest.TestCase):
         self.assertEqual(json.loads(body), {
             "attachments": [{"index": 0, "name": "note.txt", "size": len(ATTACHMENT_BODY)}],
         })
+        self.assertEqual(
+            self.imap_instances[-1].fetches,
+            [([7], ["BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]", "BODYSTRUCTURE"])],
+        )
 
         status, headers, body = self.request("GET", "/emails/42/attachments/0")
         self.assertEqual(status, 200)
         self.assertEqual(body, ATTACHMENT_BODY)
         self.assertIn("note.txt", headers.get("Content-Disposition", ""))
+        self.assertEqual(
+            self.imap_instances[-1].fetches,
+            [
+                ([7], ["BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]", "BODYSTRUCTURE"]),
+                ([7], ["BODY.PEEK[2]"]),
+            ],
+        )
 
         status, _headers, _body = self.request("GET", "/emails/42/attachments/9")
         self.assertEqual(status, 404)
+        self.assertEqual(
+            self.imap_instances[-1].fetches,
+            [([7], ["BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]", "BODYSTRUCTURE"])],
+        )
+
+        fetched_items = self._all_fetched_items()
+        self.assertNotIn("RFC822", fetched_items)
+        self.assertNotIn("RFC822.SIZE", fetched_items)
+
+    def test_attachments_message_id_mismatch_is_conflict(self):
+        self.imap_raw = ORIGINAL.replace(b"<msg-1@example.test>", b"<other@example.test>")
+        status, _headers, _body = self.request("GET", "/emails/42/attachments")
+        self.assertEqual(status, 409)
+        status, _headers, _body = self.request("GET", "/emails/42/attachments/0")
+        self.assertEqual(status, 409)
+        fetched_items = self._all_fetched_items()
+        self.assertNotIn("RFC822", fetched_items)
+        self.assertNotIn("BODY.PEEK[2]", fetched_items)
+
+    def test_attachments_uidvalidity_mismatch_is_conflict(self):
+        self.imap_validity = 100
+        status, _headers, _body = self.request("GET", "/emails/42/attachments")
+        self.assertEqual(status, 409)
+        status, _headers, _body = self.request("GET", "/emails/42/attachments/0")
+        self.assertEqual(status, 409)
+        self.assertEqual(self._all_fetched_items(), [])
+
+        self.imap_instances.clear()
+        self.imap_validity = [99, 100]
+        status, _headers, _body = self.request("GET", "/emails/42/attachments")
+        self.assertEqual(status, 409)
+        status, _headers, _body = self.request("GET", "/emails/42/attachments/0")
+        self.assertEqual(status, 409)
+        self.assertNotIn("RFC822", self._all_fetched_items())
+
+    def test_attachments_oversize_rejected_before_and_after_section_fetch(self):
+        with patch.object(source_server, "MAX_ATTACHMENT_BYTES", 10):
+            status, _headers, _body = self.request("GET", "/emails/42/attachments/0")
+        self.assertEqual(status, 413)
+        self.assertEqual(
+            self.imap_instances[-1].fetches,
+            [([7], ["BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]", "BODYSTRUCTURE"])],
+        )
+        self.assertNotIn("RFC822", self._all_fetched_items())
+
+        # Post-decode enforcement: wire octets fit limit ceiling, decoded bytes exceed limit.
+        self.imap_instances.clear()
+        self.imap_bodystructure_override = BodyData(([
+            BodyData((b"TEXT", b"PLAIN", None, None, None, b"7BIT", 5, 1, None, None, None, None)),
+            BodyData((b"APPLICATION", b"OCTET-STREAM", None, None, None, b"BASE64", 16, None,
+                      (b"ATTACHMENT", (b"FILENAME", b"note.txt", b"SIZE", b"5")), None, None)),
+        ], b"MIXED", (b"BOUNDARY", b"BOUND"), None, None, None))
+        self.imap_section_overrides = {"2": base64.b64encode(b"012345678901")}
+        with patch.object(source_server, "MAX_ATTACHMENT_BYTES", 10):
+            status, _headers, _body = self.request("GET", "/emails/42/attachments/0")
+        self.assertEqual(status, 413)
+        self.assertNotIn("RFC822", self._all_fetched_items())
+
+    def test_attachments_fallback_when_bodystructure_absent_decodes_single_index(self):
+        first_body = b"first-attachment-data"
+        second_body = b"second-attachment-data"
+        self.imap_raw = (
+            b"Message-ID: <msg-1@example.test>\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="B2"\r\n'
+            b"\r\n"
+            b"--B2\r\n"
+            b'Content-Type: application/octet-stream; name="first.bin"\r\n'
+            b'Content-Disposition: attachment; filename="first.bin"\r\n'
+            b"Content-Transfer-Encoding: base64\r\n"
+            b"\r\n"
+            + base64.b64encode(first_body) + b"\r\n"
+            b"--B2\r\n"
+            b'Content-Type: application/octet-stream; name="second.bin"\r\n'
+            b'Content-Disposition: attachment; filename="second.bin"\r\n'
+            b"Content-Transfer-Encoding: base64\r\n"
+            b"\r\n"
+            + base64.b64encode(second_body) + b"\r\n"
+            b"--B2--\r\n"
+        )
+        self.imap_include_bodystructure = False
+
+        status, _headers, body = self.request("GET", "/emails/42/attachments")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {
+            "attachments": [
+                {"index": 0, "name": "first.bin", "size": len(first_body)},
+                {"index": 1, "name": "second.bin", "size": len(second_body)},
+            ],
+        })
+
+        decode_calls = []
+        orig_get_payload = email.message.Message.get_payload
+
+        def spy_get_payload(msg_self, i=None, decode=False):
+            if decode:
+                decode_calls.append(msg_self.get_filename())
+            return orig_get_payload(msg_self, i=i, decode=decode)
+
+        with patch.object(email.message.Message, "get_payload", spy_get_payload):
+            status, _headers, body = self.request("GET", "/emails/42/attachments/1")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, second_body)
+        self.assertEqual(decode_calls, ["second.bin"])
+
+    def test_attachments_fallback_on_nested_message_rfc822(self):
+        inner_body = b"inner-file-bytes"
+        forwarded = (
+            b"Message-ID: <inner@example.test>\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="INNER_FWD"\r\n'
+            b"\r\n"
+            b"--INNER_FWD\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"\r\n"
+            b"Forwarded body\r\n"
+            b"--INNER_FWD\r\n"
+            b'Content-Type: text/plain; name="inner.txt"\r\n'
+            b'Content-Disposition: attachment; filename="inner.txt"\r\n'
+            b"\r\n"
+            + inner_body + b"\r\n"
+            b"--INNER_FWD--\r\n"
+        )
+        self.imap_raw = (
+            b"Message-ID: <msg-1@example.test>\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="B3"\r\n'
+            b"\r\n"
+            b"--B3\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"\r\n"
+            b"See attached email\r\n"
+            b"--B3\r\n"
+            b'Content-Type: message/rfc822; name="fwd.eml"\r\n'
+            b'Content-Disposition: attachment; filename="fwd.eml"\r\n'
+            b"\r\n"
+            + forwarded +
+            b"--B3--\r\n"
+        )
+        status, _headers, body = self.request("GET", "/emails/42/attachments")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {
+            "attachments": [{"index": 0, "name": "inner.txt", "size": len(inner_body)}],
+        })
+        self.assertIn("RFC822", self._all_fetched_items())
+
+        status, _headers, body = self.request("GET", "/emails/42/attachments/0")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, inner_body)
+
+    def test_attachments_nested_multipart_and_encodings(self):
+        qp_body = "Café notes = 100%\r\n".encode("utf-8")
+        pdf_body = b"%PDF-1.4\nhello world"
+        self.imap_raw = (
+            b"Message-ID: <msg-1@example.test>\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="OUTER"\r\n'
+            b"\r\n"
+            b"--OUTER\r\n"
+            b'Content-Type: multipart/alternative; boundary="INNER"\r\n'
+            b"\r\n"
+            b"--INNER\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"\r\n"
+            b"Plain text\r\n"
+            b"--INNER\r\n"
+            b"Content-Type: text/html\r\n"
+            b"\r\n"
+            b"<p>HTML</p>\r\n"
+            b"--INNER--\r\n"
+            b"--OUTER\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n"
+            b'Content-Disposition: attachment; filename="=?UTF-8?Q?caf=C3=A9.txt?="\r\n'
+            b"Content-Transfer-Encoding: quoted-printable\r\n"
+            b"\r\n"
+            + quopri.encodestring(qp_body) + b"\r\n"
+            b"--OUTER\r\n"
+            b"Content-Type: application/pdf\r\n"
+            b"Content-Disposition: attachment; filename*=UTF-8''report%202026.pdf; size="
+            + str(len(pdf_body)).encode("ascii") + b"\r\n"
+            b"Content-Transfer-Encoding: base64\r\n"
+            b"\r\n"
+            + base64.b64encode(pdf_body) + b"\r\n"
+            b"--OUTER--\r\n"
+        )
+
+        status, _headers, body = self.request("GET", "/emails/42/attachments")
+        self.assertEqual(status, 200)
+        listed = json.loads(body)["attachments"]
+        self.assertEqual(len(listed), 2)
+        self.assertEqual(listed[0]["name"], "café.txt")
+        self.assertEqual(listed[1], {"index": 1, "name": "report 2026.pdf", "size": len(pdf_body)})
+
+        status, headers, body = self.request("GET", "/emails/42/attachments/0")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "text/plain")
+        self.assertEqual(body, qp_body)
+        self.assertEqual(
+            self.imap_instances[-1].fetches[-1],
+            ([7], ["BODY.PEEK[2]"]),
+        )
+
+        status, headers, body = self.request("GET", "/emails/42/attachments/1")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "application/pdf")
+        self.assertEqual(body, pdf_body)
+        self.assertEqual(
+            self.imap_instances[-1].fetches[-1],
+            ([7], ["BODY.PEEK[3]"]),
+        )
+
+        self.assertNotIn("RFC822", self._all_fetched_items())
 
     def test_inactive_record_is_not_found(self):
         self.backend_record = {"id": 42, "metadata": make_metadata(lifecycle_status="archived")}
