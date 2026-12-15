@@ -7,7 +7,12 @@
 	import { fade, fly } from 'svelte/transition';
 	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
 	import { memoryHref, supersessionTarget } from '$lib/memory-reader';
-	import { formatRecallDiagnostics, formatScoreBreakdown, resolveRowScore } from '$lib/recall-explain';
+	import {
+		formatRecallDiagnostics,
+		formatScoreBreakdown,
+		getInactiveDropHintCount,
+		resolveRowScore
+	} from '$lib/recall-explain';
 	import { formatFocusShortcut, isMemoryFocusShortcut } from '$lib/shortcuts';
 
 	let { data, form } = $props();
@@ -17,6 +22,12 @@
 	const loadingRows = [0, 1, 2];
 
 	const recallDiagnostics = $derived(formatRecallDiagnostics(form?.recallExplanation));
+	const inactiveDropHintCount = $derived(
+		getInactiveDropHintCount(
+			form?.recallExplanation,
+			form?.operation === 'recall' ? Boolean(form.includeInactive) : false
+		)
+	);
 
 	const toggleBreakdown = (key: string) => {
 		expandedBreakdowns = { ...expandedBreakdowns, [key]: !expandedBreakdowns[key] };
@@ -151,9 +162,9 @@
 
 	{#if !recording}
 		<form method="POST" action="?/recall" use:enhance={makeEnhancer('recall', { invalidateAll: false })} aria-busy={actionBusy('recall')}
-			class="card preset-filled-surface-100-900 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 p-3 shadow-lg focus-within:ring-2 focus-within:ring-primary-400 sm:grid-cols-[1fr_auto_auto_auto]"
+			class="card preset-filled-surface-100-900 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 p-3 shadow-lg focus-within:ring-2 focus-within:ring-primary-400 md:grid-cols-[minmax(0,1fr)_auto_auto_auto_auto]"
 			in:fly={{ y: 6, duration }}>
-			<label class="col-span-2 flex min-w-0 items-center gap-3 px-2 sm:col-span-1">
+			<label class="col-span-2 flex min-w-0 items-center gap-3 px-2 md:col-span-1">
 				<span class="text-surface-300"><Icon name="search" size={22}/></span>
 				<span class="sr-only">Search query</span>
 				<textarea bind:this={queryInput} id="query-input" class="field-sizing-content min-h-11 max-h-32 w-full resize-none bg-transparent py-2.5 outline-none placeholder:text-surface-300"
@@ -164,18 +175,23 @@
 							if (!pendingAction) e.currentTarget.form?.requestSubmit();
 						}
 					}}>{form?.operation === 'recall' ? form.query : ''}</textarea>
-				<kbd aria-hidden="true" class="badge preset-tonal hidden shrink-0 whitespace-nowrap select-none lg:inline-flex">{shortcutLabel}</kbd>
+				<kbd aria-hidden="true" class="badge preset-tonal hidden shrink-0 whitespace-nowrap select-none xl:inline-flex">{shortcutLabel}</kbd>
 			</label>
-			<select bind:value={searchCategory} id="query-category" class="select min-h-11 min-w-0 text-sm" aria-label="Search category" name="category">
+			<select bind:value={searchCategory} id="query-category" class="select col-span-2 min-h-11 min-w-0 text-sm md:col-span-1" aria-label="Search category" name="category">
 				<option value="">All categories</option>
 				{#each data.categories as cat}<option value={cat}>{categories[cat].title}</option>{/each}
 			</select>
-			<label class="flex min-h-11 cursor-pointer items-center gap-2 px-2 text-sm text-surface-200 select-none">
+			<label class="flex min-h-11 cursor-pointer items-center gap-2 px-2 text-sm whitespace-nowrap text-surface-200 select-none">
 				<input id="query-explain" type="checkbox" class="checkbox" name="explain" value="true"
 					checked={form?.operation === 'recall' ? Boolean(form.explain) : false}/>
-				<span>Explain<span class="sr-only sm:not-sr-only">&#32;ranking</span></span>
+				<span>Explain<span class="sr-only sm:not-sr-only">&nbsp;ranking</span></span>
 			</label>
-			<button class="btn preset-filled-primary-400-600 col-span-2 min-h-11 font-medium sm:col-span-1" type="submit" disabled={actionBusy('recall')}>
+			<label class="flex min-h-11 cursor-pointer items-center gap-2 px-2 text-sm whitespace-nowrap text-surface-200 select-none">
+				<input id="query-include-inactive" type="checkbox" class="checkbox" name="include_inactive" value="true"
+					checked={form?.operation === 'recall' ? Boolean(form.includeInactive) : false}/>
+				<span>Include inactive</span>
+			</label>
+			<button class="btn preset-filled-primary-400-600 col-span-2 min-h-11 font-medium md:col-span-1" type="submit" disabled={actionBusy('recall')}>
 				{actionBusy('recall') ? 'Searching…' : 'Search'} <Icon name="arrow" size={17}/>
 			</button>
 		</form>
@@ -291,16 +307,22 @@
 	{#if form?.recallResults || actionBusy('recall')}
 		<section class="mt-10" aria-labelledby="recall-results-heading" aria-live="polite" in:fly={{y:8,duration}}>
 			<div class="flex flex-wrap items-center justify-between gap-3">
-				<h2 id="recall-results-heading" class="text-xl font-semibold">Results {form?.recallResults?.length ?? ''}</h2>
+				<h2 id="recall-results-heading" class="shrink-0 text-xl font-semibold">Results {form?.recallResults?.length ?? ''}</h2>
 				{#if recallDiagnostics}
-					<div class="flex flex-wrap items-center gap-2" data-testid="recall-diagnostics">
-						<span class="text-sm text-surface-400">{recallDiagnostics.summary}</span>
+					{@const summaryText = [recallDiagnostics.summary, recallDiagnostics.scope].filter(Boolean).join(' · ')}
+					<div class="flex min-w-0 flex-1 flex-wrap items-center gap-2" data-testid="recall-diagnostics">
+						{#if summaryText}
+							<span class="text-xs text-surface-400 sm:text-sm">{summaryText}</span>
+						{/if}
 						{#each recallDiagnostics.warnings as warning}
 							<span class="badge preset-tonal-warning">{warning}</span>
 						{/each}
+						{#each recallDiagnostics.drops ?? [] as drop}
+							<span class="badge {drop.tone === 'warning' ? 'preset-tonal-warning' : 'preset-tonal'}">{drop.label}</span>
+						{/each}
 					</div>
 				{/if}
-				<a href="/" class="btn preset-tonal min-h-11 text-sm">Dismiss</a>
+				<a href="/" class="btn preset-tonal min-h-11 shrink-0 text-sm">Dismiss</a>
 			</div>
 			{#if actionBusy('recall')}
 				{#each loadingRows as _}<div class="placeholder mt-4 h-14 motion-safe:animate-pulse"></div>{/each}
@@ -308,7 +330,16 @@
 				<div class="divide-y divide-surface-800">
 					{#each form?.recallResults ?? [] as memory (memory.category+':'+memory.id)}
 						{@render entry(memory,true)}
-					{:else}<p class="py-8 text-surface-300">No matches found.</p>{/each}
+					{:else}
+						<div class="py-8 space-y-1.5">
+							<p class="text-surface-300">No matches found.</p>
+							{#if inactiveDropHintCount > 0}
+								<p class="text-sm text-warning-300" data-testid="inactive-drop-hint">
+									Enable <span class="font-medium">Include inactive</span> above to search {inactiveDropHintCount} filtered inactive {inactiveDropHintCount === 1 ? 'memory' : 'memories'}.
+								</p>
+							{/if}
+						</div>
+					{/each}
 				</div>
 			{/if}
 		</section>

@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
 	formatRecallDiagnostics,
 	formatScoreBreakdown,
+	getInactiveDropHintCount,
 	resolveRowScore
 } from './recall-explain.ts';
 
@@ -176,4 +177,158 @@ test('display the final recency-adjusted score when the raw logit is negative', 
 	});
 	assert.equal(score.label, 'rerank 0.080');
 	assert.equal(score.barWidth, 8);
+});
+
+test('formatRecallDiagnostics formats scope and non-zero drop badges while omitting zero-count buckets', () => {
+	const diag = formatRecallDiagnostics({
+		reranker_applied: true,
+		lexical_timed_out: false,
+		budget_timed_out: false,
+		cache_hit: false,
+		latency_ms: 118,
+		scope: {
+			profile: 'default',
+			categories: ['agent', 'emails', 'obsidian', 'documents', 'code'],
+			project: null,
+			include_inactive: false,
+			compact: false,
+			limit: 12,
+			candidate_limit: 48
+		},
+		dropped: {
+			category_excluded: 1,
+			inactive: 3,
+			project_mismatch: 0,
+			duplicate_summary: 0,
+			limit_trimmed: 2
+		}
+	});
+	assert.deepEqual(diag, {
+		summary: 'Reranked · Cache miss · 118 ms',
+		warnings: [],
+		scope: 'All categories · Active only',
+		drops: [
+			{ key: 'inactive', count: 3, label: '3 inactive dropped', tone: 'warning' },
+			{ key: 'limit_trimmed', count: 2, label: '2 limit trimmed', tone: 'neutral' },
+			{ key: 'category_excluded', count: 1, label: '1 category excluded', tone: 'neutral' }
+		]
+	});
+});
+
+test('formatRecallDiagnostics formats single/multiple categories, including inactive, project, and all drop types', () => {
+	const singleCategory = formatRecallDiagnostics({
+		reranker_applied: false,
+		cache_hit: true,
+		latency_ms: 42,
+		scope: {
+			categories: ['agent'],
+			include_inactive: false
+		},
+		dropped: {
+			category_excluded: 0,
+			inactive: 0,
+			project_mismatch: 4,
+			duplicate_summary: 1,
+			limit_trimmed: 0
+		}
+	});
+	assert.deepEqual(singleCategory, {
+		summary: 'Hybrid only · Cache hit · 42 ms',
+		warnings: [],
+		scope: 'Agent · Active only',
+		drops: [
+			{ key: 'project_mismatch', count: 4, label: '4 project mismatch', tone: 'neutral' },
+			{ key: 'duplicate_summary', count: 1, label: '1 duplicate summary', tone: 'neutral' }
+		]
+	});
+
+	const multiCategory = formatRecallDiagnostics({
+		reranker_applied: true,
+		cache_hit: false,
+		latency_ms: 88,
+		scope: {
+			categories: ['agent', 'code'],
+			include_inactive: true,
+			project: 'memory-hub'
+		},
+		dropped: {
+			category_excluded: 0,
+			inactive: 0,
+			project_mismatch: 0,
+			duplicate_summary: 2,
+			limit_trimmed: 0
+		}
+	});
+	assert.deepEqual(multiCategory, {
+		summary: 'Reranked · Cache miss · 88 ms',
+		warnings: [],
+		scope: 'Agent, Code · Including inactive · Project memory-hub',
+		drops: [
+			{ key: 'duplicate_summary', count: 2, label: '2 duplicate summaries', tone: 'neutral' }
+		]
+	});
+});
+
+test('formatRecallDiagnostics omits drops when all buckets are zero and handles scope-only payloads', () => {
+	const zeroDrops = formatRecallDiagnostics({
+		reranker_applied: true,
+		cache_hit: true,
+		latency_ms: 15,
+		scope: {
+			categories: ['code'],
+			include_inactive: true
+		},
+		dropped: {
+			category_excluded: 0,
+			inactive: 0,
+			project_mismatch: 0,
+			duplicate_summary: 0,
+			limit_trimmed: 0
+		}
+	});
+	assert.deepEqual(zeroDrops, {
+		summary: 'Reranked · Cache hit · 15 ms',
+		warnings: [],
+		scope: 'Code · Including inactive'
+	});
+
+	const scopeOnly = formatRecallDiagnostics({
+		scope: {
+			categories: ['agent', 'emails', 'obsidian', 'documents', 'code'],
+			include_inactive: false
+		},
+		dropped: {
+			inactive: 2
+		}
+	});
+	assert.deepEqual(scopeOnly, {
+		summary: '',
+		warnings: [],
+		scope: 'All categories · Active only',
+		drops: [{ key: 'inactive', count: 2, label: '2 inactive dropped', tone: 'warning' }]
+	});
+
+	assert.equal(formatRecallDiagnostics({}), null);
+});
+
+test('getInactiveDropHintCount returns inactive drop count only when include_inactive is false', () => {
+	const activeOnly = {
+		scope: { include_inactive: false },
+		dropped: { inactive: 3 }
+	};
+	assert.equal(getInactiveDropHintCount(activeOnly, false), 3);
+	// Scope explicitly says include_inactive: false even if caller flag differs
+	assert.equal(getInactiveDropHintCount(activeOnly, true), 3);
+
+	const includingInactive = {
+		scope: { include_inactive: true },
+		dropped: { inactive: 3 }
+	};
+	assert.equal(getInactiveDropHintCount(includingInactive, false), 0);
+
+	// Fallback to caller flag when scope.include_inactive is absent
+	assert.equal(getInactiveDropHintCount({ dropped: { inactive: 2 } }, false), 2);
+	assert.equal(getInactiveDropHintCount({ dropped: { inactive: 2 } }, true), 0);
+	assert.equal(getInactiveDropHintCount({ scope: { include_inactive: false }, dropped: { inactive: 0 } }, false), 0);
+	assert.equal(getInactiveDropHintCount(null, false), 0);
 });
