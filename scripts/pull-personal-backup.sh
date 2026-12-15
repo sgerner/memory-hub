@@ -4,17 +4,33 @@ set -euo pipefail
 umask 077
 host=${1:?Provide an SSH host}
 dest=${2:-"$HOME/.local/share/personal-hub/offsite"}
+raw_remote_dir=${3:-${PERSONAL_BACKUP_REMOTE_DIR:-.local/share/personal-hub/snapshots}}
+remote_dir=${raw_remote_dir#\~/}
+while [[ $remote_dir == */ ]]; do
+    remote_dir=${remote_dir%/}
+done
+if [[ -z $remote_dir || $remote_dir == -* || $remote_dir == *$'\n'* || $remote_dir == *$'\r'* || $remote_dir =~ (^|/)\.\.(/|$) || ! $remote_dir =~ ^/?[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$ ]]; then
+    echo "Invalid remote snapshot directory: $raw_remote_dir" >&2
+    exit 1
+fi
 verify="$(dirname "$0")/backup-personal-state.py"
 mkdir -p "$dest"
 exec 9>"$dest/.lock"
 flock -n 9 || exit 0
-latest=$(ssh -o BatchMode=yes "$host" 'cd ~/.local/share/personal-hub/snapshots && find . -mindepth 2 -maxdepth 2 -name manifest.json -printf "%h\n" | sort | tail -1')
-[[ $latest =~ ^\./[0-9]{8}-[0-9]{6}$ ]] || exit 1
+remote_cmd="cd -- '$remote_dir'"' && find . -mindepth 2 -maxdepth 2 -name manifest.json -printf '\''%h\n'\'' | sed -n '\''/^\.\/[0-9]\{8\}-[0-9]\{6\}$/p'\'' | sort | tail -1'
+if ! latest=$(ssh -o BatchMode=yes "$host" "$remote_cmd"); then
+    echo "Failed to list snapshots on $host in $remote_dir" >&2
+    exit 1
+fi
+if [[ ! $latest =~ ^\./[0-9]{8}-[0-9]{6}$ ]]; then
+    echo "No valid snapshot found on $host in $remote_dir" >&2
+    exit 1
+fi
 name=${latest#./}
 stage=$(mktemp -d "$dest/.transfer.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 if [[ ! -d $dest/$name ]]; then
-    scp -q -r -o BatchMode=yes "$host:.local/share/personal-hub/snapshots/$name" "$stage/source"
+    scp -q -r -o BatchMode=yes "$host:$remote_dir/$name" "$stage/source"
     python3 "$verify" restore "$stage/source" "$dest/$name"
 fi
 python3 "$verify" restore "$dest/$name" "$stage/restore"
