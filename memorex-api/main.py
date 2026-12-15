@@ -49,7 +49,29 @@ SEARCH_RESULT_CACHE_TTL_SECONDS = int(os.getenv("SEARCH_RESULT_CACHE_TTL_SECONDS
 SEARCH_RESULT_CACHE_MAX_ITEMS = int(os.getenv("SEARCH_RESULT_CACHE_MAX_ITEMS", "256"))
 EPHEMERAL_RECALL_DAYS = max(0, int(os.getenv("EPHEMERAL_RECALL_DAYS", "7")))
 SEARCH_DOCUMENT_MAX_CHARS = int(os.getenv("SEARCH_DOCUMENT_MAX_CHARS", "12000"))
+def _parse_positive_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
+
+
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
+REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS = _parse_positive_float_env(
+    "REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS", 0.25
+)
+REDIS_SOCKET_TIMEOUT_SECONDS = _parse_positive_float_env(
+    "REDIS_SOCKET_TIMEOUT_SECONDS", 0.25
+)
+REDIS_FAILURE_COOLDOWN_SECONDS = _parse_positive_float_env(
+    "REDIS_FAILURE_COOLDOWN_SECONDS", 10.0
+)
 RERANKER_ENABLED = os.getenv("RERANKER_ENABLED", "true").lower() in {"1", "true", "yes"}
 LEXICAL_INDEX_CATEGORIES = {
     item.strip()
@@ -122,7 +144,28 @@ schema_cache: dict[str, tuple[set[str], bool]] = {}
 SEARCH_GEN_KEY_PREFIX = "memorex:search:gen:"
 search_generation = 0
 local_search_generations: dict[str, str] = {}
-redis_client = redis.Redis.from_url(REDIS_URL, decode_responses=True) if redis and REDIS_URL else None
+redis_cooldown_until = 0.0
+
+
+def _create_redis_client(
+    url: str = REDIS_URL,
+    *,
+    connect_timeout: float = REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS,
+    socket_timeout: float = REDIS_SOCKET_TIMEOUT_SECONDS,
+):
+    cleaned_url = (url or "").strip()
+    if not redis or not cleaned_url:
+        return None
+    return redis.Redis.from_url(
+        cleaned_url,
+        decode_responses=True,
+        socket_connect_timeout=connect_timeout,
+        socket_timeout=socket_timeout,
+        retry_on_timeout=False,
+    )
+
+
+redis_client = _create_redis_client()
 
 
 def utc_now() -> str:
@@ -982,9 +1025,28 @@ def _local_search_generation_tokens(categories: list[str]) -> Dict[str, Any]:
     return {"mode": "local", "generation": gen, "tokens": tokens}
 
 
+def _redis_in_cooldown(now: Optional[float] = None) -> bool:
+    current = time.monotonic() if now is None else now
+    with search_cache_lock:
+        return current < redis_cooldown_until
+
+
+def _mark_redis_failure(now: Optional[float] = None) -> None:
+    global redis_cooldown_until
+    current = time.monotonic() if now is None else now
+    with search_cache_lock:
+        redis_cooldown_until = max(redis_cooldown_until, current + REDIS_FAILURE_COOLDOWN_SECONDS)
+
+
+def _reset_redis_cooldown() -> None:
+    global redis_cooldown_until
+    with search_cache_lock:
+        redis_cooldown_until = 0.0
+
+
 def _get_search_generation_tokens(categories: list[str]) -> tuple[Dict[str, Any], bool]:
     unique_categories = list(dict.fromkeys(categories))
-    if not redis_client:
+    if not redis_client or _redis_in_cooldown():
         return _local_search_generation_tokens(unique_categories), False
     if not unique_categories:
         return {"mode": "redis", "tokens": {}}, True
@@ -1014,6 +1076,7 @@ def _get_search_generation_tokens(categories: list[str]) -> tuple[Dict[str, Any]
             tokens[cat] = str(val)
         return {"mode": "redis", "tokens": tokens}, True
     except Exception as exc:
+        _mark_redis_failure()
         logger.warning("Redis generation token lookup failed: %s", exc)
         return _local_search_generation_tokens(unique_categories), False
 
@@ -1030,12 +1093,14 @@ def invalidate_search_cache(categories: Optional[Union[str, Iterable[str]]] = No
                 local_search_generations[category] = _new_search_generation_token()
         search_cache.clear()
 
-    if redis_client:
+    if redis_client and not _redis_in_cooldown():
         for category in target_categories:
             try:
                 redis_client.set(_search_generation_key(category), _new_search_generation_token())
             except Exception as exc:
+                _mark_redis_failure()
                 logger.warning("Redis cache invalidation failed for category=%s: %s", category, exc)
+                break
 
 
 def search_cache_key(
@@ -1066,11 +1131,12 @@ def get_cached_search(key: str, *, use_redis: bool = True) -> Optional[Dict[str,
         cached = search_cache.get(key)
         if cached and now - cached[0] <= SEARCH_RESULT_CACHE_TTL_SECONDS:
             return cached[1]
-    if use_redis and redis_client:
+    if use_redis and redis_client and not _redis_in_cooldown():
         try:
             value = redis_client.get(key)
             return json.loads(value) if value else None
         except Exception as exc:
+            _mark_redis_failure()
             logger.warning("Redis cache read failed: %s", exc)
     return None
 
@@ -1081,10 +1147,11 @@ def put_cached_search(key: str, value: Dict[str, Any], *, use_redis: bool = True
             oldest = min(search_cache, key=lambda item: search_cache[item][0])
             search_cache.pop(oldest, None)
         search_cache[key] = (time.time(), value)
-    if use_redis and redis_client:
+    if use_redis and redis_client and not _redis_in_cooldown():
         try:
             redis_client.setex(key, SEARCH_RESULT_CACHE_TTL_SECONDS, json.dumps(value))
         except Exception as exc:
+            _mark_redis_failure()
             logger.warning("Redis cache write failed: %s", exc)
 
 def safe_metadata_key(key: str) -> Optional[str]:

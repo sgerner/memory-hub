@@ -5,6 +5,7 @@ import os
 import math
 import random
 import secrets
+import threading
 import time
 import uuid
 import weakref
@@ -84,9 +85,53 @@ REQUEST_TIMEOUT_SECONDS = int(os.getenv("REQUEST_TIMEOUT_SECONDS", "120"))
 GEMINI_RETRY_SLEEP_SECONDS = 0.0
 DB_RETRY_INITIAL_DELAY_SECONDS = float(os.getenv("DB_RETRY_INITIAL_DELAY_SECONDS", "2"))
 DB_RETRY_MAX_DELAY_SECONDS = float(os.getenv("DB_RETRY_MAX_DELAY_SECONDS", "30"))
+def _parse_positive_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
+
+
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
+REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS = _parse_positive_float_env(
+    "REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS", 0.25
+)
+REDIS_SOCKET_TIMEOUT_SECONDS = _parse_positive_float_env(
+    "REDIS_SOCKET_TIMEOUT_SECONDS", 0.25
+)
+REDIS_FAILURE_COOLDOWN_SECONDS = _parse_positive_float_env(
+    "REDIS_FAILURE_COOLDOWN_SECONDS", 10.0
+)
 SEARCH_GEN_KEY_PREFIX = "memorex:search:gen:"
-redis_client = redis.Redis.from_url(REDIS_URL, decode_responses=True) if redis and REDIS_URL else None
+_redis_cooldown_lock = threading.Lock()
+redis_cooldown_until = 0.0
+
+
+def _create_redis_client(
+    url: str = REDIS_URL,
+    *,
+    connect_timeout: float = REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS,
+    socket_timeout: float = REDIS_SOCKET_TIMEOUT_SECONDS,
+):
+    cleaned_url = (url or "").strip()
+    if not redis or not cleaned_url:
+        return None
+    return redis.Redis.from_url(
+        cleaned_url,
+        decode_responses=True,
+        socket_connect_timeout=connect_timeout,
+        socket_timeout=socket_timeout,
+        retry_on_timeout=False,
+    )
+
+
+redis_client = _create_redis_client()
 INTERNAL_CONTROL_COLUMNS = {
     "embedding_source_text": "TEXT",
     "embedding_status": "TEXT",
@@ -459,16 +504,36 @@ def _category_from_table_name(table_name: str) -> str:
     return table_name
 
 
+def _redis_in_cooldown(now: Optional[float] = None) -> bool:
+    current = time.monotonic() if now is None else now
+    with _redis_cooldown_lock:
+        return current < redis_cooldown_until
+
+
+def _mark_redis_failure(now: Optional[float] = None) -> None:
+    global redis_cooldown_until
+    current = time.monotonic() if now is None else now
+    with _redis_cooldown_lock:
+        redis_cooldown_until = max(redis_cooldown_until, current + REDIS_FAILURE_COOLDOWN_SECONDS)
+
+
+def _reset_redis_cooldown() -> None:
+    global redis_cooldown_until
+    with _redis_cooldown_lock:
+        redis_cooldown_until = 0.0
+
+
 def invalidate_search_cache_category(category: str) -> None:
-    if not redis_client or not category:
+    if not redis_client or not category or _redis_in_cooldown():
         return
     try:
         redis_client.set(f"{SEARCH_GEN_KEY_PREFIX}{category}", _new_search_generation_token())
     except Exception as exc:
+        _mark_redis_failure()
         logger.warning("Redis search cache invalidation failed for category=%s: %s", category, exc)
 
 
-def _update_row_embedding(conn, table_name, emb_str, now_str, row_id, started, attempts):
+def _write_row_embedding(conn, table_name, emb_str, now_str, row_id, started, attempts):
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -491,6 +556,11 @@ def _update_row_embedding(conn, table_name, emb_str, now_str, row_id, started, a
     except Exception:
         safe_rollback(conn)
         raise
+    return updated
+
+
+def _update_row_embedding(conn, table_name, emb_str, now_str, row_id, started, attempts):
+    updated = _write_row_embedding(conn, table_name, emb_str, now_str, row_id, started, attempts)
     if updated:
         invalidate_search_cache_category(_category_from_table_name(table_name))
     return updated
@@ -708,9 +778,14 @@ async def process_row(session, table_name, row, conn, db_lock):
     try:
         if emb:
             emb_str = f"[{','.join(map(str, emb))}]"
-            return await _run_db_update_with_reconnect(
-                conn, db_lock, _update_row_embedding, table_name, emb_str, now_str, *lease
+            updated = await _run_db_update_with_reconnect(
+                conn, db_lock, _write_row_embedding, table_name, emb_str, now_str, *lease
             )
+            if updated:
+                await asyncio.to_thread(
+                    invalidate_search_cache_category, _category_from_table_name(table_name)
+                )
+            return updated
 
         attempts = int(row.get("embedding_attempts") or 0)
         if is_empty_text:
