@@ -805,8 +805,13 @@ def scan_directory(settings):
                         dir_path = os.path.join(root, dirname)
                         try:
                             dir_stat = os.lstat(dir_path)
-                        except OSError:
-                            logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)
+                        except OSError as exc:
+                            logger.warning(
+                                "Error inspecting document directory %s (%s). Protecting tracked files under this path.",
+                                dir_path,
+                                exc,
+                            )
+                            protected_roots[dir_path] = "walk_error"
                             continue
                         if not stat.S_ISDIR(dir_stat.st_mode):
                             logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)

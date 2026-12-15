@@ -326,6 +326,7 @@ class WatchDocsContainmentTests(unittest.TestCase):
         normal_file = self._write_file(os.path.join(self.ingest_dir, "keep.txt"), "Keep me")
         os.symlink(os.path.join(self.outside_dir, "does_not_exist.txt"), os.path.join(self.ingest_dir, "broken.txt"))
         os.symlink(os.path.join(self.outside_dir, "missing_dir"), os.path.join(self.ingest_dir, "broken_dir"))
+        os.symlink(self.outside_dir, os.path.join(self.ingest_dir, "linked_dir"))
 
         fifo_path = os.path.join(self.ingest_dir, "pipe.txt")
         os.mkfifo(fifo_path)
@@ -355,6 +356,7 @@ class WatchDocsContainmentTests(unittest.TestCase):
         posted_paths = {payload["metadata"]["file_path"] for url, payload in self.posted if url.endswith("/remember")}
         self.assertEqual(posted_paths, {normal_file})
         self.assertTrue(any("Skipping symlinked or out-of-root directory" in msg for msg in logs.output))
+        self.assertTrue(any("Error inspecting document directory" in msg for msg in logs.output))
         self.assertTrue(any("Skipping symlinked or out-of-root file" in msg for msg in logs.output))
 
     def test_idle_scan_uses_single_lstat_per_unchanged_file_across_depths(self):

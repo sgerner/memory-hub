@@ -232,6 +232,7 @@ class WatchObsidianContainmentTests(unittest.TestCase):
         normal_file = self._write_file(os.path.join(self.obsidian_dir, "keep.md"), "# Keep me")
         os.symlink(os.path.join(self.outside_dir, "does_not_exist.md"), os.path.join(self.obsidian_dir, "broken.md"))
         os.symlink(os.path.join(self.outside_dir, "missing_dir"), os.path.join(self.obsidian_dir, "broken_dir"))
+        os.symlink(self.outside_dir, os.path.join(self.obsidian_dir, "linked_dir"))
 
         fifo_path = os.path.join(self.obsidian_dir, "pipe.md")
         os.mkfifo(fifo_path)
@@ -261,6 +262,7 @@ class WatchObsidianContainmentTests(unittest.TestCase):
         posted_paths = {payload["metadata"]["file_path"] for url, payload in self.posted if url.endswith("/remember")}
         self.assertEqual(posted_paths, {normal_file})
         self.assertTrue(any("Skipping symlinked or out-of-root directory" in msg for msg in logs.output))
+        self.assertTrue(any("Error inspecting Obsidian vault directory" in msg for msg in logs.output))
         self.assertTrue(any("Skipping symlinked or out-of-root file" in msg for msg in logs.output))
 
     def test_idle_scan_uses_single_lstat_per_unchanged_note_across_depths(self):

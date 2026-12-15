@@ -288,6 +288,68 @@ class WatchDocsTests(unittest.TestCase):
                 [{"path": str(docs_dir), "reason": "walk_error"}],
             )
 
+    def test_child_dir_lstat_oserror_protects_tracked_descendants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ingest_dir = Path(tmp) / "ingest"
+            docs_dir = ingest_dir / "docs"
+            unavailable_dir = docs_dir / "unavailable"
+            healthy_dir = docs_dir / "healthy"
+            (unavailable_dir / "nested").mkdir(parents=True)
+            healthy_dir.mkdir(parents=True)
+
+            kept_file = healthy_dir / "kept.txt"
+            kept_file.write_text("still here", encoding="utf-8")
+            removed_file = str(healthy_dir / "removed.txt")
+            tracked_direct = str(unavailable_dir / "doc1.txt")
+            tracked_nested = str(unavailable_dir / "nested" / "doc2.txt")
+
+            state_path = Path(tmp) / "state.json"
+            status_path = Path(tmp) / "status" / "docs-worker.json"
+            state_path.write_text(
+                json.dumps(
+                    {
+                        str(kept_file): {"mtime": os.lstat(kept_file).st_mtime, "id": "mem-kept"},
+                        removed_file: {"mtime": 100.0, "id": "mem-removed"},
+                        tracked_direct: {"mtime": 100.0, "id": "mem-direct"},
+                        tracked_nested: {"mtime": 100.0, "id": "mem-nested"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            orig_lstat = os.lstat
+
+            def lstat_with_dir_error(path, *args, **kwargs):
+                if os.path.normpath(str(path)) == os.path.normpath(str(unavailable_dir)):
+                    raise PermissionError(13, "Permission denied", str(unavailable_dir))
+                return orig_lstat(path, *args, **kwargs)
+
+            mock_post = MagicMock(return_value=_FakeResponse())
+            with patch.object(worker, "DOCS_DIR", str(ingest_dir)), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "STATUS_PATH", str(status_path)), \
+                 patch.object(worker.os, "lstat", side_effect=lstat_with_dir_error), \
+                 patch.object(worker.session, "post", mock_post):
+                worker.scan_directory(self._make_settings(["docs"]))
+
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIn(str(kept_file), saved_state)
+            self.assertIn(tracked_direct, saved_state)
+            self.assertIn(tracked_nested, saved_state)
+            self.assertNotIn(removed_file, saved_state)
+
+            self.assertEqual(mock_post.call_count, 1)
+            self.assertTrue(mock_post.call_args.args[0].endswith("/delete"))
+            self.assertEqual(mock_post.call_args.kwargs["json"]["id"], "mem-removed")
+
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["items_deleted"], 1)
+            self.assertEqual(status["details"]["protected_files"], 2)
+            self.assertEqual(
+                status["details"]["skipped_roots"],
+                [{"path": str(unavailable_dir), "reason": "walk_error"}],
+            )
+
     def test_healthy_single_file_deletion_removes_memory_and_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             ingest_dir = Path(tmp) / "ingest"
