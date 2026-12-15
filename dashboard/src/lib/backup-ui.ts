@@ -45,6 +45,27 @@ export function flattenBackupManifest(
 
 export function getBackupErrorSuggestion(error?: string): string {
 	const err = (error ?? '').toLowerCase();
+	const rollbackFailed =
+		err.includes('rollback failed') ||
+		err.includes('partial publish') ||
+		err.includes('mismatched');
+	const confirmedRetained =
+		!rollbackFailed &&
+		(err.includes('previous backup was retained') ||
+			err.includes('previous snapshot was retained') ||
+			err.includes('rollback succeeded'));
+	const isMailError =
+		err.includes('mail-actions') ||
+		err.includes('mail journal') ||
+		err.includes('mail_journal') ||
+		err.includes('actions.sqlite');
+
+	if (rollbackFailed) {
+		if (isMailError) {
+			return 'Partial publish detected during mail journal backup: rollback failed and files in backups/ may be mismatched. Inspect backups/ (including any .previous.* copies), mail-actions, and backup-stager logs before restoring.';
+		}
+		return 'Partial publish detected: rollback failed and files in backups/ may be mismatched. Inspect backups/ (including any .previous.* copies) and backup-stager logs before restoring.';
+	}
 
 	if (
 		err.includes('did not become ready') ||
@@ -63,17 +84,26 @@ export function getBackupErrorSuggestion(error?: string): string {
 		return 'The staged dump failed pg_restore verification; inspect backup-stager logs and available disk space. The previous valid backup was retained.';
 	}
 
-	if (
-		err.includes('mail-actions') ||
-		err.includes('mail journal') ||
-		err.includes('mail_journal') ||
-		err.includes('actions.sqlite')
-	) {
-		return 'Verify the mail-actions container is running and MEMORY_MAIL_ADMIN_TOKEN matches across compose.mail.yml, then inspect backup-stager logs; the previous valid snapshot was retained.';
+	if (isMailError) {
+		if (confirmedRetained) {
+			return 'Verify the mail-actions container is running and MEMORY_MAIL_ADMIN_TOKEN matches across compose.mail.yml, then inspect backup-stager logs; the previous valid snapshot was retained.';
+		}
+		return 'Verify the mail-actions container is running and MEMORY_MAIL_ADMIN_TOKEN matches across compose.mail.yml, then inspect backups/ and backup-stager logs before restoring to verify snapshot consistency.';
 	}
 
 	if (err.includes('archive') || err.includes('tar') || err.includes('settings source')) {
+		if (confirmedRetained) {
+			return 'Verify the settings directory mount exists and is readable by backup-stager, and check container logs for tar errors; the previous valid backup was retained.';
+		}
 		return 'Verify the settings directory mount exists and is readable by backup-stager, and check container logs for tar errors.';
+	}
+
+	if (confirmedRetained) {
+		return 'Ensure the backup destination directory is writable and the filesystem has sufficient space, then inspect backup-stager logs; the previous valid backup was retained.';
+	}
+
+	if (err.includes('publish')) {
+		return 'Ensure the backup destination directory is writable and the filesystem has sufficient space, then inspect backups/ and backup-stager logs before restoring to verify snapshot consistency.';
 	}
 
 	return 'Ensure the backup destination directory is writable and the filesystem has sufficient space, then inspect backup-stager logs.';

@@ -141,8 +141,9 @@ done
 
 [ -n "$out_dir" ] || exit 1
 mkdir -p "$out_dir"
-printf 'PGDMP-stub-toc\n' > "$out_dir/toc.dat"
-printf 'PGDMP-stub-table\n' > "$out_dir/1234.dat.gz"
+gen="${PG_DUMP_GENERATION:-v1}"
+printf 'PGDMP-stub-toc-%s\n' "$gen" > "$out_dir/toc.dat"
+printf 'PGDMP-stub-table-%s\n' "$gen" > "$out_dir/1234.dat.gz"
 # Deliberately set permissive modes to verify explicit chmod hardening in backup.sh
 chmod 755 "$out_dir"
 chmod 644 "$out_dir/toc.dat" "$out_dir/1234.dat.gz"
@@ -378,6 +379,17 @@ conn.close()
 with open(db_path, "rb") as fh:
     sqlite_bytes = fh.read()
 
+v2_db_path = db_path + ".v2"
+conn2 = sqlite3.connect(v2_db_path)
+conn2.execute("CREATE TABLE actions (action_id TEXT PRIMARY KEY, status TEXT)")
+conn2.execute("INSERT INTO actions (action_id, status) VALUES ('act-1', 'completed')")
+conn2.execute("INSERT INTO actions (action_id, status) VALUES ('act-2', 'completed')")
+conn2.commit()
+conn2.close()
+
+with open(v2_db_path, "rb") as fh:
+    sqlite_v2_bytes = fh.read()
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -409,11 +421,12 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        payload = sqlite_v2_bytes if mode == "v2" else sqlite_bytes
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(len(sqlite_bytes)))
+        self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(sqlite_bytes)
+        self.wfile.write(payload)
 
 
 server = HTTPServer(("127.0.0.1", 0), Handler)
@@ -535,8 +548,213 @@ if ! cmp -s "$STUB_DB_FILE" "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite";
   exit 1
 fi
 
+# Verify no .previous.* sibling paths remain after successful cycles
+assert_no_previous_siblings() {
+  check_root="$1"
+  leftover=$(find "$check_root" -name '*.previous.*' 2>/dev/null || true)
+  if [ -n "$leftover" ]; then
+    printf 'FAIL: unexpected .previous.* sibling paths under %s:\n%s\n' "$check_root" "$leftover" >&2
+    exit 1
+  fi
+}
+
+assert_no_previous_siblings "$RUN_DIR/backups"
+assert_no_previous_siblings "$MAIL_RUN_DIR/backups"
+
+# Publish-phase rollback fault-injection tests
+ROLLBACK_DIR="$RUN_DIR/rollback"
+FAULT_BIN="$ROLLBACK_DIR/fault-bin"
+V1_REF="$ROLLBACK_DIR/v1-ref"
+mkdir -p "$ROLLBACK_DIR/backups" "$ROLLBACK_DIR/status" "$ROLLBACK_DIR/settings" "$FAULT_BIN" "$V1_REF"
+cp "$RUN_DIR/settings/secrets.json" "$ROLLBACK_DIR/settings/secrets.json"
+printf '{"sources":["docs-v1"]}\n' > "$ROLLBACK_DIR/settings/documents.json"
+
+REAL_MV=$(command -v mv)
+cat > "$FAULT_BIN/mv" <<EOF
+#!/bin/sh
+set -eu
+src=""
+dst=""
+for arg in "\$@"; do
+  src="\$dst"
+  dst="\$arg"
+done
+if [ -n "\${FAIL_MV_TARGET:-}" ] && [ "\$dst" = "\$FAIL_MV_TARGET" ]; then
+  case "\$src" in
+    *.previous.*)
+      ;;
+    *)
+      printf 'simulated mv failure publishing %s\n' "\$dst" >&2
+      exit 1
+      ;;
+  esac
+fi
+if [ -n "\${FAIL_MV_ROLLBACK_TARGET:-}" ] && [ "\$dst" = "\$FAIL_MV_ROLLBACK_TARGET" ]; then
+  case "\$src" in
+    *.previous.*)
+      printf 'simulated mv failure rolling back %s\n' "\$dst" >&2
+      exit 1
+      ;;
+  esac
+fi
+exec "$REAL_MV" "\$@"
+EOF
+chmod +x "$FAULT_BIN/mv"
+
+# Seed V1 backup cycle
+printf 'ok\n' > "$STUB_MODE_FILE"
+PATH="$RUN_DIR/bin:$PATH" \
+  PG_DUMP_GENERATION="v1" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$ROLLBACK_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$ROLLBACK_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+  STATUS_PATH="$ROLLBACK_DIR/status/backup.json" \
+  PGPASSWORD="inert-test-password" \
+  MAIL_ACTIONS_URL="http://127.0.0.1:$STUB_PORT" \
+  MEMORY_MAIL_ADMIN_TOKEN="$MAIL_ADMIN_TOKEN" \
+  /bin/sh "$BACKUP_SCRIPT"
+
+assert_no_previous_siblings "$ROLLBACK_DIR/backups"
+
+cp "$ROLLBACK_DIR/backups/agentmemory-db/toc.dat" "$V1_REF/toc.dat"
+cp "$ROLLBACK_DIR/backups/agentmemory-db/1234.dat.gz" "$V1_REF/1234.dat.gz"
+cp "$ROLLBACK_DIR/backups/memory-hub-settings.tar.gz" "$V1_REF/memory-hub-settings.tar.gz"
+cp "$ROLLBACK_DIR/backups/mail-journal/actions.sqlite" "$V1_REF/actions.sqlite"
+cp "$ROLLBACK_DIR/backups/manifest.json" "$V1_REF/manifest.json"
+
+assert_v1_intact() {
+  label="$1"
+  for pair in \
+    "agentmemory-db/toc.dat:toc.dat" \
+    "agentmemory-db/1234.dat.gz:1234.dat.gz" \
+    "memory-hub-settings.tar.gz:memory-hub-settings.tar.gz" \
+    "mail-journal/actions.sqlite:actions.sqlite" \
+    "manifest.json:manifest.json"
+  do
+    rel="${pair%%:*}"
+    ref="${pair#*:}"
+    if ! cmp -s "$V1_REF/$ref" "$ROLLBACK_DIR/backups/$rel"; then
+      printf 'FAIL (%s): %s was not restored to V1\n' "$label" "$rel" >&2
+      exit 1
+    fi
+  done
+  assert_no_previous_siblings "$ROLLBACK_DIR/backups"
+}
+
+# Switch inputs to V2 so any leaked V2 artifact is detected
+printf '{"sources":["docs-v2"]}\n' > "$ROLLBACK_DIR/settings/documents.json"
+printf 'v2\n' > "$STUB_MODE_FILE"
+
+for target_spec in \
+  "publish_settings_archive:$ROLLBACK_DIR/backups/memory-hub-settings.tar.gz" \
+  "publish_mail_journal_snapshot:$ROLLBACK_DIR/backups/mail-journal/actions.sqlite" \
+  "publish_manifest:$ROLLBACK_DIR/backups/manifest.json"
+do
+  case_name="${target_spec%%:*}"
+  fail_target="${target_spec#*:}"
+  if PATH="$FAULT_BIN:$RUN_DIR/bin:$PATH" \
+    FAIL_MV_TARGET="$fail_target" \
+    PG_DUMP_GENERATION="v2" \
+    BACKUP_RUN_ONCE=1 \
+    BACKUP_ROOT="$ROLLBACK_DIR/backups" \
+    BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+    BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+    SETTINGS_SOURCE="$ROLLBACK_DIR/settings" \
+    EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+    STATUS_PATH="$ROLLBACK_DIR/status/backup.json" \
+    PGPASSWORD="inert-test-password" \
+    MAIL_ACTIONS_URL="http://127.0.0.1:$STUB_PORT" \
+    MEMORY_MAIL_ADMIN_TOKEN="$MAIL_ADMIN_TOKEN" \
+    /bin/sh "$BACKUP_SCRIPT" >/dev/null 2>&1; then
+    printf 'FAIL (%s): expected backup.sh to exit non-zero on injected mv failure\n' "$case_name" >&2
+    exit 1
+  fi
+
+  assert_v1_intact "$case_name"
+  python3 - "$ROLLBACK_DIR/status/backup.json" "$case_name" <<'PY'
+import json
+import sys
+
+status = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+case_name = sys.argv[2]
+assert status.get("status") == "error", (case_name, status)
+err = status.get("last_error") or ""
+assert "rollback succeeded" in err and "previous backup was retained" in err, (case_name, err)
+assert "partial publish" not in err and "rollback failed" not in err, (case_name, err)
+PY
+done
+
+# Failed rollback records explicit partial-publish error without claiming retention
+if PATH="$FAULT_BIN:$RUN_DIR/bin:$PATH" \
+  FAIL_MV_TARGET="$ROLLBACK_DIR/backups/manifest.json" \
+  FAIL_MV_ROLLBACK_TARGET="$ROLLBACK_DIR/backups/agentmemory-db" \
+  PG_DUMP_GENERATION="v2" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$ROLLBACK_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$ROLLBACK_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+  STATUS_PATH="$ROLLBACK_DIR/status/backup.json" \
+  PGPASSWORD="inert-test-password" \
+  MAIL_ACTIONS_URL="http://127.0.0.1:$STUB_PORT" \
+  MEMORY_MAIL_ADMIN_TOKEN="$MAIL_ADMIN_TOKEN" \
+  /bin/sh "$BACKUP_SCRIPT" >/dev/null 2>&1; then
+  printf 'FAIL (rollback_failure): expected backup.sh to exit non-zero\n' >&2
+  exit 1
+fi
+
+python3 - "$ROLLBACK_DIR/status/backup.json" <<'PY'
+import json
+import sys
+
+status = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+assert status.get("status") == "error", status
+err = status.get("last_error") or ""
+assert "partial publish" in err and "rollback failed" in err, err
+assert "retained" not in err, err
+PY
+
+# Fresh install publish failure removes newly created targets that had no prior copy
+FRESH_DIR="$RUN_DIR/fresh-rollback"
+mkdir -p "$FRESH_DIR/backups" "$FRESH_DIR/status"
+if PATH="$FAULT_BIN:$RUN_DIR/bin:$PATH" \
+  FAIL_MV_TARGET="$FRESH_DIR/backups/manifest.json" \
+  PG_DUMP_GENERATION="v2" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$FRESH_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$ROLLBACK_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+  STATUS_PATH="$FRESH_DIR/status/backup.json" \
+  PGPASSWORD="inert-test-password" \
+  MAIL_ACTIONS_URL="http://127.0.0.1:$STUB_PORT" \
+  MEMORY_MAIL_ADMIN_TOKEN="$MAIL_ADMIN_TOKEN" \
+  /bin/sh "$BACKUP_SCRIPT" >/dev/null 2>&1; then
+  printf 'FAIL (fresh_rollback): expected backup.sh to exit non-zero\n' >&2
+  exit 1
+fi
+
+for absent_path in \
+  "$FRESH_DIR/backups/agentmemory-db" \
+  "$FRESH_DIR/backups/memory-hub-settings.tar.gz" \
+  "$FRESH_DIR/backups/mail-journal/actions.sqlite" \
+  "$FRESH_DIR/backups/mail-journal" \
+  "$FRESH_DIR/backups/manifest.json"
+do
+  if [ -e "$absent_path" ]; then
+    printf 'FAIL (fresh_rollback): newly created %s was not removed on rollback\n' "$absent_path" >&2
+    exit 1
+  fi
+done
+assert_no_previous_siblings "$FRESH_DIR/backups"
+
 kill -KILL "$stub_pid" 2>/dev/null || true
 wait "$stub_pid" 2>/dev/null || true
 stub_pid=""
 
-printf 'PASS: backup permissions, ownership handoff, and mail-journal integration verified\n'
+printf 'PASS: backup permissions, ownership handoff, mail-journal integration, and transactional rollback verified\n'

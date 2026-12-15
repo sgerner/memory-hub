@@ -29,4 +29,34 @@ test('getBackupErrorSuggestion returns actionable hints for mail-actions failure
 
 	const publishHint = getBackupErrorSuggestion('Failed to publish mail journal snapshot: permission denied');
 	assert.match(publishHint, /mail-actions/);
+	assert.doesNotMatch(publishHint, /retained/);
+	assert.match(publishHint, /backups\//);
+});
+
+test('getBackupErrorSuggestion distinguishes rolled-back publish errors from failed-rollback partial publishes', () => {
+	const rolledBackMail = getBackupErrorSuggestion(
+		'Failed to publish mail journal snapshot: permission denied; rollback succeeded and the previous backup was retained'
+	);
+	assert.match(rolledBackMail, /mail-actions/);
+	assert.match(rolledBackMail, /retained/);
+
+	const rolledBackManifest = getBackupErrorSuggestion(
+		'Failed to publish backup manifest: no space left on device; rollback succeeded and the previous backup was retained'
+	);
+	assert.match(rolledBackManifest, /retained/);
+
+	const failedRollbackManifest = getBackupErrorSuggestion(
+		'Failed to publish backup manifest: no space left on device; partial publish: rollback failed and backup files may be mismatched'
+	);
+	assert.doesNotMatch(failedRollbackManifest, /retained/);
+	assert.match(failedRollbackManifest, /mismatched/);
+	assert.match(failedRollbackManifest, /backups\//);
+
+	const failedRollbackMail = getBackupErrorSuggestion(
+		'Failed to publish mail journal snapshot: I/O error; partial publish: rollback failed and backup files may be mismatched'
+	);
+	assert.doesNotMatch(failedRollbackMail, /retained/);
+	assert.match(failedRollbackMail, /mail-actions/);
+	assert.match(failedRollbackMail, /mismatched/);
+	assert.match(failedRollbackMail, /backups\//);
 });

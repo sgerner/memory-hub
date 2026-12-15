@@ -16,11 +16,16 @@ services:
       MEMORY_MAIL_ADMIN_TOKEN: ${MEMORY_MAIL_ADMIN_TOKEN:?Set a distinct dashboard-only mail token}
     depends_on:
       mail-actions:
-        condition: service_started
+        condition: service_healthy
   mail-actions:
     build: ./email-worker
     command: ["python", "mail_actions.py"]
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s = socket.create_connection(('127.0.0.1', 3121), 2); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     environment:
       AGENTMEMORY_URL: ${AGENTMEMORY_URL:-http://agentmemory:3111}
       AGENTMEMORY_TOKEN: ${AGENTMEMORY_TOKEN:?Set AGENTMEMORY_TOKEN}

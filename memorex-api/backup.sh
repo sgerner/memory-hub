@@ -139,7 +139,19 @@ tmp_manifest_paths=""
 tmp_manifest_file=""
 tmp_mail_journal_file=""
 tmp_error_log=""
-old_db_dir=""
+prev_db_dir=""
+prev_settings_file=""
+prev_mail_journal_file=""
+prev_manifest_file=""
+db_had_prev=0
+db_swapped=0
+settings_had_prev=0
+settings_swapped=0
+mail_had_prev=0
+mail_swapped=0
+mail_dir_created=0
+manifest_had_prev=0
+manifest_swapped=0
 mail_journal_sha256=""
 mail_journal_captured_at=""
 
@@ -295,7 +307,9 @@ stage_settings_archive() {
   find "$stage_dir" -type d -exec chmod "$BACKUP_DIR_MODE" {} + || return 1
   find "$stage_dir" -type f -exec chmod "$BACKUP_FILE_MODE" {} + || return 1
   set_owner_recursive "$stage_dir" || return 1
-  tar -czf "$archive_file" -C "$stage_dir" "$@"
+  tar -czf "$archive_file" -C "$stage_dir" "$@" || return 1
+  chmod "$BACKUP_FILE_MODE" "$archive_file" || return 1
+  set_owner "$archive_file"
 }
 
 wait_for_database() {
@@ -320,39 +334,43 @@ set_staged_db_permissions() {
 
 publish_database_dump() {
   new_dir="$1"
-  set_staged_db_permissions "$new_dir" || return 1
-  old_db_dir="$BACKUP_ROOT/.agentmemory-db.previous.$$.$(date +%s)"
+  prev_db_dir="$(dirname "$DB_BACKUP_DIR")/.$(basename "$DB_BACKUP_DIR").previous.$$"
+  remove_dir_safe "$prev_db_dir"
 
   if [ -e "$DB_BACKUP_DIR" ]; then
-    if ! mv "$DB_BACKUP_DIR" "$old_db_dir"; then
-      old_db_dir=""
+    if ! mv "$DB_BACKUP_DIR" "$prev_db_dir"; then
+      prev_db_dir=""
       return 1
     fi
+    db_had_prev=1
   fi
 
   if ! mv "$new_dir" "$DB_BACKUP_DIR"; then
-    if [ -e "$old_db_dir" ] && [ ! -e "$DB_BACKUP_DIR" ]; then
-      if mv "$old_db_dir" "$DB_BACKUP_DIR"; then
-        old_db_dir=""
-      fi
-    fi
     return 1
   fi
 
+  db_swapped=1
   tmp_db_dir=""
-  remove_dir_safe "$old_db_dir" || true
-  old_db_dir=""
 }
 
 publish_settings_archive() {
   new_file="$1"
+  prev_settings_file="$(dirname "$SETTINGS_ARCHIVE")/.$(basename "$SETTINGS_ARCHIVE").previous.$$"
+  rm -f "$prev_settings_file"
 
-  chmod "$BACKUP_FILE_MODE" "$new_file" || return 1
-  set_owner "$new_file" || return 1
+  if [ -e "$SETTINGS_ARCHIVE" ]; then
+    if ! mv "$SETTINGS_ARCHIVE" "$prev_settings_file"; then
+      prev_settings_file=""
+      return 1
+    fi
+    settings_had_prev=1
+  fi
+
   if ! mv "$new_file" "$SETTINGS_ARCHIVE"; then
     return 1
   fi
 
+  settings_swapped=1
   tmp_settings_file=""
 }
 
@@ -407,27 +425,43 @@ stage_mail_journal_snapshot() {
 
   mail_journal_sha256=$(file_sha256 "$out_file") || return 1
   mail_journal_captured_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  chmod "$BACKUP_FILE_MODE" "$out_file" || return 1
+  set_owner "$out_file"
 }
 
 publish_mail_journal_snapshot() {
   new_file="$1"
 
-  mkdir -p "$MAIL_JOURNAL_DIR" || return 1
+  if [ ! -d "$MAIL_JOURNAL_DIR" ]; then
+    mkdir -p "$MAIL_JOURNAL_DIR" || return 1
+    mail_dir_created=1
+  fi
   chmod "$BACKUP_DIR_MODE" "$MAIL_JOURNAL_DIR" || return 1
   set_owner "$MAIL_JOURNAL_DIR"
-  chmod "$BACKUP_FILE_MODE" "$new_file" || return 1
-  set_owner "$new_file"
+
+  prev_mail_journal_file="$(dirname "$MAIL_JOURNAL_FILE")/.$(basename "$MAIL_JOURNAL_FILE").previous.$$"
+  rm -f "$prev_mail_journal_file"
+
+  if [ -e "$MAIL_JOURNAL_FILE" ]; then
+    if ! mv "$MAIL_JOURNAL_FILE" "$prev_mail_journal_file"; then
+      prev_mail_journal_file=""
+      return 1
+    fi
+    mail_had_prev=1
+  fi
+
   if ! mv "$new_file" "$MAIL_JOURNAL_FILE"; then
     return 1
   fi
 
+  mail_swapped=1
   tmp_mail_journal_file=""
 }
 
-publish_manifest() {
+stage_manifest() {
   finished_at="$1"
   mail_journal_rel="${2:-}"
-  tmp_manifest_file="$MANIFEST_PATH.tmp"
+  out_file="$3"
 
   if ! {
     cat <<EOF
@@ -457,20 +491,143 @@ EOF
   "backup_root": "$BACKUP_ROOT"
 }
 EOF
-  } > "$tmp_manifest_file"
+  } > "$out_file"
   then
-    rm -f "$tmp_manifest_file" || true
-    tmp_manifest_file=""
+    rm -f "$out_file" || true
     return 1
   fi
 
-  if ! chmod 644 "$tmp_manifest_file" || ! set_owner "$tmp_manifest_file" || ! mv "$tmp_manifest_file" "$MANIFEST_PATH"; then
-    rm -f "$tmp_manifest_file" || true
-    tmp_manifest_file=""
+  if ! chmod 644 "$out_file" || ! set_owner "$out_file"; then
+    rm -f "$out_file" || true
+    return 1
+  fi
+}
+
+publish_manifest() {
+  new_file="$1"
+  prev_manifest_file="$(dirname "$MANIFEST_PATH")/.$(basename "$MANIFEST_PATH").previous.$$"
+  rm -f "$prev_manifest_file"
+
+  if [ -e "$MANIFEST_PATH" ]; then
+    if ! mv "$MANIFEST_PATH" "$prev_manifest_file"; then
+      prev_manifest_file=""
+      return 1
+    fi
+    manifest_had_prev=1
+  fi
+
+  if ! mv "$new_file" "$MANIFEST_PATH"; then
     return 1
   fi
 
+  manifest_swapped=1
   tmp_manifest_file=""
+}
+
+rollback_target() {
+  target_path="$1"
+  prev_path="$2"
+  had_prev="$3"
+  swapped="$4"
+  is_dir="$5"
+
+  if [ "$had_prev" -eq 0 ] && [ "$swapped" -eq 0 ]; then
+    return 0
+  fi
+
+  if [ "$had_prev" -eq 1 ]; then
+    if [ ! -e "$prev_path" ]; then
+      printf 'Rollback error: previous backup missing at %s\n' "$prev_path" >&2
+      return 1
+    fi
+    if [ "$is_dir" -eq 1 ]; then
+      if [ -e "$target_path" ]; then
+        if ! remove_dir_safe "$target_path" || [ -e "$target_path" ]; then
+          printf 'Rollback error: could not remove partial directory %s\n' "$target_path" >&2
+          return 1
+        fi
+      fi
+    fi
+    if ! mv "$prev_path" "$target_path"; then
+      printf 'Rollback error: failed to restore %s from %s\n' "$target_path" "$prev_path" >&2
+      return 1
+    fi
+    return 0
+  fi
+
+  # No prior copy existed, so remove the newly created target.
+  if [ "$is_dir" -eq 1 ]; then
+    remove_dir_safe "$target_path" || true
+  else
+    rm -f "$target_path" || true
+  fi
+  if [ -e "$target_path" ]; then
+    printf 'Rollback error: could not remove newly created %s\n' "$target_path" >&2
+    return 1
+  fi
+  return 0
+}
+
+rollback_publish() {
+  rollback_status=0
+
+  if ! rollback_target "$MANIFEST_PATH" "$prev_manifest_file" "$manifest_had_prev" "$manifest_swapped" 0; then
+    rollback_status=1
+  else
+    prev_manifest_file=""
+  fi
+
+  if ! rollback_target "$MAIL_JOURNAL_FILE" "$prev_mail_journal_file" "$mail_had_prev" "$mail_swapped" 0; then
+    rollback_status=1
+  else
+    prev_mail_journal_file=""
+    if [ "$mail_dir_created" -eq 1 ] && [ "$mail_had_prev" -eq 0 ] && [ -d "$MAIL_JOURNAL_DIR" ]; then
+      rmdir "$MAIL_JOURNAL_DIR" 2>/dev/null || true
+    fi
+  fi
+
+  if ! rollback_target "$SETTINGS_ARCHIVE" "$prev_settings_file" "$settings_had_prev" "$settings_swapped" 0; then
+    rollback_status=1
+  else
+    prev_settings_file=""
+  fi
+
+  if ! rollback_target "$DB_BACKUP_DIR" "$prev_db_dir" "$db_had_prev" "$db_swapped" 1; then
+    rollback_status=1
+  else
+    prev_db_dir=""
+  fi
+
+  return "$rollback_status"
+}
+
+cleanup_previous_backups() {
+  if [ -n "$prev_db_dir" ]; then
+    remove_dir_safe "$prev_db_dir" || true
+    prev_db_dir=""
+  fi
+  if [ -n "$prev_settings_file" ]; then
+    rm -f "$prev_settings_file" || true
+    prev_settings_file=""
+  fi
+  if [ -n "$prev_mail_journal_file" ]; then
+    rm -f "$prev_mail_journal_file" || true
+    prev_mail_journal_file=""
+  fi
+  if [ -n "$prev_manifest_file" ]; then
+    rm -f "$prev_manifest_file" || true
+    prev_manifest_file=""
+  fi
+}
+
+handle_publish_failure() {
+  err_prefix="$1"
+  err_detail="$2"
+  if rollback_publish; then
+    last_error=$(json_string "${err_prefix}: ${err_detail}; rollback succeeded and the previous backup was retained")
+  else
+    last_error=$(json_string "${err_prefix}: ${err_detail}; partial publish: rollback failed and backup files may be mismatched")
+  fi
 }
 
 run_backup_cycle() {
@@ -486,14 +643,28 @@ run_backup_cycle() {
     mail_journal_name_json=$(json_string "$mail_journal_rel")
   fi
   last_error=null
+  prev_db_dir=""
+  prev_settings_file=""
+  prev_mail_journal_file=""
+  prev_manifest_file=""
+  db_had_prev=0
+  db_swapped=0
+  settings_had_prev=0
+  settings_swapped=0
+  mail_had_prev=0
+  mail_swapped=0
+  mail_dir_created=0
+  manifest_had_prev=0
+  manifest_swapped=0
   tmp_db_dir="$BACKUP_ROOT/.agentmemory-db.$$.tmp"
   tmp_settings_file="$BACKUP_ROOT/.memory-hub-settings.$$.tar.gz.tmp"
   tmp_settings_stage="$BACKUP_ROOT/.memory-hub-settings-stage.$$.tmp"
   tmp_manifest_paths="$BACKUP_ROOT/.memory-hub-settings-paths.$$.tmp"
+  tmp_manifest_file="$BACKUP_ROOT/.manifest.$$.json.tmp"
   tmp_mail_journal_file="$BACKUP_ROOT/.mail-journal-actions.$$.sqlite.tmp"
   tmp_error_log="$BACKUP_ROOT/.agentmemory-db.$$.log"
 
-  rm -rf "$tmp_db_dir" "$tmp_settings_file" "$tmp_manifest_paths" "$tmp_mail_journal_file" "$tmp_error_log"
+  rm -rf "$tmp_db_dir" "$tmp_settings_file" "$tmp_manifest_paths" "$tmp_manifest_file" "$tmp_mail_journal_file" "$tmp_error_log"
   remove_dir_safe "$tmp_settings_stage"
 
   if ! wait_for_database; then
@@ -516,32 +687,40 @@ run_backup_cycle() {
   elif ! pg_restore --list "$tmp_db_dir" >/dev/null 2>"$tmp_error_log"; then
     restore_error=$(capture_error_summary)
     last_error=$(json_string "pg_restore validation failed: ${restore_error}; the previous backup was retained")
+  elif ! set_staged_db_permissions "$tmp_db_dir" >"$tmp_error_log" 2>&1; then
+    perm_error=$(capture_error_summary)
+    last_error=$(json_string "Failed to set permissions on staged database backup: ${perm_error}; the previous backup was retained")
   elif ! stage_settings_archive "$tmp_settings_stage" "$tmp_settings_file" "$tmp_manifest_paths" >"$tmp_error_log" 2>&1; then
     tar_error=$(capture_error_summary)
     last_error=$(json_string "Failed to archive settings source $SETTINGS_SOURCE: ${tar_error}; the previous backup was retained")
   elif [ -n "$MAIL_ACTIONS_URL" ] && ! stage_mail_journal_snapshot "$tmp_mail_journal_file" >"$tmp_error_log" 2>&1; then
     mail_error=$(capture_error_summary)
     last_error=$(json_string "Failed to snapshot mail journal from mail-actions: ${mail_error}; the previous backup was retained")
-  elif ! publish_database_dump "$tmp_db_dir" >"$tmp_error_log" 2>&1; then
-    publish_db_error=$(capture_error_summary)
-    last_error=$(json_string "Failed to publish the database backup: ${publish_db_error}; the previous backup was retained")
-  elif ! publish_settings_archive "$tmp_settings_file" >"$tmp_error_log" 2>&1; then
-    publish_settings_error=$(capture_error_summary)
-    last_error=$(json_string "Failed to publish the settings backup: ${publish_settings_error}")
-  elif [ -n "$MAIL_ACTIONS_URL" ] && ! publish_mail_journal_snapshot "$tmp_mail_journal_file" >"$tmp_error_log" 2>&1; then
-    publish_mail_error=$(capture_error_summary)
-    last_error=$(json_string "Failed to publish mail journal snapshot: ${publish_mail_error}")
   else
     finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     finished_json=$(json_string "$finished_at")
-    if ! publish_manifest "$finished_at" "$mail_journal_rel" >"$tmp_error_log" 2>&1; then
+    if ! stage_manifest "$finished_at" "$mail_journal_rel" "$tmp_manifest_file" >"$tmp_error_log" 2>&1; then
+      manifest_stage_error=$(capture_error_summary)
+      last_error=$(json_string "Failed to stage backup manifest: ${manifest_stage_error}; the previous backup was retained")
+    elif ! publish_database_dump "$tmp_db_dir" >"$tmp_error_log" 2>&1; then
+      publish_db_error=$(capture_error_summary)
+      handle_publish_failure "Failed to publish the database backup" "$publish_db_error"
+    elif ! publish_settings_archive "$tmp_settings_file" >"$tmp_error_log" 2>&1; then
+      publish_settings_error=$(capture_error_summary)
+      handle_publish_failure "Failed to publish the settings backup" "$publish_settings_error"
+    elif [ -n "$MAIL_ACTIONS_URL" ] && ! publish_mail_journal_snapshot "$tmp_mail_journal_file" >"$tmp_error_log" 2>&1; then
+      publish_mail_error=$(capture_error_summary)
+      handle_publish_failure "Failed to publish mail journal snapshot" "$publish_mail_error"
+    elif ! publish_manifest "$tmp_manifest_file" >"$tmp_error_log" 2>&1; then
       manifest_error=$(capture_error_summary)
-      last_error=$(json_string "Failed to publish backup manifest: ${manifest_error}")
+      handle_publish_failure "Failed to publish backup manifest" "$manifest_error"
     else
+      cleanup_previous_backups
       LAST_SUCCESS_AT_JSON="$finished_json"
       write_status "idle" "$started_at" "$finished_at" "$LAST_SUCCESS_AT_JSON" null "$db_name_json" "$settings_name_json" "$mail_journal_name_json"
       remove_dir_safe "$tmp_settings_stage"
-      rm -f "$tmp_manifest_paths" "$tmp_mail_journal_file" "$tmp_error_log"
+      rm -f "$tmp_manifest_paths" "$tmp_manifest_file" "$tmp_mail_journal_file" "$tmp_error_log"
+      tmp_manifest_file=""
       tmp_mail_journal_file=""
       tmp_error_log=""
       return 0
@@ -550,9 +729,10 @@ run_backup_cycle() {
 
   finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   write_status "error" "$started_at" "$finished_at" "$LAST_SUCCESS_AT_JSON" "$last_error" "$db_name_json" "$settings_name_json" "$mail_journal_name_json"
-  rm -rf "$tmp_db_dir" "$tmp_settings_file" "$tmp_mail_journal_file" "$tmp_error_log"
+  rm -rf "$tmp_db_dir" "$tmp_settings_file" "$tmp_manifest_file" "$tmp_mail_journal_file" "$tmp_error_log"
   tmp_db_dir=""
   tmp_settings_file=""
+  tmp_manifest_file=""
   tmp_mail_journal_file=""
   remove_dir_safe "$tmp_settings_stage"
   rm -f "$tmp_manifest_paths"
