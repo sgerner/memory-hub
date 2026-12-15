@@ -1,6 +1,8 @@
 import base64
 import importlib.util
 import json
+import math
+import os
 import sys
 import tempfile
 import types
@@ -117,6 +119,7 @@ class GitHubWorkerTests(unittest.TestCase):
             json_module = json
             with (
                 patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATE_FLUSH_INTERVAL", 1),
                 patch.object(worker, "github_api_get", side_effect=fake_github_get),
                 patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
             ):
@@ -280,6 +283,101 @@ class GitHubWorkerTests(unittest.TestCase):
                 persisted["issue_2"],
                 {"updated_at": "2026-05-03T00:00:00Z", "memory_id": "upgraded-2"},
             )
+
+    def test_batched_state_flushes_bound_os_replace_count(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state = {}
+            repo = self._sample_repo()
+            settings = {"content_limit": 100000, "issues_per_repo": 50}
+            n_files = 120
+            encoded = base64.b64encode(b"print('ok')").decode("ascii")
+            tree_payload = {
+                "tree": [
+                    {"type": "blob", "path": f"src/file_{idx:03d}.py", "sha": f"sha-{idx:03d}"}
+                    for idx in range(n_files)
+                ]
+            }
+
+            def fake_github_get(url, _token):
+                if "/git/trees/" in url:
+                    return tree_payload
+                if "/git/blobs/" in url:
+                    return {"content": encoded}
+                raise AssertionError(f"Unexpected GitHub URL: {url}")
+
+            counter = {"n": 0}
+
+            def fake_memory_post(url, json=None, timeout=35):
+                counter["n"] += 1
+                return _FakeResponse(201, {"memory": {"id": f"gh-mem-{counter['n']}"}})
+
+            real_replace = os.replace
+            state_replaces = {"count": 0}
+
+            def spy_replace(src, dst):
+                if os.path.abspath(dst) == os.path.abspath(str(state_path)):
+                    state_replaces["count"] += 1
+                return real_replace(src, dst)
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATE_FLUSH_INTERVAL", 50),
+                patch.object(worker, "STATE_FLUSH_MAX_SECONDS", 60.0),
+                patch.object(worker, "github_api_get", side_effect=fake_github_get),
+                patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
+                patch.object(worker.os, "replace", side_effect=spy_replace),
+            ):
+                files_indexed = worker.index_repo_content(repo, state, settings, "tok")
+
+            self.assertEqual(files_indexed, n_files)
+            self.assertLessEqual(state_replaces["count"], math.ceil(n_files / 50) + 1)
+            self.assertGreaterEqual(state_replaces["count"], math.ceil(n_files / 50))
+            persisted = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["repo_meta_101"], repo["pushed_at"])
+            self.assertEqual(len(persisted), n_files + 1)
+
+    def test_idle_scan_performs_zero_state_os_replace_calls(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            repo = self._sample_repo()
+            state = {
+                "repo_meta_101": repo["pushed_at"],
+                "issue_501": {"updated_at": "2026-05-01T12:05:00Z", "memory_id": "mem-issue-1"},
+            }
+            settings = {"content_limit": 100000, "issues_per_repo": 50}
+            issues_payload = [
+                {
+                    "id": 501,
+                    "number": 12,
+                    "title": "Already synced",
+                    "state": "open",
+                    "updated_at": "2026-05-01T12:05:00Z",
+                    "user": {"login": "octocat"},
+                    "body": "Body",
+                    "html_url": "https://github.com/octo/demo/issues/12",
+                }
+            ]
+
+            real_replace = os.replace
+            state_replaces = {"count": 0}
+
+            def spy_replace(src, dst):
+                if os.path.abspath(dst) == os.path.abspath(str(state_path)):
+                    state_replaces["count"] += 1
+                return real_replace(src, dst)
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "github_api_get", return_value=issues_payload),
+                patch.object(worker.os, "replace", side_effect=spy_replace),
+            ):
+                files_indexed = worker.index_repo_content(repo, state, settings, "tok")
+                issues_indexed = worker.index_issues_and_prs(repo, state, settings, "tok")
+
+            self.assertEqual(files_indexed, 0)
+            self.assertEqual(issues_indexed, 0)
+            self.assertEqual(state_replaces["count"], 0)
 
 
 if __name__ == "__main__":

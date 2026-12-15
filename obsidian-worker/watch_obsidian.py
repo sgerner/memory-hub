@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import os
+import signal
 import stat
 import time
 from datetime import datetime, timezone
@@ -24,9 +25,54 @@ DEFAULT_CONTENT_LIMIT = 100000
 RECONCILE_PAGE_LIMIT = 250
 MEMORY_CATEGORY = "obsidian"
 
+
+def _parse_positive_int_env(name, default):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_non_negative_float_env(name, default):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+STATE_FLUSH_INTERVAL = _parse_positive_int_env("STATE_FLUSH_INTERVAL", 50)
+STATE_FLUSH_MAX_SECONDS = _parse_non_negative_float_env("STATE_FLUSH_MAX_SECONDS", 5.0)
+_shutdown_requested = False
+
 PUSH_OK = "ok"
 PERMANENT_FAILURE = "permanent"
 TRANSIENT_FAILURE = "transient"
+
+
+def _handle_shutdown_signal(signum, _frame):
+    global _shutdown_requested
+    logger.info("Received signal %s; finishing current item and shutting down...", signum)
+    _shutdown_requested = True
+
+
+def _install_signal_handlers():
+    signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+    signal.signal(signal.SIGINT, _handle_shutdown_signal)
+
+
+def _sleep_interruptible(seconds):
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while not _shutdown_requested:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(remaining, 1.0))
 
 
 class ReconciliationError(RuntimeError):
@@ -204,26 +250,125 @@ def fetch_memories_from_api(category=MEMORY_CATEGORY, page_limit=RECONCILE_PAGE_
     return rebuilt
 
 
+def _pending_sidecar_path():
+    state_dir = os.path.dirname(STATE_PATH)
+    return os.path.join(state_dir, "state.pending") if state_dir else "state.pending"
+
+
+def _append_pending_path(file_path):
+    sidecar = _pending_sidecar_path()
+    line = f"{json.dumps(file_path)}\n"
+    try:
+        with open(sidecar, "a", encoding="utf-8") as handle:
+            handle.write(line)
+    except FileNotFoundError:
+        sidecar_dir = os.path.dirname(sidecar)
+        if sidecar_dir:
+            os.makedirs(sidecar_dir, exist_ok=True)
+        with open(sidecar, "a", encoding="utf-8") as handle:
+            handle.write(line)
+
+
+def _load_pending_sidecar():
+    sidecar = _pending_sidecar_path()
+    pending_paths = []
+    seen = set()
+    try:
+        with open(sidecar, "r", encoding="utf-8") as handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    decoded = json.loads(line)
+                except json.JSONDecodeError:
+                    logger.warning("Ignoring malformed line in pending sidecar %s", sidecar)
+                    continue
+                if isinstance(decoded, str) and decoded and decoded not in seen:
+                    seen.add(decoded)
+                    pending_paths.append(decoded)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        logger.warning("Could not read pending sidecar %s: %s", sidecar, exc)
+        return []
+    return pending_paths
+
+
+def _clear_pending_sidecar():
+    sidecar = _pending_sidecar_path()
+    try:
+        os.remove(sidecar)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning("Could not remove pending sidecar %s: %s", sidecar, exc)
+
+
+def _merge_pending_sidecar(state):
+    for path in _load_pending_sidecar():
+        state[path] = {"mtime": 0, "id": None, "pending": True}
+    return state
+
+
+class StateCheckpointer:
+    def __init__(self, state, flush_interval=None, flush_max_seconds=None, on_flush=None):
+        self.state = state
+        raw_interval = STATE_FLUSH_INTERVAL if flush_interval is None else flush_interval
+        raw_max_seconds = STATE_FLUSH_MAX_SECONDS if flush_max_seconds is None else flush_max_seconds
+        self.flush_interval = max(1, int(raw_interval))
+        self.flush_max_seconds = max(0.0, float(raw_max_seconds))
+        self.on_flush = on_flush
+        self.dirty_count = 0
+        self.last_flush_monotonic = time.monotonic()
+
+    def mark_dirty(self, count=1):
+        self.dirty_count += count
+        if self.should_flush():
+            self.flush()
+
+    def should_flush(self):
+        if self.dirty_count <= 0:
+            return False
+        if self.dirty_count >= self.flush_interval:
+            return True
+        if (time.monotonic() - self.last_flush_monotonic) >= self.flush_max_seconds:
+            return True
+        return False
+
+    def flush(self, force=False):
+        if self.dirty_count <= 0 and not force:
+            return False
+        save_state(self.state)
+        self.dirty_count = 0
+        self.last_flush_monotonic = time.monotonic()
+        if self.on_flush is not None:
+            self.on_flush()
+        return True
+
+
 def load_state():
     try:
         with open(STATE_PATH, "r", encoding="utf-8") as handle:
             data = json.load(handle)
         if not isinstance(data, dict):
             raise json.JSONDecodeError("State root must be a JSON object", "", 0)
-        return data
+        return _merge_pending_sidecar(data)
     except FileNotFoundError:
         if os.path.exists(_reconcile_marker_path()):
             logger.warning("State file missing with pending reconciliation marker; rebuilding from /memories/%s", MEMORY_CATEGORY)
             rebuilt = fetch_memories_from_api(MEMORY_CATEGORY)
             save_state(rebuilt)
+            _clear_pending_sidecar()
             _clear_reconcile_marker()
             return rebuilt
-        return {}
+        return _merge_pending_sidecar({})
     except json.JSONDecodeError as exc:
         logger.error("Corrupt state JSON in %s: %s", STATE_PATH, exc)
         quarantine_corrupt_state()
         rebuilt = fetch_memories_from_api(MEMORY_CATEGORY)
         save_state(rebuilt)
+        _clear_pending_sidecar()
         _clear_reconcile_marker()
         logger.info("Rebuilt state with %d tracked notes from /memories/%s", len(rebuilt), MEMORY_CATEGORY)
         return rebuilt
@@ -237,8 +382,9 @@ def save_state(state):
     if state_dir:
         os.makedirs(state_dir, exist_ok=True)
     temp_path = f"{STATE_PATH}.tmp"
+    payload = json.dumps(state)
     with open(temp_path, "w", encoding="utf-8") as handle:
-        json.dump(state, handle)
+        handle.write(payload)
     os.replace(temp_path, STATE_PATH)
 
 
@@ -255,8 +401,18 @@ def state_is_pending(entry):
 
 
 def reconcile_pending_entries(state, category=MEMORY_CATEGORY):
-    pending_paths = [path for path, entry in state.items() if state_is_pending(entry)]
+    pending_paths = []
+    seen = set()
+    for path, entry in state.items():
+        if state_is_pending(entry) and path not in seen:
+            seen.add(path)
+            pending_paths.append(path)
+    for path in _load_pending_sidecar():
+        if path not in seen:
+            seen.add(path)
+            pending_paths.append(path)
     if not pending_paths:
+        _clear_pending_sidecar()
         return state
     logger.warning(
         "Reconciling %d pending note(s) against /memories/%s",
@@ -272,6 +428,7 @@ def reconcile_pending_entries(state, category=MEMORY_CATEGORY):
         else:
             state.pop(path, None)
     save_state(state)
+    _clear_pending_sidecar()
     return state
 
 
@@ -636,6 +793,7 @@ def scan_directory(settings):
     current_files = set()
     updated_count = 0
     failed_files = []
+    checkpointer = StateCheckpointer(state, on_flush=_clear_pending_sidecar)
 
     def handle_walk_error(exc):
         failed_path = exc.filename or vault_root
@@ -647,140 +805,164 @@ def scan_directory(settings):
         protected_roots[failed_path] = "walk_error"
 
     try:
-        for root, dirs, files in os.walk(vault_root, followlinks=False, onerror=handle_walk_error):
-            if any(part.startswith(".") for part in root.split(os.sep)):
-                dirs[:] = []
-                continue
-            if os.path.islink(root) or not is_within_root(OBSIDIAN_DIR, root):
-                logger.warning("Skipping symlinked or out-of-root directory %s", root)
-                dirs[:] = []
-                continue
-            safe_dirs = []
-            for dirname in dirs:
-                dir_path = os.path.join(root, dirname)
-                if os.path.islink(dir_path) or not is_within_root(OBSIDIAN_DIR, dir_path):
-                    logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)
+        try:
+            for root, dirs, files in os.walk(vault_root, followlinks=False, onerror=handle_walk_error):
+                if _shutdown_requested:
+                    break
+                if any(part.startswith(".") for part in root.split(os.sep)):
+                    dirs[:] = []
                     continue
-                safe_dirs.append(dirname)
-            dirs[:] = safe_dirs
-            for filename in files:
-                if not filename.endswith(".md"):
+                if os.path.islink(root) or not is_within_root(OBSIDIAN_DIR, root):
+                    logger.warning("Skipping symlinked or out-of-root directory %s", root)
+                    dirs[:] = []
                     continue
-                file_path = os.path.join(root, filename)
-                if os.path.islink(file_path) or not is_safe_regular_file(OBSIDIAN_DIR, file_path):
-                    logger.warning("Skipping symlinked or out-of-root file %s", file_path)
-                    continue
-                current_files.add(file_path)
-                try:
-                    mtime = os.lstat(file_path).st_mtime
-                    previous = state.get(file_path)
-                    if previous is not None and not state_is_pending(previous) and state_mtime(previous) >= mtime:
+                safe_dirs = []
+                for dirname in dirs:
+                    dir_path = os.path.join(root, dirname)
+                    if os.path.islink(dir_path) or not is_within_root(OBSIDIAN_DIR, dir_path):
+                        logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)
                         continue
-                    content = read_safe_text_file(OBSIDIAN_DIR, file_path)
-                    if content is None:
+                    safe_dirs.append(dirname)
+                dirs[:] = safe_dirs
+                for filename in files:
+                    if _shutdown_requested:
+                        break
+                    if not filename.endswith(".md"):
                         continue
+                    file_path = os.path.join(root, filename)
+                    if os.path.islink(file_path) or not is_safe_regular_file(OBSIDIAN_DIR, file_path):
+                        logger.warning("Skipping symlinked or out-of-root file %s", file_path)
+                        continue
+                    current_files.add(file_path)
+                    try:
+                        mtime = os.lstat(file_path).st_mtime
+                        previous = state.get(file_path)
+                        if previous is not None and not state_is_pending(previous) and state_mtime(previous) >= mtime:
+                            continue
+                        content = read_safe_text_file(OBSIDIAN_DIR, file_path)
+                        if content is None:
+                            continue
 
-                    def mark_pending(path=file_path):
-                        state[path] = {"mtime": 0, "id": None, "pending": True}
-                        save_state(state)
+                        def mark_pending(path=file_path):
+                            state[path] = {"mtime": 0, "id": None, "pending": True}
+                            try:
+                                _append_pending_path(path)
+                            except OSError as exc:
+                                logger.warning(
+                                    "Could not append pending path %s to sidecar (%s); falling back to immediate state flush",
+                                    path,
+                                    exc,
+                                )
+                                checkpointer.flush(force=True)
 
-                    result = push_to_memory(
-                        file_path,
-                        content,
-                        mtime,
-                        settings["content_limit"],
-                        state_id(previous),
-                        on_before_remember=mark_pending,
-                    )
-                    if result.status == PUSH_OK and result.memory_id:
-                        state[file_path] = {"mtime": mtime, "id": result.memory_id}
-                        updated_count += 1
-                        save_state(state)
-                    elif result.status == PERMANENT_FAILURE:
-                        if state_is_pending(state.get(file_path)):
-                            state.pop(file_path, None)
-                            save_state(state)
-                        failed_files.append({"path": file_path, "error": result.error})
-                        logger.error(
-                            "Skipping note %s after permanent backend error: %s",
+                        result = push_to_memory(
                             file_path,
-                            result.error,
+                            content,
+                            mtime,
+                            settings["content_limit"],
+                            state_id(previous),
+                            on_before_remember=mark_pending,
                         )
-                        continue
-                    else:
-                        save_state(state)
-                        logger.warning("Memory backend is busy; deferring remaining notes until the next scan.")
-                        finished_at = utc_now()
-                        save_status(
-                            {
-                                "service": "obsidian-worker",
-                                "status": "deferred",
-                                "last_cycle_started_at": cycle_started_at,
-                                "last_cycle_finished_at": finished_at,
-                                "last_error": result.error,
-                                "items_processed": updated_count,
-                                "source": vault_root,
-                                "details": {
-                                    "failed_files": failed_files,
-                                },
-                                "updated_at": finished_at,
-                            }
-                        )
-                        return
-                except Exception as exc:
-                    logger.error("Error processing %s: %s", file_path, exc)
-    except OSError as exc:
-        logger.warning(
-            "Error walking Obsidian vault %s (%s). Protecting tracked notes under this root.",
-            vault_root,
-            exc,
-        )
-        protected_roots[vault_root] = "walk_error"
+                        if result.status == PUSH_OK and result.memory_id:
+                            state[file_path] = {"mtime": mtime, "id": result.memory_id}
+                            updated_count += 1
+                            checkpointer.mark_dirty()
+                        elif result.status == PERMANENT_FAILURE:
+                            if state_is_pending(state.get(file_path)):
+                                state.pop(file_path, None)
+                                checkpointer.mark_dirty()
+                            failed_files.append({"path": file_path, "error": result.error})
+                            logger.error(
+                                "Skipping note %s after permanent backend error: %s",
+                                file_path,
+                                result.error,
+                            )
+                            continue
+                        else:
+                            checkpointer.flush()
+                            logger.warning("Memory backend is busy; deferring remaining notes until the next scan.")
+                            finished_at = utc_now()
+                            save_status(
+                                {
+                                    "service": "obsidian-worker",
+                                    "status": "deferred",
+                                    "last_cycle_started_at": cycle_started_at,
+                                    "last_cycle_finished_at": finished_at,
+                                    "last_error": result.error,
+                                    "items_processed": updated_count,
+                                    "source": vault_root,
+                                    "details": {
+                                        "failed_files": failed_files,
+                                    },
+                                    "updated_at": finished_at,
+                                }
+                            )
+                            return
+                    except Exception as exc:
+                        logger.error("Error processing %s: %s", file_path, exc)
+        except OSError as exc:
+            logger.warning(
+                "Error walking Obsidian vault %s (%s). Protecting tracked notes under this root.",
+                vault_root,
+                exc,
+            )
+            protected_roots[vault_root] = "walk_error"
 
-    deleted_count = 0
-    protected_count = 0
-    missing = set(state) - current_files
-    if len(missing) > 20 and len(missing) > len(state) * 0.1:
-        logger.warning("Protecting %d notes after unusually large disappearance", len(missing))
-        protected_count = len(missing)
-        missing.clear()
-    for missing_file in missing:
-        if any(is_path_under_root(missing_file, root) for root in protected_roots):
-            protected_count += 1
-            continue
-        if delete_from_memory(missing_file, state_id(state[missing_file])):
-            del state[missing_file]
-            deleted_count += 1
-            save_state(state)
-    save_state(state)
-    logger.info("Scan complete. %s notes updated. %s deleted.", updated_count, deleted_count)
-    finished_at = utc_now()
-    save_status(
-        {
-            "service": "obsidian-worker",
-            "status": "idle",
-            "last_cycle_started_at": cycle_started_at,
-            "last_cycle_finished_at": finished_at,
-            "last_success_at": finished_at,
-            "items_processed": updated_count,
-            "items_deleted": deleted_count,
-            "source": vault_root,
-            "details": {
-                "skipped_roots": skipped_roots_details(),
-                "protected_files": protected_count,
-                "failed_files": failed_files,
-            },
-            "updated_at": finished_at,
-        }
-    )
+        if _shutdown_requested:
+            logger.info("Shutdown requested during scan; skipping deletion phase and flushing state.")
+            return
+
+        deleted_count = 0
+        protected_count = 0
+        missing = set(state) - current_files
+        if len(missing) > 20 and len(missing) > len(state) * 0.1:
+            logger.warning("Protecting %d notes after unusually large disappearance", len(missing))
+            protected_count = len(missing)
+            missing.clear()
+        for missing_file in missing:
+            if _shutdown_requested:
+                break
+            if any(is_path_under_root(missing_file, root) for root in protected_roots):
+                protected_count += 1
+                continue
+            if delete_from_memory(missing_file, state_id(state[missing_file])):
+                del state[missing_file]
+                deleted_count += 1
+                checkpointer.mark_dirty()
+        checkpointer.flush()
+        logger.info("Scan complete. %s notes updated. %s deleted.", updated_count, deleted_count)
+        finished_at = utc_now()
+        save_status(
+            {
+                "service": "obsidian-worker",
+                "status": "idle",
+                "last_cycle_started_at": cycle_started_at,
+                "last_cycle_finished_at": finished_at,
+                "last_success_at": finished_at,
+                "items_processed": updated_count,
+                "items_deleted": deleted_count,
+                "source": vault_root,
+                "details": {
+                    "skipped_roots": skipped_roots_details(),
+                    "protected_files": protected_count,
+                    "failed_files": failed_files,
+                },
+                "updated_at": finished_at,
+            }
+        )
+    finally:
+        checkpointer.flush()
 
 
 def main():
-    while True:
+    _install_signal_handlers()
+    while not _shutdown_requested:
         settings = load_settings()
         scan_directory(settings)
+        if _shutdown_requested:
+            break
         logger.info("Sleeping for %s seconds...", settings["sleep_interval"])
-        time.sleep(settings["sleep_interval"])
+        _sleep_interruptible(settings["sleep_interval"])
 
 
 if __name__ == "__main__":
