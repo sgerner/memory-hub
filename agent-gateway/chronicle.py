@@ -86,7 +86,64 @@ def _id_string(value, field):
     return text
 
 
+_SQL_CHUNK = 900
+_UNSET = object()
+
+_REQUIRED_SCHEMA_OBJECTS = frozenset({
+    ("table", "sources"),
+    ("table", "entities"),
+    ("table", "aliases"),
+    ("table", "source_entities"),
+    ("table", "records"),
+    ("table", "record_entities"),
+    ("table", "chronicle_assertions"),
+    ("table", "chronicle_dirty_slots"),
+    ("index", "predecessor"),
+    ("index", "chronicle_slot"),
+    ("index", "chronicle_lookup"),
+    ("index", "chronicle_key"),
+    ("index", "chronicle_history_order"),
+    ("trigger", "chronicle_records_before_delete"),
+    ("trigger", "chronicle_assertions_after_delete"),
+})
+
+
+def _full_orphan_repair(db):
+    orphans = [
+        r[0]
+        for r in db.execute(
+            "SELECT DISTINCT fact_id FROM chronicle_assertions a "
+            "WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.id=a.assertion_id) "
+            "OR (a.supersedes IS NOT NULL AND NOT EXISTS (SELECT 1 FROM chronicle_assertions b WHERE b.assertion_id=a.supersedes)) "
+            "OR (a.valid_to IS NOT a.explicit_valid_to AND NOT EXISTS (SELECT 1 FROM chronicle_assertions c WHERE c.supersedes=a.assertion_id))"
+        )
+    ]
+    if not orphans:
+        return
+    db.execute(
+        "DELETE FROM chronicle_assertions WHERE NOT EXISTS "
+        "(SELECT 1 FROM records r WHERE r.id=chronicle_assertions.assertion_id)"
+    )
+    chains = _rows_for_slots(db, orphans)
+    for fact_id in orphans:
+        _recompute(db, chains.get(fact_id, []))
+
+
 def _schema(db):
+    existing = {
+        (row[0], row[1])
+        for row in db.execute(
+            "SELECT type, name FROM sqlite_master "
+            "WHERE type IN ('table', 'index', 'trigger')"
+        )
+    }
+    if _REQUIRED_SCHEMA_OBJECTS.issubset(existing):
+        return
+    needs_initial_orphan_scan = (
+        ("table", "chronicle_assertions") in existing
+        and ("table", "chronicle_dirty_slots") not in existing
+    )
+    atlas._schema(db)
     db.executescript(
         """
       CREATE TABLE IF NOT EXISTS chronicle_assertions(
@@ -108,8 +165,27 @@ def _schema(db):
         ON chronicle_assertions(subject_norm,predicate_norm);
       CREATE INDEX IF NOT EXISTS chronicle_key
         ON chronicle_assertions(fact_key);
+      CREATE INDEX IF NOT EXISTS chronicle_history_order
+        ON chronicle_assertions(valid_from,recorded_at,seq);
+      CREATE TABLE IF NOT EXISTS chronicle_dirty_slots(
+        fact_id TEXT PRIMARY KEY);
+      CREATE TRIGGER IF NOT EXISTS chronicle_records_before_delete
+        BEFORE DELETE ON records
+      BEGIN
+        INSERT OR IGNORE INTO chronicle_dirty_slots(fact_id)
+        SELECT fact_id FROM chronicle_assertions WHERE assertion_id = OLD.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS chronicle_assertions_after_delete
+        AFTER DELETE ON chronicle_assertions
+      BEGIN
+        INSERT OR IGNORE INTO chronicle_dirty_slots(fact_id)
+        VALUES (OLD.fact_id);
+      END;
     """
     )
+    if needs_initial_orphan_scan:
+        _full_orphan_repair(db)
+        db.execute("DELETE FROM chronicle_dirty_slots")
 
 
 def _connect(path):
@@ -125,6 +201,25 @@ def _rows(db, fact_id):
     )]
     rows.sort(key=lambda r: (_dt(r["valid_from"]), _dt(r["recorded_at"]), r["seq"]))
     return rows
+
+
+def _rows_for_slots(db, slots):
+    unique_slots = list(dict.fromkeys(slots))
+    chains = {fact_id: [] for fact_id in unique_slots}
+    if not unique_slots:
+        return chains
+    for i in range(0, len(unique_slots), _SQL_CHUNK):
+        chunk = unique_slots[i : i + _SQL_CHUNK]
+        marks = ",".join("?" * len(chunk))
+        for r in db.execute(
+            f"SELECT * FROM chronicle_assertions WHERE fact_id IN ({marks})",
+            chunk,
+        ):
+            row = dict(r)
+            chains[row["fact_id"]].append(row)
+    for chain in chains.values():
+        chain.sort(key=lambda r: (_dt(r["valid_from"]), _dt(r["recorded_at"]), r["seq"]))
+    return chains
 
 
 def _recompute(db, rows):
@@ -145,46 +240,54 @@ def _recompute(db, rows):
 
 
 def _repair(db):
-    orphans = [
-        r[0]
-        for r in db.execute(
-            "SELECT DISTINCT fact_id FROM chronicle_assertions a "
-            "WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.id=a.assertion_id) "
-            "OR (a.supersedes IS NOT NULL AND NOT EXISTS (SELECT 1 FROM chronicle_assertions b WHERE b.assertion_id=a.supersedes)) "
-            "OR (a.valid_to IS NOT a.explicit_valid_to AND NOT EXISTS (SELECT 1 FROM chronicle_assertions c WHERE c.supersedes=a.assertion_id))"
-        )
-    ]
-    if not orphans:
+    dirty = [r[0] for r in db.execute("SELECT fact_id FROM chronicle_dirty_slots")]
+    if not dirty:
         return
-    db.execute(
-        "DELETE FROM chronicle_assertions WHERE NOT EXISTS "
-        "(SELECT 1 FROM records r WHERE r.id=chronicle_assertions.assertion_id)"
-    )
-    for fact_id in orphans:
-        _recompute(db, _rows(db, fact_id))
+    for i in range(0, len(dirty), _SQL_CHUNK):
+        chunk = dirty[i : i + _SQL_CHUNK]
+        marks = ",".join("?" * len(chunk))
+        db.execute(
+            f"DELETE FROM chronicle_assertions WHERE fact_id IN ({marks}) "
+            "AND NOT EXISTS (SELECT 1 FROM records r WHERE r.id=chronicle_assertions.assertion_id)",
+            chunk,
+        )
+    chains = _rows_for_slots(db, dirty)
+    for fact_id in dirty:
+        _recompute(db, chains.get(fact_id, []))
+    for i in range(0, len(dirty), _SQL_CHUNK):
+        chunk = dirty[i : i + _SQL_CHUNK]
+        marks = ",".join("?" * len(chunk))
+        db.execute(
+            f"DELETE FROM chronicle_dirty_slots WHERE fact_id IN ({marks})",
+            chunk,
+        )
 
 
 def _entity_names(db, ids):
-    result = {i: {"people": [], "projects": []} for i in ids}
-    if not ids:
+    unique_ids = list(dict.fromkeys(ids))
+    result = {i: {"people": [], "projects": []} for i in unique_ids}
+    if not unique_ids:
         return result
-    marks = ",".join("?" * len(ids))
-    for rid, typ, name in db.execute(
-        "SELECT re.record_id,re.type,e.name FROM record_entities re "
-        "JOIN entities e ON e.id=re.entity_id "
-        f"WHERE re.record_id IN ({marks}) ORDER BY re.type,e.name",
-        ids,
-    ):
-        key = "people" if typ == "person" else "projects" if typ == "project" else None
-        if key and name not in result[rid][key]:
-            result[rid][key].append(name)
+    for i in range(0, len(unique_ids), _SQL_CHUNK):
+        chunk = unique_ids[i : i + _SQL_CHUNK]
+        marks = ",".join("?" * len(chunk))
+        for rid, typ, name in db.execute(
+            "SELECT re.record_id,re.type,e.name FROM record_entities re "
+            "JOIN entities e ON e.id=re.entity_id "
+            f"WHERE re.record_id IN ({marks}) ORDER BY re.type,e.name",
+            chunk,
+        ):
+            key = "people" if typ == "person" else "projects" if typ == "project" else None
+            if key and name not in result[rid][key]:
+                result[rid][key].append(name)
     return result
 
 
-def _version(row, chain, names_map):
-    index = {r["assertion_id"]: i for i, r in enumerate(chain)}
-    i = index[row["assertion_id"]]
-    superseded_by = chain[i + 1]["assertion_id"] if i + 1 < len(chain) else None
+def _version(row, chain, names_map, superseded_by=_UNSET):
+    if superseded_by is _UNSET:
+        index = {r["assertion_id"]: i for i, r in enumerate(chain)}
+        i = index[row["assertion_id"]]
+        superseded_by = chain[i + 1]["assertion_id"] if i + 1 < len(chain) else None
     evidence = json.loads(row["evidence_json"])
     names = names_map.get(row["assertion_id"], {"people": [], "projects": []})
     return {
@@ -762,24 +865,30 @@ def _asof(path, actor, args):
     _, known_raw = _present(args, "known_at", "recorded_before", "transaction_at")
     known_iso = _parse_time(known_raw, "known_at") if known_raw is not None else None
     known = _dt(known_iso) if known_iso else None
+    limit = _limit(args.get("limit"))
     with closing(_connect(path)) as db, db:
         _schema(db)
         _repair(db)
         slots, single_id = _resolve_query(db, args)
-        if slots is None:
-            slots = _slot_ids(db, "1=1", ())
         picked = []
         if single_id is not None:
-            row = dict(db.execute(
-                "SELECT * FROM chronicle_assertions WHERE assertion_id=?",
-                (single_id,),
-            ).fetchone())
-            chain = _rows(db, row["fact_id"])
+            chain = _rows(db, slots[0])
+            row = next(r for r in chain if r["assertion_id"] == single_id)
             if _valid_at(row, query, known):
                 picked.append((row, chain))
         else:
-            for fact_id in slots:
-                chain = _rows(db, fact_id)
+            if slots is None:
+                chains = {}
+                for r in db.execute("SELECT * FROM chronicle_assertions"):
+                    row = dict(r)
+                    chains.setdefault(row["fact_id"], []).append(row)
+                for chain in chains.values():
+                    chain.sort(
+                        key=lambda r: (_dt(r["valid_from"]), _dt(r["recorded_at"]), r["seq"])
+                    )
+            else:
+                chains = _rows_for_slots(db, slots)
+            for chain in chains.values():
                 if known is not None:
                     visible = [r for r in chain if _dt(r["recorded_at"]) <= known]
                 else:
@@ -796,10 +905,9 @@ def _asof(path, actor, args):
             pair[0]["subject_norm"], pair[0]["predicate_norm"],
             pair[0]["valid_from"], pair[0]["assertion_id"],
         ))
-        items = []
-        for row, chain in picked:
-            items.extend(_versions(db, [row], chain))
-        items = items[:_limit(args.get("limit"))]
+        picked = picked[:limit]
+        names_map = _entity_names(db, [row["assertion_id"] for row, _ in picked])
+        items = [_version(row, chain, names_map) for row, chain in picked]
         item = items[0] if len(items) == 1 else None
         return {
             "items": items,
@@ -822,45 +930,47 @@ def _history(path, actor, args):
         _repair(db)
         slots, _single = _resolve_query(db, args)
         if slots is None:
-            all_rows = [dict(r) for r in db.execute(
-                "SELECT * FROM chronicle_assertions"
-            )]
-            chains = {}
-            for row in all_rows:
-                chains.setdefault(row["fact_id"], []).append(row)
-            for chain in chains.values():
-                chain.sort(key=lambda r: (
-                    _dt(r["valid_from"]), _dt(r["recorded_at"]), r["seq"]
-                ))
-            ordered = sorted(
-                all_rows,
-                key=lambda r: (_dt(r["valid_from"]), _dt(r["recorded_at"]), r["seq"]),
-            )
-            items = []
-            names_map = _entity_names(db, [r["assertion_id"] for r in ordered])
-            for row in ordered:
-                items.append(_version(row, chains[row["fact_id"]], names_map))
-            items = items[:_limit(args.get("limit"))]
+            limit = _limit(args.get("limit"))
+            rows = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT a.*, nxt.assertion_id AS superseded_by "
+                    "FROM chronicle_assertions a "
+                    "LEFT JOIN chronicle_assertions nxt ON nxt.supersedes = a.assertion_id "
+                    "ORDER BY a.valid_from, a.recorded_at, a.seq LIMIT ?",
+                    (limit,),
+                )
+            ]
+            names_map = _entity_names(db, [r["assertion_id"] for r in rows])
+            items = [
+                _version(row, None, names_map, superseded_by=row["superseded_by"])
+                for row in rows
+            ]
             return {"items": items, "count": len(items), "fact_id": None,
                     "fact_key": None, "current": None, "item": None}
+        chains = _rows_for_slots(db, slots)
         picked = []
         for fact_id in slots:
-            chain = _rows(db, fact_id)
+            chain = chains.get(fact_id, [])
             picked.extend((row, chain) for row in chain)
         picked.sort(key=lambda pair: (
             pair[0]["subject_norm"], pair[0]["predicate_norm"],
             _dt(pair[0]["valid_from"]), _dt(pair[0]["recorded_at"]), pair[0]["seq"],
         ))
-        items = []
-        for row, chain in picked:
-            items.extend(_versions(db, [row], chain))
         if "limit" in args:
-            items = items[:_limit(args.get("limit"), default=100)]
-        current = None
-        if len(slots) == 1:
-            chain = _rows(db, slots[0])
-            if chain:
-                current = _versions(db, [chain[-1]], chain)[0]
+            picked = picked[:_limit(args.get("limit"), default=100)]
+        single_chain = chains.get(slots[0], []) if len(slots) == 1 else []
+        current_row = single_chain[-1] if single_chain else None
+        entity_ids = [row["assertion_id"] for row, _ in picked]
+        if current_row is not None:
+            entity_ids.append(current_row["assertion_id"])
+        names_map = _entity_names(db, entity_ids)
+        items = [_version(row, chain, names_map) for row, chain in picked]
+        current = (
+            _version(current_row, single_chain, names_map)
+            if current_row is not None
+            else None
+        )
         return {
             "items": items,
             "count": len(items),
@@ -882,7 +992,6 @@ def run(path, actor, action, args):
         normalized = "asof"
     if normalized not in ("assert", "asof", "history"):
         raise ValueError(f"Unknown Chronicle action: {action}")
-    atlas.run(path, actor, "facts", {"limit": 1})
     if normalized == "assert":
         return _assert(path, actor, args)
     if normalized == "asof":
