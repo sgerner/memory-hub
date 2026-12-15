@@ -175,6 +175,16 @@ function parseJson(value, fallback) {
   if (value == null) {
     return fallback;
   }
+  if (typeof value === "string") {
+    if (!value.trim()) {
+      return fallback;
+    }
+    try {
+      return JSON.parse(value);
+    } catch (error) {
+      throw new Error(`Invalid JSON: ${error.message}`);
+    }
+  }
   return value;
 }
 
@@ -254,7 +264,10 @@ function validateCategories(categories) {
 
 function objectMetadata(value) {
   const parsed = parseJson(value, {});
-  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { ...parsed } : {};
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("metadata must be a JSON object");
+  }
+  return { ...parsed };
 }
 
 function storeMetadata(category, value) {
@@ -443,7 +456,7 @@ server.registerTool(
         limit: limit ?? 3,
         include_inactive: includeInactive ?? false,
         ...(explain ? { explain: true } : {}),
-        metadata: parseJson(metadata, {}),
+        metadata: objectMetadata(metadata),
         ...(parsedFilters ? { filters: parsedFilters } : {}),
       },
     });
@@ -609,7 +622,7 @@ server.registerTool(
         body: {
           content: content ?? null,
           source_agent: sourceAgent,
-          metadata: parseJson(metadata, {}),
+          metadata: objectMetadata(metadata),
         },
       })
     )
