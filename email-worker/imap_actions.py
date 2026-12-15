@@ -40,10 +40,10 @@ Safety rules enforced before every mutation:
 * a header fetch for the UID must yield the identity's Message-ID.
 
 MOVE allocates a fresh UID in the destination, so the new identity is
-never guessed: the COPYUID response is used when present, otherwise a
-pre-move destination UID snapshot is diffed and each new UID is verified
-by Message-ID. Exactly one mapping must verify or ``MoveMappingError``
-is raised.
+never guessed: the COPYUID response is verified directly by Message-ID
+when present; otherwise a bounded UIDNEXT range or Message-ID header
+search locates the destination UID and verifies it by Message-ID.
+Exactly one mapping must verify or ``MoveMappingError`` is raised.
 
 Archive priority: configured ``archive_folder`` first; otherwise, for
 Gmail accounts, moving to the All Mail folder (the standard IMAP way to
@@ -51,6 +51,7 @@ remove the INBOX label -- Gmail has no separate Archive folder by
 default); otherwise ``ArchiveNotConfiguredError`` and nothing changes.
 """
 import contextlib
+import heapq
 import re
 
 try:
@@ -436,32 +437,102 @@ class Provider:
             raise FolderNotFoundError(
                 f"destination folder is not a normal folder: {entry['name']}")
 
-    def _selected_uidvalidity(self, selected):
+    @staticmethod
+    def _selected_optional_uidvalidity(selected):
         value = None
         if hasattr(selected, "get"):
             value = selected.get(b"UIDVALIDITY")
             if value is None:
                 value = selected.get("UIDVALIDITY")
         text = _clean_str(value).strip() if value is not None else ""
-        if not text:
+        return _canonical_uidvalidity(text) if text else None
+
+    @staticmethod
+    def _selected_optional_int(selected, key, minimum=0):
+        value = None
+        if hasattr(selected, "get"):
+            value = selected.get(key.encode("ascii"))
+            if value is None:
+                value = selected.get(key)
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            parsed = value
+        else:
+            try:
+                parsed = int(_clean_str(value).strip())
+            except ValueError:
+                return None
+        return parsed if parsed >= minimum else None
+
+    def _selected_uidvalidity(self, selected):
+        validity = self._selected_optional_uidvalidity(selected)
+        if not validity:
             raise ProviderError("IMAP folder selection did not report UIDVALIDITY")
-        return _canonical_uidvalidity(text)
+        return validity
+
+    def _select_metadata(self, client, folder, readonly):
+        selected = client.select_folder(folder, readonly=readonly)
+        validity = self._selected_uidvalidity(selected)
+        uidnext = self._selected_optional_int(selected, "UIDNEXT", minimum=1)
+        exists = self._selected_optional_int(selected, "EXISTS", minimum=0)
+        return validity, uidnext, exists
 
     def _select(self, client, folder, readonly):
-        selected = client.select_folder(folder, readonly=readonly)
-        return self._selected_uidvalidity(selected)
+        validity, _uidnext, _exists = self._select_metadata(
+            client, folder, readonly=readonly)
+        return validity
 
-    def _search_uids(self, client, criteria):
-        found = client.search(criteria)
+    @staticmethod
+    def _parse_uids(found):
         uids = set()
         for value in found or []:
-            try:
-                uid = int(_clean_str(value).strip())
-            except ValueError:
+            if isinstance(value, bool):
                 continue
+            if isinstance(value, int):
+                uid = value
+            else:
+                try:
+                    uid = int(_clean_str(value).strip())
+                except ValueError:
+                    continue
             if uid > 0:
                 uids.add(uid)
-        return sorted(uids)
+        return uids
+
+    def _search_uids(self, client, criteria):
+        return sorted(self._parse_uids(client.search(criteria)))
+
+    def _list_page_uids(self, client, limit, before_uid, uidnext):
+        if before_uid is None and uidnext is None:
+            uids = self._parse_uids(client.search(["ALL"]))
+            return heapq.nlargest(limit, uids)
+
+        window = max(limit * 4, 200)
+        collected = set()
+
+        if before_uid is None:
+            low = max(1, uidnext - window)
+            found = self._parse_uids(client.search(["UID", f"{low}:*"]))
+            collected.update(found)
+            high = low - 1
+            window *= 2
+        else:
+            high = before_uid - 1
+
+        while len(collected) < limit and high >= 1:
+            low = max(1, high - window + 1)
+            found = self._parse_uids(client.search(["UID", f"{low}:{high}"]))
+            if before_uid is not None:
+                collected.update(uid for uid in found if uid < before_uid)
+            else:
+                collected.update(found)
+            if low == 1:
+                break
+            high = low - 1
+            window *= 2
+
+        return heapq.nlargest(limit, collected)
 
     def _fetch_one(self, client, uid):
         """Return (summary, flags|None) for uid in the selected folder, or None."""
@@ -537,14 +608,11 @@ class Provider:
             try:
                 entry = self._resolve_folder(self._folder_entries(client), wanted)
                 folder_name = entry["name"]
-                validity = self._select(client, folder_name, readonly=True)
-                if before_uid == 1:
+                validity, uidnext, exists = self._select_metadata(
+                    client, folder_name, readonly=True)
+                if before_uid == 1 or exists == 0:
                     return []
-                criteria = ["ALL"] if before_uid is None else ["UID", f"1:{before_uid - 1}"]
-                uids = self._search_uids(client, criteria)
-                if before_uid is not None:
-                    uids = [uid for uid in uids if uid < before_uid]
-                page_uids = sorted(uids, reverse=True)[:limit]
+                page_uids = self._list_page_uids(client, limit, before_uid, uidnext)
 
                 fetched = {}
                 if page_uids:
@@ -748,10 +816,11 @@ class Provider:
             raise InvalidIdentityError("destination folder is the source folder")
         self._validate_destination(dest_entry, entries)
 
-        # Verify source against the identity, then snapshot destination so a
-        # post-move UID can be mapped even when the server omits COPYUID.
+        # Verify source against the identity, then capture an optional
+        # destination UIDNEXT watermark without running SEARCH so a post-move
+        # UID can be mapped even when the server omits COPYUID.
         self._verify_message(client, identity, source, readonly=True)
-        dest_before_uids = self._snapshot_folder(client, dest)
+        dest_watermark = self._destination_watermark(client, dest)
         # Re-verify in the writable source selection immediately before moving.
         self._verify_message(client, identity, source, readonly=False)
 
@@ -766,7 +835,7 @@ class Provider:
                 copyuid = None
             else:
                 dest_uid, dest_validity = self._locate_moved_message(
-                    client, identity, dest, dest_before_uids, copyuid)
+                    client, identity, dest, dest_watermark, copyuid)
                 return self._move_result(identity, source, dest, dest_uid, dest_validity)
 
         # COPY fallback (single message only): copy, verify the destination
@@ -776,7 +845,7 @@ class Provider:
         raw_copy = client.copy([identity["uid"]], dest)
         copyuid = self._parse_copyuid(raw_copy) or copyuid
         dest_uid, dest_validity = self._locate_moved_message(
-            client, identity, dest, dest_before_uids, copyuid)
+            client, identity, dest, dest_watermark, copyuid)
         self._verify_message(client, identity, source, readonly=False)
         self._expunge_source_copy(client, identity["uid"])
         return self._move_result(identity, source, dest, dest_uid, dest_validity)
@@ -794,42 +863,71 @@ class Provider:
             "undo": {"folder": source},
         }
 
-    def _snapshot_folder(self, client, folder):
-        self._select(client, folder, readonly=True)
-        return set(self._search_uids(client, ["ALL"]))
+    def _destination_watermark(self, client, folder):
+        folder_status = getattr(client, "folder_status", None)
+        if callable(folder_status):
+            try:
+                status = folder_status(folder, ["UIDNEXT", "UIDVALIDITY"])
+                if hasattr(status, "get"):
+                    validity = self._selected_optional_uidvalidity(status)
+                    uidnext = self._selected_optional_int(
+                        status, "UIDNEXT", minimum=1)
+                    if validity is not None and uidnext is not None:
+                        return validity, uidnext
+            except Exception:
+                pass
+        validity, uidnext, _exists = self._select_metadata(
+            client, folder, readonly=True)
+        return validity, uidnext
 
-    def _locate_moved_message(self, client, identity, dest, before_uids, copyuid):
+    def _locate_moved_message(self, client, identity, dest, dest_watermark, copyuid):
         validity = self._select(client, dest, readonly=True)
-        if copyuid is not None and not _same_uidvalidity(
-                _canonical_uidvalidity(copyuid[0]), validity):
-            raise MoveMappingError(
-                "destination UIDVALIDITY does not match COPYUID response")
-        dest_uids = set(self._search_uids(client, ["ALL"]))
-
-        candidates = []
-        if copyuid is not None:
-            candidates.append(copyuid[1])
-        candidates.extend(sorted(dest_uids - set(before_uids)))
-
-        matches = []
         seen = set()
-        for candidate in candidates:
-            if candidate in seen:
-                continue
-            seen.add(candidate)
-            fetched = self._fetch_one(client, candidate)
-            if fetched is None:
-                continue
-            summary, _flags = fetched
-            if _normalize_message_id(summary.get("message_id")) == identity["message_id"]:
-                if copyuid is not None and candidate == copyuid[1]:
-                    return candidate, validity
-                matches.append(candidate)
-        if len(matches) == 1:
-            return matches[0], validity
 
-        # Last resort for servers/fakes whose ALL search cannot diff:
-        # HEADER-search the destination, still verifying by Message-ID.
+        if copyuid is not None:
+            if not _same_uidvalidity(_canonical_uidvalidity(copyuid[0]), validity):
+                raise MoveMappingError(
+                    "destination UIDVALIDITY does not match COPYUID response")
+            copy_dest_uid = copyuid[1]
+            if copy_dest_uid > 0:
+                seen.add(copy_dest_uid)
+                fetched = self._fetch_one(client, copy_dest_uid)
+                if fetched is not None:
+                    summary, _flags = fetched
+                    if _normalize_message_id(summary.get("message_id")) == identity["message_id"]:
+                        return copy_dest_uid, validity
+
+        dest_before_validity, dest_before_uidnext = dest_watermark or (None, None)
+        if (
+            dest_before_uidnext is not None
+            and dest_before_validity is not None
+            and _same_uidvalidity(dest_before_validity, validity)
+        ):
+            range_uids = sorted(
+                uid for uid in self._parse_uids(
+                    client.search(["UID", f"{dest_before_uidnext}:*"]))
+                if uid >= dest_before_uidnext
+            )
+            matches = []
+            for candidate in range_uids:
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                fetched = self._fetch_one(client, candidate)
+                if fetched is None:
+                    continue
+                summary, _flags = fetched
+                if _normalize_message_id(summary.get("message_id")) == identity["message_id"]:
+                    matches.append(candidate)
+            if len(matches) == 1:
+                return matches[0], validity
+            if len(matches) > 1:
+                raise MoveMappingError(
+                    "could not map moved message to exactly one destination UID "
+                    f"in folder {dest}")
+
+        # Fallback when COPYUID and bounded UIDNEXT range did not yield a
+        # unique match: HEADER-search the destination and verify by Message-ID.
         header_matches = []
         for candidate in self._search_by_message_id(client, identity):
             if candidate in seen:

@@ -38,7 +38,8 @@ def identity_for(folder="INBOX", uid=7, uidvalidity="99",
 class FakeIMAPClient:
     """In-memory IMAPClient stand-in with real MOVE/COPY UID behaviour."""
 
-    def __init__(self, folders=None, move_capable=True, return_copyuid=True):
+    def __init__(self, folders=None, move_capable=True, return_copyuid=True,
+                 include_uidnext=True, include_exists=True):
         # folders: {name: (flags, uidvalidity)}
         self.folders = {}
         for name, (flags, validity) in (folders or {}).items():
@@ -50,6 +51,8 @@ class FakeIMAPClient:
             }
         self.move_capable = move_capable
         self.return_copyuid = return_copyuid
+        self.include_uidnext = include_uidnext
+        self.include_exists = include_exists
         self.current = None
         self.calls = []
         self.extra_duplicate_on_move = False
@@ -100,18 +103,25 @@ class FakeIMAPClient:
             raise Exception(f"no such folder {name}")
         self.current = name
         self.calls.append(("select_folder", name, readonly))
-        return {b"UIDVALIDITY": self.folders[name]["uidvalidity"]}
+        box = self.folders[name]
+        result = {b"UIDVALIDITY": box["uidvalidity"]}
+        if self.include_uidnext:
+            result[b"UIDNEXT"] = box["next_uid"]
+        if self.include_exists:
+            result[b"EXISTS"] = len(box["messages"])
+        return result
 
     def search(self, criteria=("ALL",)):
+        self.calls.append(("search", list(criteria)))
         box = self.folders[self.current]
         uids = sorted(box["messages"])
+        if criteria and criteria[0] == "HEADER" and len(criteria) >= 3:
+            needle = str(criteria[2]).strip("<>")
+            return [
+                uid for uid in uids
+                if needle.encode() in box["messages"][uid]["headers"]
+            ]
         if getattr(self, "static_all_search", False):
-            if criteria and criteria[0] == "HEADER":
-                needle = str(criteria[2]).strip("<>")
-                return [
-                    uid for uid in uids
-                    if needle.encode() in box["messages"][uid]["headers"]
-                ]
             return [7]
         if criteria and criteria[0] == "UID" and len(criteria) > 1:
             text = str(criteria[1])
@@ -370,6 +380,73 @@ class ListTests(ProviderTestCase):
         with self.assertRaises(imap_actions.FolderNotFoundError):
             self.provider.list("NoSelect", 2)
 
+    def test_dense_folder_uses_single_bounded_uid_window(self):
+        fake = FakeIMAPClient(folders={"INBOX": ([b"\\Inbox"], 99)})
+        for uid in range(1, 501):
+            fake.add_message("INBOX", uid, f"msg-{uid}@example.test")
+        fake.folders["INBOX"]["next_uid"] = 501
+        provider = self.make_provider(fake=fake)
+
+        messages = provider.list("INBOX", limit=20)
+        self.assertEqual([m["uid"] for m in messages], list(range(500, 480, -1)))
+        self.assertEqual(
+            fake.calls_named("search"),
+            [("search", ["UID", "301:*"])],
+        )
+
+    def test_sparse_uid_gaps_expand_windows_without_skipping(self):
+        fake = FakeIMAPClient(folders={"INBOX": ([b"\\Inbox"], 99)})
+        sparse_uids = [5, 10, 500, 2000]
+        for uid in sparse_uids:
+            fake.add_message("INBOX", uid, f"msg-{uid}@example.test")
+        fake.folders["INBOX"]["next_uid"] = 5000
+        provider = self.make_provider(fake=fake)
+
+        messages = provider.list("INBOX", limit=3)
+        self.assertEqual([m["uid"] for m in messages], [2000, 500, 10])
+        searches = [criteria for _, criteria in fake.calls_named("search")]
+        self.assertGreater(len(searches), 1)
+        self.assertEqual(searches[0], ["UID", "4800:*"])
+        self.assertTrue(all(c[0] == "UID" for c in searches))
+        self.assertNotIn(["ALL"], searches)
+
+    def test_before_uid_pagination_uses_bounded_window_and_filters_high_uids(self):
+        fake = FakeIMAPClient(folders={"INBOX": ([b"\\Inbox"], 99)})
+        for uid in range(1, 601):
+            fake.add_message("INBOX", uid, f"msg-{uid}@example.test")
+        orig_search = fake.search
+
+        def quirky_search(criteria=("ALL",)):
+            # Simulate a quirky server that appends a UID >= before_uid.
+            return orig_search(criteria) + [600]
+
+        fake.search = quirky_search
+        provider = self.make_provider(fake=fake)
+
+        messages = provider.list("INBOX", limit=5, before_uid=550)
+        self.assertEqual([m["uid"] for m in messages], [549, 548, 547, 546, 545])
+        self.assertEqual(
+            fake.calls_named("search"),
+            [("search", ["UID", "350:549"])],
+        )
+
+    def test_exists_zero_returns_empty_without_search(self):
+        fake = FakeIMAPClient(folders={"INBOX": ([b"\\Inbox"], 99)})
+        provider = self.make_provider(fake=fake)
+
+        self.assertEqual(provider.list("INBOX", limit=20), [])
+        self.assertEqual(fake.calls_named("search"), [])
+
+    def test_missing_uidnext_falls_back_to_all_search(self):
+        fake = standard_fake(include_uidnext=False, include_exists=False)
+        for uid in (10, 20, 30, 40, 50):
+            fake.add_message("INBOX", uid, f"msg-{uid}@example.test")
+        provider = self.make_provider(fake=fake)
+
+        messages = provider.list("INBOX", limit=3)
+        self.assertEqual([m["uid"] for m in messages], [50, 40, 30])
+        self.assertEqual(fake.calls_named("search"), [("search", ["ALL"])])
+
 
 class FlagTests(ProviderTestCase):
     def test_enable_records_prior_state_for_undo(self):
@@ -438,18 +515,103 @@ class MoveTests(ProviderTestCase):
             "message_id": "msg-7@example.test",
         })
         self.assertEqual(result["undo"], {"folder": "INBOX"})
+        self.assertEqual(self.fake.calls_named("search"), [])
         self.assertFalse(self.fake.has_message("INBOX", 7))
         self.assertTrue(self.fake.has_message("Archive", 1000))
 
         undone = provider.move(result["identity"], **result["undo"])
         self.assertEqual(undone["identity"]["folder"], "INBOX")
         self.assertEqual(undone["undo"], {"folder": "Archive"})
+        self.assertEqual(self.fake.calls_named("search"), [])
+
+    def test_move_uses_folder_status_watermark_and_zero_searches_on_copyuid(self):
+        fake = standard_fake()
+        status_calls = []
+
+        def folder_status(folder, what):
+            status_calls.append((folder, list(what)))
+            box = fake.folders[folder]
+            return {b"UIDVALIDITY": box["uidvalidity"], b"UIDNEXT": box["next_uid"]}
+
+        fake.folder_status = folder_status
+        provider = self.make_provider(fake=fake)
+        result = provider.move(identity_for(), "Archive")
+        self.assertEqual(result["identity"]["uid"], 1000)
+        self.assertEqual(fake.calls_named("search"), [])
+        self.assertEqual(status_calls, [("Archive", ["UIDNEXT", "UIDVALIDITY"])])
 
     def test_move_without_copyuid_maps_by_snapshot_and_message_id(self):
         provider = self.make_provider(fake=standard_fake(return_copyuid=False))
         result = provider.move(identity_for(), "Archive")
         self.assertEqual(result["identity"]["uid"], 1000)
         self.assertEqual(result["identity"]["folder"], "Archive")
+        self.assertEqual(
+            self.fake.calls_named("search"),
+            [("search", ["UID", "1000:*"])],
+        )
+
+    def test_move_without_copyuid_or_uidnext_falls_back_to_header_search(self):
+        fake = standard_fake(return_copyuid=False, include_uidnext=False)
+        provider = self.make_provider(fake=fake)
+        result = provider.move(identity_for(), "Archive")
+        self.assertEqual(result["identity"]["uid"], 1000)
+        self.assertEqual(result["identity"]["folder"], "Archive")
+        searches = [criteria for _, criteria in fake.calls_named("search")]
+        self.assertTrue(searches)
+        self.assertTrue(all(c[0] == "HEADER" for c in searches))
+        self.assertNotIn(["ALL"], searches)
+
+    def test_move_uidvalidity_rotation_skips_uidnext_range_and_uses_header_search(self):
+        fake = standard_fake(return_copyuid=False)
+        orig_move = fake.move
+
+        def rotating_move(uids, folder):
+            result = orig_move(uids, folder)
+            fake.folders[folder]["uidvalidity"] = 999
+            return result
+
+        fake.move = rotating_move
+        provider = self.make_provider(fake=fake)
+        result = provider.move(identity_for(), "Archive")
+        self.assertEqual(result["identity"]["uid"], 1000)
+        self.assertEqual(result["identity"]["uidvalidity"], "999")
+        searches = [criteria for _, criteria in fake.calls_named("search")]
+        self.assertTrue(searches)
+        self.assertTrue(all(c[0] == "HEADER" for c in searches))
+
+    def test_move_copyuid_uid_mismatch_falls_back_to_uidnext_search(self):
+        fake = standard_fake()
+        fake.add_message("Archive", 900, "other@example.test")
+        orig_move = fake.move
+
+        def wrong_copyuid_move(uids, folder):
+            orig_move(uids, folder)
+            # Report wrong destination UID 900 (different Message-ID).
+            return b"[COPYUID 55 7 900]"
+
+        fake.move = wrong_copyuid_move
+        provider = self.make_provider(fake=fake)
+        result = provider.move(identity_for(), "Archive")
+        self.assertEqual(result["identity"]["uid"], 1000)
+        self.assertEqual(
+            fake.calls_named("search"),
+            [("search", ["UID", "1000:*"])],
+        )
+
+    def test_move_copyuid_uidvalidity_mismatch_raises_without_expunging_source(self):
+        fake = standard_fake(move_capable=False)
+        orig_copy = fake.copy
+
+        def wrong_validity_copy(uids, folder):
+            orig_copy(uids, folder)
+            return b"[COPYUID 999 7 1000]"
+
+        fake.copy = wrong_validity_copy
+        provider = self.make_provider(fake=fake)
+        with self.assertRaises(imap_actions.MoveMappingError):
+            provider.move(identity_for(), "Archive")
+        self.assertTrue(fake.has_message("INBOX", 7))
+        self.assertEqual(fake.calls_named("expunge"), [])
 
     def test_move_mapping_falls_back_to_header_search(self):
         fake = standard_fake(return_copyuid=False)
@@ -479,14 +641,20 @@ class MoveTests(ProviderTestCase):
         self.assertEqual(fake.calls_named("copy"), [])
 
     def test_ambiguous_copy_mapping_leaves_source_intact(self):
-        fake = standard_fake(move_capable=False, return_copyuid=False)
-        fake.extra_duplicate_on_move = True
-        provider = self.make_provider(fake=fake)
-        with self.assertRaises(imap_actions.MoveMappingError):
-            provider.move(identity_for(), "Archive")
-        # The copy fallback must not delete the source when mapping failed.
-        self.assertTrue(fake.has_message("INBOX", 7))
-        self.assertEqual(fake.calls_named("expunge"), [])
+        for include_uidnext in (True, False):
+            with self.subTest(include_uidnext=include_uidnext):
+                fake = standard_fake(
+                    move_capable=False,
+                    return_copyuid=False,
+                    include_uidnext=include_uidnext,
+                )
+                fake.extra_duplicate_on_move = True
+                provider = self.make_provider(fake=fake)
+                with self.assertRaises(imap_actions.MoveMappingError):
+                    provider.move(identity_for(), "Archive")
+                # The copy fallback must not delete the source when mapping failed.
+                self.assertTrue(fake.has_message("INBOX", 7))
+                self.assertEqual(fake.calls_named("expunge"), [])
 
     def test_destination_validation_blocks_mutation(self):
         provider = self.make_provider()
@@ -519,6 +687,7 @@ class ArchiveTests(ProviderTestCase):
         result = provider.archive(identity_for())
         self.assertEqual(result["identity"]["folder"], "Archive")
         self.assertEqual(result["undo"], {"folder": "INBOX"})
+        self.assertEqual(self.fake.calls_named("search"), [])
 
     def test_configured_archive_folder_must_exist(self):
         provider = self.make_provider(acct=account(archive_folder="Missing"))
@@ -548,6 +717,7 @@ class ArchiveTests(ProviderTestCase):
         self.assertEqual(
             fake.calls_named("move"),
             [("move", [7], "[Gmail]/All Mail")])
+        self.assertEqual(fake.calls_named("search"), [])
 
     def test_gmail_already_in_all_mail_is_verified_noop(self):
         fake = FakeIMAPClient(folders={
