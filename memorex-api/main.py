@@ -2918,6 +2918,27 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
                 if not cur.fetchone()['to_regclass']:
                     raise HTTPException(status_code=404, detail="Memory not found")
 
+                cur.execute(
+                    f"SELECT superseded_by_category, superseded_by_id FROM {prev_table_name} WHERE id = %s FOR UPDATE",
+                    (previous_id,),
+                )
+                prev_lock_row = cur.fetchone()
+                if not prev_lock_row:
+                    raise HTTPException(status_code=404, detail="Memory not found")
+                existing_superseded_by_id = str(prev_lock_row.get("superseded_by_id") or "").strip()
+                if existing_superseded_by_id:
+                    existing_superseded_by_category = (
+                        str(prev_lock_row.get("superseded_by_category") or "").strip()
+                        or data.previous_category
+                    )
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Memory {data.previous_category}/{data.previous_id} has already been superseded by "
+                            f"{existing_superseded_by_category}/{existing_superseded_by_id}"
+                        ),
+                    )
+
                 cur.execute(f"UPDATE {prev_table_name} SET {set_sql} WHERE id = %s", set_vals)
                 if cur.rowcount == 0:
                     raise HTTPException(status_code=404, detail="Memory not found")
