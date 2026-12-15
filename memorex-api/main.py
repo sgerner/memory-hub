@@ -3050,8 +3050,6 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
                 for where_sql, values in delete_attempts:
                     cur.execute(f"DELETE FROM {table_name} WHERE {where_sql} RETURNING id", values)
                     deleted_ids.extend(row["id"] for row in cur.fetchall())
-                    if deleted_ids:
-                        break
             conn.commit()
         invalidate_search_cache("emails")
         return {"success": True, "deleted_count": len(deleted_ids), "deleted_ids": deleted_ids}
