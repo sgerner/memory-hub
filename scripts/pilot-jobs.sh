@@ -6,6 +6,12 @@ cd "$(dirname "$0")/.."
 export HUB_HOME=${HUB_HOME:-"$HOME/.local/share/personal-hub"}
 case "${1:-}" in
     events)
+        if [[ -n "${HUB_AGENT_TOKEN:-}" ]]; then
+            export HUB_AGENT_TOKEN
+        fi
+        if [[ -n "${HUB_AGENT_URL:-}" ]]; then
+            export HUB_AGENT_URL
+        fi
         exec python3 scripts/hub-pump.py --history-batches 3 --limit 100
         ;;
     headers)

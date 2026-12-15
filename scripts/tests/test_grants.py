@@ -25,3 +25,17 @@ def test_grants(tmp_path, monkeypatch):
     assert run("revoke", "test").returncode == 0
     assert not token.exists() and json.loads(policy.read_text()) == {}
     assert run("issue","../bad","--profile","monitor").returncode != 0
+
+
+def test_install_creates_parent_dir_with_0700(tmp_path):
+    import runpy
+
+    grant = runpy.run_path(str(Path(__file__).parents[1] / "hub-grant.py"))
+    target = tmp_path / "clients" / "demo"
+    assert not target.parent.exists()
+    grant["install"](target, "secret-value")
+    assert target.parent.is_dir()
+    assert target.parent.stat().st_mode & 0o777 == 0o700
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert target.read_text() == "secret-value"
+

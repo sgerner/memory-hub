@@ -427,3 +427,122 @@ def test_process_100_events_subprocess_budget(monkeypatch):
     assert len(spawns) <= 12
     assert len(http_calls) == 200
 
+
+def test_main_uses_env_token_without_operator_file(tmp_path, monkeypatch, capsys):
+    import os
+
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["main"].__globals__
+    seen = {}
+
+    def fake_process(limit):
+        seen["limit"] = limit
+        seen["token"] = os.environ.get("HUB_AGENT_TOKEN")
+        seen["url"] = os.environ.get("HUB_AGENT_URL")
+        return {"processed": 0, "failed": 0}
+
+    monkeypatch.setitem(env, "process", fake_process)
+    monkeypatch.setitem(env, "research", lambda: 0)
+    monkeypatch.setenv("HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("HUB_AGENT_TOKEN", "env-operator-token-value")
+    monkeypatch.delenv("HUB_AGENT_URL", raising=False)
+    monkeypatch.setattr("sys.argv", ["hub-pump.py", "--limit", "10"])
+
+    pump["main"]()
+    out = capsys.readouterr()
+    assert seen == {
+        "limit": 10,
+        "token": "env-operator-token-value",
+        "url": "http://127.0.0.1:3122",
+    }
+    assert json.loads(out.out) == {"processed": 0, "failed": 0, "monitors": 0}
+    assert "env-operator-token-value" not in out.out
+    assert "env-operator-token-value" not in out.err
+
+
+def test_main_falls_back_to_operator_file_and_errors_when_missing(
+    tmp_path, monkeypatch, capsys
+):
+    import os
+    import pytest
+
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["main"].__globals__
+    seen = {}
+
+    def fake_process(limit):
+        seen["token"] = os.environ.get("HUB_AGENT_TOKEN")
+        seen["url"] = os.environ.get("HUB_AGENT_URL")
+        return {"processed": 1, "failed": 0}
+
+    monkeypatch.setitem(env, "process", fake_process)
+    monkeypatch.setitem(env, "research", lambda: 0)
+    monkeypatch.setenv("HUB_HOME", str(tmp_path))
+    monkeypatch.delenv("HUB_AGENT_TOKEN", raising=False)
+    monkeypatch.delenv("HUB_AGENT_URL", raising=False)
+    monkeypatch.setattr("sys.argv", ["hub-pump.py", "--limit", "10"])
+
+    # Missing both env token and clients/operator must exit non-zero with concise stderr.
+    with pytest.raises(SystemExit) as exc_info:
+        pump["main"]()
+    assert exc_info.value.code != 0
+    captured = capsys.readouterr()
+    assert "HUB_AGENT_TOKEN" in captured.err
+    assert "clients/operator" in captured.err
+
+    # Fallback to clients/operator when HUB_AGENT_TOKEN is unset.
+    clients = tmp_path / "clients"
+    clients.mkdir(mode=0o700)
+    (clients / "operator").write_text("file-operator-token\n")
+    pump["main"]()
+    captured = capsys.readouterr()
+    assert seen == {
+        "token": "file-operator-token",
+        "url": "http://127.0.0.1:3122",
+    }
+    assert json.loads(captured.out) == {"processed": 1, "failed": 0, "monitors": 0}
+    assert "file-operator-token" not in captured.out
+    assert "file-operator-token" not in captured.err
+
+
+def test_main_preserves_custom_agent_url_and_defaults_when_unset(
+    tmp_path, monkeypatch, capsys
+):
+    import os
+
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["main"].__globals__
+    seen_urls = []
+
+    def fake_process(limit):
+        seen_urls.append(os.environ.get("HUB_AGENT_URL"))
+        return {"processed": 0, "failed": 0}
+
+    monkeypatch.setitem(env, "process", fake_process)
+    monkeypatch.setitem(env, "research", lambda: 0)
+    monkeypatch.setenv("HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("HUB_AGENT_TOKEN", "env-token")
+    monkeypatch.setattr("sys.argv", ["hub-pump.py", "--limit", "10"])
+
+    # Custom URL is preserved.
+    monkeypatch.setenv("HUB_AGENT_URL", "http://127.0.0.1:4122")
+    pump["main"]()
+    capsys.readouterr()
+
+    # Blank URL falls back to default.
+    monkeypatch.setenv("HUB_AGENT_URL", "   ")
+    pump["main"]()
+    capsys.readouterr()
+
+    # Unset URL falls back to default.
+    monkeypatch.delenv("HUB_AGENT_URL", raising=False)
+    pump["main"]()
+    capsys.readouterr()
+
+    assert seen_urls == [
+        "http://127.0.0.1:4122",
+        "http://127.0.0.1:3122",
+        "http://127.0.0.1:3122",
+    ]
+
+
