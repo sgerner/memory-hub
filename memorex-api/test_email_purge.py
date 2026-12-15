@@ -46,5 +46,43 @@ class PurgeTests(unittest.TestCase):
             api.delete_email(api.EmailDelete(account="mine", folder="Trash", uid="312", subject="Letter"))
         self.assertEqual(cursor.execute.call_count, 1)
 
+    def test_delete_email_matches_bracketed_and_mixed_case_message_id_in_target_account(self):
+        for query_message_id in ("<abc-123@example.com>", "abc-123@example.com", "ABC-123@EXAMPLE.COM"):
+            with self.subTest(query_message_id=query_message_id):
+                rows = [
+                    dict(id=1, account="mine", message_id="<Abc-123@Example.com>"),
+                    dict(id=2, account="mine", message_id="ABC-123@example.com"),
+                    dict(id=3, account="other", message_id="abc-123@example.com"),
+                ]
+                executed_sql = []
+                cursor = MagicMock()
+
+                def execute(sql, values):
+                    executed_sql.append((sql, list(values)))
+                    self.assertIn("account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s", sql)
+                    target_account, target_key = values
+                    deleted = [
+                        row for row in rows
+                        if row["account"] == target_account
+                        and api._mail_message_key(row.get("message_id")) == target_key
+                    ]
+                    cursor.fetchall.return_value = [{"id": row["id"]} for row in deleted]
+                    for row in deleted:
+                        rows.remove(row)
+
+                cursor.execute.side_effect = execute
+                conn = MagicMock()
+                conn.cursor.return_value.__enter__.return_value = cursor
+                with patch.object(api, "get_db_connection") as db, \
+                     patch.object(api, "existing_columns", return_value={"account", "message_id"}), \
+                     patch.object(api, "invalidate_search_cache"):
+                    db.return_value.__enter__.return_value = conn
+                    result = api.delete_email(api.EmailDelete(account="mine", message_id=query_message_id))
+
+                self.assertEqual(result["deleted_ids"], [1, 2])
+                self.assertEqual(result["deleted_count"], 2)
+                self.assertEqual([r["id"] for r in rows], [3])
+                self.assertEqual(executed_sql[0][1], ["mine", "abc-123@example.com"])
+
 if __name__ == "__main__":
     unittest.main()
