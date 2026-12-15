@@ -2,12 +2,13 @@
 	import { enhance } from '$app/forms';
 	import { goto } from '$app/navigation';
 	import Icon from '$lib/Icon.svelte';
-	import { untrack } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade, fly } from 'svelte/transition';
 	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
 	import { memoryHref, supersessionTarget } from '$lib/memory-reader';
 	import { formatRecallDiagnostics, formatScoreBreakdown, resolveRowScore } from '$lib/recall-explain';
+	import { formatFocusShortcut, isMemoryFocusShortcut } from '$lib/shortcuts';
 
 	let { data, form } = $props();
 
@@ -95,9 +96,13 @@
 		documents: { title: 'Documents', icon: 'file' },
 		code: { title: 'Code', icon: 'code' }
 	};
+	let shortcutLabel = $state<'⌘K' | 'Ctrl+K'>('Ctrl+K');
+	onMount(() => {
+		const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+		shortcutLabel = formatFocusShortcut(nav.userAgentData?.platform || navigator.platform || navigator.userAgent);
+	});
 	function shortcut(event: KeyboardEvent) {
-		if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey ||
-			(event.target instanceof HTMLElement && event.target.closest('textarea, input, select, [contenteditable]'))) return;
+		if (!isMemoryFocusShortcut(event)) return;
 		event.preventDefault();
 		(recording ? recordInput : queryInput)?.focus();
 	}
@@ -144,14 +149,14 @@
 				<span class="text-surface-300"><Icon name="search" size={22}/></span>
 				<span class="sr-only">Search query</span>
 				<textarea bind:this={queryInput} id="query-input" class="field-sizing-content min-h-11 max-h-32 w-full resize-none bg-transparent py-2.5 outline-none placeholder:text-surface-300"
-					name="query" rows="1" placeholder="Search your memories…" required
+					name="query" rows="1" placeholder="Search your memories…" aria-keyshortcuts="Control+K Meta+K" required
 					onkeydown={(e) => {
 						if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
 							e.preventDefault();
 							if (!pendingAction) e.currentTarget.form?.requestSubmit();
 						}
 					}}>{form?.operation === 'recall' ? form.query : ''}</textarea>
-				<kbd class="badge preset-tonal hidden lg:inline-flex">/</kbd>
+				<kbd aria-hidden="true" class="badge preset-tonal hidden shrink-0 whitespace-nowrap select-none lg:inline-flex">{shortcutLabel}</kbd>
 			</label>
 			<select bind:value={searchCategory} id="query-category" class="select min-h-11 min-w-0 text-sm" aria-label="Search category" name="category">
 				<option value="">All categories</option>
@@ -170,7 +175,7 @@
 		<form method="POST" action="?/store" use:enhance={makeEnhancer('store')} aria-busy={actionBusy('store')} class="space-y-4" in:fly={{ y: 6, duration }}>
 			<label class="label">
 				<span>Memory content</span>
-				<textarea bind:this={recordInput} bind:value={draft} id="record-content" class="textarea min-h-28" name="content" placeholder="What should your agents remember?" required></textarea>
+				<textarea bind:this={recordInput} bind:value={draft} id="record-content" class="textarea min-h-28" name="content" placeholder="What should your agents remember?" aria-keyshortcuts="Control+K Meta+K" required></textarea>
 			</label>
 			<div class="grid gap-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
 				<label class="label">Memory kind
