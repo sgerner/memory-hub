@@ -444,6 +444,302 @@ def test_startup_and_background_reconciler_drain_pending(client, monkeypatch):
             thread.join(timeout=1.0)
 
 
+@pytest.mark.parametrize("status_code", [400, 422])
+def test_permanent_relocate_validation_http_error_clears_lock_and_raises_409(client, monkeypatch, status_code):
+    moved = dict(ID, uid=9, folder="Archive")
+    client.archive.return_value = {"identity": moved, "undo": {"folder": "INBOX"}}
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    backend = Mock(side_effect=_http_error(status_code))
+    monkeypatch.setattr(mail, "backend", backend)
+
+    with pytest.raises(mail.Error) as exc:
+        call("archive", request_id=f"perm-{status_code}-1", memory_id="4")
+    assert exc.value.status == 409
+
+    with mail.closing(mail.journal()) as db:
+        row = db.execute(
+            "SELECT status, relocation, reversal, sync_attempts FROM actions WHERE request_id=?",
+            (f"perm-{status_code}-1",),
+        ).fetchone()
+        assert row["status"] == "sync_failed"
+        assert row["relocation"] is None
+        assert row["reversal"] is None
+        assert row["sync_attempts"] == 1
+
+    # Email is no longer blocked by a permanent relocation lock.
+    res = call("flag", request_id=f"perm-{status_code}-2", memory_id="4", flag="seen", enabled=True)
+    assert res["status"] == "completed"
+
+
+def test_reconcile_pending_accounts_clears_400_and_422_and_unblocks_writes(monkeypatch, tmp_path):
+    policy = _multi_account_policy(["alpha", "beta"])
+    monkeypatch.setenv("MEMORY_MAIL_ADMIN_TOKEN", ADMIN)
+    monkeypatch.setattr(mail, "JOURNAL", str(tmp_path / "journal"))
+
+    identities = {
+        "101": dict(account="alpha", folder="INBOX", uid=101, uidvalidity="1", message_id="101@example.org"),
+        "102": dict(account="alpha", folder="INBOX", uid=102, uidvalidity="1", message_id="102@example.org"),
+        "201": dict(account="beta", folder="INBOX", uid=201, uidvalidity="1", message_id="201@example.org"),
+    }
+    monkeypatch.setattr(mail.worker, "fetch_backend_memory", lambda mid: {"id": mid, "metadata": identities[mid]})
+    prov = Mock(spec=["flag"])
+    prov.flag.side_effect = lambda cur, flag, enabled: {"identity": cur, "undo": {"flag": flag, "enabled": not enabled}}
+    monkeypatch.setattr(mail, "provider", lambda *args: prov)
+
+    with mail.closing(mail.journal()) as db, db:
+        for act_id, acct, mid in [("a-400", "alpha", "101"), ("a-422", "alpha", "102"), ("b-ok", "beta", "201")]:
+            reloc = json.dumps(dict(memory_id=mid, previous=identities[mid], **dict(identities[mid], folder="Archive", uid=int(mid) + 1000)))
+            db.execute(
+                """INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status,reversal,relocation)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (act_id, "agent", acct, "archive", f"req-{act_id}", f"fp-{act_id}",
+                 f"memory:{mid}", "sync_pending", json.dumps([mid, identities[mid], {"folder": "INBOX"}]), reloc),
+            )
+
+    def fake_backend(route, **kwargs):
+        assert route == "relocate"
+        if kwargs["memory_id"] == "101":
+            raise _http_error(400)
+        if kwargs["memory_id"] == "102":
+            raise _http_error(422)
+        return {}
+
+    backend = Mock(side_effect=fake_backend)
+    monkeypatch.setattr(mail, "backend", backend)
+
+    mail.reconcile_pending_accounts()
+    assert backend.call_count == 3
+
+    with mail.closing(mail.journal()) as db:
+        rows = {
+            r["action_id"]: dict(r)
+            for r in db.execute("SELECT action_id, status, relocation, reversal, sync_attempts FROM actions")
+        }
+    assert rows["a-400"] == {"action_id": "a-400", "status": "sync_failed", "relocation": None, "reversal": None, "sync_attempts": 1}
+    assert rows["a-422"] == {"action_id": "a-422", "status": "sync_failed", "relocation": None, "reversal": None, "sync_attempts": 1}
+    assert rows["b-ok"]["status"] == "completed"
+    assert rows["b-ok"]["relocation"] is None
+    assert rows["b-ok"]["sync_attempts"] == 1
+
+    actor, rules = mail.authenticate("Bearer " + TOKEN, policy)
+    for acct, mid in [("alpha", "101"), ("alpha", "102"), ("beta", "201")]:
+        res = mail.dispatch(
+            "flag",
+            {"account": acct, "memory_id": mid, "request_id": f"flag-{mid}", "flag": "seen", "enabled": True},
+            actor,
+            rules,
+            policy,
+        )
+        assert res["status"] == "completed"
+
+
+@pytest.mark.parametrize("bad_relocation", ["{not-json", "null", "[1, 2]", "\"text\"", "123"])
+def test_malformed_or_non_dict_relocation_recovered_during_reconcile_and_unblocks_writes(monkeypatch, tmp_path, bad_relocation):
+    policy = _multi_account_policy(["alpha", "beta"])
+    monkeypatch.setenv("MEMORY_MAIL_ADMIN_TOKEN", ADMIN)
+    monkeypatch.setattr(mail, "JOURNAL", str(tmp_path / "journal"))
+
+    identities = {
+        "101": dict(account="alpha", folder="INBOX", uid=101, uidvalidity="1", message_id="101@example.org"),
+        "201": dict(account="beta", folder="INBOX", uid=201, uidvalidity="1", message_id="201@example.org"),
+    }
+    monkeypatch.setattr(mail.worker, "fetch_backend_memory", lambda mid: {"id": mid, "metadata": identities[mid]})
+    prov = Mock(spec=["flag"])
+    prov.flag.side_effect = lambda cur, flag, enabled: {"identity": cur, "undo": {"flag": flag, "enabled": not enabled}}
+    monkeypatch.setattr(mail, "provider", lambda *args: prov)
+
+    valid_reloc = json.dumps(dict(memory_id="201", previous=identities["201"], **dict(identities["201"], folder="Archive", uid=1201)))
+    with mail.closing(mail.journal()) as db, db:
+        db.execute(
+            """INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status,reversal,relocation)
+               VALUES('a-bad','agent','alpha','archive','r-a','fp-a','memory:101','sync_pending','["undo"]',?)""",
+            (bad_relocation,),
+        )
+        db.execute(
+            """INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status,relocation)
+               VALUES('b-good','agent','beta','archive','r-b','fp-b','memory:201','sync_pending',?)""",
+            (valid_reloc,),
+        )
+
+    backend = Mock(return_value={})
+    monkeypatch.setattr(mail, "backend", backend)
+
+    mail.reconcile_pending_accounts()
+    # Backend is called only for beta's valid relocation, never for alpha's invalid JSON.
+    assert backend.call_count == 1
+    assert backend.call_args.kwargs["memory_id"] == "201"
+
+    with mail.closing(mail.journal()) as db:
+        rows = {
+            r["action_id"]: dict(r)
+            for r in db.execute("SELECT action_id, status, relocation, reversal, sync_attempts FROM actions")
+        }
+    assert rows["a-bad"] == {"action_id": "a-bad", "status": "sync_failed", "relocation": None, "reversal": None, "sync_attempts": 1}
+    assert rows["b-good"]["status"] == "completed"
+    assert rows["b-good"]["relocation"] is None
+    assert rows["b-good"]["sync_attempts"] == 1
+
+    actor, rules = mail.authenticate("Bearer " + TOKEN, policy)
+    for acct, mid in [("alpha", "101"), ("beta", "201")]:
+        res = mail.dispatch(
+            "flag",
+            {"account": acct, "memory_id": mid, "request_id": f"after-{mid}", "flag": "seen", "enabled": True},
+            actor,
+            rules,
+            policy,
+        )
+        assert res["status"] == "completed"
+
+
+def test_startup_recovers_malformed_and_non_dict_relocations_without_crashing(client, monkeypatch):
+    valid_reloc = json.dumps(dict(memory_id="52", previous=ID, **dict(ID, account="two", uid=52)))
+    with mail.closing(mail.journal()) as db, db:
+        db.execute(
+            """INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status,reversal,relocation)
+               VALUES('bad-json','agent','one','archive','r-bad-1','fp-bad-1','memory:50','sync_pending','["undo"]','{broken')"""
+        )
+        db.execute(
+            """INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status,reversal,relocation)
+               VALUES('non-dict','agent','one','archive','r-bad-2','fp-bad-2','memory:51','sync_pending','["undo"]','[1,2]')"""
+        )
+        db.execute(
+            """INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status,relocation)
+               VALUES('good-two','agent','two','archive','r-good','fp-good','memory:52','sync_pending',?)""",
+            (valid_reloc,),
+        )
+
+    backend = Mock(return_value={})
+    monkeypatch.setattr(mail, "backend", backend)
+    stop_event = threading.Event()
+    monkeypatch.setattr(
+        mail,
+        "start_reconciler",
+        lambda: mail.threading.Thread(
+            target=mail._reconcile_loop,
+            kwargs={"interval": 0.05, "stop_event": stop_event},
+            daemon=True,
+        ),
+    )
+
+    thread = mail.startup()
+    try:
+        assert thread.daemon is True
+        assert backend.call_count == 1
+        assert backend.call_args.kwargs["memory_id"] == "52"
+        with mail.closing(mail.journal()) as db:
+            rows = {
+                r["action_id"]: dict(r)
+                for r in db.execute("SELECT action_id, status, relocation, reversal, sync_attempts FROM actions")
+            }
+        assert rows["bad-json"] == {"action_id": "bad-json", "status": "sync_failed", "relocation": None, "reversal": None, "sync_attempts": 1}
+        assert rows["non-dict"] == {"action_id": "non-dict", "status": "sync_failed", "relocation": None, "reversal": None, "sync_attempts": 1}
+        assert rows["good-two"]["status"] == "completed"
+        assert rows["good-two"]["relocation"] is None
+    finally:
+        stop_event.set()
+        if thread.is_alive():
+            thread.join(timeout=1.0)
+
+
+def test_multi_account_reconcile_and_history_continue_past_transient_account(monkeypatch, tmp_path):
+    policy = _multi_account_policy(["alpha", "beta"])
+    monkeypatch.setenv("MEMORY_MAIL_ADMIN_TOKEN", ADMIN)
+    monkeypatch.setattr(mail, "JOURNAL", str(tmp_path / "journal"))
+
+    identities = {
+        "101": dict(account="alpha", folder="INBOX", uid=101, uidvalidity="1", message_id="101@example.org"),
+        "102": dict(account="alpha", folder="INBOX", uid=102, uidvalidity="1", message_id="102@example.org"),
+        "201": dict(account="beta", folder="INBOX", uid=201, uidvalidity="1", message_id="201@example.org"),
+        "202": dict(account="beta", folder="INBOX", uid=202, uidvalidity="1", message_id="202@example.org"),
+    }
+    monkeypatch.setattr(mail.worker, "fetch_backend_memory", lambda mid: {"id": mid, "metadata": identities[mid]})
+    prov = Mock(spec=["flag"])
+    prov.flag.side_effect = lambda cur, flag, enabled: {"identity": cur, "undo": {"flag": flag, "enabled": not enabled}}
+    monkeypatch.setattr(mail, "provider", lambda *args: prov)
+
+    def seed_row(act_id, acct, mid):
+        reloc = json.dumps(dict(memory_id=mid, previous=identities[mid], **dict(identities[mid], folder="Archive", uid=int(mid) + 1000)))
+        with mail.closing(mail.journal()) as db, db:
+            db.execute(
+                """INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status,relocation)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                (act_id, "agent", acct, "archive", f"req-{act_id}", f"fp-{act_id}", f"memory:{mid}", "sync_pending", reloc),
+            )
+
+    # Seed two pending rows on alpha and one on beta for reconcile_pending_accounts().
+    seed_row("a1", "alpha", "101")
+    seed_row("a2", "alpha", "102")
+    seed_row("b1", "beta", "201")
+
+    journal_locked = []
+
+    def fake_backend(route, **kwargs):
+        assert route == "relocate"
+        journal_locked.append(mail.JOURNAL_LOCK.locked())
+        if kwargs["account"] == "alpha":
+            raise _http_error(503)
+        return {}
+
+    backend = Mock(side_effect=fake_backend)
+    monkeypatch.setattr(mail, "backend", backend)
+
+    mail.reconcile_pending_accounts()
+    # Alpha stops after its first transient error; beta still reconciles.
+    assert backend.call_count == 2
+    assert journal_locked == [False, False]
+    with mail.closing(mail.journal()) as db:
+        rows = {
+            r["action_id"]: (r["status"], r["sync_attempts"])
+            for r in db.execute("SELECT action_id, status, sync_attempts FROM actions")
+        }
+    assert rows["a1"] == ("sync_pending", 1)
+    assert rows["a2"] == ("sync_pending", 0)
+    assert rows["b1"] == ("completed", 1)
+
+    actor, rules = mail.authenticate("Bearer " + TOKEN, policy)
+    # Beta write succeeds because beta was reconciled; alpha target remains locked.
+    res = mail.dispatch(
+        "flag",
+        {"account": "beta", "memory_id": "201", "request_id": "flag-b1", "flag": "seen", "enabled": True},
+        actor,
+        rules,
+        policy,
+    )
+    assert res["status"] == "completed"
+    with pytest.raises(mail.Error, match="Mailbox location update pending") as exc:
+        mail.dispatch(
+            "flag",
+            {"account": "alpha", "memory_id": "101", "request_id": "flag-a1", "flag": "seen", "enabled": True},
+            actor,
+            rules,
+            policy,
+        )
+    assert exc.value.status == 409
+
+    # Seed another pending row on beta and verify multi-account history does not break on alpha's transient error.
+    seed_row("b2", "beta", "202")
+    hist = mail.dispatch("history", {}, actor, rules, policy)
+    by_id = {item["action_id"]: item for item in hist["actions"]}
+    assert by_id["b2"]["status"] == "completed"
+    assert by_id["a1"]["status"] == "sync_pending"
+    assert by_id["a2"]["status"] == "sync_pending"
+    # Alpha made one more attempt (rotating to a2), beta reconciled b2.
+    assert backend.call_count == 4
+    with mail.closing(mail.journal()) as db:
+        attempts = dict(db.execute("SELECT action_id, sync_attempts FROM actions WHERE account='alpha'").fetchall())
+    assert attempts == {"a1": 1, "a2": 1}
+
+    # Subsequent write on beta's newly reconciled target succeeds.
+    res2 = mail.dispatch(
+        "flag",
+        {"account": "beta", "memory_id": "202", "request_id": "flag-b2", "flag": "seen", "enabled": True},
+        actor,
+        rules,
+        policy,
+    )
+    assert res2["status"] == "completed"
+
+
 @pytest.mark.parametrize("exc_factory,expected_status", [
     (lambda: __import__("gmail_actions").GmailSubmissionNotStarted("read failed"), 409),
     (lambda: __import__("mail_drafts").DraftNotFound("missing"), 404),
