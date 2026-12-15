@@ -1,5 +1,6 @@
 import os
 import re
+import signal
 import ssl
 import sys
 import time
@@ -38,6 +39,51 @@ AGENTMEMORY_TOKEN = os.getenv("AGENTMEMORY_TOKEN")
 DEFAULT_BATCH_SIZE = int(os.getenv("BATCH_SIZE", os.getenv("INGEST_BATCH_SIZE", "200")))
 DEFAULT_SLEEP_INTERVAL = int(os.getenv("SLEEP_INTERVAL", os.getenv("INGEST_SLEEP_INTERVAL", "900")))
 IMAP_TIMEOUT_SECONDS = float(os.getenv("IMAP_TIMEOUT_SECONDS", "30"))
+
+
+def _parse_positive_int_env(name, default):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_non_negative_float_env(name, default):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+STATE_FLUSH_INTERVAL = _parse_positive_int_env("STATE_FLUSH_INTERVAL", 50)
+STATE_FLUSH_MAX_SECONDS = _parse_non_negative_float_env("STATE_FLUSH_MAX_SECONDS", 5.0)
+_shutdown_requested = False
+
+
+def _handle_shutdown_signal(signum, _frame):
+    global _shutdown_requested
+    logger.info("Received signal %s; finishing current item and shutting down...", signum)
+    _shutdown_requested = True
+
+
+def _install_signal_handlers():
+    signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+    signal.signal(signal.SIGINT, _handle_shutdown_signal)
+
+
+def _sleep_interruptible(seconds):
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while not _shutdown_requested:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(remaining, 1.0))
 STATE_PATH = "/app/config/state.json"
 ACCOUNTS_PATH = "/app/config/accounts.json"
 SETTINGS_PATH = "/app/config/settings.json"
@@ -439,10 +485,47 @@ def load_settings():
     return settings
 
 def save_state(state):
+    state_dir = os.path.dirname(STATE_PATH)
+    if state_dir:
+        os.makedirs(state_dir, exist_ok=True)
     temp_path = f"{STATE_PATH}.tmp"
+    payload = json.dumps(state)
     with open(temp_path, 'w', encoding='utf-8') as f:
-        json.dump(state, f)
+        f.write(payload)
     os.replace(temp_path, STATE_PATH)
+
+
+class StateCheckpointer:
+    def __init__(self, state, flush_interval=None, flush_max_seconds=None):
+        self.state = state
+        raw_interval = STATE_FLUSH_INTERVAL if flush_interval is None else flush_interval
+        raw_max_seconds = STATE_FLUSH_MAX_SECONDS if flush_max_seconds is None else flush_max_seconds
+        self.flush_interval = max(1, int(raw_interval))
+        self.flush_max_seconds = max(0.0, float(raw_max_seconds))
+        self.dirty_count = 0
+        self.last_flush_monotonic = time.monotonic()
+
+    def mark_dirty(self, count=1):
+        self.dirty_count += count
+        if self.should_flush():
+            self.flush()
+
+    def should_flush(self):
+        if self.dirty_count <= 0:
+            return False
+        if self.dirty_count >= self.flush_interval:
+            return True
+        if (time.monotonic() - self.last_flush_monotonic) >= self.flush_max_seconds:
+            return True
+        return False
+
+    def flush(self, force=False):
+        if self.dirty_count <= 0 and not force:
+            return False
+        save_state(self.state)
+        self.dirty_count = 0
+        self.last_flush_monotonic = time.monotonic()
+        return True
 
 def clean_text(html_content):
     try:
@@ -750,10 +833,13 @@ def delete_from_memory(email_data):
         logger.error(f"Failed to delete memory: {e}")
         return False
 
-def save_account_cursor(state, account_name, account_state, folder_name, uid, uidvalidity):
+def save_account_cursor(state, account_name, account_state, folder_name, uid, uidvalidity, checkpointer=None):
     account_state[folder_name] = {"uid": int(uid), "uidvalidity": str(uidvalidity)}
     state[account_name] = account_state
-    save_state(state)
+    if checkpointer is not None:
+        checkpointer.mark_dirty()
+    else:
+        save_state(state)
 
 
 def deferred_status(account_name, started_at, folders_seen, items_processed, items_total, deduplicated, reason=None):
@@ -810,320 +896,366 @@ def process_account(account, settings):
     if not isinstance(account_state, dict):
         account_state = {}
 
+    checkpointer = StateCheckpointer(state)
+
     try:
-        with open_imap_client(host, port, ssl=use_ssl, timeout=IMAP_TIMEOUT_SECONDS) as client:
-            client.login(user, password)
-            folders = client.list_folders()
-            special_use_flags = {
-                flag.decode('ascii', 'ignore').lower() if isinstance(flag, bytes) else str(flag).lower()
-                for flags, _, _ in folders for flag in flags
-            }
-            all_mail_folder = next(
-                (
-                    folder_name
-                    for flags, _delimiter, folder_name in folders
-                    if b'\\Noselect' not in flags and is_all_mail_folder(flags, folder_name)
-                ),
-                None,
-            )
-            if all_mail_folder:
-                logger.info(
-                    "Using %s as the canonical normal-mail folder; other normal folders will only advance their cursors.",
-                    all_mail_folder,
+        try:
+            with open_imap_client(host, port, ssl=use_ssl, timeout=IMAP_TIMEOUT_SECONDS) as client:
+                client.login(user, password)
+                folders = client.list_folders()
+                special_use_flags = {
+                    flag.decode('ascii', 'ignore').lower() if isinstance(flag, bytes) else str(flag).lower()
+                    for flags, _, _ in folders for flag in flags
+                }
+                all_mail_folder = next(
+                    (
+                        folder_name
+                        for flags, _delimiter, folder_name in folders
+                        if b'\\Noselect' not in flags and is_all_mail_folder(flags, folder_name)
+                    ),
+                    None,
                 )
-
-            candidates = []
-            blocked_folders = {}
-            blocked_from_uid = {}
-            for flags, delimiter, folder_name in folders:
-                if b'\\Noselect' in flags:
-                    continue
-
-                folder_kind = classify_folder(flags, folder_name, delimiter, special_use_flags)
-                folders_seen += 1
-                try:
-                    selected = client.select_folder(folder_name, readonly=True)
-                    uidvalidity = str(selected[b'UIDVALIDITY'])
-                    cursor = account_state.get(folder_name)
-                    # Legacy bare UIDs have no trusted epoch: rescan once safely.
-                    last_uid = int(cursor.get("uid", 0)) if isinstance(cursor, dict) and str(cursor.get("uidvalidity")) == uidvalidity else 0
-                    if cursor is not None and last_uid == 0:
-                        logger.info("Resetting cursor for %s: UIDVALIDITY changed or was not recorded", folder_name)
-                    uids = new_uids_after(
-                        last_uid,
-                        client.search(['UID', f'{last_uid + 1}:*']),
+                if all_mail_folder:
+                    logger.info(
+                        "Using %s as the canonical normal-mail folder; other normal folders will only advance their cursors.",
+                        all_mail_folder,
                     )
-                except Exception as error:
-                    logger.warning("Could not scan folder %s: %s", folder_name, error)
-                    continue
 
-                if not uids:
-                    continue
-
-                # Drafts are intentionally ignored. With a canonical All Mail folder,
-                # every other normal folder is also redundant for ingestion. Advancing
-                # those cursors prevents an expensive repeat search on every cycle.
-                if folder_kind == "draft" or (
-                    folder_kind == "normal" and all_mail_folder and folder_name != all_mail_folder
-                ):
-                    save_account_cursor(state, name, account_state, folder_name, uids[-1], uidvalidity)
-                    logger.info("Skipped %s pending messages from redundant folder %s", len(uids), folder_name)
-                    continue
-
-                uids_to_process = uids[:settings["batch_size"]]
-                logger.info(
-                    "%s %s messages from %s using header-first deduplication",
-                    "Purging" if folder_kind == "quarantine" else "Reviewing",
-                    len(uids_to_process),
-                    folder_name,
-                )
-                try:
-                    header_map = fetch_message_headers(client, uids_to_process)
-                except Exception as error:
-                    logger.warning("Could not fetch headers from folder %s: %s", folder_name, error)
-                    continue
-                headers_fetched += len(header_map)
-
-                # Header fetches can overlap a mailbox reset. Recheck before using
-                # the UID/header pairs or advancing any cursor for this epoch.
-                selected = client.select_folder(folder_name, readonly=True)
-                if str(selected[b'UIDVALIDITY']) != uidvalidity:
-                    logger.warning("UIDVALIDITY changed while scanning %s; deferring account", folder_name)
-                    deferred_status(
-                        name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
-                        "UIDVALIDITY changed during scan; remaining email messages were deferred.",
-                    )
-                    return True
-
-                for uid in uids_to_process:
-                    summary = header_map.get(uid)
-                    if summary is None:
-                        logger.warning(
-                            "Missing header for UID %s in %s; halting folder cursor advancement",
-                            uid,
-                            folder_name,
-                        )
-                        blocked_folders[folder_name] = f"missing header for UID {uid}"
-                        blocked_from_uid[folder_name] = uid
+                candidates = []
+                blocked_folders = {}
+                blocked_from_uid = {}
+                for flags, delimiter, folder_name in folders:
+                    if _shutdown_requested:
                         break
-                    candidates.append({
-                        "folder": folder_name,
-                        "kind": folder_kind,
-                        "uidvalidity": uidvalidity,
-                        "summary": summary,
-                    })
-
-            quarantine_keys = {
-                message_dedupe_key(candidate["summary"])
-                for candidate in candidates
-                if candidate["kind"] == "quarantine" and message_dedupe_key(candidate["summary"])
-            }
-            seen_message_ids = set()
-            purged_message_ids = set()
-            selected_folder = None
-            body_cache = {}
-            batch_disabled = set()
-
-            # Process quarantine headers first so a message that exists in both a
-            # quarantine folder and a normal folder is not re-added to memory.
-            ordered_candidates = sorted(
-                candidates,
-                key=lambda candidate: candidate["kind"] != "quarantine",
-            )
-            for candidate_index, candidate in enumerate(ordered_candidates):
-                folder_name = candidate["folder"]
-                folder_kind = candidate["kind"]
-                summary = candidate["summary"]
-                uid = summary["uid"]
-                uidvalidity = candidate["uidvalidity"]
-                if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
-                    continue
-                key = message_dedupe_key(summary)
-
-                if folder_kind == "quarantine":
-                    if key and key in purged_message_ids:
-                        save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity)
-                        deduplicated += 1
-                        continue
-                    if delete_from_memory({
-                        "account_name": name,
-                        "uid": uid,
-                        "uidvalidity": uidvalidity,
-                        "subject": summary["subject"],
-                        "from": summary["from"],
-                        "to": summary["to"],
-                        "date": summary["date"],
-                        "folder": folder_name,
-                        "message_id": summary["message_id"],
-                        "reason": "quarantine folder",
-                    }):
-                        save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity)
-                        if key:
-                            purged_message_ids.add(key)
-                        messages_processed += 1
+                    if b'\\Noselect' in flags:
                         continue
 
-                    deferred_status(name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated)
-                    return True
+                    folder_kind = classify_folder(flags, folder_name, delimiter, special_use_flags)
+                    folders_seen += 1
+                    try:
+                        selected = client.select_folder(folder_name, readonly=True)
+                        uidvalidity = str(selected[b'UIDVALIDITY'])
+                        cursor = account_state.get(folder_name)
+                        # Legacy bare UIDs have no trusted epoch: rescan once safely.
+                        last_uid = int(cursor.get("uid", 0)) if isinstance(cursor, dict) and str(cursor.get("uidvalidity")) == uidvalidity else 0
+                        if cursor is not None and last_uid == 0:
+                            logger.info("Resetting cursor for %s: UIDVALIDITY changed or was not recorded", folder_name)
+                        uids = new_uids_after(
+                            last_uid,
+                            client.search(['UID', f'{last_uid + 1}:*']),
+                        )
+                    except Exception as error:
+                        logger.warning("Could not scan folder %s: %s", folder_name, error)
+                        continue
 
-                if key and (key in seen_message_ids or key in quarantine_keys):
-                    save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity)
-                    deduplicated += 1
-                    continue
+                    if not uids:
+                        continue
 
-                if selected_folder != folder_name:
+                    # Drafts are intentionally ignored. With a canonical All Mail folder,
+                    # every other normal folder is also redundant for ingestion. Advancing
+                    # those cursors prevents an expensive repeat search on every cycle.
+                    if folder_kind == "draft" or (
+                        folder_kind == "normal" and all_mail_folder and folder_name != all_mail_folder
+                    ):
+                        save_account_cursor(state, name, account_state, folder_name, uids[-1], uidvalidity, checkpointer=checkpointer)
+                        logger.info("Skipped %s pending messages from redundant folder %s", len(uids), folder_name)
+                        continue
+
+                    uids_to_process = uids[:settings["batch_size"]]
+                    logger.info(
+                        "%s %s messages from %s using header-first deduplication",
+                        "Purging" if folder_kind == "quarantine" else "Reviewing",
+                        len(uids_to_process),
+                        folder_name,
+                    )
+                    try:
+                        header_map = fetch_message_headers(client, uids_to_process)
+                    except Exception as error:
+                        logger.warning("Could not fetch headers from folder %s: %s", folder_name, error)
+                        continue
+                    headers_fetched += len(header_map)
+
+                    # Header fetches can overlap a mailbox reset. Recheck before using
+                    # the UID/header pairs or advancing any cursor for this epoch.
                     selected = client.select_folder(folder_name, readonly=True)
                     if str(selected[b'UIDVALIDITY']) != uidvalidity:
-                        logger.warning("UIDVALIDITY changed during scan of %s; deferring account", folder_name)
+                        logger.warning("UIDVALIDITY changed while scanning %s; deferring account", folder_name)
+                        checkpointer.flush()
                         deferred_status(
                             name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
                             "UIDVALIDITY changed during scan; remaining email messages were deferred.",
                         )
                         return True
-                    selected_folder = folder_name
-                    body_cache.clear()
 
-                if uid not in body_cache and folder_name not in batch_disabled:
-                    chunk_uids = []
-                    planned_keys = set()
-                    for upcoming in ordered_candidates[candidate_index:]:
-                        if upcoming["kind"] != "normal" or upcoming["folder"] != folder_name:
-                            break
-                        upcoming_summary = upcoming["summary"]
-                        upcoming_uid = upcoming_summary["uid"]
-                        upcoming_key = message_dedupe_key(upcoming_summary)
-                        if upcoming_key and (
-                            upcoming_key in seen_message_ids
-                            or upcoming_key in quarantine_keys
-                            or upcoming_key in planned_keys
-                        ):
-                            continue
-                        if upcoming_uid in body_cache:
-                            continue
-                        chunk_uids.append(upcoming_uid)
-                        if upcoming_key:
-                            planned_keys.add(upcoming_key)
-                        if len(chunk_uids) >= DEFAULT_BODY_FETCH_CHUNK_SIZE:
-                            break
-
-                    if len(chunk_uids) > 1:
-                        try:
-                            fetched_bodies = fetch_message_bodies(client, chunk_uids)
-                            if isinstance(fetched_bodies, dict):
-                                body_cache.update(fetched_bodies)
-                        except Exception as error:
-                            batch_disabled.add(folder_name)
+                    for uid in uids_to_process:
+                        summary = header_map.get(uid)
+                        if summary is None:
                             logger.warning(
-                                "Batched body fetch failed for %s UIDs in %s; falling back to per-UID fetch: %s",
-                                len(chunk_uids),
+                                "Missing header for UID %s in %s; halting folder cursor advancement",
+                                uid,
                                 folder_name,
-                                type(error).__name__,
                             )
+                            blocked_folders[folder_name] = f"missing header for UID {uid}"
+                            blocked_from_uid[folder_name] = uid
+                            break
+                        candidates.append({
+                            "folder": folder_name,
+                            "kind": folder_kind,
+                            "uidvalidity": uidvalidity,
+                            "summary": summary,
+                        })
 
-                try:
-                    msg_data = body_cache.pop(uid, None)
-                    if msg_data is None:
-                        msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
-                    raw_email = msg_data[b'RFC822']
-                    msg = email.message_from_bytes(raw_email)
-                    subject = decode_header_value(msg.get("Subject", "No Subject"))
-                    from_ = msg.get("From")
-                    to_ = msg.get("To")
-                    date_ = str(msg_data[b'INTERNALDATE'])
-                    message_id = normalize_message_id(msg.get("Message-ID"))
-                    thread_headers = extract_thread_headers(msg)
+                quarantine_keys = {
+                    message_dedupe_key(candidate["summary"])
+                    for candidate in candidates
+                    if candidate["kind"] == "quarantine" and message_dedupe_key(candidate["summary"])
+                }
+                seen_message_ids = set()
+                purged_message_ids = set()
+                selected_folder = None
+                body_cache = {}
+                batch_disabled = set()
 
-                    body = ""
-                    attachments = []
-                    if msg.is_multipart():
-                        for part in msg.walk():
-                            content_disposition = str(part.get("Content-Disposition", ""))
-                            if "attachment" in content_disposition or part.get_filename():
-                                filename = part.get_filename()
-                                if filename:
-                                    filename_str = decode_header_value(filename)
-                                    attachments.append(filename_str)
+                # Process quarantine headers first so a message that exists in both a
+                # quarantine folder and a normal folder is not re-added to memory.
+                ordered_candidates = sorted(
+                    candidates,
+                    key=lambda candidate: candidate["kind"] != "quarantine",
+                )
+                for candidate_index, candidate in enumerate(ordered_candidates):
+                    if _shutdown_requested:
+                        break
+                    folder_name = candidate["folder"]
+                    folder_kind = candidate["kind"]
+                    summary = candidate["summary"]
+                    uid = summary["uid"]
+                    uidvalidity = candidate["uidvalidity"]
+                    if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
+                        continue
+                    key = message_dedupe_key(summary)
 
-                                    payload_bytes = part.get_payload(decode=True)
-                                    if payload_bytes:
-                                        ext = filename_str.lower().split('.')[-1]
-                                        extracted_text = ""
-                                        try:
-                                            if ext == 'txt':
-                                                extracted_text = payload_bytes.decode(errors='ignore')
-                                            elif ext == 'pdf':
-                                                pdf_file = io.BytesIO(payload_bytes)
-                                                reader = PdfReader(pdf_file)
-                                                extracted_text = "\n".join(
-                                                    page.extract_text() or "" for page in reader.pages
-                                                )
-                                            elif ext == 'docx':
-                                                docx_file = io.BytesIO(payload_bytes)
-                                                extracted_text = docx2txt.process(docx_file)
-                                        except Exception:
-                                            pass
+                    if folder_kind == "quarantine":
+                        if key and key in purged_message_ids:
+                            save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                            deduplicated += 1
+                            continue
+                        if delete_from_memory({
+                            "account_name": name,
+                            "uid": uid,
+                            "uidvalidity": uidvalidity,
+                            "subject": summary["subject"],
+                            "from": summary["from"],
+                            "to": summary["to"],
+                            "date": summary["date"],
+                            "folder": folder_name,
+                            "message_id": summary["message_id"],
+                            "reason": "quarantine folder",
+                        }):
+                            save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                            if key:
+                                purged_message_ids.add(key)
+                            messages_processed += 1
+                            continue
 
-                                        if extracted_text.strip():
-                                            body += f"\n\n--- Attachment Content: {filename_str} ---\n"
-                                            body += extracted_text[:settings["attachment_text_limit"]]
-                                            body += "\n--- End Attachment ---"
-                                continue
-
-                            if part.get_content_type() == "text/plain" and not body:
-                                try:
-                                    body = part.get_payload(decode=True).decode(errors='ignore')
-                                except Exception:
-                                    pass
-                            elif part.get_content_type() == "text/html" and not body:
-                                try:
-                                    html_body = part.get_payload(decode=True).decode(errors='ignore')
-                                    body = clean_text(html_body)
-                                except Exception:
-                                    pass
-                    else:
-                        try:
-                            body = msg.get_payload(decode=True).decode(errors='ignore')
-                        except Exception:
-                            pass
-
-                    if attachments:
-                        body += "\n\nAttachments: " + ", ".join(attachments)
-
-                    if push_to_memory({
-                        "account_name": name,
-                        "uid": uid,
-                        "uidvalidity": uidvalidity,
-                        "subject": subject,
-                        "from": from_,
-                        "to": to_,
-                        "date": date_,
-                        "body": body,
-                        "folder": folder_name,
-                        "message_id": message_id,
-                        **thread_headers,
-                    }):
-                        save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity)
-                        if key or message_id:
-                            seen_message_ids.add(key or message_id)
-                        messages_processed += 1
-                    else:
+                        checkpointer.flush()
                         deferred_status(name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated)
                         return True
-                except Exception as error:
-                    logger.error("Error processing email UID %s in %s: %s", uid, folder_name, type(error).__name__)
-                    blocked_folders[folder_name] = f"UID {uid}: {sanitize_worker_error(name, error)}"
-                    blocked_from_uid[folder_name] = uid
 
-    except Exception as error:
-        human_error = sanitize_worker_error(name, error)
-        logger.error("Error connecting to account %s: %s", name, error)
+                    if key and (key in seen_message_ids or key in quarantine_keys):
+                        save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                        deduplicated += 1
+                        continue
+
+                    if selected_folder != folder_name:
+                        selected = client.select_folder(folder_name, readonly=True)
+                        if str(selected[b'UIDVALIDITY']) != uidvalidity:
+                            logger.warning("UIDVALIDITY changed during scan of %s; deferring account", folder_name)
+                            checkpointer.flush()
+                            deferred_status(
+                                name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
+                                "UIDVALIDITY changed during scan; remaining email messages were deferred.",
+                            )
+                            return True
+                        selected_folder = folder_name
+                        body_cache.clear()
+
+                    if uid not in body_cache and folder_name not in batch_disabled:
+                        chunk_uids = []
+                        planned_keys = set()
+                        for upcoming in ordered_candidates[candidate_index:]:
+                            if upcoming["kind"] != "normal" or upcoming["folder"] != folder_name:
+                                break
+                            upcoming_summary = upcoming["summary"]
+                            upcoming_uid = upcoming_summary["uid"]
+                            upcoming_key = message_dedupe_key(upcoming_summary)
+                            if upcoming_key and (
+                                upcoming_key in seen_message_ids
+                                or upcoming_key in quarantine_keys
+                                or upcoming_key in planned_keys
+                            ):
+                                continue
+                            if upcoming_uid in body_cache:
+                                continue
+                            chunk_uids.append(upcoming_uid)
+                            if upcoming_key:
+                                planned_keys.add(upcoming_key)
+                            if len(chunk_uids) >= DEFAULT_BODY_FETCH_CHUNK_SIZE:
+                                break
+
+                        if len(chunk_uids) > 1:
+                            try:
+                                fetched_bodies = fetch_message_bodies(client, chunk_uids)
+                                if isinstance(fetched_bodies, dict):
+                                    body_cache.update(fetched_bodies)
+                            except Exception as error:
+                                batch_disabled.add(folder_name)
+                                logger.warning(
+                                    "Batched body fetch failed for %s UIDs in %s; falling back to per-UID fetch: %s",
+                                    len(chunk_uids),
+                                    folder_name,
+                                    type(error).__name__,
+                                )
+
+                    try:
+                        msg_data = body_cache.pop(uid, None)
+                        if msg_data is None:
+                            msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
+                        raw_email = msg_data[b'RFC822']
+                        msg = email.message_from_bytes(raw_email)
+                        subject = decode_header_value(msg.get("Subject", "No Subject"))
+                        from_ = msg.get("From")
+                        to_ = msg.get("To")
+                        date_ = str(msg_data[b'INTERNALDATE'])
+                        message_id = normalize_message_id(msg.get("Message-ID"))
+                        thread_headers = extract_thread_headers(msg)
+
+                        body = ""
+                        attachments = []
+                        if msg.is_multipart():
+                            for part in msg.walk():
+                                content_disposition = str(part.get("Content-Disposition", ""))
+                                if "attachment" in content_disposition or part.get_filename():
+                                    filename = part.get_filename()
+                                    if filename:
+                                        filename_str = decode_header_value(filename)
+                                        attachments.append(filename_str)
+
+                                        payload_bytes = part.get_payload(decode=True)
+                                        if payload_bytes:
+                                            ext = filename_str.lower().split('.')[-1]
+                                            extracted_text = ""
+                                            try:
+                                                if ext == 'txt':
+                                                    extracted_text = payload_bytes.decode(errors='ignore')
+                                                elif ext == 'pdf':
+                                                    pdf_file = io.BytesIO(payload_bytes)
+                                                    reader = PdfReader(pdf_file)
+                                                    extracted_text = "\n".join(
+                                                        page.extract_text() or "" for page in reader.pages
+                                                    )
+                                                elif ext == 'docx':
+                                                    docx_file = io.BytesIO(payload_bytes)
+                                                    extracted_text = docx2txt.process(docx_file)
+                                            except Exception:
+                                                pass
+
+                                            if extracted_text.strip():
+                                                body += f"\n\n--- Attachment Content: {filename_str} ---\n"
+                                                body += extracted_text[:settings["attachment_text_limit"]]
+                                                body += "\n--- End Attachment ---"
+                                    continue
+
+                                if part.get_content_type() == "text/plain" and not body:
+                                    try:
+                                        body = part.get_payload(decode=True).decode(errors='ignore')
+                                    except Exception:
+                                        pass
+                                elif part.get_content_type() == "text/html" and not body:
+                                    try:
+                                        html_body = part.get_payload(decode=True).decode(errors='ignore')
+                                        body = clean_text(html_body)
+                                    except Exception:
+                                        pass
+                        else:
+                            try:
+                                body = msg.get_payload(decode=True).decode(errors='ignore')
+                            except Exception:
+                                pass
+
+                        if attachments:
+                            body += "\n\nAttachments: " + ", ".join(attachments)
+
+                        if push_to_memory({
+                            "account_name": name,
+                            "uid": uid,
+                            "uidvalidity": uidvalidity,
+                            "subject": subject,
+                            "from": from_,
+                            "to": to_,
+                            "date": date_,
+                            "body": body,
+                            "folder": folder_name,
+                            "message_id": message_id,
+                            **thread_headers,
+                        }):
+                            save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                            if key or message_id:
+                                seen_message_ids.add(key or message_id)
+                            messages_processed += 1
+                        else:
+                            checkpointer.flush()
+                            deferred_status(name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated)
+                            return True
+                    except Exception as error:
+                        logger.error("Error processing email UID %s in %s: %s", uid, folder_name, type(error).__name__)
+                        blocked_folders[folder_name] = f"UID {uid}: {sanitize_worker_error(name, error)}"
+                        blocked_from_uid[folder_name] = uid
+
+        except Exception as error:
+            checkpointer.flush()
+            human_error = sanitize_worker_error(name, error)
+            logger.error("Error connecting to account %s: %s", name, error)
+            save_status({
+                "service": "email-worker",
+                "status": "error",
+                "current_account": name,
+                "last_cycle_started_at": started_at,
+                "last_cycle_finished_at": utc_now(),
+                "last_error": human_error,
+                "items_processed": messages_processed,
+                "details": {
+                    "folders_seen": folders_seen,
+                    "headers_fetched": headers_fetched,
+                    "deduplicated": deduplicated,
+                },
+                "updated_at": utc_now(),
+            })
+            return False
+
+        checkpointer.flush()
+
+        if blocked_folders:
+            summary_text = "; ".join(
+                f"{folder} ({reason})" for folder, reason in blocked_folders.items()
+            )
+            deferred_status(
+                name,
+                started_at,
+                folders_seen,
+                messages_processed,
+                headers_fetched,
+                deduplicated,
+                f"Halted folder cursor advancement due to per-UID errors: {summary_text}",
+            )
+            return True
+
         save_status({
             "service": "email-worker",
-            "status": "error",
+            "status": "idle",
             "current_account": name,
             "last_cycle_started_at": started_at,
             "last_cycle_finished_at": utc_now(),
-            "last_error": human_error,
+            "last_success_at": utc_now(),
             "items_processed": messages_processed,
             "details": {
                 "folders_seen": folders_seen,
@@ -1132,39 +1264,9 @@ def process_account(account, settings):
             },
             "updated_at": utc_now(),
         })
-        return False
-
-    if blocked_folders:
-        summary_text = "; ".join(
-            f"{folder} ({reason})" for folder, reason in blocked_folders.items()
-        )
-        deferred_status(
-            name,
-            started_at,
-            folders_seen,
-            messages_processed,
-            headers_fetched,
-            deduplicated,
-            f"Halted folder cursor advancement due to per-UID errors: {summary_text}",
-        )
         return True
-
-    save_status({
-        "service": "email-worker",
-        "status": "idle",
-        "current_account": name,
-        "last_cycle_started_at": started_at,
-        "last_cycle_finished_at": utc_now(),
-        "last_success_at": utc_now(),
-        "items_processed": messages_processed,
-        "details": {
-            "folders_seen": folders_seen,
-            "headers_fetched": headers_fetched,
-            "deduplicated": deduplicated,
-        },
-        "updated_at": utc_now(),
-    })
-    return True
+    finally:
+        checkpointer.flush()
 
 def load_accounts(path=None):
     accounts_path = path or ACCOUNTS_PATH
@@ -1875,7 +1977,8 @@ def run_backfill_cli(argv=None):
 
 
 def main():
-    while True:
+    _install_signal_handlers()
+    while not _shutdown_requested:
         settings = load_settings()
         if not os.path.exists(ACCOUNTS_PATH):
             logger.error(f"Accounts file not found at {ACCOUNTS_PATH}")
@@ -1887,7 +1990,7 @@ def main():
                 "last_error": f"Missing accounts file: {ACCOUNTS_PATH}",
                 "updated_at": utc_now(),
             })
-            time.sleep(settings["sleep_interval"])
+            _sleep_interruptible(settings["sleep_interval"])
             continue
 
         cycle_started_at = utc_now()
@@ -1896,6 +1999,8 @@ def main():
         with open(ACCOUNTS_PATH, 'r') as f:
             accounts = json.load(f)
             for account in accounts:
+                if _shutdown_requested:
+                    break
                 if not process_account(account, settings):
                     failed_accounts.append(str(account.get("name", "unknown")))
                     continue
@@ -1914,8 +2019,10 @@ def main():
                 "updated_at": utc_now(),
             })
 
+        if _shutdown_requested:
+            break
         logger.info(f"Local ingest cycle finished. Sleeping for {settings['sleep_interval']} seconds...")
-        time.sleep(settings["sleep_interval"])
+        _sleep_interruptible(settings["sleep_interval"])
 
 if __name__ == "__main__":
     if any(arg in ("--backfill-thread-headers", "--backfill") for arg in sys.argv[1:]):

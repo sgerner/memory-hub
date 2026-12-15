@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 import os
+import signal
 import time
 from datetime import datetime, timezone
 from typing import NamedTuple, Optional
@@ -26,6 +27,52 @@ MEMORY_CATEGORY = "code"
 PUSH_OK = "ok"
 PERMANENT_FAILURE = "permanent"
 TRANSIENT_FAILURE = "transient"
+
+
+def _parse_positive_int_env(name, default):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_non_negative_float_env(name, default):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+STATE_FLUSH_INTERVAL = _parse_positive_int_env("STATE_FLUSH_INTERVAL", 50)
+STATE_FLUSH_MAX_SECONDS = _parse_non_negative_float_env("STATE_FLUSH_MAX_SECONDS", 5.0)
+_shutdown_requested = False
+
+
+def _handle_shutdown_signal(signum, _frame):
+    global _shutdown_requested
+    logger.info("Received signal %s; finishing current item and shutting down...", signum)
+    _shutdown_requested = True
+
+
+def _install_signal_handlers():
+    signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+    signal.signal(signal.SIGINT, _handle_shutdown_signal)
+
+
+def _sleep_interruptible(seconds):
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while not _shutdown_requested:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(remaining, 1.0))
+
 
 SOURCE_EXTENSIONS = {
     '.svelte', '.ts', '.tsx', '.js', '.jsx', '.py',
@@ -266,13 +313,80 @@ def fetch_memories_from_api(category=MEMORY_CATEGORY, page_limit=RECONCILE_PAGE_
     return rebuilt
 
 
+def _pending_sidecar_path():
+    state_dir = os.path.dirname(STATE_PATH)
+    return os.path.join(state_dir, "state.pending") if state_dir else "state.pending"
+
+
+def _append_pending_key(key):
+    sidecar = _pending_sidecar_path()
+    line = f"{json.dumps(key)}\n"
+    try:
+        with open(sidecar, "a", encoding="utf-8") as handle:
+            handle.write(line)
+    except FileNotFoundError:
+        sidecar_dir = os.path.dirname(sidecar)
+        if sidecar_dir:
+            os.makedirs(sidecar_dir, exist_ok=True)
+        with open(sidecar, "a", encoding="utf-8") as handle:
+            handle.write(line)
+
+
+def _load_pending_sidecar():
+    sidecar = _pending_sidecar_path()
+    pending_keys = []
+    seen = set()
+    try:
+        with open(sidecar, "r", encoding="utf-8") as handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    decoded = json.loads(line)
+                except json.JSONDecodeError:
+                    logger.warning("Ignoring malformed line in pending sidecar %s", sidecar)
+                    continue
+                if isinstance(decoded, str) and decoded and decoded not in seen:
+                    seen.add(decoded)
+                    pending_keys.append(decoded)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        logger.warning("Could not read pending sidecar %s: %s", sidecar, exc)
+        return []
+    return pending_keys
+
+
+def _clear_pending_sidecar():
+    sidecar = _pending_sidecar_path()
+    try:
+        os.remove(sidecar)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning("Could not remove pending sidecar %s: %s", sidecar, exc)
+
+
+def _pending_entry_for_key(key):
+    if key.startswith("issue_"):
+        return {"updated_at": None, "memory_id": None, "pending": True}
+    return {"sha": None, "memory_id": None, "pending": True}
+
+
+def _merge_pending_sidecar(state):
+    for key in _load_pending_sidecar():
+        state[key] = _pending_entry_for_key(key)
+    return state
+
+
 def load_state():
     try:
         with open(STATE_PATH, "r", encoding="utf-8") as handle:
             data = json.load(handle)
         if not isinstance(data, dict):
             raise json.JSONDecodeError("State root must be a JSON object", "", 0)
-        return data
+        return _merge_pending_sidecar(data)
     except FileNotFoundError:
         if os.path.exists(_reconcile_marker_path()):
             logger.warning(
@@ -281,14 +395,16 @@ def load_state():
             )
             rebuilt = fetch_memories_from_api(MEMORY_CATEGORY)
             save_state(rebuilt)
+            _clear_pending_sidecar()
             _clear_reconcile_marker()
             return rebuilt
-        return {}
+        return _merge_pending_sidecar({})
     except json.JSONDecodeError as exc:
         logger.error("Corrupt state JSON in %s: %s", STATE_PATH, exc)
         quarantine_corrupt_state()
         rebuilt = fetch_memories_from_api(MEMORY_CATEGORY)
         save_state(rebuilt)
+        _clear_pending_sidecar()
         _clear_reconcile_marker()
         logger.info("Rebuilt state with %d tracked GitHub items from /memories/%s", len(rebuilt), MEMORY_CATEGORY)
         return rebuilt
@@ -302,9 +418,46 @@ def save_state(state):
     if state_dir:
         os.makedirs(state_dir, exist_ok=True)
     temp_path = f"{STATE_PATH}.tmp"
+    payload = json.dumps(state)
     with open(temp_path, 'w', encoding='utf-8') as handle:
-        json.dump(state, handle)
+        handle.write(payload)
     os.replace(temp_path, STATE_PATH)
+
+
+class StateCheckpointer:
+    def __init__(self, state, flush_interval=None, flush_max_seconds=None, on_flush=None):
+        self.state = state
+        raw_interval = STATE_FLUSH_INTERVAL if flush_interval is None else flush_interval
+        raw_max_seconds = STATE_FLUSH_MAX_SECONDS if flush_max_seconds is None else flush_max_seconds
+        self.flush_interval = max(1, int(raw_interval))
+        self.flush_max_seconds = max(0.0, float(raw_max_seconds))
+        self.on_flush = on_flush
+        self.dirty_count = 0
+        self.last_flush_monotonic = time.monotonic()
+
+    def mark_dirty(self, count=1):
+        self.dirty_count += count
+        if self.should_flush():
+            self.flush()
+
+    def should_flush(self):
+        if self.dirty_count <= 0:
+            return False
+        if self.dirty_count >= self.flush_interval:
+            return True
+        if (time.monotonic() - self.last_flush_monotonic) >= self.flush_max_seconds:
+            return True
+        return False
+
+    def flush(self, force=False):
+        if self.dirty_count <= 0 and not force:
+            return False
+        save_state(self.state)
+        self.dirty_count = 0
+        self.last_flush_monotonic = time.monotonic()
+        if self.on_flush is not None:
+            self.on_flush()
+        return True
 
 
 def state_marker(entry, key):
@@ -327,8 +480,18 @@ def state_is_pending(entry):
 
 
 def reconcile_pending_entries(state, category=MEMORY_CATEGORY):
-    pending_keys = [key for key, entry in state.items() if state_is_pending(entry)]
+    pending_keys = []
+    seen = set()
+    for key, entry in state.items():
+        if state_is_pending(entry) and key not in seen:
+            seen.add(key)
+            pending_keys.append(key)
+    for key in _load_pending_sidecar():
+        if key not in seen:
+            seen.add(key)
+            pending_keys.append(key)
     if not pending_keys:
+        _clear_pending_sidecar()
         return state
     logger.warning(
         "Reconciling %d pending GitHub item(s) against /memories/%s",
@@ -344,6 +507,7 @@ def reconcile_pending_entries(state, category=MEMORY_CATEGORY):
         else:
             state.pop(key, None)
     save_state(state)
+    _clear_pending_sidecar()
     return state
 
 
@@ -456,7 +620,7 @@ def _normalize_push_result(result):
     return None
 
 
-def index_repo_content(repo, state, settings, token, failed_items=None, progress=None):
+def index_repo_content(repo, state, settings, token, failed_items=None, progress=None, checkpointer=None):
     repo_name = repo['full_name']
     repo_id = str(repo['id'])
     last_pushed = repo['pushed_at']
@@ -471,188 +635,209 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
     if not tree_data:
         return 0
 
+    active_checkpointer = checkpointer if checkpointer is not None else StateCheckpointer(state, on_flush=_clear_pending_sidecar)
     files_indexed = 0
     scan_complete = not tree_data.get("truncated") and isinstance(tree_data.get("tree"), list)
-    for item in tree_data.get('tree', []):
-        if item['type'] != 'blob':
-            continue
+    try:
+        for item in tree_data.get('tree', []):
+            if _shutdown_requested:
+                scan_complete = False
+                break
+            if item['type'] != 'blob':
+                continue
 
-        path = item['path']
-        if any(ignore in path.split('/') for ignore in IGNORE_DIRS):
-            continue
+            path = item['path']
+            if any(ignore in path.split('/') for ignore in IGNORE_DIRS):
+                continue
 
-        ext = os.path.splitext(path)[1].lower()
-        filename = os.path.basename(path)
-        if ext not in SOURCE_EXTENSIONS and filename not in SOURCE_EXTENSIONS:
-            continue
+            ext = os.path.splitext(path)[1].lower()
+            filename = os.path.basename(path)
+            if ext not in SOURCE_EXTENSIONS and filename not in SOURCE_EXTENSIONS:
+                continue
 
-        sha = item['sha']
-        file_state_key = f"file_{repo_id}_{path}"
-        previous = state.get(file_state_key)
-        if previous is not None and not state_is_pending(previous) and state_marker(previous, "sha") == sha:
-            continue
+            sha = item['sha']
+            file_state_key = f"file_{repo_id}_{path}"
+            previous = state.get(file_state_key)
+            if previous is not None and not state_is_pending(previous) and state_marker(previous, "sha") == sha:
+                continue
 
-        try:
-            file_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/blobs/{sha}", token)
-        except TransientWorkerError:
-            save_state(state)
-            raise
-
-        if file_data and 'content' in file_data:
             try:
-                raw_content = base64.b64decode(file_data['content']).decode('utf-8', errors='ignore')
-                metadata = {
-                    "repo": repo_name,
-                    "repo_id": repo_id,
-                    "path": path,
-                    "sha": sha,
-                    "language": repo.get('language'),
-                    "type": "source_code",
-                }
-
-                def mark_pending(key=file_state_key):
-                    state[key] = {"sha": None, "memory_id": None, "pending": True}
-                    save_state(state)
-
-                raw_result = push_to_memory(
-                    f"{repo_id}_{sha}",
-                    f"File: {path} ({repo_name})",
-                    raw_content,
-                    MEMORY_CATEGORY,
-                    metadata,
-                    settings["content_limit"],
-                    memory_id=state_memory_id(previous),
-                    on_before_remember=mark_pending,
-                )
-                result = _normalize_push_result(raw_result)
-                if result is None:
-                    scan_complete = False
-                elif result.status == PUSH_OK and result.memory_id:
-                    state[file_state_key] = {"sha": sha, "memory_id": result.memory_id}
-                    save_state(state)
-                    files_indexed += 1
-                    if progress is not None:
-                        progress["files_indexed"] = progress.get("files_indexed", 0) + 1
-                elif result.status == PERMANENT_FAILURE:
-                    scan_complete = False
-                    if state_is_pending(state.get(file_state_key)):
-                        state.pop(file_state_key, None)
-                        save_state(state)
-                    if failed_items is not None:
-                        failed_items.append(
-                            {"key": file_state_key, "repo": repo_name, "path": path, "error": result.error}
-                        )
-                    logger.error(
-                        "Skipping file %s in %s after permanent backend error: %s",
-                        path,
-                        repo_name,
-                        result.error,
-                    )
-                else:
-                    save_state(state)
-                    raise TransientWorkerError(
-                        result.error or f"Transient memory backend error while indexing {path}"
-                    )
+                file_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/blobs/{sha}", token)
             except TransientWorkerError:
                 raise
-            except Exception as exc:
+
+            if file_data and 'content' in file_data:
+                try:
+                    raw_content = base64.b64decode(file_data['content']).decode('utf-8', errors='ignore')
+                    metadata = {
+                        "repo": repo_name,
+                        "repo_id": repo_id,
+                        "path": path,
+                        "sha": sha,
+                        "language": repo.get('language'),
+                        "type": "source_code",
+                    }
+
+                    def mark_pending(key=file_state_key):
+                        state[key] = {"sha": None, "memory_id": None, "pending": True}
+                        try:
+                            _append_pending_key(key)
+                        except OSError as exc:
+                            logger.warning(
+                                "Could not append pending key %s to sidecar (%s); falling back to immediate state flush",
+                                key,
+                                exc,
+                            )
+                            active_checkpointer.flush(force=True)
+
+                    raw_result = push_to_memory(
+                        f"{repo_id}_{sha}",
+                        f"File: {path} ({repo_name})",
+                        raw_content,
+                        MEMORY_CATEGORY,
+                        metadata,
+                        settings["content_limit"],
+                        memory_id=state_memory_id(previous),
+                        on_before_remember=mark_pending,
+                    )
+                    result = _normalize_push_result(raw_result)
+                    if result is None:
+                        scan_complete = False
+                    elif result.status == PUSH_OK and result.memory_id:
+                        state[file_state_key] = {"sha": sha, "memory_id": result.memory_id}
+                        files_indexed += 1
+                        if progress is not None:
+                            progress["files_indexed"] = progress.get("files_indexed", 0) + 1
+                        active_checkpointer.mark_dirty()
+                    elif result.status == PERMANENT_FAILURE:
+                        scan_complete = False
+                        if state_is_pending(state.get(file_state_key)):
+                            state.pop(file_state_key, None)
+                            active_checkpointer.mark_dirty()
+                        if failed_items is not None:
+                            failed_items.append(
+                                {"key": file_state_key, "repo": repo_name, "path": path, "error": result.error}
+                            )
+                        logger.error(
+                            "Skipping file %s in %s after permanent backend error: %s",
+                            path,
+                            repo_name,
+                            result.error,
+                        )
+                    else:
+                        raise TransientWorkerError(
+                            result.error or f"Transient memory backend error while indexing {path}"
+                        )
+                except TransientWorkerError:
+                    raise
+                except Exception as exc:
+                    scan_complete = False
+                    logger.error("Error decoding/pushing %s: %s", path, exc)
+
+            else:
                 scan_complete = False
-                logger.error("Error decoding/pushing %s: %s", path, exc)
 
-        else:
-            scan_complete = False
-
-    if scan_complete:
-        state[f"repo_meta_{repo_id}"] = last_pushed
-    save_state(state)
-    return files_indexed
+        if scan_complete and state.get(f"repo_meta_{repo_id}") != last_pushed:
+            state[f"repo_meta_{repo_id}"] = last_pushed
+            active_checkpointer.mark_dirty()
+        return files_indexed
+    finally:
+        active_checkpointer.flush()
 
 
-def index_issues_and_prs(repo, state, settings, token, failed_items=None, progress=None):
+def index_issues_and_prs(repo, state, settings, token, failed_items=None, progress=None, checkpointer=None):
     repo_name = repo['full_name']
     logger.info("Checking issues and PRs for %s...", repo_name)
 
-    try:
-        issues = github_api_get(
-            f"https://api.github.com/repos/{repo_name}/issues?state=all&per_page={settings['issues_per_repo']}",
-            token,
-        )
-    except TransientWorkerError:
-        save_state(state)
-        raise
-
+    issues = github_api_get(
+        f"https://api.github.com/repos/{repo_name}/issues?state=all&per_page={settings['issues_per_repo']}",
+        token,
+    )
     if not issues:
         return 0
 
+    active_checkpointer = checkpointer if checkpointer is not None else StateCheckpointer(state, on_flush=_clear_pending_sidecar)
     indexed = 0
-    for issue in issues:
-        issue_id = f"issue_{issue['id']}"
-        updated_at = issue['updated_at']
-        previous = state.get(issue_id)
-        if previous is not None and not state_is_pending(previous) and state_marker(previous, "updated_at") == updated_at:
-            continue
+    try:
+        for issue in issues:
+            if _shutdown_requested:
+                break
+            issue_id = f"issue_{issue['id']}"
+            updated_at = issue['updated_at']
+            previous = state.get(issue_id)
+            if previous is not None and not state_is_pending(previous) and state_marker(previous, "updated_at") == updated_at:
+                continue
 
-        is_pr = 'pull_request' in issue
-        type_str = "Pull Request" if is_pr else "Issue"
-        content = f"{type_str} #{issue['number']}: {issue['title']}\n"
-        content += f"Status: {issue['state']}\n"
-        content += f"Author: {issue['user']['login']}\n\n"
-        content += f"Description:\n{issue.get('body', 'No description provided.')}\n"
+            is_pr = 'pull_request' in issue
+            type_str = "Pull Request" if is_pr else "Issue"
+            content = f"{type_str} #{issue['number']}: {issue['title']}\n"
+            content += f"Status: {issue['state']}\n"
+            content += f"Author: {issue['user']['login']}\n\n"
+            content += f"Description:\n{issue.get('body', 'No description provided.')}\n"
 
-        metadata = {
-            "repo": repo_name,
-            "number": issue['number'],
-            "type": "github_discussion",
-            "is_pr": is_pr,
-            "url": issue['html_url'],
-            "updated_at": updated_at,
-        }
+            metadata = {
+                "repo": repo_name,
+                "number": issue['number'],
+                "type": "github_discussion",
+                "is_pr": is_pr,
+                "url": issue['html_url'],
+                "updated_at": updated_at,
+            }
 
-        def mark_pending(key=issue_id):
-            state[key] = {"updated_at": None, "memory_id": None, "pending": True}
-            save_state(state)
+            def mark_pending(key=issue_id):
+                state[key] = {"updated_at": None, "memory_id": None, "pending": True}
+                try:
+                    _append_pending_key(key)
+                except OSError as exc:
+                    logger.warning(
+                        "Could not append pending key %s to sidecar (%s); falling back to immediate state flush",
+                        key,
+                        exc,
+                    )
+                    active_checkpointer.flush(force=True)
 
-        raw_result = push_to_memory(
-            issue_id,
-            f"{type_str} #{issue['number']} in {repo_name}",
-            content,
-            MEMORY_CATEGORY,
-            metadata,
-            settings["content_limit"],
-            memory_id=state_memory_id(previous),
-            on_before_remember=mark_pending,
-        )
-        result = _normalize_push_result(raw_result)
-        if result is None:
-            continue
-        if result.status == PUSH_OK and result.memory_id:
-            state[issue_id] = {"updated_at": updated_at, "memory_id": result.memory_id}
-            save_state(state)
-            indexed += 1
-            if progress is not None:
-                progress["discussions_indexed"] = progress.get("discussions_indexed", 0) + 1
-        elif result.status == PERMANENT_FAILURE:
-            if state_is_pending(state.get(issue_id)):
-                state.pop(issue_id, None)
-                save_state(state)
-            if failed_items is not None:
-                failed_items.append(
-                    {"key": issue_id, "repo": repo_name, "number": issue['number'], "error": result.error}
+            raw_result = push_to_memory(
+                issue_id,
+                f"{type_str} #{issue['number']} in {repo_name}",
+                content,
+                MEMORY_CATEGORY,
+                metadata,
+                settings["content_limit"],
+                memory_id=state_memory_id(previous),
+                on_before_remember=mark_pending,
+            )
+            result = _normalize_push_result(raw_result)
+            if result is None:
+                continue
+            if result.status == PUSH_OK and result.memory_id:
+                state[issue_id] = {"updated_at": updated_at, "memory_id": result.memory_id}
+                indexed += 1
+                if progress is not None:
+                    progress["discussions_indexed"] = progress.get("discussions_indexed", 0) + 1
+                active_checkpointer.mark_dirty()
+            elif result.status == PERMANENT_FAILURE:
+                if state_is_pending(state.get(issue_id)):
+                    state.pop(issue_id, None)
+                    active_checkpointer.mark_dirty()
+                if failed_items is not None:
+                    failed_items.append(
+                        {"key": issue_id, "repo": repo_name, "number": issue['number'], "error": result.error}
+                    )
+                logger.error(
+                    "Skipping %s #%s in %s after permanent backend error: %s",
+                    type_str,
+                    issue['number'],
+                    repo_name,
+                    result.error,
                 )
-            logger.error(
-                "Skipping %s #%s in %s after permanent backend error: %s",
-                type_str,
-                issue['number'],
-                repo_name,
-                result.error,
-            )
-        else:
-            save_state(state)
-            raise TransientWorkerError(
-                result.error or f"Transient memory backend error while indexing {issue_id}"
-            )
+            else:
+                raise TransientWorkerError(
+                    result.error or f"Transient memory backend error while indexing {issue_id}"
+                )
 
-    return indexed
+        return indexed
+    finally:
+        active_checkpointer.flush()
 
 
 def run_cycle(settings=None, token=None):
@@ -713,24 +898,28 @@ def run_cycle(settings=None, token=None):
         })
         return "deferred"
 
+    checkpointer = StateCheckpointer(state, on_flush=_clear_pending_sidecar)
+
     try:
         repos = github_api_get("https://api.github.com/user/repos?affiliation=owner&sort=updated", token)
         if repos:
             for repo in repos:
+                if _shutdown_requested:
+                    break
                 try:
                     repos_scanned += 1
-                    index_repo_content(repo, state, settings, token, failed_items=failed_items, progress=progress)
-                    index_issues_and_prs(repo, state, settings, token, failed_items=failed_items, progress=progress)
+                    index_repo_content(repo, state, settings, token, failed_items=failed_items, progress=progress, checkpointer=checkpointer)
+                    if _shutdown_requested:
+                        break
+                    index_issues_and_prs(repo, state, settings, token, failed_items=failed_items, progress=progress, checkpointer=checkpointer)
                 except TransientWorkerError:
                     raise
                 except Exception as exc:
                     logger.error("Failed to process repo %s: %s", repo.get('full_name', 'unknown'), exc)
-
-            save_state(state)
     except TransientWorkerError as exc:
         logger.warning("Deferring GitHub cycle after transient error: %s", exc)
         try:
-            save_state(state)
+            checkpointer.flush(force=True)
         except OSError as save_exc:
             logger.error("Failed to save partial state on deferral: %s", save_exc)
         finished_at = utc_now()
@@ -755,6 +944,8 @@ def run_cycle(settings=None, token=None):
             "updated_at": finished_at,
         })
         return "deferred"
+
+    checkpointer.flush()
 
     finished_at = utc_now()
     files_indexed = progress["files_indexed"]
@@ -787,11 +978,14 @@ def run_cycle(settings=None, token=None):
 
 
 def main():
-    while True:
+    _install_signal_handlers()
+    while not _shutdown_requested:
         settings = load_settings()
         run_cycle(settings=settings)
+        if _shutdown_requested:
+            break
         logger.info("Sleeping for %s seconds...", settings["sleep_interval"])
-        time.sleep(settings["sleep_interval"])
+        _sleep_interruptible(settings["sleep_interval"])
 
 
 if __name__ == "__main__":

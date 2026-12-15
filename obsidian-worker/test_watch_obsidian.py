@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import math
 import os
 import sys
 import tempfile
@@ -365,14 +366,8 @@ class ObsidianWorkerTests(unittest.TestCase):
                 )
                 return _FakeResponse(200, {"memory": {"id": 301}})
 
-            real_save_state = worker.save_state
-            save_calls = {"count": 0}
-
             def crash_on_final_save(state):
-                save_calls["count"] += 1
-                if save_calls["count"] == 2:
-                    raise SystemExit("simulated crash after /remember before final save_state")
-                return real_save_state(state)
+                raise SystemExit("simulated crash after /remember before final save_state")
 
             with (
                 patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
@@ -384,8 +379,10 @@ class ObsidianWorkerTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     worker.scan_directory({"content_limit": 100000, "vault_path": ""})
 
-            crashed_state = json.loads(state_path.read_text(encoding="utf-8"))
-            self.assertTrue(crashed_state[str(note_path)]["pending"])
+            pending_sidecar = state_path.parent / "state.pending"
+            self.assertTrue(pending_sidecar.exists())
+            pending_lines = [json.loads(line) for line in pending_sidecar.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertIn(str(note_path), pending_lines)
 
             def fake_get(url, params=None, timeout=35):
                 self.assertTrue(url.endswith("/memories/obsidian"))
@@ -412,9 +409,146 @@ class ObsidianWorkerTests(unittest.TestCase):
             self.assertTrue(cycle2_posts[0][0].endswith("/update"))
             self.assertEqual(cycle2_posts[0][1]["id"], "301")
             self.assertEqual(len(backend_memories), 1)
+            self.assertFalse(pending_sidecar.exists())
 
             recovered_state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(recovered_state[str(note_path)], {"mtime": 1500.0, "id": "301"})
+
+    def test_simulated_sigkill_reconciles_state_pending_sidecar_without_duplicate_remember(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_dir = Path(tmpdir) / "obsidian"
+            vault_dir.mkdir()
+            committed_note = vault_dir / "committed.md"
+            committed_note.write_text("# Committed", encoding="utf-8")
+            os.utime(committed_note, (1000, 1000))
+            killed_note = vault_dir / "killed.md"
+            killed_note.write_text("# Killed mid-batch", encoding="utf-8")
+            os.utime(killed_note, (1600, 1600))
+
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(
+                json.dumps({str(committed_note): {"mtime": 1000.0, "id": "obs-100"}}),
+                encoding="utf-8",
+            )
+            pending_sidecar = state_path.parent / "state.pending"
+            pending_sidecar.write_text(f"{json.dumps(str(killed_note))}\n", encoding="utf-8")
+            status_path = Path(tmpdir) / "status" / "obsidian-worker.json"
+
+            def fake_get(url, params=None, timeout=35):
+                self.assertTrue(url.endswith("/memories/obsidian"))
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "memories": [
+                            {"id": 100, "document": "x", "metadata": {"file_path": str(committed_note), "mtime": "1000.0"}},
+                            {"id": 405, "document": "y", "metadata": {"file_path": str(killed_note), "mtime": "1600.0"}},
+                        ],
+                    },
+                )
+
+            posts = []
+
+            def fake_post(url, json=None, timeout=35):
+                posts.append((url, dict(json)))
+                if url.endswith("/update"):
+                    return _FakeResponse(200, {"success": True})
+                raise AssertionError(f"Expected /update without duplicate /remember, got {url}")
+
+            with (
+                patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.session, "get", side_effect=fake_get),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                worker.scan_directory({"content_limit": 100000, "vault_path": ""})
+
+            self.assertEqual(len(posts), 1)
+            self.assertTrue(posts[0][0].endswith("/update"))
+            self.assertEqual(posts[0][1]["id"], "405")
+            self.assertFalse(pending_sidecar.exists())
+
+            recovered = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(recovered[str(committed_note)], {"mtime": 1000.0, "id": "obs-100"})
+            self.assertEqual(recovered[str(killed_note)], {"mtime": 1600.0, "id": "405"})
+
+    def test_batched_state_flushes_bound_os_replace_count(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_dir = Path(tmpdir) / "obsidian"
+            vault_dir.mkdir()
+            n_files = 120
+            for idx in range(n_files):
+                (vault_dir / f"note_{idx:03d}.md").write_text(f"# Note {idx}\nBody", encoding="utf-8")
+
+            state_path = Path(tmpdir) / "config" / "state.json"
+            status_path = Path(tmpdir) / "status" / "obsidian-worker.json"
+
+            counter = {"n": 0}
+
+            def fake_post(url, json=None, timeout=35):
+                counter["n"] += 1
+                return _FakeResponse(200, {"memory": {"id": f"obs-mem-{counter['n']}"}})
+
+            real_replace = os.replace
+            state_replaces = {"count": 0}
+
+            def spy_replace(src, dst):
+                if os.path.abspath(dst) == os.path.abspath(str(state_path)):
+                    state_replaces["count"] += 1
+                return real_replace(src, dst)
+
+            with (
+                patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "STATE_FLUSH_INTERVAL", 50),
+                patch.object(worker, "STATE_FLUSH_MAX_SECONDS", 60.0),
+                patch.object(worker.session, "post", side_effect=fake_post),
+                patch.object(worker.os, "replace", side_effect=spy_replace),
+            ):
+                worker.scan_directory({"content_limit": 100000, "vault_path": ""})
+
+            self.assertLessEqual(state_replaces["count"], math.ceil(n_files / 50) + 1)
+            self.assertGreaterEqual(state_replaces["count"], math.ceil(n_files / 50))
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved), n_files)
+            self.assertFalse((state_path.parent / "state.pending").exists())
+
+    def test_idle_scan_performs_zero_state_os_replace_calls(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_dir = Path(tmpdir) / "obsidian"
+            vault_dir.mkdir()
+            note_path = vault_dir / "unchanged.md"
+            note_path.write_text("# Same note", encoding="utf-8")
+            mtime = os.lstat(note_path).st_mtime
+
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(
+                json.dumps({str(note_path): {"mtime": mtime, "id": "obs-1"}}),
+                encoding="utf-8",
+            )
+            status_path = Path(tmpdir) / "status" / "obsidian-worker.json"
+
+            real_replace = os.replace
+            state_replaces = {"count": 0}
+
+            def spy_replace(src, dst):
+                if os.path.abspath(dst) == os.path.abspath(str(state_path)):
+                    state_replaces["count"] += 1
+                return real_replace(src, dst)
+
+            with (
+                patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.os, "replace", side_effect=spy_replace),
+            ):
+                worker.scan_directory({"content_limit": 100000, "vault_path": ""})
+
+            self.assertEqual(state_replaces["count"], 0)
 
     def test_update_404_falls_back_to_remember_and_persists_new_id(self):
         with tempfile.TemporaryDirectory() as tmpdir:
