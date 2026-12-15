@@ -5,9 +5,11 @@ import {
 	buildProvenanceDetails,
 	clip,
 	formatBytes,
+	hasSupersessionLink,
 	memoryHref,
 	memoryTitle,
 	normalizeAttachments,
+	normalizeHistory,
 	normalizeMemory,
 	normalizeThread,
 	originalHref,
@@ -288,4 +290,89 @@ test('clip and threadSnippet handle exact limits, trailing whitespace, Unicode w
 
 	const largeSingleToken = 'x'.repeat(60_000);
 	assert.equal(threadSnippet(largeSingleToken), `${'x'.repeat(279)}…`);
+});
+
+test('hasSupersessionLink detects supersedes_id or superseded_by_id metadata', () => {
+	assert.equal(hasSupersessionLink({ metadata: {} }), false);
+	assert.equal(hasSupersessionLink({ metadata: { supersedes_id: '   ' } }), false);
+	assert.equal(hasSupersessionLink({ metadata: { supersedes_id: 'mem_1' } }), true);
+	assert.equal(hasSupersessionLink({ metadata: { superseded_by_id: 42 } }), true);
+	assert.equal(hasSupersessionLink({ metadata: null }), false);
+});
+
+test('normalizeHistory normalizes ordered revisions, head, diagnostics, and drops invalid hrefs', () => {
+	const history = normalizeHistory(
+		{
+			items: [
+				{
+					category: 'agent',
+					id: 'mem_auth_v1',
+					lifecycle_status: 'archived',
+					recorded_at: '2026-10-12',
+					summary: 'Rotate API gateway tokens every 90 days.'
+				},
+				{
+					category: 'agent',
+					id: 'mem_auth_v2',
+					lifecycle_status: 'archived',
+					recorded_at: '2026-11-04T12:00:00Z',
+					summary: 'Automated 30-day rotation schedule.'
+				},
+				{
+					category: 'agent',
+					id: 'mem_auth_v3',
+					lifecycle_status: 'active',
+					recorded_at: '2026-12-02',
+					summary: 'Automated 30-day rotation with zero-downtime dual keys.'
+				},
+				{
+					category: 'agent',
+					id: '../bad',
+					lifecycle_status: 'active',
+					summary: 'Invalid reference should not link'
+				},
+				{ broken: true }
+			],
+			requested_index: 0,
+			head: {
+				category: 'agent',
+				id: 'mem_auth_v3',
+				lifecycle_status: 'active'
+			},
+			truncated: true,
+			broken_link: true
+		},
+		'agent',
+		'mem_auth_v1'
+	);
+
+	assert.equal(history.count, 4);
+	assert.equal(history.requestedIndex, 0);
+	assert.equal(history.truncated, true);
+	assert.equal(history.brokenLink, true);
+	assert.deepEqual(history.head, {
+		category: 'agent',
+		id: 'mem_auth_v3',
+		lifecycleStatus: 'active',
+		href: '/memories/agent/mem_auth_v3',
+		isCurrent: false
+	});
+	assert.equal(history.items[0].dateLabel, 'Oct 12, 2026');
+	assert.equal(history.items[0].isCurrent, true);
+	assert.equal(history.items[0].isHead, false);
+	assert.equal(history.items[1].dateLabel, 'Nov 4, 2026');
+	assert.equal(history.items[1].href, '/memories/agent/mem_auth_v2');
+	assert.equal(history.items[2].isHead, true);
+	assert.equal(history.items[2].isCurrent, false);
+	assert.equal(history.items[3].href, null);
+
+	const empty = normalizeHistory(null, 'agent', 'a1');
+	assert.deepEqual(empty, {
+		items: [],
+		requestedIndex: -1,
+		head: null,
+		count: 0,
+		truncated: false,
+		brokenLink: false
+	});
 });

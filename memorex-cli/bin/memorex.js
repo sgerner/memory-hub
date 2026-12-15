@@ -28,6 +28,7 @@ function usage() {
   memorex read <category> <id> [--offset <number>] [--limit <number>] [--inactive]
   memorex thread <category> <id> [--offset <number>] [--limit <number>]
   memorex open <category> <id> [--inactive]
+  memorex history <category> <id> [--max-hops <number>]
   memorex store <content> [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--related-to <id1,id2>]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex supersede <category> <id> <content> [--new-category agent] [--kind fact] [--reason <text>] [--agent <name>] [--meta key=value]
@@ -164,6 +165,8 @@ const READ_DEFAULT_LIMIT = 4000;
 const READ_MAX_LIMIT = 16000;
 const THREAD_DEFAULT_LIMIT = 10;
 const THREAD_MAX_LIMIT = 30;
+const HISTORY_DEFAULT_MAX_HOPS = 20;
+const HISTORY_MAX_HOPS = 50;
 
 function memoryTarget(positional, command) {
   const [category, id] = positional;
@@ -605,6 +608,21 @@ async function main() {
       const { category, id } = memoryTarget(positional, command);
       const params = options.inactive ? { include_inactive: "true" } : undefined;
       result = await request(memoryPath(category, id, "/open", params), "GET", undefined, config);
+      break;
+    }
+    case "history": {
+      const { category, id } = memoryTarget(positional, command);
+      validateCategories([category]);
+      const maxHops = optionInteger(options, "max-hops", HISTORY_DEFAULT_MAX_HOPS, {
+        min: 1,
+        max: HISTORY_MAX_HOPS,
+      });
+      result = await request(
+        memoryPath(category, id, "/history", { max_hops: String(maxHops) }),
+        "GET",
+        undefined,
+        config,
+      );
       break;
     }
     case "store":

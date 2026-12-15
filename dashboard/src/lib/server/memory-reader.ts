@@ -2,14 +2,17 @@ import { error } from '@sveltejs/kit';
 import {
 	THREAD_LIMIT,
 	buildProvenanceDetails,
+	hasSupersessionLink,
 	memoryTitle,
 	normalizeAttachments,
+	normalizeHistory,
 	normalizeMemory,
 	normalizeThread,
 	originalHref,
 	parseThreadOffset,
 	type Attachment,
 	type ReaderMemory,
+	type RevisionHistory,
 	type ThreadPage
 } from '../memory-reader.ts';
 import { formatMemoryDate, parseMemoryDate } from '../provenance.ts';
@@ -32,6 +35,9 @@ export type MemoryReaderData = {
 	/** Present only for emails; empty when unavailable or none exist. */
 	attachments: Attachment[];
 	attachmentsUnavailable: boolean;
+	/** Present only when the memory has supersession links and history loaded. */
+	history: RevisionHistory | null;
+	historyUnavailable: boolean;
 };
 
 const enc = (value: string): string => encodeURIComponent(String(value));
@@ -102,6 +108,19 @@ export async function loadMemoryReader(
 		}
 	}
 
+	let history: RevisionHistory | null = null;
+	let historyUnavailable = false;
+	if (hasSupersessionLink(memory)) {
+		try {
+			const rawHistory = await get<unknown>(
+				`/v1/memories/${enc(memory.category)}/${enc(memory.id)}/history`
+			);
+			history = normalizeHistory(rawHistory, memory.category, memory.id);
+		} catch {
+			historyUnavailable = true;
+		}
+	}
+
 	return {
 		memory,
 		title: memoryTitle(memory),
@@ -113,6 +132,8 @@ export async function loadMemoryReader(
 		thread,
 		threadUnavailable,
 		attachments,
-		attachmentsUnavailable
+		attachmentsUnavailable,
+		history,
+		historyUnavailable
 	};
 }

@@ -316,4 +316,82 @@ test('parallel reads use the same validated email ID across all gateway paths', 
 	]);
 	assert.equal(data.originalPath, '/memories/emails/msg_1-2/original');
 	assert.equal(data.attachments[0].href, '/memories/emails/msg_1-2/attachments/0');
+	assert.equal(data.history, null);
+	assert.equal(data.historyUnavailable, false);
+});
+
+test('superseded memory loads /history and normalizes chain metadata', async () => {
+	const requested: string[] = [];
+	const get: GatewayGet = async <T>(path: string): Promise<T> => {
+		requested.push(path);
+		if (path === '/v1/memories/agent/mem_v1/history') {
+			return {
+				items: [
+					{
+						category: 'agent',
+						id: 'mem_v1',
+						lifecycle_status: 'archived',
+						recorded_at: '2026-10-12',
+						summary: 'Initial policy'
+					},
+					{
+						category: 'agent',
+						id: 'mem_v2',
+						lifecycle_status: 'active',
+						recorded_at: '2026-12-02',
+						summary: 'Updated policy'
+					}
+				],
+				requested_index: 0,
+				head: { category: 'agent', id: 'mem_v2', lifecycle_status: 'active' },
+				truncated: false,
+				broken_link: false
+			} as T;
+		}
+		return {
+			category: 'agent',
+			id: 'mem_v1',
+			document: 'Initial policy',
+			metadata: {
+				lifecycle_status: 'archived',
+				superseded_by_id: 'mem_v2',
+				superseded_by_category: 'agent'
+			}
+		} as T;
+	};
+
+	const data = await loadMemoryReader(get, 'agent', 'mem_v1', params());
+	assert.deepEqual(requested, ['/v1/memories/agent/mem_v1', '/v1/memories/agent/mem_v1/history']);
+	assert.equal(data.historyUnavailable, false);
+	assert.equal(data.history?.count, 2);
+	assert.equal(data.history?.head?.id, 'mem_v2');
+	assert.equal(data.history?.head?.isCurrent, false);
+	assert.equal(data.history?.items[0].isCurrent, true);
+	assert.equal(data.history?.items[1].isHead, true);
+});
+
+test('history request failure degrades gracefully without failing memory load', async () => {
+	const requested: string[] = [];
+	const get: GatewayGet = async <T>(path: string): Promise<T> => {
+		requested.push(path);
+		if (path.endsWith('/history')) {
+			throw new Error('gateway 503');
+		}
+		return {
+			category: 'agent',
+			id: 'mem_v2',
+			document: 'Current body',
+			metadata: {
+				lifecycle_status: 'active',
+				supersedes_id: 'mem_v1'
+			}
+		} as T;
+	};
+
+	const data = await loadMemoryReader(get, 'agent', 'mem_v2', params());
+	assert.deepEqual(requested, ['/v1/memories/agent/mem_v2', '/v1/memories/agent/mem_v2/history']);
+	assert.equal(data.memory.document, 'Current body');
+	assert.equal(data.history, null);
+	assert.equal(data.historyUnavailable, true);
+	assert.ok(data.provenanceDetails.some((d) => d.label === 'Supersedes' && d.href === '/memories/agent/mem_v1'));
 });

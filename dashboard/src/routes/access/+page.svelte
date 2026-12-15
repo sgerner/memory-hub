@@ -43,6 +43,7 @@ export MEMOREX_TOKEN=${data.gatewayToken || 'your_gateway_token'}
 memorex recall "What decisions did I make about authentication?"
 memorex store "Prefer migration scripts to manual schema edits." --kind preference --retention durable
 memorex list agent --limit 10 --inactive
+memorex history agent <id> --max-hops 20
 memorex queue`;
 
 	const pluginInstall = `curl -fsSL https://raw.githubusercontent.com/sgerner/memory-hub/main/scripts/install-agent-plugins.sh | bash`;
@@ -72,6 +73,7 @@ Available tools:
 - memory_list
 - memory_patch
 - memory_supersede
+- memory_history
 - memory_archive
 - memory_forget
 - memory_overview

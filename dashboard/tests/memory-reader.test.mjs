@@ -76,6 +76,20 @@ const deepQuoteMemory = {
 	document: '> '.repeat(5000) + 'marker',
 	metadata: { source: 'test', recorded_at: '2026-12-11T09:00:00Z' }
 };
+const historyChainMemory = {
+	category: 'agent',
+	id: 'mem_auth_v1',
+	document: 'Rotate API gateway tokens every 90 days.',
+	metadata: {
+		title: 'Authentication token rotation policy',
+		memory_kind: 'decision',
+		created_by: 'codex',
+		recorded_at: '2026-10-12T00:00:00Z',
+		lifecycle_status: 'archived',
+		superseded_by_category: 'agent',
+		superseded_by_id: 'mem_auth_v2'
+	}
+};
 
 function startFakeGateway(port) {
 	const supersededMemories = new Map();
@@ -160,6 +174,40 @@ function startFakeGateway(port) {
 		if (pathname === '/v1/memories/emails/e1/attachments') return send(503, { detail: 'attachments down' });
 		if (pathname === '/v1/memories/emails/e1') return send(200, emailMemory);
 		if (pathname === '/v1/memories/code/test-doc') return send(200, deepQuoteMemory);
+		if (pathname === '/v1/memories/agent/mem_auth_v1') return send(200, historyChainMemory);
+		if (pathname === '/v1/memories/agent/mem_auth_v1/history') {
+			return send(200, {
+				items: [
+					{
+						category: 'agent',
+						id: 'mem_auth_v1',
+						lifecycle_status: 'archived',
+						recorded_at: '2026-10-12',
+						summary: 'Rotate API gateway tokens every 90 days.'
+					},
+					{
+						category: 'agent',
+						id: 'mem_auth_v2',
+						lifecycle_status: 'archived',
+						recorded_at: '2026-11-04',
+						summary: 'Automated 30-day rotation schedule.'
+					},
+					{
+						category: 'agent',
+						id: 'mem_auth_v3',
+						lifecycle_status: 'active',
+						recorded_at: '2026-12-02',
+						summary: 'Automated 30-day rotation with dual keys.'
+					}
+				],
+				requested_index: 0,
+				head: { category: 'agent', id: 'mem_auth_v3', lifecycle_status: 'active' },
+				count: 3,
+				max_hops: 20,
+				truncated: true,
+				broken_link: false
+			});
+		}
 		return send(404, { detail: `Unexpected: ${pathname}` });
 	});
 	return new Promise((resolve, reject) => {
@@ -350,11 +398,25 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 
 
 
-		// Deeply nested blockquotes must not overflow the SSR call stack.
+		// Deeply nested blockquotes must not overflow the SSR call stack, and non-superseded memory omits revision history.
 		const deepQuoteRes = await fetch(`${baseUrl}/memories/code/test-doc`);
 		assert.equal(deepQuoteRes.status, 200, stderr);
 		const deepQuote = await deepQuoteRes.text();
 		assert.ok(deepQuote.includes('marker'), 'deeply nested blockquote preserves content');
+		assert.ok(!deepQuote.includes('id="revision-history-heading"'), 'non-superseded memory omits revision history');
+
+		// Superseded memory renders active-head banner, chronological revision history, and incomplete-chain notice.
+		const historyRes = await fetch(`${baseUrl}/memories/agent/mem_auth_v1`);
+		assert.equal(historyRes.status, 200, stderr);
+		const historyHtml = await historyRes.text();
+		assert.ok(historyHtml.includes('Open active head'), 'superseded memory renders active-head banner link');
+		assert.ok(historyHtml.includes('href="/memories/agent/mem_auth_v3"'), 'banner and sidebar link to active head');
+		assert.ok(historyHtml.includes('id="revision-history-heading"'), 'sidebar renders Revision history section');
+		assert.ok(historyHtml.includes('3 revisions'), 'sidebar shows revision count');
+		assert.ok(historyHtml.includes('viewing'), 'sidebar marks current revision');
+		assert.ok(historyHtml.includes('latest'), 'sidebar marks latest revision');
+		assert.ok(historyHtml.includes('Chain is incomplete'), 'sidebar warns when chain is truncated');
+		assert.ok(reader.includes('Revision history is unavailable'), 'failed /history degrades gracefully with note');
 	} finally {
 		proc.kill('SIGTERM');
 		await new Promise((resolve) => proc.once('exit', resolve));
