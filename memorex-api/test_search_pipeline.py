@@ -2345,7 +2345,7 @@ def test_search_category_parallel_expired_deadline_skips_db_checkout():
 def test_search_category_parallel_sets_remaining_statement_timeout_from_deadline():
     with (
         mock.patch.object(main, "get_db_connection") as db,
-        mock.patch.object(main, "search_category", return_value=[]),
+        mock.patch.object(main, "search_category", return_value=[]) as search_mock,
         mock.patch.object(main.time, "monotonic", return_value=100.0),
     ):
         cursor = db.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
@@ -2360,6 +2360,144 @@ def test_search_category_parallel_sets_remaining_statement_timeout_from_deadline
         assert cursor.execute.call_args_list == [
             mock.call("SET LOCAL statement_timeout = 450"),
         ]
+        assert search_mock.call_args.kwargs["deadline"] == 100.45
+
+
+def test_search_category_clamps_lexical_statement_timeout_to_short_remaining_budget():
+    cur = ExplainFakeCursor(
+        vector_rows=[{"id": 1, "created_at": None, "distance": 0.1, "lexical_rank": 0.0}],
+        lexical_rows=[{"id": 2, "created_at": None, "distance": None, "lexical_rank": 0.9}],
+    )
+    # Deadline at 100.120s (120 ms remaining initially, 70 ms before lexical, 40 ms after lexical)
+    deadline = 100.12
+    # Monotonic calls:
+    # 1: search_category_parallel pre-checkout -> 100.00 (120 ms)
+    # 2: search_category_parallel post-checkout -> 100.00 (120 ms)
+    # 3: search_category entry -> 100.00 (120 ms)
+    # 4: search_category pre-vector -> 100.00 (120 ms)
+    # 5: search_category pre-lexical -> 100.05 (70 ms)
+    # 6: search_category post-lexical -> 100.08 (40 ms)
+    clock_values = iter([100.0, 100.0, 100.0, 100.0, 100.05, 100.08])
+    diag = {}
+
+    with (
+        mock.patch.object(main, "SEARCH_LEXICAL_TIMEOUT_MS", 400),
+        mock.patch.object(main, "get_db_connection", return_value=contextlib.nullcontext(FakeConnection(cur))),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main.time, "monotonic", side_effect=lambda: next(clock_values)),
+    ):
+        results = main.search_category_parallel(
+            "agent",
+            "deployment pipeline",
+            "[0.1,0.2]",
+            5,
+            None,
+            diagnostics=diag,
+            deadline=deadline,
+        )
+
+    assert {row["id"] for row in results} == {1, 2}
+    assert diag.get("budget_timed_out") is not True
+    assert diag.get("lexical_timed_out") is False
+    timeout_sqls = [sql for sql, _ in cur.executed if sql.startswith("SET LOCAL statement_timeout")]
+    assert "SET LOCAL statement_timeout = 400" not in timeout_sqls
+    assert "SET LOCAL statement_timeout = 0" not in timeout_sqls
+    # Lexical timeout clamped to 70 ms (< SEARCH_LEXICAL_TIMEOUT_MS=400), post-lexical restored to 40 ms
+    assert "SET LOCAL statement_timeout = 70" in timeout_sqls
+    assert timeout_sqls[-1] == "SET LOCAL statement_timeout = 40"
+
+
+def test_search_category_skips_lexical_sql_when_deadline_exhausted_after_vector():
+    cur = ExplainFakeCursor(
+        vector_rows=[{"id": 10, "created_at": None, "distance": 0.2, "lexical_rank": 0.0}],
+        lexical_rows=[{"id": 11, "created_at": None, "distance": None, "lexical_rank": 0.8}],
+    )
+    deadline = 100.10
+    # 1: search_category entry -> 100.00 (100 ms)
+    # 2: pre-vector -> 100.00 (100 ms)
+    # 3: pre-lexical -> 100.11 (-10 ms, exhausted)
+    clock_values = iter([100.0, 100.0, 100.11])
+    diag = {}
+
+    with (
+        mock.patch.object(main, "SEARCH_LEXICAL_TIMEOUT_MS", 400),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main.time, "monotonic", side_effect=lambda: next(clock_values)),
+    ):
+        results = main.search_category(
+            cur,
+            "agent",
+            "deployment pipeline",
+            "[0.1,0.2]",
+            5,
+            None,
+            diagnostics=diag,
+            deadline=deadline,
+        )
+
+    assert diag["budget_timed_out"] is True
+    assert diag["lexical_timed_out"] is False
+    assert [row["id"] for row in results] == [10]
+    executed_sql = [sql for sql, _ in cur.executed]
+    assert not any("SAVEPOINT lexical_search" in sql for sql in executed_sql)
+    assert not any("ts_rank_cd" in sql for sql in executed_sql)
+    assert not any("SET LOCAL statement_timeout = 400" in sql for sql in executed_sql)
+    assert not any("SET LOCAL statement_timeout = 0" in sql for sql in executed_sql)
+
+
+def test_search_category_expired_deadline_starts_no_sql():
+    cur = ExplainFakeCursor(
+        vector_rows=[{"id": 10, "created_at": None, "distance": 0.2, "lexical_rank": 0.0}],
+    )
+    diag = {}
+    with (
+        mock.patch.object(main, "table_search_metadata") as meta_mock,
+        mock.patch.object(main.time, "monotonic", return_value=100.5),
+    ):
+        results = main.search_category(
+            cur,
+            "agent",
+            "deployment pipeline",
+            "[0.1,0.2]",
+            5,
+            None,
+            diagnostics=diag,
+            deadline=100.5,
+        )
+
+    assert results == []
+    assert diag["budget_timed_out"] is True
+    assert cur.executed == []
+    meta_mock.assert_not_called()
+
+
+def test_search_category_parallel_query_canceled_with_deadline_marks_budget_timed_out():
+    class _CancelingVectorCursor(ExplainFakeCursor):
+        def execute(self, sql, params=None):
+            self.executed.append((sql, params))
+            if "ORDER BY embedding" in sql:
+                raise psycopg2.errors.QueryCanceled("canceling statement due to statement timeout")
+
+    cur = _CancelingVectorCursor(vector_rows=[])
+    diag = {}
+    with (
+        mock.patch.object(main, "get_db_connection", return_value=contextlib.nullcontext(FakeConnection(cur))),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main.time, "monotonic", return_value=100.0),
+    ):
+        results = main.search_category_parallel(
+            "agent",
+            "deployment pipeline",
+            "[0.1,0.2]",
+            5,
+            None,
+            diagnostics=diag,
+            deadline=100.05,
+        )
+
+    assert results == []
+    assert diag["budget_timed_out"] is True
+    assert not any("ts_rank_cd" in sql for sql, _ in cur.executed)
 
 
 def test_search_multi_marks_category_timed_out_when_deadline_diagnostics_set():
