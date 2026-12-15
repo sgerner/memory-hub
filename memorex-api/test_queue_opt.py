@@ -58,7 +58,7 @@ def build_union_query(
             embedding_conditions = ["embedding IS NULL"]
             if "embedding_status" in existing_cols:
                 embedding_conditions.append(
-                    "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL)"
+                    "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR LOWER(embedding_status) IS NULL)"
                 )
             embedding_expr = f"(SELECT COUNT(*) FROM {table_name} WHERE {' OR '.join(embedding_conditions)})"
         else:
@@ -149,7 +149,7 @@ def run_benchmark():
             print(f"Error: {e}")
 
         optimized_query = f"""
-            EXPLAIN ANALYZE SELECT COUNT(*) AS count FROM {first_table} WHERE embedding IS NULL OR LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL
+            EXPLAIN ANALYZE SELECT COUNT(*) AS count FROM {first_table} WHERE embedding IS NULL OR LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR LOWER(embedding_status) IS NULL
         """
         try:
             cur.execute(optimized_query)
