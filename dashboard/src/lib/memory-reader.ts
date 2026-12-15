@@ -338,6 +338,12 @@ export function normalizeThread(
 	};
 }
 
+function parseNonNegativeSize(value: unknown): number | null {
+	if (value === null || value === undefined || value === '') return null;
+	const numeric = Number(value);
+	return Number.isFinite(numeric) && numeric >= 0 ? numeric : null;
+}
+
 export function normalizeAttachments(raw: unknown, emailId: string): Attachment[] {
 	const record = asRecord(raw);
 	const list = Array.isArray(record.attachments) ? record.attachments : [];
@@ -350,14 +356,17 @@ export function normalizeAttachments(raw: unknown, emailId: string): Attachment[
 		const index = Math.floor(indexRaw);
 		if (seen.has(index)) continue;
 		seen.add(index);
-		const sizeRaw = Number(entry.size);
-		const size = Number.isFinite(sizeRaw) && sizeRaw >= 0 ? sizeRaw : null;
+		const size = parseNonNegativeSize(entry.size);
+		const estimatedSize = parseNonNegativeSize(entry.estimated_size);
+		const formattedExact = formatBytes(size);
+		const formattedEstimated = formatBytes(estimatedSize);
+		const sizeLabel = formattedExact ?? (formattedEstimated ? `~${formattedEstimated}` : null);
 		const name = asString(entry.name).trim() || `Attachment ${index + 1}`;
 		attachments.push({
 			index,
 			name: clip(name, 160),
 			size,
-			sizeLabel: formatBytes(size),
+			sizeLabel,
 			href: attachmentHref(emailId, index)
 		});
 	}

@@ -269,8 +269,16 @@ class SourceServerTests(unittest.TestCase):
         status, headers, body = self.request("GET", "/emails/42/attachments")
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("Content-Type"), "application/json")
+        encoded_len = len(base64.b64encode(ATTACHMENT_BODY))
         self.assertEqual(json.loads(body), {
-            "attachments": [{"index": 0, "name": "note.txt", "size": len(ATTACHMENT_BODY)}],
+            "attachments": [{
+                "index": 0,
+                "name": "note.txt",
+                "size": None,
+                "size_exact": False,
+                "estimated_size": (encoded_len * 3) // 4,
+                "encoded_size": encoded_len,
+            }],
         })
         self.assertEqual(
             self.imap_instances[-1].fetches,
@@ -327,6 +335,20 @@ class SourceServerTests(unittest.TestCase):
         self.assertNotIn("RFC822", self._all_fetched_items())
 
     def test_attachments_oversize_rejected_before_and_after_section_fetch(self):
+        large_body = b"x" * 60
+        self.imap_raw = (
+            b"Message-ID: <msg-1@example.test>\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="B_BIG"\r\n'
+            b"\r\n"
+            b"--B_BIG\r\n"
+            b'Content-Type: application/octet-stream; name="big.bin"\r\n'
+            b'Content-Disposition: attachment; filename="big.bin"\r\n'
+            b"Content-Transfer-Encoding: base64\r\n"
+            b"\r\n"
+            + base64.b64encode(large_body) + b"\r\n"
+            b"--B_BIG--\r\n"
+        )
         with patch.object(source_server, "MAX_ATTACHMENT_BYTES", 10):
             status, _headers, _body = self.request("GET", "/emails/42/attachments/0")
         self.assertEqual(status, 413)
@@ -338,6 +360,7 @@ class SourceServerTests(unittest.TestCase):
 
         # Post-decode enforcement: wire octets fit limit ceiling, decoded bytes exceed limit.
         self.imap_instances.clear()
+        self.imap_raw = ORIGINAL
         self.imap_bodystructure_override = BodyData(([
             BodyData((b"TEXT", b"PLAIN", None, None, None, b"7BIT", 5, 1, None, None, None, None)),
             BodyData((b"APPLICATION", b"OCTET-STREAM", None, None, None, b"BASE64", 16, None,
@@ -347,6 +370,197 @@ class SourceServerTests(unittest.TestCase):
         with patch.object(source_server, "MAX_ATTACHMENT_BYTES", 10):
             status, _headers, _body = self.request("GET", "/emails/42/attachments/0")
         self.assertEqual(status, 413)
+        self.assertNotIn("RFC822", self._all_fetched_items())
+
+    def test_attachments_base64_padding_size_contract_and_limits(self):
+        one_byte = b"a"
+        two_bytes = b"ab"
+        self.imap_raw = (
+            b"Message-ID: <msg-1@example.test>\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="BPAD"\r\n'
+            b"\r\n"
+            b"--BPAD\r\n"
+            b'Content-Type: application/octet-stream; name="one.bin"\r\n'
+            b'Content-Disposition: attachment; filename="one.bin"\r\n'
+            b"Content-Transfer-Encoding: base64\r\n"
+            b"\r\n"
+            + base64.b64encode(one_byte) + b"\r\n"
+            b"--BPAD\r\n"
+            b'Content-Type: application/octet-stream; name="two.bin"\r\n'
+            b'Content-Disposition: attachment; filename="two.bin"\r\n'
+            b"Content-Transfer-Encoding: base64\r\n"
+            b"\r\n"
+            + base64.b64encode(two_bytes) + b"\r\n"
+            b"--BPAD--\r\n"
+        )
+
+        status, _headers, body = self.request("GET", "/emails/42/attachments")
+        self.assertEqual(status, 200)
+        listed = json.loads(body)["attachments"]
+        # Base64 estimates must not be reported as exact decoded size (e.g. 1-byte != 3).
+        self.assertEqual(listed, [
+            {
+                "index": 0,
+                "name": "one.bin",
+                "size": None,
+                "size_exact": False,
+                "estimated_size": 3,
+                "encoded_size": 4,
+            },
+            {
+                "index": 1,
+                "name": "two.bin",
+                "size": None,
+                "size_exact": False,
+                "estimated_size": 3,
+                "encoded_size": 4,
+            },
+        ])
+
+        with patch.object(source_server, "MAX_ATTACHMENT_BYTES", 1):
+            status, _headers, body = self.request("GET", "/emails/42/attachments/0")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, one_byte)
+
+            status, _headers, _body = self.request("GET", "/emails/42/attachments/1")
+            self.assertEqual(status, 413)
+
+        with patch.object(source_server, "MAX_ATTACHMENT_BYTES", 2):
+            status, _headers, body = self.request("GET", "/emails/42/attachments/1")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, two_bytes)
+
+        self.assertNotIn("RFC822", self._all_fetched_items())
+
+    def test_attachments_wrapping_does_not_reject_valid_downloads(self):
+        b64_payload = bytes(range(100))
+        b64_raw = base64.b64encode(b64_payload)
+        wrapped_76 = b"\r\n".join(b64_raw[i:i + 76] for i in range(0, len(b64_raw), 76)) + b"\r\n"
+        wrapped_16 = b"\r\n".join(b64_raw[i:i + 16] for i in range(0, len(b64_raw), 16)) + b"\r\n"
+        qp_payload = ("é" * 50).encode("utf-8")  # 100 UTF-8 bytes -> 300 QP chars + soft breaks
+        qp_wrapped = quopri.encodestring(qp_payload)
+
+        self.imap_raw = (
+            b"Message-ID: <msg-1@example.test>\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="BWRAP"\r\n'
+            b"\r\n"
+            b"--BWRAP\r\n"
+            b'Content-Type: application/octet-stream; name="wrap76.bin"\r\n'
+            b'Content-Disposition: attachment; filename="wrap76.bin"\r\n'
+            b"Content-Transfer-Encoding: base64\r\n"
+            b"\r\n"
+            + wrapped_76 + b"\r\n"
+            b"--BWRAP\r\n"
+            b'Content-Type: application/octet-stream; name="wrap16.bin"\r\n'
+            b'Content-Disposition: attachment; filename="wrap16.bin"\r\n'
+            b"Content-Transfer-Encoding: base64\r\n"
+            b"\r\n"
+            + wrapped_16 + b"\r\n"
+            b"--BWRAP\r\n"
+            b'Content-Type: text/plain; charset=utf-8; name="wrapped.txt"\r\n'
+            b'Content-Disposition: attachment; filename="wrapped.txt"\r\n'
+            b"Content-Transfer-Encoding: quoted-printable\r\n"
+            b"\r\n"
+            + qp_wrapped + b"\r\n"
+            b"--BWRAP--\r\n"
+        )
+
+        status, _headers, body = self.request("GET", "/emails/42/attachments")
+        self.assertEqual(status, 200)
+        listed = json.loads(body)["attachments"]
+        self.assertEqual(len(listed), 3)
+        for item in listed:
+            self.assertIsNone(item["size"])
+            self.assertFalse(item["size_exact"])
+            self.assertIn("estimated_size", item)
+            self.assertIn("encoded_size", item)
+
+        with patch.object(source_server, "MAX_ATTACHMENT_BYTES", 100):
+            status, _headers, body = self.request("GET", "/emails/42/attachments/0")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, b64_payload)
+
+            status, _headers, body = self.request("GET", "/emails/42/attachments/1")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, b64_payload)
+
+            status, _headers, body = self.request("GET", "/emails/42/attachments/2")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, qp_payload)
+
+        with patch.object(source_server, "MAX_ATTACHMENT_BYTES", 99):
+            status, _headers, _body = self.request("GET", "/emails/42/attachments/0")
+            self.assertEqual(status, 413)
+            status, _headers, _body = self.request("GET", "/emails/42/attachments/2")
+            self.assertEqual(status, 413)
+
+        self.assertNotIn("RFC822", self._all_fetched_items())
+
+    def test_attachments_misleading_content_disposition_size(self):
+        small_body = b"hello"
+        plain_body = b"plain"
+        big_body = b"z" * 100
+        self.imap_raw = (
+            b"Message-ID: <msg-1@example.test>\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="BDISP"\r\n'
+            b"\r\n"
+            b"--BDISP\r\n"
+            b'Content-Type: application/octet-stream; name="small.bin"\r\n'
+            b'Content-Disposition: attachment; filename="small.bin"; size=999999999\r\n'
+            b"Content-Transfer-Encoding: base64\r\n"
+            b"\r\n"
+            + base64.b64encode(small_body) + b"\r\n"
+            b"--BDISP\r\n"
+            b'Content-Type: text/plain; name="plain.txt"\r\n'
+            b'Content-Disposition: attachment; filename="plain.txt"; size=999999999\r\n'
+            b"Content-Transfer-Encoding: 7bit\r\n"
+            b"\r\n"
+            + plain_body + b"\r\n"
+            b"--BDISP\r\n"
+            b'Content-Type: application/octet-stream; name="big.bin"\r\n'
+            b'Content-Disposition: attachment; filename="big.bin"; size=1\r\n'
+            b"Content-Transfer-Encoding: base64\r\n"
+            b"\r\n"
+            + base64.b64encode(big_body) + b"\r\n"
+            b"--BDISP--\r\n"
+        )
+
+        status, _headers, body = self.request("GET", "/emails/42/attachments")
+        self.assertEqual(status, 200)
+        listed = json.loads(body)["attachments"]
+        self.assertEqual(listed[0]["size"], None)
+        self.assertFalse(listed[0]["size_exact"])
+        self.assertNotEqual(listed[0]["estimated_size"], 999999999)
+        self.assertEqual(listed[1], {
+            "index": 1,
+            "name": "plain.txt",
+            "size": len(plain_body),
+            "size_exact": True,
+        })
+
+        with patch.object(source_server, "MAX_ATTACHMENT_BYTES", 10):
+            # Small base64 part with huge Content-Disposition size must succeed.
+            status, _headers, body = self.request("GET", "/emails/42/attachments/0")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, small_body)
+
+            # Small 7bit part with huge Content-Disposition size must succeed.
+            status, _headers, body = self.request("GET", "/emails/42/attachments/1")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, plain_body)
+
+            # Large base64 part with tiny Content-Disposition size must still be rejected pre-fetch.
+            self.imap_instances.clear()
+            status, _headers, _body = self.request("GET", "/emails/42/attachments/2")
+            self.assertEqual(status, 413)
+            self.assertEqual(
+                self.imap_instances[-1].fetches,
+                [([7], ["BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]", "BODYSTRUCTURE"])],
+            )
+
         self.assertNotIn("RFC822", self._all_fetched_items())
 
     def test_attachments_fallback_when_bodystructure_absent_decodes_single_index(self):
@@ -377,8 +591,8 @@ class SourceServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body), {
             "attachments": [
-                {"index": 0, "name": "first.bin", "size": len(first_body)},
-                {"index": 1, "name": "second.bin", "size": len(second_body)},
+                {"index": 0, "name": "first.bin", "size": len(first_body), "size_exact": True},
+                {"index": 1, "name": "second.bin", "size": len(second_body), "size_exact": True},
             ],
         })
 
@@ -433,7 +647,7 @@ class SourceServerTests(unittest.TestCase):
         status, _headers, body = self.request("GET", "/emails/42/attachments")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body), {
-            "attachments": [{"index": 0, "name": "inner.txt", "size": len(inner_body)}],
+            "attachments": [{"index": 0, "name": "inner.txt", "size": len(inner_body), "size_exact": True}],
         })
         self.assertIn("RFC822", self._all_fetched_items())
 
@@ -482,7 +696,17 @@ class SourceServerTests(unittest.TestCase):
         listed = json.loads(body)["attachments"]
         self.assertEqual(len(listed), 2)
         self.assertEqual(listed[0]["name"], "café.txt")
-        self.assertEqual(listed[1], {"index": 1, "name": "report 2026.pdf", "size": len(pdf_body)})
+        self.assertIsNone(listed[0]["size"])
+        self.assertFalse(listed[0]["size_exact"])
+        pdf_encoded_len = len(base64.b64encode(pdf_body))
+        self.assertEqual(listed[1], {
+            "index": 1,
+            "name": "report 2026.pdf",
+            "size": None,
+            "size_exact": False,
+            "estimated_size": (pdf_encoded_len * 3) // 4,
+            "encoded_size": pdf_encoded_len,
+        })
 
         status, headers, body = self.request("GET", "/emails/42/attachments/0")
         self.assertEqual(status, 200)

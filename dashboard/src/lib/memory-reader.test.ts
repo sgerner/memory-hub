@@ -133,9 +133,11 @@ test('normalizeAttachments filters junk, dedupes and formats', () => {
 	const attachments = normalizeAttachments(
 		{
 			attachments: [
-				{ index: 1, name: 'report.pdf', size: 2048 },
+				{ index: 1, name: 'report.pdf', size: 2048, size_exact: true },
 				{ index: '0', name: '', size: 'nope' },
 				{ index: 1, name: 'dup.pdf', size: 1 },
+				{ index: 2, name: 'scan.pdf', size: null, size_exact: false, estimated_size: 2048, encoded_size: 2732 },
+				{ index: 3, name: 'mystery.bin', size: null, size_exact: false },
 				{ index: -2, name: 'bad.pdf' },
 				{ name: 'no-index.pdf', size: 10 },
 				'garbage'
@@ -143,12 +145,19 @@ test('normalizeAttachments filters junk, dedupes and formats', () => {
 		},
 		'e/1'
 	);
-	assert.equal(attachments.length, 2);
+	assert.equal(attachments.length, 4);
 	assert.equal(attachments[0].index, 0);
 	assert.equal(attachments[0].name, 'Attachment 1');
 	assert.equal(attachments[0].href, '/memories/emails/e%2F1/attachments/0');
 	assert.equal(attachments[1].name, 'report.pdf');
+	assert.equal(attachments[1].size, 2048);
 	assert.equal(attachments[1].sizeLabel, '2.0 KB');
+	assert.equal(attachments[2].name, 'scan.pdf');
+	assert.equal(attachments[2].size, null);
+	assert.equal(attachments[2].sizeLabel, '~2.0 KB');
+	assert.equal(attachments[3].name, 'mystery.bin');
+	assert.equal(attachments[3].size, null);
+	assert.equal(attachments[3].sizeLabel, null);
 	assert.deepEqual(normalizeAttachments(null, 'e1'), []);
 });
 

@@ -5,7 +5,14 @@ Endpoints (all require ``Authorization: Bearer $AGENTMEMORY_TOKEN``):
   GET /emails/{memory_id}/original
   GET /emails/{memory_id}/attachments/{index}
   GET /emails/{memory_id}/attachments
-      -> {"attachments": [{"index": int, "name": str, "size": int}]}
+      -> {"attachments": [{"index": int, "name": str, "size": int | null,
+                           "size_exact": bool, ...}]}
+         When exact decoded size is known (fallback decode or 7bit/8bit/binary
+         BODYSTRUCTURE), ``size`` is an int and ``size_exact`` is true.
+         When exact decoded size cannot be determined from BODYSTRUCTURE alone
+         (e.g. base64/quoted-printable), ``size`` is null, ``size_exact`` is
+         false, and ``estimated_size`` / ``encoded_size`` provide wire-derived
+         bounds.
 
 The active email record is resolved from the backend, then the original
 message is fetched read-only from IMAP only after strict checks of
@@ -317,9 +324,10 @@ def _parse_bs_params(raw_params):
     return result
 
 
-def _estimate_decoded_size(encoded_octets, encoding, disp_size=None):
-    if disp_size is not None:
-        return disp_size
+_EXACT_SIZE_ENCODINGS = frozenset({"", "7bit", "8bit", "binary"})
+
+
+def _estimate_decoded_size(encoded_octets, encoding):
     if (encoding or "").strip().lower() == "base64":
         return (encoded_octets * 3) // 4
     return encoded_octets
@@ -329,12 +337,16 @@ def _max_encoded_bytes_for(limit, encoding):
     cte = (encoding or "").strip().lower()
     if cte == "base64":
         raw_b64 = ((limit + 2) // 3) * 4
-        lines = (raw_b64 + 63) // 64
-        return raw_b64 + lines * 2
+        # Allow CRLF line wrapping as short as 16 base64 chars plus framing whitespace.
+        return raw_b64 + ((raw_b64 + 15) // 16) * 2 + 16
     if cte == "quoted-printable":
         raw_qp = limit * 3
-        lines = (raw_qp + 74) // 75
-        return raw_qp + lines * 3
+        # Allow soft line breaks (=\r\n) as short as 32 chars plus framing whitespace.
+        return raw_qp + ((raw_qp + 31) // 32) * 3 + 16
+    if cte in ("x-uuencode", "uuencode", "uue", "x-uue"):
+        raw_uu = ((limit + 2) // 3) * 4
+        lines = (limit + 44) // 45
+        return raw_uu + lines * 3 + 512
     return limit
 
 
@@ -385,15 +397,17 @@ def _walk_bodystructure(node, section="", attachments=None):
     if not name:
         name = f"attachment-{len(attachments)}"
 
-    disp_size = _parse_nonneg_int(disp_params.get("size"))
-    estimated_size = _estimate_decoded_size(encoded_octets, encoding, disp_size)
+    size_exact = encoding in _EXACT_SIZE_ENCODINGS
+    exact_size = encoded_octets if size_exact else None
+    estimated_size = None if size_exact else _estimate_decoded_size(encoded_octets, encoding)
     attachments.append({
         "index": len(attachments),
         "section": section or "1",
         "name": name,
-        "size": estimated_size,
+        "size": exact_size,
+        "size_exact": size_exact,
+        "estimated_size": estimated_size,
         "encoded_size": encoded_octets,
-        "disp_size": disp_size,
         "encoding": encoding,
         "content_type": f"{media_type}/{media_subtype}",
     })
@@ -409,7 +423,7 @@ def _decode_section_payload(raw, encoding):
     if cte == "quoted-printable":
         return quopri.decodestring(raw)
     if cte == "base64":
-        compact = b"".join(raw.splitlines())
+        compact = b"".join(raw.split())
         if not compact:
             return b""
         pad = (-len(compact)) % 4
@@ -448,20 +462,28 @@ def _fetch_verified_bodystructure(client, identity):
     return _walk_bodystructure(bodystructure)
 
 
+def _attachment_list_entry(item):
+    entry = {
+        "index": item["index"],
+        "name": item["name"],
+        "size": item["size"],
+        "size_exact": item["size_exact"],
+    }
+    if not item["size_exact"]:
+        entry["estimated_size"] = item["estimated_size"]
+        entry["encoded_size"] = item["encoded_size"]
+    return entry
+
+
 def fetch_attachments_list(metadata):
-    """Return {"attachments": [{"index", "name", "size"}]} using BODYSTRUCTURE when available."""
+    """Return {"attachments": [...]} using BODYSTRUCTURE when available."""
     try:
         with _imap_session(metadata) as (client, identity):
             entries = _fetch_verified_bodystructure(client, identity)
     except _BodyStructureFallback:
         _raw, msg = fetch_original(metadata)
         return attachments_payload(msg)
-    return {
-        "attachments": [
-            {"index": item["index"], "name": item["name"], "size": item["size"]}
-            for item in entries
-        ]
-    }
+    return {"attachments": [_attachment_list_entry(item) for item in entries]}
 
 
 def fetch_attachment(metadata, index):
@@ -473,10 +495,7 @@ def fetch_attachment(metadata, index):
                 raise SourceNotFound("attachment not found")
             entry = entries[index]
             max_wire = _max_encoded_bytes_for(MAX_ATTACHMENT_BYTES, entry["encoding"])
-            if (
-                (entry["disp_size"] is not None and entry["disp_size"] > MAX_ATTACHMENT_BYTES)
-                or entry["encoded_size"] > max_wire
-            ):
+            if entry["encoded_size"] > max_wire:
                 raise SourceTooLarge("attachment exceeds size limit")
             section = entry["section"]
             fetch_item = f"BODY.PEEK[{section}]"
@@ -563,7 +582,12 @@ def _attachment_parts(msg, target_index=None):
 def attachments_payload(msg):
     return {
         "attachments": [
-            {"index": index, "name": name, "size": len(_decode_message_part(part))}
+            {
+                "index": index,
+                "name": name,
+                "size": len(_decode_message_part(part)),
+                "size_exact": True,
+            }
             for index, part, name in _iter_attachment_parts(msg)
         ]
     }
