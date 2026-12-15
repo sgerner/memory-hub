@@ -78,6 +78,8 @@ const deepQuoteMemory = {
 };
 
 function startFakeGateway(port) {
+	const supersededMemories = new Map();
+	const supersedePayloads = [];
 	const server = createServer((req, res) => {
 		const url = new URL(req.url ?? '/', 'http://gateway.test');
 		const send = (status, body) => {
@@ -93,6 +95,40 @@ function startFakeGateway(port) {
 			});
 		}
 		if (pathname === '/v1/recall') return send(200, { results: [agentMemory] });
+		if (pathname === '/v1/memories/supersede' && req.method === 'POST') {
+			const chunks = [];
+			req.on('data', (chunk) => chunks.push(chunk));
+			req.on('end', () => {
+				const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+				supersedePayloads.push(payload);
+				const newId = 'mem-3';
+				const replacement = {
+					category: payload.category,
+					id: newId,
+					document: payload.content,
+					metadata: {
+						memory_kind: payload.kind,
+						retention: payload.retention,
+						source: 'agent',
+						created_by: payload.source_agent,
+						lifecycle_status: 'active',
+						recorded_at: '2026-12-12T12:00:00Z',
+						supersedes_id: payload.previous_id,
+						supersedes_category: payload.previous_category
+					}
+				};
+				supersededMemories.set(newId, replacement);
+				agentMemory.metadata.lifecycle_status = 'archived';
+				agentMemory.metadata.archive_reason = payload.reason ?? 'Superseded by a corrected or newer memory';
+				agentMemory.metadata.superseded_by_category = payload.category;
+				agentMemory.metadata.superseded_by_id = newId;
+				send(200, {
+					memory: replacement,
+					previous: { category: payload.previous_category, id: payload.previous_id, status: 'archived' }
+				});
+			});
+			return;
+		}
 		if (pathname === '/v1/memories/agent/mem-1/restore' && req.method === 'POST') {
 			agentMemory.metadata.lifecycle_status = 'active';
 			agentMemory.metadata.restored_at = '2026-12-12T10:00:00Z';
@@ -100,6 +136,9 @@ function startFakeGateway(port) {
 			return send(200, { success: true, memory: agentMemory });
 		}
 		if (pathname === '/v1/memories/agent/mem-1') return send(200, agentMemory);
+		if (pathname === '/v1/memories/agent/mem-3' && supersededMemories.has('mem-3')) {
+			return send(200, supersededMemories.get('mem-3'));
+		}
 		if (pathname === '/v1/memories/agent') {
 			const maxCharsRaw = url.searchParams.get('document_max_chars');
 			const maxChars = maxCharsRaw ? Number.parseInt(maxCharsRaw, 10) : null;
@@ -213,6 +252,7 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(reader.includes('href="/memories/agent/mem-0"'), 'sidebar should link to Supersedes target');
 		assert.ok(reader.includes('Superseded by updated policy'), 'sidebar should include archive reason');
 		assert.ok(reader.includes('formaction="?/restore"'), 'archived reader should expose restore action');
+		assert.ok(!reader.includes('aria-controls="supersede-composer"'), 'archived reader must hide Supersede button');
 		assert.ok(!reader.includes('href="/memories/agent/mem-1/original"'), 'no original for agent notes');
 
 		// Submitting restore updates lifecycle status and reflects active on reload.
@@ -226,7 +266,48 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.equal(reloadedRes.status, 200, stderr);
 		const reloaded = await reloadedRes.text();
 		assert.ok(reloaded.includes('formaction="?/archive"'), 'reloaded active reader should expose archive action');
+		assert.ok(reloaded.includes('aria-controls="supersede-composer"'), 'active reader should expose Supersede button');
+		assert.ok(!reloaded.includes('id="supersede-composer"'), 'supersede composer should be collapsed by default');
 		assert.ok(reloaded.includes('Audit restore'), 'reloaded reader should show restore reason');
+
+		// Submitting an empty supersede form returns 400 and keeps the error banner.
+		const badSupersedeRes = await fetch(`${baseUrl}/memories/agent/mem-1?/supersede`, {
+			method: 'POST',
+			headers: { accept: 'text/html', 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
+			body: new URLSearchParams({ content: '   ', kind: 'decision', retention: 'durable', reason: 'Empty check' }).toString()
+		});
+		assert.equal(badSupersedeRes.status, 400, `expected 400 for empty supersede; stderr=${stderr}`);
+		const badSupersedeHtml = await badSupersedeRes.text();
+		assert.ok(badSupersedeHtml.includes('Replacement content is required.'), 'empty supersede should show validation error');
+		assert.ok(badSupersedeHtml.includes('Empty check'), 'empty supersede should preserve draft reason');
+
+		// Submitting a valid supersede form redirects 303 to the new memory with linked provenance.
+		const supersedeRes = await fetch(`${baseUrl}/memories/agent/mem-1?/supersede`, {
+			method: 'POST',
+			redirect: 'manual',
+			headers: { accept: 'text/html', 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
+			body: new URLSearchParams({
+				content: 'Updated policy decision text',
+				kind: 'decision',
+				retention: 'durable',
+				reason: 'Updated guidance'
+			}).toString()
+		});
+		assert.equal(supersedeRes.status, 303, `expected 303 redirect on supersede; stderr=${stderr}`);
+		assert.equal(supersedeRes.headers.get('location'), '/memories/agent/mem-3');
+
+		const replacementRes = await fetch(`${baseUrl}/memories/agent/mem-3`);
+		assert.equal(replacementRes.status, 200, stderr);
+		const replacementHtml = await replacementRes.text();
+		assert.ok(replacementHtml.includes('Updated policy decision text'), 'replacement page renders new content');
+		assert.ok(replacementHtml.includes('href="/memories/agent/mem-1"'), 'replacement sidebar links to Supersedes predecessor');
+
+		const archivedPrevRes = await fetch(`${baseUrl}/memories/agent/mem-1`);
+		assert.equal(archivedPrevRes.status, 200, stderr);
+		const archivedPrevHtml = await archivedPrevRes.text();
+		assert.ok(archivedPrevHtml.includes('href="/memories/agent/mem-3"'), 'archived predecessor links to Superseded by replacement');
+		assert.ok(archivedPrevHtml.includes('Updated guidance'), 'archived predecessor shows recorded reason');
+		assert.ok(!archivedPrevHtml.includes('aria-controls="supersede-composer"'), 'archived predecessor hides Supersede button');
 
 		// Email reader: thread preview + pagination survive attachments failure.
 		const emailRes = await fetch(`${baseUrl}/memories/emails/e1`);

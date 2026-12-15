@@ -2,6 +2,14 @@
 	import { enhance } from '$app/forms';
 	import Markdown from '$lib/Markdown.svelte';
 	import { parseMarkdown } from '$lib/markdown';
+	import {
+		MEMORY_KINDS,
+		RETENTION_TIERS,
+		isValidMemoryKind,
+		isValidRetentionTier,
+		type MemoryKind,
+		type RetentionTier
+	} from '$lib/memory-reader';
 	import { formatProvenance } from '$lib/provenance';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade, fly } from 'svelte/transition';
@@ -20,6 +28,43 @@
 	);
 	const backHref = $derived(`/?category=${encodeURIComponent(data.memory.category)}#records`);
 	const threadOffsetParam = (offset: number) => `?thread_offset=${offset}`;
+	const memoryKey = $derived(`${data.memory.category}:${data.memory.id}`);
+
+	const defaultKind = $derived<MemoryKind>(
+		isValidMemoryKind(String(data.memory.metadata.memory_kind ?? ''))
+			? (String(data.memory.metadata.memory_kind) as MemoryKind)
+			: 'fact'
+	);
+	const defaultRetention = $derived<RetentionTier>(
+		isValidRetentionTier(String(data.memory.metadata.retention ?? ''))
+			? (String(data.memory.metadata.retention) as RetentionTier)
+			: 'normal'
+	);
+
+	const supersedeError = $derived(
+		form?.operation === 'supersede' && Boolean(form.error) ? form : null
+	);
+
+	const initialContent = $derived(
+		supersedeError && typeof supersedeError.content === 'string'
+			? supersedeError.content
+			: data.memory.document
+	);
+	const initialKind = $derived<MemoryKind>(
+		supersedeError && typeof supersedeError.kind === 'string' && isValidMemoryKind(supersedeError.kind)
+			? supersedeError.kind
+			: defaultKind
+	);
+	const initialRetention = $derived<RetentionTier>(
+		supersedeError &&
+			typeof supersedeError.retention === 'string' &&
+			isValidRetentionTier(supersedeError.retention)
+			? supersedeError.retention
+			: defaultRetention
+	);
+	const initialReason = $derived(
+		supersedeError && typeof supersedeError.reason === 'string' ? supersedeError.reason : ''
+	);
 
 	const reduceMotion = prefersReducedMotion.current;
 
@@ -28,6 +73,66 @@
 	let copyTimer: ReturnType<typeof setTimeout> | undefined;
 	let pendingLifecycle = $state<string | null>(null);
 	let reasonInput = $state('');
+
+	let supersedeOpenOverride = $state<boolean | null>(null);
+	let pendingSupersede = $state(false);
+	let draftContent = $state<string | null>(null);
+	let draftKind = $state<MemoryKind | null>(null);
+	let draftRetention = $state<RetentionTier | null>(null);
+	let draftReason = $state<string | null>(null);
+	let trackedMemoryKey = '';
+
+	const supersedeOpen = $derived(
+		lifecycle === 'active' && (supersedeOpenOverride ?? Boolean(supersedeError))
+	);
+
+	$effect(() => {
+		const currentKey = memoryKey;
+		if (trackedMemoryKey && trackedMemoryKey !== currentKey) {
+			supersedeOpenOverride = null;
+			draftContent = null;
+			draftKind = null;
+			draftRetention = null;
+			draftReason = null;
+		}
+		trackedMemoryKey = currentKey;
+	});
+
+	function toggleSupersede() {
+		if (supersedeOpen) {
+			closeSupersede();
+		} else {
+			supersedeOpenOverride = true;
+		}
+	}
+
+	function closeSupersede() {
+		supersedeOpenOverride = false;
+		draftContent = null;
+		draftKind = null;
+		draftRetention = null;
+		draftReason = null;
+	}
+
+	const enhanceSupersede = () => {
+		pendingSupersede = true;
+		return async ({
+			update,
+			result
+		}: {
+			update: (options?: { reset?: boolean }) => Promise<void>;
+			result: { type: string };
+		}) => {
+			try {
+				await update({ reset: false });
+				if (result.type === 'failure') {
+					supersedeOpenOverride = true;
+				}
+			} finally {
+				pendingSupersede = false;
+			}
+		};
+	};
 
 	const enhanceLifecycle = ({ action }: { action: URL }) => {
 		pendingLifecycle = action.search.replace(/^\?\//, '') || 'lifecycle';
@@ -105,21 +210,33 @@
 			</div>
 
 			<div class="flex flex-wrap items-center gap-2 lg:shrink-0 lg:justify-end">
-				<button type="button" class="btn preset-filled-primary-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" onclick={copyLink} disabled={copying} aria-describedby="copy-status">
+				<button type="button" class="btn preset-filled-primary-500 min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" onclick={copyLink} disabled={copying} aria-describedby="copy-status">
 					{copying ? 'copying…' : 'copy link'}
 				</button>
+				{#if lifecycle === 'active'}
+					<button
+						type="button"
+						class="btn min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 {supersedeOpen ? 'preset-tonal-primary ring-1 ring-primary-400/60' : 'preset-tonal-surface border border-surface-700 hover:border-surface-500'}"
+						aria-expanded={supersedeOpen}
+						aria-controls="supersede-composer"
+						onclick={toggleSupersede}
+						disabled={pendingLifecycle !== null || pendingSupersede}
+					>
+						Supersede
+					</button>
+				{/if}
 				{#if data.originals && lifecycle === 'active'}
-					<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath} download>Download original ↓</a>
+					<a class="btn preset-tonal-surface min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath} download>Download original ↓</a>
 					{#if data.memory.category === 'documents' && /[.]pdf$/i.test(String(data.memory.metadata.file_path))}
-						<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath + '?preview=pdf'} target="_blank" rel="noopener noreferrer">View PDF</a>
+						<a class="btn preset-tonal-surface min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath + '?preview=pdf'} target="_blank" rel="noopener noreferrer">View PDF</a>
 					{/if}
 				{/if}
 				<form method="POST" class="flex flex-wrap items-center gap-2" use:enhance={enhanceLifecycle} aria-busy={pendingLifecycle !== null}>
 					<label class="sr-only" for="reader-lifecycle-reason">Lifecycle reason</label>
-					<input id="reader-lifecycle-reason" class="input min-h-11 w-44" type="text" name="reason" bind:value={reasonInput} maxlength="500" placeholder="Reason (optional)" disabled={pendingLifecycle !== null}/>
+					<input id="reader-lifecycle-reason" class="input min-h-11 w-44" type="text" name="reason" bind:value={reasonInput} maxlength="500" placeholder="Reason (optional)" disabled={pendingLifecycle !== null || pendingSupersede}/>
 					{#if lifecycle === 'active'}
-						<button type="submit" formaction="?/archive" class="btn preset-tonal-warning min-h-11" disabled={pendingLifecycle !== null}>{pendingLifecycle === 'archive' ? 'archiving…' : 'archive'}</button>
-						<button type="submit" formaction="?/forget" class="btn preset-tonal-error min-h-11" disabled={pendingLifecycle !== null}>{pendingLifecycle === 'forget' ? 'forgetting…' : 'forget'}</button>
+						<button type="submit" formaction="?/archive" class="btn preset-tonal-warning min-h-11" disabled={pendingLifecycle !== null || pendingSupersede}>{pendingLifecycle === 'archive' ? 'archiving…' : 'archive'}</button>
+						<button type="submit" formaction="?/forget" class="btn preset-tonal-error min-h-11" disabled={pendingLifecycle !== null || pendingSupersede}>{pendingLifecycle === 'forget' ? 'forgetting…' : 'forget'}</button>
 					{:else}
 						<button type="submit" formaction="?/restore" class="btn preset-tonal-success min-h-11" disabled={pendingLifecycle !== null}>{pendingLifecycle === 'restore' ? 'restoring…' : 'restore'}</button>
 					{/if}
@@ -130,12 +247,116 @@
 			</div>
 		</header>
 
-		{#if form?.message}
+		{#if form?.message && form.operation !== 'supersede'}
 			<p role="status" class="card mt-6 p-4 text-sm {form.error ? 'preset-tonal-error' : 'preset-tonal-primary'}" transition:fade={{ duration: reduceMotion ? 0 : 180 }}>{form.message}</p>
 		{/if}
 
 		<div class="grid gap-12 pt-10 lg:grid-cols-3">
 			<div class="min-w-0 lg:col-span-2">
+				{#if supersedeOpen}
+					<section
+						id="supersede-composer"
+						aria-labelledby="supersede-heading"
+						class="card preset-filled-surface-100-900 mb-8 border border-surface-700/80 p-6"
+						transition:fly={{ y: reduceMotion ? 0 : -6, duration: reduceMotion ? 0 : 180 }}
+					>
+						<div class="space-y-1">
+							<h2 id="supersede-heading" class="text-lg font-semibold text-surface-100">Replace with a new linked memory</h2>
+							<p class="text-sm text-surface-400">Original record #{data.memory.id} stays archived for audit history and keeps its project scope.</p>
+						</div>
+
+						{#if supersedeError?.message}
+							<p role="status" class="card preset-tonal-error mt-4 p-3 text-sm">{supersedeError.message}</p>
+						{/if}
+
+						<form
+							method="POST"
+							action="?/supersede"
+							use:enhance={enhanceSupersede}
+							aria-busy={pendingSupersede}
+							class="mt-5 space-y-4"
+						>
+							<label class="label">
+								<span>Replacement content</span>
+								<textarea
+									id="supersede-content"
+									name="content"
+									class="textarea min-h-32"
+									rows="5"
+									aria-required="true"
+									aria-invalid={Boolean(supersedeError)}
+									disabled={pendingSupersede}
+									bind:value={() => draftContent ?? initialContent, (v) => (draftContent = v)}
+								></textarea>
+							</label>
+
+							<div class="grid grid-cols-1 gap-3 sm:grid-cols-12">
+								<label class="label sm:col-span-3">
+									<span>Memory kind</span>
+									<select
+										id="supersede-kind"
+										name="kind"
+										class="select min-h-11"
+										disabled={pendingSupersede}
+										bind:value={() => draftKind ?? initialKind, (v) => (draftKind = v)}
+									>
+										{#each MEMORY_KINDS as option}
+											<option value={option}>{option}</option>
+										{/each}
+									</select>
+								</label>
+
+								<label class="label sm:col-span-3">
+									<span>Retention</span>
+									<select
+										id="supersede-retention"
+										name="retention"
+										class="select min-h-11"
+										disabled={pendingSupersede}
+										bind:value={() => draftRetention ?? initialRetention, (v) => (draftRetention = v)}
+									>
+										{#each RETENTION_TIERS as option}
+											<option value={option}>{option}</option>
+										{/each}
+									</select>
+								</label>
+
+								<label class="label sm:col-span-6">
+									<span>Reason for superseding</span>
+									<input
+										id="supersede-reason"
+										name="reason"
+										type="text"
+										class="input min-h-11"
+										maxlength="500"
+										placeholder="Optional — defaults to gateway supersede reason"
+										disabled={pendingSupersede}
+										bind:value={() => draftReason ?? initialReason, (v) => (draftReason = v)}
+									/>
+								</label>
+							</div>
+
+							<div class="flex flex-wrap items-center gap-3 pt-1">
+								<button
+									type="submit"
+									class="btn preset-filled-primary-500 min-h-11 font-medium"
+									disabled={pendingSupersede}
+								>
+									{pendingSupersede ? 'Saving replacement…' : 'Create replacement'}
+								</button>
+								<button
+									type="button"
+									class="btn preset-tonal-surface min-h-11"
+									onclick={closeSupersede}
+									disabled={pendingSupersede}
+								>
+									Cancel
+								</button>
+							</div>
+						</form>
+					</section>
+				{/if}
+
 				<article aria-label={`Source document: ${data.title}`} transition:fade={{ duration: reduceMotion ? 0 : 260, delay: reduceMotion ? 0 : 60 }}>
 					{#if data.isEmail || data.memory.category === 'documents'}
 						<div class="whitespace-pre-wrap text-base leading-7 text-surface-100 wrap-anywhere">{data.memory.document}</div>

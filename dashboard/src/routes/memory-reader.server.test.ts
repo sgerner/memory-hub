@@ -15,7 +15,7 @@ type ActionFn = (event: {
 describe('memory reader route +page.server.ts load', () => {
 	let vite: ViteDevServer;
 	let load: LoadFn;
-	let actions: Record<'archive' | 'forget' | 'restore', ActionFn>;
+	let actions: Record<'archive' | 'forget' | 'restore' | 'supersede', ActionFn>;
 	const priorSources = process.env.MEMORY_ORIGINAL_CATEGORIES;
 	const originalFetch = globalThis.fetch;
 	const originalGatewayUrl = process.env.MEMORY_GATEWAY_URL;
@@ -33,7 +33,7 @@ describe('memory reader route +page.server.ts load', () => {
 		});
 		const mod = (await vite.ssrLoadModule('/src/routes/memories/[category]/[id]/+page.server.ts')) as {
 			load: LoadFn;
-			actions: Record<'archive' | 'forget' | 'restore', ActionFn>;
+			actions: Record<'archive' | 'forget' | 'restore' | 'supersede', ActionFn>;
 		};
 		load = mod.load;
 		actions = mod.actions;
@@ -231,5 +231,200 @@ describe('memory reader route +page.server.ts load', () => {
 			request: makeRequest()
 		})) as { status?: number };
 		assert.equal(invalid.status, 400);
+	});
+
+	it('supersedes an active agent memory via POST /v1/memories/supersede and redirects 303', async () => {
+		const calls: Array<{ url: string; method: string; auth: string | null; body: Record<string, unknown> }> = [];
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			calls.push({
+				url: urlStr,
+				method: String(init?.method ?? 'GET'),
+				auth: new Headers(init?.headers).get('authorization'),
+				body: JSON.parse(String(init?.body ?? '{}'))
+			});
+			return json({
+				memory: { category: 'agent', id: 99, document: 'Updated policy text' },
+				previous: { category: 'agent', id: '42', status: 'archived' }
+			});
+		}) as typeof fetch;
+
+		const makeSupersedeRequest = (fields: Record<string, string>) =>
+			new Request('http://localhost/memories/agent/42?/supersede', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams(fields).toString()
+			});
+
+		await assert.rejects(
+			actions.supersede({
+				params: { category: 'agent', id: '42' },
+				request: makeSupersedeRequest({
+					content: 'Updated policy text',
+					kind: 'decision',
+					retention: 'durable',
+					reason: 'Updated reverse proxy guidance'
+				})
+			}),
+			(cause: unknown) =>
+				(cause as { status?: number; location?: string }).status === 303 &&
+				(cause as { status?: number; location?: string }).location === '/memories/agent/99'
+		);
+
+		assert.equal(calls.length, 1);
+		assert.deepEqual(calls[0], {
+			url: 'http://gateway.test/v1/memories/supersede',
+			method: 'POST',
+			auth: 'Bearer test-gateway-token',
+			body: {
+				previous_category: 'agent',
+				previous_id: '42',
+				category: 'agent',
+				content: 'Updated policy text',
+				kind: 'decision',
+				retention: 'durable',
+				reason: 'Updated reverse proxy guidance',
+				source_agent: 'dashboard',
+				inherit_project_scope: true
+			}
+		});
+	});
+
+	it('defaults non-agent supersede category to agent and omits blank reason for gateway default', async () => {
+		const calls: Array<{ body: Record<string, unknown> }> = [];
+		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			calls.push({ body: JSON.parse(String(init?.body ?? '{}')) });
+			return json({
+				memory: { category: 'agent', id: 'mem-100' },
+				previous: { category: 'emails', id: 'e1', status: 'archived' }
+			});
+		}) as typeof fetch;
+
+		const request = new Request('http://localhost/memories/emails/e1?/supersede', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: new URLSearchParams({
+				content: 'Corrected summary from email',
+				kind: 'fact',
+				retention: 'normal',
+				reason: '   '
+			}).toString()
+		});
+
+		await assert.rejects(
+			actions.supersede({
+				params: { category: 'emails', id: 'e1' },
+				request
+			}),
+			(cause: unknown) =>
+				(cause as { status?: number; location?: string }).status === 303 &&
+				(cause as { status?: number; location?: string }).location === '/memories/agent/mem-100'
+		);
+
+		assert.equal(calls.length, 1);
+		assert.equal('reason' in calls[0].body, false);
+		assert.deepEqual(calls[0].body, {
+			previous_category: 'emails',
+			previous_id: 'e1',
+			category: 'agent',
+			content: 'Corrected summary from email',
+			kind: 'fact',
+			retention: 'normal',
+			source_agent: 'dashboard',
+			inherit_project_scope: true
+		});
+	});
+
+	it('validates supersede inputs and preserves draft fields on 400 errors without calling gateway', async () => {
+		let fetchCalls = 0;
+		globalThis.fetch = (async () => {
+			fetchCalls += 1;
+			return json({ detail: 'should not be called' }, 500);
+		}) as typeof fetch;
+
+		const submit = (
+			params: { category: string; id: string },
+			fields: Record<string, string>
+		) =>
+			actions.supersede({
+				params,
+				request: new Request('http://localhost/memories/agent/42?/supersede', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+					body: new URLSearchParams(fields).toString()
+				})
+			}) as Promise<{ status?: number; data?: Record<string, unknown> }>;
+
+		const empty = await submit(
+			{ category: 'agent', id: '42' },
+			{ content: '   ', kind: 'decision', retention: 'durable', reason: 'Fix typo' }
+		);
+		assert.equal(empty.status, 400);
+		assert.equal(empty.data?.operation, 'supersede');
+		assert.equal(empty.data?.error, true);
+		assert.equal(empty.data?.content, '   ');
+		assert.equal(empty.data?.kind, 'decision');
+		assert.equal(empty.data?.retention, 'durable');
+		assert.equal(empty.data?.reason, 'Fix typo');
+
+		const tooLongContent = await submit(
+			{ category: 'agent', id: '42' },
+			{ content: 'x'.repeat(500_001), kind: 'fact', retention: 'normal', reason: '' }
+		);
+		assert.equal(tooLongContent.status, 400);
+
+		const badKind = await submit(
+			{ category: 'agent', id: '42' },
+			{ content: 'Valid text', kind: 'unsupported', retention: 'normal', reason: '' }
+		);
+		assert.equal(badKind.status, 400);
+		assert.equal(badKind.data?.content, 'Valid text');
+
+		const badRetention = await submit(
+			{ category: 'agent', id: '42' },
+			{ content: 'Valid text', kind: 'fact', retention: 'forever', reason: '' }
+		);
+		assert.equal(badRetention.status, 400);
+
+		const tooLongReason = await submit(
+			{ category: 'agent', id: '42' },
+			{ content: 'Valid text', kind: 'fact', retention: 'normal', reason: 'r'.repeat(501) }
+		);
+		assert.equal(tooLongReason.status, 400);
+
+		const badParams = await submit(
+			{ category: 'unknown', id: '42' },
+			{ content: 'Valid text', kind: 'fact', retention: 'normal', reason: '' }
+		);
+		assert.equal(badParams.status, 400);
+
+		assert.equal(fetchCalls, 0);
+	});
+
+	it('propagates gateway errors on supersede and preserves the operator draft', async () => {
+		globalThis.fetch = (async () => json({ detail: 'Predecessor already archived' }, 409)) as typeof fetch;
+
+		const result = (await actions.supersede({
+			params: { category: 'agent', id: '42' },
+			request: new Request('http://localhost/memories/agent/42?/supersede', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams({
+					content: 'Draft replacement text',
+					kind: 'procedure',
+					retention: 'durable',
+					reason: 'Refresh steps'
+				}).toString()
+			})
+		})) as { status?: number; data?: Record<string, unknown> };
+
+		assert.equal(result.status, 409);
+		assert.equal(result.data?.operation, 'supersede');
+		assert.equal(result.data?.error, true);
+		assert.equal(result.data?.message, 'Predecessor already archived');
+		assert.equal(result.data?.content, 'Draft replacement text');
+		assert.equal(result.data?.kind, 'procedure');
+		assert.equal(result.data?.retention, 'durable');
+		assert.equal(result.data?.reason, 'Refresh steps');
 	});
 });
