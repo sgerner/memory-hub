@@ -274,16 +274,70 @@ def test_pump_bounds_rejected(kwargs, capsys):
     assert json.loads(capsys.readouterr().err)["status"] == "error"
 
 
-def test_worker_health_plan_covers_all_workers_without_running(monkeypatch, capsys):
+def test_worker_health_plan_covers_default_workers_without_running(monkeypatch, capsys):
     fake = install_fake(monkeypatch)
     payload = plan_via_main(capsys, ["worker-health", "--dry-run"])
     assert fake.calls == []
     steps = payload["plan"]["steps"]
-    assert len(steps) == len(maint.WORKERS)
-    for step, worker in zip(steps, maint.WORKERS):
+    assert len(steps) == 9
+    assert len(steps) == len(maint.DEFAULT_WORKERS)
+    assert "embedding-worker-remote" in maint.OPTIONAL_WORKERS
+    assert "embedding-worker-remote" in maint.WORKERS
+    assert "embedding-worker-remote" not in maint.DEFAULT_WORKERS
+    for step, worker in zip(steps, maint.DEFAULT_WORKERS):
         assert step["argv"] == [
             "docker", "inspect", "--format", "{{json .State}}", worker
         ]
+
+
+def test_worker_health_default_passes_on_healthy_local_stack(monkeypatch, capsys):
+    healthy = json.dumps({"Status": "running"})
+
+    def handler(argv):
+        assert argv[-1] != "embedding-worker-remote"
+        return completed(argv, 0, healthy)
+
+    fake = install_fake(monkeypatch, handler)
+    planned = plan_via_main(capsys, ["worker-health"])
+    capsys.readouterr()
+    rc = maint.main(["worker-health", "--confirm-hash", planned["plan_hash"]])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert len(payload["results"]) == len(maint.DEFAULT_WORKERS)
+    assert len(fake.calls) == len(maint.DEFAULT_WORKERS)
+
+
+def test_worker_health_explicit_optional_worker(monkeypatch, capsys):
+    healthy = json.dumps({"Status": "running"})
+    fake = install_fake(monkeypatch, lambda argv: completed(argv, 0, healthy))
+    planned = plan_via_main(
+        capsys, ["worker-health", "--worker", "embedding-worker-remote"]
+    )
+    assert planned["plan"]["steps"] == [
+        {
+            "label": "inspect embedding-worker-remote",
+            "argv": [
+                "docker", "inspect", "--format", "{{json .State}}",
+                "embedding-worker-remote",
+            ],
+        }
+    ]
+    capsys.readouterr()
+    rc = maint.main(
+        [
+            "worker-health",
+            "--worker", "embedding-worker-remote",
+            "--confirm-hash", planned["plan_hash"],
+        ]
+    )
+    assert rc == 0
+    assert [call[0] for call in fake.calls] == [
+        [
+            "docker", "inspect", "--format", "{{json .State}}",
+            "embedding-worker-remote",
+        ]
+    ]
 
 
 def test_worker_health_alias_matches_canonical_plan(capsys):
@@ -332,7 +386,7 @@ def test_worker_restart_is_single_targeted_step(monkeypatch, capsys):
     assert planned["plan"]["steps"] == [
         {
             "label": "restart email-worker",
-            "argv": ["docker", "compose", "restart", "email-worker"],
+            "argv": ["docker", "restart", "email-worker"],
         }
     ]
     capsys.readouterr()
@@ -345,7 +399,57 @@ def test_worker_restart_is_single_targeted_step(monkeypatch, capsys):
     assert rc == 0
     assert json.loads(capsys.readouterr().out)["ok"] is True
     assert [call[0] for call in fake.calls] == [
-        ["docker", "compose", "restart", "email-worker"]
+        ["docker", "restart", "email-worker"]
+    ]
+
+
+def test_worker_restart_profiled_and_missing_container(monkeypatch, capsys):
+    fake = install_fake(
+        monkeypatch, lambda argv: completed(argv, 0, "embedding-worker\n")
+    )
+    planned = plan_via_main(
+        capsys, ["worker-restart", "--worker", "embedding-worker"]
+    )
+    assert planned["plan"]["steps"] == [
+        {
+            "label": "restart embedding-worker",
+            "argv": ["docker", "restart", "embedding-worker"],
+        }
+    ]
+    capsys.readouterr()
+    rc = maint.main(
+        [
+            "worker-restart", "--worker", "embedding-worker",
+            "--confirm-hash", planned["plan_hash"],
+        ]
+    )
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert [call[0] for call in fake.calls] == [
+        ["docker", "restart", "embedding-worker"]
+    ]
+
+    missing_err = "Error response from daemon: No such container: embedding-worker-remote"
+    missing_fake = install_fake(
+        monkeypatch, lambda argv: completed(argv, 1, "", missing_err)
+    )
+    planned_remote = plan_via_main(
+        capsys, ["worker-restart", "--worker", "embedding-worker-remote"]
+    )
+    capsys.readouterr()
+    rc = maint.main(
+        [
+            "worker-restart", "--worker", "embedding-worker-remote",
+            "--confirm-hash", planned_remote["plan_hash"],
+        ]
+    )
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["results"][0]["returncode"] == 1
+    assert "No such container" in payload["results"][0]["stderr"]
+    assert [call[0] for call in missing_fake.calls] == [
+        ["docker", "restart", "embedding-worker-remote"]
     ]
 
 
