@@ -45,14 +45,52 @@ ACTIONS = {
 CATEGORIES = {"agent", "emails", "documents", "obsidian", "code"}
 
 
+_policy_lock = threading.Lock()
+_policy_cache_key = None
+_policy_cache_data = None
+
+
+def _clear_policy_cache():
+    global _policy_cache_key, _policy_cache_data
+    with _policy_lock:
+        _policy_cache_key = None
+        _policy_cache_data = None
+
+
+def _load_policy():
+    global _policy_cache_key, _policy_cache_data
+    path = POLICY
+    try:
+        st = path.stat()
+        key = (path, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        with _policy_lock:
+            if _policy_cache_key == key and _policy_cache_data is not None:
+                return _policy_cache_data
+        config = json.loads(path.read_text())
+        by_digest = {}
+        for name, grant in config.items():
+            by_digest.setdefault(grant["sha256"], []).append((name, grant))
+        data = (config, by_digest)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        _clear_policy_cache()
+        raise HTTPException(503, "Policy unavailable") from None
+    with _policy_lock:
+        _policy_cache_key = key
+        _policy_cache_data = data
+    return data
+
+
 def identity(request):
+    cached = getattr(request.state, "identity", None)
+    if cached is not None:
+        return cached
     auth = request.headers.get("authorization", "")
     if not auth.startswith("Bearer ") or len(auth) < 39:
         raise HTTPException(401)
     digest = hashlib.sha256(auth[7:].encode()).hexdigest()
+    config, by_digest = _load_policy()
     try:
-        config = json.loads(POLICY.read_text())
-        matches = [(k, v) for k, v in config.items() if v["sha256"] == digest]
+        matches = by_digest.get(digest, ())
         mapped = getattr(request.state, "oauth_actor", None)
         if not matches and mapped and mapped in config:
             matches = [(mapped, config[mapped])]
@@ -64,6 +102,7 @@ def identity(request):
                     and isinstance(grant.get("categories", []), list)):
                 return name, grant
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        _clear_policy_cache()
         raise HTTPException(503, "Policy unavailable") from None
     raise HTTPException(401)
 
@@ -331,7 +370,7 @@ async def protect(request: Request, call_next):
     if metadata and auth.startswith("Bearer ") and auth.count(".") == 2:
         request.state.oauth_actor = await asyncio.to_thread(oauth_bridge.actor, auth[7:])
     try:
-        identity(request)
+        request.state.identity = await asyncio.to_thread(identity, request)
     except HTTPException as exc:
         headers = {}
         if exc.status_code == 401 and metadata:
