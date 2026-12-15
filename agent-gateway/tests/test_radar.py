@@ -1,3 +1,4 @@
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -294,3 +295,374 @@ def test_forget_keeps_candidate_if_other_evidence_remains(db):
 def test_scan_bounds_input(db, args):
     with pytest.raises(ValueError):
         radar.run(db, "a", "scan", args)
+
+
+def _trace_sql(monkeypatch, fn):
+    statements = []
+    real_connect = sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(radar.sqlite3, "connect", traced_connect)
+    result = fn()
+    read_queries = [
+        stmt
+        for stmt in statements
+        if stmt.lstrip().upper().startswith(("SELECT", "WITH"))
+    ]
+    return result, statements, read_queries
+
+
+def test_rules_executes_zero_sql_and_does_not_open_db(tmp_path, monkeypatch):
+    db_path = tmp_path / "never-created.sqlite"
+
+    def fail_connect(*_args, **_kwargs):
+        raise AssertionError("rules must not open sqlite")
+
+    monkeypatch.setattr(radar.sqlite3, "connect", fail_connect)
+    result = radar.run(str(db_path), "alice", "rules", {})
+    assert result["review_required"] is True
+    assert {rule["kind"] for rule in result["rules"]} == {"commitment", "follow_up"}
+    assert not db_path.exists()
+    with pytest.raises(ValueError):
+        radar.run(str(db_path), "alice", "rules", {"now": "not-a-timestamp"})
+
+
+def test_constant_select_counts_for_inbox_digest_and_subscriptions(db, monkeypatch):
+    def seed(start_idx, count):
+        items = [
+            source(f"e-{i}", f"I will send milestone update {i}.")
+            for i in range(start_idx, start_idx + count)
+        ]
+        radar.run(db, "alice", "scan", {"items": items, "now": "2026-05-01T00:00:00Z"})
+        for s in range(start_idx, start_idx + count):
+            sub = radar.run(
+                db,
+                "alice",
+                "subscribe",
+                {
+                    "query": f"monitor topic {s:03d}",
+                    "interval_days": 1,
+                    "now": "2026-05-01T00:00:00Z",
+                },
+            )
+            mon_sources = [
+                {
+                    "category": "docs",
+                    "id": f"doc-{s}-{j:02d}",
+                    "title": f"Doc {j}",
+                    "text": f"Status update {j}",
+                }
+                for j in range(12)
+            ]
+            radar.run(
+                db,
+                "alice",
+                "scan",
+                {
+                    "items": mon_sources,
+                    "subscription_id": sub["id"],
+                    "now": f"2026-05-01T01:{s % 60:02d}:00Z",
+                },
+            )
+
+    seed(0, 2)
+    inbox_small, _, inbox_sel_small = _trace_sql(
+        monkeypatch, lambda: radar.run(db, "bob", "inbox", {"limit": 50})
+    )
+    digest_small, _, digest_sel_small = _trace_sql(
+        monkeypatch,
+        lambda: radar.run(
+            db, "bob", "digest", {"limit": 50, "now": "2026-06-01T00:00:00Z"}
+        ),
+    )
+    subs_small, _, subs_sel_small = _trace_sql(
+        monkeypatch, lambda: radar.run(db, "bob", "subscriptions", {"limit": 50})
+    )
+
+    seed(2, 20)
+    inbox_large, _, inbox_sel_large = _trace_sql(
+        monkeypatch, lambda: radar.run(db, "bob", "inbox", {"limit": 50})
+    )
+    digest_large, _, digest_sel_large = _trace_sql(
+        monkeypatch,
+        lambda: radar.run(
+            db, "bob", "digest", {"limit": 50, "now": "2026-06-01T00:00:00Z"}
+        ),
+    )
+    subs_large, _, subs_sel_large = _trace_sql(
+        monkeypatch, lambda: radar.run(db, "bob", "subscriptions", {"limit": 50})
+    )
+
+    assert len(inbox_small["items"]) == 2
+    assert len(inbox_large["items"]) == 22
+    assert len(inbox_sel_small) == len(inbox_sel_large) == 3
+
+    assert len(digest_small["items"]) == 2
+    assert len(digest_large["items"]) == 22
+    assert len(digest_sel_small) == len(digest_sel_large) == 5
+
+    assert len(subs_small["subscriptions"]) == 2
+    assert len(subs_large["subscriptions"]) == 22
+    assert len(subs_sel_small) == len(subs_sel_large) == 2
+
+    # Each subscription returns at most 10 monitor results sorted by
+    # (scanned_at DESC, category, source_id), and respects limit.
+    for sub in subs_large["subscriptions"]:
+        assert len(sub["results"]) == 10
+        assert [r["id"] for r in sub["results"]] == sorted(
+            r["id"] for r in sub["results"]
+        )
+    bounded = radar.run(db, "bob", "subscriptions", {"limit": 5})["subscriptions"]
+    assert len(bounded) == 5
+    with pytest.raises(ValueError):
+        radar.run(db, "bob", "subscriptions", {"limit": 0})
+
+
+def test_query_plans_avoid_temp_btree_and_table_scans(db):
+    radar.run(db, "alice", "scan", {"items": [source("1")]})
+    sub = radar.run(db, "alice", "subscribe", {"query": "solar policy"})
+    radar.run(
+        db,
+        "alice",
+        "scan",
+        {"items": [source("2")], "subscription_id": sub["id"]},
+    )
+
+    queries = [
+        (
+            "SELECT id,kind,title,status,created_at FROM radar_items "
+            "WHERE status='needs_review' ORDER BY created_at DESC,id LIMIT ?",
+            (50,),
+        ),
+        (
+            "SELECT count(*) FROM radar_items WHERE status='needs_review'",
+            (),
+        ),
+        (
+            "SELECT item_id,category,source_id,source_title,url,excerpt "
+            "FROM radar_evidence WHERE item_id IN (?,?) ORDER BY item_id,id",
+            ("a", "b"),
+        ),
+        (
+            "SELECT category,source_id,source_title,url,excerpt "
+            "FROM radar_evidence WHERE item_id=? ORDER BY id",
+            ("a",),
+        ),
+        (
+            "SELECT id,query,interval_days,next_due FROM radar_subscriptions "
+            "WHERE next_due<=? ORDER BY next_due,id LIMIT ?",
+            (100, 50),
+        ),
+        (
+            "SELECT count(*) FROM radar_subscriptions WHERE next_due<=?",
+            (100,),
+        ),
+        (
+            """WITH ranked AS (
+                SELECT rowid AS rid,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY subscription_id
+                           ORDER BY scanned_at DESC,category,source_id
+                       ) AS rn
+                FROM radar_monitor_results
+                WHERE subscription_id IN (?,?)
+            )
+            SELECT m.subscription_id,m.category,m.source_id,m.source_title,m.url,m.excerpt,m.scanned_at
+            FROM ranked
+            JOIN radar_monitor_results m ON m.rowid = ranked.rid
+            WHERE ranked.rn <= ?""",
+            ("s1", "s2", 10),
+        ),
+        (
+            "DELETE FROM radar_monitor_results WHERE category=? AND source_id=?",
+            ("emails", "1"),
+        ),
+        (
+            "DELETE FROM radar_items WHERE id IN (?,?) AND NOT EXISTS "
+            "(SELECT 1 FROM radar_evidence WHERE item_id=radar_items.id)",
+            ("a", "b"),
+        ),
+    ]
+
+    conn = sqlite3.connect(db)
+    try:
+        for sql, params in queries:
+            plan_lines = [
+                row[3]
+                for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+            ]
+            for line in plan_lines:
+                assert "TEMP B-TREE" not in line, f"Unexpected TEMP B-TREE in {sql}: {line}"
+                assert not line.startswith("SCAN radar_"), (
+                    f"Unexpected table SCAN in {sql}: {line}"
+                )
+    finally:
+        conn.close()
+
+
+def test_reads_do_not_block_while_writer_holds_begin_immediate(db, monkeypatch):
+    radar.run(db, "alice", "scan", {"items": [source("1")]})
+    radar.run(
+        db,
+        "alice",
+        "subscribe",
+        {"query": "grid storage", "now": "2026-01-01T00:00:00Z"},
+    )
+
+    writer = sqlite3.connect(db, isolation_level=None)
+    writer.execute("BEGIN IMMEDIATE")
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        radar.sqlite3,
+        "connect",
+        lambda path, timeout=15, **kwargs: real_connect(path, timeout=0.1, **kwargs),
+    )
+    try:
+        assert radar.run(db, "bob", "rules", {})["review_required"] is True
+        assert radar.run(db, "bob", "inbox", {})["total"] == 1
+        assert (
+            radar.run(db, "bob", "digest", {"now": "2026-01-02T00:00:00Z"})["counts"]
+            == {"review": 1, "research": 1}
+        )
+        assert len(radar.run(db, "bob", "subscriptions", {})["subscriptions"]) == 1
+        assert (
+            len(radar.run(db, "bob", "research", {"now": "2026-01-02T00:00:00Z"})["due"])
+            == 1
+        )
+        with pytest.raises(sqlite3.OperationalError):
+            radar.run(db, "bob", "subscribe", {"query": "blocked write"})
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+
+
+def test_legacy_user_version_zero_db_upgrades_idempotently_on_first_read(db):
+    legacy_schema = """
+    CREATE TABLE radar_items (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        dedup_key TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT 'needs_review',
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        reviewed_by TEXT,
+        reviewed_at INTEGER
+    );
+    CREATE INDEX radar_items_status ON radar_items(status, created_at);
+    CREATE TABLE radar_evidence (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id TEXT NOT NULL REFERENCES radar_items(id) ON DELETE CASCADE,
+        category TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        source_title TEXT NOT NULL,
+        url TEXT,
+        excerpt TEXT NOT NULL,
+        subscription_id TEXT,
+        UNIQUE(item_id, category, source_id, excerpt)
+    );
+    CREATE INDEX radar_evidence_source ON radar_evidence(category, source_id);
+    CREATE TABLE radar_subscriptions (
+        id TEXT PRIMARY KEY,
+        query TEXT NOT NULL,
+        query_key TEXT NOT NULL UNIQUE,
+        interval_days INTEGER NOT NULL,
+        next_due INTEGER NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_researched INTEGER
+    );
+    CREATE TABLE radar_monitor_results (
+        subscription_id TEXT NOT NULL REFERENCES radar_subscriptions(id) ON DELETE CASCADE,
+        category TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        source_title TEXT NOT NULL,
+        url TEXT,
+        excerpt TEXT NOT NULL,
+        scanned_at INTEGER NOT NULL,
+        PRIMARY KEY(subscription_id, category, source_id)
+    );
+    """
+    conn = sqlite3.connect(db)
+    try:
+        conn.executescript(legacy_schema)
+        conn.execute(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at) "
+            "VALUES ('item-1','commitment','I will send it.','k1','needs_review','alice',1700000000)"
+        )
+        conn.execute(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+            "VALUES ('item-1','emails','1','Subject','https://example.test','I will send it.')"
+        )
+        conn.commit()
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+    inbox = radar.run(db, "bob", "inbox", {})
+    assert inbox["total"] == 1
+    assert inbox["items"][0]["id"] == "item-1"
+    assert len(inbox["items"][0]["evidence"]) == 1
+
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        indexes = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+        }
+        assert {
+            "radar_items_pending",
+            "radar_evidence_item",
+            "radar_subscriptions_due",
+            "radar_monitor_results_recent",
+            "radar_monitor_results_source",
+        }.issubset(indexes)
+    finally:
+        conn.close()
+
+
+def test_empty_results_and_memory_db_edge_cases(db):
+    assert radar.run(db, "alice", "inbox", {})["items"] == []
+    assert radar.run(db, "alice", "subscriptions", {})["subscriptions"] == []
+    assert radar.run(db, "alice", "research", {})["due"] == []
+    assert radar.run(db, "alice", "digest", {})["counts"] == {
+        "review": 0,
+        "research": 0,
+    }
+    assert radar.run(db, "alice", "forget", {"category": "emails", "id": "missing"}) == {
+        "forgotten_evidence": 0,
+        "forgotten_results": 0,
+        "forgotten_items": 0,
+    }
+    assert radar.run(":memory:", "alice", "inbox", {})["items"] == []
+
+
+def test_forget_chunked_orphan_deletion(db, monkeypatch):
+    monkeypatch.setattr(radar, "_DELETE_CHUNK_SIZE", 2)
+    text = " ".join(f"I will send draft {i}." for i in range(5))
+    radar.run(db, "alice", "scan", {"items": [source("1", text)]})
+    # Add corroborating evidence for 2 of the 5 items from source "2".
+    corroborated = "I will send draft 0. I will send draft 4."
+    radar.run(db, "bob", "scan", {"items": [source("2", corroborated)]})
+
+    result = radar.run(db, "bob", "forget", {"category": "emails", "id": "1"})
+    assert result == {
+        "forgotten_evidence": 5,
+        "forgotten_results": 0,
+        "forgotten_items": 3,
+    }
+    remaining = radar.run(db, "alice", "inbox", {})
+    assert remaining["total"] == 2
+    assert {item["title"] for item in remaining["items"]} == {
+        "I will send draft 0.",
+        "I will send draft 4.",
+    }
+
