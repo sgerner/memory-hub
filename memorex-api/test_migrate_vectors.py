@@ -235,21 +235,56 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(params_failed[2])
             self.assertGreater(float(params_failed[2]), 0.0)
 
-            # Permanent HTTP 400 -> immediately failed with NULL embedding_available_at
-            perm_session = FakeHTTPSession(FakeHTTPResponse(status=400, text_data="invalid request"))
-            conn_perm = FakeConnection(lambda q, p: None)
-            res_perm = await mv.process_row(
-                perm_session,
+            # Provider HTTP 400 (non-context-length) -> failed with cooldown scheduled for self-healing
+            provider_400_session = FakeHTTPSession(FakeHTTPResponse(status=400, text_data="invalid request"))
+            conn_400 = FakeConnection(lambda q, p: None)
+            with patch.object(mv, "EMBEDDING_FAILED_COOLDOWN_SECONDS", 1800.0):
+                res_400 = await mv.process_row(
+                    provider_400_session,
+                    "memory_agent",
+                    {"id": 11, "document": "valid text", "embedding_attempts": 1},
+                    conn_400,
+                    db_lock,
+                )
+            self.assertFalse(res_400)
+            self.assertEqual(conn_400.commit_count, 1)
+            _, params_400 = conn_400.executed[0]
+            self.assertEqual(params_400[0], "failed")
+            self.assertIsNotNone(params_400[2])
+            self.assertGreater(float(params_400[2]), 0.0)
+
+            # HTTP 404 (e.g. model not yet pulled) -> transient retry with backoff on attempt 1
+            session_404 = FakeHTTPSession(FakeHTTPResponse(status=404, text_data='{"error":"model not found"}'))
+            conn_404 = FakeConnection(lambda q, p: None)
+            res_404 = await mv.process_row(
+                session_404,
                 "memory_agent",
-                {"id": 11, "document": "valid text", "embedding_attempts": 1},
-                conn_perm,
+                {"id": 12, "document": "valid text", "embedding_attempts": 1},
+                conn_404,
                 db_lock,
             )
-            self.assertFalse(res_perm)
-            self.assertEqual(conn_perm.commit_count, 1)
-            _, params_perm = conn_perm.executed[0]
-            self.assertEqual(params_perm[0], "failed")
-            self.assertIsNone(params_perm[2])
+            self.assertFalse(res_404)
+            self.assertEqual(conn_404.commit_count, 1)
+            _, params_404 = conn_404.executed[0]
+            self.assertEqual(params_404[0], "retry")
+            self.assertIsNotNone(params_404[2])
+
+            # Unshrinkable context-length HTTP 400 -> permanent failed with NULL embedding_available_at
+            ctx_session = FakeHTTPSession(FakeHTTPResponse(status=400, text_data="input exceeds context length"))
+            conn_ctx = FakeConnection(lambda q, p: None)
+            with patch.object(mv, "EMBED_RETRY_MIN_CHUNK", 256):
+                res_ctx = await mv.process_row(
+                    ctx_session,
+                    "memory_agent",
+                    {"id": 13, "document": "short unshrinkable text", "embedding_attempts": 1},
+                    conn_ctx,
+                    db_lock,
+                )
+            self.assertFalse(res_ctx)
+            self.assertEqual(conn_ctx.commit_count, 1)
+            _, params_ctx = conn_ctx.executed[0]
+            self.assertEqual(params_ctx[0], "failed")
+            self.assertIsNone(params_ctx[2])
 
     async def test_process_row_db_error_rolls_back_on_success_and_failure_paths(self):
         db_lock = asyncio.Lock()
@@ -773,12 +808,15 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("information_schema.columns" in q for q, _ in conn3.executed))
 
     async def test_get_embedding_error_classification(self):
-        # Transient HTTP statuses: 408, 429, 500, 503
-        for status in (408, 429, 500, 503):
+        # Transient HTTP statuses: 404 (missing/loading model), 408, 429, 500, 503
+        for status in (404, 408, 429, 500, 503):
             with self.subTest(transient_status=status):
                 session = FakeHTTPSession(FakeHTTPResponse(status=status, text_data="temporary failure"))
-                with self.assertRaises(mv.TransientEmbeddingError):
+                with self.assertRaises(mv.TransientEmbeddingError) as ctx:
                     await mv.get_embedding(session, "valid text")
+                self.assertEqual(ctx.exception.status_code, status)
+                self.assertTrue(ctx.exception.transient)
+                self.assertFalse(ctx.exception.cooldown)
 
         # Network / timeout exceptions -> transient
         class _RaisingSession:
@@ -793,15 +831,29 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(mv.TransientEmbeddingError):
                     await mv.get_embedding(_RaisingSession(exc), "valid text")
 
-        # Permanent errors: empty text and non-retryable 4xx
-        with self.assertRaises(mv.PermanentEmbeddingError):
+        # Row-content permanent errors: empty text and unshrinkable context-length chunk
+        with self.assertRaises(mv.PermanentEmbeddingError) as empty_ctx:
             await mv.get_embedding(FakeHTTPSession(FakeHTTPResponse(status=200)), "   ")
+        self.assertFalse(empty_ctx.exception.transient)
+        self.assertFalse(empty_ctx.exception.cooldown)
 
-        for status in (400, 401, 403, 404, 422):
-            with self.subTest(permanent_status=status):
-                session = FakeHTTPSession(FakeHTTPResponse(status=status, text_data="bad request"))
-                with self.assertRaises(mv.PermanentEmbeddingError):
+        with patch.object(mv, "EMBED_RETRY_MIN_CHUNK", 256):
+            ctx_session = FakeHTTPSession(FakeHTTPResponse(status=400, text_data="context length exceeded"))
+            with self.assertRaises(mv.PermanentEmbeddingError) as ctx_err:
+                await mv.get_embedding(ctx_session, "short chunk")
+            self.assertFalse(ctx_err.exception.transient)
+            self.assertFalse(ctx_err.exception.cooldown)
+
+        # Provider HTTP 4xx errors (non-context-length 400, 401, 403, 422) -> cooldown-eligible
+        for status in (400, 401, 403, 422):
+            with self.subTest(provider_4xx_status=status):
+                session = FakeHTTPSession(FakeHTTPResponse(status=status, text_data="provider client error"))
+                with self.assertRaises(mv.ProviderClientEmbeddingError) as ctx:
                     await mv.get_embedding(session, "valid text")
+                self.assertNotIsInstance(ctx.exception, mv.PermanentEmbeddingError)
+                self.assertEqual(ctx.exception.status_code, status)
+                self.assertFalse(ctx.exception.transient)
+                self.assertTrue(ctx.exception.cooldown)
 
     def test_compute_retry_delay_exponential_backoff_and_jitter(self):
         with (
@@ -1015,6 +1067,111 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved_statuses[-1]["status"], "degraded")
         self.assertEqual(saved_statuses[-1]["details"]["failed_items"], 3)
         self.assertEqual(saved_statuses[-1]["items_remaining"], 0)
+
+    async def test_migrate_table_circuit_breaker_trips_on_consecutive_404_and_writes_degraded(self):
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"row {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1,
+            }
+            for i in range(1, 7)
+        ]
+        released_rows = []
+        retried_rows = []
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            if "SET embedding_status = 'retry'" in query and "embedding_attempts = %s" in query:
+                released_rows.append((params[4], params[3]))  # (row_id, restored_attempts)
+                return None
+            if "SET embedding_status = %s" in query:
+                retried_rows.append((params[4], params[0]))  # (row_id, next_status)
+                return None
+            return None
+
+        conn = FakeConnection(db_handler)
+        session = FakeHTTPSession(FakeHTTPResponse(status=404, text_data='{"error":"model not found"}'))
+        saved_statuses = []
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD", 3),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=saved_statuses.append),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent")
+
+        self.assertEqual(success_count, 0)
+        self.assertEqual(len(session.calls), 3)
+        self.assertEqual(retried_rows, [(1, "retry"), (2, "retry"), (3, "retry")])
+        self.assertEqual(released_rows, [(4, 0), (5, 0), (6, 0)])
+        self.assertEqual(saved_statuses[-1]["status"], "degraded")
+        self.assertIn("404", saved_statuses[-1]["last_error"])
+        self.assertTrue(saved_statuses[-1]["details"]["circuit_breaker_tripped"])
+        self.assertEqual(saved_statuses[-1]["details"]["released_in_batch"], 3)
+
+    async def test_migrate_table_circuit_breaker_resets_on_success_and_ignores_empty_text(self):
+        claimed_rows = [
+            {"id": 1, "document": "row 1", "embedding_source_text": None, "embedding_started_at": "100.0", "embedding_attempts": 1},
+            {"id": 2, "document": "row 2", "embedding_source_text": None, "embedding_started_at": "100.0", "embedding_attempts": 1},
+            {"id": 3, "document": "   ", "embedding_source_text": None, "embedding_started_at": "100.0", "embedding_attempts": 1},
+            {"id": 4, "document": "row 4", "embedding_source_text": None, "embedding_started_at": "100.0", "embedding_attempts": 1},
+            {"id": 5, "document": "row 5", "embedding_source_text": None, "embedding_started_at": "100.0", "embedding_attempts": 1},
+            {"id": 6, "document": "row 6", "embedding_source_text": None, "embedding_started_at": "100.0", "embedding_attempts": 1},
+        ]
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            return None
+
+        # Row 1 -> 404, Row 2 -> 404, Row 3 -> empty (no Ollama call), Row 4 -> 200 (resets counter),
+        # Row 5 -> 404, Row 6 -> 404 (counter=2 < 3, does not trip)
+        responses = iter([
+            FakeHTTPResponse(status=404, text_data="missing"),
+            FakeHTTPResponse(status=404, text_data="missing"),
+            FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.9]}),
+            FakeHTTPResponse(status=404, text_data="missing"),
+            FakeHTTPResponse(status=404, text_data="missing"),
+        ])
+
+        conn = FakeConnection(db_handler)
+        session = FakeHTTPSession(lambda url, payload, timeout: next(responses))
+        saved_statuses = []
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD", 3),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=saved_statuses.append),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent")
+
+        self.assertEqual(success_count, 1)
+        self.assertEqual(len(session.calls), 5)
+        self.assertEqual(saved_statuses[-1]["status"], "running")
 
 if __name__ == "__main__":
     unittest.main()
