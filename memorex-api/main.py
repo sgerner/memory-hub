@@ -583,6 +583,28 @@ def validate_filter_operator(op: str) -> str:
         )
     return normalized
 
+def normalize_in_scalar_values(value: Any) -> list[str | int | float | bool]:
+    if isinstance(value, (list, tuple, set)):
+        items: list[str | int | float | bool] = []
+        for item in value:
+            if item is None or not isinstance(item, (str, int, float, bool)):
+                raise ValueError("Filter operator 'in' values must be non-null scalars")
+            if isinstance(item, str):
+                text = item.strip()
+                if text:
+                    items.append(text)
+            else:
+                items.append(item)
+        if not items:
+            raise ValueError("Filter operator 'in' requires at least one non-empty value")
+        return items
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+        if not items:
+            raise ValueError("Filter operator 'in' requires at least one non-empty value")
+        return items
+    raise ValueError("Filter operator 'in' requires a non-empty list of scalars or comma-separated string")
+
 def normalize_in_values(value: Any) -> list[str]:
     if isinstance(value, (list, tuple, set)):
         items: list[str] = []
@@ -631,7 +653,7 @@ class FilterCriteria(BaseModel):
     @model_validator(mode="after")
     def value_is_valid(self) -> "FilterCriteria":
         if self.op == "in":
-            self.value = normalize_in_values(self.value)
+            self.value = normalize_in_scalar_values(self.value)
         elif self.op in ("=", "!="):
             if self.value is not None and not isinstance(self.value, (str, int, float, bool)):
                 raise ValueError(f"Filter operator '{self.op}' requires a scalar or null value")
@@ -1181,7 +1203,7 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                     unsatisfiable = True
                     continue
                 numeric_in_vals = [parse_numeric_filter_value(item, safe_key) for item in in_vals]
-                if isinstance(f.value, list) and all(type(v) in (int, float) for v in f.value):
+                if isinstance(f.value, (list, tuple, set)) and all(type(v) in (int, float) for v in f.value):
                     numeric_in_vals = [parse_numeric_filter_value(item, safe_key) for item in f.value]
                 if all(item is not None for item in numeric_in_vals):
                     where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "in"))
