@@ -1,5 +1,6 @@
 import os
 import re
+import copy
 import signal
 import ssl
 import sys
@@ -154,6 +155,14 @@ def _normalize_push_result(result):
 
 class DisallowedIMAPHostError(ValueError):
     """Raised when an IMAP host resolves to a non-global address without allowlisting."""
+
+
+class DeadLetterLedgerError(RuntimeError):
+    """Raised when the dead-letter ledger cannot be safely loaded or persisted."""
+
+
+class CorruptDeadLetterLedgerError(DeadLetterLedgerError):
+    """Raised when an existing dead-letter ledger file is corrupt or has an invalid schema."""
 
 
 def _normalize_host_token(raw_host):
@@ -476,6 +485,10 @@ def sanitize_worker_error(account_name, error):
             f"IMAP host is not allowed for account: {account_name}. "
             "Use a public IMAP server or allowlist it via EMAIL_ALLOWED_INTERNAL_HOSTS."
         )
+    if isinstance(error, CorruptDeadLetterLedgerError):
+        return f"Dead-letter ledger is corrupt for account: {account_name}."
+    if isinstance(error, DeadLetterLedgerError):
+        return f"Dead-letter ledger error for account: {account_name}."
     if isinstance(error, LoginError) or "AUTHENTICATIONFAILED" in upper_error or "INVALID CREDENTIALS" in upper_error:
         return f"Invalid password for account: {account_name}"
     if isinstance(error, (TimeoutError, socket.timeout)):
@@ -544,6 +557,44 @@ def save_state(state):
     os.replace(temp_path, STATE_PATH)
 
 
+def _validate_dead_letter_ledger(data, target_path):
+    if not isinstance(data, dict):
+        raise CorruptDeadLetterLedgerError(
+            f"Dead-letter ledger {target_path} root must be a JSON object"
+        )
+    version = data.get("version")
+    if version is not None and version != 1:
+        raise CorruptDeadLetterLedgerError(
+            f"Dead-letter ledger {target_path} has unsupported version: {version!r}"
+        )
+    accounts = data.get("accounts")
+    if not isinstance(accounts, dict):
+        raise CorruptDeadLetterLedgerError(
+            f"Dead-letter ledger {target_path} missing valid 'accounts' object"
+        )
+    for account_name, account_bucket in accounts.items():
+        if not isinstance(account_bucket, dict):
+            raise CorruptDeadLetterLedgerError(
+                f"Dead-letter ledger {target_path} has invalid account bucket for {account_name!r}"
+            )
+        for folder_name, folder_bucket in account_bucket.items():
+            if not isinstance(folder_bucket, dict):
+                raise CorruptDeadLetterLedgerError(
+                    f"Dead-letter ledger {target_path} has invalid folder bucket for {account_name!r}/{folder_name!r}"
+                )
+            for uidvalidity, epoch_bucket in folder_bucket.items():
+                if not isinstance(epoch_bucket, dict):
+                    raise CorruptDeadLetterLedgerError(
+                        f"Dead-letter ledger {target_path} has invalid epoch bucket for {account_name!r}/{folder_name!r}/{uidvalidity!r}"
+                    )
+                for uid_key, entry in epoch_bucket.items():
+                    if not isinstance(entry, dict):
+                        raise CorruptDeadLetterLedgerError(
+                            f"Dead-letter ledger {target_path} has invalid entry for {account_name!r}/{folder_name!r}/{uidvalidity!r}/{uid_key!r}"
+                        )
+    return data
+
+
 def load_dead_letters(path=None):
     target_path = path or DEAD_LETTER_PATH
     try:
@@ -551,12 +602,17 @@ def load_dead_letters(path=None):
             data = json.load(f)
     except FileNotFoundError:
         return {"version": 1, "accounts": {}}
-    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
-        logger.warning("Could not load dead-letter ledger %s: %s", target_path, exc)
-        return {"version": 1, "accounts": {}}
-    if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
-        return {"version": 1, "accounts": {}}
-    return data
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        logger.error("Corrupt dead-letter ledger %s: %s", target_path, exc)
+        raise CorruptDeadLetterLedgerError(
+            f"Corrupt dead-letter ledger {target_path}: {exc}"
+        ) from exc
+    except OSError as exc:
+        logger.error("Could not read dead-letter ledger %s: %s", target_path, exc)
+        raise DeadLetterLedgerError(
+            f"Could not read dead-letter ledger {target_path}: {exc}"
+        ) from exc
+    return _validate_dead_letter_ledger(data, target_path)
 
 
 def save_dead_letters(ledger, path=None):
@@ -566,9 +622,19 @@ def save_dead_letters(ledger, path=None):
         os.makedirs(target_dir, exist_ok=True)
     temp_path = f"{target_path}.tmp"
     payload = json.dumps(ledger)
-    with open(temp_path, 'w', encoding='utf-8') as f:
-        f.write(payload)
-    os.replace(temp_path, target_path)
+    try:
+        with open(temp_path, 'w', encoding='utf-8') as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, target_path)
+    except BaseException:
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _iter_account_dead_letters(ledger, account_name):
@@ -1224,16 +1290,82 @@ def process_account(account, settings):
     headers_fetched = 0
     deduplicated = 0
     failed_messages = []
-    dead_letters = load_dead_letters()
-    dead_letters_dirty = False
     dead_letter_max = max(1, int(settings.get("dead_letter_max_entries", DEFAULT_DEAD_LETTER_MAX_ENTRIES)))
     content_limit = settings.get("content_limit", DEFAULT_CONTENT_LIMIT)
 
-    def flush_dead_letters():
+    try:
+        dead_letters = load_dead_letters()
+    except DeadLetterLedgerError as error:
+        human_error = sanitize_worker_error(name, error)
+        logger.error("Refusing to process account %s: %s", name, error)
+        save_status({
+            "service": "email-worker",
+            "status": "error",
+            "current_account": name,
+            "last_cycle_started_at": started_at,
+            "last_cycle_finished_at": utc_now(),
+            "last_error": human_error,
+            "items_processed": 0,
+            "details": {
+                "folders_seen": 0,
+                "headers_fetched": 0,
+                "deduplicated": 0,
+                "failed_messages": [],
+                "dead_letter_count": 0,
+            },
+            "updated_at": utc_now(),
+        })
+        return False
+
+    dead_letters_dirty = False
+
+    def flush_dead_letters(ignore_errors=False):
         nonlocal dead_letters_dirty
         if dead_letters_dirty:
-            save_dead_letters(dead_letters)
-            dead_letters_dirty = False
+            try:
+                save_dead_letters(dead_letters)
+                dead_letters_dirty = False
+            except Exception as exc:
+                if ignore_errors:
+                    logger.error("Could not flush dead-letter ledger for %s: %s", name, exc)
+                    return False
+                raise DeadLetterLedgerError(
+                    f"Failed to persist dead-letter ledger for {name}: {exc}"
+                ) from exc
+        return True
+
+    def persist_permanent_failure(
+        *,
+        folder_name,
+        uidvalidity,
+        uid,
+        operation,
+        error,
+        subject,
+        message_id,
+    ):
+        nonlocal dead_letters, dead_letters_dirty
+        candidate_ledger = copy.deepcopy(dead_letters)
+        record_dead_letter(
+            candidate_ledger,
+            account_name=name,
+            folder_name=folder_name,
+            uidvalidity=uidvalidity,
+            uid=uid,
+            operation=operation,
+            error=error,
+            subject=subject,
+            message_id=message_id,
+            max_entries=dead_letter_max,
+        )
+        try:
+            save_dead_letters(candidate_ledger)
+        except Exception as exc:
+            raise DeadLetterLedgerError(
+                f"Failed to persist dead-letter entry for {name}/{folder_name} UID {uid}: {exc}"
+            ) from exc
+        dead_letters = candidate_ledger
+        dead_letters_dirty = False
 
     save_status({
         "service": "email-worker",
@@ -1430,9 +1562,7 @@ def process_account(account, settings):
                             messages_processed += 1
                             continue
                         if delete_result.status == PERMANENT_FAILURE:
-                            record_dead_letter(
-                                dead_letters,
-                                account_name=name,
+                            persist_permanent_failure(
                                 folder_name=folder_name,
                                 uidvalidity=uidvalidity,
                                 uid=uid,
@@ -1440,9 +1570,7 @@ def process_account(account, settings):
                                 error=delete_result.error,
                                 subject=summary["subject"],
                                 message_id=summary["message_id"],
-                                max_entries=dead_letter_max,
                             )
-                            dead_letters_dirty = True
                             failed_messages.append({
                                 "folder": folder_name,
                                 "uid": uid,
@@ -1548,9 +1676,7 @@ def process_account(account, settings):
                                 seen_message_ids.add(key or message_id)
                             messages_processed += 1
                         elif push_result.status == PERMANENT_FAILURE:
-                            record_dead_letter(
-                                dead_letters,
-                                account_name=name,
+                            persist_permanent_failure(
                                 folder_name=folder_name,
                                 uidvalidity=uidvalidity,
                                 uid=uid,
@@ -1558,9 +1684,7 @@ def process_account(account, settings):
                                 error=push_result.error,
                                 subject=parsed_email["subject"],
                                 message_id=message_id,
-                                max_entries=dead_letter_max,
                             )
-                            dead_letters_dirty = True
                             failed_messages.append({
                                 "folder": folder_name,
                                 "uid": uid,
@@ -1585,13 +1709,15 @@ def process_account(account, settings):
                                 dead_letter_count=count_dead_letters(dead_letters, name),
                             )
                             return True
+                    except DeadLetterLedgerError:
+                        raise
                     except Exception as error:
                         logger.error("Error processing email UID %s in %s: %s", uid, folder_name, type(error).__name__)
                         blocked_folders[folder_name] = f"UID {uid}: {sanitize_worker_error(name, error)}"
                         blocked_from_uid[folder_name] = uid
 
         except Exception as error:
-            flush_dead_letters()
+            flush_dead_letters(ignore_errors=True)
             checkpointer.flush()
             human_error = sanitize_worker_error(name, error)
             logger.error("Error connecting to account %s: %s", name, error)
@@ -1653,7 +1779,7 @@ def process_account(account, settings):
         })
         return True
     finally:
-        flush_dead_letters()
+        flush_dead_letters(ignore_errors=True)
         checkpointer.flush()
 
 def load_accounts(path=None):
