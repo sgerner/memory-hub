@@ -441,6 +441,7 @@ def test_main_uses_env_token_without_operator_file(tmp_path, monkeypatch, capsys
         seen["url"] = os.environ.get("HUB_AGENT_URL")
         return {"processed": 0, "failed": 0}
 
+    monkeypatch.setitem(env, "reconcile_triggers", lambda: [])
     monkeypatch.setitem(env, "process", fake_process)
     monkeypatch.setitem(env, "research", lambda: 0)
     monkeypatch.setenv("HUB_HOME", str(tmp_path))
@@ -475,6 +476,7 @@ def test_main_falls_back_to_operator_file_and_errors_when_missing(
         seen["url"] = os.environ.get("HUB_AGENT_URL")
         return {"processed": 1, "failed": 0}
 
+    monkeypatch.setitem(env, "reconcile_triggers", lambda: [])
     monkeypatch.setitem(env, "process", fake_process)
     monkeypatch.setitem(env, "research", lambda: 0)
     monkeypatch.setenv("HUB_HOME", str(tmp_path))
@@ -518,6 +520,7 @@ def test_main_preserves_custom_agent_url_and_defaults_when_unset(
         seen_urls.append(os.environ.get("HUB_AGENT_URL"))
         return {"processed": 0, "failed": 0}
 
+    monkeypatch.setitem(env, "reconcile_triggers", lambda: [])
     monkeypatch.setitem(env, "process", fake_process)
     monkeypatch.setitem(env, "research", lambda: 0)
     monkeypatch.setenv("HUB_HOME", str(tmp_path))
@@ -544,5 +547,138 @@ def test_main_preserves_custom_agent_url_and_defaults_when_unset(
         "http://127.0.0.1:3122",
         "http://127.0.0.1:3122",
     ]
+
+
+def test_install_reports_installed_and_skipped_tables(tmp_path, monkeypatch, capsys):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["main"].__globals__
+    queries = []
+
+    def fake_sql(statement):
+        queries.append(statement)
+        if "to_regclass('memory_agent') IS NOT NULL" in statement:
+            return ["1"]
+        if "to_regclass('memory_" in statement and "IS NOT NULL" in statement:
+            return []
+        return []
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    monkeypatch.setenv("HUB_HOME", str(tmp_path))
+    monkeypatch.setattr("sys.argv", ["hub-pump.py", "--install", "--limit", "0"])
+
+    pump["main"]()
+    out = capsys.readouterr().out
+    assert "Outbox installed triggers: memory_agent" in out
+    assert (
+        "Outbox skipped absent tables: memory_emails, memory_documents, memory_obsidian, memory_code"
+        in out
+    )
+    assert any("CREATE OR REPLACE FUNCTION hub_notify()" in q for q in queries)
+
+
+def test_reconcile_triggers_noop_when_all_present(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["reconcile_triggers"].__globals__
+    queries = []
+
+    def fake_sql(statement):
+        queries.append(statement)
+        return []
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    assert pump["reconcile_triggers"]() == []
+    assert len(queries) == 1
+    assert "pg_trigger" in queries[0]
+    assert "hub_notify" in queries[0]
+    assert "CREATE OR REPLACE TRIGGER" not in queries[0]
+
+
+def test_reconcile_triggers_attaches_and_backfills_missing_table(monkeypatch, capsys):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["reconcile_triggers"].__globals__
+    queries = []
+
+    def fake_sql(statement):
+        queries.append(statement)
+        if "FROM unnest(" in statement:
+            return ["code", "documents"]
+        if "pg_attribute" in statement:
+            if "memory_code" in statement:
+                return ["id", "document", "lifecycle_status"]
+            return ["id", "document", "created_at"]
+        return []
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    reconciled = pump["reconcile_triggers"]()
+    captured = capsys.readouterr()
+
+    assert reconciled == ["code", "documents"]
+    assert captured.out == ""
+    assert "Reconciled outbox trigger for memory_code" in captured.err
+    assert "Reconciled outbox trigger for memory_documents" in captured.err
+
+    reconcile_sqls = [q for q in queries if "CREATE OR REPLACE TRIGGER hub_change_event" in q]
+    assert len(reconcile_sqls) == 2
+
+    code_sql = reconcile_sqls[0]
+    assert "SET LOCAL lock_timeout = '2s'" in code_sql
+    assert "pg_trigger" in code_sql
+    assert "memory_code" in code_sql
+    assert "INSERT INTO hub_pending(category,source_id,historical)" in code_sql
+    assert "SELECT 'code',id,true FROM memory_code WHERE lifecycle_status IS NULL OR lifecycle_status='active'" in code_sql
+    assert "ON CONFLICT DO NOTHING" in code_sql
+
+    docs_sql = reconcile_sqls[1]
+    assert "memory_documents" in docs_sql
+    assert "SELECT 'documents',id,true FROM memory_documents" in docs_sql
+    assert "WHERE lifecycle_status" not in docs_sql
+    assert "ON CONFLICT DO NOTHING" in docs_sql
+
+
+def test_main_reconciles_triggers_before_draining(tmp_path, monkeypatch, capsys):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["main"].__globals__
+    order = []
+
+    def fake_sql(statement):
+        if "FROM unnest(" in statement:
+            order.append("reconcile_check")
+            return ["code"]
+        if "pg_attribute" in statement:
+            return ["id", "document", "lifecycle_status"]
+        if "CREATE OR REPLACE TRIGGER hub_change_event" in statement:
+            order.append("reconcile_apply_code")
+            return []
+        return []
+
+    def fake_history(home, size):
+        order.append("history")
+        return 0
+
+    def fake_process(limit):
+        order.append("process")
+        return {"processed": 0, "failed": 0}
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    monkeypatch.setitem(env, "history", fake_history)
+    monkeypatch.setitem(env, "process", fake_process)
+    monkeypatch.setitem(env, "research", lambda: 0)
+    monkeypatch.setenv("HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("HUB_AGENT_TOKEN", "test-token")
+    monkeypatch.setattr(
+        "sys.argv", ["hub-pump.py", "--history-batches", "3", "--limit", "100"]
+    )
+
+    pump["main"]()
+    captured = capsys.readouterr()
+    assert order == ["reconcile_check", "reconcile_apply_code", "history", "process"]
+    assert "Indexed 0" in captured.out
+    assert json.loads(captured.out.splitlines()[-1]) == {
+        "processed": 0,
+        "failed": 0,
+        "monitors": 0,
+    }
+    assert "Reconciled outbox trigger for memory_code" in captured.err
+
 
 

@@ -116,6 +116,9 @@ class _FakeCursor:
             self._results = [{"column_name": col} for col in cols]
             return
 
+        if "FROM pg_proc" in normalized:
+            return
+
         if normalized.startswith("SELECT ") and " FROM " in normalized and " WHERE id = %s" in normalized:
             select_part = normalized[len("SELECT "):normalized.index(" FROM ")]
             cols = [c.strip() for c in select_part.split(",")]
