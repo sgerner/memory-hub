@@ -103,7 +103,7 @@ class MigrateDocumentTsvTests(unittest.TestCase):
         self.assertEqual(res["executed_steps"], [])
         self.assertEqual(
             [s["action"] for s in res["planned_steps"]],
-            ["add_document_tsv_column", "create_tsv_index", "drop_legacy_index"],
+            ["add_document_tsv_column", "create_tsv_index"],
         )
         self.assertFalse(res["planned_steps"][0]["online"])
         self.assertIn("ACCESS EXCLUSIVE", res["planned_steps"][0]["warning"])
@@ -111,7 +111,10 @@ class MigrateDocumentTsvTests(unittest.TestCase):
         self.assertFalse(any("CREATE INDEX" in sql for sql, _ in db.executed))
         self.assertFalse(any("DROP INDEX" in sql for sql, _ in db.executed))
 
-    def test_full_apply_sets_lock_timeout_builds_index_concurrently_and_drops_legacy(self):
+    def test_default_apply_keeps_legacy_index_and_requires_explicit_drop(self):
+        # Regression test: default --apply must keep the legacy expression index intact so
+        # already-running API processes with cached schema/index mode are not left issuing
+        # unindexed expression queries until they restart/refresh.
         db = FakeMigrationDB(has_document_tsv=False, tsv_index="missing", legacy_index="ready")
         res = mig.migrate_table(db, "memory_agent", apply=True, lock_timeout="5s", max_chars=50000)
 
@@ -119,22 +122,49 @@ class MigrateDocumentTsvTests(unittest.TestCase):
         self.assertEqual(res["status"], "migrated")
         self.assertEqual(
             res["executed_steps"],
-            ["add_document_tsv_column", "create_tsv_index", "drop_legacy_index"],
+            ["add_document_tsv_column", "create_tsv_index"],
         )
         self.assertEqual(res["final_state"]["has_document_tsv"], True)
         self.assertEqual(res["final_state"]["tsv_index"], "ready")
-        self.assertEqual(res["final_state"]["legacy_index"], "missing")
+        self.assertEqual(res["final_state"]["legacy_index"], "ready")
+        self.assertIn("drop-legacy-only", res.get("next_step", ""))
 
         sqls = [sql for sql, _ in db.executed]
         self.assertIn("BEGIN", sqls)
         self.assertIn("COMMIT", sqls)
         self.assertTrue(any(sql == "SET LOCAL lock_timeout = %s" and params == ("5s",) for sql, params in db.executed))
-        # Verify ordering: ALTER TABLE -> CREATE INDEX CONCURRENTLY -> DROP INDEX CONCURRENTLY legacy
         alter_idx = next(i for i, sql in enumerate(sqls) if "ALTER TABLE memory_agent ADD COLUMN" in sql)
         create_idx = next(i for i, sql in enumerate(sqls) if "CREATE INDEX CONCURRENTLY memory_agent_document_tsv_gin_idx" in sql)
-        drop_idx = next(i for i, sql in enumerate(sqls) if "DROP INDEX CONCURRENTLY IF EXISTS memory_agent_document_50k_simple_tsv_idx" in sql)
         self.assertLess(alter_idx, create_idx)
-        self.assertLess(create_idx, drop_idx)
+        self.assertFalse(any("DROP INDEX CONCURRENTLY IF EXISTS memory_agent_document_50k_simple_tsv_idx" in sql for sql in sqls))
+
+        # Re-running default apply (without drop_legacy_only) is a no-op and still keeps legacy index
+        db.executed.clear()
+        rerun = mig.migrate_table(db, "memory_agent", apply=True, lock_timeout="5s", max_chars=50000)
+        self.assertTrue(rerun["ok"])
+        self.assertEqual(rerun["status"], "already_migrated")
+        self.assertEqual(rerun["executed_steps"], [])
+        self.assertEqual(db.legacy_index, "ready")
+        self.assertFalse(any("DROP INDEX" in sql for sql, _ in db.executed))
+
+        # Also verify the CLI default --apply keeps the legacy index until --drop-legacy-only --apply
+        cli_db = FakeMigrationDB(has_document_tsv=False, tsv_index="missing", legacy_index="ready")
+        stdout = io.StringIO()
+        with mock.patch.object(mig, "get_db_connection", return_value=cli_db), redirect_stdout(stdout):
+            code = mig.main(["--categories", "agent", "--apply"])
+        self.assertEqual(code, 0)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["mode"], "apply")
+        self.assertEqual(payload["tables"][0]["executed_steps"], ["add_document_tsv_column", "create_tsv_index"])
+        self.assertEqual(cli_db.legacy_index, "ready")
+
+        stdout_drop = io.StringIO()
+        with mock.patch.object(mig, "get_db_connection", return_value=cli_db), redirect_stdout(stdout_drop):
+            drop_code = mig.main(["--categories", "agent", "--drop-legacy-only", "--apply"])
+        self.assertEqual(drop_code, 0)
+        drop_payload = json.loads(stdout_drop.getvalue())
+        self.assertEqual(drop_payload["tables"][0]["executed_steps"], ["drop_legacy_index"])
+        self.assertEqual(cli_db.legacy_index, "missing")
 
     def test_interrupted_alter_table_rolls_back_and_preserves_legacy_index(self):
         db = FakeMigrationDB(
@@ -181,13 +211,14 @@ class MigrateDocumentTsvTests(unittest.TestCase):
         self.assertEqual(resumed["status"], "migrated")
         self.assertEqual(
             resumed["executed_steps"],
-            ["drop_invalid_tsv_index", "create_tsv_index", "drop_legacy_index"],
+            ["drop_invalid_tsv_index", "create_tsv_index"],
         )
         self.assertFalse(any("ALTER TABLE" in sql for sql, _ in db.executed))
         self.assertEqual(db.tsv_index, "ready")
-        self.assertEqual(db.legacy_index, "missing")
+        # Legacy index remains intact until explicit --drop-legacy-only after API refresh
+        self.assertEqual(db.legacy_index, "ready")
 
-    def test_invalid_index_after_create_refuses_to_drop_legacy_index(self):
+    def test_invalid_index_after_create_fails_and_preserves_legacy_index(self):
         db = FakeMigrationDB(
             has_document_tsv=True,
             tsv_index="missing",
@@ -197,15 +228,15 @@ class MigrateDocumentTsvTests(unittest.TestCase):
         res = mig.migrate_table(db, "memory_agent", apply=True, lock_timeout="5s", max_chars=50000)
         self.assertFalse(res["ok"])
         self.assertEqual(res["status"], "failed")
-        self.assertIn("refusing to drop legacy index", res["error"])
+        self.assertIn("left untouched", res["error"])
         self.assertEqual(db.legacy_index, "ready")
         self.assertFalse(any("DROP INDEX CONCURRENTLY IF EXISTS memory_agent_document_50k_simple_tsv_idx" in sql for sql, _ in db.executed))
 
-    def test_keep_legacy_index_and_drop_legacy_only_safety(self):
+    def test_drop_legacy_only_safety_and_idempotency(self):
         db = FakeMigrationDB(has_document_tsv=False, tsv_index="missing", legacy_index="ready")
 
-        # Stage 1: migrate while keeping legacy index
-        stage1 = mig.migrate_table(db, "memory_agent", apply=True, keep_legacy_index=True, max_chars=50000)
+        # Stage 1: migrate (keeps legacy index by default)
+        stage1 = mig.migrate_table(db, "memory_agent", apply=True, max_chars=50000)
         self.assertTrue(stage1["ok"])
         self.assertEqual(stage1["executed_steps"], ["add_document_tsv_column", "create_tsv_index"])
         self.assertEqual(db.tsv_index, "ready")
@@ -218,19 +249,31 @@ class MigrateDocumentTsvTests(unittest.TestCase):
         self.assertEqual(refused["status"], "skipped_tsv_index_not_ready")
         self.assertEqual(db.legacy_index, "ready")
 
-        # Stage 3: --drop-legacy-only drops legacy index once tsv index is ready
+        # Stage 3: --drop-legacy-only dry-run plans drop without executing
         db.tsv_index = "ready"
-        stage3 = mig.migrate_table(db, "memory_agent", apply=True, drop_legacy_only=True, max_chars=50000)
-        self.assertTrue(stage3["ok"])
-        self.assertEqual(stage3["executed_steps"], ["drop_legacy_index"])
+        planned_drop = mig.migrate_table(db, "memory_agent", apply=False, drop_legacy_only=True, max_chars=50000)
+        self.assertTrue(planned_drop["ok"])
+        self.assertEqual(planned_drop["status"], "planned")
+        self.assertEqual([s["action"] for s in planned_drop["planned_steps"]], ["drop_legacy_index"])
+        self.assertEqual(db.legacy_index, "ready")
+
+        # Stage 4: --drop-legacy-only --apply drops legacy index once tsv index is ready
+        stage4 = mig.migrate_table(db, "memory_agent", apply=True, drop_legacy_only=True, max_chars=50000)
+        self.assertTrue(stage4["ok"])
+        self.assertEqual(stage4["executed_steps"], ["drop_legacy_index"])
         self.assertEqual(db.legacy_index, "missing")
 
-        # Stage 4: idempotent re-run does nothing
+        # Stage 5: idempotent re-run does nothing
         db.executed.clear()
         noop = mig.migrate_table(db, "memory_agent", apply=True, max_chars=50000)
         self.assertTrue(noop["ok"])
         self.assertEqual(noop["status"], "already_migrated")
         self.assertEqual(noop["executed_steps"], [])
+
+        noop_drop = mig.migrate_table(db, "memory_agent", apply=True, drop_legacy_only=True, max_chars=50000)
+        self.assertTrue(noop_drop["ok"])
+        self.assertEqual(noop_drop["status"], "already_clean")
+        self.assertEqual(noop_drop["executed_steps"], [])
 
     def test_cli_dry_run_default_and_validation(self):
         db = FakeMigrationDB(has_document_tsv=False, tsv_index="missing", legacy_index="ready")

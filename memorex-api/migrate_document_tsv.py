@@ -13,10 +13,12 @@ category tables one or more at a time:
     # 1. Inspect current state and planned DDL (dry-run default; mutates nothing)
     python3 memorex-api/migrate_document_tsv.py --categories agent
 
-    # 2. Apply migration with a bounded lock_timeout (and optionally keep legacy index)
-    python3 memorex-api/migrate_document_tsv.py --categories agent --lock-timeout 5s --keep-legacy-index --apply
+    # 2. Apply migration with a bounded lock_timeout (keeps legacy index by default
+    #    so already-running memorex-api processes keep their index until restarted)
+    python3 memorex-api/migrate_document_tsv.py --categories agent --lock-timeout 5s --apply
 
-    # 3. After verifying search health, drop the redundant legacy expression index online
+    # 3. Restart/refresh all memorex-api processes, verify search health on document_tsv,
+    #    then explicitly drop the redundant legacy expression index online
     python3 memorex-api/migrate_document_tsv.py --categories agent --drop-legacy-only --apply
 
 All steps are idempotent and resumable after interruption.
@@ -164,7 +166,6 @@ def plan_table_steps(
     state: Dict[str, Any],
     *,
     max_chars: int,
-    keep_legacy_index: bool = False,
     drop_legacy_only: bool = False,
 ) -> List[Dict[str, Any]]:
     table_name = state["table_name"]
@@ -221,15 +222,10 @@ def plan_table_steps(
             }
         )
 
-    if not keep_legacy_index and state["legacy_index"] != "missing":
-        steps.append(
-            {
-                "action": "drop_legacy_index",
-                "online": True,
-                "sql": drop_index_sql(legacy_index_name),
-            }
-        )
-
+    # Intentionally keep the legacy expression index during migration so already-running
+    # memorex-api processes (which may cache the old schema/index mode) do not issue
+    # unindexed expression queries before they restart/refresh. Dropping it requires a
+    # separate explicit --drop-legacy-only --apply run after API restart/refresh.
     return steps
 
 
@@ -240,7 +236,6 @@ def migrate_table(
     apply: bool = False,
     lock_timeout: str = "5s",
     max_chars: Optional[int] = None,
-    keep_legacy_index: bool = False,
     drop_legacy_only: bool = False,
 ) -> Dict[str, Any]:
     validated_timeout = validate_lock_timeout(lock_timeout)
@@ -252,7 +247,6 @@ def migrate_table(
         planned_steps = plan_table_steps(
             initial_state,
             max_chars=lexical_max_chars,
-            keep_legacy_index=keep_legacy_index,
             drop_legacy_only=drop_legacy_only,
         )
 
@@ -285,6 +279,11 @@ def migrate_table(
 
         if not planned_steps:
             result["status"] = "already_migrated"
+            if initial_state["legacy_index"] != "missing":
+                result["next_step"] = (
+                    "Restart/refresh all memorex-api processes so schema caches pick up document_tsv, "
+                    "then run with --drop-legacy-only --apply to remove the legacy expression index."
+                )
             return result
 
         if not apply:
@@ -318,7 +317,7 @@ def migrate_table(
                     if verified_state != "ready":
                         raise RuntimeError(
                             f"Index {tsv_index_name_for(table_name)} is {verified_state!r} after creation; "
-                            f"refusing to drop legacy index {legacy_index_name_for(table_name)}."
+                            f"legacy index {legacy_index_name_for(table_name)} was left untouched."
                         )
                 elif action == "drop_legacy_index":
                     verified_state = get_index_state(cur, tsv_index_name_for(table_name))
@@ -341,6 +340,11 @@ def migrate_table(
 
         result["final_state"] = inspect_table_state(cur, table_name)
         result["status"] = "migrated"
+        if not drop_legacy_only and result["final_state"]["legacy_index"] != "missing":
+            result["next_step"] = (
+                "Restart/refresh all memorex-api processes so schema caches pick up document_tsv, "
+                "then run with --drop-legacy-only --apply to remove the legacy expression index."
+            )
         return result
 
 
@@ -383,14 +387,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="PostgreSQL lock_timeout for the ALTER TABLE rewrite step (default: 5s).",
     )
     parser.add_argument(
-        "--keep-legacy-index",
-        action="store_true",
-        help="Keep the legacy expression GIN index after building the new document_tsv GIN index.",
-    )
-    parser.add_argument(
         "--drop-legacy-only",
         action="store_true",
-        help="Only drop legacy expression GIN indexes on tables where document_tsv_gin_idx is already ready.",
+        help=(
+            "Explicitly drop legacy expression GIN indexes on tables where document_tsv_gin_idx "
+            "is already ready. Run this only after all memorex-api processes have restarted/refreshed."
+        ),
     )
     return parser
 
@@ -423,7 +425,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 apply=apply,
                 lock_timeout=lock_timeout,
                 max_chars=max_chars,
-                keep_legacy_index=args.keep_legacy_index,
                 drop_legacy_only=args.drop_legacy_only,
             )
             res["category"] = category
@@ -437,7 +438,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         "mode": "apply" if apply else "dry_run",
         "ok": all_ok,
         "lock_timeout": lock_timeout,
-        "keep_legacy_index": bool(args.keep_legacy_index),
         "drop_legacy_only": bool(args.drop_legacy_only),
         "search_lexical_max_chars": max_chars,
         "tables": table_results,
