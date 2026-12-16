@@ -850,10 +850,17 @@ class MemoryService:
         ]))
         if not categories:
             raise HTTPException(422, "No enabled categories for this profile")
-        if request.include_inactive:
-            candidate_limit = request.limit
-        else:
+        score_cutoff = request.min_score if request.min_score is not None and request.min_score > 0.0 else None
+        needs_headroom = (
+            not request.include_inactive
+            or (request.compact and "agent" in categories)
+            or score_cutoff is not None
+            or bool(request.project)
+        )
+        if needs_headroom:
             candidate_limit = min(100, request.limit + max(5, request.limit // 2))
+        else:
+            candidate_limit = request.limit
         payload = request.model_dump(exclude={"categories", "profile", "compact", "document_max_chars", "min_score"})
         if request.project is None:
             payload.pop("project")
@@ -943,7 +950,6 @@ class MemoryService:
             if request.explain
             else None
         )
-        score_cutoff = request.min_score if request.min_score is not None and request.min_score > 0.0 else None
         for row in rows:
             if row.get("category") not in searched:
                 if dropped is not None:
@@ -972,6 +978,7 @@ class MemoryService:
                         key = (
                             meta.get("project") or meta.get("repo") or meta.get("repository")
                             or meta.get("enrichment_project"),
+                            lifecycle_status_for(row),
                             hashlib.sha256(full_summary.encode("utf-8")).digest(),
                         )
                         if key in seen:
