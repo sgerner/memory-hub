@@ -20,10 +20,13 @@ PROFILES["assistant"] = " ".join(PROFILES.values())
 
 
 def install(path, text):
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
         tmp.write(text)
         tmp.flush()
         os.fsync(tmp.fileno())
+    os.chmod(tmp.name, 0o600)
     os.replace(tmp.name, path)
 
 
