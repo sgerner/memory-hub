@@ -64,3 +64,99 @@ DO $$ DECLARE rev bigint; BEGIN
  SELECT revision INTO rev FROM hub_pending WHERE category='emails';
  IF rev <> 8 THEN RAISE EXCEPTION 'Lazy date update was missed (rev=%)', rev; END IF;
 END $$;
+
+-- Late-created category table (memorex-api _ensure_table path): attach trigger before first insert.
+CREATE TEMP TABLE memory_documents(id serial primary key, document text, lifecycle_status text);
+DO $$
+DECLARE
+    notify_schema text;
+BEGIN
+    SELECT n.nspname INTO notify_schema
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE p.proname = 'hub_notify'
+      AND p.pronargs = 0
+      AND n.nspname = current_schema()
+    LIMIT 1;
+    IF notify_schema IS NULL THEN
+        RAISE EXCEPTION 'Expected hub_notify() in active schema';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_trigger
+        WHERE tgrelid = to_regclass('memory_documents')
+          AND tgname = 'hub_change_event'
+          AND NOT tgisinternal
+    ) THEN
+        RAISE EXCEPTION 'Unexpected pre-existing trigger on late memory_documents';
+    END IF;
+    EXECUTE format(
+        'CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE OR UPDATE ON %I.%I FOR EACH ROW EXECUTE FUNCTION %I.hub_notify(%L)',
+        notify_schema, 'memory_documents', notify_schema, 'documents'
+    );
+END $$;
+INSERT INTO memory_documents(document, lifecycle_status) VALUES ('late doc', 'active');
+DO $$ BEGIN
+ IF (SELECT count(*) FROM hub_pending WHERE category='documents' AND historical=false) <> 1
+ THEN RAISE EXCEPTION 'Late memory_documents insert was not queued as live event'; END IF;
+END $$;
+
+-- Externally created category table (hub-pump reconciliation path): detect missing trigger and backfill active rows.
+CREATE TEMP TABLE memory_code(id serial primary key, document text, lifecycle_status text);
+INSERT INTO memory_code(document, lifecycle_status) VALUES ('active snippet', 'active');
+INSERT INTO memory_code(document, lifecycle_status) VALUES ('archived snippet', 'archived');
+DO $$ BEGIN
+ IF (SELECT count(*) FROM hub_pending WHERE category='code') <> 0
+ THEN RAISE EXCEPTION 'Unattached memory_code should not have queued events yet'; END IF;
+END $$;
+DO $$
+DECLARE
+    missing_cat text;
+BEGIN
+    SELECT cat INTO missing_cat
+    FROM unnest(ARRAY['agent','emails','documents','obsidian','code']) AS cat
+    WHERE EXISTS (
+        SELECT 1
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE p.proname = 'hub_notify'
+          AND p.pronargs = 0
+          AND n.nspname = current_schema()
+    )
+      AND to_regclass('memory_' || cat) IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1
+        FROM pg_trigger
+        WHERE tgrelid = to_regclass('memory_' || cat)
+          AND tgname = 'hub_change_event'
+          AND NOT tgisinternal
+      );
+    IF missing_cat IS DISTINCT FROM 'code' THEN
+        RAISE EXCEPTION 'Expected reconciliation query to detect code, got %', missing_cat;
+    END IF;
+    EXECUTE format(
+        'CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE OR UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION %I.hub_notify(%L)',
+        'memory_code', current_schema(), 'code'
+    );
+END $$;
+INSERT INTO hub_pending(category, source_id, historical)
+SELECT 'code', id, true FROM memory_code
+WHERE lifecycle_status IS NULL OR lifecycle_status = 'active'
+ON CONFLICT DO NOTHING;
+DO $$ BEGIN
+ IF (SELECT count(*) FROM hub_pending WHERE category='code' AND historical=true) <> 1
+ THEN RAISE EXCEPTION 'Reconciliation should backfill only active rows as historical=true'; END IF;
+END $$;
+INSERT INTO memory_code(document, lifecycle_status) VALUES ('live snippet', 'active');
+DO $$ BEGIN
+ IF (SELECT count(*) FROM hub_pending WHERE category='code' AND historical=false) <> 1
+ THEN RAISE EXCEPTION 'Post-reconciliation insert was not queued as live event'; END IF;
+END $$;
+INSERT INTO hub_pending(category, source_id, historical)
+SELECT 'code', id, true FROM memory_code
+WHERE lifecycle_status IS NULL OR lifecycle_status = 'active'
+ON CONFLICT DO NOTHING;
+DO $$ BEGIN
+ IF (SELECT count(*) FROM hub_pending WHERE category='code' AND historical=false) <> 1
+ THEN RAISE EXCEPTION 'ON CONFLICT DO NOTHING must not overwrite live event with historical=true'; END IF;
+END $$;
+

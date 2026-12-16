@@ -1,8 +1,16 @@
 # Personal source delivery
 
 On the Compose host, after enabling atlas and radar for operator, run
-`python3 scripts/hub-pump.py --install --seed 100 --limit 100`. Repeat installation
-when adding source tables. Schedule `python3 scripts/hub-pump.py --limit 100`
+`python3 scripts/hub-pump.py --install --seed 100 --limit 100`. Installation
+reports which category tables had `hub_change_event` installed and which absent
+tables were skipped; rerun `--install` when upgrading `hub_notify()`. Once
+`hub_notify()` is installed, `memorex-api` automatically attaches
+`hub_change_event` when creating a late `memory_<category>` table so its first
+insert enters `hub_pending` as a live event. Before draining `hub_pending`,
+scheduled `hub-pump.py` (including `scripts/pilot-jobs.sh events`) runs also
+reconcile any existing category tables created outside `memorex-api` by
+attaching `hub_change_event` and queuing existing active rows as historical
+entries. Schedule `python3 scripts/hub-pump.py --limit 100`
 each minute under the same account. For non-zero `--limit` runs, `hub-pump.py`
 uses `HUB_AGENT_TOKEN` from the environment when set and falls back to
 `$HUB_HOME/clients/operator` otherwise; it preserves a non-empty `HUB_AGENT_URL`
