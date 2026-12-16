@@ -3178,3 +3178,180 @@ def test_search_multi_three_concurrent_five_category_requests_complete_without_t
         if created_executor is not None:
             created_executor.shutdown(wait=True)
 
+
+class TestSearchDocumentMaxChars(unittest.TestCase):
+    def test_search_query_models_validate_document_max_chars(self):
+        for valid in (None, 1, 260, 1024, 500000):
+            sq = main.SearchQuery(query="hello", category="agent", document_max_chars=valid)
+            msq = main.MultiSearchQuery(query="hello", categories=["agent"], document_max_chars=valid)
+            self.assertEqual(sq.document_max_chars, valid)
+            self.assertEqual(msq.document_max_chars, valid)
+
+        for invalid in (0, -1, 500001, True, False, "100", 12.5):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(Exception):
+                    main.SearchQuery(query="hello", category="agent", document_max_chars=invalid)
+                with self.assertRaises(Exception):
+                    main.MultiSearchQuery(query="hello", categories=["agent"], document_max_chars=invalid)
+
+        headers = {"Authorization": "Bearer test"}
+        client = TestClient(main.app)
+        for endpoint, base_payload in (
+            ("/search", {"query": "hello", "category": "agent"}),
+            ("/search-multi", {"query": "hello", "categories": ["agent"]}),
+        ):
+            for invalid in (0, -5, 500001, True, False):
+                resp = client.post(
+                    endpoint,
+                    headers=headers,
+                    json={**base_payload, "document_max_chars": invalid},
+                )
+                self.assertEqual(resp.status_code, 422)
+
+    def test_hydrate_candidates_applies_document_max_chars_sql_limit(self):
+        items = [{"id": 11, "category": "code", "score": 0.7}]
+        with mock.patch.object(main, "SEARCH_DOCUMENT_MAX_CHARS", 12000):
+            for requested, expected_sql_limit in (
+                (None, 12000),
+                (500, 500),
+                (12000, 12000),
+                (50000, 12000),
+            ):
+                cur = _StubCursor(
+                    rows=[{"id": 11, "document": "x" * min(100, expected_sql_limit), "metadata": {}}]
+                )
+                with mock.patch.object(
+                    main, "table_search_metadata", return_value=({"id", "document"}, False)
+                ):
+                    main.hydrate_candidates(
+                        [dict(item) for item in items],
+                        cur=cur,
+                        document_max_chars=requested,
+                    )
+                self.assertEqual(len(cur.executed), 1)
+                sql, params = cur.executed[0]
+                self.assertIn("left(document, %s)", sql)
+                self.assertEqual(params[0], expected_sql_limit)
+
+    def test_search_and_search_multi_truncate_without_reranker_in_sql(self):
+        headers = {"Authorization": "Bearer test"}
+        client = TestClient(main.app)
+        main.search_cache.clear()
+        hydrated_calls: list[dict[str, Any]] = []
+
+        def recording_hydrate(candidates, cur=None, document_max_chars=None):
+            hydrated_calls.append({"document_max_chars": document_max_chars, "count": len(candidates)})
+            for c in candidates:
+                c.pop("created_at", None)
+                doc = "A" * 5000
+                c["document"] = doc[:document_max_chars] if document_max_chars is not None else doc
+                c["metadata"] = {}
+            return candidates
+
+        def make_conn():
+            cur = ExplainFakeCursor(
+                vector_rows=[{"id": 1, "created_at": None, "distance": 0.1, "lexical_rank": 0.0}],
+                lexical_rows=[],
+            )
+            return contextlib.nullcontext(FakeConnection(cur))
+
+        def fake_parallel(category, *args, **kwargs):
+            return [{"id": 1, "category": category, "distance": 0.1, "score": 0.9, "lexical_rank": 0.0}]
+
+        with (
+            mock.patch.object(main, "get_db_connection", side_effect=make_conn),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "table_search_metadata", return_value=({"id", "document", "created_at"}, False)),
+            mock.patch.object(main, "search_category_parallel", side_effect=fake_parallel),
+            mock.patch.object(main, "hydrate_candidates", side_effect=recording_hydrate),
+            mock.patch.object(main, "reranker_model", None),
+        ):
+            r_single = client.post(
+                "/search",
+                headers=headers,
+                json={"query": "sql trunc", "category": "agent", "limit": 1, "document_max_chars": 300},
+            )
+            self.assertEqual(r_single.status_code, 200)
+            self.assertEqual(len(r_single.json()["results"][0]["document"]), 300)
+            self.assertEqual(hydrated_calls[-1]["document_max_chars"], 300)
+
+            r_multi = client.post(
+                "/search-multi",
+                headers=headers,
+                json={"query": "sql trunc multi", "categories": ["agent", "code"], "limit": 2, "document_max_chars": 400},
+            )
+            self.assertEqual(r_multi.status_code, 200)
+            for row in r_multi.json()["results"]:
+                self.assertEqual(len(row["document"]), 400)
+            self.assertEqual(hydrated_calls[-1]["document_max_chars"], 400)
+
+    def test_search_and_search_multi_preserve_reranker_inputs_and_truncate_post_rerank(self):
+        headers = {"Authorization": "Bearer test"}
+        client = TestClient(main.app)
+        main.search_cache.clear()
+        seen_pairs: list[tuple[str, str]] = []
+
+        # Marker appears AFTER char 200 so reranker only ranks doc 2 higher if it sees full text.
+        doc_1 = ("A" * 250) + " irrelevant tail"
+        doc_2 = ("B" * 250) + " TARGET_MATCH_TOKEN"
+
+        class TailSensitiveReranker:
+            def predict(self, pairs):
+                seen_pairs.extend(pairs)
+                return [9.0 if "TARGET_MATCH_TOKEN" in doc else 1.0 for _, doc in pairs]
+
+        def make_conn():
+            cur = ExplainFakeCursor(
+                vector_rows=[
+                    {"id": 1, "created_at": None, "distance": 0.1, "lexical_rank": 0.0},
+                    {"id": 2, "created_at": None, "distance": 0.2, "lexical_rank": 0.0},
+                ],
+                lexical_rows=[],
+            )
+            return contextlib.nullcontext(FakeConnection(cur))
+
+        def fake_hydrate(candidates, cur=None):
+            for c in candidates:
+                c.pop("created_at", None)
+                c["document"] = doc_1 if c["id"] == 1 else doc_2
+                c["metadata"] = {}
+            return candidates
+
+        def fake_parallel(category, *args, **kwargs):
+            if category == "agent":
+                return [{"id": 1, "category": "agent", "distance": 0.1, "score": 0.9, "lexical_rank": 0.0}]
+            return [{"id": 2, "category": "code", "distance": 0.2, "score": 0.8, "lexical_rank": 0.0}]
+
+        with (
+            mock.patch.object(main, "get_db_connection", side_effect=make_conn),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "table_search_metadata", return_value=({"id", "document", "created_at"}, False)),
+            mock.patch.object(main, "search_category_parallel", side_effect=fake_parallel),
+            mock.patch.object(main, "hydrate_candidates", side_effect=fake_hydrate),
+            mock.patch.object(main, "reranker_model", TailSensitiveReranker()),
+        ):
+            r_single = client.post(
+                "/search",
+                headers=headers,
+                json={"query": "find target", "category": "agent", "limit": 2, "document_max_chars": 100},
+            )
+            self.assertEqual(r_single.status_code, 200)
+            single_results = r_single.json()["results"]
+            self.assertEqual([r["id"] for r in single_results], [2, 1])
+            self.assertEqual(single_results[0]["document"], doc_2[:100])
+            self.assertEqual(single_results[1]["document"], doc_1[:100])
+            self.assertTrue(any("TARGET_MATCH_TOKEN" in doc for _, doc in seen_pairs))
+
+            seen_pairs.clear()
+            r_multi = client.post(
+                "/search-multi",
+                headers=headers,
+                json={"query": "find target multi", "categories": ["agent", "code"], "limit": 2, "document_max_chars": 120},
+            )
+            self.assertEqual(r_multi.status_code, 200)
+            multi_results = r_multi.json()["results"]
+            self.assertEqual([r["id"] for r in multi_results], [2, 1])
+            self.assertEqual(multi_results[0]["document"], doc_2[:120])
+            self.assertEqual(multi_results[1]["document"], doc_1[:120])
+            self.assertTrue(any("TARGET_MATCH_TOKEN" in doc for _, doc in seen_pairs))
+

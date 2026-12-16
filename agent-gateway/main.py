@@ -58,6 +58,8 @@ CATEGORY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 MEMORY_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 METADATA_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 OVERVIEW_CONCURRENCY_LIMIT = 8
+COMPACT_DOCUMENT_MAX_CHARS = 1024
+OVERVIEW_DOCUMENT_MAX_CHARS = 260
 logger = logging.getLogger(__name__)
 
 MANAGED_METADATA = {
@@ -717,6 +719,15 @@ class MemoryRecall(BaseModel):
             raise ValueError("min_score must be a number between 0.0 and 1.0")
         return float(value)
 
+    @field_validator("document_max_chars", mode="before")
+    @classmethod
+    def document_max_chars_is_int(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("document_max_chars must be an integer between 1 and 500000")
+        return value
+
     @field_validator("categories")
     @classmethod
     def categories_are_valid(cls, value: list[str] | None) -> list[str] | None:
@@ -861,6 +872,11 @@ class MemoryService:
             payload.pop("explain", None)
         payload["metadata"] = request.metadata or None
         payload["limit"] = candidate_limit
+        backend_document_max_chars = request.document_max_chars
+        if backend_document_max_chars is None and request.compact:
+            backend_document_max_chars = COMPACT_DOCUMENT_MAX_CHARS
+        if backend_document_max_chars is not None:
+            payload["document_max_chars"] = backend_document_max_chars
 
         async def single(category: str) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
             result = await self.backend.post("/search", {**payload, "category": category})
@@ -1192,7 +1208,24 @@ class MemoryService:
             "broken_link": broken_link,
         }
 
-    async def overview(self, sample_limit: int = 20) -> dict[str, Any]:
+    async def overview(
+        self,
+        sample_limit: int = 20,
+        document_max_chars: int | None = OVERVIEW_DOCUMENT_MAX_CHARS,
+    ) -> dict[str, Any]:
+        effective_max_chars = (
+            OVERVIEW_DOCUMENT_MAX_CHARS if document_max_chars is None else document_max_chars
+        )
+        if (
+            isinstance(effective_max_chars, bool)
+            or not isinstance(effective_max_chars, int)
+            or effective_max_chars < 1
+            or effective_max_chars > 500000
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="document_max_chars must be between 1 and 500000",
+            )
         categories: dict[str, Any] = {}
         loaded_statuses: dict[str, int] = {}
         semaphore = asyncio.Semaphore(OVERVIEW_CONCURRENCY_LIMIT)
@@ -1201,7 +1234,12 @@ class MemoryService:
             async with semaphore:
                 try:
                     result = await self.backend.get(
-                        f"/memories/{category}", {"limit": sample_limit, "offset": 0}
+                        f"/memories/{category}",
+                        {
+                            "limit": sample_limit,
+                            "offset": 0,
+                            "document_max_chars": effective_max_chars,
+                        },
                     )
                 except (HTTPException, httpx.HTTPError):
                     return {"memories": [], "loaded": 0, "error": "unavailable"}
@@ -1558,11 +1596,24 @@ async def memory_thread(memory_id: str, offset: int = 0, limit: int = 10) -> dic
 
 
 @mcp.tool()
-async def memory_overview(sample_limit: int = 10) -> dict[str, Any]:
+async def memory_overview(
+    sample_limit: int = 10,
+    document_max_chars: int | None = OVERVIEW_DOCUMENT_MAX_CHARS,
+) -> dict[str, Any]:
     """Return a compact category overview and recent memory sample."""
     if sample_limit < 1 or sample_limit > 100:
         raise ValueError("sample_limit must be between 1 and 100")
-    return await service.overview(sample_limit)
+    effective_max_chars = (
+        OVERVIEW_DOCUMENT_MAX_CHARS if document_max_chars is None else document_max_chars
+    )
+    if (
+        isinstance(effective_max_chars, bool)
+        or not isinstance(effective_max_chars, int)
+        or effective_max_chars < 1
+        or effective_max_chars > 500000
+    ):
+        raise ValueError("document_max_chars must be between 1 and 500000")
+    return await service.overview(sample_limit, document_max_chars=effective_max_chars)
 
 
 @mcp.tool()
@@ -1793,13 +1844,28 @@ async def recall_memory(request: MemoryRecall) -> dict[str, Any]:
 
 
 @app.get("/v1/overview", dependencies=[Depends(require_gateway_token)])
-async def overview(sample_limit: int = 20) -> dict[str, Any]:
+async def overview(
+    sample_limit: int = 20,
+    document_max_chars: int | None = OVERVIEW_DOCUMENT_MAX_CHARS,
+) -> dict[str, Any]:
     if sample_limit < 1 or sample_limit > 100:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="sample_limit must be between 1 and 100",
         )
-    return await service.overview(sample_limit)
+    effective_max_chars = (
+        OVERVIEW_DOCUMENT_MAX_CHARS if document_max_chars is None else document_max_chars
+    )
+    if (
+        isinstance(effective_max_chars, bool)
+        or effective_max_chars < 1
+        or effective_max_chars > 500000
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="document_max_chars must be between 1 and 500000",
+        )
+    return await service.overview(sample_limit, document_max_chars=effective_max_chars)
 
 
 @app.get("/v1/queue-status", dependencies=[Depends(require_gateway_token)])

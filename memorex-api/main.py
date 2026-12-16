@@ -752,6 +752,16 @@ class FilterCriteria(BaseModel):
                 raise ValueError(f"Filter operator '{self.op}' requires a non-null scalar value")
         return self
 
+def validate_document_max_chars(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("document_max_chars must be an integer between 1 and 500000")
+    if value < 1 or value > 500000:
+        raise ValueError("document_max_chars must be between 1 and 500000")
+    return value
+
+
 class SearchQuery(BaseModel):
     query: str
     category: str
@@ -763,11 +773,17 @@ class SearchQuery(BaseModel):
     include_inactive: bool = True
     project: Optional[str] = None
     explain: bool = False
+    document_max_chars: Optional[int] = None
 
     @field_validator("metadata")
     @classmethod
     def metadata_is_valid(cls, value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         return validate_search_metadata(value)
+
+    @field_validator("document_max_chars", mode="before")
+    @classmethod
+    def document_max_chars_is_valid(cls, value: Any) -> Optional[int]:
+        return validate_document_max_chars(value)
 
 class MultiSearchQuery(BaseModel):
     query: str
@@ -780,11 +796,17 @@ class MultiSearchQuery(BaseModel):
     include_inactive: bool = True
     project: Optional[str] = None
     explain: bool = False
+    document_max_chars: Optional[int] = None
 
     @field_validator("metadata")
     @classmethod
     def metadata_is_valid(cls, value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         return validate_search_metadata(value)
+
+    @field_validator("document_max_chars", mode="before")
+    @classmethod
+    def document_max_chars_is_valid(cls, value: Any) -> Optional[int]:
+        return validate_document_max_chars(value)
 
 MAIL_GUARD_FIELDS = ("account", "folder", "uid", "uidvalidity", "message_id",
                      "sender", "subject", "date", "thread_headers_version")
@@ -1771,9 +1793,18 @@ def search_category(
         diagnostics["lexical_timed_out"] = lexical_timed_out
     return combine_candidates(category, rows, limit, recency_decay, explain=explain)
 
-def hydrate_candidates(candidates: list[Dict[str, Any]], cur=None) -> list[Dict[str, Any]]:
+def hydrate_candidates(
+    candidates: list[Dict[str, Any]],
+    cur=None,
+    document_max_chars: Optional[int] = None,
+) -> list[Dict[str, Any]]:
     if not candidates:
         return []
+    effective_max_chars = (
+        min(SEARCH_DOCUMENT_MAX_CHARS, document_max_chars)
+        if document_max_chars is not None
+        else SEARCH_DOCUMENT_MAX_CHARS
+    )
     by_category: dict[str, list[Any]] = {}
     for candidate in candidates:
         by_category.setdefault(candidate["category"], []).append(candidate["id"])
@@ -1785,7 +1816,7 @@ def hydrate_candidates(candidates: list[Dict[str, Any]], cur=None) -> list[Dict[
             columns, _ = table_search_metadata(active_cur, table_name)
             active_cur.execute(
                 f"SELECT id, left(document, %s) AS document, {metadata_projection_for_columns(columns, 't')} FROM {table_name} t WHERE id = ANY(%s)",
-                (SEARCH_DOCUMENT_MAX_CHARS, ids),
+                (effective_max_chars, ids),
             )
             for row in active_cur.fetchall():
                 hydrated[(category, str(row["id"]))] = row
@@ -1804,6 +1835,19 @@ def hydrate_candidates(candidates: list[Dict[str, Any]], cur=None) -> list[Dict[
             candidate["document"] = row["document"]
             candidate["metadata"] = row["metadata"]
             results.append(candidate)
+    return results
+
+
+def _truncate_result_documents(
+    results: list[Dict[str, Any]],
+    document_max_chars: Optional[int],
+) -> list[Dict[str, Any]]:
+    if document_max_chars is None:
+        return results
+    for row in results:
+        doc = row.get("document")
+        if isinstance(doc, str) and len(doc) > document_max_chars:
+            row["document"] = doc[:document_max_chars]
     return results
 
 def search_category_parallel(
@@ -2344,7 +2388,10 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                     base_limit=result_limit,
                     **search_kwargs,
                 )
-                results = hydrate_candidates(results, cur=cur)
+                if reranker_model is None and data.document_max_chars is not None:
+                    results = hydrate_candidates(results, cur=cur, document_max_chars=data.document_max_chars)
+                else:
+                    results = hydrate_candidates(results, cur=cur)
         results = rerank_candidates(
             data.query,
             results,
@@ -2353,6 +2400,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
             diagnostics=rerank_diag,
             recency_decay=data.recency_decay,
         )
+        results = _truncate_result_documents(results, data.document_max_chars)
 
         response: Dict[str, Any] = {"success": True, "results": results}
         if data.explain:
@@ -2470,7 +2518,10 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         partial = bool(failed_categories or timed_out_categories or lexical_timed_out)
 
         combined = combine_candidates("multi", combined, fetch_limit, data.recency_decay, explain=data.explain)
-        combined = hydrate_candidates(combined)
+        if reranker_model is None and data.document_max_chars is not None:
+            combined = hydrate_candidates(combined, document_max_chars=data.document_max_chars)
+        else:
+            combined = hydrate_candidates(combined)
         rerank_diag: Dict[str, Any] = {}
         final_results = rerank_candidates(
             data.query,
@@ -2480,6 +2531,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             diagnostics=rerank_diag,
             recency_decay=data.recency_decay,
         )
+        final_results = _truncate_result_documents(final_results, data.document_max_chars)
 
         latency_ms = round((time.time() - started_at) * 1000, 2)
         response: Dict[str, Any] = {

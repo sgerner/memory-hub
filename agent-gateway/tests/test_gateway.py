@@ -2863,7 +2863,7 @@ def test_recall_document_max_chars_truncation_and_validation(monkeypatch):
         )
         assert res_truncated.status_code == 200
         _, backend_payload = module.service.backend.calls[-1]
-        assert "document_max_chars" not in backend_payload
+        assert backend_payload["document_max_chars"] == 1500
         results = res_truncated.json()["results"]
         assert len(results) == 3
         assert results[0]["document"] == long_doc[:1500]
@@ -2888,13 +2888,14 @@ def test_recall_document_max_chars_truncation_and_validation(monkeypatch):
         assert len(first_no_explain["document"]) == 1500
         assert "explanation" not in first_no_explain
 
-        # Omitting document_max_chars preserves the full document
+        # Omitting document_max_chars preserves the full document and omits backend cap
         res_full = client.post(
             "/v1/recall",
             headers=headers,
             json={"query": "spec", "categories": ["documents"]},
         )
         assert res_full.status_code == 200
+        assert "document_max_chars" not in module.service.backend.calls[-1][1]
         assert res_full.json()["results"][0]["document"] == long_doc
 
         # Boundary values: 1 and 500000 succeed
@@ -2908,8 +2909,8 @@ def test_recall_document_max_chars_truncation_and_validation(monkeypatch):
             expected_len = min(len(long_doc), boundary)
             assert len(res_ok.json()["results"][0]["document"]) == expected_len
 
-        # Out-of-range values return 422
-        for invalid in (0, -5, 500001):
+        # Out-of-range and boolean values return 422
+        for invalid in (0, -5, 500001, True, False):
             res_bad = client.post(
                 "/v1/recall",
                 headers=headers,
@@ -3885,6 +3886,124 @@ def test_recall_min_score_filters_before_compact_dedupe_and_limit(monkeypatch):
         assert resp["explanation"]["dropped"]["below_min_score"] == 1
         assert resp["explanation"]["dropped"]["duplicate_summary"] == 0
         assert resp["explanation"]["dropped"]["limit_trimmed"] == 1
+
+
+def test_recall_compact_forwards_bounded_document_max_chars_default_and_override(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class CapturingBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path in ("/search", "/search-multi"):
+                cap = payload.get("document_max_chars")
+                doc = "Compact summary body " + ("x" * 2000)
+                if cap is not None:
+                    doc = doc[:cap]
+                category = payload.get("category") or (payload.get("categories") or ["agent"])[0]
+                return {
+                    "results": [
+                        {
+                            "id": "c-1",
+                            "category": category,
+                            "document": doc,
+                            "metadata": {"source": "agent", "recorded_at": "2026-04-10T10:00:00Z"},
+                            "score": 0.9,
+                        }
+                    ]
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = CapturingBackend()
+
+    with TestClient(module.app) as client:
+        # Single-category compact recall defaults to COMPACT_DOCUMENT_MAX_CHARS (1024)
+        res_single = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "summary", "categories": ["agent"], "compact": True},
+        )
+        assert res_single.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search"
+        assert payload["document_max_chars"] == module.COMPACT_DOCUMENT_MAX_CHARS
+        hit = res_single.json()["results"][0]
+        assert set(hit.keys()) >= {"category", "id", "summary"}
+        assert len(hit["summary"]) <= 260
+
+        # Multi-category compact recall also defaults to COMPACT_DOCUMENT_MAX_CHARS (1024)
+        res_multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "summary", "categories": ["agent", "code"], "compact": True},
+        )
+        assert res_multi.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search-multi"
+        assert payload["document_max_chars"] == module.COMPACT_DOCUMENT_MAX_CHARS
+
+        # Explicit document_max_chars overrides compact default
+        res_override = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "summary", "categories": ["agent", "code"], "compact": True, "document_max_chars": 512},
+        )
+        assert res_override.status_code == 200
+        _, payload = module.service.backend.calls[-1]
+        assert payload["document_max_chars"] == 512
+
+
+def test_overview_forwards_document_max_chars_default_override_and_validation(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # Default GET /v1/overview forwards OVERVIEW_DOCUMENT_MAX_CHARS (260)
+        res_default = client.get("/v1/overview?sample_limit=5", headers=headers)
+        assert res_default.status_code == 200
+        data_default = res_default.json()
+        assert data_default["sample_limit"] == 5
+        assert set(data_default.keys()) == {"categories", "loaded_statuses", "sample_limit", "generated_at"}
+        recent_calls = module.service.backend.calls[-len(module.DEFAULT_CATEGORIES):]
+        assert all(
+            params == {"limit": 5, "offset": 0, "document_max_chars": module.OVERVIEW_DOCUMENT_MAX_CHARS}
+            for _, params in recent_calls
+        )
+
+        # Explicit document_max_chars override
+        for boundary in (1, 1500, 500000):
+            res_custom = client.get(
+                f"/v1/overview?sample_limit=3&document_max_chars={boundary}",
+                headers=headers,
+            )
+            assert res_custom.status_code == 200
+            recent_calls = module.service.backend.calls[-len(module.DEFAULT_CATEGORIES):]
+            assert all(params["document_max_chars"] == boundary for _, params in recent_calls)
+
+        # Invalid values return 422
+        for invalid in (0, -1, 500001):
+            res_bad = client.get(
+                f"/v1/overview?document_max_chars={invalid}",
+                headers=headers,
+            )
+            assert res_bad.status_code == 422
+
+    # MCP memory_overview tool defaults to 260, forwards custom values, and validates bounds/booleans
+    asyncio.run(module.memory_overview(sample_limit=4))
+    recent_calls = module.service.backend.calls[-len(module.DEFAULT_CATEGORIES):]
+    assert all(
+        params == {"limit": 4, "offset": 0, "document_max_chars": module.OVERVIEW_DOCUMENT_MAX_CHARS}
+        for _, params in recent_calls
+    )
+
+    asyncio.run(module.memory_overview(sample_limit=4, document_max_chars=800))
+    recent_calls = module.service.backend.calls[-len(module.DEFAULT_CATEGORIES):]
+    assert all(params["document_max_chars"] == 800 for _, params in recent_calls)
+
+    for invalid in (0, -10, 500001, True, False):
+        with pytest.raises(ValueError):
+            asyncio.run(module.memory_overview(sample_limit=4, document_max_chars=invalid))
+
 
 
 
