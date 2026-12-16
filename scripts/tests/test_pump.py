@@ -363,6 +363,149 @@ def test_history_batches_inactive_updates(tmp_path, monkeypatch):
     ]
 
 
+def test_history_demotes_failed_batch_and_process_isolates_poison_row(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "agent-gateway"))
+    import atlas
+
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["history"].__globals__
+    state = tmp_path / "state"
+    state.mkdir()
+
+    pending = [
+        dict(category="agent", source_id=10, revision=1, historical=True, attempts=0),
+        dict(category="agent", source_id=20, revision=2, historical=True, attempts=0),
+        dict(category="agent", source_id=30, revision=3, historical=True, attempts=0),
+    ]
+    memory_rows = {
+        10: dict(
+            id=10,
+            body="healthy-1",
+            meta=dict(created_at="2026-01-01T00:00:00Z", lifecycle_status="active"),
+        ),
+        20: dict(
+            id=20,
+            body="poison-row",
+            meta=dict(created_at="not-a-timestamp", lifecycle_status="active"),
+        ),
+        30: dict(
+            id=30,
+            body="healthy-later",
+            meta=dict(created_at="2026-01-02T00:00:00Z", lifecycle_status="active"),
+        ),
+    }
+    written = []
+
+    def parse_revs(statement):
+        inner = statement.split("IN (", 1)[1].split(")", 1)[0]
+        return {int(r.strip()) for r in inner.split(",") if r.strip()}
+
+    def sql(statement):
+        if "SELECT 1 FROM hub_pending WHERE category='agent'" in statement:
+            return (
+                ["1"]
+                if any(
+                    r["category"] == "agent" and r["historical"] for r in pending
+                )
+                else []
+            )
+        if "SELECT 1 FROM hub_pending" in statement:
+            return []
+        if "pg_attribute" in statement:
+            return ["created_at", "lifecycle_status"]
+        if "LEFT JOIN memory_agent" in statement:
+            limit = int(statement.rsplit("LIMIT ", 1)[1])
+            window = sorted(
+                (r for r in pending if r["category"] == "agent" and r["historical"]),
+                key=lambda r: r["revision"],
+            )[:limit]
+            return [
+                json.dumps(dict(revision=r["revision"], **memory_rows[r["source_id"]]))
+                for r in window
+            ]
+        if "SELECT row_to_json(p) FROM hub_pending p" in statement:
+            return [
+                json.dumps(r)
+                for r in sorted(pending, key=lambda r: r["revision"])
+                if r["attempts"] == 0
+            ]
+        if "FROM memory_agent t WHERE id IN (" in statement:
+            mids = parse_revs(statement)
+            return [json.dumps(memory_rows[mid]) for mid in sorted(mids)]
+
+        written.append(statement)
+        if statement.startswith("UPDATE hub_pending SET historical=false WHERE historical AND revision IN ("):
+            revs = parse_revs(statement)
+            for row in pending:
+                if row["historical"] and row["revision"] in revs:
+                    row["historical"] = False
+            return []
+        if statement.startswith("DELETE FROM hub_pending WHERE historical AND revision IN ("):
+            revs = parse_revs(statement)
+            pending[:] = [
+                row
+                for row in pending
+                if not (row["historical"] and row["revision"] in revs)
+            ]
+            return []
+        if statement.startswith("DELETE FROM hub_pending WHERE revision IN ("):
+            revs = parse_revs(statement)
+            pending[:] = [row for row in pending if row["revision"] not in revs]
+            return []
+        if statement.startswith("UPDATE hub_pending SET attempts=attempts+1"):
+            revs = parse_revs(statement)
+            for row in pending:
+                if row["revision"] in revs:
+                    row["attempts"] += 1
+            return []
+        raise AssertionError(f"Unexpected SQL: {statement}")
+
+    monkeypatch.setitem(env, "sql", sql)
+
+    # First history() window (revisions 1 and 2) fails due to poison created_at on rev 2
+    # and must demote both revisions to historical=false.
+    assert pump["history"](tmp_path, 2) == 0
+    assert "Batch deferred for individual delivery" in capsys.readouterr().err
+    assert written == [
+        "UPDATE hub_pending SET historical=false WHERE historical AND revision IN (1,2)",
+    ]
+
+    # Second history() call skips the demoted window and indexes revision 3.
+    assert pump["history"](tmp_path, 2) == 1
+    assert written[-1] == "DELETE FROM hub_pending WHERE historical AND revision IN (3)"
+
+    # process() delivers the demoted rows individually, deleting healthy rev 1
+    # and backing off only poison rev 2.
+    radar_scans = []
+
+    def fake_call(tool, action, **args):
+        if tool == "atlas":
+            return atlas.run(state / "atlas.sqlite", "operator", action, args)
+        if tool == "radar" and action == "scan":
+            radar_scans.append(args["items"])
+            return {"ok": True}
+        raise AssertionError(f"Unexpected call: {tool} {action}")
+
+    monkeypatch.setitem(env, "call", fake_call)
+    assert pump["process"](10) == {"processed": 2, "failed": 1}
+    assert written[-2:] == [
+        "DELETE FROM hub_pending WHERE revision IN (1)",
+        "UPDATE hub_pending SET attempts=attempts+1, due=now()+interval '1 minute' * (1 << least(attempts,10)) WHERE revision IN (2)",
+    ]
+    assert len(radar_scans) == 1 and radar_scans[0][0]["id"] == "10"
+
+    # Atlas contains both the later historical row (30) and the healthy demoted row (10).
+    indexed_ids = {
+        s["id"] for s in atlas.run(state / "atlas.sqlite", "operator", "sources", {})["items"]
+    }
+    assert indexed_ids == {"10", "30"}
+    assert pending == [
+        dict(category="agent", source_id=20, revision=2, historical=False, attempts=1)
+    ]
+
+
 def test_process_100_events_subprocess_budget(monkeypatch):
     pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
     agent = pump["_AGENT"]
