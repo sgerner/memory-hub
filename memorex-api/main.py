@@ -163,6 +163,9 @@ SEARCH_GEN_KEY_PREFIX = "memorex:search:gen:"
 search_generation = 0
 local_search_generations: dict[str, str] = {}
 redis_cooldown_until = 0.0
+pending_dirty_search_categories: set[str] = set()
+_pending_dirty_search_versions: dict[str, int] = {}
+_redis_recovery_epoch = 0
 
 
 def _create_redis_client(
@@ -1084,11 +1087,14 @@ def _normalize_invalidation_categories(
     return list(dict.fromkeys(str(cat).strip() for cat in raw if str(cat).strip()))
 
 
+def _local_search_generation_tokens_locked(categories: list[str]) -> Dict[str, Any]:
+    tokens = {cat: local_search_generations.get(cat, "0") for cat in categories}
+    return {"mode": "local", "generation": search_generation, "tokens": tokens}
+
+
 def _local_search_generation_tokens(categories: list[str]) -> Dict[str, Any]:
     with search_cache_lock:
-        tokens = {cat: local_search_generations.get(cat, "0") for cat in categories}
-        gen = search_generation
-    return {"mode": "local", "generation": gen, "tokens": tokens}
+        return _local_search_generation_tokens_locked(categories)
 
 
 def _redis_in_cooldown(now: Optional[float] = None) -> bool:
@@ -1097,11 +1103,16 @@ def _redis_in_cooldown(now: Optional[float] = None) -> bool:
         return current < redis_cooldown_until
 
 
-def _mark_redis_failure(now: Optional[float] = None) -> None:
-    global redis_cooldown_until
+def _mark_redis_failure_locked(now: Optional[float] = None) -> None:
+    global redis_cooldown_until, _redis_recovery_epoch
     current = time.monotonic() if now is None else now
+    redis_cooldown_until = max(redis_cooldown_until, current + REDIS_FAILURE_COOLDOWN_SECONDS)
+    _redis_recovery_epoch += 1
+
+
+def _mark_redis_failure(now: Optional[float] = None) -> None:
     with search_cache_lock:
-        redis_cooldown_until = max(redis_cooldown_until, current + REDIS_FAILURE_COOLDOWN_SECONDS)
+        _mark_redis_failure_locked(now)
 
 
 def _reset_redis_cooldown() -> None:
@@ -1110,10 +1121,71 @@ def _reset_redis_cooldown() -> None:
         redis_cooldown_until = 0.0
 
 
+def _is_valid_dirty_category(category: str) -> bool:
+    return bool(SAFE_CATEGORY.fullmatch(category)) and category in ALLOWED_CATEGORIES
+
+
+def _mark_dirty_search_categories_locked(categories: Iterable[str]) -> None:
+    global _redis_recovery_epoch
+    marked = False
+    for category in categories:
+        if _is_valid_dirty_category(category):
+            pending_dirty_search_categories.add(category)
+            _pending_dirty_search_versions[category] = _pending_dirty_search_versions.get(category, 0) + 1
+            marked = True
+    if marked:
+        _redis_recovery_epoch += 1
+
+
+def _flush_pending_dirty_search_categories(
+    extra_categories: Optional[Iterable[str]] = None,
+) -> bool:
+    if not redis_client:
+        return False
+    extra = [cat for cat in (extra_categories or ()) if _is_valid_dirty_category(cat)]
+    with search_cache_lock:
+        if time.monotonic() < redis_cooldown_until:
+            if extra:
+                _mark_dirty_search_categories_locked(extra)
+            return False
+        pending_snapshot = sorted(pending_dirty_search_categories)
+        ordered = list(dict.fromkeys([*extra, *pending_snapshot]))
+        if not ordered:
+            return True
+        versions = {cat: _pending_dirty_search_versions.get(cat, 0) for cat in ordered}
+
+    for idx, category in enumerate(ordered):
+        try:
+            redis_client.set(_search_generation_key(category), _new_search_generation_token())
+        except Exception as exc:
+            with search_cache_lock:
+                _mark_redis_failure_locked()
+                _mark_dirty_search_categories_locked(ordered[idx:])
+            logger.warning("Redis cache invalidation failed for category=%s: %s", category, exc)
+            return False
+        with search_cache_lock:
+            if _pending_dirty_search_versions.get(category, 0) == versions[category]:
+                pending_dirty_search_categories.discard(category)
+                _pending_dirty_search_versions.pop(category, None)
+
+    with search_cache_lock:
+        if time.monotonic() < redis_cooldown_until or pending_dirty_search_categories:
+            return False
+    return True
+
+
 def _get_search_generation_tokens(categories: list[str]) -> tuple[Dict[str, Any], bool]:
     unique_categories = list(dict.fromkeys(categories))
     if not redis_client or _redis_in_cooldown():
         return _local_search_generation_tokens(unique_categories), False
+    if not _flush_pending_dirty_search_categories():
+        return _local_search_generation_tokens(unique_categories), False
+
+    with search_cache_lock:
+        if time.monotonic() < redis_cooldown_until or pending_dirty_search_categories:
+            return _local_search_generation_tokens_locked(unique_categories), False
+        recovery_epoch = _redis_recovery_epoch
+
     if not unique_categories:
         return {"mode": "redis", "tokens": {}}, True
 
@@ -1140,6 +1212,14 @@ def _get_search_generation_tokens(categories: list[str]) -> tuple[Dict[str, Any]
                         existing = existing.decode("utf-8")
                     val = existing if existing else candidate
             tokens[cat] = str(val)
+
+        with search_cache_lock:
+            if (
+                time.monotonic() < redis_cooldown_until
+                or pending_dirty_search_categories
+                or _redis_recovery_epoch != recovery_epoch
+            ):
+                return _local_search_generation_tokens_locked(unique_categories), False
         return {"mode": "redis", "tokens": tokens}, True
     except Exception as exc:
         _mark_redis_failure()
@@ -1159,14 +1239,8 @@ def invalidate_search_cache(categories: Optional[Union[str, Iterable[str]]] = No
                 local_search_generations[category] = _new_search_generation_token()
         search_cache.clear()
 
-    if redis_client and not _redis_in_cooldown():
-        for category in target_categories:
-            try:
-                redis_client.set(_search_generation_key(category), _new_search_generation_token())
-            except Exception as exc:
-                _mark_redis_failure()
-                logger.warning("Redis cache invalidation failed for category=%s: %s", category, exc)
-                break
+    if redis_client:
+        _flush_pending_dirty_search_categories(target_categories)
 
 
 def search_cache_key(
