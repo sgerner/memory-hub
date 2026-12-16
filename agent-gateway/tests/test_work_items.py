@@ -328,3 +328,186 @@ def test_brief(db):
     assert [i["title"] for i in result["items"]] == ["overdue"]
     assert "description" not in result["items"][0]
     assert not for_agent(db, "bob", "brief", {"owner":"unknown"})["items"]
+
+
+def test_due_date_filters_cover_iso_formats_null_and_max_date(db):
+    from datetime import date, timedelta
+
+    today = date.today().isoformat()
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+
+    create(db, title="d14", due_date="2025-06-14")
+    create(db, title="d15_date", due_date="2025-06-15")
+    create(db, title="d15_t_utc", due_date="2025-06-15T17:00:00Z")
+    create(db, title="d15_space", due_date="2025-06-15 09:00")
+    create(db, title="d15_tz_pos", due_date="2025-06-15T23:59:59+02:00")
+    create(db, title="d15_tz_neg", due_date="2025-06-15T00:00:01-05:00")
+    create(db, title="d16", due_date="2025-06-16")
+    create(db, title="d_null", due_date=None)
+    create(db, title="d_max_date", due_date="9999-12-31")
+    create(db, title="d_max_dt", due_date="9999-12-31T23:59:59Z")
+    create(db, title="d_max_space", due_date="9999-12-31 12:00")
+    create(db, title="d_yesterday_dt", due_date=f"{yesterday}T23:59:59Z")
+    create(db, title="d_today_date", due_date=today)
+    create(db, title="d_today_dt", due_date=f"{today}T00:00:01Z")
+    create(db, title="d_overdue_done", due_date="2025-06-14", status="done")
+
+    d15_all = {"d15_date", "d15_t_utc", "d15_space", "d15_tz_pos", "d15_tz_neg"}
+    dmax_all = {"d_max_date", "d_max_dt", "d_max_space"}
+
+    def titles(args):
+        return {i["title"] for i in run(db, "alice", "list", args)["items"]}
+
+    # due_exact (exposed via due_date / due / deadline)
+    assert titles({"due_date": "2025-06-15"}) == d15_all
+    assert titles({"due_date": "9999-12-31"}) == dmax_all
+
+    # due_before
+    assert titles({"due_before": "2025-06-15"}) == {"d14", "d_overdue_done"}
+    assert titles({"due_before": "2025-06-16"}) == {"d14", "d_overdue_done"} | d15_all
+
+    # due_on_or_before
+    assert titles({"due_on_or_before": "2025-06-15"}) == {"d14", "d_overdue_done"} | d15_all
+    assert "d_null" not in titles({"due_on_or_before": "9999-12-31"})
+    assert dmax_all <= titles({"due_on_or_before": "9999-12-31"})
+
+    # due_after
+    after_15 = titles({"due_after": "2025-06-15"})
+    assert after_15.isdisjoint(d15_all | {"d14", "d_null", "d_overdue_done"})
+    assert {"d16"} | dmax_all <= after_15
+    assert titles({"due_after": "9999-12-31"}) == set()
+
+    # due_on_or_after
+    on_after_15 = titles({"due_on_or_after": "2025-06-15"})
+    assert d15_all | {"d16"} | dmax_all <= on_after_15
+    assert on_after_15.isdisjoint({"d14", "d_null", "d_overdue_done"})
+    assert titles({"due_on_or_after": "9999-12-31"}) == dmax_all
+
+    # overdue (excludes today's date/datetimes, NULL, and terminal statuses)
+    overdue = titles({"overdue": True})
+    assert "d_yesterday_dt" in overdue
+    assert "d14" in overdue
+    assert overdue.isdisjoint({"d_today_date", "d_today_dt", "d_null", "d_overdue_done"} | dmax_all)
+
+
+def test_brief_ordering_with_iso_datetimes_null_and_max_date(db):
+    from datetime import datetime, timedelta, timezone
+    from work_items import brief
+
+    today_dt = datetime.now(timezone.utc).date()
+    today = today_dt.isoformat()
+    yesterday = (today_dt - timedelta(days=1)).isoformat()
+    tomorrow = (today_dt + timedelta(days=1)).isoformat()
+
+    create(db, title="null_open", due_date=None, status="open")
+    create(db, title="future_max", due_date="9999-12-31T23:59:59Z", status="open")
+    create(db, title="future_tomorrow", due_date=f"{tomorrow}T00:00:00Z", status="open")
+    create(db, title="blocked_null", due_date=None, status="blocked")
+    create(db, title="today_tz", due_date=f"{today}T23:59:59+02:00", status="open")
+    create(db, title="today_t", due_date=f"{today}T17:00:00Z", status="open")
+    create(db, title="today_space", due_date=f"{today} 09:00", status="open")
+    create(db, title="today_date", due_date=today, status="open")
+    create(db, title="yesterday_dt", due_date=f"{yesterday}T23:59:59Z", status="open")
+
+    res = brief(db, {"limit": 20})
+    assert res["as_of_utc"] == today
+    assert res["unresolved"] == 9
+    ordered = [i["title"] for i in res["items"]]
+    # Tier 0: due today or earlier (sorted by due_date)
+    assert ordered[:5] == [
+        "yesterday_dt",
+        "today_date",
+        "today_space",
+        "today_t",
+        "today_tz",
+    ]
+    # Tier 1: blocked (not due today or earlier)
+    assert ordered[5] == "blocked_null"
+    # Tier 2: future due_date (sorted by due_date)
+    assert ordered[6:8] == ["future_tomorrow", "future_max"]
+    # Tier 3: no due_date, non-blocked
+    assert ordered[8] == "null_open"
+
+
+def test_repeated_reads_skip_ddl_and_journal_mode_and_seek_due_index(db, monkeypatch):
+    import sqlite3
+    import work_items
+
+    create(db, title="seed", due_date="2025-06-15")
+
+    traced_sql = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(traced_sql.append)
+        return conn
+
+    monkeypatch.setattr(work_items.sqlite3, "connect", tracing_connect)
+
+    # Repeated reads on an already-initialized DB should skip DDL and journal_mode=WAL
+    work_items.run(db, "alice", "list", {"due_date": "2025-06-15"})
+    work_items.brief(db, {"limit": 5})
+
+    upper_sql = [s.strip().upper() for s in traced_sql]
+    assert not any(s.startswith("CREATE ") for s in upper_sql), traced_sql
+    assert not any("JOURNAL_MODE" in s for s in upper_sql), traced_sql
+    # Per-connection durability & concurrency PRAGMAs must still run on every connect
+    assert sum("BUSY_TIMEOUT=5000" in s for s in upper_sql) == 2
+    assert sum("SYNCHRONOUS=FULL" in s for s in upper_sql) == 2
+    assert sum("FOREIGN_KEYS=ON" in s for s in upper_sql) == 2
+
+    # Verify EXPLAIN QUERY PLAN seeks idx_work_items_due for all six date filters
+    conn = work_items._connect(db)
+    try:
+        term = ", ".join(repr(s) for s in work_items._TERMINAL_STATUSES)
+        predicates = [
+            (f"due_date IS NOT NULL AND due_date < ? AND status NOT IN ({term})", ("2025-06-15",)),
+            ("due_date >= ? AND due_date < ?", ("2025-06-15", "2025-06-16")),
+            ("due_date < ?", ("2025-06-15",)),
+            ("due_date < ?", ("2025-06-16",)),
+            ("due_date >= ?", ("2025-06-16",)),
+            ("due_date >= ?", ("2025-06-15",)),
+        ]
+        for where, params in predicates:
+            for select in ("SELECT COUNT(*)", "SELECT *"):
+                plan = " ".join(
+                    row["detail"]
+                    for row in conn.execute(
+                        f"EXPLAIN QUERY PLAN {select} FROM work_items WHERE {where}",
+                        params,
+                    ).fetchall()
+                )
+                assert "idx_work_items_due" in plan, f"{select} WHERE {where} -> {plan}"
+    finally:
+        conn.close()
+
+
+def test_schema_cache_invalidates_when_db_file_replaced_and_bypasses_memory(db, tmp_path):
+    import os
+    import sqlite3
+    import work_items
+
+    create(db, title="first")
+    with sqlite3.connect(db) as raw:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 1
+
+    # Replace the file at the exact same path with a fresh empty SQLite file (new inode)
+    replacement = tmp_path / "replacement.db"
+    sqlite3.connect(str(replacement)).close()
+    os.replace(replacement, db)
+
+    # Next call must detect the new inode, re-initialize schema, and succeed
+    listed = run(db, "alice", "list", {})
+    assert listed["total"] == 0
+    created = create(db, title="after-replace")
+    assert created["item"]["title"] == "after-replace"
+    with sqlite3.connect(db) as raw:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 1
+
+    # :memory: must always bypass _INITIALIZED and create schema on every call
+    before_cache = dict(work_items._INITIALIZED)
+    assert run(":memory:", "alice", "list", {})["total"] == 0
+    assert run(":memory:", "alice", "list", {})["total"] == 0
+    assert dict(work_items._INITIALIZED) == before_cache
+
