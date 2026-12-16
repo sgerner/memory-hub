@@ -311,6 +311,84 @@ test('formatRecallDiagnostics omits drops when all buckets are zero and handles 
 	assert.equal(formatRecallDiagnostics({}), null);
 });
 
+test('formatRecallDiagnostics includes below_min_score when present and stays compatible when omitted', () => {
+	const withBelowMinScore = formatRecallDiagnostics({
+		reranker_applied: true,
+		cache_hit: false,
+		latency_ms: 64,
+		scope: {
+			categories: ['agent'],
+			include_inactive: false,
+			min_score: 0.6
+		},
+		dropped: {
+			category_excluded: 0,
+			inactive: 1,
+			project_mismatch: 0,
+			below_min_score: 3,
+			duplicate_summary: 0,
+			limit_trimmed: 2
+		}
+	});
+	assert.deepEqual(withBelowMinScore, {
+		summary: 'Reranked · Cache miss · 64 ms',
+		warnings: [],
+		scope: 'Agent · Active only',
+		drops: [
+			{ key: 'inactive', count: 1, label: '1 inactive dropped', tone: 'warning' },
+			{ key: 'below_min_score', count: 3, label: '3 below min score', tone: 'neutral' },
+			{ key: 'limit_trimmed', count: 2, label: '2 limit trimmed', tone: 'neutral' }
+		]
+	});
+
+	const zeroBelowMinScore = formatRecallDiagnostics({
+		reranker_applied: true,
+		cache_hit: true,
+		latency_ms: 12,
+		scope: {
+			categories: ['agent'],
+			include_inactive: false,
+			min_score: 0.6
+		},
+		dropped: {
+			category_excluded: 0,
+			inactive: 0,
+			project_mismatch: 0,
+			below_min_score: 0,
+			duplicate_summary: 0,
+			limit_trimmed: 0
+		}
+	});
+	assert.deepEqual(zeroBelowMinScore, {
+		summary: 'Reranked · Cache hit · 12 ms',
+		warnings: [],
+		scope: 'Agent · Active only'
+	});
+
+	const legacyWithoutBelowMinScore = formatRecallDiagnostics({
+		reranker_applied: false,
+		cache_hit: false,
+		latency_ms: 25,
+		scope: {
+			categories: ['code'],
+			include_inactive: false
+		},
+		dropped: {
+			category_excluded: 0,
+			inactive: 0,
+			project_mismatch: 0,
+			duplicate_summary: 0,
+			limit_trimmed: 1
+		}
+	});
+	assert.deepEqual(legacyWithoutBelowMinScore, {
+		summary: 'Hybrid only · Cache miss · 25 ms',
+		warnings: [],
+		scope: 'Code · Active only',
+		drops: [{ key: 'limit_trimmed', count: 1, label: '1 limit trimmed', tone: 'neutral' }]
+	});
+});
+
 test('getInactiveDropHintCount returns inactive drop count only when include_inactive is false', () => {
 	const activeOnly = {
 		scope: { include_inactive: false },

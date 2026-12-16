@@ -20,12 +20,14 @@ export type RecallScope = {
 	metadata?: Record<string, unknown> | null;
 	filters?: Record<string, unknown> | null;
 	recency_decay?: unknown;
+	min_score?: number | null;
 };
 
 export type RecallDroppedCounts = {
 	category_excluded?: number;
 	inactive?: number;
 	project_mismatch?: number;
+	below_min_score?: number;
 	duplicate_summary?: number;
 	limit_trimmed?: number;
 };
@@ -82,6 +84,7 @@ const DROP_SPECS: ReadonlyArray<{
 	format: (count: number) => string;
 }> = [
 	{ key: 'inactive', tone: 'warning', format: (n) => `${n} inactive dropped` },
+	{ key: 'below_min_score', tone: 'neutral', format: (n) => `${n} below min score` },
 	{ key: 'limit_trimmed', tone: 'neutral', format: (n) => `${n} limit trimmed` },
 	{ key: 'category_excluded', tone: 'neutral', format: (n) => `${n} category excluded` },
 	{ key: 'project_mismatch', tone: 'neutral', format: (n) => `${n} project mismatch` },
