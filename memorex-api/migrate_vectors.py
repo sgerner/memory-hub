@@ -82,6 +82,7 @@ EMBEDDING_CIRCUIT_BREAKER_RELEASE_DELAY_SECONDS = _parse_float_env(
 DB_RECONNECT_MAX_ATTEMPTS = _parse_positive_int_env("DB_RECONNECT_MAX_ATTEMPTS", 3, minimum=1)
 
 BATCH_SIZE = int(os.getenv("MIGRATION_BATCH_SIZE", "1000"))
+COMMIT_BATCH_SIZE = _parse_positive_int_env("MIGRATION_COMMIT_BATCH_SIZE", 50, minimum=1)
 CONCURRENCY = int(os.getenv("MIGRATION_CONCURRENCY", "1"))
 GEMINI_CONCURRENCY = 1
 STATUS_UPDATE_EVERY = max(1, int(os.getenv("MIGRATION_STATUS_UPDATE_EVERY", "25")))
@@ -696,6 +697,81 @@ def _write_row_embedding(conn, table_name, emb_str, now_str, row_id, started, at
     return updated
 
 
+def _write_row_embeddings_batch(conn, table_name, updates):
+    if not updates:
+        return 0
+    try:
+        updated_count = 0
+        with conn.cursor() as cur:
+            for emb_str, now_str, row_id, started, attempts in updates:
+                cur.execute(
+                    f"""
+                    UPDATE {table_name}
+                    SET embedding = %s,
+                        embedding_status = 'done',
+                        embedding_finished_at = %s,
+                        embedding_error = NULL,
+                        embedding_available_at = NULL
+                    WHERE id = %s
+                      AND embedding_status = 'processing'
+                      AND embedding_started_at = %s
+                      AND embedding_attempts = %s
+                    """,
+                    (emb_str, now_str, row_id, started, attempts),
+                )
+                if cur.rowcount == 1:
+                    updated_count += 1
+        conn.commit()
+    except Exception:
+        safe_rollback(conn)
+        raise
+    return updated_count
+
+
+class _BatchWriteBuffer:
+    """Buffers row embedding writes within a migrate_table batch into bounded transactions."""
+
+    def __init__(self, table_name: str, commit_batch_size: int):
+        self.table_name = table_name
+        self.commit_batch_size = max(1, int(commit_batch_size))
+        self._pending: list[tuple] = []
+        self.committed_count = 0
+        self.used = False
+
+    async def enqueue(self, conn, db_lock, update_tuple: tuple) -> bool:
+        self.used = True
+        self._pending.append(update_tuple)
+        if len(self._pending) < self.commit_batch_size:
+            return True
+        chunk = self._pending[: self.commit_batch_size]
+        del self._pending[: self.commit_batch_size]
+        updated = await self._flush_chunk(conn, db_lock, chunk)
+        return updated > 0
+
+    async def flush(self, conn, db_lock) -> int:
+        total_updated = 0
+        while self._pending:
+            if isinstance(conn, _ConnectionHolder) and conn.aborted:
+                self._pending.clear()
+                break
+            chunk = self._pending[: self.commit_batch_size]
+            del self._pending[: self.commit_batch_size]
+            total_updated += await self._flush_chunk(conn, db_lock, chunk)
+        return total_updated
+
+    async def _flush_chunk(self, conn, db_lock, chunk: list[tuple]) -> int:
+        if not chunk:
+            return 0
+        result = await _run_db_update_with_reconnect(
+            conn, db_lock, _write_row_embeddings_batch, self.table_name, chunk
+        )
+        if isinstance(result, bool):
+            return 0
+        updated = int(result or 0)
+        self.committed_count += updated
+        return updated
+
+
 def _update_row_embedding(conn, table_name, emb_str, now_str, row_id, started, attempts):
     updated = _write_row_embedding(conn, table_name, emb_str, now_str, row_id, started, attempts)
     if updated:
@@ -994,6 +1070,9 @@ async def process_row(session, table_name, row, conn, db_lock, circuit_breaker: 
     try:
         if emb:
             emb_str = f"[{','.join(map(str, emb))}]"
+            write_buffer = getattr(conn, "write_buffer", None) if is_holder else None
+            if write_buffer is not None:
+                return await write_buffer.enqueue(conn, db_lock, (emb_str, now_str, *lease))
             updated = await _run_db_update_with_reconnect(
                 conn, db_lock, _write_row_embedding, table_name, emb_str, now_str, *lease
             )
@@ -1151,6 +1230,9 @@ async def migrate_table(category, conn=None):
             circuit_breaker = _BatchCircuitBreaker(EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD)
             prev_circuit_breaker = getattr(conn_holder, "circuit_breaker", None)
             conn_holder.circuit_breaker = circuit_breaker
+            write_buffer = _BatchWriteBuffer(table_name, COMMIT_BATCH_SIZE)
+            prev_write_buffer = getattr(conn_holder, "write_buffer", None)
+            conn_holder.write_buffer = write_buffer
 
             async def throttled_process(row):
                 nonlocal completed_in_batch, successful_in_batch, last_written_completed
@@ -1166,6 +1248,9 @@ async def migrate_table(category, conn=None):
 
                 snapshot = None
                 snapshot_completed = 0
+                snapshot_successful = 0
+                should_snapshot = False
+                is_final_row = False
                 async with status_lock:
                     completed_in_batch += 1
                     if result is True:
@@ -1174,24 +1259,38 @@ async def migrate_table(category, conn=None):
                         not circuit_breaker.tripped
                         and (completed_in_batch % status_update_every == 0 or completed_in_batch == len(rows))
                     ):
+                        should_snapshot = True
+                        is_final_row = completed_in_batch == len(rows)
                         snapshot_completed = completed_in_batch
-                        now_iso = utc_now()
-                        snapshot = {
-                            "service": "embedding-worker",
-                            "status": "running",
-                            "current_table": table_name,
-                            "items_total": total_todo,
-                            "items_processed": (total_todo - len(rows)) + successful_in_batch,
-                            "items_remaining": max(0, len(rows) - successful_in_batch),
-                            "last_success_at": now_iso if successful_in_batch else None,
-                            "updated_at": now_iso,
-                            "details": {
-                                "batch_size": len(rows),
-                                "concurrency": max(1, provider_concurrency),
-                                "completed_in_batch": completed_in_batch,
-                                "successful_in_batch": successful_in_batch,
-                            },
-                        }
+                        snapshot_successful = successful_in_batch
+
+                if is_final_row and not conn_holder.aborted:
+                    try:
+                        await write_buffer.flush(conn_holder, db_lock)
+                    except Exception as exc:
+                        _evict_table_schema_cache(table_name)
+                        print(f"DB error flushing batch in {table_name}: {exc}")
+                    if write_buffer.used:
+                        snapshot_successful = write_buffer.committed_count
+
+                if should_snapshot:
+                    now_iso = utc_now()
+                    snapshot = {
+                        "service": "embedding-worker",
+                        "status": "running",
+                        "current_table": table_name,
+                        "items_total": total_todo,
+                        "items_processed": (total_todo - len(rows)) + snapshot_successful,
+                        "items_remaining": max(0, len(rows) - snapshot_successful),
+                        "last_success_at": now_iso if snapshot_successful else None,
+                        "updated_at": now_iso,
+                        "details": {
+                            "batch_size": len(rows),
+                            "concurrency": max(1, provider_concurrency),
+                            "completed_in_batch": snapshot_completed,
+                            "successful_in_batch": snapshot_successful,
+                        },
+                    }
 
                 if snapshot is not None:
                     async with status_write_lock:
@@ -1205,12 +1304,27 @@ async def migrate_table(category, conn=None):
                 results = await asyncio.gather(*tasks, return_exceptions=True)
             finally:
                 conn_holder.circuit_breaker = prev_circuit_breaker
+                conn_holder.write_buffer = prev_write_buffer
+
+            try:
+                await write_buffer.flush(conn_holder, db_lock)
+            except Exception as exc:
+                _evict_table_schema_cache(table_name)
+                print(f"DB error flushing remaining batch in {table_name}: {exc}")
 
             for result in results:
                 if isinstance(result, Exception):
                     print(f"Row processing error in {table_name}: {result}")
 
-            success_count = sum(1 for result in results if result is True)
+            success_count = (
+                write_buffer.committed_count
+                if write_buffer.used
+                else sum(1 for result in results if result is True)
+            )
+            if write_buffer.committed_count > 0:
+                await asyncio.to_thread(
+                    invalidate_search_cache_category, _category_from_table_name(table_name)
+                )
             if conn_holder.aborted:
                 print(
                     f"Batch aborted early due to database disconnection in {table_name}. "
