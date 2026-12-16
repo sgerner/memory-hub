@@ -86,6 +86,34 @@ export type SupersessionTarget = {
 	href: string;
 };
 
+export type RevisionHistoryItem = {
+	category: string;
+	id: string;
+	lifecycleStatus: string;
+	dateLabel: string | null;
+	summary: string;
+	href: string | null;
+	isCurrent: boolean;
+	isHead: boolean;
+};
+
+export type RevisionHistoryHead = {
+	category: string;
+	id: string;
+	lifecycleStatus: string;
+	href: string | null;
+	isCurrent: boolean;
+};
+
+export type RevisionHistory = {
+	items: RevisionHistoryItem[];
+	requestedIndex: number;
+	head: RevisionHistoryHead | null;
+	count: number;
+	truncated: boolean;
+	brokenLink: boolean;
+};
+
 export const THREAD_LIMIT = 10;
 
 const enc = (value: string): string => encodeURIComponent(value);
@@ -190,6 +218,11 @@ export function memoryTitle(memory: { category: string; id: string; metadata?: R
 	if (subject) return clip(subject, 200);
 	const label = memory.category === 'emails' ? 'Email' : 'Memory';
 	return `${label} ${memory.id.slice(0, 8)}`;
+}
+
+export function hasSupersessionLink(memory: { metadata?: Record<string, unknown> | null }): boolean {
+	const metadata = asRecord(memory.metadata);
+	return Boolean(scalarText(metadata.supersedes_id) || scalarText(metadata.superseded_by_id));
 }
 
 export function supersessionTarget(
@@ -393,6 +426,91 @@ export function normalizeAttachments(raw: unknown, emailId: string): Attachment[
 		});
 	}
 	return attachments.sort((a, b) => a.index - b.index);
+}
+
+function formatHistoryDate(value: unknown): string | null {
+	const date = parseMemoryDate(value);
+	if (!date) return scalarText(value);
+	return date.toLocaleDateString('en-US', {
+		month: 'short',
+		day: 'numeric',
+		year: 'numeric',
+		timeZone: 'UTC'
+	});
+}
+
+function safeMemoryHref(category: string, id: string): string | null {
+	return isValidMemoryCategory(category) && isValidMemoryId(id) ? memoryHref(category, id) : null;
+}
+
+export function normalizeHistory(
+	raw: unknown,
+	currentCategory: string,
+	currentId: string
+): RevisionHistory {
+	const record = asRecord(raw);
+	const rawItems = Array.isArray(record.items) ? record.items : [];
+
+	const parsedItems = rawItems
+		.map((item) => {
+			const entry = asRecord(item);
+			const category = asString(entry.category).trim();
+			const id = asString(entry.id).trim();
+			if (!category || !id) return null;
+			const lifecycleStatus = scalarText(entry.lifecycle_status)?.toLowerCase() ?? 'active';
+			const summary = clip(asString(entry.summary), 160);
+			return {
+				category,
+				id,
+				lifecycleStatus,
+				dateLabel: formatHistoryDate(entry.recorded_at),
+				summary,
+				href: safeMemoryHref(category, id),
+				isCurrent: category === currentCategory && id === currentId
+			};
+		})
+		.filter((item): item is Omit<RevisionHistoryItem, 'isHead'> => item !== null);
+
+	const rawHead = asRecord(record.head);
+	const headCategory = asString(rawHead.category).trim();
+	const headId = asString(rawHead.id).trim();
+	const fallbackHead = parsedItems.at(-1) ?? null;
+
+	const resolvedHeadCategory = headCategory || fallbackHead?.category || '';
+	const resolvedHeadId = headId || fallbackHead?.id || '';
+	const head: RevisionHistoryHead | null =
+		resolvedHeadCategory && resolvedHeadId
+			? {
+					category: resolvedHeadCategory,
+					id: resolvedHeadId,
+					lifecycleStatus:
+						scalarText(rawHead.lifecycle_status)?.toLowerCase() ??
+						fallbackHead?.lifecycleStatus ??
+						'active',
+					href: safeMemoryHref(resolvedHeadCategory, resolvedHeadId),
+					isCurrent: resolvedHeadCategory === currentCategory && resolvedHeadId === currentId
+				}
+			: null;
+
+	const items: RevisionHistoryItem[] = parsedItems.map((item) => ({
+		...item,
+		isHead: Boolean(head && item.category === head.category && item.id === head.id)
+	}));
+
+	const rawRequestedIndex = Number(record.requested_index);
+	const requestedIndex =
+		Number.isInteger(rawRequestedIndex) && rawRequestedIndex >= 0 && rawRequestedIndex < items.length
+			? rawRequestedIndex
+			: items.findIndex((item) => item.isCurrent);
+
+	return {
+		items,
+		requestedIndex,
+		head,
+		count: items.length,
+		truncated: record.truncated === true,
+		brokenLink: record.broken_link === true
+	};
 }
 
 export function normalizeMemory(raw: unknown, fallbackCategory: string, fallbackId: string): ReaderMemory {
