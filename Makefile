@@ -9,7 +9,7 @@ LOCAL_BACKEND ?= 1
 PROFILES :=
 
 ifeq ($(LOCAL_BACKEND),1)
-PROFILES += --profile local-backend --profile local-db --profile local-ollama
+PROFILES += --profile local-backend
 endif
 
 ifeq ($(LOCAL_DB),1)
@@ -72,13 +72,13 @@ up: init
 	$(COMPOSE) $(PROFILES) up -d --build
 
 down:
-	$(COMPOSE) down
+	$(COMPOSE) $(PROFILES) down
 
 logs:
-	$(COMPOSE) logs -f --tail=200
+	$(COMPOSE) $(PROFILES) logs -f --tail=200
 
 ps:
-	$(COMPOSE) ps
+	$(COMPOSE) $(PROFILES) ps
 
 rebuild:
 	$(COMPOSE) $(PROFILES) build --no-cache

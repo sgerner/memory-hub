@@ -280,7 +280,7 @@ class SearchCacheGenerationTokenTests(unittest.TestCase):
 
         with patch.object(api, "get_cached_embedding", return_value=[0.1, 0.2, 0.3]), \
              patch.object(api, "search_category_parallel", side_effect=fake_search_category_parallel), \
-             patch.object(api, "hydrate_candidates", side_effect=lambda items: items), \
+             patch.object(api, "hydrate_candidates", side_effect=lambda items, **kw: items), \
              patch.object(api, "rerank_candidates", side_effect=lambda q, items, limit, **kw: items[:limit]):
             return api.search_multi(query_obj, token="test-token")
 
@@ -1311,6 +1311,57 @@ class SearchCacheGenerationTokenTests(unittest.TestCase):
             self.assertNotIn("k-expired", api.search_cache)
             self.assertIn("k-live", api.search_cache)
             self.assertIn("k-new", api.search_cache)
+
+    def test_search_cache_key_isolates_document_max_chars(self):
+        q_full = api.MultiSearchQuery(query="cache isolation", categories=["agent"])
+        q_short = api.MultiSearchQuery(query="cache isolation", categories=["agent"], document_max_chars=260)
+        q_compact = api.MultiSearchQuery(query="cache isolation", categories=["agent"], document_max_chars=1024)
+        q_compact_same = api.MultiSearchQuery(query="cache isolation", categories=["agent"], document_max_chars=1024)
+
+        tokens = {"mode": "local", "tokens": {"agent": "tok-1"}}
+        k_full = api.search_cache_key(q_full, ["agent"], 10, generation_tokens=tokens)
+        k_short = api.search_cache_key(q_short, ["agent"], 10, generation_tokens=tokens)
+        k_compact = api.search_cache_key(q_compact, ["agent"], 10, generation_tokens=tokens)
+        k_compact_same = api.search_cache_key(q_compact_same, ["agent"], 10, generation_tokens=tokens)
+
+        self.assertEqual(len({k_full, k_short, k_compact}), 3)
+        self.assertEqual(k_compact, k_compact_same)
+
+        long_doc = "Z" * 2000
+        db_state = {"agent": [_make_candidate(1, "agent", long_doc)]}
+        db_calls: list[str] = []
+
+        def fake_hydrate(items, document_max_chars=None):
+            out = []
+            for item in items:
+                row = dict(item)
+                row["document"] = long_doc[:document_max_chars] if document_max_chars is not None else long_doc
+                row["metadata"] = {}
+                out.append(row)
+            return out
+
+        def run_with_hydrate(query_obj):
+            def fake_search_category_parallel(category, *args, **kwargs):
+                db_calls.append(category)
+                return [dict(item) for item in db_state.get(category, [])]
+
+            with patch.object(api, "get_cached_embedding", return_value=[0.1, 0.2, 0.3]), \
+                 patch.object(api, "search_category_parallel", side_effect=fake_search_category_parallel), \
+                 patch.object(api, "hydrate_candidates", side_effect=fake_hydrate), \
+                 patch.object(api, "rerank_candidates", side_effect=lambda q, items, limit, **kw: items[:limit]):
+                return api.search_multi(query_obj, token="test-token")
+
+        res_short = run_with_hydrate(q_short)
+        self.assertFalse(res_short["cache_hit"])
+        self.assertEqual(len(res_short["results"][0]["document"]), 260)
+
+        res_full = run_with_hydrate(q_full)
+        self.assertFalse(res_full["cache_hit"])
+        self.assertEqual(len(res_full["results"][0]["document"]), 2000)
+
+        res_short_cached = run_with_hydrate(q_short)
+        self.assertTrue(res_short_cached["cache_hit"])
+        self.assertEqual(len(res_short_cached["results"][0]["document"]), 260)
 
 
 if __name__ == "__main__":

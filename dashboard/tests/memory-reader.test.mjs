@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { Session } from 'node:inspector/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { render } from 'svelte/server';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dashboardDir = path.resolve(__dirname, '..');
@@ -69,6 +71,17 @@ const emailMemory = {
 	id: 'e1',
 	document: 'Latest email body.',
 	metadata: { subject: 'Friday deploy', sender: 'Alice <alice@example.com>', recorded_at: '2026-12-10T09:00:00Z' }
+};
+const documentMemory = {
+	category: 'documents',
+	id: 'doc-1',
+	document: '# Quarterly Report\n\n**Summary** [ok](https://example.com/report)\n- Item 1',
+	metadata: {
+		title: 'Quarterly Report',
+		file_path: 'reports/q4.txt',
+		recorded_at: '2026-12-10T12:00:00Z',
+		lifecycle_status: 'active'
+	}
 };
 const deepQuoteMemory = {
 	category: 'code',
@@ -173,6 +186,7 @@ function startFakeGateway(port) {
 		}
 		if (pathname === '/v1/memories/emails/e1/attachments') return send(503, { detail: 'attachments down' });
 		if (pathname === '/v1/memories/emails/e1') return send(200, emailMemory);
+		if (pathname === '/v1/memories/documents/doc-1') return send(200, documentMemory);
 		if (pathname === '/v1/memories/code/test-doc') return send(200, deepQuoteMemory);
 		if (pathname === '/v1/memories/agent/mem_auth_v1') return send(200, historyChainMemory);
 		if (pathname === '/v1/memories/agent/mem_auth_v1/history') {
@@ -379,6 +393,18 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(email.includes('Attachments are unavailable'), 'attachments degrade gracefully');
 		assert.ok(email.includes('href="/memories/emails/e0"'), 'thread message links to its reader');
 
+		// Documents reader: renders plain text inside whitespace-pre-wrap without Markdown formatting.
+		const docRes = await fetch(`${baseUrl}/memories/documents/doc-1`);
+		assert.equal(docRes.status, 200, stderr);
+		const docHtml = await docRes.text();
+		assert.match(
+			docHtml,
+			/<div[^>]*class="[^"]*whitespace-pre-wrap[^"]*"[^>]*># Quarterly Report\n\n\*\*Summary\*\* \[ok\]\(https:\/\/example\.com\/report\)\n- Item 1<\/div>/,
+			'documents memory should render raw text inside whitespace-pre-wrap container'
+		);
+		assert.ok(!docHtml.includes('<strong>Summary</strong>'), 'documents memory must not render Markdown bold');
+		assert.ok(!docHtml.includes('href="https://example.com/report"'), 'documents memory must not render Markdown links');
+
 		// Invalid category or malformed/dot-segment IDs return 400 without reaching the gateway.
 		const encodedDotRes = await fetch(`${baseUrl}/memories/agent/%252e%252e`);
 		assert.equal(encodedDotRes.status, 400, `expected 400 for double-encoded dot-segment ID; stderr=${stderr}`);
@@ -422,5 +448,108 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		await new Promise((resolve) => proc.once('exit', resolve));
 		await new Promise((resolve) => gateway.close(resolve));
 		await rm(dataDir, { recursive: true, force: true });
+	}
+});
+
+test('reader SSR skips parseMarkdown for emails and documents while parsing markdown categories', async () => {
+	const pageSource = await readFile(
+		path.join(dashboardDir, 'src/routes/memories/[category]/[id]/+page.svelte'),
+		'utf8'
+	);
+	assert.match(
+		pageSource,
+		/const\s+isPlainText\s*=\s*\$derived\(data\.isEmail\s*\|\|\s*data\.memory\.category\s*===\s*'documents'\)/,
+		'reader page must define shared isPlainText derived predicate'
+	);
+	assert.match(
+		pageSource,
+		/const\s+blocks\s*=\s*\$derived\(isPlainText\s*\?\s*\[\]\s*:\s*parseMarkdown\(data\.memory\.document\)\)/,
+		'blocks derived must guard parseMarkdown with isPlainText'
+	);
+	assert.match(
+		pageSource,
+		/\{#if\s+isPlainText\}/,
+		'reader template must reuse isPlainText predicate for plain-text branch'
+	);
+
+	const manifestUrl = pathToFileURL(path.join(dashboardDir, 'build', 'server', 'manifest.js')).href;
+	const { manifest } = await import(manifestUrl);
+	const route = manifest._.routes.find((r) => r.id === '/memories/[category]/[id]');
+	assert.ok(route, 'memory reader route should exist in built server manifest');
+	const node = await manifest._.nodes[route.page.leaf]();
+	const Page = await node.component();
+
+	const makeReaderData = (category, document) => ({
+		memory: {
+			category,
+			id: `${category}-ssr-check`,
+			document,
+			metadata: { lifecycle_status: 'active', recorded_at: '2026-12-10T09:00:00Z' }
+		},
+		title: `Test ${category}`,
+		dateLabel: 'Dec 10, 2026',
+		dateTime: '2026-12-10T09:00:00.000Z',
+		originalPath: `/memories/${category}/${category}-ssr-check/original`,
+		originals: false,
+		provenanceDetails: [],
+		isEmail: category === 'emails',
+		thread: null,
+		threadUnavailable: false,
+		attachments: [],
+		attachmentsUnavailable: false,
+		history: null,
+		historyUnavailable: false
+	});
+
+	const countParseMarkdownCalls = (coverageResult) => {
+		let calls = 0;
+		for (const script of coverageResult) {
+			if (!script.url.includes('/build/server/')) continue;
+			for (const fn of script.functions) {
+				if (fn.functionName === 'parseMarkdown') {
+					calls += fn.ranges[0]?.count ?? 0;
+				}
+			}
+		}
+		return calls;
+	};
+
+	const session = new Session();
+	session.connect();
+	try {
+		await session.post('Profiler.enable');
+		await session.post('Profiler.startPreciseCoverage', { callCount: true, detailed: true });
+
+		// Reset coverage counters before assertions.
+		await session.post('Profiler.takePreciseCoverage');
+
+		const markdownPayload = '# Heading\n\n**bold** [link](https://example.com/page)';
+
+		const emailOut = render(Page, { props: { data: makeReaderData('emails', markdownPayload), form: null } });
+		assert.ok(emailOut.body.includes('whitespace-pre-wrap'), 'email renders in plain-text container');
+		assert.ok(!emailOut.body.includes('<strong>bold</strong>'), 'email must not render markdown HTML');
+		const emailCoverage = await session.post('Profiler.takePreciseCoverage');
+		assert.equal(countParseMarkdownCalls(emailCoverage.result), 0, 'parseMarkdown must not run for emails');
+
+		const docOut = render(Page, { props: { data: makeReaderData('documents', markdownPayload), form: null } });
+		assert.ok(docOut.body.includes('whitespace-pre-wrap'), 'document renders in plain-text container');
+		assert.ok(!docOut.body.includes('<strong>bold</strong>'), 'document must not render markdown HTML');
+		const docCoverage = await session.post('Profiler.takePreciseCoverage');
+		assert.equal(countParseMarkdownCalls(docCoverage.result), 0, 'parseMarkdown must not run for documents');
+
+		const emptyDocOut = render(Page, { props: { data: makeReaderData('documents', '   '), form: null } });
+		assert.ok(emptyDocOut.body.includes('whitespace-pre-wrap'), 'whitespace-only document still renders plain-text container');
+		assert.ok(!emptyDocOut.body.includes('This memory has no readable content.'), 'plain-text document should not fall into empty markdown branch');
+		const emptyDocCoverage = await session.post('Profiler.takePreciseCoverage');
+		assert.equal(countParseMarkdownCalls(emptyDocCoverage.result), 0, 'parseMarkdown must not run for empty documents');
+
+		const agentOut = render(Page, { props: { data: makeReaderData('agent', markdownPayload), form: null } });
+		assert.ok(agentOut.body.includes('<strong>bold</strong>'), 'agent memory renders markdown bold');
+		const agentCoverage = await session.post('Profiler.takePreciseCoverage');
+		assert.ok(countParseMarkdownCalls(agentCoverage.result) >= 1, 'parseMarkdown must run for agent memories');
+	} finally {
+		await session.post('Profiler.stopPreciseCoverage').catch(() => {});
+		await session.post('Profiler.disable').catch(() => {});
+		session.disconnect();
 	}
 });

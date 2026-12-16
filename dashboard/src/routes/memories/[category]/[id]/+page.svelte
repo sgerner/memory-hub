@@ -16,7 +16,8 @@
 
 	let { data, form } = $props();
 
-	const blocks = $derived(parseMarkdown(data.memory.document));
+	const isPlainText = $derived(data.isEmail || data.memory.category === 'documents');
+	const blocks = $derived(isPlainText ? [] : parseMarkdown(data.memory.document));
 	const provenance = $derived(formatProvenance(data.memory));
 	const lifecycle = $derived(String(data.memory.metadata.lifecycle_status ?? 'active'));
 	const badgeClassForStatus = (status: string) =>
@@ -397,7 +398,7 @@
 				{/if}
 
 				<article aria-label={`Source document: ${data.title}`} transition:fade={{ duration: reduceMotion ? 0 : 260, delay: reduceMotion ? 0 : 60 }}>
-					{#if data.isEmail || data.memory.category === 'documents'}
+					{#if isPlainText}
 						<div class="whitespace-pre-wrap text-base leading-7 text-surface-100 wrap-anywhere">{data.memory.document}</div>
 					{:else if blocks.length}
 						<Markdown {blocks} />

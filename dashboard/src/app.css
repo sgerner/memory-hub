@@ -3,3 +3,17 @@
 @import '@skeletonlabs/skeleton/themes/wintry';
 @source '../node_modules/@skeletonlabs/skeleton-svelte/dist';
 @custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+	html {
+		scroll-padding-bottom: 5.5rem;
+		scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
+	}
+
+	@media (min-width: 64rem) {
+		html {
+			scroll-padding-bottom: 0;
+		}
+	}
+}
+
