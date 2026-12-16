@@ -28,3 +28,74 @@ def test_pilot_rerun(tmp_path):
     assert "changes.review" in data["dashboard"]["allow"]
     assert "mail.list" not in data["dashboard"]["allow"]
     assert data["hermes-watch"]["allow"] == ["mail.list", "radar.digest"]
+
+
+def test_pilot_creates_missing_clients_dir(tmp_path):
+    setup = runpy.run_path(str(Path(__file__).parents[1] / "pilot-setup.py"))
+    policy = tmp_path / "private/agents.json"
+    policy.parent.mkdir(mode=0o700)
+    (tmp_path / "state").mkdir(mode=0o700)
+    env = tmp_path / ".env"
+    env.write_text("A=1\n")
+    policy.write_text(
+        json.dumps(
+            {
+                "operator": {"allow": ["mail.list"], "categories": ["agent"]},
+            }
+        )
+    )
+    assert not (tmp_path / "clients").exists()
+    setup["configure"](tmp_path, env)
+    clients_dir = tmp_path / "clients"
+    client_file = clients_dir / "dashboard"
+    assert clients_dir.is_dir()
+    assert clients_dir.stat().st_mode & 0o777 == 0o700
+    assert client_file.is_file()
+    assert client_file.stat().st_mode & 0o777 == 0o600
+    token = client_file.read_text().strip()
+    assert f"HUB_DASHBOARD_TOKEN={token}" in env.read_text().splitlines()
+
+
+def test_pilot_rerun_without_clients_dashboard_uses_env_token(tmp_path):
+    import pytest
+
+    setup = runpy.run_path(str(Path(__file__).parents[1] / "pilot-setup.py"))
+    policy = tmp_path / "private/agents.json"
+    policy.parent.mkdir(mode=0o700)
+    env = tmp_path / ".env"
+    env.write_text("A=1\n")
+    policy.write_text(
+        json.dumps(
+            {
+                "operator": {"allow": ["mail.list"], "categories": ["agent"]},
+                "hermes": {"allow": [], "categories": ["agent"]},
+            }
+        )
+    )
+    setup["configure"](tmp_path, env)
+    env_before = env.read_bytes()
+    client_file = tmp_path / "clients/dashboard"
+    token = client_file.read_text().strip()
+
+    # Delete staging file and rerun: should honor matching HUB_DASHBOARD_TOKEN in .env.
+    client_file.unlink()
+    setup["configure"](tmp_path, env)
+    assert not client_file.exists()
+    assert env.read_bytes() == env_before
+
+    # Mismatched token in .env must raise ValueError without leaking the token.
+    wrong_token = "x" * 64
+    env.write_text(f"A=1\nHUB_DASHBOARD_TOKEN={wrong_token}\n")
+    with pytest.raises(ValueError) as exc_info:
+        setup["configure"](tmp_path, env)
+    assert wrong_token not in str(exc_info.value)
+    assert token not in str(exc_info.value)
+    assert "revoke dashboard" in str(exc_info.value)
+
+    # Missing token in .env must also raise ValueError with recovery guidance.
+    env.write_text("A=1\n")
+    with pytest.raises(ValueError) as exc_info:
+        setup["configure"](tmp_path, env)
+    assert "HUB_DASHBOARD_TOKEN" in str(exc_info.value)
+    assert "revoke dashboard" in str(exc_info.value)
+

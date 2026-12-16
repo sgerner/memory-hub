@@ -5,7 +5,14 @@ Endpoints (all require ``Authorization: Bearer $AGENTMEMORY_TOKEN``):
   GET /emails/{memory_id}/original
   GET /emails/{memory_id}/attachments/{index}
   GET /emails/{memory_id}/attachments
-      -> {"attachments": [{"index": int, "name": str, "size": int}]}
+      -> {"attachments": [{"index": int, "name": str, "size": int | null,
+                           "size_exact": bool, ...}]}
+         When exact decoded size is known (fallback decode or 7bit/8bit/binary
+         BODYSTRUCTURE), ``size`` is an int and ``size_exact`` is true.
+         When exact decoded size cannot be determined from BODYSTRUCTURE alone
+         (e.g. base64/quoted-printable), ``size`` is null, ``size_exact`` is
+         false, and ``estimated_size`` / ``encoded_size`` provide wire-derived
+         bounds.
 
 The active email record is resolved from the backend, then the original
 message is fetched read-only from IMAP only after strict checks of
@@ -13,12 +20,17 @@ account, folder, UIDVALIDITY, UID and Message-ID. Responses are bounded
 in size. Run with: ``python source_server.py`` (port 3120 by default).
 """
 import argparse
+import base64
+import binascii
 import email
 import hmac
 import json
 import logging
 import os
+import quopri
 import re
+from contextlib import contextmanager
+from email import utils as email_utils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlparse
@@ -46,6 +58,12 @@ MAX_ORIGINAL_BYTES = _env_int("MAX_ORIGINAL_BYTES", 25 * 1024 * 1024)
 MAX_ATTACHMENT_BYTES = _env_int("MAX_ATTACHMENT_BYTES", MAX_ORIGINAL_BYTES)
 BACKEND_TIMEOUT_SECONDS = 10.0
 _MAX_BACKEND_RESPONSE_BYTES = 10 * 1024 * 1024
+MESSAGE_ID_HEADER_FETCH_ITEM = "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"
+ATTACHMENT_META_FETCH_ITEMS = [MESSAGE_ID_HEADER_FETCH_ITEM, "BODYSTRUCTURE"]
+
+
+class _BodyStructureFallback(Exception):
+    """Internal signal to fall back to fetch_original when BODYSTRUCTURE cannot be used."""
 
 class SourceError(Exception):
     status = 500
@@ -170,8 +188,9 @@ def _load_account(identity):
     raise IdentityMismatch("email account is not configured")
 
 
-def fetch_original(metadata):
-    """Fetch and identity-check the original RFC822 bytes; return (bytes, msg)."""
+@contextmanager
+def _imap_session(metadata):
+    """Open a read-only IMAP mailbox session with before-and-after UIDVALIDITY checks."""
     identity = worker._email_identity_from_metadata(metadata)
     if identity is None:
         raise IdentityMismatch("email identity is incomplete")
@@ -189,46 +208,334 @@ def fetch_original(metadata):
             selected = client.select_folder(identity["folder"], readonly=True)
             if not worker._same_uidvalidity(_selected_uidvalidity(selected), identity["uidvalidity"]):
                 raise IdentityMismatch("UIDVALIDITY mismatch")
-            uid = identity["uid"]
-            sizes = client.fetch([uid], ["RFC822.SIZE"])
-            size = sizes.get(uid, {}).get(b"RFC822.SIZE")
-            if size is None:
-                raise SourceNotFound("message size unavailable")
-            if int(size) > MAX_ORIGINAL_BYTES:
-                raise SourceTooLarge("original message exceeds size limit")
-            fetched = client.fetch([uid], worker.BODY_FETCH_ITEMS)
-            data = None
-            if isinstance(fetched, dict):
-                data = fetched.get(identity["uid"])
-                if data is None:
-                    data = fetched.get(str(identity["uid"]))
-            if not isinstance(data, dict):
-                raise SourceNotFound("message not found in mailbox")
-            raw = data.get(b"RFC822")
-            if raw is None:
-                raw = data.get("RFC822")
-            if raw is None:
-                raise SourceNotFound("message not found in mailbox")
-            if isinstance(raw, str):
-                raw = raw.encode("utf-8", errors="ignore")
-            if len(raw) > MAX_ORIGINAL_BYTES:
-                raise SourceTooLarge("original message exceeds size limit")
+            yield client, identity
             selected = client.select_folder(identity["folder"], readonly=True)
             if not worker._same_uidvalidity(_selected_uidvalidity(selected), identity["uidvalidity"]):
                 raise IdentityMismatch("UIDVALIDITY mismatch")
-    except SourceError:
+    except (SourceError, _BodyStructureFallback):
         raise
     except Exception:
         raise UpstreamError("IMAP fetch failed")
+
+
+def _fetch_uid_data(fetched, uid):
+    data = None
+    if isinstance(fetched, dict):
+        data = fetched.get(uid)
+        if data is None:
+            data = fetched.get(str(uid))
+    if not isinstance(data, dict):
+        raise SourceNotFound("message not found in mailbox")
+    return data
+
+
+def _lookup_fetch_item(data, *candidates):
+    for key in candidates:
+        if key in data:
+            return data[key]
+    normalized = {
+        (k.decode("latin-1") if isinstance(k, bytes) else str(k)).strip().upper()
+        for k in candidates
+    }
+    for key, value in data.items():
+        key_text = (key.decode("latin-1") if isinstance(key, bytes) else str(key)).strip().upper()
+        if key_text in normalized:
+            return value
+    return None
+
+
+def _verify_message_id_header(raw_header, expected_message_id):
+    if isinstance(raw_header, str):
+        raw_header = raw_header.encode("utf-8", errors="ignore")
+    header_msg = email.message_from_bytes(raw_header)
+    if worker.normalize_message_id(header_msg.get("Message-ID")) != expected_message_id:
+        raise IdentityMismatch("Message-ID mismatch")
+
+
+def fetch_original(metadata):
+    """Fetch and identity-check the original RFC822 bytes; return (bytes, msg)."""
+    with _imap_session(metadata) as (client, identity):
+        uid = identity["uid"]
+        sizes = client.fetch([uid], ["RFC822.SIZE"])
+        size = sizes.get(uid, {}).get(b"RFC822.SIZE")
+        if size is None:
+            size = sizes.get(uid, {}).get("RFC822.SIZE")
+        if size is None:
+            raise SourceNotFound("message size unavailable")
+        if int(size) > MAX_ORIGINAL_BYTES:
+            raise SourceTooLarge("original message exceeds size limit")
+        fetched = client.fetch([uid], worker.BODY_FETCH_ITEMS)
+        data = _fetch_uid_data(fetched, uid)
+        raw = _lookup_fetch_item(data, b"RFC822", "RFC822")
+        if raw is None:
+            raise SourceNotFound("message not found in mailbox")
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8", errors="ignore")
+        if len(raw) > MAX_ORIGINAL_BYTES:
+            raise SourceTooLarge("original message exceeds size limit")
     msg = email.message_from_bytes(raw)
     if worker.normalize_message_id(msg.get("Message-ID")) != identity["message_id"]:
         raise IdentityMismatch("Message-ID mismatch")
     return raw, msg
 
 
-def _attachment_parts(msg):
-    """Return [(part, decoded_name, decoded_bytes)] for attachment parts."""
-    result = []
+def _bs_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("latin-1")
+    if isinstance(value, str):
+        return value
+    raise _BodyStructureFallback("unexpected non-scalar BODYSTRUCTURE value")
+
+
+def _parse_nonneg_int(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, bytes):
+        value = value.decode("latin-1", errors="ignore")
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _parse_bs_params(raw_params):
+    if raw_params is None:
+        return {}
+    if not isinstance(raw_params, (list, tuple)) or len(raw_params) % 2 != 0:
+        raise _BodyStructureFallback("malformed BODYSTRUCTURE parameter list")
+    if not raw_params:
+        return {}
+    pairs = []
+    for i in range(0, len(raw_params), 2):
+        key = _bs_text(raw_params[i])
+        val = _bs_text(raw_params[i + 1])
+        pairs.append((key, val))
+    decoded = email_utils.decode_params([("", "")] + pairs)[1:]
+    result = {}
+    for key, val in decoded:
+        if isinstance(val, tuple):
+            text = email_utils.unquote(email_utils.collapse_rfc2231_value(val))
+        else:
+            text = email_utils.unquote(str(val))
+        result[key.lower()] = text
+    return result
+
+
+_EXACT_SIZE_ENCODINGS = frozenset({"", "7bit", "8bit", "binary"})
+
+
+def _estimate_decoded_size(encoded_octets, encoding):
+    if (encoding or "").strip().lower() == "base64":
+        return (encoded_octets * 3) // 4
+    return encoded_octets
+
+
+def _max_encoded_bytes_for(limit, encoding):
+    cte = (encoding or "").strip().lower()
+    if cte == "base64":
+        raw_b64 = ((limit + 2) // 3) * 4
+        # Allow CRLF line wrapping as short as 16 base64 chars plus framing whitespace.
+        return raw_b64 + ((raw_b64 + 15) // 16) * 2 + 16
+    if cte == "quoted-printable":
+        raw_qp = limit * 3
+        # Allow soft line breaks (=\r\n) as short as 32 chars plus framing whitespace.
+        return raw_qp + ((raw_qp + 31) // 32) * 3 + 16
+    if cte in ("x-uuencode", "uuencode", "uue", "x-uue"):
+        raw_uu = ((limit + 2) // 3) * 4
+        lines = (limit + 44) // 45
+        return raw_uu + lines * 3 + 512
+    return limit
+
+
+def _walk_bodystructure(node, section="", attachments=None):
+    if attachments is None:
+        attachments = []
+    if not isinstance(node, (list, tuple)) or len(node) < 2:
+        raise _BodyStructureFallback("malformed BODYSTRUCTURE node")
+
+    if isinstance(node[0], list):
+        for idx, child in enumerate(node[0], start=1):
+            child_section = f"{section}.{idx}" if section else str(idx)
+            _walk_bodystructure(child, child_section, attachments)
+        return attachments
+
+    if len(node) < 7:
+        raise _BodyStructureFallback("incomplete single-part BODYSTRUCTURE")
+
+    media_type = _bs_text(node[0]).strip().lower()
+    media_subtype = _bs_text(node[1]).strip().lower()
+    if not media_type or not media_subtype:
+        raise _BodyStructureFallback("missing media type in BODYSTRUCTURE")
+    if media_type == "message" and media_subtype == "rfc822":
+        raise _BodyStructureFallback("nested message/rfc822 requires full-message fallback")
+
+    body_params = _parse_bs_params(node[2])
+    encoding = _bs_text(node[5]).strip().lower()
+    encoded_octets = _parse_nonneg_int(node[6])
+    if encoded_octets is None:
+        raise _BodyStructureFallback("invalid body size in BODYSTRUCTURE")
+
+    disp_idx = 9 if media_type == "text" else 8
+    disp_type = ""
+    disp_params = {}
+    if len(node) > disp_idx and node[disp_idx] is not None:
+        disp = node[disp_idx]
+        if not isinstance(disp, (list, tuple)) or len(disp) < 2:
+            raise _BodyStructureFallback("malformed disposition in BODYSTRUCTURE")
+        disp_type = _bs_text(disp[0]).strip().lower()
+        disp_params = _parse_bs_params(disp[1])
+
+    filename = disp_params.get("filename") or body_params.get("name") or ""
+    if "attachment" not in disp_type and not filename:
+        return attachments
+
+    name = worker.decode_header_value(filename) if filename else ""
+    name = worker.sanitize_str(name).strip()
+    if not name:
+        name = f"attachment-{len(attachments)}"
+
+    size_exact = encoding in _EXACT_SIZE_ENCODINGS
+    exact_size = encoded_octets if size_exact else None
+    estimated_size = None if size_exact else _estimate_decoded_size(encoded_octets, encoding)
+    attachments.append({
+        "index": len(attachments),
+        "section": section or "1",
+        "name": name,
+        "size": exact_size,
+        "size_exact": size_exact,
+        "estimated_size": estimated_size,
+        "encoded_size": encoded_octets,
+        "encoding": encoding,
+        "content_type": f"{media_type}/{media_subtype}",
+    })
+    return attachments
+
+
+def _decode_section_payload(raw, encoding):
+    if raw is None:
+        return b""
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", errors="ignore")
+    cte = (encoding or "").strip().lower()
+    if cte == "quoted-printable":
+        return quopri.decodestring(raw)
+    if cte == "base64":
+        compact = b"".join(raw.split())
+        if not compact:
+            return b""
+        pad = (-len(compact)) % 4
+        if pad:
+            compact += b"=" * pad
+        try:
+            return base64.b64decode(compact)
+        except (ValueError, binascii.Error):
+            return raw
+    if cte in ("x-uuencode", "uuencode", "uue", "x-uue"):
+        msg = email.message.Message()
+        msg["Content-Transfer-Encoding"] = cte
+        msg.set_payload(raw.decode("latin-1"))
+        decoded = msg.get_payload(decode=True)
+        return decoded if isinstance(decoded, bytes) else raw
+    return raw
+
+
+def _fetch_verified_bodystructure(client, identity):
+    uid = identity["uid"]
+    fetched = client.fetch([uid], ATTACHMENT_META_FETCH_ITEMS)
+    data = _fetch_uid_data(fetched, uid)
+    raw_header = _lookup_fetch_item(
+        data,
+        b"BODY[HEADER.FIELDS (MESSAGE-ID)]",
+        "BODY[HEADER.FIELDS (MESSAGE-ID)]",
+        b"BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]",
+        "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]",
+    )
+    if raw_header is None:
+        raise _BodyStructureFallback("Message-ID header not returned")
+    _verify_message_id_header(raw_header, identity["message_id"])
+    bodystructure = _lookup_fetch_item(data, b"BODYSTRUCTURE", "BODYSTRUCTURE")
+    if bodystructure is None:
+        raise _BodyStructureFallback("BODYSTRUCTURE not returned")
+    return _walk_bodystructure(bodystructure)
+
+
+def _attachment_list_entry(item):
+    entry = {
+        "index": item["index"],
+        "name": item["name"],
+        "size": item["size"],
+        "size_exact": item["size_exact"],
+    }
+    if not item["size_exact"]:
+        entry["estimated_size"] = item["estimated_size"]
+        entry["encoded_size"] = item["encoded_size"]
+    return entry
+
+
+def fetch_attachments_list(metadata):
+    """Return {"attachments": [...]} using BODYSTRUCTURE when available."""
+    try:
+        with _imap_session(metadata) as (client, identity):
+            entries = _fetch_verified_bodystructure(client, identity)
+    except _BodyStructureFallback:
+        _raw, msg = fetch_original(metadata)
+        return attachments_payload(msg)
+    return {"attachments": [_attachment_list_entry(item) for item in entries]}
+
+
+def fetch_attachment(metadata, index):
+    """Fetch and decode a single attachment by index; return (content_type, name, payload)."""
+    try:
+        with _imap_session(metadata) as (client, identity):
+            entries = _fetch_verified_bodystructure(client, identity)
+            if index >= len(entries):
+                raise SourceNotFound("attachment not found")
+            entry = entries[index]
+            max_wire = _max_encoded_bytes_for(MAX_ATTACHMENT_BYTES, entry["encoding"])
+            if entry["encoded_size"] > max_wire:
+                raise SourceTooLarge("attachment exceeds size limit")
+            section = entry["section"]
+            fetch_item = f"BODY.PEEK[{section}]"
+            fetched = client.fetch([identity["uid"]], [fetch_item])
+            data = _fetch_uid_data(fetched, identity["uid"])
+            raw_section = _lookup_fetch_item(
+                data,
+                f"BODY[{section}]".encode("ascii"),
+                f"BODY[{section}]",
+                fetch_item.encode("ascii"),
+                fetch_item,
+            )
+            if raw_section is None:
+                raise SourceNotFound("attachment not found")
+            if isinstance(raw_section, str):
+                raw_section = raw_section.encode("utf-8", errors="ignore")
+            if len(raw_section) > max_wire:
+                raise SourceTooLarge("attachment exceeds size limit")
+            payload = _decode_section_payload(raw_section, entry["encoding"])
+            if len(payload) > MAX_ATTACHMENT_BYTES:
+                raise SourceTooLarge("attachment exceeds size limit")
+            return entry["content_type"] or "application/octet-stream", entry["name"], payload
+    except _BodyStructureFallback:
+        _raw, msg = fetch_original(metadata)
+        selected = _attachment_parts(msg, target_index=index)
+        if not selected:
+            raise SourceNotFound("attachment not found")
+        part, name, payload = selected[0]
+        if len(payload) > MAX_ATTACHMENT_BYTES:
+            raise SourceTooLarge("attachment exceeds size limit")
+        try:
+            content_type = part.get_content_type() or "application/octet-stream"
+        except Exception:
+            content_type = "application/octet-stream"
+        return content_type, name, payload
+
+
+def _iter_attachment_parts(msg):
+    """Yield (index, part, decoded_name) for attachment parts without decoding payloads."""
+    index = 0
     for part in msg.walk():
         try:
             if part.is_multipart():
@@ -242,24 +549,46 @@ def _attachment_parts(msg):
         name = worker.decode_header_value(filename) if filename else ""
         name = worker.sanitize_str(name).strip()
         if not name:
-            name = f"attachment-{len(result)}"
-        try:
-            payload = part.get_payload(decode=True)
-        except Exception:
-            payload = None
-        if payload is None:
-            payload = b""
-        elif isinstance(payload, str):
-            payload = payload.encode("utf-8", errors="ignore")
-        result.append((part, name, payload))
-    return result
+            name = f"attachment-{index}"
+        yield index, part, name
+        index += 1
+
+
+def _decode_message_part(part):
+    try:
+        payload = part.get_payload(decode=True)
+    except Exception:
+        payload = None
+    if payload is None:
+        return b""
+    if isinstance(payload, str):
+        return payload.encode("utf-8", errors="ignore")
+    return payload
+
+
+def _attachment_parts(msg, target_index=None):
+    """Return [(part, decoded_name, decoded_bytes)] for all attachments or a single target_index."""
+    if target_index is not None:
+        for index, part, name in _iter_attachment_parts(msg):
+            if index == target_index:
+                return [(part, name, _decode_message_part(part))]
+        return []
+    return [
+        (part, name, _decode_message_part(part))
+        for _index, part, name in _iter_attachment_parts(msg)
+    ]
 
 
 def attachments_payload(msg):
     return {
         "attachments": [
-            {"index": index, "name": name, "size": len(payload)}
-            for index, (_part, name, payload) in enumerate(_attachment_parts(msg))
+            {
+                "index": index,
+                "name": name,
+                "size": len(_decode_message_part(part)),
+                "size_exact": True,
+            }
+            for index, part, name in _iter_attachment_parts(msg)
         ]
     }
 
@@ -330,22 +659,11 @@ class SourceHandler(BaseHTTPRequestHandler):
                 self._send_bytes(200, raw, "message/rfc822")
             elif len(segments) == 3 and segments[0] == "emails" and segments[2] == "attachments":
                 _memory_id, metadata = self._resolve_active(segments[1])
-                _raw, msg = fetch_original(metadata)
-                self._send_json(200, attachments_payload(msg))
+                self._send_json(200, fetch_attachments_list(metadata))
             elif len(segments) == 4 and segments[0] == "emails" and segments[2] == "attachments":
                 index = _parse_attachment_index(segments[3])
                 _memory_id, metadata = self._resolve_active(segments[1])
-                _raw, msg = fetch_original(metadata)
-                parts = _attachment_parts(msg)
-                if index >= len(parts):
-                    raise SourceNotFound("attachment not found")
-                part, name, payload = parts[index]
-                if len(payload) > MAX_ATTACHMENT_BYTES:
-                    raise SourceTooLarge("attachment exceeds size limit")
-                try:
-                    content_type = part.get_content_type() or "application/octet-stream"
-                except Exception:
-                    content_type = "application/octet-stream"
+                content_type, name, payload = fetch_attachment(metadata, index)
                 fallback = name.encode("ascii", "ignore").decode("ascii")
                 fallback = re.sub(r'[\r\n";]', "_", fallback) or "attachment"
                 disposition = (

@@ -72,7 +72,7 @@ python3 scripts/hub-grant.py list
 python3 scripts/hub-grant.py revoke test-reader
 ```
 
-Each issue creates a private token file in clients/ACTOR. Deliver it to one trusted client, then remove the staging file if no longer needed. Profiles are reader (search, read and links for selected categories, threads for emails), collaborator (shared work and text files), monitor (operations including global queue), and assistant (all three). No profile grants mailbox mutations. Issue a separate identity per runtime. Expiry is optional. To rotate without downtime, issue a second name, verify the new connection, and revoke the first.
+Each issue creates a private token file in clients/ACTOR. Deliver it to one trusted client, then remove the staging file if no longer needed. `scripts/pilot-setup.py` auto-creates `$HUB_HOME/clients` (`0700`) when issuing `clients/dashboard` (`0600`) and honors `HUB_DASHBOARD_TOKEN` in `.env` on reruns if `clients/dashboard` has been removed. Likewise, `scripts/hub-pump.py` and `scripts/pilot-jobs.sh events` prefer `HUB_AGENT_TOKEN` and optional `HUB_AGENT_URL` from the environment before falling back to `$HUB_HOME/clients/operator` and `http://127.0.0.1:3122`. Profiles are reader (search, read and links for selected categories, threads for emails), collaborator (shared work and text files), monitor (operations including global queue), and assistant (all three). No profile grants mailbox mutations. Issue a separate identity per runtime. Expiry is optional. To rotate without downtime, issue a second name, verify the new connection, and revoke the first.
 
 ## Runtime recipes
 

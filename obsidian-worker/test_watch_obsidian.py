@@ -809,6 +809,73 @@ class ObsidianWorkerTests(unittest.TestCase):
                 [{"path": str(protected_dir), "reason": "walk_error"}],
             )
 
+    def test_child_dir_lstat_oserror_protects_tracked_descendants(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_dir = Path(tmpdir) / "obsidian"
+            unavailable_dir = vault_dir / "unavailable"
+            healthy_dir = vault_dir / "healthy"
+            (unavailable_dir / "nested").mkdir(parents=True)
+            healthy_dir.mkdir(parents=True)
+
+            kept_note = healthy_dir / "kept.md"
+            kept_note.write_text("# Still here", encoding="utf-8")
+            kept_mtime = os.lstat(kept_note).st_mtime
+            removed_note = healthy_dir / "removed.md"
+            tracked_direct = unavailable_dir / "note1.md"
+            tracked_nested = unavailable_dir / "nested" / "note2.md"
+
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(
+                json.dumps(
+                    {
+                        str(kept_note): {"mtime": kept_mtime, "id": "obs-kept"},
+                        str(removed_note): {"mtime": 100, "id": "obs-removed"},
+                        str(tracked_direct): {"mtime": 100, "id": "obs-direct"},
+                        str(tracked_nested): {"mtime": 100, "id": "obs-nested"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            status_path = Path(tmpdir) / "status" / "obsidian-worker.json"
+
+            orig_lstat = os.lstat
+
+            def lstat_with_dir_error(path, *args, **kwargs):
+                if os.path.normpath(str(path)) == os.path.normpath(str(unavailable_dir)):
+                    raise PermissionError(13, "Permission denied", str(unavailable_dir))
+                return orig_lstat(path, *args, **kwargs)
+
+            deleted = []
+
+            def fake_delete(path, memory_id):
+                deleted.append((path, memory_id))
+                return True
+
+            with (
+                patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.os, "lstat", side_effect=lstat_with_dir_error),
+                patch.object(worker, "delete_from_memory", side_effect=fake_delete),
+            ):
+                worker.scan_directory({"content_limit": 100000, "vault_path": ""})
+
+            self.assertEqual(deleted, [(str(removed_note), "obs-removed")])
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIn(str(kept_note), saved)
+            self.assertIn(str(tracked_direct), saved)
+            self.assertIn(str(tracked_nested), saved)
+            self.assertNotIn(str(removed_note), saved)
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["status"], "idle")
+            self.assertEqual(status["items_deleted"], 1)
+            self.assertEqual(status["details"]["protected_files"], 2)
+            self.assertEqual(
+                status["details"]["skipped_roots"],
+                [{"path": str(unavailable_dir), "reason": "walk_error"}],
+            )
+
     def test_walk_onerror_without_filename_protects_entire_vault_root(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             vault_dir = Path(tmpdir) / "obsidian"

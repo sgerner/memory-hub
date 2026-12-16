@@ -132,10 +132,152 @@ test("memorex recall without --explain omits explain in request and output", asy
   }
 });
 
-test("memorex --help documents --explain on recall", async () => {
+test("memorex --help documents --explain and --filter-json on recall", async () => {
   const { stdout } = await execFileAsync(process.execPath, [cliPath, "--help"]);
   assert.match(stdout, /memorex recall .*--explain/);
+  assert.match(stdout, /memorex recall .*--filter-json <json>/);
+  assert.match(stdout, /--filter\s+.*string values only/i);
   assert.match(stdout, /memorex supersede .*--meta key=value/);
+});
+
+test("memorex recall --filter-json forwards native JSON numbers, booleans, null, and typed in arrays", async () => {
+  const gateway = await startMockGateway();
+  try {
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "recall",
+      "release notes",
+      "--filter-json",
+      '[{"key":"version","op":">=","value":10},{"key":"archived_at","op":"=","value":null},{"key":"verified","op":"!=","value":false},{"key":"Tier","op":" IN ","value":[1,2,"gold"]}]',
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+
+    assert.equal(gateway.requests.length, 1);
+    assert.equal(gateway.requests[0].url, "/v1/recall");
+    assert.deepEqual(gateway.requests[0].body.filters, [
+      { key: "version", op: ">=", value: 10 },
+      { key: "archived_at", op: "=", value: null },
+      { key: "verified", op: "!=", value: false },
+      { key: "tier", op: "in", value: [1, 2, "gold"] },
+    ]);
+  } finally {
+    await gateway.close();
+  }
+});
+
+test("memorex recall --filter-json wraps a single JSON object into a one-element filters array", async () => {
+  const gateway = await startMockGateway();
+  try {
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "recall",
+      "release notes",
+      "--filter-json",
+      '{"key":"version","op":">=","value":10}',
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+
+    assert.equal(gateway.requests.length, 1);
+    assert.deepEqual(gateway.requests[0].body.filters, [
+      { key: "version", op: ">=", value: 10 },
+    ]);
+  } finally {
+    await gateway.close();
+  }
+});
+
+test("memorex recall merges repeatable --filter and --filter-json in command order while keeping --filter string serialization", async () => {
+  const gateway = await startMockGateway();
+  try {
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "recall",
+      "release notes",
+      "--filter",
+      "project:=:1.0",
+      "--filter-json",
+      '[{"key":"version","op":">=","value":10},{"key":"archived_at","op":"=","value":null}]',
+      "--filter",
+      "tag:=:null",
+      "--filter-json",
+      '{"key":"score","op":">","value":0.5}',
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+
+    assert.equal(gateway.requests.length, 1);
+    assert.deepEqual(gateway.requests[0].body.filters, [
+      { key: "project", op: "=", value: "1.0" },
+      { key: "version", op: ">=", value: 10 },
+      { key: "archived_at", op: "=", value: null },
+      { key: "tag", op: "=", value: "null" },
+      { key: "score", op: ">", value: 0.5 },
+    ]);
+  } finally {
+    await gateway.close();
+  }
+});
+
+test("memorex recall --filter-json rejects malformed JSON and invalid filter payloads locally before calling gateway", async () => {
+  const gateway = await startMockGateway();
+  try {
+    const invalidCases = [
+      ["{not-json", /invalid --filter-json JSON/],
+      ["null", /must be a JSON object or an array/],
+      ['"version"', /must be a JSON object or an array/],
+      ["123", /must be a JSON object or an array/],
+      ["[null]", /must be objects/],
+      ['{"key":"embedding","op":"=","value":"x"}', /invalid or disallowed filter key/],
+      ['{"key":"id","op":"=","value":1}', /invalid or disallowed filter key/],
+      ['{"key":"bad key","op":"=","value":1}', /invalid or disallowed filter key/],
+      ['{"key":"version","op":"eq","value":10}', /unsupported filter operator/],
+      ['{"key":"version","op":">="}', /must include a value/],
+      ['{"key":"version","op":">=","value":null}', /requires a non-null scalar value/],
+      ['{"key":"version","op":">","value":null}', /requires a non-null scalar value/],
+      ['{"key":"version","op":"<","value":null}', /requires a non-null scalar value/],
+      ['{"key":"version","op":"<=","value":null}', /requires a non-null scalar value/],
+      ['{"key":"tag","op":"contains","value":null}', /requires a non-null scalar value/],
+      ['{"key":"tag","op":"=","value":{"nested":1}}', /requires a scalar or null value/],
+      ['{"key":"tag","op":"in","value":[]}', /requires a non-empty array/],
+      ['{"key":"tag","op":"in","value":"a,b"}', /requires a non-empty array/],
+      ['{"key":"tag","op":"in","value":[1,null]}', /non-null, non-empty scalars/],
+      ['{"key":"tag","op":"in","value":[" "]}', /non-null, non-empty scalars/],
+    ];
+
+    for (const [payload, expectedError] of invalidCases) {
+      await assert.rejects(
+        execFileAsync(process.execPath, [
+          cliPath,
+          "recall",
+          "release notes",
+          "--filter-json",
+          payload,
+          "--url",
+          gateway.url,
+          "--token",
+          "test-token",
+        ]),
+        (error) => {
+          assert.notEqual(error.code, 0);
+          assert.match(error.stderr, expectedError);
+          return true;
+        },
+        `expected failure for payload: ${payload}`,
+      );
+    }
+
+    assert.equal(gateway.requests.length, 0);
+  } finally {
+    await gateway.close();
+  }
 });
 
 test("memorex supersede omits MEMORY_HUB_PROJECT by default and forwards explicit --meta", async () => {
