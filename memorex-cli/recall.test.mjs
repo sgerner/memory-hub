@@ -191,7 +191,7 @@ test("explicit recall project overrides the environment and rejects blank scope"
   assert.equal(calls.length, 1);
 });
 
-test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment is truthy", async t => {
+test("CLI and MCP adapters skip stale enrichment and metadata fields while needs_enrichment is truthy", async t => {
   const rows = [
     {
       category: "agent",
@@ -199,6 +199,8 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
       document: "Updated fact for true string",
       metadata: {
         needs_enrichment: "true",
+        title: "Stale Meta Title 1",
+        summary: "Stale meta summary 1",
         enrichment_title: "Stale Title 1",
         enrichment_summary: "Stale summary 1",
       },
@@ -209,6 +211,8 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
       document: "Updated fact for 1 and yes",
       metadata: {
         needs_enrichment: "1",
+        title: "Stale Meta Title 2",
+        summary: "Stale meta summary 2",
         enrichment_title: "Stale Title 2",
         enrichment_summary: "Stale summary 2",
       },
@@ -219,6 +223,8 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
       document: "Updated fact for YES",
       metadata: {
         needs_enrichment: "YES",
+        title: "Stale Meta Title 3",
+        summary: "Stale meta summary 3",
         enrichment_title: "Stale Title 3",
         enrichment_summary: "Stale summary 3",
       },
@@ -229,6 +235,8 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
       document: "Updated fact for boolean true",
       metadata: {
         needs_enrichment: true,
+        title: "Stale Meta Title 4",
+        summary: "Stale meta summary 4",
         enrichment_title: "Stale Title 4",
         enrichment_summary: "Stale summary 4",
       },
@@ -239,8 +247,20 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
       document: "Re-enriched document text",
       metadata: {
         needs_enrichment: "False",
+        title: "Old Meta Title",
+        summary: "Old meta summary",
         enrichment_title: "Fresh Title",
         enrichment_summary: "Fresh enrichment summary",
+      },
+    },
+    {
+      category: "agent",
+      id: 6,
+      document: "Completed without enrichment fields",
+      metadata: {
+        needs_enrichment: false,
+        title: "Explicit Meta Title",
+        summary: "Explicit meta summary",
       },
     },
   ];
@@ -265,9 +285,10 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
     "Updated fact for YES",
     "Updated fact for boolean true",
     "Fresh Title: Fresh enrichment summary",
+    "Explicit Meta Title: Explicit meta summary",
   ];
 
-  const { stdout } = await run(process.execPath, [cli, "recall", "patched", "--limit", "5"], { env });
+  const { stdout } = await run(process.execPath, [cli, "recall", "patched", "--limit", "6"], { env });
   assert.deepEqual(JSON.parse(stdout).results.map(hit => hit.summary), expected);
 
   for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
@@ -278,7 +299,7 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
     const client = new Client({ name: "test", version: "1" });
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
     try {
-      const result = await client.callTool({ name: "memory_recall", arguments: { query: "patched", limit: 5 } });
+      const result = await client.callTool({ name: "memory_recall", arguments: { query: "patched", limit: 6 } });
       assert.ok(!result.isError, result.content[0].text);
       assert.deepEqual(JSON.parse(result.content[0].text).results.map(hit => hit.summary), expected);
     } finally {

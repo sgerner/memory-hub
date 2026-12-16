@@ -5,6 +5,7 @@ import logging
 import traceback
 import re
 import math
+import unicodedata
 import threading
 import hashlib
 import hmac
@@ -1236,6 +1237,26 @@ def _numeric_guarded_predicate(col_expr: str, op: str) -> str:
         f"THEN {trimmed_col}::numeric {op} %s::numeric ELSE FALSE END)"
     )
 
+def parse_boolean_filter_value(value: Any) -> Optional[str]:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        trimmed = value.strip().lower()
+        if trimmed in ("true", "false"):
+            return trimmed
+    return None
+
+def _expand_mixed_boolean_in_values(in_vals: list[str], bool_in_vals: list[Optional[str]]) -> list[str]:
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for raw_item, bool_item in zip(in_vals, bool_in_vals):
+        candidates = (bool_item, bool_item.capitalize()) if bool_item is not None else (raw_item,)
+        for candidate in candidates:
+            if candidate not in seen:
+                seen.add(candidate)
+                expanded.append(candidate)
+    return expanded
+
 def _escape_like_pattern(value: Any) -> str:
     return str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -1272,8 +1293,13 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                     where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "="))
                     where_vals.append(numeric_val)
                 else:
-                    where_clauses.append(f"{alias}.{safe_key} = %s")
-                    where_vals.append(str(value))
+                    bool_val = parse_boolean_filter_value(value)
+                    if bool_val is not None:
+                        where_clauses.append(f"LOWER({alias}.{safe_key}) = %s")
+                        where_vals.append(bool_val)
+                    else:
+                        where_clauses.append(f"{alias}.{safe_key} = %s")
+                        where_vals.append(str(value))
 
     if filters:
         for f in filters:
@@ -1291,8 +1317,16 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                     where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "in"))
                     where_vals.append(numeric_in_vals)
                 else:
-                    where_clauses.append(f"{alias}.{safe_key} = ANY(%s)")
-                    where_vals.append(in_vals)
+                    bool_in_vals = [parse_boolean_filter_value(item) for item in in_vals]
+                    if all(item is not None for item in bool_in_vals):
+                        where_clauses.append(f"LOWER({alias}.{safe_key}) = ANY(%s)")
+                        where_vals.append(list(dict.fromkeys(bool_in_vals)))
+                    elif any(item is not None for item in bool_in_vals):
+                        where_clauses.append(f"{alias}.{safe_key} = ANY(%s)")
+                        where_vals.append(_expand_mixed_boolean_in_values(in_vals, bool_in_vals))
+                    else:
+                        where_clauses.append(f"{alias}.{safe_key} = ANY(%s)")
+                        where_vals.append(in_vals)
             elif op == "!=":
                 if f.value is not None and not isinstance(f.value, (str, int, float, bool)):
                     raise ValueError("Filter operator '!=' requires a scalar or null value")
@@ -1305,8 +1339,13 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                     where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "!="))
                     where_vals.append(numeric_val)
                 else:
-                    where_clauses.append(f"{alias}.{safe_key} IS DISTINCT FROM %s")
-                    where_vals.append(None if f.value is None else str(f.value))
+                    bool_val = parse_boolean_filter_value(f.value)
+                    if bool_val is not None:
+                        where_clauses.append(f"LOWER({alias}.{safe_key}) IS DISTINCT FROM %s")
+                        where_vals.append(bool_val)
+                    else:
+                        where_clauses.append(f"{alias}.{safe_key} IS DISTINCT FROM %s")
+                        where_vals.append(None if f.value is None else str(f.value))
             elif op == "contains":
                 if f.value is None or not isinstance(f.value, (str, int, float, bool)):
                     raise ValueError("Filter operator 'contains' requires a non-null scalar value")
@@ -1329,8 +1368,13 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                         where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "="))
                         where_vals.append(numeric_val)
                     else:
-                        where_clauses.append(f"{alias}.{safe_key} = %s")
-                        where_vals.append(str(f.value))
+                        bool_val = parse_boolean_filter_value(f.value)
+                        if bool_val is not None:
+                            where_clauses.append(f"LOWER({alias}.{safe_key}) = %s")
+                            where_vals.append(bool_val)
+                        else:
+                            where_clauses.append(f"{alias}.{safe_key} = %s")
+                            where_vals.append(str(f.value))
             else:
                 if f.value is None or not isinstance(f.value, (str, int, float, bool)):
                     raise ValueError(f"Filter operator '{op}' requires a non-null scalar value")
@@ -1361,11 +1405,25 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
         where_clauses.append(lifecycle_clause)
     return ("WHERE " + " AND ".join(where_clauses), where_vals) if where_clauses else ("", [])
 
+def _iter_lexical_tokens(text: str) -> Iterable[str]:
+    start: Optional[int] = None
+    for idx, ch in enumerate(text):
+        if ch.isalnum():
+            if start is None:
+                start = idx
+        elif start is not None:
+            yield text[start:idx]
+            start = None
+    if start is not None:
+        yield text[start:]
+
 def build_lexical_tsquery(query_text: str) -> str:
     terms: list[str] = []
     seen: set[str] = set()
-    for raw_term in re.findall(r"[A-Za-z0-9]+", query_text.lower()):
-        if len(raw_term) < 3 or raw_term in LEXICAL_STOP_WORDS or raw_term in seen:
+    normalized = unicodedata.normalize("NFC", query_text).lower()
+    for raw_term in _iter_lexical_tokens(normalized):
+        min_len = 3 if raw_term.isascii() else 2
+        if len(raw_term) < min_len or raw_term in LEXICAL_STOP_WORDS or raw_term in seen:
             continue
         seen.add(raw_term)
         terms.append(raw_term)
@@ -1553,6 +1611,10 @@ def search_category(
         cur.execute("ROLLBACK TO SAVEPOINT lexical_search")
         cur.execute("RELEASE SAVEPOINT lexical_search")
         logger.warning("Lexical search timed out for category=%s", category)
+    except psycopg2.errors.SyntaxError:
+        cur.execute("ROLLBACK TO SAVEPOINT lexical_search")
+        cur.execute("RELEASE SAVEPOINT lexical_search")
+        logger.warning("Lexical search tsquery syntax error for category=%s", category)
     if diagnostics is not None:
         diagnostics["lexical_timed_out"] = lexical_timed_out
     return combine_candidates(category, rows, limit, recency_decay, explain=explain)
@@ -3015,48 +3077,46 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
             ]
             matched = [(field, value) for field, value in fallback_fields if value]
 
-            delete_attempts: list[tuple[str, list[Any]]] = []
+            exact_attempts: list[tuple[str, list[Any]]] = []
             if message_key and "message_id" in existing_cols:
-                delete_attempts.append((
+                exact_attempts.append((
                     "account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s",
                     [account, message_key],
                 ))
-                if len(matched) >= 2:
-                    delete_attempts.append(
-                        (
-                            " AND ".join(["account = %s", *[f"{field} = %s" for field, _ in matched]]),
-                            [account, *[value for _, value in matched]],
-                        )
-                    )
-            elif message_key and len(matched) >= 2:
-                delete_attempts.append(
-                    (
-                        " AND ".join(["account = %s", *[f"{field} = %s" for field, _ in matched]]),
-                        [account, *[value for _, value in matched]],
-                    )
-                )
 
             if data.folder and data.uid:
                 if data.uidvalidity and "uidvalidity" in existing_cols:
-                    delete_attempts.append(("account = %s AND folder = %s AND uid = %s AND uidvalidity = %s", [account, sanitize(data.folder), sanitize(data.uid), sanitize(data.uidvalidity)]))
+                    exact_attempts.append((
+                        "account = %s AND folder = %s AND uid = %s AND uidvalidity = %s",
+                        [account, sanitize(data.folder), sanitize(data.uid), sanitize(data.uidvalidity)],
+                    ))
                 elif not data.uidvalidity:
                     # Legacy clients do not know the mailbox epoch.
-                    delete_attempts.append(("account = %s AND folder = %s AND uid = %s", [account, sanitize(data.folder), sanitize(data.uid)]))
+                    exact_attempts.append((
+                        "account = %s AND folder = %s AND uid = %s",
+                        [account, sanitize(data.folder), sanitize(data.uid)],
+                    ))
 
-            if not message_key and len(matched) >= 2:
-                delete_attempts.append(
-                    (
-                        " AND ".join(["account = %s", *[f"{field} = %s" for field, _ in matched]]),
-                        [account, *[value for _, value in matched]],
-                    )
+            fallback_attempt: Optional[tuple[str, list[Any]]] = None
+            if len(matched) >= 2:
+                fallback_clauses = ["account = %s", *[f"{field} = %s" for field, _ in matched]]
+                if "message_id" in existing_cols:
+                    fallback_clauses.append("btrim(coalesce(message_id, ''), ' <>') = ''")
+                fallback_attempt = (
+                    " AND ".join(fallback_clauses),
+                    [account, *[value for _, value in matched]],
                 )
 
-            if not delete_attempts:
+            if not exact_attempts and fallback_attempt is None:
                 raise HTTPException(status_code=422, detail="Need message_id or folder+uid or at least two fallback fields")
 
             with conn.cursor() as cur:
                 deleted_ids: list[int] = []
-                for where_sql, values in delete_attempts:
+                for where_sql, values in exact_attempts:
+                    cur.execute(f"DELETE FROM {table_name} WHERE {where_sql} RETURNING id", values)
+                    deleted_ids.extend(row["id"] for row in cur.fetchall())
+                if not deleted_ids and fallback_attempt is not None:
+                    where_sql, values = fallback_attempt
                     cur.execute(f"DELETE FROM {table_name} WHERE {where_sql} RETURNING id", values)
                     deleted_ids.extend(row["id"] for row in cur.fetchall())
             conn.commit()

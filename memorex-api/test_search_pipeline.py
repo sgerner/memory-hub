@@ -507,14 +507,18 @@ class SearchPipelineTests(unittest.TestCase):
             self.assertEqual(where_vals, [expected])
 
         # Mixed numeric + non-numeric 'in' falls back to text ANY(%s)
-        for mixed in ([1, "high"], ["007", "7"], [True, 1]):
+        for mixed, expected in (
+            ([1, "high"], ["1", "high"]),
+            (["007", "7"], ["007", "7"]),
+            ([True, 1], ["true", "True", "1"]),
+        ):
             where_sql, where_vals = main.build_metadata_where(
                 None,
                 [main.FilterCriteria(key="delta", op="in", value=mixed)],
                 existing,
             )
             self.assertEqual(where_sql, "WHERE t.delta = ANY(%s)")
-            self.assertEqual(where_vals, [main.normalize_in_values(mixed)])
+            self.assertEqual(where_vals, [expected])
 
     def test_build_metadata_where_preserves_text_for_non_numeric_edge_cases(self):
         existing = {"id", "document", "embedding", "flag", "code", "date", "score"}
@@ -525,10 +529,10 @@ class SearchPipelineTests(unittest.TestCase):
         )
 
         # Booleans must never be treated as numeric (isinstance(True, int) is True)
-        for flag in (True, False):
+        for flag, expected in ((True, "true"), (False, "false")):
             self.assertEqual(
                 main.build_metadata_where({"flag": flag}, None, existing),
-                ("WHERE t.flag = %s", [str(flag)]),
+                ("WHERE LOWER(t.flag) = %s", [expected]),
             )
             self.assertEqual(
                 main.build_metadata_where(
@@ -536,7 +540,7 @@ class SearchPipelineTests(unittest.TestCase):
                     [main.FilterCriteria(key="flag", op="!=", value=flag)],
                     existing,
                 ),
-                ("WHERE t.flag IS DISTINCT FROM %s", [str(flag)]),
+                ("WHERE LOWER(t.flag) IS DISTINCT FROM %s", [expected]),
             )
 
         # Non-finite floats stay text predicates
@@ -632,13 +636,13 @@ class SearchPipelineTests(unittest.TestCase):
                 self.assertEqual(vals, [expected])
 
         # Mixed lists, booleans, and non-finite floats on custom keys fall back to text ANY(%s)
-        for fallback_vals in (
-            [10, "20"],
-            [True, 1],
-            [False, 0],
-            [1, float("nan")],
-            [1, float("inf")],
-            [1, float("-inf")],
+        for fallback_vals, expected_vals in (
+            ([10, "20"], ["10", "20"]),
+            ([True, 1], ["true", "True", "1"]),
+            ([False, 0], ["false", "False", "0"]),
+            ([1, float("nan")], ["1", "nan"]),
+            ([1, float("inf")], ["1", "inf"]),
+            ([1, float("-inf")], ["1", "-inf"]),
         ):
             with self.subTest(fallback_vals=fallback_vals):
                 sql, vals = main.build_metadata_where(
@@ -647,7 +651,7 @@ class SearchPipelineTests(unittest.TestCase):
                     existing,
                 )
                 self.assertEqual(sql, "WHERE t.rating = ANY(%s)")
-                self.assertEqual(vals, [main.normalize_in_values(fallback_vals)])
+                self.assertEqual(vals, [expected_vals])
 
     def test_build_metadata_where_contains_escapes_like_wildcards(self):
         existing = {"id", "document", "embedding", "tag", "score"}
@@ -728,6 +732,210 @@ class SearchPipelineTests(unittest.TestCase):
             self.assertEqual(query_contains("a\\b"), {"path/a\\b/file"})
             self.assertEqual(query_contains("\\%"), {"literal \\% and \\_ here"})
             self.assertEqual(query_contains("\\_"), {"literal \\% and \\_ here"})
+        finally:
+            conn.close()
+
+    def test_build_metadata_where_boolean_case_insensitive_sql(self):
+        existing = {"id", "document", "embedding", "needs_enrichment", "enrichment_reply_needed", "tag"}
+
+        # Helper identifies native bools and trimmed case-insensitive boolean strings only
+        for raw, expected in (
+            (True, "true"),
+            (False, "false"),
+            ("true", "true"),
+            ("True", "true"),
+            ("TRUE", "true"),
+            ("  true  ", "true"),
+            ("false", "false"),
+            ("False", "false"),
+            ("FALSE", "false"),
+            (" False ", "false"),
+        ):
+            self.assertEqual(main.parse_boolean_filter_value(raw), expected)
+
+        for non_bool in (None, 1, 0, 1.0, "1", "0", "yes", "no", "", " ", "trueish"):
+            self.assertIsNone(main.parse_boolean_filter_value(non_bool))
+
+        # metadata equality and '=' emit LOWER(t.<key>) = %s (index-compatible with needs_enrichment)
+        for raw, expected in ((True, "true"), ("true", "true"), ("True", "true"), (" TRUE ", "true"),
+                              (False, "false"), ("false", "false"), ("False", "false"), (" false ", "false")):
+            with self.subTest(op="metadata", value=raw):
+                sql, vals = main.build_metadata_where({"needs_enrichment": raw}, None, existing)
+                self.assertEqual(sql, "WHERE LOWER(t.needs_enrichment) = %s")
+                self.assertEqual(vals, [expected])
+
+            with self.subTest(op="=", value=raw):
+                sql, vals = main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="enrichment_reply_needed", op="=", value=raw)],
+                    existing,
+                )
+                self.assertEqual(sql, "WHERE LOWER(t.enrichment_reply_needed) = %s")
+                self.assertEqual(vals, [expected])
+
+            with self.subTest(op="!=", value=raw):
+                sql, vals = main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="enrichment_reply_needed", op="!=", value=raw)],
+                    existing,
+                )
+                self.assertEqual(sql, "WHERE LOWER(t.enrichment_reply_needed) IS DISTINCT FROM %s")
+                self.assertEqual(vals, [expected])
+
+        # All-boolean 'in' emits LOWER(t.<key>) = ANY(%s) with deduplicated lowercase values
+        for raw_in, expected_in in (
+            ([True], ["true"]),
+            ([False], ["false"]),
+            ([True, False], ["true", "false"]),
+            (["True", "false"], ["true", "false"]),
+            (["TRUE", "true", " True "], ["true"]),
+            ("true, False", ["true", "false"]),
+        ):
+            with self.subTest(op="in-all-bool", value=raw_in):
+                sql, vals = main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="enrichment_reply_needed", op="in", value=raw_in)],
+                    existing,
+                )
+                self.assertEqual(sql, "WHERE LOWER(t.enrichment_reply_needed) = ANY(%s)")
+                self.assertEqual(vals, [expected_in])
+
+        # Mixed boolean + non-boolean 'in' expands booleans to lowercase + title-case and preserves exact text matching
+        for raw_in, expected_in in (
+            ([True, "pending"], ["true", "True", "pending"]),
+            (["false", "Unknown"], ["false", "False", "Unknown"]),
+            (["True", "true", "Pending", False], ["true", "True", "Pending", "false", "False"]),
+            ("true, Pending", ["true", "True", "Pending"]),
+        ):
+            with self.subTest(op="in-mixed", value=raw_in):
+                sql, vals = main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="tag", op="in", value=raw_in)],
+                    existing,
+                )
+                self.assertEqual(sql, "WHERE t.tag = ANY(%s)")
+                self.assertEqual(vals, [expected_in])
+
+        # Non-boolean text filters stay exact case-sensitive SQL
+        self.assertEqual(
+            main.build_metadata_where({"tag": "Active"}, None, existing),
+            ("WHERE t.tag = %s", ["Active"]),
+        )
+        self.assertEqual(
+            main.build_metadata_where(None, [main.FilterCriteria(key="tag", op="=", value="Active")], existing),
+            ("WHERE t.tag = %s", ["Active"]),
+        )
+        self.assertEqual(
+            main.build_metadata_where(None, [main.FilterCriteria(key="tag", op="!=", value="Active")], existing),
+            ("WHERE t.tag IS DISTINCT FROM %s", ["Active"]),
+        )
+        self.assertEqual(
+            main.build_metadata_where(None, [main.FilterCriteria(key="tag", op="in", value=["Active", "Pending"])], existing),
+            ("WHERE t.tag = ANY(%s)", [["Active", "Pending"]]),
+        )
+
+    def test_boolean_filter_sql_execution_on_mixed_case_rows(self):
+        import sqlite3
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, flag TEXT)")
+            rows = [
+                (1, "True"),
+                (2, "true"),
+                (3, "False"),
+                (4, "false"),
+                (5, "Pending"),
+                (6, None),
+            ]
+            conn.executemany("INSERT INTO items (id, flag) VALUES (?, ?)", rows)
+
+            def execute_where(metadata=None, filters=None):
+                where_sql, where_vals = main.build_metadata_where(
+                    metadata,
+                    filters,
+                    {"flag"},
+                    alias="items",
+                )
+                sqlite_sql = where_sql.replace("IS DISTINCT FROM %s", "IS NOT ?")
+                sqlite_sql = sqlite_sql.replace("ILIKE %s", "LIKE ?")
+                params = []
+                for val in where_vals:
+                    if isinstance(val, list):
+                        placeholders = ", ".join("?" for _ in val)
+                        sqlite_sql = sqlite_sql.replace("= ANY(%s)", f"IN ({placeholders})", 1)
+                        params.extend(val)
+                    else:
+                        sqlite_sql = sqlite_sql.replace("%s", "?", 1)
+                        params.append(val)
+                cur = conn.execute(f"SELECT id FROM items {sqlite_sql} ORDER BY id", params)
+                return [r[0] for r in cur.fetchall()]
+
+            # metadata equality: matches both "True" and "true" (or "False" and "false")
+            for val in (True, "true", "True", " TRUE "):
+                self.assertEqual(execute_where(metadata={"flag": val}), [1, 2])
+            for val in (False, "false", "False", " false "):
+                self.assertEqual(execute_where(metadata={"flag": val}), [3, 4])
+
+            # '=' filter
+            for val in (True, "true", "True"):
+                self.assertEqual(
+                    execute_where(filters=[main.FilterCriteria(key="flag", op="=", value=val)]),
+                    [1, 2],
+                )
+            for val in (False, "false", "False"):
+                self.assertEqual(
+                    execute_where(filters=[main.FilterCriteria(key="flag", op="=", value=val)]),
+                    [3, 4],
+                )
+
+            # '!=' filter excludes both casings and preserves NULL and other values
+            for val in (True, "true", "True"):
+                self.assertEqual(
+                    execute_where(filters=[main.FilterCriteria(key="flag", op="!=", value=val)]),
+                    [3, 4, 5, 6],
+                )
+            for val in (False, "false", "False"):
+                self.assertEqual(
+                    execute_where(filters=[main.FilterCriteria(key="flag", op="!=", value=val)]),
+                    [1, 2, 5, 6],
+                )
+
+            # All-boolean 'in' filter
+            self.assertEqual(
+                execute_where(filters=[main.FilterCriteria(key="flag", op="in", value=[True])]),
+                [1, 2],
+            )
+            self.assertEqual(
+                execute_where(filters=[main.FilterCriteria(key="flag", op="in", value=["false"])]),
+                [3, 4],
+            )
+            self.assertEqual(
+                execute_where(filters=[main.FilterCriteria(key="flag", op="in", value="true, False")]),
+                [1, 2, 3, 4],
+            )
+
+            # Mixed boolean + non-boolean 'in' filter matches both casings of boolean and exact case of non-boolean
+            self.assertEqual(
+                execute_where(filters=[main.FilterCriteria(key="flag", op="in", value=[True, "Pending"])]),
+                [1, 2, 5],
+            )
+            self.assertEqual(
+                execute_where(filters=[main.FilterCriteria(key="flag", op="in", value=[True, "pending"])]),
+                [1, 2],
+            )
+
+            # 'contains' remains case-insensitive across both casings
+            for val in (True, "true", "True"):
+                self.assertEqual(
+                    execute_where(filters=[main.FilterCriteria(key="flag", op="contains", value=val)]),
+                    [1, 2],
+                )
+            for val in (False, "false", "False"):
+                self.assertEqual(
+                    execute_where(filters=[main.FilterCriteria(key="flag", op="contains", value=val)]),
+                    [3, 4],
+                )
         finally:
             conn.close()
 

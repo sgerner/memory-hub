@@ -339,8 +339,8 @@ function compactHit(row) {
 
   const metadata = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
   const pending = isEnrichmentPending(metadata);
-  const title = String((pending ? null : metadata.enrichment_title) || metadata.title || "").trim();
-  const body = String(row.summary ?? (pending ? null : metadata.enrichment_summary) ?? metadata.summary ?? row.document ?? row.content ?? "");
+  const title = pending ? "" : String(metadata.enrichment_title || metadata.title || "").trim();
+  const body = String(row.summary ?? (pending ? null : metadata.enrichment_summary) ?? (pending ? null : metadata.summary) ?? row.document ?? row.content ?? "");
   const text = title && title !== body ? `${title}: ${body}` : body;
   const flattened = text.replace(/\s+/gu, " ").trim();
   const chars = [...flattened];
