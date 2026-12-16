@@ -495,11 +495,13 @@ def test_recall_fallback_aggregates_explanations(monkeypatch):
                 "metadata": None,
                 "filters": None,
                 "recency_decay": None,
+                "min_score": None,
             },
             "dropped": {
                 "category_excluded": 0,
                 "inactive": 0,
                 "project_mismatch": 0,
+                "below_min_score": 0,
                 "duplicate_summary": 0,
                 "limit_trimmed": 0,
             },
@@ -732,11 +734,13 @@ def test_recall_explain_scope_and_drop_counts_single_multi_and_fallback(monkeypa
                 "metadata": {"source": "agent"},
                 "filters": [{"key": "importance", "op": ">=", "value": 0.5}],
                 "recency_decay": 14.0,
+                "min_score": None,
             },
             "dropped": {
                 "category_excluded": 1,
                 "inactive": 2,
                 "project_mismatch": 2,
+                "below_min_score": 0,
                 "duplicate_summary": 2,
                 "limit_trimmed": 2,
             },
@@ -774,11 +778,13 @@ def test_recall_explain_scope_and_drop_counts_single_multi_and_fallback(monkeypa
                 "metadata": None,
                 "filters": None,
                 "recency_decay": None,
+                "min_score": None,
             },
             "dropped": {
                 "category_excluded": 0,
                 "inactive": 1,
                 "project_mismatch": 1,
+                "below_min_score": 0,
                 "duplicate_summary": 1,
                 "limit_trimmed": 1,
             },
@@ -811,11 +817,13 @@ def test_recall_explain_scope_and_drop_counts_single_multi_and_fallback(monkeypa
                 "metadata": None,
                 "filters": None,
                 "recency_decay": None,
+                "min_score": None,
             },
             "dropped": {
                 "category_excluded": 0,
                 "inactive": 1,
                 "project_mismatch": 1,
+                "below_min_score": 0,
                 "duplicate_summary": 1,
                 "limit_trimmed": 2,
             },
@@ -839,11 +847,13 @@ def test_recall_explain_scope_and_drop_counts_single_multi_and_fallback(monkeypa
                 "metadata": None,
                 "filters": None,
                 "recency_decay": None,
+                "min_score": None,
             },
             "dropped": {
                 "category_excluded": 0,
                 "inactive": 0,
                 "project_mismatch": 0,
+                "below_min_score": 0,
                 "duplicate_summary": 0,
                 "limit_trimmed": 3,
             },
@@ -3701,5 +3711,180 @@ def test_memory_history_handles_max_hops_cycles_broken_links_and_validation(monk
         # Validation on max_hops bounds
         assert client.get("/v1/memories/agent/1/history?max_hops=0", headers=headers).status_code == 422
         assert client.get("/v1/memories/agent/1/history?max_hops=51", headers=headers).status_code == 422
+
+
+def test_recall_min_score_validation_filtering_explain_and_cache_invariance(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class ScoredBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path in ("/search", "/search-multi"):
+                return {
+                    "results": [
+                        {
+                            "id": "rerank-high",
+                            "category": "agent",
+                            "document": "high rerank",
+                            "metadata": {"summary": "high rerank"},
+                            "score": 0.2,
+                            "rerank_score": 0.85,
+                        },
+                        {
+                            "id": "rerank-zero",
+                            "category": "agent",
+                            "document": "zero rerank overrides high hybrid",
+                            "metadata": {"summary": "zero rerank"},
+                            "score": 0.95,
+                            "rerank_score": 0.0,
+                        },
+                        {
+                            "id": "hybrid-exact",
+                            "category": "agent",
+                            "document": "exact boundary",
+                            "metadata": {"summary": "exact boundary"},
+                            "score": 0.6,
+                        },
+                        {
+                            "id": "hybrid-low",
+                            "category": "agent",
+                            "document": "low hybrid",
+                            "metadata": {"summary": "low hybrid"},
+                            "score": 0.59,
+                        },
+                        {
+                            "id": "unscored",
+                            "category": "agent",
+                            "document": "no score",
+                            "metadata": {"summary": "no score"},
+                        },
+                    ],
+                    "explanation": {"reranker_applied": True, "latency_ms": 4.2},
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = ScoredBackend()
+
+    with TestClient(module.app) as client:
+        # 1. Invalid min_score values rejected with HTTP 422
+        for bad in (-0.01, 1.01, "0.5", "high", True, False):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "q", "categories": ["agent"], "min_score": bad},
+            )
+            assert resp.status_code == 422, f"expected 422 for min_score={bad!r}"
+
+        # 2. Omitted min_score and min_score=0.0 return identical results and omit min_score from backend payload
+        default_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "q", "categories": ["agent", "code"], "limit": 5},
+        ).json()
+        zero_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "q", "categories": ["agent", "code"], "limit": 5, "min_score": 0.0},
+        ).json()
+        assert default_resp == zero_resp
+        assert [row["id"] for row in default_resp["results"]] == [
+            "rerank-high",
+            "rerank-zero",
+            "hybrid-exact",
+            "hybrid-low",
+            "unscored",
+        ]
+        # Backend payloads must be identical and never contain min_score (cache key reuse)
+        assert module.service.backend.calls[-2] == module.service.backend.calls[-1]
+        assert "min_score" not in module.service.backend.calls[-1][1]
+
+        # 3. Cutoff at 0.6 keeps rerank_score=0.85 and score=0.6, drops rerank_score=0.0, score=0.59, unscored
+        cutoff_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "q",
+                "categories": ["agent", "code"],
+                "limit": 5,
+                "min_score": 0.6,
+                "explain": True,
+            },
+        ).json()
+        assert [row["id"] for row in cutoff_resp["results"]] == ["rerank-high", "hybrid-exact"]
+        assert cutoff_resp["explanation"]["scope"]["min_score"] == 0.6
+        assert cutoff_resp["explanation"]["dropped"]["below_min_score"] == 3
+        assert "min_score" not in module.service.backend.calls[-1][1]
+
+        # 4. Cutoff above all candidates returns empty results (abstention)
+        abstain_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "unrelated",
+                "categories": ["agent"],
+                "limit": 5,
+                "min_score": 0.9,
+                "explain": True,
+            },
+        ).json()
+        assert abstain_resp["results"] == []
+        assert abstain_resp["explanation"]["scope"]["min_score"] == 0.9
+        assert abstain_resp["explanation"]["dropped"]["below_min_score"] == 5
+
+
+def test_recall_min_score_filters_before_compact_dedupe_and_limit(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class DedupeBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path == "/search":
+                return {
+                    "results": [
+                        {
+                            "id": "low-dup",
+                            "document": "same summary",
+                            "metadata": {"summary": "same summary"},
+                            "score": 0.3,
+                        },
+                        {
+                            "id": "high-dup",
+                            "document": "same summary",
+                            "metadata": {"summary": "same summary"},
+                            "score": 0.85,
+                        },
+                        {
+                            "id": "high-second",
+                            "document": "second summary",
+                            "metadata": {"summary": "second summary"},
+                            "score": 0.8,
+                        },
+                    ]
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = DedupeBackend()
+
+    with TestClient(module.app) as client:
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "q",
+                "categories": ["agent"],
+                "compact": True,
+                "limit": 1,
+                "min_score": 0.7,
+                "explain": True,
+            },
+        ).json()
+        # low-dup must be dropped by min_score before consuming the compact summary key
+        assert [row["id"] for row in resp["results"]] == ["high-dup"]
+        assert resp["explanation"]["dropped"]["below_min_score"] == 1
+        assert resp["explanation"]["dropped"]["duplicate_summary"] == 0
+        assert resp["explanation"]["dropped"]["limit_trimmed"] == 1
+
 
 

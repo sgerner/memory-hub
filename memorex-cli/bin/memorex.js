@@ -22,7 +22,7 @@ function usage() {
   memorex ready
   memorex overview [--limit <number>]
   memorex queue
-  memorex recall <query> [--project <name>] [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--explain] [--recency-decay <number>] [--filter key:op:value] [--filter-json <json>]
+  memorex recall <query> [--project <name>] [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--explain] [--min-score <0..1>] [--recency-decay <number>] [--filter key:op:value] [--filter-json <json>]
   memorex list <category> [--limit <number>] [--offset <number>] [--inactive]
   memorex get <category> <id>
   memorex read <category> <id> [--offset <number>] [--limit <number>] [--inactive]
@@ -632,6 +632,16 @@ async function main() {
         const profile = profileOption(options.profile ?? process.env.MEMORY_HUB_PROFILE);
         const explicitCategories = validateCategories(categoryOption(options));
         const categories = explicitCategories.length ? explicitCategories : PROFILE_CATEGORIES[profile];
+        let minScore;
+        if (options["min-score"] !== undefined) {
+          if (!String(options["min-score"]).trim()) {
+            throw new Error("--min-score must be a number");
+          }
+          minScore = optionNumber(options, "min-score");
+          if (minScore < 0 || minScore > 1) {
+            throw new Error("--min-score must be between 0 and 1");
+          }
+        }
         const requestBody = {
           query,
           profile,
@@ -641,6 +651,7 @@ async function main() {
           limit: optionInteger(options, "limit", 3, { min: 1, max: 50 }),
           include_inactive: Boolean(options.inactive),
           explain: options.explain ? true : undefined,
+          min_score: minScore,
           metadata: metadata(options.meta),
           recency_decay: options["recency-decay"] ? optionNumber(options, "recency-decay") : undefined,
           filters: parseAllFilters(filterArgs),

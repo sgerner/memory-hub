@@ -390,3 +390,62 @@ def test_policy_cache_invalidation_and_edge_cases(client, tmp_path, monkeypatch)
     assert p.identity(direct_req) == ("one", GRANT)
 
 
+def test_min_score_forwarding_validation_and_focus_context(client, monkeypatch):
+    p.POLICY.write_text(json.dumps({"one": dict(GRANT, allow=["knowledge.search", "focus.context"])}))
+    captured = []
+
+    async def fake_upstream(path, body):
+        captured.append((path, body))
+        results = [
+            {"id": "hi", "summary": "quarterly budget plan", "score": 0.85},
+            {"id": "lo", "summary": "unrelated recipe note", "score": 0.25},
+        ]
+        cutoff = body.get("min_score")
+        if cutoff is not None and cutoff > 0.0:
+            results = [r for r in results if r["score"] >= cutoff]
+        return {"results": results}
+
+    monkeypatch.setattr(p, "upstream", fake_upstream)
+
+    # 1. knowledge.search omits min_score when unset and forwards valid min_score
+    r_default = client.post("/tools/knowledge", json={"action": "search", "args": {"query": "budget"}})
+    assert r_default.status_code == 200
+    assert "min_score" not in captured[-1][1]
+
+    r_cutoff = client.post("/tools/knowledge", json={"action": "search", "args": {"query": "budget", "min_score": 0.6}})
+    assert r_cutoff.status_code == 200
+    assert captured[-1][0] == "/v1/recall"
+    assert captured[-1][1]["min_score"] == 0.6
+    assert [r["id"] for r in r_cutoff.json()["results"]] == ["hi"]
+
+    # 2. Invalid min_score values rejected with HTTP 422 on both knowledge.search and focus.context
+    for bad in (-0.1, 1.1, "0.5", "bad", True, False):
+        assert client.post(
+            "/tools/knowledge",
+            json={"action": "search", "args": {"query": "budget", "min_score": bad}},
+        ).status_code == 422
+        assert client.post(
+            "/tools/focus",
+            json={"action": "context", "args": {"query": "budget", "min_score": bad}},
+        ).status_code == 422
+
+    # 3. focus.context with semantic=True forwards min_score to filter before depth/budget selection
+    r_sem = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "unrelated words", "semantic": True, "min_score": 0.6}},
+    )
+    assert r_sem.status_code == 200
+    assert captured[-1][1]["min_score"] == 0.6
+    assert [r["id"] for r in r_sem.json()["results"]] == ["hi"]
+
+    # 4. focus.context without semantic=True preserves lexical filtering
+    r_lex = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "unrelated words"}},
+    )
+    assert r_lex.status_code == 200
+    assert "min_score" not in captured[-1][1]
+    assert [r["id"] for r in r_lex.json()["results"]] == ["lo"]
+
+
+
