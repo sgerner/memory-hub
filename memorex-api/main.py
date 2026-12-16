@@ -1237,6 +1237,26 @@ def _numeric_guarded_predicate(col_expr: str, op: str) -> str:
         f"THEN {trimmed_col}::numeric {op} %s::numeric ELSE FALSE END)"
     )
 
+def parse_boolean_filter_value(value: Any) -> Optional[str]:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        trimmed = value.strip().lower()
+        if trimmed in ("true", "false"):
+            return trimmed
+    return None
+
+def _expand_mixed_boolean_in_values(in_vals: list[str], bool_in_vals: list[Optional[str]]) -> list[str]:
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for raw_item, bool_item in zip(in_vals, bool_in_vals):
+        candidates = (bool_item, bool_item.capitalize()) if bool_item is not None else (raw_item,)
+        for candidate in candidates:
+            if candidate not in seen:
+                seen.add(candidate)
+                expanded.append(candidate)
+    return expanded
+
 def _escape_like_pattern(value: Any) -> str:
     return str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -1273,8 +1293,13 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                     where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "="))
                     where_vals.append(numeric_val)
                 else:
-                    where_clauses.append(f"{alias}.{safe_key} = %s")
-                    where_vals.append(str(value))
+                    bool_val = parse_boolean_filter_value(value)
+                    if bool_val is not None:
+                        where_clauses.append(f"LOWER({alias}.{safe_key}) = %s")
+                        where_vals.append(bool_val)
+                    else:
+                        where_clauses.append(f"{alias}.{safe_key} = %s")
+                        where_vals.append(str(value))
 
     if filters:
         for f in filters:
@@ -1292,8 +1317,16 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                     where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "in"))
                     where_vals.append(numeric_in_vals)
                 else:
-                    where_clauses.append(f"{alias}.{safe_key} = ANY(%s)")
-                    where_vals.append(in_vals)
+                    bool_in_vals = [parse_boolean_filter_value(item) for item in in_vals]
+                    if all(item is not None for item in bool_in_vals):
+                        where_clauses.append(f"LOWER({alias}.{safe_key}) = ANY(%s)")
+                        where_vals.append(list(dict.fromkeys(bool_in_vals)))
+                    elif any(item is not None for item in bool_in_vals):
+                        where_clauses.append(f"{alias}.{safe_key} = ANY(%s)")
+                        where_vals.append(_expand_mixed_boolean_in_values(in_vals, bool_in_vals))
+                    else:
+                        where_clauses.append(f"{alias}.{safe_key} = ANY(%s)")
+                        where_vals.append(in_vals)
             elif op == "!=":
                 if f.value is not None and not isinstance(f.value, (str, int, float, bool)):
                     raise ValueError("Filter operator '!=' requires a scalar or null value")
@@ -1306,8 +1339,13 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                     where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "!="))
                     where_vals.append(numeric_val)
                 else:
-                    where_clauses.append(f"{alias}.{safe_key} IS DISTINCT FROM %s")
-                    where_vals.append(None if f.value is None else str(f.value))
+                    bool_val = parse_boolean_filter_value(f.value)
+                    if bool_val is not None:
+                        where_clauses.append(f"LOWER({alias}.{safe_key}) IS DISTINCT FROM %s")
+                        where_vals.append(bool_val)
+                    else:
+                        where_clauses.append(f"{alias}.{safe_key} IS DISTINCT FROM %s")
+                        where_vals.append(None if f.value is None else str(f.value))
             elif op == "contains":
                 if f.value is None or not isinstance(f.value, (str, int, float, bool)):
                     raise ValueError("Filter operator 'contains' requires a non-null scalar value")
@@ -1330,8 +1368,13 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                         where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", "="))
                         where_vals.append(numeric_val)
                     else:
-                        where_clauses.append(f"{alias}.{safe_key} = %s")
-                        where_vals.append(str(f.value))
+                        bool_val = parse_boolean_filter_value(f.value)
+                        if bool_val is not None:
+                            where_clauses.append(f"LOWER({alias}.{safe_key}) = %s")
+                            where_vals.append(bool_val)
+                        else:
+                            where_clauses.append(f"{alias}.{safe_key} = %s")
+                            where_vals.append(str(f.value))
             else:
                 if f.value is None or not isinstance(f.value, (str, int, float, bool)):
                     raise ValueError(f"Filter operator '{op}' requires a non-null scalar value")
