@@ -645,8 +645,8 @@ def load_state():
             _clear_reconcile_marker()
             return rebuilt
         return {}
-    except json.JSONDecodeError as exc:
-        logger.error("Corrupt state JSON in %s: %s", STATE_PATH, exc)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        logger.error("Corrupt state file %s: %s", STATE_PATH, exc)
         quarantine_corrupt_state()
         rebuilt = rebuild_state_from_memories()
         save_state(rebuilt)

@@ -666,6 +666,84 @@ class EmailWorkerTests(unittest.TestCase):
         self.assertEqual(statuses[-1]["status"], "deferred")
         self.assertIn("temporary EACCES", statuses[-1]["last_error"])
 
+    def test_invalid_utf8_state_bytes_quarantines_rebuilds_and_defers_on_failure(self):
+        class _FakeResponse:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        invalid_bytes = b"\xff\xfe\x00\x80not-utf8"
+        attempts = {"count": 0}
+
+        def fake_get(url, params=None, headers=None, timeout=35):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                return _FakeResponse(503, {"detail": "backend unavailable"})
+            return _FakeResponse(
+                200,
+                {
+                    "success": True,
+                    "memories": [
+                        {
+                            "id": 77,
+                            "document": "x",
+                            "metadata": {
+                                "account": "test",
+                                "folder": "INBOX",
+                                "uid": "44",
+                                "uidvalidity": "1",
+                            },
+                        }
+                    ],
+                },
+            )
+
+        fake_client = FakeIMAPClient(
+            [("INBOX", [b"\\Inbox"])],
+            folder_uids={"INBOX": [44]},
+        )
+        statuses = []
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            state_path.write_bytes(invalid_bytes)
+            marker_path = Path(f"{state_path}.reconcile")
+
+            with patch.object(worker, "IMAPClient", return_value=fake_client) as mock_imap, \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "save_status", side_effect=statuses.append), \
+                 patch.object(worker.session, "get", side_effect=fake_get):
+                # Cycle 1: invalid UTF-8 bytes are quarantined and rebuild failure defers cleanly
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000},
+                ))
+                self.assertFalse(mock_imap.called)
+                self.assertFalse(state_path.exists())
+                self.assertTrue(marker_path.exists())
+                corrupt_backups = list(state_path.parent.glob("state.json.*.corrupt"))
+                self.assertEqual(len(corrupt_backups), 1)
+                self.assertEqual(corrupt_backups[0].read_bytes(), invalid_bytes)
+                self.assertEqual(statuses[-1]["status"], "deferred")
+                self.assertIn("503", statuses[-1]["last_error"])
+
+                # Cycle 2: pending marker rebuilds from /memories/emails, clears marker, and runs IMAP
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000},
+                ))
+                self.assertTrue(mock_imap.called)
+                self.assertTrue(state_path.exists())
+                self.assertFalse(marker_path.exists())
+                saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(saved_state, {"test": {"INBOX": {"uid": 44, "uidvalidity": "1"}}})
+        self.assertEqual(fake_client.full_fetches, [])
+        self.assertEqual(statuses[-1]["status"], "idle")
+
 
 if __name__ == "__main__":
     unittest.main()
