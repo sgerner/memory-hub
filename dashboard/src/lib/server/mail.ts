@@ -12,6 +12,7 @@ import {
 	type MailComposeInitial,
 	type MailHistoryAction,
 	type MailMessage,
+	type MailPageParams,
 	type MailPreview
 } from '../mail.ts';
 
@@ -32,6 +33,12 @@ export type MailPageData = {
 	compose: MailComposeInitial;
 };
 
+type AccountDataResults = {
+	listResult: PromiseSettledResult<unknown>;
+	historyResult: PromiseSettledResult<unknown>;
+	previewResult: PromiseSettledResult<unknown> | null;
+};
+
 function errorDetail(cause: unknown): string {
 	const record = (typeof cause === 'object' && cause !== null ? cause : {}) as {
 		body?: { message?: unknown };
@@ -42,13 +49,41 @@ function errorDetail(cause: unknown): string {
 	return text || 'Mail is temporarily unavailable. Please try again in a moment.';
 }
 
-const emptyCompose = (params: ReturnType<typeof parseMailParams>): MailComposeInitial => ({
+const emptyCompose = (params: MailPageParams): MailComposeInitial => ({
 	to: params.to,
 	subject: params.subject,
 	body: '',
 	reply_to_id: params.reply_to_id,
 	draft_id: params.draft_id
 });
+
+async function fetchAccountData(
+	post: MailPost,
+	account: string,
+	params: MailPageParams
+): Promise<AccountDataResults> {
+	const requests: Array<Promise<unknown>> = [
+		post(
+			'list',
+			listPayload({
+				account,
+				folder: params.folder,
+				limit: params.limit,
+				before_uid: params.before_uid
+			})
+		),
+		post('history', historyPayload({ account, limit: MAIL_HISTORY_LIMIT }))
+	];
+	if (params.draft_id) {
+		requests.push(post('preview', previewPayload({ account, draft_id: params.draft_id })));
+	}
+	const [listResult, historyResult, previewResult] = await Promise.allSettled(requests);
+	return {
+		listResult,
+		historyResult,
+		previewResult: params.draft_id ? previewResult : null
+	};
+}
 
 /**
  * Loads /mail data through the injected mail poster (the route wires it to
@@ -76,9 +111,15 @@ export async function loadMailPage(
 	};
 
 	let accounts: string[];
+	let speculative: Promise<AccountDataResults | null> | null = null;
 	try {
-		accounts = normalizeAccounts(await post('accounts', accountsPayload()));
+		const accountsPromise = post('accounts', accountsPayload());
+		if (params.account) {
+			speculative = fetchAccountData(post, params.account, params).catch(() => null);
+		}
+		accounts = normalizeAccounts(await accountsPromise);
 	} catch (cause) {
+		await speculative;
 		return { ...base, backendError: errorDetail(cause) };
 	}
 
@@ -99,18 +140,10 @@ export async function loadMailPage(
 		return base;
 	}
 
-	const [listResult, historyResult] = await Promise.allSettled([
-		post(
-			'list',
-			listPayload({
-				account,
-				folder: params.folder,
-				limit: params.limit,
-				before_uid: params.before_uid
-			})
-		),
-		post('history', historyPayload({ account, limit: MAIL_HISTORY_LIMIT }))
-	]);
+	const { listResult, historyResult, previewResult } =
+		speculative && params.account && account === params.account
+			? ((await speculative) ?? (await fetchAccountData(post, account, params)))
+			: await fetchAccountData(post, account, params);
 
 	if (listResult.status === 'fulfilled') {
 		const list = normalizeList(listResult.value);
@@ -125,11 +158,9 @@ export async function loadMailPage(
 		base.backendError = errorDetail(historyResult.reason);
 	}
 
-	if (params.draft_id) {
-		try {
-			const preview = normalizePreview(
-				await post('preview', previewPayload({ account, draft_id: params.draft_id }))
-			);
+	if (params.draft_id && previewResult) {
+		if (previewResult.status === 'fulfilled') {
+			const preview = normalizePreview(previewResult.value);
 			base.preview = preview.draft_id ? preview : { ...preview, draft_id: params.draft_id };
 			// Prefill the compose form from the draft so it can be edited.
 			base.compose = {
@@ -139,8 +170,8 @@ export async function loadMailPage(
 				reply_to_id: params.reply_to_id,
 				draft_id: base.preview.draft_id
 			};
-		} catch (cause) {
-			base.previewError = errorDetail(cause);
+		} else {
+			base.previewError = errorDetail(previewResult.reason);
 		}
 	}
 
