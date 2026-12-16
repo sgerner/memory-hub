@@ -3,8 +3,12 @@
 On the Compose host, after enabling atlas and radar for operator, run
 `python3 scripts/hub-pump.py --install --seed 100 --limit 100`. Repeat installation
 when adding source tables. Schedule `python3 scripts/hub-pump.py --limit 100`
-each minute under the same account. Installation requires PostgreSQL 14+,
-the memory-db container and the default private bridge on loopback.
+each minute under the same account. For non-zero `--limit` runs, `hub-pump.py`
+uses `HUB_AGENT_TOKEN` from the environment when set and falls back to
+`$HUB_HOME/clients/operator` otherwise; it preserves a non-empty `HUB_AGENT_URL`
+override and defaults to `http://127.0.0.1:3122`. Installation requires
+PostgreSQL 14+, the memory-db container and the private bridge (defaulting to
+loopback).
 The seed count is per table, newest first, skipping source tables that do not
 exist yet. Seed records populate history without generating follow-ups. An
 ordinary edit supersedes a pending seed. Metadata columns added later via
@@ -26,8 +30,15 @@ hub_change_event on each memory table before removing the queue.
 
 Run `python3 scripts/pilot-setup.py` from the Compose project before starting
 the pilot. It updates the existing operator, Hermes and watch entries without
-rotating their clients. It creates the dashboard client, adds its credential
-to .env and preserves existing settings. Recreate the dashboard to load it.
+rotating their clients. When issuing the dashboard client, it creates
+`$HUB_HOME/clients` (`0700`) if missing, writes `clients/dashboard` (`0600`),
+adds `HUB_DASHBOARD_TOKEN` to `.env` and preserves existing settings. Recreate
+the dashboard to load it. `clients/ACTOR` files remain removable staging files:
+if `clients/dashboard` is removed (or after restoring `private/agents.json` and
+`.env`), rerunning `pilot-setup.py` validates `HUB_DASHBOARD_TOKEN` from `.env`
+against the digest in `private/agents.json`. If neither `clients/dashboard` nor
+a matching `HUB_DASHBOARD_TOKEN` in `.env` is available, restore the matching
+token or run `python3 scripts/hub-grant.py revoke dashboard` before rerunning.
 The dashboard, operator and Hermes use the shared personal dataset. Keep
 restricted agents on the original knowledge tools. The registry stores just
 the first 420 characters of each indexed body with the link to its original.
@@ -40,6 +51,10 @@ Repeat without --seed to resume. No history scan creates reminders.
 
 For ongoing service, schedule `scripts/pilot-jobs.sh events` each minute and
 `scripts/pilot-jobs.sh headers` every two minutes. They use independent locks.
+`scripts/pilot-jobs.sh events` passes `HUB_AGENT_TOKEN` and optional
+`HUB_AGENT_URL` from the scheduler environment through to `scripts/hub-pump.py`
+(falling back to `$HUB_HOME/clients/operator` and `http://127.0.0.1:3122` when
+unset).
 Header repair ends after the final eligible page and leaves a headers.done
 marker under HUB_HOME. Review header-errors.log if a batch fails. Remove the
 marker to resume, or additionally reset the worker checkpoint for a fresh pass.

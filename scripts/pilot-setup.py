@@ -33,18 +33,40 @@ def configure(home, env):
             if actor in policy:
                 grant = policy[actor]
                 grant["allow"] = sorted(set(grant["allow"] + " ".join(actions).split()))
+        settings = env.read_text().splitlines()
+        env_lines = [s for s in settings if s.startswith("HUB_DASHBOARD_TOKEN=")]
         client = home / "clients/dashboard"
-        if not client.exists():
-            if "dashboard" in policy:
-                raise ValueError("Recover existing dashboard client before continuing")
-            install(client, secrets.token_urlsafe(48))
-        token = client.read_text().strip()
-        digest = hashlib.sha256(token.encode()).hexdigest()
-        if (
-            len(token) < 40
-            or policy.get("dashboard", {}).get("sha256", digest) != digest
-        ):
-            raise ValueError("Unexpected dashboard credential")
+        if client.exists():
+            token = client.read_text().strip()
+            digest = hashlib.sha256(token.encode()).hexdigest()
+            if len(token) < 40 or (
+                "dashboard" in policy and policy["dashboard"].get("sha256") != digest
+            ):
+                raise ValueError("Unexpected dashboard credential")
+        elif "dashboard" in policy:
+            if not env_lines:
+                raise ValueError(
+                    "Missing dashboard credential: restore clients/dashboard or set matching "
+                    "HUB_DASHBOARD_TOKEN in .env, or run scripts/hub-grant.py revoke dashboard "
+                    "before rerunning"
+                )
+            if len(set(env_lines)) > 1:
+                raise ValueError("Resolve conflicting dashboard configuration")
+            token = env_lines[0].split("=", 1)[1].strip()
+            digest = hashlib.sha256(token.encode()).hexdigest()
+            if len(token) < 40 or policy["dashboard"].get("sha256") != digest:
+                raise ValueError(
+                    "HUB_DASHBOARD_TOKEN in .env does not match dashboard grant; restore the "
+                    "matching token in .env or clients/dashboard, or run "
+                    "scripts/hub-grant.py revoke dashboard before rerunning"
+                )
+        else:
+            if env_lines:
+                raise ValueError("Resolve conflicting dashboard configuration")
+            client.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            token = secrets.token_urlsafe(48)
+            install(client, token)
+            digest = hashlib.sha256(token.encode()).hexdigest()
         policy["dashboard"] = dict(
             sha256=digest,
             categories=policy["operator"]["categories"],
@@ -52,9 +74,8 @@ def configure(home, env):
                 READ + " " + REVIEW + " work.brief knowledge.search operations.summary"
             ).split(),
         )
-        settings = env.read_text().splitlines()
         line = "HUB_DASHBOARD_TOKEN=" + token
-        if any(s.startswith("HUB_DASHBOARD_TOKEN=") and s != line for s in settings):
+        if any(s != line for s in env_lines):
             raise ValueError("Resolve conflicting dashboard configuration")
         install(path, json.dumps(policy, indent=2))
         if line not in settings:

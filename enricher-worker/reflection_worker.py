@@ -65,8 +65,12 @@ def get_memories(
             headers=headers,
             timeout=30,
         )
+        resp.raise_for_status()
         if resp.status_code != 200:
-            break
+            raise requests.HTTPError(
+                f"Unexpected HTTP {resp.status_code} fetching {category} memories",
+                response=resp,
+            )
         page = resp.json().get("memories") or []
         if not page:
             break

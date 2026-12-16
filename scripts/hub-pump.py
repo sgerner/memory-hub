@@ -395,10 +395,23 @@ def main():
             if not count:
                 break
         if args.limit:
-            os.environ["HUB_AGENT_TOKEN"] = (
-                (home / "clients/operator").read_text().strip()
+            token = os.environ.get("HUB_AGENT_TOKEN", "").strip()
+            if not token:
+                operator_client = home / "clients/operator"
+                try:
+                    token = operator_client.read_text().strip()
+                except OSError:
+                    token = ""
+            if not token:
+                print(
+                    f"Missing HUB_AGENT_TOKEN and {home / 'clients/operator'}",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            os.environ["HUB_AGENT_TOKEN"] = token
+            os.environ["HUB_AGENT_URL"] = (
+                os.environ.get("HUB_AGENT_URL", "").strip() or _AGENT.DEFAULT_URL
             )
-            os.environ["HUB_AGENT_URL"] = "http://127.0.0.1:3122"
             result = process(args.limit)
             result["monitors"] = research()
             print(json.dumps(result))
