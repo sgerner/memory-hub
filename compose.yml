@@ -116,8 +116,10 @@ services:
     depends_on:
       memory-db:
         condition: service_started
+        required: false
       ollama:
         condition: service_started
+        required: false
       search-cache:
         condition: service_healthy
     networks:
@@ -161,8 +163,12 @@ services:
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
     depends_on:
-      - memory-db
-      - ollama
+      memory-db:
+        condition: service_started
+        required: false
+      ollama:
+        condition: service_started
+        required: false
     networks:
       - memory-internal
       - proxy
@@ -204,7 +210,9 @@ services:
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
     depends_on:
-      - memory-db
+      memory-db:
+        condition: service_started
+        required: false
     networks:
       - memory-internal
       - proxy
