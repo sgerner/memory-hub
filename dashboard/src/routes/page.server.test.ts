@@ -410,4 +410,74 @@ describe('home route +page.server.ts load', () => {
 		assert.deepEqual(recallResults[0].explanation, hitExplanation);
 		assert.equal(recallResults[1].document, shortDoc);
 	});
+
+	it('recall action accepts include_inactive true/on, returns includeInactive, and preserves scope and dropped on zero hits', async () => {
+		const bodies: Array<Record<string, unknown>> = [];
+		const zeroHitExplanation = {
+			reranker_applied: true,
+			lexical_timed_out: false,
+			budget_timed_out: false,
+			cache_hit: false,
+			latency_ms: 94.2,
+			scope: {
+				profile: 'default',
+				categories: ['agent', 'emails', 'obsidian', 'documents', 'code'],
+				project: null,
+				include_inactive: false,
+				compact: false,
+				limit: 12,
+				candidate_limit: 48
+			},
+			dropped: {
+				category_excluded: 0,
+				inactive: 3,
+				project_mismatch: 0,
+				duplicate_summary: 0,
+				limit_trimmed: 0
+			}
+		};
+
+		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			bodies.push(JSON.parse(String(init?.body ?? '{}')));
+			return new Response(
+				JSON.stringify({
+					results: [],
+					explanation: zeroHitExplanation
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } }
+			);
+		}) as typeof fetch;
+
+		// Default omitted -> include_inactive: false, zero hits still preserves explanation
+		const defaultForm = new FormData();
+		defaultForm.set('query', 'archived auth decision');
+		defaultForm.set('explain', 'true');
+		const defaultResult = await recallAction({
+			request: new Request('http://localhost/?/recall', { method: 'POST', body: defaultForm })
+		});
+		assert.equal(bodies[0].include_inactive, false);
+		assert.equal(defaultResult.includeInactive, false);
+		assert.deepEqual(defaultResult.recallResults, []);
+		assert.deepEqual(defaultResult.recallExplanation, zeroHitExplanation);
+
+		// Value 'true' -> include_inactive: true
+		const trueForm = new FormData();
+		trueForm.set('query', 'archived auth decision');
+		trueForm.set('include_inactive', 'true');
+		const trueResult = await recallAction({
+			request: new Request('http://localhost/?/recall', { method: 'POST', body: trueForm })
+		});
+		assert.equal(bodies[1].include_inactive, true);
+		assert.equal(trueResult.includeInactive, true);
+
+		// Value 'on' -> include_inactive: true
+		const onForm = new FormData();
+		onForm.set('query', 'archived auth decision');
+		onForm.set('include_inactive', 'on');
+		const onResult = await recallAction({
+			request: new Request('http://localhost/?/recall', { method: 'POST', body: onForm })
+		});
+		assert.equal(bodies[2].include_inactive, true);
+		assert.equal(onResult.includeInactive, true);
+	});
 });

@@ -9,12 +9,37 @@ export type HitExplanation = {
 	ranked_by?: string;
 };
 
+export type RecallScope = {
+	profile?: string | null;
+	categories?: string[] | null;
+	project?: string | null;
+	include_inactive?: boolean;
+	compact?: boolean;
+	limit?: number | null;
+	candidate_limit?: number | null;
+	metadata?: Record<string, unknown> | null;
+	filters?: Record<string, unknown> | null;
+	recency_decay?: unknown;
+	min_score?: number | null;
+};
+
+export type RecallDroppedCounts = {
+	category_excluded?: number;
+	inactive?: number;
+	project_mismatch?: number;
+	below_min_score?: number;
+	duplicate_summary?: number;
+	limit_trimmed?: number;
+};
+
 export type RecallExplanation = {
 	reranker_applied?: boolean;
 	lexical_timed_out?: boolean;
 	budget_timed_out?: boolean;
 	cache_hit?: boolean;
 	latency_ms?: number | null;
+	scope?: RecallScope | null;
+	dropped?: RecallDroppedCounts | null;
 };
 
 export type RecallMemory = {
@@ -29,10 +54,46 @@ export type RecallMemory = {
 	explanation?: HitExplanation | null;
 };
 
+export type DropDiagnostic = {
+	key: keyof RecallDroppedCounts;
+	count: number;
+	label: string;
+	tone: 'warning' | 'neutral';
+};
+
 export type DiagnosticsSummary = {
 	summary: string;
 	warnings: string[];
+	scope?: string;
+	drops?: DropDiagnostic[];
 };
+
+const CATEGORY_LABELS: Record<string, string> = {
+	agent: 'Agent',
+	emails: 'Email',
+	obsidian: 'Obsidian',
+	documents: 'Documents',
+	code: 'Code'
+};
+
+const ALL_CATEGORY_KEYS = Object.keys(CATEGORY_LABELS);
+
+const DROP_SPECS: ReadonlyArray<{
+	key: keyof RecallDroppedCounts;
+	tone: 'warning' | 'neutral';
+	format: (count: number) => string;
+}> = [
+	{ key: 'inactive', tone: 'warning', format: (n) => `${n} inactive dropped` },
+	{ key: 'below_min_score', tone: 'neutral', format: (n) => `${n} below min score` },
+	{ key: 'limit_trimmed', tone: 'neutral', format: (n) => `${n} limit trimmed` },
+	{ key: 'category_excluded', tone: 'neutral', format: (n) => `${n} category excluded` },
+	{ key: 'project_mismatch', tone: 'neutral', format: (n) => `${n} project mismatch` },
+	{
+		key: 'duplicate_summary',
+		tone: 'neutral',
+		format: (n) => (n === 1 ? '1 duplicate summary' : `${n} duplicate summaries`)
+	}
+];
 
 export type RowScoreSummary = {
 	badge: string | null;
@@ -66,15 +127,76 @@ function normalizeMatchSource(value: unknown, hasVectorDistance: boolean): strin
 	return hasVectorDistance ? 'vector' : 'lexical';
 }
 
+function formatScope(scope: RecallScope | null | undefined): string | undefined {
+	if (!scope || typeof scope !== 'object') return undefined;
+
+	const parts: string[] = [];
+
+	if (Array.isArray(scope.categories)) {
+		const seen = new Set<string>();
+		const unique: string[] = [];
+		for (const raw of scope.categories) {
+			if (typeof raw !== 'string') continue;
+			const trimmed = raw.trim();
+			if (!trimmed || seen.has(trimmed)) continue;
+			seen.add(trimmed);
+			unique.push(trimmed);
+		}
+		if (unique.length > 0) {
+			const hasAllKnown =
+				unique.length === ALL_CATEGORY_KEYS.length &&
+				ALL_CATEGORY_KEYS.every((key) => seen.has(key));
+			if (hasAllKnown) {
+				parts.push('All categories');
+			} else {
+				parts.push(unique.map((cat) => CATEGORY_LABELS[cat] ?? cat).join(', '));
+			}
+		}
+	}
+
+	if (typeof scope.include_inactive === 'boolean') {
+		parts.push(scope.include_inactive ? 'Including inactive' : 'Active only');
+	}
+
+	if (typeof scope.project === 'string' && scope.project.trim()) {
+		parts.push(`Project ${scope.project.trim()}`);
+	}
+
+	return parts.length > 0 ? parts.join(' · ') : undefined;
+}
+
+function formatDrops(dropped: RecallDroppedCounts | null | undefined): DropDiagnostic[] | undefined {
+	if (!dropped || typeof dropped !== 'object') return undefined;
+
+	const items: DropDiagnostic[] = [];
+	for (const spec of DROP_SPECS) {
+		const raw = dropped[spec.key];
+		if (!isFiniteNumber(raw)) continue;
+		const count = Math.trunc(raw);
+		if (count <= 0) continue;
+		items.push({
+			key: spec.key,
+			count,
+			label: spec.format(count),
+			tone: spec.tone
+		});
+	}
+
+	return items.length > 0 ? items : undefined;
+}
+
 export function formatRecallDiagnostics(
 	explanation: RecallExplanation | null | undefined
 ): DiagnosticsSummary | null {
 	if (!explanation || typeof explanation !== 'object') return null;
 
-	const parts: string[] = [
-		explanation.reranker_applied ? 'Reranked' : 'Hybrid only',
-		explanation.cache_hit ? 'Cache hit' : 'Cache miss'
-	];
+	const parts: string[] = [];
+	if (typeof explanation.reranker_applied === 'boolean') {
+		parts.push(explanation.reranker_applied ? 'Reranked' : 'Hybrid only');
+	}
+	if (typeof explanation.cache_hit === 'boolean') {
+		parts.push(explanation.cache_hit ? 'Cache hit' : 'Cache miss');
+	}
 
 	if (isFiniteNumber(explanation.latency_ms)) {
 		const latency =
@@ -88,10 +210,37 @@ export function formatRecallDiagnostics(
 	if (explanation.lexical_timed_out) warnings.push('Lexical timeout');
 	if (explanation.budget_timed_out) warnings.push('Budget timeout');
 
-	return {
+	const scope = formatScope(explanation.scope);
+	const drops = formatDrops(explanation.dropped);
+
+	if (parts.length === 0 && warnings.length === 0 && !scope && !drops) {
+		return null;
+	}
+
+	const result: DiagnosticsSummary = {
 		summary: parts.join(' · '),
 		warnings
 	};
+	if (scope) result.scope = scope;
+	if (drops) result.drops = drops;
+
+	return result;
+}
+
+export function getInactiveDropHintCount(
+	explanation: RecallExplanation | null | undefined,
+	includeInactive = false
+): number {
+	if (!explanation || typeof explanation !== 'object') return 0;
+	const effectiveIncludeInactive =
+		typeof explanation.scope?.include_inactive === 'boolean'
+			? explanation.scope.include_inactive
+			: includeInactive;
+	if (effectiveIncludeInactive) return 0;
+	const raw = explanation.dropped?.inactive;
+	if (!isFiniteNumber(raw)) return 0;
+	const count = Math.trunc(raw);
+	return count > 0 ? count : 0;
 }
 
 export function resolveRowScore(memory: RecallMemory): RowScoreSummary {

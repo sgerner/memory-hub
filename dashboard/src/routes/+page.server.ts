@@ -75,6 +75,8 @@ export const actions: Actions = {
 		const query = String(input.get('query') ?? '').trim();
 		const category = String(input.get('category') ?? '');
 		const explain = input.get('explain') === 'true' || input.get('explain') === 'on';
+		const includeInactive =
+			input.get('include_inactive') === 'true' || input.get('include_inactive') === 'on';
 		if (!query) return fail(400, { operation: 'recall', message: 'Enter a search query.' });
 		const result = await gateway<{ results: Memory[]; explanation?: RecallExplanation }>('/v1/recall', {
 			method: 'POST',
@@ -82,7 +84,7 @@ export const actions: Actions = {
 				query,
 				categories: categories.includes(category) ? [category] : undefined,
 				limit: 12,
-				include_inactive: input.get('include_inactive') === 'true',
+				include_inactive: includeInactive,
 				document_max_chars: OVERVIEW_DOCUMENT_MAX_CHARS,
 				...(explain ? { explain: true } : {})
 			})
@@ -97,6 +99,7 @@ export const actions: Actions = {
 			query,
 			category,
 			explain,
+			includeInactive,
 			recallResults,
 			recallExplanation: explain ? (result.explanation ?? null) : null
 		};
