@@ -1385,7 +1385,8 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
             if value is not None and not isinstance(value, (str, int, float, bool)):
                 raise ValueError(f"Metadata filter value must be scalar: {key}")
             if safe_key not in existing_cols:
-                unsatisfiable = True
+                if value is not None:
+                    unsatisfiable = True
                 continue
             if value is None:
                 where_clauses.append(f"{alias}.{safe_key} IS NULL")
@@ -1460,7 +1461,8 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                 if f.value is not None and not isinstance(f.value, (str, int, float, bool)):
                     raise ValueError("Filter operator '=' requires a scalar or null value")
                 if safe_key not in existing_cols:
-                    unsatisfiable = True
+                    if f.value is not None:
+                        unsatisfiable = True
                     continue
                 if f.value is None:
                     where_clauses.append(f"{alias}.{safe_key} IS NULL")

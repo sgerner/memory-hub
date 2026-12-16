@@ -380,6 +380,123 @@ class SearchPipelineTests(unittest.TestCase):
             ("WHERE FALSE", []),
         )
 
+    def test_build_metadata_where_equality_treats_missing_column_as_null(self):
+        existing = {"id", "document", "embedding", "source", "lifecycle_status"}
+        absent = {"id", "document", "embedding", "source"}
+
+        # Existing column: null equality emits IS NULL
+        self.assertEqual(
+            main.build_metadata_where({"lifecycle_status": None}, None, existing),
+            ("WHERE t.lifecycle_status IS NULL", []),
+        )
+        self.assertEqual(
+            main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="lifecycle_status", op="=", value=None)],
+                existing,
+            ),
+            ("WHERE t.lifecycle_status IS NULL", []),
+        )
+
+        # Missing column: every row is treated as NULL
+        self.assertEqual(
+            main.build_metadata_where({"lifecycle_status": None}, None, absent),
+            ("", []),
+        )
+        self.assertEqual(
+            main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="lifecycle_status", op="=", value=None)],
+                absent,
+            ),
+            ("", []),
+        )
+
+        # Missing column with non-null equality still fails closed
+        self.assertEqual(
+            main.build_metadata_where({"lifecycle_status": "active"}, None, absent),
+            ("WHERE FALSE", []),
+        )
+        self.assertEqual(
+            main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="lifecycle_status", op="=", value="active")],
+                absent,
+            ),
+            ("WHERE FALSE", []),
+        )
+
+        # Combined with present-column filter: other clauses are preserved
+        self.assertEqual(
+            main.build_metadata_where({"lifecycle_status": None, "source": "docs"}, None, absent),
+            ("WHERE t.source = %s", ["docs"]),
+        )
+        self.assertEqual(
+            main.build_metadata_where(
+                None,
+                [
+                    main.FilterCriteria(key="lifecycle_status", op="=", value=None),
+                    main.FilterCriteria(key="source", op="=", value="docs"),
+                ],
+                absent,
+            ),
+            ("WHERE t.source = %s", ["docs"]),
+        )
+
+        # Combined with include_inactive=False: active lifecycle clause is still emitted
+        expected_lifecycle = main.active_lifecycle_clause(existing, False, alias="t")
+        self.assertTrue(expected_lifecycle)
+        self.assertEqual(
+            main.build_metadata_where(
+                {"sender": None},
+                None,
+                existing,
+                include_inactive=False,
+            ),
+            (f"WHERE {expected_lifecycle}", []),
+        )
+        self.assertEqual(
+            main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="sender", op="=", value=None)],
+                existing,
+                include_inactive=False,
+            ),
+            (f"WHERE {expected_lifecycle}", []),
+        )
+
+        # Combined with an unsatisfiable filter: still returns WHERE FALSE
+        self.assertEqual(
+            main.build_metadata_where(
+                {"sender": None},
+                [main.FilterCriteria(key="recipient", op="=", value="bob@example.com")],
+                absent,
+            ),
+            ("WHERE FALSE", []),
+        )
+        self.assertEqual(
+            main.build_metadata_where(
+                None,
+                [
+                    main.FilterCriteria(key="sender", op="=", value=None),
+                    main.FilterCriteria(key="sender", op="!=", value=None),
+                ],
+                absent,
+            ),
+            ("WHERE FALSE", []),
+        )
+
+        # Invalid keys still raise ValueError even when value is None and column is absent
+        for bad_key in ("id", "embedding", "sender; DROP TABLE"):
+            with self.assertRaises(ValueError):
+                main.build_metadata_where({bad_key: None}, None, absent)
+            with self.assertRaises(ValueError):
+                main.build_metadata_where(
+                    None,
+                    [SimpleNamespace(key=bad_key, op="=", value=None)],
+                    absent,
+                )
+
     def test_build_metadata_where_in_uses_exact_any_set_matching_for_list_and_csv(self):
         existing = {"id", "document", "embedding", "tag"}
         where_sql, where_vals = main.build_metadata_where(
