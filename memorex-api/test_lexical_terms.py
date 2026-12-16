@@ -154,6 +154,195 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertTrue(any("ROLLBACK TO SAVEPOINT lexical_search" == sql for sql, _ in cur.executed))
         self.assertTrue(any("RELEASE SAVEPOINT lexical_search" == sql for sql, _ in cur.executed))
 
+    def test_search_category_uses_stored_document_tsv_without_inline_to_tsvector(self):
+        class _RecordingCursor:
+            def __init__(self):
+                self.executed = []
+                self._last_rows = []
+
+            def execute(self, sql, params=None):
+                self.executed.append((sql, params))
+                if "ORDER BY embedding" in sql:
+                    self._last_rows = [{"id": 1, "created_at": None, "distance": 0.2, "lexical_rank": 0.0}]
+                elif "ts_rank_cd" in sql:
+                    self._last_rows = [{"id": 2, "created_at": None, "distance": None, "lexical_rank": 0.75}]
+                else:
+                    self._last_rows = []
+
+            def fetchall(self):
+                return list(self._last_rows)
+
+        cur = _RecordingCursor()
+        with mock.patch.object(
+            main,
+            "table_search_metadata",
+            return_value=({"id", "document", "document_tsv", "project"}, True),
+        ):
+            results = main.search_category(
+                cur,
+                "agent",
+                "postgres index tuning",
+                "[0.1,0.2]",
+                5,
+                {"project": "alpha"},
+            )
+
+        lexical_calls = [(sql, params) for sql, params in cur.executed if "ts_rank_cd" in sql]
+        self.assertEqual(len(lexical_calls), 1)
+        lexical_sql, lexical_params = lexical_calls[0]
+        self.assertNotIn("to_tsvector(", lexical_sql)
+        self.assertIn("CROSS JOIN to_tsquery('simple', %s) AS q", lexical_sql)
+        self.assertIn("ts_rank_cd(t.document_tsv, q) AS lexical_rank", lexical_sql)
+        self.assertIn("AND t.document_tsv @@ q", lexical_sql)
+        self.assertEqual(lexical_params[0], "postgres:* | index:* | tuning:*")
+        self.assertEqual(lexical_params[1], "alpha")
+        self.assertEqual(len(lexical_params), 3)
+        self.assertEqual({row["id"] for row in results}, {1, 2})
+
+    def test_search_category_falls_back_to_inline_to_tsvector_when_document_tsv_absent(self):
+        class _RecordingCursor:
+            def __init__(self):
+                self.executed = []
+                self._last_rows = []
+
+            def execute(self, sql, params=None):
+                self.executed.append((sql, params))
+                if "ORDER BY embedding" in sql:
+                    self._last_rows = []
+                elif "ts_rank_cd" in sql:
+                    self._last_rows = [{"id": 7, "created_at": None, "distance": None, "lexical_rank": 0.5}]
+                else:
+                    self._last_rows = []
+
+            def fetchall(self):
+                return list(self._last_rows)
+
+        cur = _RecordingCursor()
+        with mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)):
+            results = main.search_category(
+                cur,
+                "agent",
+                "postgres index",
+                "[0.1,0.2]",
+                5,
+                None,
+            )
+
+        lexical_calls = [(sql, params) for sql, params in cur.executed if "ts_rank_cd" in sql]
+        self.assertEqual(len(lexical_calls), 1)
+        lexical_sql, lexical_params = lexical_calls[0]
+        self.assertIn("to_tsvector('simple', left(coalesce(document, ''),", lexical_sql)
+        self.assertNotIn("t.document_tsv", lexical_sql)
+        self.assertEqual(lexical_params[0], "postgres:* | index:*")
+        self.assertEqual(lexical_params[1], "postgres:* | index:*")
+        self.assertEqual(len(lexical_params), 3)
+        self.assertEqual([row["id"] for row in results], [7])
+
+    def test_document_tsv_excluded_from_metadata_projection_safe_key_and_filters(self):
+        self.assertIn("document_tsv", main.DISALLOWED_FILTER_KEYS)
+        self.assertIsNone(main.safe_metadata_key("document_tsv"))
+        self.assertIsNone(main.safe_metadata_key("DOCUMENT_TSV"))
+
+        projection = main.metadata_projection_for_columns(
+            {"id", "document", "document_tsv", "embedding", "project", "source"},
+            alias="t",
+        )
+        self.assertNotIn("document_tsv", projection)
+        self.assertIn("project", projection)
+        self.assertIn("source", projection)
+
+        with self.assertRaises(ValueError):
+            main.build_metadata_where(
+                {"document_tsv": "foo"},
+                None,
+                {"id", "document", "document_tsv", "project"},
+            )
+        with self.assertRaises(ValueError):
+            main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="document_tsv", op="=", value="foo")],
+                {"id", "document", "document_tsv", "project"},
+            )
+
+    def test_table_search_metadata_selects_index_based_on_document_tsv_presence(self):
+        class _MetaCursor:
+            def __init__(self, columns, ready):
+                self.columns = list(columns)
+                self.ready = ready
+                self.checked_indexes = []
+                self._one = None
+                self._all = []
+
+            def execute(self, sql, params=None):
+                if "SELECT to_regclass" in sql:
+                    self._one = {"table_ref": "memory_agent"}
+                elif "FROM information_schema.columns" in sql:
+                    self._all = [{"column_name": c} for c in self.columns]
+                elif "FROM pg_index" in sql:
+                    self.checked_indexes.append(params[0])
+                    self._one = {"ready": self.ready}
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return list(self._all)
+
+        with main.schema_cache_lock:
+            main.schema_cache.clear()
+        cur_with_col = _MetaCursor(["id", "document", "document_tsv"], ready=True)
+        cols, ready = main.table_search_metadata(cur_with_col, "memory_agent")
+        self.assertEqual(cur_with_col.checked_indexes, ["memory_agent_document_tsv_gin_idx"])
+        self.assertIn("document_tsv", cols)
+        self.assertTrue(ready)
+
+        with main.schema_cache_lock:
+            main.schema_cache.clear()
+        cur_without_col = _MetaCursor(["id", "document"], ready=True)
+        cols, ready = main.table_search_metadata(cur_without_col, "memory_agent")
+        self.assertEqual(cur_without_col.checked_indexes, ["memory_agent_document_50k_simple_tsv_idx"])
+        self.assertNotIn("document_tsv", cols)
+        self.assertTrue(ready)
+
+    def test_ensure_table_includes_generated_document_tsv_for_lexical_categories_only(self):
+        class _TableCursor:
+            def __init__(self):
+                self.executed = []
+
+            def execute(self, sql, params=None):
+                self.executed.append((sql, params))
+
+            def fetchall(self):
+                return [{"column_name": c} for c in (set(main.BASE_TABLE_COLUMNS) | set(main.CONTROL_COLUMNS.keys()))]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        with main.schema_cache_lock:
+            main.schema_cache.clear()
+        cur_lexical = _TableCursor()
+        conn_lexical = mock.MagicMock()
+        conn_lexical.cursor.return_value = cur_lexical
+        main._ensure_table(conn_lexical, "agent", {})
+        create_sql = next(sql for sql, _ in cur_lexical.executed if "CREATE TABLE IF NOT EXISTS" in sql)
+        self.assertIn("document_tsv tsvector GENERATED ALWAYS AS", create_sql)
+        self.assertIn("STORED", create_sql)
+
+        with main.schema_cache_lock:
+            main.schema_cache.clear()
+        cur_non_lexical = _TableCursor()
+        conn_non_lexical = mock.MagicMock()
+        conn_non_lexical.cursor.return_value = cur_non_lexical
+        with mock.patch.object(main, "LEXICAL_INDEX_CATEGORIES", set()):
+            main._ensure_table(conn_non_lexical, "agent", {})
+        create_sql_non_lexical = next(
+            sql for sql, _ in cur_non_lexical.executed if "CREATE TABLE IF NOT EXISTS" in sql
+        )
+        self.assertNotIn("document_tsv", create_sql_non_lexical)
+
 
 if __name__ == "__main__":
     unittest.main()

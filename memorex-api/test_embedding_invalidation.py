@@ -322,26 +322,108 @@ class SearchPipelineTests(unittest.TestCase):
 
         conn = MagicMock()
         conn.cursor.return_value = BootstrapCursor()
+        with main.schema_cache_lock:
+            main.schema_cache["memory_code"] = ({"id", "document"}, True)
         with patch.object(main, "get_db_connection") as db:
             db.return_value.__enter__.return_value = conn
             main.ensure_vector_indexes()
 
+        alter_column_calls = [
+            sql for sql, _ in executed_sql
+            if "ALTER TABLE memory_code ADD COLUMN IF NOT EXISTS document_tsv tsvector GENERATED ALWAYS AS" in sql
+            and "STORED" in sql
+        ]
+        self.assertEqual(len(alter_column_calls), 1)
+
         create_lexical_calls = [
             sql for sql, _ in executed_sql
-            if "CREATE INDEX CONCURRENTLY memory_code_document_50k_simple_tsv_idx ON memory_code USING gin" in sql
+            if "CREATE INDEX CONCURRENTLY memory_code_document_tsv_gin_idx ON memory_code USING gin (document_tsv)" in sql
         ]
         self.assertEqual(len(create_lexical_calls), 1)
 
+        drop_legacy_calls = [
+            sql for sql, _ in executed_sql
+            if "DROP INDEX CONCURRENTLY IF EXISTS memory_code_document_50k_simple_tsv_idx" in sql
+        ]
+        self.assertEqual(len(drop_legacy_calls), 1)
         with main.schema_cache_lock:
-            main.schema_cache.clear()
+            self.assertNotIn("memory_code", main.schema_cache)
+
         meta_cur = FakeSearchCursor(
             rows=[],
-            columns={"id", "document", "embedding", "embedding_status", "created_at"},
+            columns={"id", "document", "document_tsv", "embedding", "embedding_status", "created_at"},
             lexical_ready=True,
         )
         columns, lexical_ready = main.table_search_metadata(meta_cur, "memory_code")
         self.assertIn("document", columns)
+        self.assertIn("document_tsv", columns)
         self.assertTrue(lexical_ready)
+        pg_index_calls = [params for sql, params in meta_cur.executed if "FROM pg_index" in sql]
+        self.assertEqual(pg_index_calls, [("memory_code_document_tsv_gin_idx",)])
+
+    def test_ensure_vector_indexes_recreates_invalid_document_tsv_gin_index(self):
+        executed_sql = []
+
+        class InvalidIndexBootstrapCursor:
+            def __init__(self):
+                self._one = None
+                self._all = []
+
+            def execute(self, query, params=None):
+                executed_sql.append((query, params))
+                normalized = " ".join(query.split())
+                if "SELECT to_regclass(%s)" in normalized and params == ("public.memory_code",):
+                    self._one = {"to_regclass": "memory_code"}
+                elif "SELECT to_regclass(%s)" in normalized:
+                    self._one = {"to_regclass": "exists"}
+                elif "FROM information_schema.columns" in normalized:
+                    self._all = [
+                        {"column_name": "id"},
+                        {"column_name": "document"},
+                        {"column_name": "document_tsv"},
+                        {"column_name": "embedding"},
+                    ]
+                elif "FROM pg_index i" in normalized:
+                    self._one = {"ready": False}
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return list(self._all)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        conn = MagicMock()
+        conn.cursor.return_value = InvalidIndexBootstrapCursor()
+        with main.schema_cache_lock:
+            main.schema_cache["memory_code"] = ({"id", "document", "document_tsv"}, False)
+        with patch.object(main, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            main.ensure_vector_indexes()
+
+        self.assertFalse(any("ADD COLUMN IF NOT EXISTS document_tsv" in sql for sql, _ in executed_sql))
+        self.assertTrue(
+            any("DROP INDEX CONCURRENTLY IF EXISTS memory_code_document_tsv_gin_idx" in sql for sql, _ in executed_sql)
+        )
+        self.assertTrue(
+            any(
+                "CREATE INDEX CONCURRENTLY memory_code_document_tsv_gin_idx ON memory_code USING gin (document_tsv)" in sql
+                for sql, _ in executed_sql
+            )
+        )
+        self.assertTrue(
+            any(
+                "DROP INDEX CONCURRENTLY IF EXISTS memory_code_document_50k_simple_tsv_idx" in sql
+                for sql, _ in executed_sql
+            )
+        )
+        with main.schema_cache_lock:
+            self.assertNotIn("memory_code", main.schema_cache)
 
     def test_unembedded_code_row_returns_via_lexical_search(self):
         rows = [

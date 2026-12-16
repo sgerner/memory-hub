@@ -137,7 +137,7 @@ INTERNAL_METADATA_KEYS = [
     "embedding_error",
 ]
 ALLOWED_FILTER_OPERATORS = ("=", "!=", ">", ">=", "<", "<=", "in", "contains")
-DISALLOWED_FILTER_KEYS = {"id", "document", "embedding", *INTERNAL_METADATA_KEYS}
+DISALLOWED_FILTER_KEYS = {"id", "document", "document_tsv", "embedding", *INTERNAL_METADATA_KEYS}
 SAFE_METADATA_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 EMAIL_THREAD_MAX_LIMIT = 100
 EMAIL_THREAD_MAX_NODES = 250
@@ -417,7 +417,17 @@ def ensure_vector_indexes():
 
                     if category not in LEXICAL_INDEX_CATEGORIES:
                         continue
-                    lexical_index_name = f"{table_name}_document_50k_simple_tsv_idx"
+                    if "document_tsv" not in existing_cols:
+                        logger.info("Adding stored generated document_tsv column on %s", table_name)
+                        cur.execute(
+                            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS document_tsv tsvector "
+                            f"GENERATED ALWAYS AS (to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS}))) STORED"
+                        )
+                        existing_cols.add("document_tsv")
+                        _invalidate_schema_cache(table_name)
+
+                    lexical_index_name = f"{table_name}_document_tsv_gin_idx"
+                    legacy_lexical_index_name = f"{table_name}_document_50k_simple_tsv_idx"
                     cur.execute(
                         """
                         SELECT i.indisvalid AND i.indisready AS ready
@@ -435,9 +445,12 @@ def ensure_vector_indexes():
                     if not lexical_status:
                         logger.info("Creating lexical index %s on %s", lexical_index_name, table_name)
                         cur.execute(
-                            f"CREATE INDEX CONCURRENTLY {lexical_index_name} ON {table_name} USING gin (to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})))"
+                            f"CREATE INDEX CONCURRENTLY {lexical_index_name} ON {table_name} USING gin (document_tsv)"
                         )
                         logger.info("Lexical index ready: %s", lexical_index_name)
+
+                    cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {legacy_lexical_index_name}")
+                    _invalidate_schema_cache(table_name)
     except Exception as exc:
         logger.error("Vector index bootstrap failed: %s", exc)
 
@@ -1046,11 +1059,16 @@ def table_search_metadata(cur, table_name: str) -> tuple[set[str], bool]:
     if not cur.fetchone()["table_ref"]:
         return set(), False
     columns = existing_columns(cur, table_name)
+    lexical_index_name = (
+        f"{table_name}_document_tsv_gin_idx"
+        if "document_tsv" in columns
+        else f"{table_name}_document_50k_simple_tsv_idx"
+    )
     cur.execute(
         """SELECT i.indisvalid AND i.indisready AS ready
            FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
            WHERE c.relname = %s""",
-        (f"{table_name}_document_50k_simple_tsv_idx",),
+        (lexical_index_name,),
     )
     row = cur.fetchone()
     value = (columns, bool(row and row["ready"]))
@@ -1059,7 +1077,7 @@ def table_search_metadata(cur, table_name: str) -> tuple[set[str], bool]:
     return value
 
 def metadata_projection_for_columns(columns: set[str], alias: str = "t") -> str:
-    excluded = {"id", "document", "embedding", *INTERNAL_METADATA_KEYS}
+    excluded = {"id", "document", "document_tsv", "embedding", *INTERNAL_METADATA_KEYS}
     included = sorted(column for column in columns if column not in excluded)
     if not included:
         return "'{}'::jsonb AS metadata"
@@ -1296,7 +1314,7 @@ def put_cached_search(key: str, value: Dict[str, Any], *, use_redis: bool = True
 
 def safe_metadata_key(key: str) -> Optional[str]:
     safe_key = "".join([char for char in key if char.isalnum() or char == "_"]).lower()
-    if not safe_key or safe_key in INTERNAL_METADATA_KEYS or safe_key in {"id", "document", "embedding"}:
+    if not safe_key or safe_key in INTERNAL_METADATA_KEYS or safe_key in {"id", "document", "document_tsv", "embedding"}:
         return None
     return safe_key
 
@@ -1731,20 +1749,35 @@ def search_category(
             return combine_candidates(category, rows, limit, recency_decay, explain=explain)
         lexical_timeout_ms = min(SEARCH_LEXICAL_TIMEOUT_MS, remaining_ms)
 
-    lexical_query = f"""
-        SELECT id, created_at,
-               NULL::double precision AS distance,
-               ts_rank_cd(to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})), to_tsquery('simple', %s)) AS lexical_rank
-        FROM {table_name} t
-        {where_sql}
-        {"AND" if where_sql else "WHERE"} to_tsquery('simple', %s) @@ to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS}))
-        ORDER BY lexical_rank DESC
-        LIMIT %s
-    """
+    if "document_tsv" in existing_cols:
+        lexical_query = f"""
+            SELECT t.id, t.created_at,
+                   NULL::double precision AS distance,
+                   ts_rank_cd(t.document_tsv, q) AS lexical_rank
+            FROM {table_name} t
+            CROSS JOIN to_tsquery('simple', %s) AS q
+            {where_sql}
+            {"AND" if where_sql else "WHERE"} t.document_tsv @@ q
+            ORDER BY lexical_rank DESC
+            LIMIT %s
+        """
+        lexical_params = [lexical_tsquery] + where_vals + [lexical_limit]
+    else:
+        lexical_query = f"""
+            SELECT id, created_at,
+                   NULL::double precision AS distance,
+                   ts_rank_cd(to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})), to_tsquery('simple', %s)) AS lexical_rank
+            FROM {table_name} t
+            {where_sql}
+            {"AND" if where_sql else "WHERE"} to_tsquery('simple', %s) @@ to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS}))
+            ORDER BY lexical_rank DESC
+            LIMIT %s
+        """
+        lexical_params = [lexical_tsquery] + where_vals + [lexical_tsquery, lexical_limit]
     cur.execute("SAVEPOINT lexical_search")
     try:
         cur.execute(f"SET LOCAL statement_timeout = {lexical_timeout_ms}")
-        cur.execute(lexical_query, [lexical_tsquery] + where_vals + [lexical_tsquery, lexical_limit])
+        cur.execute(lexical_query, lexical_params)
         rows.extend(cur.fetchall())
         if deadline is None:
             cur.execute("SET LOCAL statement_timeout = 0")
@@ -1907,13 +1940,19 @@ def _ensure_table(conn, category: str, metadata: Dict[str, Any]):
         # A queued ALTER behind pg_dump would also block subsequent readers.
         cur.execute("SET LOCAL lock_timeout = '1s'")
         # Create table if not exists
+        document_tsv_ddl = (
+            f",\n                document_tsv tsvector GENERATED ALWAYS AS "
+            f"(to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS}))) STORED"
+            if category in LEXICAL_INDEX_CATEGORIES
+            else ""
+        )
         cur.execute(f'''
             CREATE TABLE IF NOT EXISTS {table_name} (
                 id SERIAL PRIMARY KEY,
                 document TEXT NOT NULL,
                 embedding vector({EMBEDDING_DIMS}),
                 created_at TEXT,
-                updated_at TEXT
+                updated_at TEXT{document_tsv_ddl}
             )
         ''')
         
