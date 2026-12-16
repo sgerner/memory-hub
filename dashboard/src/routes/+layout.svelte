@@ -84,7 +84,7 @@
 			</button>
 		{/if}
 	</header>
-	<div class="min-w-0 px-5 pt-5 pb-28 sm:px-9 lg:px-14 lg:py-12 xl:px-20">
+	<div class="min-w-0 px-5 pt-5 pb-[calc(7rem+env(safe-area-inset-bottom))] sm:px-9 lg:px-14 lg:py-12 xl:px-20">
 		{#if page.url.pathname === '/'}
 			<div id="health" class="mx-auto max-w-5xl">
 				{#if expanded}
