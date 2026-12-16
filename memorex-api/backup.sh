@@ -290,9 +290,14 @@ stage_settings_archive() {
 
   copy_optional_file "$EMAIL_WORKER_SOURCE/accounts.json" "$stage_dir" "email-worker/accounts.json" || return 1
   copy_optional_file "$EMAIL_WORKER_SOURCE/state.json" "$stage_dir" "email-worker/state.json" || return 1
+  copy_optional_file "$EMAIL_WORKER_SOURCE/dead-letter.json" "$stage_dir" "email-worker/dead-letter.json" || return 1
+  copy_optional_file "$EMAIL_WORKER_SOURCE/header-repair-state.json" "$stage_dir" "email-worker/header-repair-state.json" || return 1
   copy_optional_file "$DOCS_WORKER_SOURCE/state.json" "$stage_dir" "docs-worker/state.json" || return 1
+  copy_optional_file "$DOCS_WORKER_SOURCE/state.pending" "$stage_dir" "docs-worker/state.pending" || return 1
   copy_optional_file "$OBSIDIAN_WORKER_SOURCE/state.json" "$stage_dir" "obsidian-worker/state.json" || return 1
+  copy_optional_file "$OBSIDIAN_WORKER_SOURCE/state.pending" "$stage_dir" "obsidian-worker/state.pending" || return 1
   copy_optional_file "$GITHUB_WORKER_SOURCE/state.json" "$stage_dir" "github-worker/state.json" || return 1
+  copy_optional_file "$GITHUB_WORKER_SOURCE/state.pending" "$stage_dir" "github-worker/state.pending" || return 1
 
   (cd "$stage_dir" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$paths_file" || return 1
 

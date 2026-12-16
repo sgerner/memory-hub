@@ -18,8 +18,9 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 __all__ = ["run"]
@@ -144,6 +145,12 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     created_at TEXT NOT NULL
 );
 """
+_SCHEMA_VERSION = 1
+_SCHEMA_STATEMENTS = tuple(
+    stmt.strip() for stmt in _SCHEMA.split(";") if stmt.strip()
+)
+_INIT_LOCK = threading.Lock()
+_INITIALIZED = {}
 
 
 def _fail(message):
@@ -152,6 +159,12 @@ def _fail(message):
 
 def _utc_now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def _next_day(iso_day):
+    if iso_day == "9999-12-31":
+        return "9999-12-32"
+    return (date.fromisoformat(iso_day) + timedelta(days=1)).isoformat()
 
 
 def _canonical_json(value):
@@ -787,11 +800,46 @@ def _validated_db_path(db):
     return db
 
 
+def _file_id(path: Path):
+    try:
+        st = path.stat()
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _ensure_initialized(conn, path: Path):
+    key = str(path.resolve())
+    fid = _file_id(path)
+    with _INIT_LOCK:
+        if fid is not None and _INITIALIZED.get(key) == fid:
+            return
+        if conn.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.Error:
+                pass
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if conn.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
+                    for stmt in _SCHEMA_STATEMENTS:
+                        conn.execute(stmt)
+                    conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+                conn.execute("COMMIT")
+            except BaseException:
+                _rollback_quietly(conn)
+                raise
+        fid = _file_id(path)
+        if fid is not None:
+            _INITIALIZED[key] = fid
+
+
 def _connect(db):
     db = _validated_db_path(db)
     conn = None
     try:
         if db == ":memory:":
+            path = None
             conn = sqlite3.connect(":memory:", timeout=5.0, isolation_level=None)
         else:
             path = Path(db).expanduser()
@@ -804,13 +852,12 @@ def _connect(db):
             conn = sqlite3.connect(str(path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.Error:
-            pass
         conn.execute("PRAGMA synchronous=FULL")
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.executescript(_SCHEMA)
+        if path is None:
+            conn.executescript(_SCHEMA)
+        else:
+            _ensure_initialized(conn, path)
     except ValueError:
         if conn is not None:
             conn.close()
@@ -1133,7 +1180,7 @@ def _do_list(conn, fields, specials):
             today = date.today().isoformat()
             placeholders = ", ".join("?" for _ in _TERMINAL_STATUSES)
             conditions.append(
-                f"due_date IS NOT NULL AND substr(due_date, 1, 10) < ?"
+                f"due_date IS NOT NULL AND due_date < ?"
                 f" AND status NOT IN ({placeholders})"
             )
             params.append(today)
@@ -1148,23 +1195,23 @@ def _do_list(conn, fields, specials):
 
     exact = _due_date_param("due_exact")
     if exact is not None:
-        conditions.append("substr(due_date, 1, 10) = ?")
-        params.append(exact)
+        conditions.append("due_date >= ? AND due_date < ?")
+        params.extend((exact, _next_day(exact)))
     before = _due_date_param("due_before")
     if before is not None:
-        conditions.append("substr(due_date, 1, 10) < ?")
+        conditions.append("due_date < ?")
         params.append(before)
     on_before = _due_date_param("due_on_or_before")
     if on_before is not None:
-        conditions.append("substr(due_date, 1, 10) <= ?")
-        params.append(on_before)
+        conditions.append("due_date < ?")
+        params.append(_next_day(on_before))
     after = _due_date_param("due_after")
     if after is not None:
-        conditions.append("substr(due_date, 1, 10) > ?")
-        params.append(after)
+        conditions.append("due_date >= ?")
+        params.append(_next_day(after))
     on_after = _due_date_param("due_on_or_after")
     if on_after is not None:
-        conditions.append("substr(due_date, 1, 10) >= ?")
+        conditions.append("due_date >= ?")
         params.append(on_after)
 
     sort_col, descending = _parse_sort(specials.get("sort"))
@@ -1406,11 +1453,11 @@ def brief(db, args):
                    count(*) OVER () AS total
             FROM work_items
             WHERE status NOT IN ({placeholders}) AND (? IS NULL OR owner=?)
-            ORDER BY CASE WHEN substr(due_date,1,10) <= ? THEN 0
+            ORDER BY CASE WHEN due_date < ? THEN 0
                           WHEN status='blocked' THEN 1
                           WHEN due_date IS NOT NULL THEN 2 ELSE 3 END,
                      due_date, updated_at DESC, id
-            LIMIT ?""", (*terminal, owner, owner, today, limit)).fetchall()
+            LIMIT ?""", (*terminal, owner, owner, _next_day(today), limit)).fetchall()
         return {"as_of_utc":today, "unresolved": rows[0]["total"] if rows else 0,
                 "items":[{k: row[k] for k in row.keys() if k != "total" and row[k]} for row in rows]}
     finally:

@@ -58,6 +58,8 @@ CATEGORY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 MEMORY_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 METADATA_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 OVERVIEW_CONCURRENCY_LIMIT = 8
+COMPACT_DOCUMENT_MAX_CHARS = 1024
+OVERVIEW_DOCUMENT_MAX_CHARS = 260
 logger = logging.getLogger(__name__)
 
 MANAGED_METADATA = {
@@ -717,6 +719,15 @@ class MemoryRecall(BaseModel):
             raise ValueError("min_score must be a number between 0.0 and 1.0")
         return float(value)
 
+    @field_validator("document_max_chars", mode="before")
+    @classmethod
+    def document_max_chars_is_int(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("document_max_chars must be an integer between 1 and 500000")
+        return value
+
     @field_validator("categories")
     @classmethod
     def categories_are_valid(cls, value: list[str] | None) -> list[str] | None:
@@ -850,10 +861,17 @@ class MemoryService:
         ]))
         if not categories:
             raise HTTPException(422, "No enabled categories for this profile")
-        if request.include_inactive:
-            candidate_limit = request.limit
-        else:
+        score_cutoff = request.min_score if request.min_score is not None and request.min_score > 0.0 else None
+        needs_headroom = (
+            not request.include_inactive
+            or (request.compact and "agent" in categories)
+            or score_cutoff is not None
+            or bool(request.project)
+        )
+        if needs_headroom:
             candidate_limit = min(100, request.limit + max(5, request.limit // 2))
+        else:
+            candidate_limit = request.limit
         payload = request.model_dump(exclude={"categories", "profile", "compact", "document_max_chars", "min_score"})
         if request.project is None:
             payload.pop("project")
@@ -861,6 +879,11 @@ class MemoryService:
             payload.pop("explain", None)
         payload["metadata"] = request.metadata or None
         payload["limit"] = candidate_limit
+        backend_document_max_chars = request.document_max_chars
+        if backend_document_max_chars is None and request.compact:
+            backend_document_max_chars = COMPACT_DOCUMENT_MAX_CHARS
+        if backend_document_max_chars is not None:
+            payload["document_max_chars"] = backend_document_max_chars
 
         async def single(category: str) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
             result = await self.backend.post("/search", {**payload, "category": category})
@@ -943,7 +966,6 @@ class MemoryService:
             if request.explain
             else None
         )
-        score_cutoff = request.min_score if request.min_score is not None and request.min_score > 0.0 else None
         for row in rows:
             if row.get("category") not in searched:
                 if dropped is not None:
@@ -972,6 +994,7 @@ class MemoryService:
                         key = (
                             meta.get("project") or meta.get("repo") or meta.get("repository")
                             or meta.get("enrichment_project"),
+                            lifecycle_status_for(row),
                             hashlib.sha256(full_summary.encode("utf-8")).digest(),
                         )
                         if key in seen:
@@ -1114,18 +1137,15 @@ class MemoryService:
         start_id = str(start.get("id") if start.get("id") is not None else memory_id)
         start = {**start, "category": category, "id": start_id}
 
-        visited: set[tuple[str, str]] = {(category, start_id)}
-        hops_used = 0
-        truncated = False
-        broken_link = False
-
         async def walk(
             origin: dict[str, Any],
             category_key: str,
             id_key: str,
-        ) -> list[dict[str, Any]]:
-            nonlocal hops_used, truncated, broken_link
+        ) -> tuple[list[dict[str, Any]], bool, bool]:
+            visited: set[tuple[str, str]] = {(category, start_id)}
             collected: list[dict[str, Any]] = []
+            walk_truncated = False
+            walk_broken_link = False
             current = origin
             while True:
                 link = _linked_memory_ref(
@@ -1138,10 +1158,10 @@ class MemoryService:
                     break
                 next_key = (link["category"], link["id"])
                 if next_key in visited:
-                    truncated = True
+                    walk_truncated = True
                     break
-                if hops_used >= max_hops:
-                    truncated = True
+                if len(collected) >= max_hops:
+                    walk_truncated = True
                     break
                 try:
                     nxt = await self.get_memory(
@@ -1152,7 +1172,7 @@ class MemoryService:
                     )
                 except HTTPException as exc:
                     if exc.status_code in (404, 422):
-                        broken_link = True
+                        walk_broken_link = True
                         break
                     raise
                 nxt_id = str(nxt.get("id") if nxt.get("id") is not None else link["id"])
@@ -1160,22 +1180,58 @@ class MemoryService:
                 nxt = {**nxt, "category": nxt_category, "id": nxt_id}
                 resolved_key = (nxt_category, nxt_id)
                 if resolved_key in visited:
-                    truncated = True
+                    walk_truncated = True
                     break
                 visited.add(resolved_key)
-                hops_used += 1
                 collected.append(nxt)
                 current = nxt
-            return collected
+            return collected, walk_truncated, walk_broken_link
 
-        # Walk forward first so callers starting from an older record reach the active head
-        # within the hop budget, then walk backward to fill in earlier revisions.
-        forward = await walk(start, "superseded_by_category", "superseded_by_id")
-        backward = await walk(start, "supersedes_category", "supersedes_id")
+        # Walk forward and backward concurrently, then reconcile with a forward-first
+        # hop budget so callers starting from an older record still prioritize reaching
+        # the active head while halving sequential HTTP wait time on bidirectional chains.
+        (forward, forward_truncated, forward_broken_link), (
+            backward,
+            backward_truncated,
+            backward_broken_link,
+        ) = await asyncio.gather(
+            walk(start, "superseded_by_category", "superseded_by_id"),
+            walk(start, "supersedes_category", "supersedes_id"),
+        )
 
-        ordered = list(reversed(backward)) + [start] + forward
+        forward_visited: set[tuple[str, str]] = {(category, start_id)}
+        for row in forward:
+            forward_visited.add((row["category"], row["id"]))
+
+        remaining_budget = max_hops - len(forward)
+        kept_backward: list[dict[str, Any]] = []
+        truncated = forward_truncated
+        broken_link = forward_broken_link
+        stopped_early = False
+
+        for row in backward:
+            if (row["category"], row["id"]) in forward_visited:
+                truncated = True
+                stopped_early = True
+                break
+            if len(kept_backward) >= remaining_budget:
+                truncated = True
+                stopped_early = True
+                break
+            kept_backward.append(row)
+
+        if not stopped_early:
+            if backward_truncated:
+                truncated = True
+            elif backward_broken_link:
+                if len(kept_backward) < remaining_budget:
+                    broken_link = True
+                else:
+                    truncated = True
+
+        ordered = list(reversed(kept_backward)) + [start] + forward
         items = [_compact_history_item(row) for row in ordered]
-        requested_index = len(backward)
+        requested_index = len(kept_backward)
         head_item = items[-1]
         return {
             "items": items,
@@ -1192,7 +1248,24 @@ class MemoryService:
             "broken_link": broken_link,
         }
 
-    async def overview(self, sample_limit: int = 20) -> dict[str, Any]:
+    async def overview(
+        self,
+        sample_limit: int = 20,
+        document_max_chars: int | None = OVERVIEW_DOCUMENT_MAX_CHARS,
+    ) -> dict[str, Any]:
+        effective_max_chars = (
+            OVERVIEW_DOCUMENT_MAX_CHARS if document_max_chars is None else document_max_chars
+        )
+        if (
+            isinstance(effective_max_chars, bool)
+            or not isinstance(effective_max_chars, int)
+            or effective_max_chars < 1
+            or effective_max_chars > 500000
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="document_max_chars must be between 1 and 500000",
+            )
         categories: dict[str, Any] = {}
         loaded_statuses: dict[str, int] = {}
         semaphore = asyncio.Semaphore(OVERVIEW_CONCURRENCY_LIMIT)
@@ -1201,7 +1274,12 @@ class MemoryService:
             async with semaphore:
                 try:
                     result = await self.backend.get(
-                        f"/memories/{category}", {"limit": sample_limit, "offset": 0}
+                        f"/memories/{category}",
+                        {
+                            "limit": sample_limit,
+                            "offset": 0,
+                            "document_max_chars": effective_max_chars,
+                        },
                     )
                 except (HTTPException, httpx.HTTPError):
                     return {"memories": [], "loaded": 0, "error": "unavailable"}
@@ -1558,11 +1636,24 @@ async def memory_thread(memory_id: str, offset: int = 0, limit: int = 10) -> dic
 
 
 @mcp.tool()
-async def memory_overview(sample_limit: int = 10) -> dict[str, Any]:
+async def memory_overview(
+    sample_limit: int = 10,
+    document_max_chars: int | None = OVERVIEW_DOCUMENT_MAX_CHARS,
+) -> dict[str, Any]:
     """Return a compact category overview and recent memory sample."""
     if sample_limit < 1 or sample_limit > 100:
         raise ValueError("sample_limit must be between 1 and 100")
-    return await service.overview(sample_limit)
+    effective_max_chars = (
+        OVERVIEW_DOCUMENT_MAX_CHARS if document_max_chars is None else document_max_chars
+    )
+    if (
+        isinstance(effective_max_chars, bool)
+        or not isinstance(effective_max_chars, int)
+        or effective_max_chars < 1
+        or effective_max_chars > 500000
+    ):
+        raise ValueError("document_max_chars must be between 1 and 500000")
+    return await service.overview(sample_limit, document_max_chars=effective_max_chars)
 
 
 @mcp.tool()
@@ -1793,13 +1884,28 @@ async def recall_memory(request: MemoryRecall) -> dict[str, Any]:
 
 
 @app.get("/v1/overview", dependencies=[Depends(require_gateway_token)])
-async def overview(sample_limit: int = 20) -> dict[str, Any]:
+async def overview(
+    sample_limit: int = 20,
+    document_max_chars: int | None = OVERVIEW_DOCUMENT_MAX_CHARS,
+) -> dict[str, Any]:
     if sample_limit < 1 or sample_limit > 100:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="sample_limit must be between 1 and 100",
         )
-    return await service.overview(sample_limit)
+    effective_max_chars = (
+        OVERVIEW_DOCUMENT_MAX_CHARS if document_max_chars is None else document_max_chars
+    )
+    if (
+        isinstance(effective_max_chars, bool)
+        or effective_max_chars < 1
+        or effective_max_chars > 500000
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="document_max_chars must be between 1 and 500000",
+        )
+    return await service.overview(sample_limit, document_max_chars=effective_max_chars)
 
 
 @app.get("/v1/queue-status", dependencies=[Depends(require_gateway_token)])

@@ -1916,6 +1916,223 @@ def test_recall_bounds_candidate_limit(monkeypatch):
     assert [payload["limit"] for payload in search_multi_calls] == [10, 5, 75, 50]
 
 
+def test_recall_include_inactive_keeps_headroom_for_post_filters(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class HeadroomBackend:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict]] = []
+
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            limit = payload["limit"]
+            if path == "/search" and payload.get("category") == "emails":
+                return {
+                    "results": [
+                        {"id": f"email-{i}", "document": f"mail {i}", "metadata": {}, "score": 0.9 - i * 0.05}
+                        for i in range(limit)
+                    ]
+                }
+            # Mix of unscored, low-score, duplicate, archived, and active rows so
+            # post-filtering drops rows and requires headroom to fill limit=3.
+            rows = [
+                {
+                    "id": "archived-dup-1",
+                    "category": "agent",
+                    "document": "Deploy checklist",
+                    "metadata": {"lifecycle_status": "archived", "project": "alpha"},
+                    "score": 0.95,
+                },
+                {
+                    "id": "archived-dup-2",
+                    "category": "agent",
+                    "document": "Deploy checklist",
+                    "metadata": {"lifecycle_status": "archived", "project": "alpha"},
+                    "score": 0.92,
+                },
+                {
+                    "id": "unscored-row",
+                    "category": "agent",
+                    "document": "Unscored note",
+                    "metadata": {"lifecycle_status": "active", "project": "alpha"},
+                },
+                {
+                    "id": "low-score-row",
+                    "category": "agent",
+                    "document": "Low score note",
+                    "metadata": {"lifecycle_status": "active", "project": "alpha"},
+                    "score": 0.2,
+                },
+                {
+                    "id": "other-project-row",
+                    "category": "agent",
+                    "document": "Other project note",
+                    "metadata": {"lifecycle_status": "active", "project": "beta"},
+                    "score": 0.9,
+                },
+                {
+                    "id": "active-same-summary",
+                    "category": "agent",
+                    "document": "Deploy checklist",
+                    "metadata": {"lifecycle_status": "active", "project": "alpha"},
+                    "score": 0.85,
+                },
+                {
+                    "id": "active-missing-status-dup",
+                    "category": "agent",
+                    "document": "Deploy checklist",
+                    "metadata": {"project": "alpha"},
+                    "score": 0.84,
+                },
+                {
+                    "id": "active-third",
+                    "category": "agent",
+                    "document": "Rollback runbook",
+                    "metadata": {"lifecycle_status": "active", "project": "alpha"},
+                    "score": 0.8,
+                },
+            ]
+            return {"results": rows[:limit]}
+
+    backend = HeadroomBackend()
+    module.service.backend = backend
+
+    with TestClient(module.app) as client:
+        # 1. include_inactive=True + compact=True on agent: gets headroom (3 + 5 = 8),
+        #    deduplicates archived-dup-2 against archived-dup-1, keeps active-same-summary
+        #    even though archived-dup-1 ranked above it, and deduplicates missing-status active
+        #    against explicit active.
+        compact_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "deploy",
+                "categories": ["agent"],
+                "include_inactive": True,
+                "compact": True,
+                "limit": 3,
+                "explain": True,
+            },
+        )
+        assert compact_resp.status_code == 200
+        compact_body = compact_resp.json()
+        assert compact_body["explanation"]["scope"]["candidate_limit"] == 8
+        assert [row["id"] for row in compact_body["results"]] == [
+            "archived-dup-1",
+            "unscored-row",
+            "low-score-row",
+        ]
+        assert compact_body["explanation"]["dropped"]["duplicate_summary"] == 2
+
+        # 2. Archived hit ranked above active hit with identical summary must not drop active hit.
+        compact_min_score_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "deploy",
+                "categories": ["agent"],
+                "include_inactive": True,
+                "compact": True,
+                "min_score": 0.5,
+                "project": "alpha",
+                "limit": 3,
+                "explain": True,
+            },
+        )
+        assert compact_min_score_resp.status_code == 200
+        cms_body = compact_min_score_resp.json()
+        assert cms_body["explanation"]["scope"]["candidate_limit"] == 8
+        assert [row["id"] for row in cms_body["results"]] == [
+            "archived-dup-1",
+            "active-same-summary",
+            "active-third",
+        ]
+        assert cms_body["explanation"]["dropped"] == {
+            "category_excluded": 0,
+            "inactive": 0,
+            "project_mismatch": 1,
+            "below_min_score": 2,
+            "duplicate_summary": 2,
+            "limit_trimmed": 0,
+        }
+
+        # 3. include_inactive=True + min_score > 0 (non-compact): gets headroom so unscored/low-score rows don't starve limit.
+        min_score_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "deploy",
+                "categories": ["agent"],
+                "include_inactive": True,
+                "compact": False,
+                "min_score": 0.5,
+                "limit": 3,
+                "explain": True,
+            },
+        )
+        assert min_score_resp.status_code == 200
+        ms_body = min_score_resp.json()
+        assert ms_body["explanation"]["scope"]["candidate_limit"] == 8
+        assert [row["id"] for row in ms_body["results"]] == [
+            "archived-dup-1",
+            "archived-dup-2",
+            "other-project-row",
+        ]
+
+        # 4. include_inactive=True + min_score=0.0 (no cutoff): keeps candidate_limit == request.limit.
+        zero_score_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "deploy",
+                "categories": ["agent"],
+                "include_inactive": True,
+                "compact": False,
+                "min_score": 0.0,
+                "limit": 3,
+                "explain": True,
+            },
+        )
+        assert zero_score_resp.status_code == 200
+        assert zero_score_resp.json()["explanation"]["scope"]["candidate_limit"] == 3
+
+        # 5. include_inactive=True + project filter (non-compact): gets headroom.
+        project_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "deploy",
+                "categories": ["agent"],
+                "include_inactive": True,
+                "compact": False,
+                "project": "alpha",
+                "limit": 3,
+                "explain": True,
+            },
+        )
+        assert project_resp.status_code == 200
+        assert project_resp.json()["explanation"]["scope"]["candidate_limit"] == 8
+
+        # 6. include_inactive=True + compact=True on non-agent category: keeps candidate_limit == request.limit.
+        emails_compact_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "deploy",
+                "categories": ["emails"],
+                "include_inactive": True,
+                "compact": True,
+                "limit": 3,
+                "explain": True,
+            },
+        )
+        assert emails_compact_resp.status_code == 200
+        assert emails_compact_resp.json()["explanation"]["scope"]["candidate_limit"] == 3
+
+    assert [payload["limit"] for _, payload in backend.calls] == [8, 8, 8, 3, 8, 3]
+
+
 @pytest.mark.parametrize(
     "valid_id",
     ["42", "recent-1", "mem_123", "A", "a" * 128],
@@ -2863,7 +3080,7 @@ def test_recall_document_max_chars_truncation_and_validation(monkeypatch):
         )
         assert res_truncated.status_code == 200
         _, backend_payload = module.service.backend.calls[-1]
-        assert "document_max_chars" not in backend_payload
+        assert backend_payload["document_max_chars"] == 1500
         results = res_truncated.json()["results"]
         assert len(results) == 3
         assert results[0]["document"] == long_doc[:1500]
@@ -2888,13 +3105,14 @@ def test_recall_document_max_chars_truncation_and_validation(monkeypatch):
         assert len(first_no_explain["document"]) == 1500
         assert "explanation" not in first_no_explain
 
-        # Omitting document_max_chars preserves the full document
+        # Omitting document_max_chars preserves the full document and omits backend cap
         res_full = client.post(
             "/v1/recall",
             headers=headers,
             json={"query": "spec", "categories": ["documents"]},
         )
         assert res_full.status_code == 200
+        assert "document_max_chars" not in module.service.backend.calls[-1][1]
         assert res_full.json()["results"][0]["document"] == long_doc
 
         # Boundary values: 1 and 500000 succeed
@@ -2908,8 +3126,8 @@ def test_recall_document_max_chars_truncation_and_validation(monkeypatch):
             expected_len = min(len(long_doc), boundary)
             assert len(res_ok.json()["results"][0]["document"]) == expected_len
 
-        # Out-of-range values return 422
-        for invalid in (0, -5, 500001):
+        # Out-of-range and boolean values return 422
+        for invalid in (0, -5, 500001, True, False):
             res_bad = client.post(
                 "/v1/recall",
                 headers=headers,
@@ -3713,6 +3931,310 @@ def test_memory_history_handles_max_hops_cycles_broken_links_and_validation(monk
         assert client.get("/v1/memories/agent/1/history?max_hops=51", headers=headers).status_code == 422
 
 
+def test_memory_history_walks_forward_and_backward_concurrently(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    records = {
+        ("agent", "1"): {
+            "id": "1",
+            "document": "hop 1",
+            "metadata": {"lifecycle_status": "archived", "superseded_by_category": "agent", "superseded_by_id": "2"},
+        },
+        ("agent", "2"): {
+            "id": "2",
+            "document": "hop 2",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "1",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "3",
+            },
+        },
+        ("agent", "3"): {
+            "id": "3",
+            "document": "hop 3 (start)",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "2",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "4",
+            },
+        },
+        ("agent", "4"): {
+            "id": "4",
+            "document": "hop 4",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "3",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "5",
+            },
+        },
+        ("agent", "5"): {
+            "id": "5",
+            "document": "hop 5",
+            "metadata": {"lifecycle_status": "active", "supersedes_category": "agent", "supersedes_id": "4"},
+        },
+    }
+
+    first_hop_ids = {"2", "4"}
+    arrived: set[str] = set()
+    both_started: asyncio.Event | None = None
+    in_flight = 0
+    max_in_flight = 0
+
+    class ConcurrentBarrierBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            nonlocal both_started, in_flight, max_in_flight
+            self.calls.append((path, params or {}))
+            parts = path.split("/")
+            if len(parts) == 4 and parts[1] == "memories":
+                key = (parts[2], parts[3])
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                try:
+                    if parts[3] in first_hop_ids:
+                        if both_started is None:
+                            both_started = asyncio.Event()
+                        arrived.add(parts[3])
+                        if arrived >= first_hop_ids:
+                            both_started.set()
+                        else:
+                            await asyncio.wait_for(both_started.wait(), timeout=1.0)
+                    if key in records:
+                        return {"memory": records[key]}
+                    raise HTTPException(status_code=404, detail="Memory not found")
+                finally:
+                    in_flight -= 1
+            return await super().get(path, params)
+
+    module.service.backend = ConcurrentBarrierBackend()
+
+    with TestClient(module.app) as client:
+        resp = client.get("/v1/memories/agent/3/history", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [item["id"] for item in body["items"]] == ["1", "2", "3", "4", "5"]
+        assert body["requested_index"] == 2
+        assert body["truncated"] is False
+        assert body["broken_link"] is False
+        assert arrived == first_hop_ids
+        assert max_in_flight >= 2
+
+
+def test_memory_history_concurrent_reconciliation_forward_first_cycles_and_broken_links(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    records = {
+        # Bidirectional 5-node chain: 1 <-> 2 <-> 3 <-> 4 <-> 5
+        ("agent", "1"): {
+            "id": "1",
+            "document": "hop 1",
+            "metadata": {"lifecycle_status": "archived", "superseded_by_category": "agent", "superseded_by_id": "2"},
+        },
+        ("agent", "2"): {
+            "id": "2",
+            "document": "hop 2",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "1",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "3",
+            },
+        },
+        ("agent", "3"): {
+            "id": "3",
+            "document": "hop 3",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "2",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "4",
+            },
+        },
+        ("agent", "4"): {
+            "id": "4",
+            "document": "hop 4",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "3",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "5",
+            },
+        },
+        ("agent", "5"): {
+            "id": "5",
+            "document": "hop 5",
+            "metadata": {"lifecycle_status": "active", "supersedes_category": "agent", "supersedes_id": "4"},
+        },
+        # Cross-walk cycle: x2 -> forward x3 -> x4; x2 -> backward x1 -> x4 (no single-direction cycle)
+        ("agent", "x1"): {
+            "id": "x1",
+            "document": "cross 1",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "x4",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "x2",
+            },
+        },
+        ("agent", "x2"): {
+            "id": "x2",
+            "document": "cross 2",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "x1",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "x3",
+            },
+        },
+        ("agent", "x3"): {
+            "id": "x3",
+            "document": "cross 3",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "x2",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "x4",
+            },
+        },
+        ("agent", "x4"): {
+            "id": "x4",
+            "document": "cross 4",
+            "metadata": {"lifecycle_status": "active"},
+        },
+        # Backward broken link after one valid backward hop: missing-0 <- m1 <- m2 -> m3
+        ("agent", "m1"): {
+            "id": "m1",
+            "document": "m1",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "missing-0",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "m2",
+            },
+        },
+        ("agent", "m2"): {
+            "id": "m2",
+            "document": "m2",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "m1",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "m3",
+            },
+        },
+        ("agent", "m3"): {
+            "id": "m3",
+            "document": "m3",
+            "metadata": {"lifecycle_status": "active", "supersedes_category": "agent", "supersedes_id": "m2"},
+        },
+        # Immediate backward broken link: missing-z0 <- z1 -> z2
+        ("agent", "z1"): {
+            "id": "z1",
+            "document": "z1",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "missing-z0",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "z2",
+            },
+        },
+        ("agent", "z2"): {
+            "id": "z2",
+            "document": "z2",
+            "metadata": {"lifecycle_status": "active", "supersedes_category": "agent", "supersedes_id": "z1"},
+        },
+    }
+
+    class ReconciliationBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            self.calls.append((path, params or {}))
+            parts = path.split("/")
+            if len(parts) == 4 and parts[1] == "memories":
+                key = (parts[2], parts[3])
+                if key in records:
+                    return {"memory": records[key]}
+                raise HTTPException(status_code=404, detail="Memory not found")
+            return await super().get(path, params)
+
+    module.service.backend = ReconciliationBackend()
+
+    with TestClient(module.app) as client:
+        # Forward-first truncation: forward takes 2 hops (4, 5), backward gets remaining 1 hop (2)
+        resp = client.get("/v1/memories/agent/3/history?max_hops=3", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [item["id"] for item in body["items"]] == ["2", "3", "4", "5"]
+        assert body["requested_index"] == 1
+        assert body["truncated"] is True
+        assert body["broken_link"] is False
+
+        # Forward uses entire budget (max_hops=2): backward hops are discarded cleanly
+        resp_full_fwd = client.get("/v1/memories/agent/3/history?max_hops=2", headers=headers)
+        assert resp_full_fwd.status_code == 200
+        body_full_fwd = resp_full_fwd.json()
+        assert [item["id"] for item in body_full_fwd["items"]] == ["3", "4", "5"]
+        assert body_full_fwd["requested_index"] == 0
+        assert body_full_fwd["truncated"] is True
+        assert body_full_fwd["broken_link"] is False
+
+        # Cross-walk cycle stops before duplicating x4 and sets truncated=True
+        resp_cross = client.get("/v1/memories/agent/x2/history", headers=headers)
+        assert resp_cross.status_code == 200
+        body_cross = resp_cross.json()
+        assert [item["id"] for item in body_cross["items"]] == ["x1", "x2", "x3", "x4"]
+        assert body_cross["requested_index"] == 1
+        assert body_cross["truncated"] is True
+        assert body_cross["broken_link"] is False
+
+        # Retained backward broken link within budget sets broken_link=True, truncated=False
+        resp_bwd_broken = client.get("/v1/memories/agent/m2/history?max_hops=3", headers=headers)
+        assert resp_bwd_broken.status_code == 200
+        body_bwd_broken = resp_bwd_broken.json()
+        assert [item["id"] for item in body_bwd_broken["items"]] == ["m1", "m2", "m3"]
+        assert body_bwd_broken["truncated"] is False
+        assert body_bwd_broken["broken_link"] is True
+
+        # Backward broken link after budget is exhausted sets truncated=True, broken_link=False
+        resp_bwd_capped = client.get("/v1/memories/agent/m2/history?max_hops=2", headers=headers)
+        assert resp_bwd_capped.status_code == 200
+        body_bwd_capped = resp_bwd_capped.json()
+        assert [item["id"] for item in body_bwd_capped["items"]] == ["m1", "m2", "m3"]
+        assert body_bwd_capped["truncated"] is True
+        assert body_bwd_capped["broken_link"] is False
+
+        # Immediate backward broken link when forward exhausts budget sets truncated=True, broken_link=False
+        resp_imm_capped = client.get("/v1/memories/agent/z1/history?max_hops=1", headers=headers)
+        assert resp_imm_capped.status_code == 200
+        body_imm_capped = resp_imm_capped.json()
+        assert [item["id"] for item in body_imm_capped["items"]] == ["z1", "z2"]
+        assert body_imm_capped["truncated"] is True
+        assert body_imm_capped["broken_link"] is False
+
+        # Immediate backward broken link when budget remains sets broken_link=True, truncated=False
+        resp_imm_broken = client.get("/v1/memories/agent/z1/history?max_hops=2", headers=headers)
+        assert resp_imm_broken.status_code == 200
+        body_imm_broken = resp_imm_broken.json()
+        assert [item["id"] for item in body_imm_broken["items"]] == ["z1", "z2"]
+        assert body_imm_broken["truncated"] is False
+        assert body_imm_broken["broken_link"] is True
+
+
 def test_recall_min_score_validation_filtering_explain_and_cache_invariance(monkeypatch):
     module = app(monkeypatch)
     headers = {"Authorization": "Bearer gateway-test"}
@@ -3885,6 +4407,124 @@ def test_recall_min_score_filters_before_compact_dedupe_and_limit(monkeypatch):
         assert resp["explanation"]["dropped"]["below_min_score"] == 1
         assert resp["explanation"]["dropped"]["duplicate_summary"] == 0
         assert resp["explanation"]["dropped"]["limit_trimmed"] == 1
+
+
+def test_recall_compact_forwards_bounded_document_max_chars_default_and_override(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class CapturingBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path in ("/search", "/search-multi"):
+                cap = payload.get("document_max_chars")
+                doc = "Compact summary body " + ("x" * 2000)
+                if cap is not None:
+                    doc = doc[:cap]
+                category = payload.get("category") or (payload.get("categories") or ["agent"])[0]
+                return {
+                    "results": [
+                        {
+                            "id": "c-1",
+                            "category": category,
+                            "document": doc,
+                            "metadata": {"source": "agent", "recorded_at": "2026-04-10T10:00:00Z"},
+                            "score": 0.9,
+                        }
+                    ]
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = CapturingBackend()
+
+    with TestClient(module.app) as client:
+        # Single-category compact recall defaults to COMPACT_DOCUMENT_MAX_CHARS (1024)
+        res_single = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "summary", "categories": ["agent"], "compact": True},
+        )
+        assert res_single.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search"
+        assert payload["document_max_chars"] == module.COMPACT_DOCUMENT_MAX_CHARS
+        hit = res_single.json()["results"][0]
+        assert set(hit.keys()) >= {"category", "id", "summary"}
+        assert len(hit["summary"]) <= 260
+
+        # Multi-category compact recall also defaults to COMPACT_DOCUMENT_MAX_CHARS (1024)
+        res_multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "summary", "categories": ["agent", "code"], "compact": True},
+        )
+        assert res_multi.status_code == 200
+        path, payload = module.service.backend.calls[-1]
+        assert path == "/search-multi"
+        assert payload["document_max_chars"] == module.COMPACT_DOCUMENT_MAX_CHARS
+
+        # Explicit document_max_chars overrides compact default
+        res_override = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "summary", "categories": ["agent", "code"], "compact": True, "document_max_chars": 512},
+        )
+        assert res_override.status_code == 200
+        _, payload = module.service.backend.calls[-1]
+        assert payload["document_max_chars"] == 512
+
+
+def test_overview_forwards_document_max_chars_default_override_and_validation(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # Default GET /v1/overview forwards OVERVIEW_DOCUMENT_MAX_CHARS (260)
+        res_default = client.get("/v1/overview?sample_limit=5", headers=headers)
+        assert res_default.status_code == 200
+        data_default = res_default.json()
+        assert data_default["sample_limit"] == 5
+        assert set(data_default.keys()) == {"categories", "loaded_statuses", "sample_limit", "generated_at"}
+        recent_calls = module.service.backend.calls[-len(module.DEFAULT_CATEGORIES):]
+        assert all(
+            params == {"limit": 5, "offset": 0, "document_max_chars": module.OVERVIEW_DOCUMENT_MAX_CHARS}
+            for _, params in recent_calls
+        )
+
+        # Explicit document_max_chars override
+        for boundary in (1, 1500, 500000):
+            res_custom = client.get(
+                f"/v1/overview?sample_limit=3&document_max_chars={boundary}",
+                headers=headers,
+            )
+            assert res_custom.status_code == 200
+            recent_calls = module.service.backend.calls[-len(module.DEFAULT_CATEGORIES):]
+            assert all(params["document_max_chars"] == boundary for _, params in recent_calls)
+
+        # Invalid values return 422
+        for invalid in (0, -1, 500001):
+            res_bad = client.get(
+                f"/v1/overview?document_max_chars={invalid}",
+                headers=headers,
+            )
+            assert res_bad.status_code == 422
+
+    # MCP memory_overview tool defaults to 260, forwards custom values, and validates bounds/booleans
+    asyncio.run(module.memory_overview(sample_limit=4))
+    recent_calls = module.service.backend.calls[-len(module.DEFAULT_CATEGORIES):]
+    assert all(
+        params == {"limit": 4, "offset": 0, "document_max_chars": module.OVERVIEW_DOCUMENT_MAX_CHARS}
+        for _, params in recent_calls
+    )
+
+    asyncio.run(module.memory_overview(sample_limit=4, document_max_chars=800))
+    recent_calls = module.service.backend.calls[-len(module.DEFAULT_CATEGORIES):]
+    assert all(params["document_max_chars"] == 800 for _, params in recent_calls)
+
+    for invalid in (0, -10, 500001, True, False):
+        with pytest.raises(ValueError):
+            asyncio.run(module.memory_overview(sample_limit=4, document_max_chars=invalid))
+
 
 
 

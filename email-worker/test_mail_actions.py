@@ -129,6 +129,9 @@ def test_lost_relocate_response_retries_only_index(client, monkeypatch):
     monkeypatch.setattr(mail, "backend", backend)
     with pytest.raises(mail.Error, match="Index update pending"):
         call("archive", request_id="move", memory_id="4")
+    assert call("history")["actions"][0]["status"] == "sync_pending"
+    assert backend.call_count == 1
+    mail.reconcile("one")
     assert call("history")["actions"][0]["status"] == "completed"
     assert call("archive", request_id="move", memory_id="4")["status"] == "completed"
     client.archive.assert_called_once()
@@ -168,6 +171,7 @@ def test_conflicting_relocation_does_not_block_other_moves(client, monkeypatch):
         call("archive", request_id="one", memory_id="4")
     assert call("archive", request_id="two", memory_id="5")["status"] == "completed"
     assert backend.call_args.kwargs["memory_id"] == "5"
+    mail.reconcile("one")
     assert all(item["status"] == "completed" for item in call("history")["actions"])
     assert client.archive.call_count == 2
 
@@ -305,7 +309,7 @@ def test_permanent_relocate_http_error_clears_lock_and_raises_409(client, monkey
     assert res["status"] == "completed"
 
 
-def test_history_clears_permanent_errors_and_drains_bounded_batch(client, monkeypatch):
+def test_reconcile_clears_permanent_errors_and_drains_bounded_batch(client, monkeypatch):
     monkeypatch.setattr(mail, "RECONCILE_BATCH_SIZE", 3)
     moved = dict(ID, uid=9, folder="Archive")
     client.archive.return_value = {"identity": moved, "undo": {"folder": "INBOX"}}
@@ -317,9 +321,10 @@ def test_history_clears_permanent_errors_and_drains_bounded_batch(client, monkey
             call("archive", request_id=f"batch-{i}", memory_id=str(10 + i))
         assert exc.value.status == 503
 
-    # First history pass drains 3 rows (404 -> sync_failed, 409 -> sync_failed, ok -> completed).
+    # First reconcile pass drains 3 rows (404 -> sync_failed, 409 -> sync_failed, ok -> completed).
     backend = Mock(side_effect=[_http_error(404), _http_error(409), {}, {}])
     monkeypatch.setattr(mail, "backend", backend)
+    mail.reconcile("one")
     actions = {a["memory_id"]: a for a in call("history")["actions"]}
     assert backend.call_count == 3
     assert actions["10"]["status"] == "sync_failed"
@@ -329,7 +334,8 @@ def test_history_clears_permanent_errors_and_drains_bounded_batch(client, monkey
     assert actions["12"]["status"] == "completed"
     assert actions["13"]["status"] == "sync_pending"
 
-    # Second history pass drains the 4th row.
+    # Second reconcile pass drains the 4th row.
+    mail.reconcile("one")
     actions = {a["memory_id"]: a for a in call("history")["actions"]}
     assert backend.call_count == 4
     assert actions["13"]["status"] == "completed"
@@ -353,6 +359,7 @@ def test_transient_relocate_errors_preserve_sync_pending_and_stop_pass(client, m
 
     backend = Mock(side_effect=exc_factory())
     monkeypatch.setattr(mail, "backend", backend)
+    mail.reconcile("one")
     actions = call("history")["actions"]
     # Stopped on the first transient failure instead of attempting the second row.
     assert backend.call_count == 1
@@ -716,8 +723,9 @@ def test_multi_account_reconcile_and_history_continue_past_transient_account(mon
         )
     assert exc.value.status == 409
 
-    # Seed another pending row on beta and verify multi-account history does not break on alpha's transient error.
+    # Seed another pending row on beta and verify multi-account reconcile does not break on alpha's transient error.
     seed_row("b2", "beta", "202")
+    mail.reconcile_pending_accounts()
     hist = mail.dispatch("history", {}, actor, rules, policy)
     by_id = {item["action_id"]: item for item in hist["actions"]}
     assert by_id["b2"]["status"] == "completed"
@@ -899,7 +907,7 @@ def test_concurrent_archive_writes_across_accounts(monkeypatch, tmp_path):
     assert elapsed < 0.5
 
 
-def test_concurrent_history_reconcile_across_accounts(monkeypatch, tmp_path):
+def test_concurrent_reconcile_across_accounts(monkeypatch, tmp_path):
     accounts = ["a1", "a2", "a3", "a4"]
     policy = _multi_account_policy(accounts)
     monkeypatch.setenv("MEMORY_MAIL_ADMIN_TOKEN", ADMIN)
@@ -961,20 +969,15 @@ def test_concurrent_history_reconcile_across_accounts(monkeypatch, tmp_path):
 
     start = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-        futures = [
-            executor.submit(
-                mail.dispatch,
-                "history",
-                {"account": f"a{i}"},
-                actor,
-                rules,
-                policy,
-            )
-            for i in range(1, 5)
-        ]
-        results = [future.result() for future in futures]
+        futures = [executor.submit(mail.reconcile, f"a{i}") for i in range(1, 5)]
+        for future in futures:
+            future.result()
     elapsed = time.perf_counter() - start
 
+    results = [
+        mail.dispatch("history", {"account": f"a{i}"}, actor, rules, policy)
+        for i in range(1, 5)
+    ]
     assert all(len(res["actions"]) == 1 and res["actions"][0]["status"] == "completed" for res in results)
     assert max_in_flight >= 2
     assert elapsed < 0.5
@@ -1278,8 +1281,203 @@ def test_restored_journal_preserves_send_guard_undo_and_reconcile(client, monkey
     call("undo", request_id="undo-1", action_id=flagged["action_id"])
     client.flag.assert_called_with(ID, "seen", False)
 
-    # Pending relocation is reconciled on history refresh
+    # Pending relocation is reconciled on reconcile_pending_accounts()
+    mail.reconcile_pending_accounts()
     actions = call("history")["actions"]
     archive_row = next(a for a in actions if a["action"] == "archive")
     assert archive_row["status"] == "completed"
     assert backend.call_count == 2
+
+
+def test_history_is_readonly_and_wakes_background_reconciler(client, monkeypatch):
+    moved = dict(ID, uid=9, folder="Archive")
+    client.archive.return_value = {"identity": moved, "undo": {"folder": "INBOX"}}
+    monkeypatch.setattr(mail, "backend", Mock(side_effect=TimeoutError()))
+    with pytest.raises(mail.Error, match="Index update pending"):
+        call("archive", request_id="ro-1", memory_id="4")
+
+    # History performs zero synchronous /mail/relocate POSTs.
+    relocate_done = threading.Event()
+    backend_calls = []
+
+    def tracking_backend(route, **kwargs):
+        backend_calls.append((route, kwargs))
+        relocate_done.set()
+        return {}
+
+    monkeypatch.setattr(mail, "backend", tracking_backend)
+    mail._RECONCILE_WAKE.clear()
+    hist = call("history")
+    assert backend_calls == []
+    assert hist["actions"][0]["status"] == "sync_pending"
+    assert mail._RECONCILE_WAKE.is_set()
+
+    # Background reconciler with a long 30s interval wakes promptly on POST /history.
+    mail._RECONCILE_WAKE.clear()
+    stop_event = threading.Event()
+    thread = mail.start_reconciler(interval=30.0, stop_event=stop_event)
+    try:
+        t0 = time.perf_counter()
+        hist2 = call("history")
+        history_elapsed = time.perf_counter() - t0
+        assert history_elapsed < 0.2
+        assert hist2["actions"][0]["status"] in ("sync_pending", "completed")
+        assert relocate_done.wait(timeout=2.0)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if call("history")["actions"][0]["status"] == "completed":
+                break
+            time.sleep(0.01)
+        assert call("history")["actions"][0]["status"] == "completed"
+        assert len(backend_calls) == 1
+        assert backend_calls[0][0] == "relocate"
+    finally:
+        stop_event.set()
+        thread.join(timeout=1.0)
+
+
+def test_concurrent_same_account_writes_on_distinct_messages_run_in_parallel(client, monkeypatch):
+    monkeypatch.setattr(
+        mail.worker,
+        "fetch_backend_memory",
+        lambda mid: {
+            "id": mid,
+            "metadata": dict(ID, uid=int(mid), message_id=f"{mid}@example.org"),
+        },
+    )
+
+    in_flight = 0
+    max_in_flight = 0
+    guard = threading.Lock()
+
+    def slow_flag(current, flag, enabled):
+        nonlocal in_flight, max_in_flight
+        with guard:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        try:
+            time.sleep(0.15)
+        finally:
+            with guard:
+                in_flight -= 1
+        return {"identity": current, "undo": {"flag": flag, "enabled": not enabled}}
+
+    client.flag.side_effect = slow_flag
+
+    start = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [
+            executor.submit(
+                call,
+                "flag",
+                memory_id=str(i),
+                request_id=f"par-{i}",
+                flag="seen",
+                enabled=True,
+            )
+            for i in range(1, 5)
+        ]
+        results = [future.result() for future in futures]
+    elapsed = time.perf_counter() - start
+
+    assert all(res["status"] == "completed" for res in results)
+    assert max_in_flight >= 2
+    assert elapsed < 0.45
+    assert mail._REQUEST_LOCKS._entries == {}
+    assert mail._TARGET_LOCKS._entries == {}
+
+
+def test_concurrent_same_account_same_target_writes_are_serialized(client):
+    in_flight = 0
+    max_in_flight = 0
+    guard = threading.Lock()
+
+    def slow_flag(current, flag, enabled):
+        nonlocal in_flight, max_in_flight
+        with guard:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        try:
+            time.sleep(0.06)
+        finally:
+            with guard:
+                in_flight -= 1
+        return {"identity": current, "undo": {"flag": flag, "enabled": not enabled}}
+
+    client.flag.side_effect = slow_flag
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+        futures = [
+            executor.submit(
+                call,
+                "flag",
+                memory_id="4",
+                request_id=f"ser-{i}",
+                flag="seen",
+                enabled=True,
+            )
+            for i in range(3)
+        ]
+        results = [future.result() for future in futures]
+
+    assert all(res["status"] == "completed" for res in results)
+    assert max_in_flight == 1
+    assert mail._REQUEST_LOCKS._entries == {}
+    assert mail._TARGET_LOCKS._entries == {}
+
+
+def test_write_claims_inflight_relocation_preventing_double_post_and_not_blocking_others(client, monkeypatch):
+    monkeypatch.setattr(
+        mail.worker,
+        "fetch_backend_memory",
+        lambda mid: {
+            "id": mid,
+            "metadata": dict(ID, uid=int(mid), message_id=f"{mid}@example.org"),
+        },
+    )
+    client.archive.side_effect = lambda cur: {
+        "identity": dict(cur, folder="Archive", uid=cur["uid"] + 100),
+        "undo": {"folder": "INBOX"},
+    }
+    client.flag.side_effect = lambda cur, flag, enabled: {
+        "identity": cur,
+        "undo": {"flag": flag, "enabled": not enabled},
+    }
+
+    relocate_entered = threading.Event()
+    release_relocate = threading.Event()
+    relocate_calls = []
+
+    def blocking_backend(route, **kwargs):
+        assert route == "relocate"
+        relocate_calls.append(kwargs["memory_id"])
+        relocate_entered.set()
+        assert release_relocate.wait(timeout=5.0)
+        return {}
+
+    monkeypatch.setattr(mail, "backend", blocking_backend)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        archive_future = executor.submit(call, "archive", request_id="move-4", memory_id="4")
+        assert relocate_entered.wait(timeout=2.0)
+
+        # Concurrent reconcile must skip the already-claimed action_id (no double-POST).
+        mail.reconcile("one")
+        assert relocate_calls == ["4"]
+
+        # Unrelated same-account write proceeds immediately while relocate is in flight.
+        flag_other = call("flag", request_id="flag-5", memory_id="5", flag="seen", enabled=True)
+        assert flag_other["status"] == "completed"
+
+        # Same-target write fails fast with 409 because target lock was released before _reconcile_one.
+        with pytest.raises(mail.Error, match="Mailbox location update pending") as exc:
+            call("flag", request_id="flag-4", memory_id="4", flag="seen", enabled=True)
+        assert exc.value.status == 409
+
+        release_relocate.set()
+        assert archive_future.result()["status"] == "completed"
+
+    assert relocate_calls == ["4"]
+    assert mail._IN_FLIGHT_RELOCATIONS == set()
+    assert mail._REQUEST_LOCKS._entries == {}
+    assert mail._TARGET_LOCKS._entries == {}
