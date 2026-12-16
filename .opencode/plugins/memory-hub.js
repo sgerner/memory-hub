@@ -166,15 +166,39 @@ async function readJsonResponse(response, path) {
 
 const ALLOWED_FILTER_OPERATORS = ["=", "!=", ">", ">=", "<", "<=", "in", "contains"];
 
-function parseJsonValue(value, fallback) {
-  if (value == null || value === "") {
+function parseJson(value, fallback) {
+  if (value == null) {
     return fallback;
   }
-  try {
-    return JSON.parse(value);
-  } catch (error) {
-    throw new Error(`Invalid JSON: ${error.message}`);
+  if (typeof value === "string") {
+    if (!value.trim()) {
+      return fallback;
+    }
+    try {
+      return JSON.parse(value);
+    } catch (error) {
+      throw new Error(`Invalid JSON: ${error.message}`);
+    }
   }
+  return value;
+}
+
+function objectMetadata(value) {
+  const parsed = parseJson(value, {});
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("metadata must be a JSON object");
+  }
+  return { ...parsed };
+}
+
+function parseMinScore(value) {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new Error("minScore must be a finite number between 0 and 1");
+  }
+  return value;
 }
 
 function parseFilters(value) {
@@ -305,7 +329,8 @@ function memoryTools(worktree) {
         limit: tool.schema.number().int().min(1).max(50).optional(),
         includeInactive: tool.schema.boolean().optional(),
         explain: tool.schema.boolean().optional(),
-        metadata: tool.schema.string().optional(),
+        minScore: tool.schema.number().min(0).max(1).optional(),
+        metadata: tool.schema.any().optional(),
         filters: tool.schema.any().optional(),
       },
       async execute(args) {
@@ -316,6 +341,8 @@ function memoryTools(worktree) {
         const scope = args.project ?? (profile === "coding" && !explicit.length ? project : configuredProject);
         const query = args.query.trim();
         if (!query || [...query].length > 1000) throw new Error("Use a query of 1 to 1000 characters");
+        const minScore = parseMinScore(args.minScore);
+        const metadata = objectMetadata(args.metadata);
         const parsedFilters = parseFilters(args.filters);
         const result = await gatewayRequest("/v1/recall", {
           method: "POST",
@@ -324,7 +351,8 @@ function memoryTools(worktree) {
             compact: !args.full, limit: args.limit ?? 3,
             include_inactive: args.includeInactive ?? false,
             ...(args.explain ? { explain: true } : {}),
-            metadata: parseJsonValue(args.metadata, {}),
+            ...(minScore !== undefined ? { min_score: minScore } : {}),
+            metadata,
             ...(parsedFilters ? { filters: parsedFilters } : {}),
           },
         });
@@ -344,10 +372,10 @@ function memoryTools(worktree) {
         confidence: tool.schema.number().optional(),
         retention: tool.schema.string().optional(),
         sourceAgent: tool.schema.string().optional(),
-        metadata: tool.schema.string().optional(),
+        metadata: tool.schema.any().optional(),
       },
       async execute(args) {
-        const metadata = parseJsonValue(args.metadata || "", {});
+        const metadata = objectMetadata(args.metadata);
         if ((args.category || "agent") === "agent" && defaultProfile === "coding" && project) {
           metadata.project ??= project;
         }
@@ -457,10 +485,10 @@ function memoryTools(worktree) {
         memoryId: tool.schema.string(),
         content: tool.schema.string().optional(),
         sourceAgent: tool.schema.string().optional(),
-        metadata: tool.schema.string().optional(),
+        metadata: tool.schema.any().optional(),
       },
       async execute(args) {
-        const metadata = parseJsonValue(args.metadata || "", {});
+        const metadata = objectMetadata(args.metadata);
         return memoryOutput(
           await gatewayRequest(`/v1/memories/${encodeURIComponent(args.category)}/${encodeURIComponent(args.memoryId)}`, {
             method: "PATCH",
@@ -553,11 +581,11 @@ function memoryTools(worktree) {
         kind: tool.schema.string().optional(),
         sourceAgent: tool.schema.string().optional(),
         reason: tool.schema.string().optional(),
-        metadata: tool.schema.string().optional(),
+        metadata: tool.schema.any().optional(),
         inheritProjectScope: tool.schema.boolean().optional(),
       },
       async execute(args) {
-        const metadata = parseJsonValue(args.metadata || "", {});
+        const metadata = objectMetadata(args.metadata);
         const body = {
           previous_category: args.previousCategory,
           previous_id: args.previousId,
