@@ -3713,6 +3713,310 @@ def test_memory_history_handles_max_hops_cycles_broken_links_and_validation(monk
         assert client.get("/v1/memories/agent/1/history?max_hops=51", headers=headers).status_code == 422
 
 
+def test_memory_history_walks_forward_and_backward_concurrently(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    records = {
+        ("agent", "1"): {
+            "id": "1",
+            "document": "hop 1",
+            "metadata": {"lifecycle_status": "archived", "superseded_by_category": "agent", "superseded_by_id": "2"},
+        },
+        ("agent", "2"): {
+            "id": "2",
+            "document": "hop 2",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "1",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "3",
+            },
+        },
+        ("agent", "3"): {
+            "id": "3",
+            "document": "hop 3 (start)",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "2",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "4",
+            },
+        },
+        ("agent", "4"): {
+            "id": "4",
+            "document": "hop 4",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "3",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "5",
+            },
+        },
+        ("agent", "5"): {
+            "id": "5",
+            "document": "hop 5",
+            "metadata": {"lifecycle_status": "active", "supersedes_category": "agent", "supersedes_id": "4"},
+        },
+    }
+
+    first_hop_ids = {"2", "4"}
+    arrived: set[str] = set()
+    both_started: asyncio.Event | None = None
+    in_flight = 0
+    max_in_flight = 0
+
+    class ConcurrentBarrierBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            nonlocal both_started, in_flight, max_in_flight
+            self.calls.append((path, params or {}))
+            parts = path.split("/")
+            if len(parts) == 4 and parts[1] == "memories":
+                key = (parts[2], parts[3])
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                try:
+                    if parts[3] in first_hop_ids:
+                        if both_started is None:
+                            both_started = asyncio.Event()
+                        arrived.add(parts[3])
+                        if arrived >= first_hop_ids:
+                            both_started.set()
+                        else:
+                            await asyncio.wait_for(both_started.wait(), timeout=1.0)
+                    if key in records:
+                        return {"memory": records[key]}
+                    raise HTTPException(status_code=404, detail="Memory not found")
+                finally:
+                    in_flight -= 1
+            return await super().get(path, params)
+
+    module.service.backend = ConcurrentBarrierBackend()
+
+    with TestClient(module.app) as client:
+        resp = client.get("/v1/memories/agent/3/history", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [item["id"] for item in body["items"]] == ["1", "2", "3", "4", "5"]
+        assert body["requested_index"] == 2
+        assert body["truncated"] is False
+        assert body["broken_link"] is False
+        assert arrived == first_hop_ids
+        assert max_in_flight >= 2
+
+
+def test_memory_history_concurrent_reconciliation_forward_first_cycles_and_broken_links(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    records = {
+        # Bidirectional 5-node chain: 1 <-> 2 <-> 3 <-> 4 <-> 5
+        ("agent", "1"): {
+            "id": "1",
+            "document": "hop 1",
+            "metadata": {"lifecycle_status": "archived", "superseded_by_category": "agent", "superseded_by_id": "2"},
+        },
+        ("agent", "2"): {
+            "id": "2",
+            "document": "hop 2",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "1",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "3",
+            },
+        },
+        ("agent", "3"): {
+            "id": "3",
+            "document": "hop 3",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "2",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "4",
+            },
+        },
+        ("agent", "4"): {
+            "id": "4",
+            "document": "hop 4",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "3",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "5",
+            },
+        },
+        ("agent", "5"): {
+            "id": "5",
+            "document": "hop 5",
+            "metadata": {"lifecycle_status": "active", "supersedes_category": "agent", "supersedes_id": "4"},
+        },
+        # Cross-walk cycle: x2 -> forward x3 -> x4; x2 -> backward x1 -> x4 (no single-direction cycle)
+        ("agent", "x1"): {
+            "id": "x1",
+            "document": "cross 1",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "x4",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "x2",
+            },
+        },
+        ("agent", "x2"): {
+            "id": "x2",
+            "document": "cross 2",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "x1",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "x3",
+            },
+        },
+        ("agent", "x3"): {
+            "id": "x3",
+            "document": "cross 3",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "x2",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "x4",
+            },
+        },
+        ("agent", "x4"): {
+            "id": "x4",
+            "document": "cross 4",
+            "metadata": {"lifecycle_status": "active"},
+        },
+        # Backward broken link after one valid backward hop: missing-0 <- m1 <- m2 -> m3
+        ("agent", "m1"): {
+            "id": "m1",
+            "document": "m1",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "missing-0",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "m2",
+            },
+        },
+        ("agent", "m2"): {
+            "id": "m2",
+            "document": "m2",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "m1",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "m3",
+            },
+        },
+        ("agent", "m3"): {
+            "id": "m3",
+            "document": "m3",
+            "metadata": {"lifecycle_status": "active", "supersedes_category": "agent", "supersedes_id": "m2"},
+        },
+        # Immediate backward broken link: missing-z0 <- z1 -> z2
+        ("agent", "z1"): {
+            "id": "z1",
+            "document": "z1",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "missing-z0",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "z2",
+            },
+        },
+        ("agent", "z2"): {
+            "id": "z2",
+            "document": "z2",
+            "metadata": {"lifecycle_status": "active", "supersedes_category": "agent", "supersedes_id": "z1"},
+        },
+    }
+
+    class ReconciliationBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            self.calls.append((path, params or {}))
+            parts = path.split("/")
+            if len(parts) == 4 and parts[1] == "memories":
+                key = (parts[2], parts[3])
+                if key in records:
+                    return {"memory": records[key]}
+                raise HTTPException(status_code=404, detail="Memory not found")
+            return await super().get(path, params)
+
+    module.service.backend = ReconciliationBackend()
+
+    with TestClient(module.app) as client:
+        # Forward-first truncation: forward takes 2 hops (4, 5), backward gets remaining 1 hop (2)
+        resp = client.get("/v1/memories/agent/3/history?max_hops=3", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [item["id"] for item in body["items"]] == ["2", "3", "4", "5"]
+        assert body["requested_index"] == 1
+        assert body["truncated"] is True
+        assert body["broken_link"] is False
+
+        # Forward uses entire budget (max_hops=2): backward hops are discarded cleanly
+        resp_full_fwd = client.get("/v1/memories/agent/3/history?max_hops=2", headers=headers)
+        assert resp_full_fwd.status_code == 200
+        body_full_fwd = resp_full_fwd.json()
+        assert [item["id"] for item in body_full_fwd["items"]] == ["3", "4", "5"]
+        assert body_full_fwd["requested_index"] == 0
+        assert body_full_fwd["truncated"] is True
+        assert body_full_fwd["broken_link"] is False
+
+        # Cross-walk cycle stops before duplicating x4 and sets truncated=True
+        resp_cross = client.get("/v1/memories/agent/x2/history", headers=headers)
+        assert resp_cross.status_code == 200
+        body_cross = resp_cross.json()
+        assert [item["id"] for item in body_cross["items"]] == ["x1", "x2", "x3", "x4"]
+        assert body_cross["requested_index"] == 1
+        assert body_cross["truncated"] is True
+        assert body_cross["broken_link"] is False
+
+        # Retained backward broken link within budget sets broken_link=True, truncated=False
+        resp_bwd_broken = client.get("/v1/memories/agent/m2/history?max_hops=3", headers=headers)
+        assert resp_bwd_broken.status_code == 200
+        body_bwd_broken = resp_bwd_broken.json()
+        assert [item["id"] for item in body_bwd_broken["items"]] == ["m1", "m2", "m3"]
+        assert body_bwd_broken["truncated"] is False
+        assert body_bwd_broken["broken_link"] is True
+
+        # Backward broken link after budget is exhausted sets truncated=True, broken_link=False
+        resp_bwd_capped = client.get("/v1/memories/agent/m2/history?max_hops=2", headers=headers)
+        assert resp_bwd_capped.status_code == 200
+        body_bwd_capped = resp_bwd_capped.json()
+        assert [item["id"] for item in body_bwd_capped["items"]] == ["m1", "m2", "m3"]
+        assert body_bwd_capped["truncated"] is True
+        assert body_bwd_capped["broken_link"] is False
+
+        # Immediate backward broken link when forward exhausts budget sets truncated=True, broken_link=False
+        resp_imm_capped = client.get("/v1/memories/agent/z1/history?max_hops=1", headers=headers)
+        assert resp_imm_capped.status_code == 200
+        body_imm_capped = resp_imm_capped.json()
+        assert [item["id"] for item in body_imm_capped["items"]] == ["z1", "z2"]
+        assert body_imm_capped["truncated"] is True
+        assert body_imm_capped["broken_link"] is False
+
+        # Immediate backward broken link when budget remains sets broken_link=True, truncated=False
+        resp_imm_broken = client.get("/v1/memories/agent/z1/history?max_hops=2", headers=headers)
+        assert resp_imm_broken.status_code == 200
+        body_imm_broken = resp_imm_broken.json()
+        assert [item["id"] for item in body_imm_broken["items"]] == ["z1", "z2"]
+        assert body_imm_broken["truncated"] is False
+        assert body_imm_broken["broken_link"] is True
+
+
 def test_recall_min_score_validation_filtering_explain_and_cache_invariance(monkeypatch):
     module = app(monkeypatch)
     headers = {"Authorization": "Bearer gateway-test"}

@@ -1114,18 +1114,15 @@ class MemoryService:
         start_id = str(start.get("id") if start.get("id") is not None else memory_id)
         start = {**start, "category": category, "id": start_id}
 
-        visited: set[tuple[str, str]] = {(category, start_id)}
-        hops_used = 0
-        truncated = False
-        broken_link = False
-
         async def walk(
             origin: dict[str, Any],
             category_key: str,
             id_key: str,
-        ) -> list[dict[str, Any]]:
-            nonlocal hops_used, truncated, broken_link
+        ) -> tuple[list[dict[str, Any]], bool, bool]:
+            visited: set[tuple[str, str]] = {(category, start_id)}
             collected: list[dict[str, Any]] = []
+            walk_truncated = False
+            walk_broken_link = False
             current = origin
             while True:
                 link = _linked_memory_ref(
@@ -1138,10 +1135,10 @@ class MemoryService:
                     break
                 next_key = (link["category"], link["id"])
                 if next_key in visited:
-                    truncated = True
+                    walk_truncated = True
                     break
-                if hops_used >= max_hops:
-                    truncated = True
+                if len(collected) >= max_hops:
+                    walk_truncated = True
                     break
                 try:
                     nxt = await self.get_memory(
@@ -1152,7 +1149,7 @@ class MemoryService:
                     )
                 except HTTPException as exc:
                     if exc.status_code in (404, 422):
-                        broken_link = True
+                        walk_broken_link = True
                         break
                     raise
                 nxt_id = str(nxt.get("id") if nxt.get("id") is not None else link["id"])
@@ -1160,22 +1157,58 @@ class MemoryService:
                 nxt = {**nxt, "category": nxt_category, "id": nxt_id}
                 resolved_key = (nxt_category, nxt_id)
                 if resolved_key in visited:
-                    truncated = True
+                    walk_truncated = True
                     break
                 visited.add(resolved_key)
-                hops_used += 1
                 collected.append(nxt)
                 current = nxt
-            return collected
+            return collected, walk_truncated, walk_broken_link
 
-        # Walk forward first so callers starting from an older record reach the active head
-        # within the hop budget, then walk backward to fill in earlier revisions.
-        forward = await walk(start, "superseded_by_category", "superseded_by_id")
-        backward = await walk(start, "supersedes_category", "supersedes_id")
+        # Walk forward and backward concurrently, then reconcile with a forward-first
+        # hop budget so callers starting from an older record still prioritize reaching
+        # the active head while halving sequential HTTP wait time on bidirectional chains.
+        (forward, forward_truncated, forward_broken_link), (
+            backward,
+            backward_truncated,
+            backward_broken_link,
+        ) = await asyncio.gather(
+            walk(start, "superseded_by_category", "superseded_by_id"),
+            walk(start, "supersedes_category", "supersedes_id"),
+        )
 
-        ordered = list(reversed(backward)) + [start] + forward
+        forward_visited: set[tuple[str, str]] = {(category, start_id)}
+        for row in forward:
+            forward_visited.add((row["category"], row["id"]))
+
+        remaining_budget = max_hops - len(forward)
+        kept_backward: list[dict[str, Any]] = []
+        truncated = forward_truncated
+        broken_link = forward_broken_link
+        stopped_early = False
+
+        for row in backward:
+            if (row["category"], row["id"]) in forward_visited:
+                truncated = True
+                stopped_early = True
+                break
+            if len(kept_backward) >= remaining_budget:
+                truncated = True
+                stopped_early = True
+                break
+            kept_backward.append(row)
+
+        if not stopped_early:
+            if backward_truncated:
+                truncated = True
+            elif backward_broken_link:
+                if len(kept_backward) < remaining_budget:
+                    broken_link = True
+                else:
+                    truncated = True
+
+        ordered = list(reversed(kept_backward)) + [start] + forward
         items = [_compact_history_item(row) for row in ordered]
-        requested_index = len(backward)
+        requested_index = len(kept_backward)
         head_item = items[-1]
         return {
             "items": items,
