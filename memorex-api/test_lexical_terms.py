@@ -343,6 +343,103 @@ class SearchPipelineTests(unittest.TestCase):
         )
         self.assertNotIn("document_tsv", create_sql_non_lexical)
 
+    def test_partial_migration_falls_back_to_legacy_expression_index_until_tsv_gin_ready(self):
+        class _PartialMigrationCursor:
+            def __init__(self, index_ready_map):
+                self.index_ready_map = dict(index_ready_map)
+                self.executed = []
+                self._one = None
+                self._all = []
+
+            def execute(self, sql, params=None):
+                self.executed.append((sql, params))
+                if "SELECT to_regclass" in sql:
+                    self._one = {"table_ref": "memory_agent"}
+                elif "FROM information_schema.columns" in sql:
+                    self._all = [
+                        {"column_name": "id"},
+                        {"column_name": "document"},
+                        {"column_name": "document_tsv"},
+                    ]
+                elif "FROM pg_index" in sql:
+                    ready = self.index_ready_map.get(params[0])
+                    self._one = None if ready is None else {"ready": ready}
+                elif "ORDER BY embedding" in sql:
+                    self._all = []
+                elif "ts_rank_cd" in sql:
+                    self._all = [{"id": 11, "created_at": None, "distance": None, "lexical_rank": 0.6}]
+                else:
+                    self._all = []
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return list(self._all)
+
+        # Partial migration state: document_tsv column exists, its GIN index is invalid (or missing),
+        # while the legacy expression index is still valid.
+        main._invalidate_schema_cache("memory_agent")
+        cur = _PartialMigrationCursor(
+            {
+                "memory_agent_document_tsv_gin_idx": False,
+                "memory_agent_document_50k_simple_tsv_idx": True,
+            }
+        )
+        results = main.search_category(cur, "agent", "postgres index", "[0.1,0.2]", 5, None)
+        self.assertEqual([r["id"] for r in results], [11])
+        lexical_calls = [sql for sql, _ in cur.executed if "ts_rank_cd" in sql]
+        self.assertEqual(len(lexical_calls), 1)
+        self.assertIn("to_tsvector('simple', left(coalesce(document, ''),", lexical_calls[0])
+        self.assertNotIn("t.document_tsv", lexical_calls[0])
+
+        # Once the new GIN index finishes building, subsequent searches automatically switch
+        # to t.document_tsv without requiring a manual restart.
+        cur.index_ready_map["memory_agent_document_tsv_gin_idx"] = True
+        cur.executed.clear()
+        results_after = main.search_category(cur, "agent", "postgres index", "[0.1,0.2]", 5, None)
+        self.assertEqual([r["id"] for r in results_after], [11])
+        lexical_calls_after = [sql for sql, _ in cur.executed if "ts_rank_cd" in sql]
+        self.assertEqual(len(lexical_calls_after), 1)
+        self.assertNotIn("to_tsvector(", lexical_calls_after[0])
+        self.assertIn("t.document_tsv @@ q", lexical_calls_after[0])
+
+    def test_partial_migration_skips_lexical_when_neither_index_is_ready(self):
+        class _NoIndexCursor:
+            def __init__(self):
+                self.executed = []
+                self._one = None
+                self._all = []
+
+            def execute(self, sql, params=None):
+                self.executed.append((sql, params))
+                if "SELECT to_regclass" in sql:
+                    self._one = {"table_ref": "memory_agent"}
+                elif "FROM information_schema.columns" in sql:
+                    self._all = [
+                        {"column_name": "id"},
+                        {"column_name": "document"},
+                        {"column_name": "document_tsv"},
+                    ]
+                elif "FROM pg_index" in sql:
+                    self._one = {"ready": False}
+                elif "ORDER BY embedding" in sql:
+                    self._all = [{"id": 3, "created_at": None, "distance": 0.1, "lexical_rank": 0.0}]
+                else:
+                    self._all = []
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return list(self._all)
+
+        main._invalidate_schema_cache("memory_agent")
+        cur = _NoIndexCursor()
+        results = main.search_category(cur, "agent", "postgres index", "[0.1,0.2]", 5, None)
+        self.assertEqual([r["id"] for r in results], [3])
+        self.assertFalse(any("ts_rank_cd" in sql for sql, _ in cur.executed))
+
 
 if __name__ == "__main__":
     unittest.main()

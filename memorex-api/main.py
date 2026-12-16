@@ -159,6 +159,7 @@ search_cache_lock = threading.Lock()
 search_cache: dict[str, tuple[float, Dict[str, Any]]] = {}
 schema_cache_lock = threading.Lock()
 schema_cache: dict[str, tuple[set[str], bool]] = {}
+lexical_index_mode_cache: dict[str, str] = {}
 SEARCH_GEN_KEY_PREFIX = "memorex:search:gen:"
 search_generation = 0
 local_search_generations: dict[str, str] = {}
@@ -417,17 +418,18 @@ def ensure_vector_indexes():
 
                     if category not in LEXICAL_INDEX_CATEGORIES:
                         continue
-                    if "document_tsv" not in existing_cols:
-                        logger.info("Adding stored generated document_tsv column on %s", table_name)
-                        cur.execute(
-                            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS document_tsv tsvector "
-                            f"GENERATED ALWAYS AS (to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS}))) STORED"
+                    if "document_tsv" in existing_cols:
+                        lexical_index_name = f"{table_name}_document_tsv_gin_idx"
+                        lexical_index_sql = (
+                            f"CREATE INDEX CONCURRENTLY {lexical_index_name} "
+                            f"ON {table_name} USING gin (document_tsv)"
                         )
-                        existing_cols.add("document_tsv")
-                        _invalidate_schema_cache(table_name)
-
-                    lexical_index_name = f"{table_name}_document_tsv_gin_idx"
-                    legacy_lexical_index_name = f"{table_name}_document_50k_simple_tsv_idx"
+                    else:
+                        lexical_index_name = f"{table_name}_document_50k_simple_tsv_idx"
+                        lexical_index_sql = (
+                            f"CREATE INDEX CONCURRENTLY {lexical_index_name} "
+                            f"ON {table_name} USING gin (to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})))"
+                        )
                     cur.execute(
                         """
                         SELECT i.indisvalid AND i.indisready AS ready
@@ -444,13 +446,9 @@ def ensure_vector_indexes():
                         lexical_status = None
                     if not lexical_status:
                         logger.info("Creating lexical index %s on %s", lexical_index_name, table_name)
-                        cur.execute(
-                            f"CREATE INDEX CONCURRENTLY {lexical_index_name} ON {table_name} USING gin (document_tsv)"
-                        )
+                        cur.execute(lexical_index_sql)
                         logger.info("Lexical index ready: %s", lexical_index_name)
-
-                    cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {legacy_lexical_index_name}")
-                    _invalidate_schema_cache(table_name)
+                        _invalidate_schema_cache(table_name)
     except Exception as exc:
         logger.error("Vector index bootstrap failed: %s", exc)
 
@@ -1050,30 +1048,72 @@ def build_queue_status_query(
         return None, []
     return " UNION ALL ".join(branches), params
 
+def _use_document_tsv_lexical_query(table_name: str, existing_cols: set[str]) -> bool:
+    if "document_tsv" not in existing_cols:
+        return False
+    with schema_cache_lock:
+        cached = schema_cache.get(table_name)
+        if cached is None or not cached[1] or "document_tsv" not in cached[0]:
+            return True
+        return lexical_index_mode_cache.get(table_name) != "expression"
+
+
 def table_search_metadata(cur, table_name: str) -> tuple[set[str], bool]:
     with schema_cache_lock:
         cached = schema_cache.get(table_name)
-    if cached and cached[1]:
+        cached_mode = lexical_index_mode_cache.get(table_name)
+    if cached and cached[1] and not ("document_tsv" in cached[0] and cached_mode == "expression"):
         return cached
     cur.execute("SELECT to_regclass(%s) AS table_ref", (table_name,))
     if not cur.fetchone()["table_ref"]:
         return set(), False
     columns = existing_columns(cur, table_name)
-    lexical_index_name = (
-        f"{table_name}_document_tsv_gin_idx"
-        if "document_tsv" in columns
-        else f"{table_name}_document_50k_simple_tsv_idx"
-    )
-    cur.execute(
-        """SELECT i.indisvalid AND i.indisready AS ready
-           FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-           WHERE c.relname = %s""",
-        (lexical_index_name,),
-    )
-    row = cur.fetchone()
-    value = (columns, bool(row and row["ready"]))
+    tsv_index_name = f"{table_name}_document_tsv_gin_idx"
+    legacy_index_name = f"{table_name}_document_50k_simple_tsv_idx"
+    lexical_ready = False
+    lexical_mode = "expression"
+    if "document_tsv" in columns:
+        cur.execute(
+            """SELECT i.indisvalid AND i.indisready AS ready
+               FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+               WHERE c.relname = %s""",
+            (tsv_index_name,),
+        )
+        row = cur.fetchone()
+        if row and row["ready"]:
+            lexical_ready = True
+            lexical_mode = "document_tsv"
+        else:
+            # Partial or interrupted migration: document_tsv column exists, but its GIN index
+            # is missing or invalid. Fall back to the legacy expression index if still valid
+            # so lexical search remains online without falling back to a sequential scan.
+            cur.execute(
+                """SELECT i.indisvalid AND i.indisready AS ready
+                   FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                   WHERE c.relname = %s""",
+                (legacy_index_name,),
+            )
+            legacy_row = cur.fetchone()
+            if legacy_row and legacy_row["ready"]:
+                lexical_ready = True
+                lexical_mode = "expression"
+    else:
+        cur.execute(
+            """SELECT i.indisvalid AND i.indisready AS ready
+               FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+               WHERE c.relname = %s""",
+            (legacy_index_name,),
+        )
+        row = cur.fetchone()
+        lexical_ready = bool(row and row["ready"])
+        lexical_mode = "expression"
+    value = (columns, lexical_ready)
     with schema_cache_lock:
         schema_cache[table_name] = value
+        if lexical_ready:
+            lexical_index_mode_cache[table_name] = lexical_mode
+        else:
+            lexical_index_mode_cache.pop(table_name, None)
     return value
 
 def metadata_projection_for_columns(columns: set[str], alias: str = "t") -> str:
@@ -1749,7 +1789,7 @@ def search_category(
             return combine_candidates(category, rows, limit, recency_decay, explain=explain)
         lexical_timeout_ms = min(SEARCH_LEXICAL_TIMEOUT_MS, remaining_ms)
 
-    if "document_tsv" in existing_cols:
+    if _use_document_tsv_lexical_query(table_name, existing_cols):
         lexical_query = f"""
             SELECT t.id, t.created_at,
                    NULL::double precision AS distance,
@@ -1921,6 +1961,7 @@ CONTROL_COLUMNS = {
 def _invalidate_schema_cache(table_name: str):
     with schema_cache_lock:
         schema_cache.pop(table_name, None)
+        lexical_index_mode_cache.pop(table_name, None)
 
 
 def _ensure_table(conn, category: str, metadata: Dict[str, Any]):
@@ -2574,6 +2615,7 @@ def queue_status(token: str = Depends(verify_token)):
                         with schema_cache_lock:
                             for table_name in candidate_tables:
                                 schema_cache.pop(table_name, None)
+                                lexical_index_mode_cache.pop(table_name, None)
                         if attempt == 0:
                             continue
                         raise
