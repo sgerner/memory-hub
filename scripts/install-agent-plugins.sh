@@ -14,6 +14,17 @@ CODEX_BUNDLE_DIR="$INSTALL_DIR/memory-hub"
 ANTIGRAVITY_BUNDLE_DIR="$INSTALL_DIR/antigravity-memory-hub"
 OPENCODE_BUNDLE_DIR="$HOME/.opencode/plugins"
 
+SOURCE_ROOT=""
+CLONE_TMP_DIR=""
+
+cleanup() {
+  if [[ -n "${CLONE_TMP_DIR:-}" && -d "$CLONE_TMP_DIR" ]]; then
+    rm -rf "$CLONE_TMP_DIR"
+  fi
+}
+
+trap cleanup EXIT
+
 log() {
   printf '%s\n' "$*"
 }
@@ -22,12 +33,21 @@ have() {
   command -v "$1" >/dev/null 2>&1
 }
 
+has_tty() {
+  [[ -r /dev/tty && -w /dev/tty ]] && ( : <> /dev/tty ) 2>/dev/null
+}
+
 prompt_value() {
   local label="$1"
   local current="${2:-}"
+  local env_name="${3:-}"
   local value=""
-  if [[ ! -r /dev/tty || ! -w /dev/tty ]]; then
-    log "Interactive install requires a terminal. Run this script from a shell, not a detached pipeline."
+  if ! has_tty; then
+    if [[ -n "$env_name" ]]; then
+      log "Non-interactive install requires $env_name to be set when no terminal (/dev/tty) is available." >&2
+    else
+      log "Interactive install requires a terminal (/dev/tty). Export MEMORY_GATEWAY_URL and MEMORY_GATEWAY_TOKEN for headless execution." >&2
+    fi
     exit 1
   fi
   if [[ -n "$current" ]]; then
@@ -43,8 +63,8 @@ prompt_value() {
 }
 
 repo_root_from_script() {
-  local script_path="${BASH_SOURCE[0]}"
-  if [[ -n "${script_path:-}" && -f "$script_path" ]]; then
+  local script_path="${BASH_SOURCE[0]:-}"
+  if [[ -n "$script_path" && -f "$script_path" ]]; then
     local script_dir
     script_dir="$(cd "$(dirname "$script_path")" && pwd)"
     if git -C "$script_dir/.." rev-parse --show-toplevel >/dev/null 2>&1; then
@@ -58,26 +78,28 @@ repo_root_from_script() {
 prepare_source_tree() {
   local source_root
   if source_root="$(repo_root_from_script)"; then
-    printf '%s\n' "$source_root"
+    SOURCE_ROOT="$source_root"
     return 0
   fi
 
   if ! have git; then
-    log "git is required to bootstrap the plugin bundles."
+    log "git is required to bootstrap the plugin bundles." >&2
     exit 1
   fi
 
-  local tmp_dir
-  tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' EXIT
-  git clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$tmp_dir/repo" >/dev/null
-  printf '%s\n' "$tmp_dir/repo"
+  CLONE_TMP_DIR="$(mktemp -d)"
+  git clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$CLONE_TMP_DIR/repo" >/dev/null
+  SOURCE_ROOT="$CLONE_TMP_DIR/repo"
 }
 
 prepare_runtime_env() {
+  local caller_url="${MEMORY_GATEWAY_URL:-}"
+  local caller_token="${MEMORY_GATEWAY_TOKEN:-}"
+  local caller_admin="${MEMORY_ADMIN_TOKEN:-}"
   local existing_url=""
   local existing_token=""
   local existing_admin=""
+
   if [[ -f "$MEMORY_HUB_ENV_FILE" ]]; then
     set -a
     # shellcheck disable=SC1090
@@ -88,24 +110,48 @@ prepare_runtime_env() {
     existing_admin="${MEMORY_ADMIN_TOKEN:-}"
   fi
 
-  local gateway_url gateway_token
-  gateway_url="$(prompt_value "Memory Hub gateway URL" "${existing_url:-http://127.0.0.1:3112}")"
-  gateway_token="$(prompt_value "Memory Hub gateway token" "${existing_token:-}")"
+  local gateway_url="${caller_url:-$existing_url}"
+  local gateway_token="${caller_token:-$existing_token}"
+  local effective_admin="${caller_admin:-$existing_admin}"
+
+  if has_tty; then
+    if [[ -z "$caller_url" ]]; then
+      gateway_url="$(prompt_value "Memory Hub gateway URL" "${existing_url:-http://127.0.0.1:3112}" "MEMORY_GATEWAY_URL")"
+    fi
+    if [[ -z "$caller_token" ]]; then
+      gateway_token="$(prompt_value "Memory Hub gateway token" "${existing_token:-}" "MEMORY_GATEWAY_TOKEN")"
+    fi
+  else
+    local missing=()
+    if [[ -z "$gateway_url" ]]; then
+      missing+=("MEMORY_GATEWAY_URL")
+    fi
+    if [[ -z "$gateway_token" ]]; then
+      missing+=("MEMORY_GATEWAY_TOKEN")
+    fi
+    if (( ${#missing[@]} > 0 )); then
+      log "Non-interactive install without a terminal (/dev/tty) requires ${missing[*]} to be set (or present in $MEMORY_HUB_ENV_FILE)." >&2
+      exit 1
+    fi
+  fi
 
   if [[ -z "$gateway_url" || -z "$gateway_token" ]]; then
-    log "Gateway URL and token are required."
+    log "Gateway URL and token are required." >&2
     exit 1
   fi
 
   mkdir -p "$MEMORY_HUB_ENV_DIR"
-  umask 077
-  {
-    printf 'export MEMORY_GATEWAY_URL=%q\n' "$gateway_url"
-    printf 'export MEMORY_GATEWAY_TOKEN=%q\n' "$gateway_token"
-    if [[ -n "$existing_admin" ]]; then
-      printf 'export MEMORY_ADMIN_TOKEN=%q\n' "$existing_admin"
-    fi
-  } >"$MEMORY_HUB_ENV_FILE"
+  (
+    umask 077
+    {
+      printf 'export MEMORY_GATEWAY_URL=%q\n' "$gateway_url"
+      printf 'export MEMORY_GATEWAY_TOKEN=%q\n' "$gateway_token"
+      if [[ -n "$effective_admin" ]]; then
+        printf 'export MEMORY_ADMIN_TOKEN=%q\n' "$effective_admin"
+      fi
+    } >"$MEMORY_HUB_ENV_FILE"
+  )
+  chmod 600 "$MEMORY_HUB_ENV_FILE"
 
   # shellcheck disable=SC1090
   set -a
@@ -128,14 +174,6 @@ prepare_runtime_env() {
   done
 }
 
-copy_bundle() {
-  local source_dir="$1"
-  local target_dir="$2"
-  rm -rf "$target_dir"
-  mkdir -p "$(dirname "$target_dir")"
-  cp -R "$source_dir" "$target_dir"
-}
-
 ensure_node_modules() {
   local bundle_dir="$1"
   if [[ -f "$bundle_dir/package.json" ]]; then
@@ -143,41 +181,274 @@ ensure_node_modules() {
   fi
 }
 
+copy_bundle() {
+  local source_dir="${1%/}"
+  local target_dir="${2%/}"
+
+  if [[ ! -d "$source_dir" ]]; then
+    log "Bundle source directory does not exist: $source_dir" >&2
+    return 1
+  fi
+
+  local parent_dir
+  parent_dir="$(dirname "$target_dir")"
+  local base_name
+  base_name="$(basename "$target_dir")"
+  mkdir -p "$parent_dir"
+
+  local stage_parent
+  stage_parent="$(mktemp -d "$parent_dir/.${base_name}.stage.XXXXXX")"
+  local staged_dir="$stage_parent/$base_name"
+
+  if ! cp -R "$source_dir" "$staged_dir"; then
+    rm -rf "$stage_parent"
+    return 1
+  fi
+
+  if ! ensure_node_modules "$staged_dir"; then
+    rm -rf "$stage_parent"
+    return 1
+  fi
+
+  if [[ -f "$staged_dir/scripts/memory-hub-launch.sh" ]]; then
+    if ! chmod +x "$staged_dir/scripts/memory-hub-launch.sh"; then
+      rm -rf "$stage_parent"
+      return 1
+    fi
+  fi
+
+  local backup_dir=""
+  if [[ -e "$target_dir" || -L "$target_dir" ]]; then
+    backup_dir="$(mktemp -d "$parent_dir/.${base_name}.backup.XXXXXX")"
+    rmdir "$backup_dir"
+    if ! mv "$target_dir" "$backup_dir"; then
+      rm -rf "$stage_parent"
+      return 1
+    fi
+  fi
+
+  if ! mv "$staged_dir" "$target_dir"; then
+    if [[ -n "$backup_dir" && ( -e "$backup_dir" || -L "$backup_dir" ) ]]; then
+      mv "$backup_dir" "$target_dir" || true
+    fi
+    rm -rf "$stage_parent"
+    return 1
+  fi
+
+  if [[ -n "$backup_dir" ]]; then
+    rm -rf "$backup_dir"
+  fi
+  rm -rf "$stage_parent"
+}
+
+# Parse JSONC safely (stripping // comments, /* */ block comments, and trailing commas
+# outside string literals), validate structure, fail closed on syntax errors, and write
+# normalized standard JSON atomically with permission preservation.
+update_jsonc_config() {
+  local mode="$1"
+  local config_path="$2"
+  local bundle_dir="$3"
+
+  python3 - "$mode" "$config_path" "$bundle_dir" <<'PY'
+import json
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+
+def strip_jsonc_comments(text: str) -> str:
+    out = []
+    i = 0
+    n = len(text)
+    in_string = False
+    escape = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+        else:
+            if ch == '"':
+                in_string = True
+                out.append(ch)
+                i += 1
+            elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+                i += 2
+                while i < n and text[i] != "\n":
+                    i += 1
+            elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+                i += 2
+                while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                if i + 1 >= n:
+                    raise ValueError("unterminated block comment")
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
+def strip_trailing_commas(text: str) -> str:
+    out = []
+    i = 0
+    n = len(text)
+    in_string = False
+    escape = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+        else:
+            if ch == '"':
+                in_string = True
+                out.append(ch)
+                i += 1
+            elif ch == ",":
+                j = i + 1
+                while j < n and text[j] in " \t\r\n":
+                    j += 1
+                if j < n and text[j] in "}]":
+                    i += 1
+                    continue
+                out.append(ch)
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
+def load_jsonc_object(path: Path, default_data: dict) -> tuple[dict, int]:
+    if not path.exists():
+        return default_data, 0o600
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"cannot read {path}: {exc}") from exc
+    mode = stat.S_IMODE(path.stat().st_mode)
+    try:
+        cleaned = strip_trailing_commas(strip_jsonc_comments(raw))
+        parsed = json.loads(cleaned)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot parse {path} as JSON/JSONC: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"cannot update {path}: top-level JSON value must be an object")
+    return parsed, mode
+
+
+def atomic_write(path: Path, text: str, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, mode)
+        os.replace(temp_name, path)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+
+
+def main() -> int:
+    mode_name = sys.argv[1]
+    path = Path(sys.argv[2])
+    bundle = sys.argv[3]
+
+    if mode_name == "codex-marketplace":
+        default_data = {
+            "name": "personal",
+            "interface": {"displayName": "Personal"},
+            "plugins": [],
+        }
+        data, file_mode = load_jsonc_object(path, default_data)
+        data.setdefault("name", "personal")
+        iface = data.get("interface")
+        if iface is None:
+            iface = {}
+            data["interface"] = iface
+        if not isinstance(iface, dict):
+            raise ValueError(f"cannot update {path}: 'interface' must be an object")
+        iface.setdefault("displayName", "Personal")
+
+        existing_plugins = data.get("plugins")
+        if existing_plugins is None:
+            existing_plugins = []
+        if not isinstance(existing_plugins, list):
+            raise ValueError(f"cannot update {path}: 'plugins' must be an array")
+
+        entry = {
+            "name": "memory-hub",
+            "source": {
+                "source": "local",
+                "path": os.path.abspath(bundle),
+            },
+            "policy": {
+                "installation": "AVAILABLE",
+                "authentication": "ON_INSTALL",
+            },
+            "category": "Productivity",
+        }
+        plugins = [
+            p for p in existing_plugins
+            if not (isinstance(p, dict) and p.get("name") == "memory-hub")
+        ]
+        plugins.append(entry)
+        data["plugins"] = plugins
+    elif mode_name == "opencode-config":
+        default_data = {"$schema": "https://opencode.ai/config.json"}
+        data, file_mode = load_jsonc_object(path, default_data)
+        existing_plugins = data.get("plugin")
+        if existing_plugins is None:
+            existing_plugins = []
+        if not isinstance(existing_plugins, list):
+            raise ValueError(f"cannot update {path}: 'plugin' must be an array")
+
+        plugin_path = os.path.join(bundle, "memory-hub.js")
+        plugins = list(existing_plugins)
+        if plugin_path not in plugins:
+            plugins.append(plugin_path)
+        data["plugin"] = plugins
+    else:
+        raise ValueError(f"unsupported config update mode: {mode_name}")
+
+    atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", file_mode)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+PY
+}
+
 upsert_codex_marketplace() {
   mkdir -p "$CODEX_MARKETPLACE_DIR"
-  python3 - "$CODEX_MARKETPLACE_FILE" "$CODEX_BUNDLE_DIR" <<'PY'
-import json, os, sys
-path = sys.argv[1]
-bundle = sys.argv[2]
-entry = {
-    "name": "memory-hub",
-    "source": {
-        "source": "local",
-    "path": "./plugins/memory-hub",
-    },
-    "policy": {
-        "installation": "AVAILABLE",
-        "authentication": "ON_INSTALL",
-    },
-    "category": "Productivity",
-}
-data = {"name": "personal", "interface": {"displayName": "Personal"}, "plugins": []}
-if os.path.exists(path):
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except Exception:
-        pass
-data.setdefault("name", "personal")
-data.setdefault("interface", {}).setdefault("displayName", "Personal")
-plugins = list(data.get("plugins") or [])
-plugins = [p for p in plugins if p.get("name") != "memory-hub"]
-plugins.append(entry)
-data["plugins"] = plugins
-with open(path, "w", encoding="utf-8") as fh:
-    json.dump(data, fh, indent=2)
-    fh.write("\n")
-PY
+  update_jsonc_config "codex-marketplace" "$CODEX_MARKETPLACE_FILE" "$CODEX_BUNDLE_DIR"
 }
 
 install_codex() {
@@ -214,45 +485,20 @@ install_opencode() {
   if [[ ! -f "$target_config" && -f "$opencode_json" ]]; then
     target_config="$opencode_json"
   fi
-  if [[ ! -f "$target_config" ]]; then
-    target_config="$opencode_jsonc"
-    printf '%s\n' '{ "$schema": "https://opencode.ai/config.json" }' > "$target_config"
-  fi
 
-  python3 - "$target_config" "$OPENCODE_BUNDLE_DIR" <<'PY'
-import json, os, sys
-path = sys.argv[1]
-bundle = sys.argv[2]
-plugin_path = os.path.join(bundle, "memory-hub.js")
-try:
-    with open(path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-except Exception:
-    data = {"$schema": "https://opencode.ai/config.json"}
-plugins = list(data.get("plugin") or [])
-if plugin_path not in plugins:
-    plugins.append(plugin_path)
-data["plugin"] = plugins
-with open(path, "w", encoding="utf-8") as fh:
-    json.dump(data, fh, indent=2)
-    fh.write("\n")
-PY
+  update_jsonc_config "opencode-config" "$target_config" "$OPENCODE_BUNDLE_DIR"
   log "OpenCode plugin configuration updated."
 }
 
 main() {
-  local source_root
-  source_root="$(prepare_source_tree)"
+  prepare_source_tree
+  local source_root="$SOURCE_ROOT"
   prepare_runtime_env
 
   mkdir -p "$INSTALL_DIR"
   copy_bundle "$source_root/plugins/memory-hub" "$CODEX_BUNDLE_DIR"
   copy_bundle "$source_root/plugins/antigravity-memory-hub" "$ANTIGRAVITY_BUNDLE_DIR"
   copy_bundle "$source_root/.opencode/plugins" "$OPENCODE_BUNDLE_DIR"
-
-  ensure_node_modules "$CODEX_BUNDLE_DIR"
-  ensure_node_modules "$ANTIGRAVITY_BUNDLE_DIR"
-  chmod +x "$CODEX_BUNDLE_DIR/scripts/memory-hub-launch.sh" "$ANTIGRAVITY_BUNDLE_DIR/scripts/memory-hub-launch.sh"
 
   install_codex
   install_antigravity
@@ -261,4 +507,6 @@ main() {
   log "Memory Hub agent plugins are installed under $INSTALL_BASE."
 }
 
-main "$@"
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
