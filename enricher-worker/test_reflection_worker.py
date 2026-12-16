@@ -496,3 +496,129 @@ def test_reflection_bounds_synthesis_calls_per_pass():
     with patch.object(worker, "get_memories", return_value=rows), patch.object(worker, "synthesize_memories", synth):
         asyncio.run(worker.reflection_pass())
     assert synth.await_count == worker.MAX_SYNTHESIS_BATCHES_PER_PASS
+
+
+def test_get_memories_raises_on_non_200_page_1():
+    with patch.object(
+        worker.requests,
+        "get",
+        return_value=_mock_response(503, {"detail": "service unavailable"}),
+    ):
+        with pytest.raises(requests.HTTPError) as exc_info:
+            worker.get_memories("agent", limit=2)
+    assert exc_info.value.response.status_code == 503
+
+
+def test_get_memories_raises_on_non_200_page_2():
+    calls = []
+
+    def fake_get(url, params=None, headers=None, timeout=30):
+        calls.append(dict(params or {}))
+        if len(calls) == 1:
+            return _mock_response(200, {"memories": [{"id": 30}, {"id": 25}]})
+        return _mock_response(503, {"detail": "service unavailable"})
+
+    with patch.object(worker.requests, "get", side_effect=fake_get):
+        with pytest.raises(requests.HTTPError) as exc_info:
+            worker.get_memories("agent", limit=2)
+
+    assert exc_info.value.response.status_code == 503
+    assert len(calls) == 2
+    assert calls[1]["before_id"] == 25
+
+
+def test_get_memories_raises_on_unexpected_non_200_status():
+    with patch.object(worker.requests, "get", return_value=_mock_response(204)):
+        with pytest.raises(requests.HTTPError) as exc_info:
+            worker.get_memories("agent", limit=2)
+    assert exc_info.value.response is not None
+    assert exc_info.value.response.status_code == 204
+
+
+def test_reflection_pass_aborts_on_503_during_candidate_fetch():
+    synth_mock = AsyncMock(return_value="summary")
+    with (
+        patch.object(
+            worker.requests,
+            "get",
+            return_value=_mock_response(503, {"detail": "service unavailable"}),
+        ),
+        patch.object(worker.requests, "post") as post_mock,
+        patch.object(worker, "synthesize_memories", synth_mock),
+    ):
+        with pytest.raises(requests.HTTPError) as exc_info:
+            asyncio.run(worker.reflection_pass())
+
+    assert exc_info.value.response.status_code == 503
+    assert synth_mock.await_count == 0
+    post_mock.assert_not_called()
+
+
+def test_reflection_pass_aborts_on_503_during_synthesis_dedup_page_1():
+    candidates = [
+        {"id": i, "document": f"note {i}", "metadata": {"project": "alpha"}}
+        for i in range(5, 0, -1)
+    ]
+
+    def fake_get(url, params=None, headers=None, timeout=30):
+        params = params or {}
+        if params.get("reflected") == "false":
+            return _mock_response(200, {"memories": candidates})
+        if params.get("source") == "reflection_worker":
+            return _mock_response(503, {"detail": "service unavailable"})
+        raise AssertionError(f"Unexpected params {params}")
+
+    synth_mock = AsyncMock(return_value="duplicate synthesis")
+    with (
+        patch.object(worker.requests, "get", side_effect=fake_get),
+        patch.object(worker.requests, "post") as post_mock,
+        patch.object(worker, "synthesize_memories", synth_mock),
+    ):
+        with pytest.raises(requests.HTTPError) as exc_info:
+            asyncio.run(worker.reflection_pass())
+
+    assert exc_info.value.response.status_code == 503
+    assert synth_mock.await_count == 0
+    post_mock.assert_not_called()
+
+
+def test_reflection_pass_aborts_on_503_during_synthesis_dedup_page_2():
+    candidates = [
+        {"id": i, "document": f"note {i}", "metadata": {"project": "alpha"}}
+        for i in range(5, 0, -1)
+    ]
+    synthesis_page_1 = [
+        {
+            "id": i,
+            "document": "s",
+            "metadata": {"source": "reflection_worker", "related_to": '["999"]'},
+        }
+        for i in range(500, 500 - worker.MEMORY_PAGE_SIZE, -1)
+    ]
+    synthesis_calls = []
+
+    def fake_get(url, params=None, headers=None, timeout=30):
+        params = params or {}
+        if params.get("reflected") == "false":
+            return _mock_response(200, {"memories": candidates})
+        if params.get("source") == "reflection_worker":
+            synthesis_calls.append(dict(params))
+            if len(synthesis_calls) == 1:
+                return _mock_response(200, {"memories": synthesis_page_1})
+            return _mock_response(503, {"detail": "service unavailable"})
+        raise AssertionError(f"Unexpected params {params}")
+
+    synth_mock = AsyncMock(return_value="duplicate synthesis")
+    with (
+        patch.object(worker.requests, "get", side_effect=fake_get),
+        patch.object(worker.requests, "post") as post_mock,
+        patch.object(worker, "synthesize_memories", synth_mock),
+    ):
+        with pytest.raises(requests.HTTPError) as exc_info:
+            asyncio.run(worker.reflection_pass())
+
+    assert exc_info.value.response.status_code == 503
+    assert len(synthesis_calls) == 2
+    assert synthesis_calls[1]["before_id"] == 500 - worker.MEMORY_PAGE_SIZE + 1
+    assert synth_mock.await_count == 0
+    post_mock.assert_not_called()
