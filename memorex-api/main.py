@@ -1407,9 +1407,31 @@ def put_cached_search(
 
 def safe_metadata_key(key: str) -> Optional[str]:
     safe_key = "".join([char for char in key if char.isalnum() or char == "_"]).lower()
-    if not safe_key or safe_key in INTERNAL_METADATA_KEYS or safe_key in {"id", "document", "document_tsv", "embedding"}:
+    if (
+        not safe_key
+        or safe_key in INTERNAL_METADATA_KEYS
+        or safe_key in BASE_TABLE_COLUMNS
+        or safe_key == "document_tsv"
+    ):
         return None
     return safe_key
+
+
+def sanitize_metadata_columns(
+    metadata: Optional[Dict[str, Any]],
+    *,
+    category: Optional[str] = None,
+) -> Dict[str, Any]:
+    sanitized: Dict[str, Any] = {}
+    for k, v in (metadata or {}).items():
+        safe_key = safe_metadata_key(k)
+        if not safe_key:
+            continue
+        if category == "emails" and safe_key == "message_id":
+            sanitized[safe_key] = normalize_message_id(v)
+        else:
+            sanitized[safe_key] = normalize_metadata_value(v)
+    return sanitized
 
 def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, alias: str = "t") -> Optional[str]:
     if include_inactive or "lifecycle_status" not in existing_cols:
@@ -2483,14 +2505,9 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                         None,
                     ]
 
-                    for k, v in metadata.items():
-                        safe_key = safe_metadata_key(k)
-                        if safe_key:
-                            cols.append(safe_key)
-                            if data.category == "emails" and safe_key == "message_id":
-                                vals.append(normalize_message_id(v))
-                            else:
-                                vals.append(normalize_metadata_value(v))
+                    for safe_key, val in sanitize_metadata_columns(metadata, category=data.category).items():
+                        cols.append(safe_key)
+                        vals.append(val)
 
                     placeholders = ", ".join(["%s"] * len(vals))
                     col_str = ", ".join(cols)
@@ -3210,11 +3227,9 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                 )
                 set_vals.extend(["pending", embedding_source_override, now_str, None, None, now_str, 0, None])
                 
-            for k, v in metadata.items():
-                safe_key = safe_metadata_key(k)
-                if safe_key:
-                    set_clauses.append(f"{safe_key} = %s")
-                    set_vals.append(normalize_metadata_value(v))
+            for safe_key, val in sanitize_metadata_columns(metadata).items():
+                set_clauses.append(f"{safe_key} = %s")
+                set_vals.append(val)
                 
             set_vals.append(memory_id)
             guard = ""
@@ -3337,11 +3352,9 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
 
         set_clauses = ["updated_at = %s"]
         set_vals: list[Any] = [now_str]
-        for k, v in previous_metadata.items():
-            safe_key = safe_metadata_key(k)
-            if safe_key:
-                set_clauses.append(f"{safe_key} = %s")
-                set_vals.append(normalize_metadata_value(v))
+        for safe_key, val in sanitize_metadata_columns(previous_metadata).items():
+            set_clauses.append(f"{safe_key} = %s")
+            set_vals.append(val)
         set_vals.append(previous_id)
         set_sql = ", ".join(set_clauses)
 
@@ -3373,11 +3386,9 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             0,
             None,
         ]
-        for k, v in metadata.items():
-            safe_key = safe_metadata_key(k)
-            if safe_key:
-                cols.append(safe_key)
-                vals.append(normalize_metadata_value(v))
+        for safe_key, val in sanitize_metadata_columns(metadata).items():
+            cols.append(safe_key)
+            vals.append(val)
 
         placeholders = ", ".join(["%s"] * len(vals))
         col_str = ", ".join(cols)

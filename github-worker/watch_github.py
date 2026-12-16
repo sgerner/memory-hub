@@ -292,7 +292,7 @@ def fetch_memories_from_api(category=MEMORY_CATEGORY, page_limit=RECONCILE_PAGE_
                     continue
                 if uid in rebuilt:
                     continue
-                updated_at = metadata.get("updated_at")
+                updated_at = metadata.get("github_updated_at") or metadata.get("updated_at")
                 rebuilt[uid] = {
                     "updated_at": str(updated_at) if updated_at is not None else None,
                     "memory_id": str(raw_id),
@@ -781,7 +781,7 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
                 "type": "github_discussion",
                 "is_pr": is_pr,
                 "url": issue['html_url'],
-                "updated_at": updated_at,
+                "github_updated_at": updated_at,
             }
 
             def mark_pending(key=issue_id):
