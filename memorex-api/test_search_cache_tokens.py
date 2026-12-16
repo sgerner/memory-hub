@@ -1213,6 +1213,120 @@ class SearchCacheGenerationTokenTests(unittest.TestCase):
         self.assertNotEqual(self.fake_redis.store["memorex:search:gen:agent"], token_before)
         self.assertEqual(api.pending_dirty_search_categories, set())
 
+    def test_migrate_table_coalesces_redis_invalidation_to_once_per_batch_and_skips_when_zero_updated(self):
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"doc {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "1699999999.0",
+                "embedding_attempts": 1,
+            }
+            for i in range(1, 101)
+        ]
+
+        class _BatchCursor:
+            def __init__(self, update_rowcount: int):
+                self._update_rowcount = update_rowcount
+                self.rowcount = 1
+                self._result = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def execute(self, query, params=None):
+                if "to_regclass" in query:
+                    self._result = {"to_regclass": "memory_agent"}
+                    self.rowcount = 1
+                elif "information_schema.columns" in query and "column_name=%s" in query:
+                    self._result = None
+                    self.rowcount = 0
+                elif "information_schema.columns" in query:
+                    self._result = [{"column_name": c} for c in mv.INTERNAL_CONTROL_COLUMNS]
+                    self.rowcount = len(self._result)
+                elif "SELECT COUNT(*) as count" in query:
+                    self._result = {"count": len(claimed_rows)}
+                    self.rowcount = 1
+                elif "WITH claimed AS" in query:
+                    self._result = list(claimed_rows)
+                    self.rowcount = len(claimed_rows)
+                elif "SET embedding = %s" in query:
+                    self._result = None
+                    self.rowcount = self._update_rowcount
+                else:
+                    self._result = None
+                    self.rowcount = 1
+
+            def fetchone(self):
+                if isinstance(self._result, list):
+                    return self._result[0] if self._result else None
+                return self._result
+
+            def fetchall(self):
+                return list(self._result) if isinstance(self._result, list) else []
+
+        class _BatchConnection:
+            def __init__(self, update_rowcount: int):
+                self._update_rowcount = update_rowcount
+                self.closed = 0
+                self.commit_count = 0
+
+            def cursor(self):
+                return _BatchCursor(self._update_rowcount)
+
+            def commit(self):
+                self.commit_count += 1
+
+            def rollback(self):
+                pass
+
+            def close(self):
+                self.closed = 1
+
+        async def _fake_embed(session, text):
+            return [0.1, 0.2]
+
+        async def _run_batch(update_rowcount: int):
+            mv._clear_table_schema_cache()
+            conn = _BatchConnection(update_rowcount)
+
+            async def _fake_connect():
+                return conn
+
+            class _DummySession:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, exc_type, exc, tb):
+                    return False
+
+            with patch.object(mv, "CONCURRENCY", 4), \
+                 patch.object(mv, "COMMIT_BATCH_SIZE", 50), \
+                 patch.object(mv, "connect_db_with_retry", side_effect=_fake_connect), \
+                 patch.object(mv, "get_embedding", side_effect=_fake_embed), \
+                 patch.object(mv, "save_status", side_effect=lambda s: None), \
+                 patch.object(mv.aiohttp, "ClientSession", return_value=_DummySession()):
+                processed = await mv.migrate_table("agent")
+            return processed, conn
+
+        # 1) 100 updated rows -> 2 embedding commits (+2 setup commits) and exactly 1 Redis SET.
+        self.fake_redis.set_calls.clear()
+        processed_ok, conn_ok = asyncio.run(_run_batch(update_rowcount=1))
+        self.assertEqual(processed_ok, 100)
+        self.assertEqual(conn_ok.commit_count, 4)
+        self.assertEqual(len(self.fake_redis.set_calls), 1)
+        self.assertEqual(self.fake_redis.set_calls[0][0], "memorex:search:gen:agent")
+
+        # 2) All 100 CAS checks fail (rowcount=0) -> 0 committed rows and 0 Redis SET calls.
+        self.fake_redis.set_calls.clear()
+        processed_zero, conn_zero = asyncio.run(_run_batch(update_rowcount=0))
+        self.assertEqual(processed_zero, 0)
+        self.assertEqual(conn_zero.commit_count, 4)
+        self.assertEqual(self.fake_redis.set_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

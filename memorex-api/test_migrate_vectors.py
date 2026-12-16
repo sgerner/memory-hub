@@ -917,6 +917,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "COMMIT_BATCH_SIZE", 1),
             patch.object(mv, "connect_db_with_retry", connect_mock),
             patch.object(mv, "save_status", side_effect=saved_statuses.append),
             patch.object(mv.aiohttp, "ClientSession", return_value=session),
@@ -970,6 +971,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "COMMIT_BATCH_SIZE", 1),
             patch.object(mv, "connect_db_with_retry", connect_mock),
             patch.object(mv, "save_status", side_effect=lambda s: None),
             patch.object(mv.aiohttp, "ClientSession", return_value=session),
@@ -1024,6 +1026,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "COMMIT_BATCH_SIZE", 1),
             patch.object(mv, "DB_RECONNECT_MAX_ATTEMPTS", 2),
             patch.object(mv, "connect_db_with_retry", side_effect=connect_then_fail),
             patch.object(mv, "save_status", side_effect=saved_statuses.append),
@@ -1172,6 +1175,340 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(success_count, 1)
         self.assertEqual(len(session.calls), 5)
         self.assertEqual(saved_statuses[-1]["status"], "running")
+
+    async def test_migrate_table_batches_commits_and_coalesces_redis_invalidation(self):
+        for commit_batch_size, expected_embedding_commits in ((50, 2), (30, 4)):
+            with self.subTest(commit_batch_size=commit_batch_size):
+                mv._clear_table_schema_cache()
+                mv._reset_redis_cooldown()
+                mv.pending_dirty_search_categories.clear()
+                claimed_rows = [
+                    {
+                        "id": i,
+                        "document": f"row {i}",
+                        "embedding_source_text": None,
+                        "embedding_started_at": "100.0",
+                        "embedding_attempts": 1,
+                    }
+                    for i in range(1, 101)
+                ]
+
+                def db_handler(query, params, rows=claimed_rows):
+                    if "to_regclass" in query:
+                        return {"to_regclass": "memory_agent"}
+                    if "information_schema.columns" in query and "column_name=%s" in query:
+                        return None
+                    if "information_schema.columns" in query:
+                        return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+                    if "SELECT COUNT(*) as count" in query:
+                        return {"count": len(rows)}
+                    if "WITH claimed AS" in query:
+                        return rows
+                    return None
+
+                class _FakeRedis:
+                    def __init__(self):
+                        self.set_calls = []
+
+                    def set(self, key, value):
+                        self.set_calls.append((key, value))
+
+                conn = FakeConnection(db_handler)
+                fake_redis = _FakeRedis()
+                session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+
+                with (
+                    patch.object(mv, "CONCURRENCY", 4),
+                    patch.object(mv, "COMMIT_BATCH_SIZE", commit_batch_size),
+                    patch.object(mv, "redis_client", fake_redis),
+                    patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+                    patch.object(mv, "save_status", side_effect=lambda s: None),
+                    patch.object(mv.aiohttp, "ClientSession", return_value=session),
+                ):
+                    success_count = await mv.migrate_table("agent")
+
+                self.assertEqual(success_count, 100)
+                # 2 setup commits (ensure_tracking_columns + _claim_batch) + ceil(100 / commit_batch_size)
+                self.assertEqual(conn.commit_count, 2 + expected_embedding_commits)
+                self.assertEqual(len(fake_redis.set_calls), 1)
+                self.assertEqual(fake_redis.set_calls[0][0], "memorex:search:gen:agent")
+
+    async def test_migrate_table_skips_redis_invalidation_when_all_cas_checks_fail(self):
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"stale row {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1,
+            }
+            for i in range(1, 11)
+        ]
+
+        class _ZeroRowcountCursor(FakeCursor):
+            def execute(self, query, params=None):
+                super().execute(query, params)
+                self.rowcount = 0 if "SET embedding = %s" in query else 1
+
+        class _ZeroRowcountConnection(FakeConnection):
+            def cursor(self):
+                def _wrapped(query, params):
+                    self.executed.append((query, params))
+                    return self.handler(query, params)
+
+                return _ZeroRowcountCursor(_wrapped)
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            return None
+
+        class _FakeRedis:
+            def __init__(self):
+                self.set_calls = []
+
+            def set(self, key, value):
+                self.set_calls.append((key, value))
+
+        conn = _ZeroRowcountConnection(db_handler)
+        fake_redis = _FakeRedis()
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+
+        with (
+            patch.object(mv, "CONCURRENCY", 2),
+            patch.object(mv, "COMMIT_BATCH_SIZE", 50),
+            patch.object(mv, "redis_client", fake_redis),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent")
+
+        self.assertEqual(success_count, 0)
+        self.assertEqual(conn.commit_count, 3)  # ensure_tracking_columns + _claim_batch + 1 batch flush
+        self.assertEqual(fake_redis.set_calls, [])
+
+    async def test_migrate_table_preserves_stale_lease_fencing_in_batched_chunk(self):
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"row {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1,
+            }
+            for i in range(1, 11)
+        ]
+        stale_ids = {2, 5, 9}
+
+        class _SelectiveRowcountCursor(FakeCursor):
+            def execute(self, query, params=None):
+                super().execute(query, params)
+                if "SET embedding = %s" in query:
+                    self.rowcount = 0 if params[2] in stale_ids else 1
+                else:
+                    self.rowcount = 1
+
+        class _SelectiveConnection(FakeConnection):
+            def cursor(self):
+                def _wrapped(query, params):
+                    self.executed.append((query, params))
+                    return self.handler(query, params)
+
+                return _SelectiveRowcountCursor(_wrapped)
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            return None
+
+        class _FakeRedis:
+            def __init__(self):
+                self.set_calls = []
+
+            def set(self, key, value):
+                self.set_calls.append((key, value))
+
+        conn = _SelectiveConnection(db_handler)
+        fake_redis = _FakeRedis()
+        saved_statuses = []
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+
+        with (
+            patch.object(mv, "CONCURRENCY", 2),
+            patch.object(mv, "COMMIT_BATCH_SIZE", 50),
+            patch.object(mv, "redis_client", fake_redis),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=saved_statuses.append),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent")
+
+        self.assertEqual(success_count, 7)
+        self.assertEqual(saved_statuses[-1]["items_processed"], 7)
+        self.assertEqual(len(fake_redis.set_calls), 1)
+        self.assertEqual(fake_redis.set_calls[0][0], "memorex:search:gen:agent")
+
+    async def test_migrate_table_mid_chunk_db_drop_reconnects_and_retries_chunk(self):
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"row {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1,
+            }
+            for i in range(1, 7)
+        ]
+        conn1_attempted = []
+        conn2_committed = []
+
+        def conn1_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            if "SET embedding = %s" in query:
+                row_id = params[2]
+                conn1_attempted.append(row_id)
+                if row_id == 3:
+                    conn1.closed = 2
+                    raise RuntimeError("server closed the connection unexpectedly")
+                return None
+            return None
+
+        def conn2_handler(query, params):
+            if "SET embedding = %s" in query:
+                conn2_committed.append(params[2])
+                return None
+            return None
+
+        class _FakeRedis:
+            def __init__(self):
+                self.set_calls = []
+
+            def set(self, key, value):
+                self.set_calls.append((key, value))
+
+        conn1 = FakeConnection(conn1_handler)
+        conn2 = FakeConnection(conn2_handler)
+        fake_redis = _FakeRedis()
+        connect_mock = AsyncMock(side_effect=[conn1, conn2])
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "COMMIT_BATCH_SIZE", 4),
+            patch.object(mv, "redis_client", fake_redis),
+            patch.object(mv, "connect_db_with_retry", connect_mock),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent")
+
+        self.assertEqual(success_count, 6)
+        self.assertEqual(conn1_attempted, [1, 2, 3])
+        self.assertEqual(conn2_committed, [1, 2, 3, 4, 5, 6])
+        self.assertEqual(conn2.commit_count, 2)  # chunk 1 (4 rows) + chunk 2 (2 rows)
+        self.assertEqual(connect_mock.await_count, 2)
+        self.assertEqual(len(session.calls), 6)
+        self.assertEqual(len(fake_redis.set_calls), 1)
+        self.assertEqual(fake_redis.set_calls[0][0], "memorex:search:gen:agent")
+
+    async def test_migrate_table_circuit_breaker_flushes_buffered_rows_and_invalidates_once(self):
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"row {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1,
+            }
+            for i in range(1, 7)
+        ]
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            return None
+
+        class _FakeRedis:
+            def __init__(self):
+                self.set_calls = []
+
+            def set(self, key, value):
+                self.set_calls.append((key, value))
+
+        # Rows 1-2 succeed (buffered, < COMMIT_BATCH_SIZE=50), rows 3-5 fail with 404 (trip circuit breaker),
+        # row 6 is released without calling Ollama.
+        responses = iter([
+            FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}),
+            FakeHTTPResponse(status=200, json_data={"embedding": [0.3, 0.4]}),
+            FakeHTTPResponse(status=404, text_data="missing"),
+            FakeHTTPResponse(status=404, text_data="missing"),
+            FakeHTTPResponse(status=404, text_data="missing"),
+        ])
+
+        conn = FakeConnection(db_handler)
+        fake_redis = _FakeRedis()
+        saved_statuses = []
+        session = FakeHTTPSession(lambda url, payload, timeout: next(responses))
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "COMMIT_BATCH_SIZE", 50),
+            patch.object(mv, "EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD", 3),
+            patch.object(mv, "redis_client", fake_redis),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=saved_statuses.append),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent")
+
+        self.assertEqual(success_count, 2)
+        self.assertEqual(len(session.calls), 5)
+        self.assertEqual(saved_statuses[-1]["status"], "degraded")
+        self.assertTrue(saved_statuses[-1]["details"]["circuit_breaker_tripped"])
+        self.assertEqual(len(fake_redis.set_calls), 1)
+        self.assertEqual(fake_redis.set_calls[0][0], "memorex:search:gen:agent")
 
 if __name__ == "__main__":
     unittest.main()
