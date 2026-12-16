@@ -484,6 +484,180 @@ def load_settings():
         logger.error(f"Could not load settings: {e}")
     return settings
 
+class ReconciliationError(RuntimeError):
+    """Raised when email state loading or reconciliation against /memories/emails fails."""
+
+
+def _reconcile_marker_path():
+    return f"{STATE_PATH}.reconcile"
+
+
+def _mark_reconcile_needed():
+    marker = _reconcile_marker_path()
+    marker_dir = os.path.dirname(marker)
+    if marker_dir:
+        os.makedirs(marker_dir, exist_ok=True)
+    with open(marker, "w", encoding="utf-8") as handle:
+        handle.write(utc_now())
+
+
+def _clear_reconcile_marker():
+    marker = _reconcile_marker_path()
+    try:
+        os.remove(marker)
+    except FileNotFoundError:
+        pass
+
+
+def quarantine_corrupt_state():
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup_path = f"{STATE_PATH}.{timestamp}.corrupt"
+    suffix = 1
+    while os.path.exists(backup_path):
+        backup_path = f"{STATE_PATH}.{timestamp}.{suffix}.corrupt"
+        suffix += 1
+    # Mark first: a crash between the rename and the marker would otherwise
+    # lose the rebuild signal and silently re-ingest mailboxes from scratch.
+    _mark_reconcile_needed()
+    os.replace(STATE_PATH, backup_path)
+    logger.error("Quarantined corrupt state file to %s", backup_path)
+    return backup_path
+
+
+def rebuild_state_from_memories(page_limit=BACKFILL_PAGE_SIZE):
+    effective_limit = max(1, min(int(page_limit), 250))
+    tracked = {}
+    before_id = None
+
+    while True:
+        try:
+            memories = fetch_backend_memories_page(
+                before_id=before_id,
+                limit=effective_limit,
+                document_max_chars=1,
+            )
+        except ReconciliationError:
+            raise
+        except Exception as exc:
+            raise ReconciliationError(
+                f"Failed to reconcile state from /memories/emails: {exc}"
+            ) from exc
+
+        if not memories:
+            break
+
+        page_ids = []
+        for item in memories:
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id")
+            numeric_id = None
+            if raw_id is not None and not isinstance(raw_id, bool):
+                try:
+                    numeric_id = int(raw_id)
+                except (TypeError, ValueError):
+                    numeric_id = None
+            if numeric_id is not None:
+                page_ids.append(numeric_id)
+
+            metadata = item.get("metadata") or {}
+            if not isinstance(metadata, dict):
+                continue
+
+            raw_account = metadata.get("account")
+            raw_folder = metadata.get("folder")
+            raw_uid = metadata.get("uid")
+            raw_uidvalidity = metadata.get("uidvalidity")
+            if (
+                not raw_account
+                or not raw_folder
+                or raw_uid is None
+                or isinstance(raw_uid, bool)
+                or raw_uidvalidity is None
+                or isinstance(raw_uidvalidity, bool)
+            ):
+                continue
+
+            account = str(raw_account)
+            folder = str(raw_folder)
+            uidvalidity = str(raw_uidvalidity).strip()
+            if not account.strip() or not folder.strip() or not uidvalidity:
+                continue
+
+            try:
+                uid = int(str(raw_uid).strip())
+            except (TypeError, ValueError):
+                continue
+            if uid <= 0:
+                continue
+
+            key = (account, folder)
+            existing = tracked.get(key)
+            if existing is None:
+                tracked[key] = [numeric_id, uidvalidity, uid]
+            else:
+                best_id, best_uidvalidity, best_uid = existing
+                if uidvalidity == best_uidvalidity:
+                    if uid > best_uid:
+                        existing[2] = uid
+                    if numeric_id is not None and (best_id is None or numeric_id > best_id):
+                        existing[0] = numeric_id
+                elif numeric_id is not None and (best_id is None or numeric_id > best_id):
+                    tracked[key] = [numeric_id, uidvalidity, uid]
+
+        if len(memories) < effective_limit:
+            break
+
+        if not page_ids:
+            raise ReconciliationError(
+                "Cannot advance before_id cursor for /memories/emails: missing numeric IDs"
+            )
+        next_before_id = min(page_ids)
+        if before_id is not None and next_before_id >= before_id:
+            raise ReconciliationError(
+                f"Cursor before_id did not advance for /memories/emails: {next_before_id} >= {before_id}"
+            )
+        before_id = next_before_id
+
+    rebuilt = {}
+    for (account, folder), (_best_id, uidvalidity, max_uid) in tracked.items():
+        rebuilt.setdefault(account, {})[folder] = {
+            "uid": max_uid,
+            "uidvalidity": uidvalidity,
+        }
+    return rebuilt
+
+
+def load_state():
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise json.JSONDecodeError("State root must be a JSON object", "", 0)
+        return data
+    except FileNotFoundError:
+        if os.path.exists(_reconcile_marker_path()):
+            logger.warning(
+                "State file missing with pending reconciliation marker; rebuilding from /memories/emails"
+            )
+            rebuilt = rebuild_state_from_memories()
+            save_state(rebuilt)
+            _clear_reconcile_marker()
+            return rebuilt
+        return {}
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        logger.error("Corrupt state file %s: %s", STATE_PATH, exc)
+        quarantine_corrupt_state()
+        rebuilt = rebuild_state_from_memories()
+        save_state(rebuilt)
+        _clear_reconcile_marker()
+        logger.info("Rebuilt email state with %d account(s) from /memories/emails", len(rebuilt))
+        return rebuilt
+    except OSError as exc:
+        logger.error("Could not load state %s: %s", STATE_PATH, exc)
+        raise ReconciliationError(f"Could not load state file: {exc}") from exc
+
+
 def save_state(state):
     state_dir = os.path.dirname(STATE_PATH)
     if state_dir:
@@ -884,13 +1058,20 @@ def process_account(account, settings):
         "updated_at": started_at,
     })
 
-    state = {}
-    if os.path.exists(STATE_PATH):
-        try:
-            with open(STATE_PATH, 'r') as f:
-                state = json.load(f)
-        except (OSError, ValueError, TypeError):
-            state = {}
+    try:
+        state = load_state()
+    except (ReconciliationError, OSError) as error:
+        logger.error("Deferring account %s because state could not be loaded: %s", name, error)
+        deferred_status(
+            name,
+            started_at,
+            folders_seen,
+            messages_processed,
+            headers_fetched,
+            deduplicated,
+            str(error),
+        )
+        return True
 
     account_state = state.get(name, {})
     if not isinstance(account_state, dict):
@@ -1281,11 +1462,13 @@ def _backend_headers():
     return {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"}
 
 
-def fetch_backend_memories_page(before_id=None, limit=BACKFILL_PAGE_SIZE):
+def fetch_backend_memories_page(before_id=None, limit=BACKFILL_PAGE_SIZE, document_max_chars=None):
     """Fetch one page of email memories (active only) from the backend."""
     params = {"limit": max(1, min(int(limit), 250)), "include_inactive": "false"}
     if before_id is not None:
         params["before_id"] = before_id
+    if document_max_chars is not None:
+        params["document_max_chars"] = int(document_max_chars)
     resp = session.get(
         f"{AGENTMEMORY_URL}/memories/emails",
         params=params,
