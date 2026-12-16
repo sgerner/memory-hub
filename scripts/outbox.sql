@@ -39,13 +39,25 @@ BEGIN
     RETURN NULL;
 END $$;
 DO $$
-DECLARE cat text; tbl text;
+DECLARE
+    cat text;
+    tbl text;
+    installed text[] := ARRAY[]::text[];
+    skipped text[] := ARRAY[]::text[];
 BEGIN
     FOREACH cat IN ARRAY ARRAY['agent','emails','documents','obsidian','code'] LOOP
         tbl := 'memory_' || cat;
-        IF to_regclass(tbl) IS NULL THEN CONTINUE; END IF;
+        IF to_regclass(tbl) IS NULL THEN
+            skipped := array_append(skipped, tbl);
+            RAISE NOTICE 'outbox: skipped absent table %', tbl;
+            CONTINUE;
+        END IF;
         EXECUTE format('CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE OR UPDATE ON %I
             FOR EACH ROW EXECUTE FUNCTION %I.hub_notify(%L)',tbl,current_schema(),cat);
+        installed := array_append(installed, tbl);
     END LOOP;
+    RAISE NOTICE 'outbox: installed=[%] skipped=[%]',
+        array_to_string(installed, ', '),
+        array_to_string(skipped, ', ');
 END $$;
 COMMIT;

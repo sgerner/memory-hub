@@ -360,6 +360,106 @@ class SchemaCacheWriteTests(unittest.TestCase):
         self.assertEqual(after["total_sql_count"], 1000)
         self.assertEqual(after["commit_count"], 1000)
 
+    def test_late_table_creation_attaches_outbox_trigger_before_first_insert(self):
+        conn, cursor = _make_mock_conn()
+        executed = []
+        last_sql = {"text": ""}
+
+        def execute_side_effect(sql, params=None):
+            executed.append((sql, params))
+            last_sql["text"] = sql
+
+        def fetchone_side_effect():
+            sql = last_sql["text"]
+            if "FROM pg_proc" in sql:
+                return {"schema_name": "public"}
+            if "FROM pg_trigger" in sql:
+                return None
+            if sql.strip().startswith("INSERT INTO memory_documents"):
+                return {"id": 303}
+            return None
+
+        cursor.execute.side_effect = execute_side_effect
+        cursor.fetchall.return_value = [{"column_name": col} for col in api.BASE_TABLE_COLUMNS]
+        cursor.fetchone.side_effect = fetchone_side_effect
+
+        with patch.object(api, "get_db_connection") as db, patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+            result = api.remember(
+                api.MemoryCreate(
+                    content="first document memory",
+                    category="documents",
+                    metadata={"title": "Design Spec"},
+                )
+            )
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["memory"]["id"], 303)
+        sqls = [sql for sql, _ in executed]
+        self.assertEqual(sqls[0], "SET LOCAL lock_timeout = '1s'")
+        trigger_indices = [i for i, sql in enumerate(sqls) if "CREATE OR REPLACE TRIGGER hub_change_event" in sql]
+        insert_indices = [i for i, sql in enumerate(sqls) if sql.strip().startswith("INSERT INTO memory_documents")]
+        self.assertEqual(len(trigger_indices), 1)
+        self.assertEqual(len(insert_indices), 1)
+        self.assertLess(trigger_indices[0], insert_indices[0])
+        self.assertIn(
+            'AFTER INSERT OR DELETE OR UPDATE ON "public".memory_documents FOR EACH ROW EXECUTE FUNCTION "public".hub_notify(\'documents\')',
+            sqls[trigger_indices[0]],
+        )
+        self.assertEqual(conn.commit.call_count, 2)
+
+    def test_ensure_table_skips_trigger_ddl_when_trigger_already_exists(self):
+        conn, cursor = _make_mock_conn()
+        last_sql = {"text": ""}
+
+        def execute_side_effect(sql, params=None):
+            last_sql["text"] = sql
+
+        def fetchone_side_effect():
+            sql = last_sql["text"]
+            if "FROM pg_proc" in sql:
+                return {"schema_name": "public"}
+            if "FROM pg_trigger" in sql:
+                return {"exists": 1}
+            return None
+
+        cursor.execute.side_effect = execute_side_effect
+        cursor.fetchall.return_value = [{"column_name": col} for col in BASE_AND_CONTROL_COLS]
+        cursor.fetchone.side_effect = fetchone_side_effect
+
+        api._ensure_table(conn, "documents", {"title": "Spec"})
+
+        sqls = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertTrue(any("FROM pg_proc" in sql for sql in sqls))
+        self.assertTrue(any("FROM pg_trigger" in sql for sql in sqls))
+        self.assertFalse(any("CREATE OR REPLACE TRIGGER" in sql for sql in sqls))
+
+    def test_ensure_table_skips_trigger_when_hub_notify_absent(self):
+        conn, cursor = _make_mock_conn()
+        cursor.fetchall.return_value = [{"column_name": col} for col in BASE_AND_CONTROL_COLS]
+        cursor.fetchone.return_value = None
+
+        api._ensure_table(conn, "documents", {"title": "Standalone"})
+
+        sqls = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertTrue(any("FROM pg_proc" in sql for sql in sqls))
+        self.assertFalse(any("FROM pg_trigger" in sql for sql in sqls))
+        self.assertFalse(any("CREATE OR REPLACE TRIGGER" in sql for sql in sqls))
+        self.assertEqual(conn.commit.call_count, 1)
+
+    def test_ensure_table_skips_outbox_check_for_non_outbox_category(self):
+        conn, cursor = _make_mock_conn()
+        cursor.fetchall.return_value = [{"column_name": col} for col in BASE_AND_CONTROL_COLS]
+        cursor.fetchone.return_value = {"schema_name": "public"}
+
+        with patch.object(api, "ALLOWED_CATEGORIES", api.ALLOWED_CATEGORIES | {"custom_notes"}):
+            api._ensure_table(conn, "custom_notes", {"source": "cli"})
+
+        sqls = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertFalse(any("FROM pg_proc" in sql for sql in sqls))
+        self.assertFalse(any("FROM pg_trigger" in sql for sql in sqls))
+        self.assertFalse(any("CREATE OR REPLACE TRIGGER" in sql for sql in sqls))
+
 
 def _legacy_ensure_table(conn, category: str, metadata):
     """Pre-optimization _ensure_table behavior used as the benchmark baseline."""

@@ -80,6 +80,84 @@ def table_exists(name):
     return sql(f"SELECT 1 WHERE to_regclass('{name}') IS NOT NULL") == ["1"]
 
 
+def install_outbox():
+    sql((ROOT / "outbox.sql").read_text())
+    installed = []
+    skipped = []
+    for cat in CATEGORIES:
+        table = f"memory_{cat}"
+        if table_exists(table):
+            installed.append(table)
+        else:
+            skipped.append(table)
+    installed_text = ", ".join(installed) if installed else "none"
+    skipped_text = ", ".join(skipped) if skipped else "none"
+    print(f"Outbox installed triggers: {installed_text}")
+    print(f"Outbox skipped absent tables: {skipped_text}")
+    return {"installed": installed, "skipped": skipped}
+
+
+def reconcile_triggers():
+    cat_array = ",".join(f"'{cat}'" for cat in CATEGORIES)
+    missing = sql(
+        f"""SELECT cat
+        FROM unnest(ARRAY[{cat_array}]) AS cat
+        WHERE EXISTS (
+            SELECT 1
+            FROM pg_proc p
+            JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE p.proname = 'hub_notify'
+              AND p.pronargs = 0
+              AND n.nspname = current_schema()
+        )
+          AND to_regclass('memory_' || cat) IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1
+            FROM pg_trigger
+            WHERE tgrelid = to_regclass('memory_' || cat)
+              AND tgname = 'hub_change_event'
+              AND NOT tgisinternal
+          )"""
+    )
+    reconciled = []
+    for cat in missing:
+        if cat not in CATEGORIES:
+            continue
+        active = (
+            "WHERE lifecycle_status IS NULL OR lifecycle_status='active'"
+            if "t.lifecycle_status" in columns(cat)
+            else ""
+        )
+        sql(
+            f"""BEGIN;
+            SET LOCAL lock_timeout = '2s';
+            DO $$
+            DECLARE
+                tbl text := 'memory_{cat}';
+                tbl_oid regclass := to_regclass('memory_{cat}');
+            BEGIN
+                IF tbl_oid IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM pg_trigger
+                    WHERE tgrelid = tbl_oid
+                      AND tgname = 'hub_change_event'
+                      AND NOT tgisinternal
+                ) THEN
+                    EXECUTE format(
+                        'CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE OR UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION %I.hub_notify(%L)',
+                        tbl, current_schema(), '{cat}'
+                    );
+                END IF;
+            END $$;
+            INSERT INTO hub_pending(category,source_id,historical)
+            SELECT '{cat}',id,true FROM memory_{cat} {active}
+            ON CONFLICT DO NOTHING;
+            COMMIT;"""
+        )
+        reconciled.append(cat)
+        print(f"Reconciled outbox trigger for memory_{cat}", file=sys.stderr)
+    return reconciled
+
+
 @cache
 def columns(cat):
     known = {
@@ -376,7 +454,7 @@ def main():
         if args.repair_dates:
             repair_dates(home)
         if args.install:
-            sql((ROOT / "outbox.sql").read_text())
+            install_outbox()
         if args.seed:
             for cat in CATEGORIES:
                 if not table_exists(f"memory_{cat}"):
@@ -389,11 +467,6 @@ def main():
                 sql(f"""INSERT INTO hub_pending(category,source_id,historical)
                     SELECT '{cat}',id,true FROM memory_{cat} {active} ORDER BY id DESC LIMIT {args.seed}
                     ON CONFLICT DO NOTHING""")
-        for _ in range(args.history_batches):
-            count = history(home, 1000)
-            print("Indexed", count, flush=True)
-            if not count:
-                break
         if args.limit:
             token = os.environ.get("HUB_AGENT_TOKEN", "").strip()
             if not token:
@@ -412,6 +485,14 @@ def main():
             os.environ["HUB_AGENT_URL"] = (
                 os.environ.get("HUB_AGENT_URL", "").strip() or _AGENT.DEFAULT_URL
             )
+        if args.history_batches or args.limit:
+            reconcile_triggers()
+        for _ in range(args.history_batches):
+            count = history(home, 1000)
+            print("Indexed", count, flush=True)
+            if not count:
+                break
+        if args.limit:
             result = process(args.limit)
             result["monitors"] = research()
             print(json.dumps(result))
