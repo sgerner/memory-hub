@@ -206,6 +206,7 @@ def _simulate_worker_restart(module):
         module.search_cache.clear()
         module.pending_dirty_search_categories.clear()
         module._pending_dirty_search_versions.clear()
+        module._redis_recovery_epoch = 0
     module._reset_redis_cooldown()
 
 
@@ -1076,6 +1077,141 @@ class SearchCacheGenerationTokenTests(unittest.TestCase):
         mv.invalidate_search_cache_category("../etc")
         mv.invalidate_search_cache_category("")
         self.assertEqual(mv.pending_dirty_search_categories, {"agent"})
+
+    def test_concurrent_failure_after_recovery_flush_before_mget_rejects_stale_tokens(self):
+        q = api.MultiSearchQuery(query="concurrent recovery", categories=["agent"])
+        db_state = {"agent": [_make_candidate(1, "agent", "old secret")]}
+        db_calls: list[str] = []
+
+        # Populate Redis cache and verify cache hit.
+        res1 = self._run_search_multi(q, db_state, db_calls)
+        self.assertFalse(res1["cache_hit"])
+        res2 = self._run_search_multi(q, db_state, db_calls)
+        self.assertTrue(res2["cache_hit"])
+        token_before = self.fake_redis.store["memorex:search:gen:agent"]
+
+        # Queue an unrelated dirty category during cooldown, then expire cooldown.
+        api._mark_redis_failure()
+        api.invalidate_search_cache(["code"])
+        self.assertEqual(api.pending_dirty_search_categories, {"code"})
+        with api.search_cache_lock:
+            api.redis_cooldown_until = time.monotonic() - 1.0
+
+        db_state["agent"] = [_make_candidate(2, "agent", "fresh value")]
+
+        flush_completed = threading.Event()
+        writer_failed = threading.Event()
+        writer_errors: list[BaseException] = []
+
+        orig_flush = api._flush_pending_dirty_search_categories
+        orig_set = self.fake_redis.set
+
+        def fail_agent_set(key: str, value: str, nx: bool = False):
+            if key == "memorex:search:gen:agent":
+                raise RuntimeError("Redis SET failed concurrently")
+            return orig_set(key, value, nx=nx)
+
+        def wrapped_flush(extra_categories=None):
+            result = orig_flush(extra_categories)
+            if extra_categories is None:
+                flush_completed.set()
+                self.assertTrue(writer_failed.wait(timeout=5.0))
+            return result
+
+        def writer():
+            try:
+                if not flush_completed.wait(timeout=5.0):
+                    raise TimeoutError("Timed out waiting for recovery flush")
+                with self.assertLogs(api.logger, level="WARNING"):
+                    api.invalidate_search_cache(["agent"])
+            except BaseException as exc:
+                writer_errors.append(exc)
+            finally:
+                writer_failed.set()
+
+        mget_before = len(self.fake_redis.mget_calls)
+        writer_thread = threading.Thread(target=writer)
+        writer_thread.start()
+        try:
+            with patch.object(self.fake_redis, "set", side_effect=fail_agent_set), \
+                 patch.object(api, "_flush_pending_dirty_search_categories", side_effect=wrapped_flush):
+                res3 = self._run_search_multi(q, db_state, db_calls)
+        finally:
+            writer_thread.join(timeout=5.0)
+
+        self.assertEqual(writer_errors, [])
+        self.assertFalse(writer_thread.is_alive())
+        # Pre-MGET recheck caught cooldown + pending dirty category and skipped MGET entirely.
+        self.assertEqual(len(self.fake_redis.mget_calls), mget_before)
+        self.assertFalse(res3["cache_hit"])
+        self.assertEqual([r["id"] for r in res3["results"]], [2])
+        self.assertTrue(api._redis_in_cooldown())
+        self.assertEqual(api.pending_dirty_search_categories, {"agent"})
+        self.assertEqual(self.fake_redis.store["memorex:search:gen:agent"], token_before)
+
+    def test_concurrent_failure_during_mget_rejects_stale_tokens_even_after_flush(self):
+        q = api.MultiSearchQuery(query="in-flight mget race", categories=["agent"])
+        db_state = {"agent": [_make_candidate(1, "agent", "old secret")]}
+        db_calls: list[str] = []
+
+        # Populate Redis cache and verify cache hit.
+        res1 = self._run_search_multi(q, db_state, db_calls)
+        self.assertFalse(res1["cache_hit"])
+        res2 = self._run_search_multi(q, db_state, db_calls)
+        self.assertTrue(res2["cache_hit"])
+        token_before = self.fake_redis.store["memorex:search:gen:agent"]
+
+        mget_read_stale = threading.Event()
+        writer_done = threading.Event()
+        writer_errors: list[BaseException] = []
+
+        orig_mget = self.fake_redis.mget
+        orig_set = self.fake_redis.set
+        fail_next_agent_set = {"armed": True}
+
+        def fail_once_on_agent(key: str, value: str, nx: bool = False):
+            if key == "memorex:search:gen:agent" and fail_next_agent_set["armed"]:
+                fail_next_agent_set["armed"] = False
+                raise RuntimeError("Redis SET failed during MGET")
+            return orig_set(key, value, nx=nx)
+
+        def paused_mget(keys):
+            raw_values = orig_mget(keys)
+            mget_read_stale.set()
+            self.assertTrue(writer_done.wait(timeout=5.0))
+            return raw_values
+
+        def writer():
+            try:
+                if not mget_read_stale.wait(timeout=5.0):
+                    raise TimeoutError("Timed out waiting for MGET to read stale token")
+                with self.assertLogs(api.logger, level="WARNING"):
+                    api.invalidate_search_cache(["agent"])
+                # Even if cooldown expires and another recovery flushes "agent" before MGET returns,
+                # the in-flight reader holding the pre-failure token must still reject it.
+                with api.search_cache_lock:
+                    api.redis_cooldown_until = time.monotonic() - 1.0
+                self.assertTrue(api._flush_pending_dirty_search_categories())
+            except BaseException as exc:
+                writer_errors.append(exc)
+            finally:
+                writer_done.set()
+
+        writer_thread = threading.Thread(target=writer)
+        writer_thread.start()
+        try:
+            with patch.object(self.fake_redis, "set", side_effect=fail_once_on_agent), \
+                 patch.object(self.fake_redis, "mget", side_effect=paused_mget):
+                tokens, use_redis = api._get_search_generation_tokens(["agent"])
+        finally:
+            writer_thread.join(timeout=5.0)
+
+        self.assertEqual(writer_errors, [])
+        self.assertFalse(writer_thread.is_alive())
+        self.assertFalse(use_redis)
+        self.assertEqual(tokens["mode"], "local")
+        self.assertNotEqual(self.fake_redis.store["memorex:search:gen:agent"], token_before)
+        self.assertEqual(api.pending_dirty_search_categories, set())
 
 
 if __name__ == "__main__":

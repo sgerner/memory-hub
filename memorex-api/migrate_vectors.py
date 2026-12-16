@@ -584,11 +584,15 @@ def _redis_in_cooldown(now: Optional[float] = None) -> bool:
         return current < redis_cooldown_until
 
 
-def _mark_redis_failure(now: Optional[float] = None) -> None:
+def _mark_redis_failure_locked(now: Optional[float] = None) -> None:
     global redis_cooldown_until
     current = time.monotonic() if now is None else now
+    redis_cooldown_until = max(redis_cooldown_until, current + REDIS_FAILURE_COOLDOWN_SECONDS)
+
+
+def _mark_redis_failure(now: Optional[float] = None) -> None:
     with _redis_cooldown_lock:
-        redis_cooldown_until = max(redis_cooldown_until, current + REDIS_FAILURE_COOLDOWN_SECONDS)
+        _mark_redis_failure_locked(now)
 
 
 def _reset_redis_cooldown() -> None:
@@ -644,8 +648,8 @@ def flush_pending_dirty_search_categories(extra_category: Optional[str] = None) 
         try:
             redis_client.set(f"{SEARCH_GEN_KEY_PREFIX}{category}", _new_search_generation_token())
         except Exception as exc:
-            _mark_redis_failure()
             with _redis_cooldown_lock:
+                _mark_redis_failure_locked()
                 _mark_dirty_search_categories_locked(ordered[idx:])
             logger.warning("Redis search cache invalidation failed for category=%s: %s", category, exc)
             return False
@@ -653,6 +657,10 @@ def flush_pending_dirty_search_categories(extra_category: Optional[str] = None) 
             if _pending_dirty_search_versions.get(category, 0) == versions[category]:
                 pending_dirty_search_categories.discard(category)
                 _pending_dirty_search_versions.pop(category, None)
+
+    with _redis_cooldown_lock:
+        if time.monotonic() < redis_cooldown_until or pending_dirty_search_categories:
+            return False
     return True
 
 
