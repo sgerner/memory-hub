@@ -308,6 +308,11 @@ def ensure_vector_indexes():
                             f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} "
                             "(account, lower(btrim(coalesce(message_id, ''), ' <>')))",
                         ))
+                    if category == "emails" and {"account", "date"}.issubset(existing_cols):
+                        operational_indexes.append((
+                            f"{table_name}_account_date_idx",
+                            f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (account, date)",
+                        ))
                     if "embedding_status" in existing_cols:
                         operational_indexes.append(
                             (

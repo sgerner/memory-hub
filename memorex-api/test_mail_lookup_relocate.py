@@ -530,6 +530,9 @@ class MailPostgresTests(unittest.TestCase):
                     folder TEXT,
                     uid TEXT,
                     uidvalidity TEXT,
+                    subject TEXT,
+                    sender TEXT,
+                    receiver TEXT,
                     date TEXT,
                     lifecycle_status TEXT DEFAULT 'active'
                 )
@@ -538,6 +541,9 @@ class MailPostgresTests(unittest.TestCase):
             cur.execute(
                 "CREATE INDEX memory_emails_mail_lookup_idx ON memory_emails "
                 "(account, lower(btrim(coalesce(message_id, ''), ' <>')))"
+            )
+            cur.execute(
+                "CREATE INDEX memory_emails_account_date_idx ON memory_emails (account, date)"
             )
         self.conn.commit()
 
@@ -620,6 +626,15 @@ class MailPostgresTests(unittest.TestCase):
                 )
                 delete_plan = "\n".join(row["QUERY PLAN"] for row in cur.fetchall())
                 self.assertIn("memory_emails_mail_lookup_idx", delete_plan)
+
+                cur.execute(
+                    "EXPLAIN DELETE FROM memory_emails "
+                    "WHERE account = %s AND subject = %s AND sender = %s AND receiver = %s AND date = %s "
+                    "AND btrim(coalesce(message_id, ''), ' <>') = '' RETURNING id",
+                    ("mine@example.test", "Subject", "sender@example.test", "mine@example.test", "2026-03-01"),
+                )
+                fallback_delete_plan = "\n".join(row["QUERY PLAN"] for row in cur.fetchall())
+                self.assertIn("memory_emails_account_date_idx", fallback_delete_plan)
             self.conn.commit()
 
             deleted = api.delete_email(
@@ -629,6 +644,98 @@ class MailPostgresTests(unittest.TestCase):
             self.assertEqual(deleted["deleted_ids"], [first["memory"]["id"]])
             self.assertIsNone(self._row(first["memory"]["id"]))
             self.assertIsNotNone(self._row(other["memory"]["id"]))
+
+            # Independent exact identifier deletions must purge separate matching rows
+            # without triggering metadata fallback, while a reused UID from a different
+            # uidvalidity epoch and matching-header rows survive.
+            msg_row = api.remember(api.MemoryCreate(
+                content="msg match",
+                category="emails",
+                metadata=dict(
+                    account="mine@example.test", folder="INBOX", uid="100", uidvalidity="11",
+                    message_id="<Split-Match@Example.test>",
+                    subject="Different", sender="other@example.test", receiver="mine@example.test", date="2026-02-01",
+                ),
+            ))
+            uid_row = api.remember(api.MemoryCreate(
+                content="uid match",
+                category="emails",
+                metadata=dict(
+                    account="mine@example.test", folder="Spam", uid="200", uidvalidity="12",
+                    subject="Another", sender="another@example.test", receiver="mine@example.test", date="2026-02-02",
+                ),
+            ))
+            reused_uid_old_epoch = api.remember(api.MemoryCreate(
+                content="reused uid old epoch",
+                category="emails",
+                metadata=dict(
+                    account="mine@example.test", folder="Spam", uid="200", uidvalidity="11",
+                    message_id="<Keep-Old-Epoch@Example.test>",
+                    subject="Keep Me", sender="friend@example.test", receiver="mine@example.test", date="2026-01-01",
+                ),
+            ))
+            fallback_row = api.remember(api.MemoryCreate(
+                content="metadata fallback match",
+                category="emails",
+                metadata=dict(
+                    account="mine@example.test", folder="All Mail", uid="300", uidvalidity="11",
+                    subject="Spam Offer", sender="spam@example.test", receiver="mine@example.test", date="2026-03-01",
+                ),
+            ))
+            distinct_msg_same_headers = api.remember(api.MemoryCreate(
+                content="distinct message same headers",
+                category="emails",
+                metadata=dict(
+                    account="mine@example.test", folder="INBOX", uid="301", uidvalidity="11",
+                    message_id="<Distinct-Same-Headers@Example.test>",
+                    subject="Spam Offer", sender="spam@example.test", receiver="mine@example.test", date="2026-03-01",
+                ),
+            ))
+
+            multi_deleted = api.delete_email(
+                api.EmailDelete(
+                    account="mine@example.test",
+                    folder="Spam",
+                    uid="200",
+                    uidvalidity="12",
+                    message_id="split-match@example.test",
+                    subject="Spam Offer",
+                    sender="spam@example.test",
+                    receiver="mine@example.test",
+                    date="2026-03-01",
+                ),
+                token="test",
+            )
+            self.assertEqual(
+                multi_deleted["deleted_ids"],
+                [msg_row["memory"]["id"], uid_row["memory"]["id"]],
+            )
+            self.assertIsNone(self._row(msg_row["memory"]["id"]))
+            self.assertIsNone(self._row(uid_row["memory"]["id"]))
+            self.assertIsNotNone(self._row(reused_uid_old_epoch["memory"]["id"]))
+            self.assertIsNotNone(self._row(fallback_row["memory"]["id"]))
+            self.assertIsNotNone(self._row(distinct_msg_same_headers["memory"]["id"]))
+
+            # When all exact attempts miss, metadata fallback deletes only rows with a blank
+            # stored Message-ID while preserving rows with a distinct stored Message-ID.
+            fallback_deleted = api.delete_email(
+                api.EmailDelete(
+                    account="mine@example.test",
+                    folder="Spam",
+                    uid="200",
+                    uidvalidity="12",
+                    message_id="miss@example.test",
+                    subject="Spam Offer",
+                    sender="spam@example.test",
+                    receiver="mine@example.test",
+                    date="2026-03-01",
+                ),
+                token="test",
+            )
+            self.assertEqual(fallback_deleted["deleted_ids"], [fallback_row["memory"]["id"]])
+            self.assertIsNone(self._row(fallback_row["memory"]["id"]))
+            self.assertIsNotNone(self._row(reused_uid_old_epoch["memory"]["id"]))
+            self.assertIsNotNone(self._row(distinct_msg_same_headers["memory"]["id"]))
 
 
 if __name__ == "__main__":
