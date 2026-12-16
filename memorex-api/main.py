@@ -63,6 +63,23 @@ def _parse_positive_float_env(name: str, default: float) -> float:
     return value
 
 
+def _parse_positive_int_env(name: str, default: Optional[int]) -> Optional[int]:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return default
+    if value <= 0:
+        return default
+    return value
+
+
+DB_POOL_MAX_CONNECTIONS = _parse_positive_int_env("DB_POOL_MAX_CONNECTIONS", 50)
+SEARCH_EXECUTOR_MAX_WORKERS = _parse_positive_int_env("SEARCH_EXECUTOR_MAX_WORKERS", None)
+
+
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
 REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS = _parse_positive_float_env(
     "REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS", 0.25
@@ -423,7 +440,13 @@ search_executor: Optional[ThreadPoolExecutor] = None
 
 
 def _search_executor_workers() -> int:
-    return max(len(ALLOWED_CATEGORIES), max(2, os.cpu_count() or 4))
+    pool_max = max(1, int(DB_POOL_MAX_CONNECTIONS or 50))
+    headroom = max(5, pool_max // 5)
+    category_count = max(1, len(ALLOWED_CATEGORIES))
+    max_workers_cap = max(1, pool_max - headroom)
+    if SEARCH_EXECUTOR_MAX_WORKERS is not None and SEARCH_EXECUTOR_MAX_WORKERS > 0:
+        return min(max(int(SEARCH_EXECUTOR_MAX_WORKERS), category_count), max_workers_cap)
+    return min(max(category_count * 6, 20), max_workers_cap)
 
 
 def get_search_executor() -> ThreadPoolExecutor:
@@ -442,7 +465,7 @@ def get_search_executor() -> ThreadPoolExecutor:
 async def bootstrap_background_tasks():
     global db_pool
     db_pool = ThreadedConnectionPool(
-        1, 50,
+        1, DB_POOL_MAX_CONNECTIONS,
         dbname=POSTGRES_DB,
         user=POSTGRES_USER,
         password=POSTGRES_PASSWORD,
@@ -1525,6 +1548,12 @@ def combine_candidates(
     results.sort(key=lambda item: (-float(item.get("score") or 0), float(item["distance"]) if item.get("distance") is not None else math.inf, -float(item.get("lexical_rank") or 0)))
     return results[:limit]
 
+def _remaining_deadline_ms(deadline: Optional[float]) -> Optional[int]:
+    if deadline is None:
+        return None
+    return int((deadline - time.monotonic()) * 1000)
+
+
 def search_category(
     cur,
     category: str,
@@ -1539,8 +1568,20 @@ def search_category(
     base_limit: Optional[int] = None,
     explain: bool = False,
     diagnostics: Optional[Dict[str, Any]] = None,
+    deadline: Optional[float] = None,
 ) -> list[Dict[str, Any]]:
     lexical_timed_out = False
+    applied_timeout_ms: Optional[int] = None
+    if deadline is not None:
+        remaining_ms = _remaining_deadline_ms(deadline)
+        if remaining_ms <= 0:
+            if diagnostics is not None:
+                diagnostics["budget_timed_out"] = True
+            logger.warning("Search category %s skipped after budget expired", category)
+            return []
+        cur.execute(f"SET LOCAL statement_timeout = {remaining_ms}")
+        applied_timeout_ms = remaining_ms
+
     table_name = table_for(category)
     existing_cols, lexical_ready = table_search_metadata(cur, table_name)
     try:
@@ -1566,6 +1607,17 @@ def search_category(
     vector_limit = max(effective_base * 2, limit, 20)
     lexical_limit = max(effective_base * SEARCH_LEXICAL_MULTIPLIER, limit, 20)
 
+    if deadline is not None:
+        remaining_ms = _remaining_deadline_ms(deadline)
+        if remaining_ms <= 0:
+            if diagnostics is not None:
+                diagnostics["budget_timed_out"] = True
+            logger.warning("Vector search skipped for category=%s after budget expired", category)
+            return []
+        if remaining_ms != applied_timeout_ms:
+            cur.execute(f"SET LOCAL statement_timeout = {remaining_ms}")
+            applied_timeout_ms = remaining_ms
+
     vector_query = f"""
         SELECT id, created_at,
                embedding::halfvec({EMBEDDING_DIMS}) <=> CAST(%s AS halfvec({EMBEDDING_DIMS})) AS distance,
@@ -1589,6 +1641,17 @@ def search_category(
             diagnostics["lexical_timed_out"] = False
         return combine_candidates(category, rows, limit, recency_decay, explain=explain)
 
+    lexical_timeout_ms = SEARCH_LEXICAL_TIMEOUT_MS
+    if deadline is not None:
+        remaining_ms = _remaining_deadline_ms(deadline)
+        if remaining_ms <= 0:
+            if diagnostics is not None:
+                diagnostics["budget_timed_out"] = True
+                diagnostics["lexical_timed_out"] = False
+            logger.warning("Lexical search skipped for category=%s after budget expired", category)
+            return combine_candidates(category, rows, limit, recency_decay, explain=explain)
+        lexical_timeout_ms = min(SEARCH_LEXICAL_TIMEOUT_MS, remaining_ms)
+
     lexical_query = f"""
         SELECT id, created_at,
                NULL::double precision AS distance,
@@ -1601,15 +1664,25 @@ def search_category(
     """
     cur.execute("SAVEPOINT lexical_search")
     try:
-        cur.execute(f"SET LOCAL statement_timeout = {SEARCH_LEXICAL_TIMEOUT_MS}")
+        cur.execute(f"SET LOCAL statement_timeout = {lexical_timeout_ms}")
         cur.execute(lexical_query, [lexical_tsquery] + where_vals + [lexical_tsquery, lexical_limit])
         rows.extend(cur.fetchall())
-        cur.execute("SET LOCAL statement_timeout = 0")
+        if deadline is None:
+            cur.execute("SET LOCAL statement_timeout = 0")
+        else:
+            post_lexical_ms = _remaining_deadline_ms(deadline)
+            if post_lexical_ms > 0:
+                cur.execute(f"SET LOCAL statement_timeout = {post_lexical_ms}")
         cur.execute("RELEASE SAVEPOINT lexical_search")
     except psycopg2.errors.QueryCanceled:
         lexical_timed_out = True
         cur.execute("ROLLBACK TO SAVEPOINT lexical_search")
         cur.execute("RELEASE SAVEPOINT lexical_search")
+        if deadline is not None and (
+            lexical_timeout_ms < SEARCH_LEXICAL_TIMEOUT_MS or _remaining_deadline_ms(deadline) <= 0
+        ):
+            if diagnostics is not None:
+                diagnostics["budget_timed_out"] = True
         logger.warning("Lexical search timed out for category=%s", category)
     except psycopg2.errors.SyntaxError:
         cur.execute("ROLLBACK TO SAVEPOINT lexical_search")
@@ -1668,27 +1741,54 @@ def search_category_parallel(
     base_limit: Optional[int] = None,
     explain: bool = False,
     diagnostics: Optional[Dict[str, Any]] = None,
+    deadline: Optional[float] = None,
 ) -> list[Dict[str, Any]]:
     started_at = time.time()
-    with get_db_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(f"SET LOCAL statement_timeout = {SEARCH_TOTAL_BUDGET_MS}")
-            if ef_search is not None:
-                cur.execute(f"SET LOCAL hnsw.ef_search = {ef_search}")
-            results = search_category(
-                cur,
-                category,
-                query_text,
-                emb_str,
-                limit,
-                metadata,
-                filters,
-                recency_decay,
-                include_inactive=include_inactive,
-                project=project, base_limit=base_limit,
-                explain=explain,
-                diagnostics=diagnostics,
-            )
+    statement_timeout_ms = SEARCH_TOTAL_BUDGET_MS
+    if deadline is not None:
+        remaining_ms = _remaining_deadline_ms(deadline)
+        if remaining_ms <= 0:
+            if diagnostics is not None:
+                diagnostics["budget_timed_out"] = True
+            logger.warning("Search category %s skipped after budget expired", category)
+            return []
+        statement_timeout_ms = remaining_ms
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                if deadline is not None:
+                    remaining_ms = _remaining_deadline_ms(deadline)
+                    if remaining_ms <= 0:
+                        if diagnostics is not None:
+                            diagnostics["budget_timed_out"] = True
+                        logger.warning("Search category %s skipped after budget expired", category)
+                        return []
+                    statement_timeout_ms = remaining_ms
+                cur.execute(f"SET LOCAL statement_timeout = {statement_timeout_ms}")
+                if ef_search is not None:
+                    cur.execute(f"SET LOCAL hnsw.ef_search = {ef_search}")
+                results = search_category(
+                    cur,
+                    category,
+                    query_text,
+                    emb_str,
+                    limit,
+                    metadata,
+                    filters,
+                    recency_decay,
+                    include_inactive=include_inactive,
+                    project=project, base_limit=base_limit,
+                    explain=explain,
+                    diagnostics=diagnostics,
+                    deadline=deadline,
+                )
+    except psycopg2.errors.QueryCanceled:
+        if deadline is None:
+            raise
+        if diagnostics is not None:
+            diagnostics["budget_timed_out"] = True
+        logger.warning("Search category %s timed out after budget expired", category)
+        return []
     logger.info("Search category %s completed in %.2f ms", category, (time.time() - started_at) * 1000)
     return results
 
@@ -2233,6 +2333,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         lexical_timed_out = False
         budget_timed_out = False
         executor = get_search_executor()
+        deadline = time.monotonic() + SEARCH_TOTAL_BUDGET_MS / 1000.0
         futures: dict[Any, tuple[str, Dict[str, Any]]] = {}
         for category in categories:
             cat_diag: Dict[str, Any] = {}
@@ -2250,16 +2351,24 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                 project=data.project,
                 explain=False, base_limit=result_limit,
                 diagnostics=cat_diag,
+                deadline=deadline,
             )
             futures[future] = (category, cat_diag)
         try:
             for future in as_completed(futures, timeout=SEARCH_TOTAL_BUDGET_MS / 1000):
                 category, cat_diag = futures[future]
                 try:
-                    combined.extend(future.result())
-                    completed_categories.add(category)
+                    cat_results = future.result()
+                    if cat_diag.get("budget_timed_out"):
+                        budget_timed_out = True
+                    else:
+                        combined.extend(cat_results)
+                        completed_categories.add(category)
                 except HTTPException:
                     raise
+                except psycopg2.errors.QueryCanceled:
+                    budget_timed_out = True
+                    logger.warning("Search category %s timed out after budget expired", category)
                 except Exception as exc:
                     failed_set.add(category)
                     logger.warning("Search failed for category=%s: %s", category, type(exc).__name__)

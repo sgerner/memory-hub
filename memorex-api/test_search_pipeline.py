@@ -1651,6 +1651,7 @@ class SearchPipelineTests(unittest.TestCase):
             base_limit=None,
             explain=False,
             diagnostics=None,
+            deadline=None,
         ):
             if category == "agent":
                 rows = [{"id": 10, "category": "agent", "distance": 0.2, "lexical_rank": 0.0, "created_at": fresh_ts}]
@@ -2470,3 +2471,710 @@ def test_parallel_search_settings_end_with_the_transaction():
             mock.call(f"SET LOCAL statement_timeout = {main.SEARCH_TOTAL_BUDGET_MS}"),
             mock.call("SET LOCAL hnsw.ef_search = 42"),
         ]
+
+
+def test_parse_positive_int_env():
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("TEST_POS_INT_ENV", None)
+        assert main._parse_positive_int_env("TEST_POS_INT_ENV", 50) == 50
+        assert main._parse_positive_int_env("TEST_POS_INT_ENV", None) is None
+
+    for bad_value in ("", "   ", "0", "-7", "abc", "3.14"):
+        with mock.patch.dict(os.environ, {"TEST_POS_INT_ENV": bad_value}, clear=False):
+            assert main._parse_positive_int_env("TEST_POS_INT_ENV", 50) == 50
+            assert main._parse_positive_int_env("TEST_POS_INT_ENV", None) is None
+
+    with mock.patch.dict(os.environ, {"TEST_POS_INT_ENV": " 24 "}, clear=False):
+        assert main._parse_positive_int_env("TEST_POS_INT_ENV", 50) == 24
+
+
+def test_search_executor_workers_default_ignores_low_cpu_count():
+    with (
+        mock.patch.object(os, "cpu_count", return_value=4),
+        mock.patch.object(main, "ALLOWED_CATEGORIES", {"agent", "emails", "obsidian", "documents", "code"}),
+        mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 50),
+        mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+    ):
+        assert main._search_executor_workers() == 30
+
+
+def test_search_executor_workers_override_clamping_and_headroom():
+    categories = {"agent", "emails", "obsidian", "documents", "code"}
+    with (
+        mock.patch.object(os, "cpu_count", return_value=2),
+        mock.patch.object(main, "ALLOWED_CATEGORIES", categories),
+        mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 50),
+    ):
+        # Upper clamp: 50 - max(5, 50 // 5) = 40
+        with mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", 100):
+            assert main._search_executor_workers() == 40
+        # Lower clamp: len(ALLOWED_CATEGORIES) = 5
+        with mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", 2):
+            assert main._search_executor_workers() == 5
+        # In-range override honored directly
+        with mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", 18):
+            assert main._search_executor_workers() == 18
+        # Non-positive override falls back to default (30)
+        with mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", 0):
+            assert main._search_executor_workers() == 30
+
+    # Small DB pool still preserves headroom so search workers never exhaust db_pool
+    with (
+        mock.patch.object(main, "ALLOWED_CATEGORIES", categories),
+        mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 8),
+        mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", 20),
+    ):
+        # 8 - max(5, 8 // 5) = 3
+        assert main._search_executor_workers() == 3
+
+
+def test_search_executor_workers_default_clamps_to_small_pool_capacity():
+    categories = {"agent", "emails", "obsidian", "documents", "code"}
+    expected_by_pool_size = {
+        1: 1,
+        2: 1,
+        3: 1,
+        4: 1,
+        5: 1,
+        6: 1,
+        7: 2,
+        8: 3,
+        10: 5,
+    }
+    for pool_size, expected_workers in expected_by_pool_size.items():
+        with (
+            mock.patch.object(main, "ALLOWED_CATEGORIES", categories),
+            mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", pool_size),
+            mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+        ):
+            workers = main._search_executor_workers()
+            assert workers == expected_workers
+            assert workers <= pool_size
+
+        with (
+            mock.patch.object(main, "ALLOWED_CATEGORIES", categories),
+            mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", pool_size),
+            mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", 25),
+        ):
+            override_workers = main._search_executor_workers()
+            assert override_workers == expected_workers
+            assert override_workers <= pool_size
+
+
+def test_search_multi_small_pool_does_not_exhaust_connections():
+    import threading
+
+    categories = ["agent", "emails", "obsidian", "documents", "code"]
+
+    class _DummyCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, *args, **kwargs):
+            return None
+
+    class _DummyConn:
+        def __init__(self):
+            self.autocommit = False
+
+        def cursor(self):
+            return _DummyCursor()
+
+        def commit(self):
+            return None
+
+        def rollback(self):
+            return None
+
+    class _BoundedFakePool:
+        def __init__(self, maxconn: int):
+            self.maxconn = maxconn
+            self._lock = threading.Lock()
+            self.in_use = 0
+            self.peak_in_use = 0
+
+        def getconn(self):
+            with self._lock:
+                if self.in_use >= self.maxconn:
+                    raise psycopg2.pool.PoolError("connection pool exhausted")
+                self.in_use += 1
+                self.peak_in_use = max(self.peak_in_use, self.in_use)
+            return _DummyConn()
+
+        def putconn(self, conn):
+            with self._lock:
+                self.in_use -= 1
+
+    def _fake_category(cur, category, *args, **kwargs):
+        time.sleep(0.02)
+        return [{"id": 1, "category": category, "distance": 0.1, "lexical_rank": 0.0, "created_at": None}]
+
+    def _fake_hydrate(candidates, cur=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    for pool_size, expected_workers in ((1, 1), (2, 1), (8, 3)):
+        bounded_pool = _BoundedFakePool(maxconn=pool_size)
+        with main.search_executor_lock:
+            previous_executor = main.search_executor
+            main.search_executor = None
+
+        try:
+            main.search_cache.clear()
+            with (
+                mock.patch.object(main, "ALLOWED_CATEGORIES", set(categories)),
+                mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", pool_size),
+                mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+                mock.patch.object(main, "db_pool", bounded_pool),
+                mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+                mock.patch.object(main, "search_category", side_effect=_fake_category),
+                mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+                mock.patch.object(main, "reranker_model", None),
+            ):
+                resp = main.search_multi(
+                    main.MultiSearchQuery(
+                        query=f"small-pool-{pool_size}",
+                        categories=categories,
+                        limit=5,
+                    ),
+                    token="test",
+                )
+                assert main.search_executor is not None
+                assert main.search_executor._max_workers == expected_workers
+                assert 1 <= bounded_pool.peak_in_use <= expected_workers
+                assert bounded_pool.peak_in_use <= pool_size
+                assert bounded_pool.in_use == 0
+                assert resp["success"] is True
+                assert resp["partial"] is False
+                assert resp["failed_categories"] == []
+                assert resp["timed_out_categories"] == []
+                assert len(resp["results"]) == 5
+                assert len(main.search_cache) == 1
+        finally:
+            with main.search_executor_lock:
+                created_executor = main.search_executor
+                main.search_executor = previous_executor
+            if created_executor is not None:
+                created_executor.shutdown(wait=True)
+
+
+def test_search_multi_handles_db_pool_exhaustion_gracefully():
+    categories = ["agent", "code"]
+
+    class _ExhaustedPool:
+        def getconn(self):
+            raise psycopg2.pool.PoolError("connection pool exhausted")
+
+        def putconn(self, conn):
+            return None
+
+    def _fake_hydrate(candidates, cur=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    # Full pool exhaustion: all categories fail cleanly with PoolError, partial=True, uncached
+    main.search_cache.clear()
+    with (
+        mock.patch.object(main, "db_pool", _ExhaustedPool()),
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+    ):
+        resp = main.search_multi(
+            main.MultiSearchQuery(query="exhausted-pool", categories=categories, limit=5, explain=True),
+            token="test",
+        )
+    assert resp["success"] is True
+    assert resp["partial"] is True
+    assert resp["failed_categories"] == categories
+    assert resp["timed_out_categories"] == []
+    assert resp["results"] == []
+    assert resp["explanation"]["budget_timed_out"] is False
+    assert len(main.search_cache) == 0
+
+    # Partial pool exhaustion: one category hits PoolError while the other succeeds
+    call_count = 0
+
+    class _DummyCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, *args, **kwargs):
+            return None
+
+    class _DummyConn:
+        def __init__(self):
+            self.autocommit = False
+
+        def cursor(self):
+            return _DummyCursor()
+
+        def commit(self):
+            return None
+
+        def rollback(self):
+            return None
+
+    class _PartiallyExhaustedPool:
+        def getconn(self):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise psycopg2.pool.PoolError("connection pool exhausted")
+            return _DummyConn()
+
+        def putconn(self, conn):
+            return None
+
+    def _fake_category(cur, category, *args, **kwargs):
+        return [{"id": 1, "category": category, "distance": 0.1, "lexical_rank": 0.0, "created_at": None}]
+
+    with main.search_executor_lock:
+        previous_executor = main.search_executor
+        main.search_executor = None
+
+    try:
+        main.search_cache.clear()
+        with (
+            mock.patch.object(main, "ALLOWED_CATEGORIES", {"agent", "emails", "obsidian", "documents", "code"}),
+            mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 2),
+            mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+            mock.patch.object(main, "db_pool", _PartiallyExhaustedPool()),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "search_category", side_effect=_fake_category),
+            mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+            mock.patch.object(main, "reranker_model", None),
+        ):
+            resp = main.search_multi(
+                main.MultiSearchQuery(query="partial-exhausted-pool", categories=categories, limit=5, explain=True),
+                token="test",
+            )
+        assert resp["success"] is True
+        assert resp["partial"] is True
+        assert resp["failed_categories"] == ["code"]
+        assert resp["timed_out_categories"] == []
+        assert [row["category"] for row in resp["results"]] == ["agent"]
+        assert resp["explanation"]["budget_timed_out"] is False
+        assert len(main.search_cache) == 0
+    finally:
+        with main.search_executor_lock:
+            created_executor = main.search_executor
+            main.search_executor = previous_executor
+        if created_executor is not None:
+            created_executor.shutdown(wait=True)
+
+
+def test_search_category_parallel_expired_deadline_skips_db_checkout():
+    diagnostics = {}
+    with (
+        mock.patch.object(main, "get_db_connection") as db_mock,
+        mock.patch.object(main, "search_category") as search_mock,
+    ):
+        expired_deadline = time.monotonic() - 0.01
+        rows = main.search_category_parallel(
+            "agent",
+            "query",
+            "[0]",
+            3,
+            None,
+            diagnostics=diagnostics,
+            deadline=expired_deadline,
+        )
+        assert rows == []
+        assert diagnostics["budget_timed_out"] is True
+        db_mock.assert_not_called()
+        search_mock.assert_not_called()
+
+
+def test_search_category_parallel_sets_remaining_statement_timeout_from_deadline():
+    with (
+        mock.patch.object(main, "get_db_connection") as db,
+        mock.patch.object(main, "search_category", return_value=[]) as search_mock,
+        mock.patch.object(main.time, "monotonic", return_value=100.0),
+    ):
+        cursor = db.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+        main.search_category_parallel(
+            "agent",
+            "query",
+            "[0]",
+            3,
+            None,
+            deadline=100.45,
+        )
+        assert cursor.execute.call_args_list == [
+            mock.call("SET LOCAL statement_timeout = 450"),
+        ]
+        assert search_mock.call_args.kwargs["deadline"] == 100.45
+
+
+def test_search_category_clamps_lexical_statement_timeout_to_short_remaining_budget():
+    cur = ExplainFakeCursor(
+        vector_rows=[{"id": 1, "created_at": None, "distance": 0.1, "lexical_rank": 0.0}],
+        lexical_rows=[{"id": 2, "created_at": None, "distance": None, "lexical_rank": 0.9}],
+    )
+    # Deadline at 100.120s (120 ms remaining initially, 70 ms before lexical, 40 ms after lexical)
+    deadline = 100.12
+    # Monotonic calls:
+    # 1: search_category_parallel pre-checkout -> 100.00 (120 ms)
+    # 2: search_category_parallel post-checkout -> 100.00 (120 ms)
+    # 3: search_category entry -> 100.00 (120 ms)
+    # 4: search_category pre-vector -> 100.00 (120 ms)
+    # 5: search_category pre-lexical -> 100.05 (70 ms)
+    # 6: search_category post-lexical -> 100.08 (40 ms)
+    clock_values = iter([100.0, 100.0, 100.0, 100.0, 100.05, 100.08])
+    diag = {}
+
+    with (
+        mock.patch.object(main, "SEARCH_LEXICAL_TIMEOUT_MS", 400),
+        mock.patch.object(main, "get_db_connection", return_value=contextlib.nullcontext(FakeConnection(cur))),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main.time, "monotonic", side_effect=lambda: next(clock_values)),
+    ):
+        results = main.search_category_parallel(
+            "agent",
+            "deployment pipeline",
+            "[0.1,0.2]",
+            5,
+            None,
+            diagnostics=diag,
+            deadline=deadline,
+        )
+
+    assert {row["id"] for row in results} == {1, 2}
+    assert diag.get("budget_timed_out") is not True
+    assert diag.get("lexical_timed_out") is False
+    timeout_sqls = [sql for sql, _ in cur.executed if sql.startswith("SET LOCAL statement_timeout")]
+    assert "SET LOCAL statement_timeout = 400" not in timeout_sqls
+    assert "SET LOCAL statement_timeout = 0" not in timeout_sqls
+    # Lexical timeout clamped to 70 ms (< SEARCH_LEXICAL_TIMEOUT_MS=400), post-lexical restored to 40 ms
+    assert "SET LOCAL statement_timeout = 70" in timeout_sqls
+    assert timeout_sqls[-1] == "SET LOCAL statement_timeout = 40"
+
+
+def test_search_category_skips_lexical_sql_when_deadline_exhausted_after_vector():
+    cur = ExplainFakeCursor(
+        vector_rows=[{"id": 10, "created_at": None, "distance": 0.2, "lexical_rank": 0.0}],
+        lexical_rows=[{"id": 11, "created_at": None, "distance": None, "lexical_rank": 0.8}],
+    )
+    deadline = 100.10
+    # 1: search_category entry -> 100.00 (100 ms)
+    # 2: pre-vector -> 100.00 (100 ms)
+    # 3: pre-lexical -> 100.11 (-10 ms, exhausted)
+    clock_values = iter([100.0, 100.0, 100.11])
+    diag = {}
+
+    with (
+        mock.patch.object(main, "SEARCH_LEXICAL_TIMEOUT_MS", 400),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main.time, "monotonic", side_effect=lambda: next(clock_values)),
+    ):
+        results = main.search_category(
+            cur,
+            "agent",
+            "deployment pipeline",
+            "[0.1,0.2]",
+            5,
+            None,
+            diagnostics=diag,
+            deadline=deadline,
+        )
+
+    assert diag["budget_timed_out"] is True
+    assert diag["lexical_timed_out"] is False
+    assert [row["id"] for row in results] == [10]
+    executed_sql = [sql for sql, _ in cur.executed]
+    assert not any("SAVEPOINT lexical_search" in sql for sql in executed_sql)
+    assert not any("ts_rank_cd" in sql for sql in executed_sql)
+    assert not any("SET LOCAL statement_timeout = 400" in sql for sql in executed_sql)
+    assert not any("SET LOCAL statement_timeout = 0" in sql for sql in executed_sql)
+
+
+def test_search_category_expired_deadline_starts_no_sql():
+    cur = ExplainFakeCursor(
+        vector_rows=[{"id": 10, "created_at": None, "distance": 0.2, "lexical_rank": 0.0}],
+    )
+    diag = {}
+    with (
+        mock.patch.object(main, "table_search_metadata") as meta_mock,
+        mock.patch.object(main.time, "monotonic", return_value=100.5),
+    ):
+        results = main.search_category(
+            cur,
+            "agent",
+            "deployment pipeline",
+            "[0.1,0.2]",
+            5,
+            None,
+            diagnostics=diag,
+            deadline=100.5,
+        )
+
+    assert results == []
+    assert diag["budget_timed_out"] is True
+    assert cur.executed == []
+    meta_mock.assert_not_called()
+
+
+def test_search_category_parallel_query_canceled_with_deadline_marks_budget_timed_out():
+    class _CancelingVectorCursor(ExplainFakeCursor):
+        def execute(self, sql, params=None):
+            self.executed.append((sql, params))
+            if "ORDER BY embedding" in sql:
+                raise psycopg2.errors.QueryCanceled("canceling statement due to statement timeout")
+
+    cur = _CancelingVectorCursor(vector_rows=[])
+    diag = {}
+    with (
+        mock.patch.object(main, "get_db_connection", return_value=contextlib.nullcontext(FakeConnection(cur))),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main.time, "monotonic", return_value=100.0),
+    ):
+        results = main.search_category_parallel(
+            "agent",
+            "deployment pipeline",
+            "[0.1,0.2]",
+            5,
+            None,
+            diagnostics=diag,
+            deadline=100.05,
+        )
+
+    assert results == []
+    assert diag["budget_timed_out"] is True
+    assert not any("ts_rank_cd" in sql for sql, _ in cur.executed)
+
+
+def test_search_category_lexical_query_canceled_by_clamped_deadline_marks_budget_timed_out():
+    class _CancelingLexicalCursor(ExplainFakeCursor):
+        def execute(self, sql, params=None):
+            if "ts_rank_cd" in sql:
+                self.executed.append((sql, params))
+                raise psycopg2.errors.QueryCanceled("canceling statement due to statement timeout")
+            return super().execute(sql, params)
+
+    cur = _CancelingLexicalCursor(
+        vector_rows=[{"id": 10, "created_at": None, "distance": 0.2, "lexical_rank": 0.0}],
+    )
+    diag = {}
+    with (
+        mock.patch.object(main, "SEARCH_LEXICAL_TIMEOUT_MS", 400),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main.time, "monotonic", return_value=100.0),
+    ):
+        results = main.search_category(
+            cur,
+            "agent",
+            "deployment pipeline",
+            "[0.1,0.2]",
+            5,
+            None,
+            diagnostics=diag,
+            deadline=100.125,
+        )
+
+    assert [row["id"] for row in results] == [10]
+    assert diag["lexical_timed_out"] is True
+    assert diag["budget_timed_out"] is True
+    assert any(sql == "SET LOCAL statement_timeout = 125" for sql, _ in cur.executed)
+
+
+def test_search_multi_classifies_deadline_query_canceled_as_budget_timeout():
+    code_table = main.table_for("code")
+
+    class _CategoryCursor(ExplainFakeCursor):
+        def execute(self, sql, params=None):
+            if f"FROM {code_table}" in sql and "ORDER BY embedding" in sql:
+                self.executed.append((sql, params))
+                raise psycopg2.errors.QueryCanceled("canceling statement due to statement timeout")
+            return super().execute(sql, params)
+
+    @main.contextmanager
+    def _fake_db():
+        cur = _CategoryCursor(
+            vector_rows=[{"id": 1, "created_at": None, "distance": 0.1, "lexical_rank": 0.0}],
+        )
+        yield FakeConnection(cur)
+
+    def _fake_hydrate(candidates, cur=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    main.search_cache.clear()
+    with (
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "get_db_connection", side_effect=_fake_db),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, False)),
+        mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+    ):
+        resp = main.search_multi(
+            main.MultiSearchQuery(query="deadline cancel test", categories=["agent", "code"], limit=5, explain=True),
+            token="test",
+        )
+
+    assert resp["success"] is True
+    assert resp["partial"] is True
+    assert resp["timed_out_categories"] == ["code"]
+    assert resp["failed_categories"] == []
+    assert resp["explanation"]["budget_timed_out"] is True
+    assert [row["category"] for row in resp["results"]] == ["agent"]
+    assert len(main.search_cache) == 0
+
+
+def test_search_multi_classifies_propagated_query_canceled_as_budget_timeout():
+    def fake_parallel(category, *args, **kwargs):
+        if category == "code":
+            raise psycopg2.errors.QueryCanceled("canceling statement due to statement timeout")
+        return [{"id": 1, "category": category, "distance": 0.1, "lexical_rank": 0.0, "created_at": None}]
+
+    def fake_hydrate(candidates, cur=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    main.search_cache.clear()
+    with (
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "search_category_parallel", side_effect=fake_parallel),
+        mock.patch.object(main, "hydrate_candidates", side_effect=fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+    ):
+        resp = main.search_multi(
+            main.MultiSearchQuery(query="propagated cancel test", categories=["agent", "code"], limit=5, explain=True),
+            token="test",
+        )
+
+    assert resp["success"] is True
+    assert resp["partial"] is True
+    assert resp["timed_out_categories"] == ["code"]
+    assert resp["failed_categories"] == []
+    assert resp["explanation"]["budget_timed_out"] is True
+    assert len(main.search_cache) == 0
+
+
+def test_search_multi_marks_category_timed_out_when_deadline_diagnostics_set():
+    def fake_parallel(category, *args, **kwargs):
+        diagnostics = kwargs.get("diagnostics")
+        if category == "code":
+            if diagnostics is not None:
+                diagnostics["budget_timed_out"] = True
+            return []
+        return [{"id": 1, "category": category, "distance": 0.1, "lexical_rank": 0.0, "created_at": None}]
+
+    def fake_hydrate(candidates, cur=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    main.search_cache.clear()
+    with (
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "search_category_parallel", side_effect=fake_parallel),
+        mock.patch.object(main, "hydrate_candidates", side_effect=fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+    ):
+        resp = main.search_multi(
+            main.MultiSearchQuery(query="deadline test", categories=["agent", "code"], limit=5, explain=True),
+            token="test",
+        )
+        assert resp["success"] is True
+        assert resp["partial"] is True
+        assert resp["timed_out_categories"] == ["code"]
+        assert resp["failed_categories"] == []
+        assert resp["explanation"]["budget_timed_out"] is True
+        assert len(main.search_cache) == 0
+
+
+def test_search_multi_three_concurrent_five_category_requests_complete_without_timeouts():
+    from concurrent.futures import ThreadPoolExecutor
+
+    categories = ["agent", "emails", "obsidian", "documents", "code"]
+
+    class _DummyCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, *args, **kwargs):
+            return None
+
+    class _DummyConn:
+        def cursor(self):
+            return _DummyCursor()
+
+    @main.contextmanager
+    def _fake_db():
+        yield _DummyConn()
+
+    def _slow_category(cur, category, *args, **kwargs):
+        time.sleep(0.2)
+        return [{"id": 1, "category": category, "distance": 0.1, "lexical_rank": 0.0, "created_at": None}]
+
+    def _fake_hydrate(candidates, cur=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    with main.search_executor_lock:
+        previous_executor = main.search_executor
+        main.search_executor = None
+
+    try:
+        main.search_cache.clear()
+        with (
+            mock.patch.object(os, "cpu_count", return_value=4),
+            mock.patch.object(main, "ALLOWED_CATEGORIES", set(categories)),
+            mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 50),
+            mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+            mock.patch.object(main, "SEARCH_TOTAL_BUDGET_MS", 1100),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "get_db_connection", side_effect=_fake_db),
+            mock.patch.object(main, "search_category", side_effect=_slow_category),
+            mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+            mock.patch.object(main, "reranker_model", None),
+        ):
+            def _run(idx):
+                return main.search_multi(
+                    main.MultiSearchQuery(
+                        query=f"concurrent-5cat-{idx}",
+                        categories=categories,
+                        limit=5,
+                    ),
+                    token="test",
+                )
+
+            with ThreadPoolExecutor(max_workers=3) as callers:
+                responses = list(callers.map(_run, range(3)))
+
+            assert len(responses) == 3
+            for resp in responses:
+                assert resp["success"] is True
+                assert resp["partial"] is False
+                assert resp["timed_out_categories"] == []
+                assert resp["failed_categories"] == []
+                assert len(resp["results"]) == 5
+            assert len(main.search_cache) == 3
+    finally:
+        with main.search_executor_lock:
+            created_executor = main.search_executor
+            main.search_executor = previous_executor
+        if created_executor is not None:
+            created_executor.shutdown(wait=True)
+
