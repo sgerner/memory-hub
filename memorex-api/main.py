@@ -445,7 +445,7 @@ def _search_executor_workers() -> int:
     max_workers_cap = max(1, pool_max - headroom)
     if SEARCH_EXECUTOR_MAX_WORKERS is not None and SEARCH_EXECUTOR_MAX_WORKERS > 0:
         return min(max(int(SEARCH_EXECUTOR_MAX_WORKERS), category_count), max_workers_cap)
-    return min(max(category_count * 6, 20), max(category_count, pool_max - headroom))
+    return min(max(category_count * 6, 20), max_workers_cap)
 
 
 def get_search_executor() -> ThreadPoolExecutor:

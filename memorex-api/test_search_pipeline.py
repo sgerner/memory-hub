@@ -2320,6 +2320,252 @@ def test_search_executor_workers_override_clamping_and_headroom():
         assert main._search_executor_workers() == 3
 
 
+def test_search_executor_workers_default_clamps_to_small_pool_capacity():
+    categories = {"agent", "emails", "obsidian", "documents", "code"}
+    expected_by_pool_size = {
+        1: 1,
+        2: 1,
+        3: 1,
+        4: 1,
+        5: 1,
+        6: 1,
+        7: 2,
+        8: 3,
+        10: 5,
+    }
+    for pool_size, expected_workers in expected_by_pool_size.items():
+        with (
+            mock.patch.object(main, "ALLOWED_CATEGORIES", categories),
+            mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", pool_size),
+            mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+        ):
+            workers = main._search_executor_workers()
+            assert workers == expected_workers
+            assert workers <= pool_size
+
+        with (
+            mock.patch.object(main, "ALLOWED_CATEGORIES", categories),
+            mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", pool_size),
+            mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", 25),
+        ):
+            override_workers = main._search_executor_workers()
+            assert override_workers == expected_workers
+            assert override_workers <= pool_size
+
+
+def test_search_multi_small_pool_does_not_exhaust_connections():
+    import threading
+
+    categories = ["agent", "emails", "obsidian", "documents", "code"]
+
+    class _DummyCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, *args, **kwargs):
+            return None
+
+    class _DummyConn:
+        def __init__(self):
+            self.autocommit = False
+
+        def cursor(self):
+            return _DummyCursor()
+
+        def commit(self):
+            return None
+
+        def rollback(self):
+            return None
+
+    class _BoundedFakePool:
+        def __init__(self, maxconn: int):
+            self.maxconn = maxconn
+            self._lock = threading.Lock()
+            self.in_use = 0
+            self.peak_in_use = 0
+
+        def getconn(self):
+            with self._lock:
+                if self.in_use >= self.maxconn:
+                    raise psycopg2.pool.PoolError("connection pool exhausted")
+                self.in_use += 1
+                self.peak_in_use = max(self.peak_in_use, self.in_use)
+            return _DummyConn()
+
+        def putconn(self, conn):
+            with self._lock:
+                self.in_use -= 1
+
+    def _fake_category(cur, category, *args, **kwargs):
+        time.sleep(0.02)
+        return [{"id": 1, "category": category, "distance": 0.1, "lexical_rank": 0.0, "created_at": None}]
+
+    def _fake_hydrate(candidates, cur=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    for pool_size, expected_workers in ((1, 1), (2, 1), (8, 3)):
+        bounded_pool = _BoundedFakePool(maxconn=pool_size)
+        with main.search_executor_lock:
+            previous_executor = main.search_executor
+            main.search_executor = None
+
+        try:
+            main.search_cache.clear()
+            with (
+                mock.patch.object(main, "ALLOWED_CATEGORIES", set(categories)),
+                mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", pool_size),
+                mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+                mock.patch.object(main, "db_pool", bounded_pool),
+                mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+                mock.patch.object(main, "search_category", side_effect=_fake_category),
+                mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+                mock.patch.object(main, "reranker_model", None),
+            ):
+                resp = main.search_multi(
+                    main.MultiSearchQuery(
+                        query=f"small-pool-{pool_size}",
+                        categories=categories,
+                        limit=5,
+                    ),
+                    token="test",
+                )
+                assert main.search_executor is not None
+                assert main.search_executor._max_workers == expected_workers
+                assert 1 <= bounded_pool.peak_in_use <= expected_workers
+                assert bounded_pool.peak_in_use <= pool_size
+                assert bounded_pool.in_use == 0
+                assert resp["success"] is True
+                assert resp["partial"] is False
+                assert resp["failed_categories"] == []
+                assert resp["timed_out_categories"] == []
+                assert len(resp["results"]) == 5
+                assert len(main.search_cache) == 1
+        finally:
+            with main.search_executor_lock:
+                created_executor = main.search_executor
+                main.search_executor = previous_executor
+            if created_executor is not None:
+                created_executor.shutdown(wait=True)
+
+
+def test_search_multi_handles_db_pool_exhaustion_gracefully():
+    categories = ["agent", "code"]
+
+    class _ExhaustedPool:
+        def getconn(self):
+            raise psycopg2.pool.PoolError("connection pool exhausted")
+
+        def putconn(self, conn):
+            return None
+
+    def _fake_hydrate(candidates, cur=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    # Full pool exhaustion: all categories fail cleanly with PoolError, partial=True, uncached
+    main.search_cache.clear()
+    with (
+        mock.patch.object(main, "db_pool", _ExhaustedPool()),
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+    ):
+        resp = main.search_multi(
+            main.MultiSearchQuery(query="exhausted-pool", categories=categories, limit=5, explain=True),
+            token="test",
+        )
+    assert resp["success"] is True
+    assert resp["partial"] is True
+    assert resp["failed_categories"] == categories
+    assert resp["timed_out_categories"] == []
+    assert resp["results"] == []
+    assert resp["explanation"]["budget_timed_out"] is False
+    assert len(main.search_cache) == 0
+
+    # Partial pool exhaustion: one category hits PoolError while the other succeeds
+    call_count = 0
+
+    class _DummyCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, *args, **kwargs):
+            return None
+
+    class _DummyConn:
+        def __init__(self):
+            self.autocommit = False
+
+        def cursor(self):
+            return _DummyCursor()
+
+        def commit(self):
+            return None
+
+        def rollback(self):
+            return None
+
+    class _PartiallyExhaustedPool:
+        def getconn(self):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise psycopg2.pool.PoolError("connection pool exhausted")
+            return _DummyConn()
+
+        def putconn(self, conn):
+            return None
+
+    def _fake_category(cur, category, *args, **kwargs):
+        return [{"id": 1, "category": category, "distance": 0.1, "lexical_rank": 0.0, "created_at": None}]
+
+    with main.search_executor_lock:
+        previous_executor = main.search_executor
+        main.search_executor = None
+
+    try:
+        main.search_cache.clear()
+        with (
+            mock.patch.object(main, "ALLOWED_CATEGORIES", {"agent", "emails", "obsidian", "documents", "code"}),
+            mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 2),
+            mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+            mock.patch.object(main, "db_pool", _PartiallyExhaustedPool()),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "search_category", side_effect=_fake_category),
+            mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+            mock.patch.object(main, "reranker_model", None),
+        ):
+            resp = main.search_multi(
+                main.MultiSearchQuery(query="partial-exhausted-pool", categories=categories, limit=5, explain=True),
+                token="test",
+            )
+        assert resp["success"] is True
+        assert resp["partial"] is True
+        assert resp["failed_categories"] == ["code"]
+        assert resp["timed_out_categories"] == []
+        assert [row["category"] for row in resp["results"]] == ["agent"]
+        assert resp["explanation"]["budget_timed_out"] is False
+        assert len(main.search_cache) == 0
+    finally:
+        with main.search_executor_lock:
+            created_executor = main.search_executor
+            main.search_executor = previous_executor
+        if created_executor is not None:
+            created_executor.shutdown(wait=True)
+
+
 def test_search_category_parallel_expired_deadline_skips_db_checkout():
     diagnostics = {}
     with (
