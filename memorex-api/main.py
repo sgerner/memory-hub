@@ -5,6 +5,7 @@ import logging
 import traceback
 import re
 import math
+import unicodedata
 import threading
 import hashlib
 import hmac
@@ -1361,11 +1362,25 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
         where_clauses.append(lifecycle_clause)
     return ("WHERE " + " AND ".join(where_clauses), where_vals) if where_clauses else ("", [])
 
+def _iter_lexical_tokens(text: str) -> Iterable[str]:
+    start: Optional[int] = None
+    for idx, ch in enumerate(text):
+        if ch.isalnum():
+            if start is None:
+                start = idx
+        elif start is not None:
+            yield text[start:idx]
+            start = None
+    if start is not None:
+        yield text[start:]
+
 def build_lexical_tsquery(query_text: str) -> str:
     terms: list[str] = []
     seen: set[str] = set()
-    for raw_term in re.findall(r"[A-Za-z0-9]+", query_text.lower()):
-        if len(raw_term) < 3 or raw_term in LEXICAL_STOP_WORDS or raw_term in seen:
+    normalized = unicodedata.normalize("NFC", query_text).lower()
+    for raw_term in _iter_lexical_tokens(normalized):
+        min_len = 3 if raw_term.isascii() else 2
+        if len(raw_term) < min_len or raw_term in LEXICAL_STOP_WORDS or raw_term in seen:
             continue
         seen.add(raw_term)
         terms.append(raw_term)
@@ -1553,6 +1568,10 @@ def search_category(
         cur.execute("ROLLBACK TO SAVEPOINT lexical_search")
         cur.execute("RELEASE SAVEPOINT lexical_search")
         logger.warning("Lexical search timed out for category=%s", category)
+    except psycopg2.errors.SyntaxError:
+        cur.execute("ROLLBACK TO SAVEPOINT lexical_search")
+        cur.execute("RELEASE SAVEPOINT lexical_search")
+        logger.warning("Lexical search tsquery syntax error for category=%s", category)
     if diagnostics is not None:
         diagnostics["lexical_timed_out"] = lexical_timed_out
     return combine_candidates(category, rows, limit, recency_decay, explain=explain)
