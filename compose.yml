@@ -46,6 +46,11 @@ services:
       - "autovacuum_vacuum_scale_factor=0.02"
     networks:
       - memory-internal
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 3s
+      retries: 20
     labels:
       - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
@@ -254,9 +259,28 @@ services:
       PGDATABASE: ${POSTGRES_DB:-agentmemory}
       PGUSER: ${POSTGRES_USER:-admin}
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-    entrypoint: ["/bin/sh", "-c"]
+      RESTORE_DB_READY_TIMEOUT_SECONDS: ${RESTORE_DB_READY_TIMEOUT_SECONDS:-300}
+    entrypoint: ["/bin/sh", "-ceu"]
     command:
-      - 'pg_restore --dbname="$$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges /backups/agentmemory-db'
+      - |
+        backup_dir=/backups/agentmemory-db
+        pg_restore --list "$$backup_dir" >/dev/null
+        timeout="$${RESTORE_DB_READY_TIMEOUT_SECONDS:-300}"
+        case "$$timeout" in
+          ''|*[!0-9]*)
+            timeout=300
+            ;;
+        esac
+        elapsed=0
+        while ! pg_isready --host "$$PGHOST" --port "$$PGPORT" --dbname "$$PGDATABASE" --username "$$PGUSER" >/dev/null 2>&1; do
+          if [ "$$elapsed" -ge "$$timeout" ]; then
+            printf 'Timed out waiting for PostgreSQL at %s:%s/%s after %ss\n' "$$PGHOST" "$$PGPORT" "$$PGDATABASE" "$$timeout" >&2
+            exit 1
+          fi
+          sleep 2
+          elapsed=$$((elapsed + 2))
+        done
+        exec pg_restore --dbname="$$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges --single-transaction --exit-on-error "$$backup_dir"
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/backups:/backups:ro
     networks:
