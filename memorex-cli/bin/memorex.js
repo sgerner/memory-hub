@@ -22,7 +22,7 @@ function usage() {
   memorex ready
   memorex overview [--limit <number>]
   memorex queue
-  memorex recall <query> [--project <name>] [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--explain] [--recency-decay <number>] [--filter key:op:value]
+  memorex recall <query> [--project <name>] [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--explain] [--recency-decay <number>] [--filter key:op:value] [--filter-json <json>]
   memorex list <category> [--limit <number>] [--offset <number>] [--inactive]
   memorex get <category> <id>
   memorex read <category> <id> [--offset <number>] [--limit <number>] [--inactive]
@@ -42,12 +42,17 @@ Configuration:
   MEMORY_MAIL_TOKEN Bearer token for mail requests only (separate from MEMOREX_TOKEN; mail is opt-in, env only)
   MEMORY_HUB_PROFILE  Default recall profile (coding, personal, email, or all)
   MEMORY_HUB_PROJECT  Project scope; empty disables CLI inference
-  --url / --token   Overrides the corresponding environment variable`);
+  --url / --token   Overrides the corresponding environment variable
+
+Recall filters:
+  --filter          Repeatable key:op:value filter (sends string values only; use --filter-json for numbers, booleans, or null)
+  --filter-json     Repeatable JSON filter object or array of {key, op, value} objects with native JSON types`);
 }
 
 function parse(tokens) {
   const positional = [];
   const options = {};
+  const filterArgs = [];
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
     if (!token.startsWith("--")) {
@@ -65,14 +70,17 @@ function parse(tokens) {
       throw new Error(`--${key} requires a value`);
     }
     index += 1;
-    if (["category", "meta", "filter"].includes(key)) {
+    if (["category", "meta", "filter", "filter-json"].includes(key)) {
       options[key] ??= [];
       options[key].push(value);
+      if (key === "filter" || key === "filter-json") {
+        filterArgs.push({ kind: key, value });
+      }
     } else {
       options[key] = value;
     }
   }
-  return { positional, options };
+  return { positional, options, filterArgs };
 }
 
 const ALLOWED_FILTER_OPS = ["=", "!=", ">", ">=", "<", "<=", "in", "contains"];
@@ -138,9 +146,91 @@ function parseFilter(token) {
   return { key, op, value: rawValue };
 }
 
+function isFilterScalar(value) {
+  return (
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    (typeof value === "number" && Number.isFinite(value))
+  );
+}
+
+function validateJsonFilter(entry) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    throw new Error("--filter-json entries must be objects with key, op, and value");
+  }
+  if (typeof entry.key !== "string") {
+    throw new Error("--filter-json entry key must be a string");
+  }
+  const key = entry.key.toLowerCase();
+  if (!FILTER_KEY_PATTERN.test(key) || DISALLOWED_FILTER_KEYS.has(key)) {
+    throw new Error(`invalid or disallowed filter key: ${entry.key}`);
+  }
+  if (typeof entry.op !== "string") {
+    throw new Error("--filter-json entry op must be a string");
+  }
+  const op = entry.op.trim().toLowerCase();
+  if (!ALLOWED_FILTER_OPS.includes(op)) {
+    throw new Error(
+      `unsupported filter operator "${entry.op}" (allowed: ${ALLOWED_FILTER_OPS.join(", ")})`,
+    );
+  }
+  if (!Object.hasOwn(entry, "value") || entry.value === undefined) {
+    throw new Error("--filter-json entry must include a value");
+  }
+  const { value } = entry;
+  if (op === "in") {
+    if (!Array.isArray(value) || value.length === 0) {
+      throw new Error('filter operator "in" requires a non-empty array of scalar values');
+    }
+    for (const item of value) {
+      if (!isFilterScalar(item) || (typeof item === "string" && !item.trim())) {
+        throw new Error('filter operator "in" values must be non-null, non-empty scalars');
+      }
+    }
+  } else if (op === "=" || op === "!=") {
+    if (value !== null && !isFilterScalar(value)) {
+      throw new Error(`filter operator "${op}" requires a scalar or null value`);
+    }
+  } else if (value === null || !isFilterScalar(value)) {
+    throw new Error(`filter operator "${op}" requires a non-null scalar value`);
+  }
+  return { key, op, value };
+}
+
+function parseJsonFilter(raw) {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`invalid --filter-json JSON: ${error.message}`);
+  }
+  let entries;
+  if (Array.isArray(parsed)) {
+    entries = parsed;
+  } else if (parsed && typeof parsed === "object") {
+    entries = [parsed];
+  } else {
+    throw new Error("--filter-json must be a JSON object or an array of filter objects");
+  }
+  return entries.map(validateJsonFilter);
+}
+
 function parseFilters(values) {
   if (!values) return undefined;
   return values.map(parseFilter);
+}
+
+function parseAllFilters(filterArgs) {
+  if (!filterArgs || filterArgs.length === 0) return undefined;
+  const result = [];
+  for (const arg of filterArgs) {
+    if (arg.kind === "filter") {
+      result.push(parseFilter(arg.value));
+    } else if (arg.kind === "filter-json") {
+      result.push(...parseJsonFilter(arg.value));
+    }
+  }
+  return result.length > 0 ? result : undefined;
 }
 
 function optionNumber(options, key, fallback) {
@@ -500,7 +590,7 @@ async function main() {
   }
 
   const command = args[0];
-  const { positional, options } = parse(args.slice(1));
+  const { positional, options, filterArgs } = parse(args.slice(1));
   if (options["mail-token"] !== undefined) {
     throw new Error("--mail-token is not accepted; set MEMORY_MAIL_TOKEN in the environment");
   }
@@ -550,7 +640,7 @@ async function main() {
           explain: options.explain ? true : undefined,
           metadata: metadata(options.meta),
           recency_decay: options["recency-decay"] ? optionNumber(options, "recency-decay") : undefined,
-          filters: parseFilters(options.filter),
+          filters: parseAllFilters(filterArgs),
         };
         const response = await request("/v1/recall", "POST", requestBody, config);
         result = options.full ? fullRecall(response, categories) : compactRecall(response, categories);
