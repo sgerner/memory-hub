@@ -2384,16 +2384,19 @@ def test_compact_hit_skips_stale_enrichment_when_pending(monkeypatch):
         "document": "Raw body",
         "metadata": {
             "needs_enrichment": "true",
-            "title": "Explicit Title",
-            "summary": "Explicit Summary",
+            "title": "Stale Metadata Title",
+            "summary": "Stale Metadata Summary",
             "enrichment_title": "Stale Title",
             "enrichment_summary": "Stale Summary",
         },
     }
-    assert module.compact_hit(row_with_meta_title_summary)["summary"] == "Explicit Title: Explicit Summary"
+    assert module.summary_parts(row_with_meta_title_summary) == ("", "Raw body")
+    assert module.compact_hit(row_with_meta_title_summary)["summary"] == "Raw body"
 
     for falsy in (False, "False", "false", "0", "no", "", None):
         meta = {
+            "title": "Fallback Metadata Title",
+            "summary": "Fallback Metadata Summary",
             "enrichment_title": "Fresh Title",
             "enrichment_summary": "Fresh post-enrichment summary",
         }
@@ -2407,6 +2410,88 @@ def test_compact_hit_skips_stale_enrichment_when_pending(monkeypatch):
         }
         hit = module.compact_hit(row)
         assert hit["summary"] == "Fresh Title: Fresh post-enrichment summary"
+
+    completed_meta_only = {
+        "category": "agent",
+        "id": "45",
+        "document": "Raw body",
+        "metadata": {
+            "needs_enrichment": False,
+            "title": "Explicit Title",
+            "summary": "Explicit Summary",
+        },
+    }
+    assert module.compact_hit(completed_meta_only)["summary"] == "Explicit Title: Explicit Summary"
+
+
+def test_compact_recall_retains_distinct_patched_memories_with_shared_stale_metadata_summary(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class PatchedBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path in ("/search", "/search-multi"):
+                return {
+                    "results": [
+                        {
+                            "id": "101",
+                            "category": "agent",
+                            "document": "First updated document after patch",
+                            "metadata": {
+                                "project": "demo",
+                                "needs_enrichment": True,
+                                "title": "Shared Stale Title",
+                                "summary": "Shared stale pre-patch summary",
+                                "enrichment_title": "Shared Stale Enriched Title",
+                                "enrichment_summary": "Shared stale enriched summary",
+                            },
+                            "score": 0.92,
+                        },
+                        {
+                            "id": "102",
+                            "category": "agent",
+                            "document": "Second updated document after patch",
+                            "metadata": {
+                                "project": "demo",
+                                "needs_enrichment": "true",
+                                "title": "Shared Stale Title",
+                                "summary": "Shared stale pre-patch summary",
+                                "enrichment_title": "Shared Stale Enriched Title",
+                                "enrichment_summary": "Shared stale enriched summary",
+                            },
+                            "score": 0.89,
+                        },
+                    ],
+                    "searched_categories": ["agent"],
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = PatchedBackend()
+    with TestClient(module.app) as client:
+        compact_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "updated document", "categories": ["agent"], "compact": True, "explain": True},
+        )
+        assert compact_resp.status_code == 200
+        compact_data = compact_resp.json()
+        assert [r["id"] for r in compact_data["results"]] == ["101", "102"]
+        assert [r["summary"] for r in compact_data["results"]] == [
+            "First updated document after patch",
+            "Second updated document after patch",
+        ]
+        assert compact_data["explanation"]["dropped"]["duplicate_summary"] == 0
+
+        full_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "updated document", "categories": ["agent"], "compact": False},
+        )
+        assert full_resp.status_code == 200
+        full_data = full_resp.json()
+        assert full_data["results"][0]["metadata"]["title"] == "Shared Stale Title"
+        assert full_data["results"][0]["metadata"]["summary"] == "Shared stale pre-patch summary"
 
 
 
