@@ -247,3 +247,131 @@ test("OpenCode memory_recall parses optional filters (array or JSON) and forward
   await assert.rejects(tool.memory_recall.execute({ query: "policy", filters: [{ key: "importance", op: ">=" }] }), /value is required/);
   assert.equal(requests.length, sentBeforeErrors);
 });
+
+test("OpenCode memory_recall validates minScore and forwards min_score only when provided", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  delete process.env.MEMORY_HUB_PROFILE;
+  delete process.env.MEMORY_HUB_PROJECT;
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ results: [] });
+  });
+
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+
+  // Schema exposes minScore (0..1, optional)
+  assert.equal(tool.memory_recall.args.minScore.safeParse(undefined).success, true);
+  assert.equal(tool.memory_recall.args.minScore.safeParse(0).success, true);
+  assert.equal(tool.memory_recall.args.minScore.safeParse(0.75).success, true);
+  assert.equal(tool.memory_recall.args.minScore.safeParse(1).success, true);
+  assert.equal(tool.memory_recall.args.minScore.safeParse(-0.1).success, false);
+  assert.equal(tool.memory_recall.args.minScore.safeParse(1.1).success, false);
+
+  // Omitted minScore does not send min_score
+  await tool.memory_recall.execute({ query: "policy" });
+  assert.equal("min_score" in requests[0], false);
+
+  // minScore: 0 is forwarded (not dropped as falsy)
+  await tool.memory_recall.execute({ query: "policy", minScore: 0 });
+  assert.equal(requests[1].min_score, 0);
+
+  // Valid fractional and upper-bound minScore values are forwarded
+  await tool.memory_recall.execute({ query: "policy", minScore: 0.75 });
+  assert.equal(requests[2].min_score, 0.75);
+  await tool.memory_recall.execute({ query: "policy", minScore: 1 });
+  assert.equal(requests[3].min_score, 1);
+
+  // Invalid minScore values reject before calling fetch
+  const sentBeforeErrors = requests.length;
+  for (const invalid of [-0.1, 1.1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "0.5", true, null]) {
+    await assert.rejects(
+      tool.memory_recall.execute({ query: "policy", minScore: invalid }),
+      /minScore must be a finite number between 0 and 1/
+    );
+  }
+  assert.equal(requests.length, sentBeforeErrors);
+});
+
+test("OpenCode tools accept plain-object and JSON-string metadata, avoid mutation, and reject non-objects before fetch", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  delete process.env.MEMORY_HUB_PROFILE;
+  delete process.env.MEMORY_HUB_PROJECT;
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push({ url: String(url), method: init?.method || "GET", body: JSON.parse(init.body) });
+    return Response.json({ results: [], id: "1" });
+  });
+
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+
+  // Schema allows both objects and strings across all four metadata-accepting tools
+  for (const name of ["memory_recall", "memory_store", "memory_patch", "memory_supersede"]) {
+    assert.equal(tool[name].args.metadata.safeParse({ topic: "infra" }).success, true, name);
+    assert.equal(tool[name].args.metadata.safeParse('{"topic":"infra"}').success, true, name);
+    assert.equal(tool[name].args.metadata.safeParse(undefined).success, true, name);
+  }
+
+  // memory_recall: plain object, JSON string, null/empty/whitespace
+  await tool.memory_recall.execute({ query: "policy", metadata: { memory_kind: "decision" } });
+  assert.deepEqual(requests.at(-1).body.metadata, { memory_kind: "decision" });
+  await tool.memory_recall.execute({ query: "policy", metadata: JSON.stringify({ memory_kind: "fact" }) });
+  assert.deepEqual(requests.at(-1).body.metadata, { memory_kind: "fact" });
+  for (const empty of [undefined, null, "", "   "]) {
+    await tool.memory_recall.execute({ query: "policy", metadata: empty });
+    assert.deepEqual(requests.at(-1).body.metadata, {});
+  }
+
+  // memory_store: plain object is shallow-copied so project injection does not mutate caller object
+  const callerMetadata = { topic: "routing" };
+  await tool.memory_store.execute({ content: "remember routing", metadata: callerMetadata });
+  assert.deepEqual(requests.at(-1).body.metadata, { topic: "routing", project: "demo" });
+  assert.deepEqual(callerMetadata, { topic: "routing" });
+
+  await tool.memory_store.execute({ content: "remember json", metadata: JSON.stringify({ topic: "json" }) });
+  assert.deepEqual(requests.at(-1).body.metadata, { topic: "json", project: "demo" });
+
+  // memory_patch: plain object and JSON string
+  await tool.memory_patch.execute({ category: "agent", memoryId: "1", metadata: { reviewed: true } });
+  assert.deepEqual(requests.at(-1).body.metadata, { reviewed: true });
+  await tool.memory_patch.execute({ category: "agent", memoryId: "1", metadata: JSON.stringify({ reviewed: false }) });
+  assert.deepEqual(requests.at(-1).body.metadata, { reviewed: false });
+
+  // memory_supersede: plain object and JSON string
+  await tool.memory_supersede.execute({
+    previousCategory: "agent",
+    previousId: "1",
+    content: "updated fact",
+    metadata: { topic: "infra" },
+  });
+  assert.deepEqual(requests.at(-1).body.metadata, { topic: "infra" });
+  await tool.memory_supersede.execute({
+    previousCategory: "agent",
+    previousId: "1",
+    content: "updated fact 2",
+    metadata: JSON.stringify({ topic: "security" }),
+  });
+  assert.deepEqual(requests.at(-1).body.metadata, { topic: "security" });
+
+  // Non-object and malformed metadata reject before calling fetch across all four tools
+  const sentBeforeErrors = requests.length;
+  const invalidObjects = ["null", "[1,2]", "42", '"text"', "true", [1, 2], 42, true, Number.NaN];
+  for (const bad of invalidObjects) {
+    await assert.rejects(tool.memory_recall.execute({ query: "policy", metadata: bad }), /metadata must be a JSON object/);
+    await assert.rejects(tool.memory_store.execute({ content: "c", metadata: bad }), /metadata must be a JSON object/);
+    await assert.rejects(tool.memory_patch.execute({ category: "agent", memoryId: "1", metadata: bad }), /metadata must be a JSON object/);
+    await assert.rejects(
+      tool.memory_supersede.execute({ previousCategory: "agent", previousId: "1", content: "c", metadata: bad }),
+      /metadata must be a JSON object/
+    );
+  }
+  await assert.rejects(tool.memory_recall.execute({ query: "policy", metadata: "{bad-json" }), /Invalid JSON/);
+  await assert.rejects(tool.memory_store.execute({ content: "c", metadata: "{bad-json" }), /Invalid JSON/);
+  await assert.rejects(tool.memory_patch.execute({ category: "agent", memoryId: "1", metadata: "{bad-json" }), /Invalid JSON/);
+  await assert.rejects(
+    tool.memory_supersede.execute({ previousCategory: "agent", previousId: "1", content: "c", metadata: "{bad-json" }),
+    /Invalid JSON/
+  );
+  assert.equal(requests.length, sentBeforeErrors);
+});
+
