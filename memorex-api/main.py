@@ -2541,10 +2541,11 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                 category, cat_diag = futures[future]
                 try:
                     cat_results = future.result()
+                    if cat_results:
+                        combined.extend(cat_results)
                     if cat_diag.get("budget_timed_out"):
                         budget_timed_out = True
                     else:
-                        combined.extend(cat_results)
                         completed_categories.add(category)
                 except HTTPException:
                     raise

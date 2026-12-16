@@ -3216,6 +3216,128 @@ def test_search_multi_marks_category_timed_out_when_deadline_diagnostics_set():
         assert len(main.search_cache) == 0
 
 
+def test_search_multi_retains_vector_candidates_when_budget_expires_before_lexical():
+    import threading
+
+    agent_table = main.table_for("agent")
+    code_table = main.table_for("code")
+    agent_done = threading.Event()
+    now = [100.0]
+
+    class _CategoryCursor(ExplainFakeCursor):
+        def execute(self, sql, params=None):
+            res = super().execute(sql, params)
+            if f"FROM {agent_table}" in sql and "ts_rank_cd" in sql:
+                agent_done.set()
+            elif f"FROM {code_table}" in sql and "ORDER BY embedding" in sql:
+                assert agent_done.wait(timeout=5.0)
+                now[0] = 100.0 + main.SEARCH_TOTAL_BUDGET_MS / 1000.0 + 1.0
+            return res
+
+    @main.contextmanager
+    def _fake_db():
+        cur = _CategoryCursor(
+            vector_rows=[{"id": 1, "created_at": None, "distance": 0.1, "lexical_rank": 0.0}],
+            lexical_rows=[{"id": 1, "created_at": None, "distance": None, "lexical_rank": 0.5}],
+        )
+        yield FakeConnection(cur)
+
+    def _fake_hydrate(candidates, cur=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    main.search_cache.clear()
+    with (
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "get_db_connection", side_effect=_fake_db),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+        mock.patch.object(main.time, "monotonic", side_effect=lambda: now[0]),
+    ):
+        resp = main.search_multi(
+            main.MultiSearchQuery(
+                query="deployment pipeline",
+                categories=["agent", "code"],
+                limit=5,
+                explain=True,
+            ),
+            token="test",
+        )
+
+    assert resp["success"] is True
+    assert resp["partial"] is True
+    assert resp["timed_out_categories"] == ["code"]
+    assert resp["failed_categories"] == []
+    assert resp["explanation"]["budget_timed_out"] is True
+    assert resp["explanation"]["lexical_timed_out"] is False
+    assert {row["category"] for row in resp["results"]} == {"agent", "code"}
+    code_row = next(row for row in resp["results"] if row["category"] == "code")
+    assert code_row["id"] == 1
+    assert code_row["document"] == "doc-code-1"
+    assert len(main.search_cache) == 0
+
+
+def test_search_multi_retains_vector_candidates_on_clamped_lexical_query_canceled():
+    code_table = main.table_for("code")
+
+    class _CategoryCursor(ExplainFakeCursor):
+        def execute(self, sql, params=None):
+            if f"FROM {code_table}" in sql and "ts_rank_cd" in sql:
+                self.executed.append((sql, params))
+                raise psycopg2.errors.QueryCanceled("canceling statement due to statement timeout")
+            return super().execute(sql, params)
+
+    @main.contextmanager
+    def _fake_db():
+        cur = _CategoryCursor(
+            vector_rows=[{"id": 10, "created_at": None, "distance": 0.2, "lexical_rank": 0.0}],
+            lexical_rows=[{"id": 10, "created_at": None, "distance": None, "lexical_rank": 0.6}],
+        )
+        yield FakeConnection(cur)
+
+    def _fake_hydrate(candidates, cur=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    main.search_cache.clear()
+    with (
+        mock.patch.object(main, "SEARCH_TOTAL_BUDGET_MS", 125),
+        mock.patch.object(main, "SEARCH_LEXICAL_TIMEOUT_MS", 400),
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "get_db_connection", side_effect=_fake_db),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+        mock.patch.object(main.time, "monotonic", return_value=100.0),
+    ):
+        resp = main.search_multi(
+            main.MultiSearchQuery(
+                query="deployment pipeline",
+                categories=["agent", "code"],
+                limit=5,
+                explain=True,
+            ),
+            token="test",
+        )
+
+    assert resp["success"] is True
+    assert resp["partial"] is True
+    assert resp["timed_out_categories"] == ["code"]
+    assert resp["failed_categories"] == []
+    assert resp["explanation"]["budget_timed_out"] is True
+    assert resp["explanation"]["lexical_timed_out"] is True
+    assert {row["category"] for row in resp["results"]} == {"agent", "code"}
+    code_row = next(row for row in resp["results"] if row["category"] == "code")
+    assert code_row["id"] == 10
+    assert code_row["document"] == "doc-code-10"
+    assert len(main.search_cache) == 0
+
+
 def test_search_multi_three_concurrent_five_category_requests_complete_without_timeouts():
     from concurrent.futures import ThreadPoolExecutor
 
