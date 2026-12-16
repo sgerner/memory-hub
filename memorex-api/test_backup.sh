@@ -757,4 +757,208 @@ kill -KILL "$stub_pid" 2>/dev/null || true
 wait "$stub_pid" 2>/dev/null || true
 stub_pid=""
 
-printf 'PASS: backup permissions, ownership handoff, mail-journal integration, and transactional rollback verified\n'
+# Verify worker recovery ledgers and pending sidecars are staged, manifest-listed,
+# restored with mode 0600 and configured ownership, and transient/stub files are excluded
+RECOVERY_DIR="$RUN_DIR/worker-recovery"
+mkdir -p \
+  "$RECOVERY_DIR/backups" \
+  "$RECOVERY_DIR/status" \
+  "$RECOVERY_DIR/settings" \
+  "$RECOVERY_DIR/email-worker" \
+  "$RECOVERY_DIR/docs-worker" \
+  "$RECOVERY_DIR/obsidian-worker" \
+  "$RECOVERY_DIR/github-worker"
+
+printf '{"api_key":"recovery-secret"}\n' > "$RECOVERY_DIR/settings/secrets.json"
+printf '{"sources":["docs"]}\n' > "$RECOVERY_DIR/settings/documents.json"
+printf '[{"id":"acct-1"}]\n' > "$RECOVERY_DIR/email-worker/accounts.json"
+printf '{"uid_cursor":42}\n' > "$RECOVERY_DIR/email-worker/state.json"
+printf '[{"uid":41,"reason":"422"}]\n' > "$RECOVERY_DIR/email-worker/dead-letter.json"
+printf '{"cursor":"msg-10","pending":["msg-11"]}\n' > "$RECOVERY_DIR/email-worker/header-repair-state.json"
+printf '{"files":{"a.md":"h1"}}\n' > "$RECOVERY_DIR/docs-worker/state.json"
+printf 'docs/in-flight.md\n' > "$RECOVERY_DIR/docs-worker/state.pending"
+printf '{"files":{"note.md":"h2"}}\n' > "$RECOVERY_DIR/obsidian-worker/state.json"
+printf 'vault/in-flight.md\n' > "$RECOVERY_DIR/obsidian-worker/state.pending"
+printf '{"repos":{"org/repo":"sha1"}}\n' > "$RECOVERY_DIR/github-worker/state.json"
+printf 'org/repo/README.md\n' > "$RECOVERY_DIR/github-worker/state.pending"
+
+# Deliberately permissive source modes to confirm archive hardening to 0600
+chmod 644 \
+  "$RECOVERY_DIR/email-worker/accounts.json" \
+  "$RECOVERY_DIR/email-worker/state.json" \
+  "$RECOVERY_DIR/email-worker/dead-letter.json" \
+  "$RECOVERY_DIR/email-worker/header-repair-state.json" \
+  "$RECOVERY_DIR/docs-worker/state.json" \
+  "$RECOVERY_DIR/docs-worker/state.pending" \
+  "$RECOVERY_DIR/obsidian-worker/state.json" \
+  "$RECOVERY_DIR/obsidian-worker/state.pending" \
+  "$RECOVERY_DIR/github-worker/state.json" \
+  "$RECOVERY_DIR/github-worker/state.pending"
+
+# Transient atomic-write .tmp files and Docker bind-mount settings.json stubs must be excluded
+printf '{"tmp":true}\n' > "$RECOVERY_DIR/email-worker/state.json.tmp"
+printf '{"tmp":true}\n' > "$RECOVERY_DIR/email-worker/dead-letter.json.tmp"
+printf 'tmp\n' > "$RECOVERY_DIR/docs-worker/state.pending.tmp"
+printf 'tmp\n' > "$RECOVERY_DIR/obsidian-worker/state.json.tmp"
+printf 'tmp\n' > "$RECOVERY_DIR/github-worker/state.pending.tmp"
+printf '{"stub":"email"}\n' > "$RECOVERY_DIR/email-worker/settings.json"
+printf '{"stub":"docs"}\n' > "$RECOVERY_DIR/docs-worker/settings.json"
+printf '{"stub":"obsidian"}\n' > "$RECOVERY_DIR/obsidian-worker/settings.json"
+printf '{"stub":"github"}\n' > "$RECOVERY_DIR/github-worker/settings.json"
+
+PATH="$RUN_DIR/bin:$PATH" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$RECOVERY_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$RECOVERY_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RECOVERY_DIR/email-worker" \
+  DOCS_WORKER_SOURCE="$RECOVERY_DIR/docs-worker" \
+  OBSIDIAN_WORKER_SOURCE="$RECOVERY_DIR/obsidian-worker" \
+  GITHUB_WORKER_SOURCE="$RECOVERY_DIR/github-worker" \
+  STATUS_PATH="$RECOVERY_DIR/status/backup.json" \
+  PGPASSWORD="inert-test-password" \
+  /bin/sh "$BACKUP_SCRIPT"
+
+RECOVERY_ARCHIVE="$RECOVERY_DIR/backups/memory-hub-settings.tar.gz"
+assert_mode "$RECOVERY_ARCHIVE" "600"
+assert_owner "$RECOVERY_ARCHIVE" "$TEST_OWNER_UID:$TEST_OWNER_GID"
+assert_archive_owner "$RECOVERY_ARCHIVE" "$TEST_OWNER_UID/$TEST_OWNER_GID"
+
+python3 - "$RECOVERY_ARCHIVE" "$RECOVERY_DIR/backups/manifest.json" <<'PY'
+import json
+import sys
+import tarfile
+
+archive_path, manifest_path = sys.argv[1:3]
+
+expected_paths = sorted([
+    "settings/documents.json",
+    "settings/secrets.json",
+    "email-worker/accounts.json",
+    "email-worker/state.json",
+    "email-worker/dead-letter.json",
+    "email-worker/header-repair-state.json",
+    "docs-worker/state.json",
+    "docs-worker/state.pending",
+    "obsidian-worker/state.json",
+    "obsidian-worker/state.pending",
+    "github-worker/state.json",
+    "github-worker/state.pending",
+])
+
+with tarfile.open(archive_path, "r:gz") as tf:
+    file_members = sorted(m.name for m in tf.getmembers() if m.isfile())
+
+assert file_members == expected_paths, (file_members, expected_paths)
+for p in file_members:
+    assert not p.endswith(".tmp"), f"unexpected tmp file in archive: {p}"
+    assert not p.endswith("-worker/settings.json"), f"unexpected stub settings.json in archive: {p}"
+
+manifest = json.load(open(manifest_path, "r", encoding="utf-8"))
+assert manifest.get("settings_archive_format_version") == 2, manifest
+assert manifest.get("settings_archive_paths") == expected_paths, (
+    manifest.get("settings_archive_paths"),
+    expected_paths,
+)
+PY
+
+RECOVERY_EXTRACT="$RECOVERY_DIR/extracted"
+mkdir -p "$RECOVERY_EXTRACT"
+chmod 755 "$RECOVERY_EXTRACT"
+tar -xzf "$RECOVERY_ARCHIVE" -C "$RECOVERY_EXTRACT"
+
+for rel_path in \
+  email-worker/dead-letter.json \
+  email-worker/header-repair-state.json \
+  docs-worker/state.pending \
+  obsidian-worker/state.pending \
+  github-worker/state.pending
+do
+  assert_mode "$RECOVERY_EXTRACT/$rel_path" "600"
+  assert_owner "$RECOVERY_EXTRACT/$rel_path" "$TEST_OWNER_UID:$TEST_OWNER_GID"
+  if ! cmp -s "$RECOVERY_DIR/$rel_path" "$RECOVERY_EXTRACT/$rel_path"; then
+    printf 'FAIL: extracted %s does not match source fixture\n' "$rel_path" >&2
+    exit 1
+  fi
+done
+
+for excluded_path in \
+  email-worker/state.json.tmp \
+  email-worker/dead-letter.json.tmp \
+  docs-worker/state.pending.tmp \
+  obsidian-worker/state.json.tmp \
+  github-worker/state.pending.tmp \
+  email-worker/settings.json \
+  docs-worker/settings.json \
+  obsidian-worker/settings.json \
+  github-worker/settings.json
+do
+  if [ -e "$RECOVERY_EXTRACT/$excluded_path" ]; then
+    printf 'FAIL: excluded file %s was extracted from settings archive\n' "$excluded_path" >&2
+    exit 1
+  fi
+done
+
+# Verify backup succeeds cleanly when none of the five optional recovery files exist
+ABSENT_DIR="$RUN_DIR/worker-recovery-absent"
+mkdir -p \
+  "$ABSENT_DIR/backups" \
+  "$ABSENT_DIR/status" \
+  "$ABSENT_DIR/settings" \
+  "$ABSENT_DIR/email-worker" \
+  "$ABSENT_DIR/docs-worker" \
+  "$ABSENT_DIR/obsidian-worker" \
+  "$ABSENT_DIR/github-worker"
+
+printf '{"api_key":"absent-secret"}\n' > "$ABSENT_DIR/settings/secrets.json"
+printf '[{"id":"acct-1"}]\n' > "$ABSENT_DIR/email-worker/accounts.json"
+printf '{"uid_cursor":1}\n' > "$ABSENT_DIR/email-worker/state.json"
+
+PATH="$RUN_DIR/bin:$PATH" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$ABSENT_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$ABSENT_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$ABSENT_DIR/email-worker" \
+  DOCS_WORKER_SOURCE="$ABSENT_DIR/docs-worker" \
+  OBSIDIAN_WORKER_SOURCE="$ABSENT_DIR/obsidian-worker" \
+  GITHUB_WORKER_SOURCE="$ABSENT_DIR/github-worker" \
+  STATUS_PATH="$ABSENT_DIR/status/backup.json" \
+  PGPASSWORD="inert-test-password" \
+  /bin/sh "$BACKUP_SCRIPT"
+
+python3 - "$ABSENT_DIR/backups/memory-hub-settings.tar.gz" "$ABSENT_DIR/backups/manifest.json" <<'PY'
+import json
+import sys
+import tarfile
+
+archive_path, manifest_path = sys.argv[1:3]
+
+expected_paths = sorted([
+    "settings/secrets.json",
+    "email-worker/accounts.json",
+    "email-worker/state.json",
+])
+omitted_paths = [
+    "email-worker/dead-letter.json",
+    "email-worker/header-repair-state.json",
+    "docs-worker/state.pending",
+    "obsidian-worker/state.pending",
+    "github-worker/state.pending",
+]
+
+with tarfile.open(archive_path, "r:gz") as tf:
+    file_members = sorted(m.name for m in tf.getmembers() if m.isfile())
+
+assert file_members == expected_paths, (file_members, expected_paths)
+manifest = json.load(open(manifest_path, "r", encoding="utf-8"))
+manifest_paths = manifest.get("settings_archive_paths")
+assert manifest_paths == expected_paths, (manifest_paths, expected_paths)
+for absent in omitted_paths:
+    assert absent not in file_members, absent
+    assert absent not in manifest_paths, absent
+PY
+
+printf 'PASS: backup permissions, ownership handoff, mail-journal integration, worker recovery allowlist, and transactional rollback verified\n'

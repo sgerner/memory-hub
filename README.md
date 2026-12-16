@@ -341,7 +341,7 @@ The gateway also supports MCP host and origin allowlists for browser-based clien
 The included backup stager captures:
 
 - a PostgreSQL directory-format dump at `backups/agentmemory-db/`
-- a settings and worker-state archive at `backups/memory-hub-settings.tar.gz` containing `settings/`, `email-worker/accounts.json`, and any present worker `state.json` files (preserving relative paths under `MEMORY_DATA_DIR`)
+- a settings and worker-state archive at `backups/memory-hub-settings.tar.gz` containing `settings/`, `email-worker/accounts.json`, any present worker `state.json` files, email worker recovery ledgers (`email-worker/dead-letter.json`, `email-worker/header-repair-state.json`), and worker pending sidecars (`docs-worker/state.pending`, `obsidian-worker/state.pending`, `github-worker/state.pending`), preserving relative paths under `MEMORY_DATA_DIR`
 - when `compose.mail.yml` is enabled, a verified SQLite snapshot of the `mail-journal` volume at `backups/mail-journal/actions.sqlite` (mode `0600`), fetched over the internal `POST /backup` endpoint on `mail-actions`
 - a manifest JSON at `backups/manifest.json` with filenames, archive format version, included paths, mail journal checksum (when enabled), and timestamps
 
@@ -390,7 +390,7 @@ What you still need outside the repo:
 - any reverse proxy, SSO, DNS, or DDNS configuration you used outside this repo
 - any local source trees under `MEMORY_INGEST_DIR` if those are not re-created from remote systems
 - the Obsidian vault or its own upstream backup if you want that data restored separately
-- any additional local worker state not present when `backups/memory-hub-settings.tar.gz` was staged (current archives include `settings/`, `email-worker/accounts.json`, and each worker's `state.json` when present)
+- any additional local worker state not present when `backups/memory-hub-settings.tar.gz` was staged (current archives include `settings/`, `email-worker/accounts.json`, each worker's `state.json`, `email-worker/dead-letter.json`, `email-worker/header-repair-state.json`, and worker `state.pending` sidecars when present)
 
 Restore order:
 
@@ -403,7 +403,7 @@ Restore order:
    docker compose --profile local-db up -d memory-db
    docker compose --profile tools run --rm db-restore
    ```
-5. Extract `backups/memory-hub-settings.tar.gz` into `MEMORY_DATA_DIR` to restore `settings/`, `email-worker/accounts.json`, and present worker `state.json` files with their relative paths intact (and restore `status/` if present from host backups). Staged archives carry `BACKUP_OWNER_UID:BACKUP_OWNER_GID` (default `1000:1000`), and `--no-same-owner` provides defense-in-depth against older root-owned archives:
+5. Extract `backups/memory-hub-settings.tar.gz` into `MEMORY_DATA_DIR` to restore `settings/`, `email-worker/accounts.json`, and any present worker `state.json` files, recovery ledgers (`email-worker/dead-letter.json`, `email-worker/header-repair-state.json`), and pending sidecars (`docs-worker/state.pending`, `obsidian-worker/state.pending`, `github-worker/state.pending`) with their relative paths intact (and restore `status/` if present from host backups). Staged archives carry `BACKUP_OWNER_UID:BACKUP_OWNER_GID` (default `1000:1000`), and `--no-same-owner` provides defense-in-depth against older root-owned archives:
    ```bash
    tar --no-same-owner -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
    ```
