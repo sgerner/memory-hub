@@ -247,9 +247,9 @@ function isEnrichmentPending(metadata) {
 function recallSummaryText(result) {
   const metadata = result?.metadata || {};
   const pending = isEnrichmentPending(metadata);
-  const summary = result?.summary || metadata.summary || (pending ? '' : metadata.enrichment_summary) || '';
+  const summary = result?.summary || (pending ? '' : metadata.enrichment_summary || metadata.summary) || '';
   if (summary) return String(summary);
-  const title = result?.title || metadata.title || (pending ? '' : metadata.enrichment_title) || '';
+  const title = result?.title || (pending ? '' : metadata.enrichment_title || metadata.title) || '';
   const document = result?.document || result?.content || '';
   if (title && document) return `${title}: ${document}`;
   return String(title || document || '');
