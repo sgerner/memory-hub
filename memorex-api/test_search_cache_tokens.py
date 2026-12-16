@@ -1213,6 +1213,105 @@ class SearchCacheGenerationTokenTests(unittest.TestCase):
         self.assertNotEqual(self.fake_redis.store["memorex:search:gen:agent"], token_before)
         self.assertEqual(api.pending_dirty_search_categories, set())
 
+    def test_scoped_l1_invalidation_preserves_unaffected_hits_in_local_and_redis_modes(self):
+        for mode in ("local", "redis"):
+            with self.subTest(mode=mode):
+                _simulate_worker_restart(api)
+                if mode == "local":
+                    api.redis_client = None
+                else:
+                    self.fake_redis = FakeRedis()
+                    api.redis_client = self.fake_redis
+
+                q_agent = api.MultiSearchQuery(query="architecture notes", categories=["agent"])
+                q_code = api.MultiSearchQuery(query="parser refactor", categories=["code"])
+                q_emails = api.MultiSearchQuery(query="weekly digest", categories=["emails"])
+                q_multi_overlap = api.MultiSearchQuery(query="release thread", categories=["agent", "emails"])
+                q_multi_unaffected = api.MultiSearchQuery(query="design docs", categories=["agent", "code"])
+                db_state = {
+                    "agent": [_make_candidate(1, "agent", "agent doc")],
+                    "code": [_make_candidate(2, "code", "code doc")],
+                    "emails": [_make_candidate(3, "emails", "email doc")],
+                }
+                db_calls: list[str] = []
+
+                for q in (q_agent, q_code, q_emails, q_multi_overlap, q_multi_unaffected):
+                    res = self._run_search_multi(q, db_state, db_calls)
+                    self.assertFalse(res["cache_hit"])
+
+                self.assertEqual(len(api.search_cache), 5)
+
+                # Invalidate only "emails": emails and [agent, emails] must be evicted immediately,
+                # while agent, code, and [agent, code] remain in L1.
+                api.invalidate_search_cache("emails")
+                self.assertEqual(len(api.search_cache), 3)
+
+                if mode == "redis":
+                    self.fake_redis.get_calls.clear()
+                db_calls_before = len(db_calls)
+
+                # Unaffected queries hit L1 directly with zero Redis GET calls and zero DB calls.
+                for q in (q_agent, q_code, q_multi_unaffected):
+                    res = self._run_search_multi(q, db_state, db_calls)
+                    self.assertTrue(res["cache_hit"])
+
+                self.assertEqual(len(db_calls), db_calls_before)
+                if mode == "redis":
+                    self.assertEqual(self.fake_redis.get_calls, [])
+
+                # Affected single-category and overlapping multi-category queries miss and re-query DB.
+                res_emails = self._run_search_multi(q_emails, db_state, db_calls)
+                self.assertFalse(res_emails["cache_hit"])
+                res_overlap = self._run_search_multi(q_multi_overlap, db_state, db_calls)
+                self.assertFalse(res_overlap["cache_hit"])
+
+                # Global invalidation (categories=None) clears all L1 entries.
+                api.invalidate_search_cache()
+                self.assertEqual(len(api.search_cache), 0)
+
+    def test_scoped_l1_invalidation_handles_empty_categories_and_untagged_entries(self):
+        api.put_cached_search("k-agent", {"results": [1]}, use_redis=False, categories=["agent"])
+        api.put_cached_search("k-emails", {"results": [2]}, use_redis=False, categories=["emails"])
+        api.put_cached_search("k-untagged", {"results": [3]}, use_redis=False)
+
+        # Empty or blank category inputs must not evict any L1 entries.
+        api.invalidate_search_cache([])
+        api.invalidate_search_cache(["", "   "])
+        self.assertEqual(set(api.search_cache.keys()), {"k-agent", "k-emails", "k-untagged"})
+
+        # Category-scoped invalidation evicts only matching tagged entries and leaves untagged entries untouched.
+        api.invalidate_search_cache("emails")
+        self.assertEqual(set(api.search_cache.keys()), {"k-agent", "k-untagged"})
+
+        # Global invalidation clears everything including untagged entries.
+        api.invalidate_search_cache(None)
+        self.assertEqual(api.search_cache, {})
+
+    def test_l1_cache_prunes_expired_entries_on_get_and_before_capacity_eviction(self):
+        now = 1_000_000.0
+        ttl = api.SEARCH_RESULT_CACHE_TTL_SECONDS
+
+        with patch.object(api.time, "time", return_value=now):
+            api.put_cached_search("k-expiring", {"results": ["old"]}, use_redis=False, categories=["agent"])
+
+        # Reading an expired entry removes it from L1 and returns None.
+        with patch.object(api.time, "time", return_value=now + ttl + 1.0):
+            self.assertIsNone(api.get_cached_search("k-expiring", use_redis=False))
+            self.assertNotIn("k-expiring", api.search_cache)
+
+        # Before evicting the oldest live entry at capacity, put_cached_search prunes expired entries first.
+        with patch.object(api, "SEARCH_RESULT_CACHE_MAX_ITEMS", 2):
+            with patch.object(api.time, "time", return_value=now):
+                api.put_cached_search("k-expired", {"results": ["stale"]}, use_redis=False, categories=["agent"])
+            with patch.object(api.time, "time", return_value=now + ttl):
+                api.put_cached_search("k-live", {"results": ["fresh"]}, use_redis=False, categories=["code"])
+            with patch.object(api.time, "time", return_value=now + ttl + 5.0):
+                api.put_cached_search("k-new", {"results": ["newest"]}, use_redis=False, categories=["documents"])
+
+            self.assertNotIn("k-expired", api.search_cache)
+            self.assertIn("k-live", api.search_cache)
+            self.assertIn("k-new", api.search_cache)
+
     def test_migrate_table_coalesces_redis_invalidation_to_once_per_batch_and_skips_when_zero_updated(self):
         claimed_rows = [
             {

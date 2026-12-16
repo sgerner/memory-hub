@@ -156,7 +156,7 @@ OLLAMA_EMBED_TIMEOUT = int(os.getenv("OLLAMA_EMBED_TIMEOUT", "120"))
 embedding_cache_lock = threading.Lock()
 embedding_cache: dict[str, tuple[float, List[float]]] = {}
 search_cache_lock = threading.Lock()
-search_cache: dict[str, tuple[float, Dict[str, Any]]] = {}
+search_cache: dict[str, tuple[float, Dict[str, Any], Optional[frozenset[str]]]] = {}
 schema_cache_lock = threading.Lock()
 schema_cache: dict[str, tuple[set[str], bool]] = {}
 SEARCH_GEN_KEY_PREFIX = "memorex:search:gen:"
@@ -1256,10 +1256,19 @@ def invalidate_search_cache(categories: Optional[Union[str, Iterable[str]]] = No
         if categories is None:
             search_generation += 1
             local_search_generations.clear()
+            search_cache.clear()
         else:
             for category in target_categories:
                 local_search_generations[category] = _new_search_generation_token()
-        search_cache.clear()
+            if target_categories:
+                target_set = set(target_categories)
+                stale_keys = [
+                    cache_key
+                    for cache_key, entry in search_cache.items()
+                    if len(entry) >= 3 and entry[2] and not entry[2].isdisjoint(target_set)
+                ]
+                for stale_key in stale_keys:
+                    search_cache.pop(stale_key, None)
 
     if redis_client:
         _flush_pending_dirty_search_categories(target_categories)
@@ -1291,8 +1300,10 @@ def get_cached_search(key: str, *, use_redis: bool = True) -> Optional[Dict[str,
     now = time.time()
     with search_cache_lock:
         cached = search_cache.get(key)
-        if cached and now - cached[0] <= SEARCH_RESULT_CACHE_TTL_SECONDS:
-            return cached[1]
+        if cached:
+            if now - cached[0] <= SEARCH_RESULT_CACHE_TTL_SECONDS:
+                return cached[1]
+            search_cache.pop(key, None)
     if use_redis and redis_client and not _redis_in_cooldown():
         try:
             value = redis_client.get(key)
@@ -1303,12 +1314,32 @@ def get_cached_search(key: str, *, use_redis: bool = True) -> Optional[Dict[str,
     return None
 
 
-def put_cached_search(key: str, value: Dict[str, Any], *, use_redis: bool = True):
+def put_cached_search(
+    key: str,
+    value: Dict[str, Any],
+    *,
+    use_redis: bool = True,
+    categories: Optional[Iterable[str]] = None,
+):
+    entry_categories: Optional[frozenset[str]] = None
+    if categories is not None:
+        raw_categories = [categories] if isinstance(categories, str) else categories
+        cleaned_categories = frozenset(str(cat).strip() for cat in raw_categories if str(cat).strip())
+        entry_categories = cleaned_categories or None
+    now = time.time()
     with search_cache_lock:
-        if len(search_cache) >= SEARCH_RESULT_CACHE_MAX_ITEMS:
-            oldest = min(search_cache, key=lambda item: search_cache[item][0])
-            search_cache.pop(oldest, None)
-        search_cache[key] = (time.time(), value)
+        if len(search_cache) >= SEARCH_RESULT_CACHE_MAX_ITEMS and key not in search_cache:
+            expired_keys = [
+                cache_key
+                for cache_key, entry in search_cache.items()
+                if now - entry[0] > SEARCH_RESULT_CACHE_TTL_SECONDS
+            ]
+            for expired_key in expired_keys:
+                search_cache.pop(expired_key, None)
+            if search_cache and len(search_cache) >= SEARCH_RESULT_CACHE_MAX_ITEMS:
+                oldest = min(search_cache, key=lambda item: search_cache[item][0])
+                search_cache.pop(oldest, None)
+        search_cache[key] = (now, value, entry_categories)
     if use_redis and redis_client and not _redis_in_cooldown():
         try:
             redis_client.setex(key, SEARCH_RESULT_CACHE_TTL_SECONDS, json.dumps(value))
@@ -2608,7 +2639,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                 "latency_ms": latency_ms,
             }
         if not partial:
-            put_cached_search(cache_key, response, use_redis=use_redis_cache)
+            put_cached_search(cache_key, response, use_redis=use_redis_cache, categories=categories)
         return response
     except HTTPException:
         raise
