@@ -448,4 +448,134 @@ def test_min_score_forwarding_validation_and_focus_context(client, monkeypatch):
     assert [r["id"] for r in r_lex.json()["results"]] == ["lo"]
 
 
+def test_explain_mode_knowledge_search_and_focus_context(client, monkeypatch):
+    p.POLICY.write_text(json.dumps({"one": dict(GRANT, allow=["knowledge.search", "focus.context"])}))
+    captured = []
+
+    async def fake_upstream(path, body):
+        captured.append((path, dict(body)))
+        base_hits = [
+            {"category": "agent", "id": "h1", "summary": "secretquery migration plan alpha"},
+            {"category": "agent", "id": "h2", "summary": "unrelated culinary memo"},
+            {"category": "agent", "id": "h3", "summary": "secretquery migration plan beta"},
+            {"category": "agent", "id": "h4", "summary": "secretquery migration plan gamma"},
+        ]
+        if body.get("explain") is True:
+            hits = [
+                dict(h, explanation={"score": 0.9 - idx * 0.1, "signal": "secret_signal", "padding": "p" * 400})
+                for idx, h in enumerate(base_hits)
+            ]
+            return {
+                "results": hits,
+                "searched_categories": ["agent"],
+                "explanation": {
+                    "scope": {"categories": ["agent"], "limit": body["limit"]},
+                    "dropped": {"inactive": 1, "below_min_score": 0, "limit_trimmed": 0},
+                },
+            }
+        return {"results": base_hits, "searched_categories": ["agent"]}
+
+    monkeypatch.setattr(p, "upstream", fake_upstream)
+
+    # 1. knowledge.search omits explain when unset or false, forwards when true.
+    r_default = client.post("/tools/knowledge", json={"action": "search", "args": {"query": "secretquery"}})
+    assert r_default.status_code == 200
+    assert "explain" not in captured[-1][1]
+    assert "explanation" not in r_default.json()
+
+    r_false = client.post("/tools/knowledge", json={"action": "search", "args": {"query": "secretquery", "explain": False}})
+    assert r_false.status_code == 200
+    assert "explain" not in captured[-1][1]
+    assert "explanation" not in r_false.json()
+
+    r_true = client.post("/tools/knowledge", json={"action": "search", "args": {"query": "secretquery", "explain": True}})
+    assert r_true.status_code == 200
+    assert captured[-1][0] == "/v1/recall"
+    assert captured[-1][1]["explain"] is True
+    payload_true = r_true.json()
+    assert payload_true["explanation"]["dropped"]["inactive"] == 1
+    assert all(isinstance(h.get("explanation"), dict) for h in payload_true["results"])
+
+    # 2. Non-boolean explain values rejected with HTTP 422 on both knowledge.search and focus.context.
+    for bad in ("true", "false", 1, 0, [], {}):
+        assert client.post(
+            "/tools/knowledge",
+            json={"action": "search", "args": {"query": "secretquery", "explain": bad}},
+        ).status_code == 422
+        assert client.post(
+            "/tools/focus",
+            json={"action": "context", "args": {"query": "secretquery", "explain": bad}},
+        ).status_code == 422
+
+    # 3. focus.context without explain returns default shape with no explanation key.
+    f_plain = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "secretquery", "session": "s-plain", "depth": 1, "budget": 200}},
+    )
+    assert f_plain.status_code == 200
+    assert "explain" not in captured[-1][1]
+    plain_json = f_plain.json()
+    assert "explanation" not in plain_json
+    assert [h["id"] for h in plain_json["results"]] == ["h1"]
+
+    # 4. focus.context with explain=True returns merged upstream + focus explanation
+    #    with identical selected hit IDs, bytes, and depth.
+    f_exp = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "secretquery", "session": "s-exp", "depth": 1, "budget": 200, "explain": True}},
+    )
+    assert f_exp.status_code == 200
+    assert captured[-1][1]["explain"] is True
+    exp_json = f_exp.json()
+    assert [h["id"] for h in exp_json["results"]] == [h["id"] for h in plain_json["results"]]
+    assert exp_json["bytes"] == plain_json["bytes"]
+    assert exp_json["depth"] == plain_json["depth"]
+    assert exp_json["results"][0]["explanation"]["signal"] == "secret_signal"
+    assert exp_json["explanation"]["dropped"]["inactive"] == 1
+    assert exp_json["explanation"]["scope"]["limit"] == 10
+    assert exp_json["explanation"]["focus"] == {
+        "candidates": 4,
+        "selected": 1,
+        "depth": 1,
+        "depth_cap": 1,
+        "budget_bytes": 200,
+        "used_bytes": plain_json["bytes"],
+        "semantic": False,
+        "rating_adjusted": False,
+        "dropped": {
+            "depth_cap": 3,
+            "lexical_mismatch": 0,
+            "byte_budget": 0,
+            "session_dedup": 0,
+        },
+    }
+
+    # Repeat same session with explain=True to confirm session_dedup and lexical_mismatch counts.
+    f_exp_2 = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "secretquery", "session": "s-exp", "depth": 1, "budget": 200, "explain": True}},
+    )
+    assert f_exp_2.status_code == 200
+    exp2_json = f_exp_2.json()
+    assert [h["id"] for h in exp2_json["results"]] == ["h3"]
+    assert exp2_json["explanation"]["focus"]["dropped"] == {
+        "depth_cap": 1,
+        "lexical_mismatch": 1,
+        "byte_budget": 0,
+        "session_dedup": 1,
+    }
+
+    # 5. MCP tool descriptions document explain?:bool.
+    tools = {t["name"]: t["description"] for t in rpc(client, "tools/list")["tools"]}
+    assert "explain?:bool" in tools["focus"]
+    assert "explain?:bool" in tools["knowledge"]
+
+    # 6. Zero query text or explanation payloads persisted in activity.sqlite or focus.sqlite.
+    for db_name in ("activity.sqlite", "focus.sqlite"):
+        raw = (p.STATE / db_name).read_bytes()
+        assert b"secretquery" not in raw
+        assert b"secret_signal" not in raw
+
+
+
 
