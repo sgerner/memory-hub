@@ -1916,6 +1916,223 @@ def test_recall_bounds_candidate_limit(monkeypatch):
     assert [payload["limit"] for payload in search_multi_calls] == [10, 5, 75, 50]
 
 
+def test_recall_include_inactive_keeps_headroom_for_post_filters(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class HeadroomBackend:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict]] = []
+
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            limit = payload["limit"]
+            if path == "/search" and payload.get("category") == "emails":
+                return {
+                    "results": [
+                        {"id": f"email-{i}", "document": f"mail {i}", "metadata": {}, "score": 0.9 - i * 0.05}
+                        for i in range(limit)
+                    ]
+                }
+            # Mix of unscored, low-score, duplicate, archived, and active rows so
+            # post-filtering drops rows and requires headroom to fill limit=3.
+            rows = [
+                {
+                    "id": "archived-dup-1",
+                    "category": "agent",
+                    "document": "Deploy checklist",
+                    "metadata": {"lifecycle_status": "archived", "project": "alpha"},
+                    "score": 0.95,
+                },
+                {
+                    "id": "archived-dup-2",
+                    "category": "agent",
+                    "document": "Deploy checklist",
+                    "metadata": {"lifecycle_status": "archived", "project": "alpha"},
+                    "score": 0.92,
+                },
+                {
+                    "id": "unscored-row",
+                    "category": "agent",
+                    "document": "Unscored note",
+                    "metadata": {"lifecycle_status": "active", "project": "alpha"},
+                },
+                {
+                    "id": "low-score-row",
+                    "category": "agent",
+                    "document": "Low score note",
+                    "metadata": {"lifecycle_status": "active", "project": "alpha"},
+                    "score": 0.2,
+                },
+                {
+                    "id": "other-project-row",
+                    "category": "agent",
+                    "document": "Other project note",
+                    "metadata": {"lifecycle_status": "active", "project": "beta"},
+                    "score": 0.9,
+                },
+                {
+                    "id": "active-same-summary",
+                    "category": "agent",
+                    "document": "Deploy checklist",
+                    "metadata": {"lifecycle_status": "active", "project": "alpha"},
+                    "score": 0.85,
+                },
+                {
+                    "id": "active-missing-status-dup",
+                    "category": "agent",
+                    "document": "Deploy checklist",
+                    "metadata": {"project": "alpha"},
+                    "score": 0.84,
+                },
+                {
+                    "id": "active-third",
+                    "category": "agent",
+                    "document": "Rollback runbook",
+                    "metadata": {"lifecycle_status": "active", "project": "alpha"},
+                    "score": 0.8,
+                },
+            ]
+            return {"results": rows[:limit]}
+
+    backend = HeadroomBackend()
+    module.service.backend = backend
+
+    with TestClient(module.app) as client:
+        # 1. include_inactive=True + compact=True on agent: gets headroom (3 + 5 = 8),
+        #    deduplicates archived-dup-2 against archived-dup-1, keeps active-same-summary
+        #    even though archived-dup-1 ranked above it, and deduplicates missing-status active
+        #    against explicit active.
+        compact_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "deploy",
+                "categories": ["agent"],
+                "include_inactive": True,
+                "compact": True,
+                "limit": 3,
+                "explain": True,
+            },
+        )
+        assert compact_resp.status_code == 200
+        compact_body = compact_resp.json()
+        assert compact_body["explanation"]["scope"]["candidate_limit"] == 8
+        assert [row["id"] for row in compact_body["results"]] == [
+            "archived-dup-1",
+            "unscored-row",
+            "low-score-row",
+        ]
+        assert compact_body["explanation"]["dropped"]["duplicate_summary"] == 2
+
+        # 2. Archived hit ranked above active hit with identical summary must not drop active hit.
+        compact_min_score_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "deploy",
+                "categories": ["agent"],
+                "include_inactive": True,
+                "compact": True,
+                "min_score": 0.5,
+                "project": "alpha",
+                "limit": 3,
+                "explain": True,
+            },
+        )
+        assert compact_min_score_resp.status_code == 200
+        cms_body = compact_min_score_resp.json()
+        assert cms_body["explanation"]["scope"]["candidate_limit"] == 8
+        assert [row["id"] for row in cms_body["results"]] == [
+            "archived-dup-1",
+            "active-same-summary",
+            "active-third",
+        ]
+        assert cms_body["explanation"]["dropped"] == {
+            "category_excluded": 0,
+            "inactive": 0,
+            "project_mismatch": 1,
+            "below_min_score": 2,
+            "duplicate_summary": 2,
+            "limit_trimmed": 0,
+        }
+
+        # 3. include_inactive=True + min_score > 0 (non-compact): gets headroom so unscored/low-score rows don't starve limit.
+        min_score_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "deploy",
+                "categories": ["agent"],
+                "include_inactive": True,
+                "compact": False,
+                "min_score": 0.5,
+                "limit": 3,
+                "explain": True,
+            },
+        )
+        assert min_score_resp.status_code == 200
+        ms_body = min_score_resp.json()
+        assert ms_body["explanation"]["scope"]["candidate_limit"] == 8
+        assert [row["id"] for row in ms_body["results"]] == [
+            "archived-dup-1",
+            "archived-dup-2",
+            "other-project-row",
+        ]
+
+        # 4. include_inactive=True + min_score=0.0 (no cutoff): keeps candidate_limit == request.limit.
+        zero_score_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "deploy",
+                "categories": ["agent"],
+                "include_inactive": True,
+                "compact": False,
+                "min_score": 0.0,
+                "limit": 3,
+                "explain": True,
+            },
+        )
+        assert zero_score_resp.status_code == 200
+        assert zero_score_resp.json()["explanation"]["scope"]["candidate_limit"] == 3
+
+        # 5. include_inactive=True + project filter (non-compact): gets headroom.
+        project_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "deploy",
+                "categories": ["agent"],
+                "include_inactive": True,
+                "compact": False,
+                "project": "alpha",
+                "limit": 3,
+                "explain": True,
+            },
+        )
+        assert project_resp.status_code == 200
+        assert project_resp.json()["explanation"]["scope"]["candidate_limit"] == 8
+
+        # 6. include_inactive=True + compact=True on non-agent category: keeps candidate_limit == request.limit.
+        emails_compact_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "deploy",
+                "categories": ["emails"],
+                "include_inactive": True,
+                "compact": True,
+                "limit": 3,
+                "explain": True,
+            },
+        )
+        assert emails_compact_resp.status_code == 200
+        assert emails_compact_resp.json()["explanation"]["scope"]["candidate_limit"] == 3
+
+    assert [payload["limit"] for _, payload in backend.calls] == [8, 8, 8, 3, 8, 3]
+
+
 @pytest.mark.parametrize(
     "valid_id",
     ["42", "recent-1", "mem_123", "A", "a" * 128],
