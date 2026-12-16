@@ -6,15 +6,18 @@
 """Incremental calendar and address-book import from local exports."""
 import argparse
 import fcntl
+from functools import cache
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import sqlite3
-import subprocess
 import sys
 
 import vobject
+
+ROOT = Path(__file__).resolve().parent
 
 
 def digest(value):
@@ -52,9 +55,26 @@ def records(content, source):
             yield ref, item
 
 
+def _load_agent_module():
+    spec = importlib.util.spec_from_file_location("hub_agent", ROOT / "hub-agent.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_AGENT = _load_agent_module()
+HubError = _AGENT.HubError
+
+
+@cache
+def _get_client(url, token):
+    return _AGENT.HubClient(url, token)
+
+
 def post(action, item):
-    subprocess.run([sys.executable, str(Path(__file__).with_name("hub-agent.py")), "atlas", action],
-                   input=json.dumps(item), text=True, check=True, stdout=subprocess.DEVNULL)
+    url = (os.environ.get("HUB_AGENT_URL") or "").strip() or _AGENT.DEFAULT_URL
+    token = _AGENT.get_token(os.environ)
+    return _get_client(url, token).call_tool("atlas", action, item)
 
 
 def sync(db, source, content, prune, send=post):
@@ -90,7 +110,7 @@ def sync(db, source, content, prune, send=post):
     return changes
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", help="Stable unique name per export and target hub")
     parser.add_argument("file", type=Path)
@@ -101,5 +121,14 @@ if __name__ == "__main__":
     home.mkdir(parents=True, exist_ok=True)
     with (home / ".sync.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with sqlite3.connect(home / "exports.sqlite") as database:
-            print(sync(database, args.source, args.file.read_text(encoding="utf-8-sig"), args.prune))
+        try:
+            with sqlite3.connect(home / "exports.sqlite") as database:
+                print(sync(database, args.source, args.file.read_text(encoding="utf-8-sig"), args.prune))
+        except HubError as exc:
+            token = (os.environ.get("HUB_AGENT_TOKEN") or "").strip() or None
+            print(f"error: {_AGENT.scrub(str(exc), token)}", file=sys.stderr)
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
