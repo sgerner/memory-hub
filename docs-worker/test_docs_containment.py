@@ -322,6 +322,94 @@ class WatchDocsContainmentTests(unittest.TestCase):
             saved_state = json.load(handle)
         self.assertEqual(list(saved_state.keys()), [normal_file])
 
+    def test_scan_skips_broken_symlinks_non_regular_files_and_vanished_entries(self):
+        normal_file = self._write_file(os.path.join(self.ingest_dir, "keep.txt"), "Keep me")
+        os.symlink(os.path.join(self.outside_dir, "does_not_exist.txt"), os.path.join(self.ingest_dir, "broken.txt"))
+        os.symlink(os.path.join(self.outside_dir, "missing_dir"), os.path.join(self.ingest_dir, "broken_dir"))
+        os.symlink(self.outside_dir, os.path.join(self.ingest_dir, "linked_dir"))
+
+        fifo_path = os.path.join(self.ingest_dir, "pipe.txt")
+        os.mkfifo(fifo_path)
+
+        sock_path = os.path.join(self.ingest_dir, "sock.txt")
+        vanished_dir = os.path.join(self.ingest_dir, "vanished_dir")
+        os.makedirs(vanished_dir, exist_ok=True)
+        vanished_file = self._write_file(os.path.join(self.ingest_dir, "vanished.txt"), "Gone mid-scan")
+
+        orig_lstat = os.lstat
+
+        def lstat_with_vanished(path, *args, **kwargs):
+            if path in (vanished_dir, vanished_file):
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
+            return orig_lstat(path, *args, **kwargs)
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.bind(sock_path)
+            with patch.object(watch_docs.os, "lstat", side_effect=lstat_with_vanished), self.assertLogs(
+                watch_docs.logger, level="WARNING"
+            ) as logs:
+                watch_docs.scan_directory({"sleep_interval": 300, "content_limit": 100000, "source_paths": [""]})
+        finally:
+            sock.close()
+
+        posted_paths = {payload["metadata"]["file_path"] for url, payload in self.posted if url.endswith("/remember")}
+        self.assertEqual(posted_paths, {normal_file})
+        self.assertTrue(any("Skipping symlinked or out-of-root directory" in msg for msg in logs.output))
+        self.assertTrue(any("Error inspecting document directory" in msg for msg in logs.output))
+        self.assertTrue(any("Skipping symlinked or out-of-root file" in msg for msg in logs.output))
+
+    def test_idle_scan_uses_single_lstat_per_unchanged_file_across_depths(self):
+        settings = {"sleep_interval": 300, "content_limit": 100000, "source_paths": [""]}
+        depth_counts = {}
+
+        for depth in (1, 5):
+            # Reset ingest_dir and state for each depth measurement
+            for entry in os.listdir(self.ingest_dir):
+                full = os.path.join(self.ingest_dir, entry)
+                if os.path.isdir(full):
+                    for r, ds, fs in os.walk(full, topdown=False):
+                        for f in fs:
+                            os.unlink(os.path.join(r, f))
+                        for d in ds:
+                            os.rmdir(os.path.join(r, d))
+                    os.rmdir(full)
+                else:
+                    os.unlink(full)
+
+            leaf_dir = os.path.join(self.ingest_dir, *(f"lvl{i}" for i in range(1, depth + 1)))
+            os.makedirs(leaf_dir, exist_ok=True)
+            state = {}
+            file_paths = []
+            for idx in range(25):
+                path = self._write_file(os.path.join(leaf_dir, f"doc_{idx}.txt"), f"Content {idx}")
+                file_paths.append(path)
+                state[path] = {"mtime": os.lstat(path).st_mtime, "id": f"mem-{idx}"}
+
+            with open(self.state_path, "w", encoding="utf-8") as handle:
+                json.dump(state, handle)
+
+            orig_lstat = os.lstat
+            per_path_calls = {}
+            total_calls = 0
+
+            def counting_lstat(path, *args, **kwargs):
+                nonlocal total_calls
+                total_calls += 1
+                per_path_calls[path] = per_path_calls.get(path, 0) + 1
+                return orig_lstat(path, *args, **kwargs)
+
+            with patch("os.lstat", side_effect=counting_lstat):
+                watch_docs.scan_directory(settings)
+
+            for path in file_paths:
+                self.assertEqual(per_path_calls.get(path, 0), 1, f"Expected 1 lstat for {path} at depth {depth}")
+            depth_counts[depth] = total_calls
+
+        # Depth 5 has only 4 extra directories compared to depth 1 (at most 2 lstats per extra dir:
+        # 1 from os.walk(followlinks=False) and 1 from scan_directory, zero extra per file).
+        self.assertLessEqual(depth_counts[5] - depth_counts[1], 8)
+
 
 if __name__ == "__main__":
     unittest.main()

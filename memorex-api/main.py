@@ -3020,34 +3020,46 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
             ]
             matched = [(field, value) for field, value in fallback_fields if value]
 
-            delete_attempts: list[tuple[str, list[Any]]] = []
+            exact_attempts: list[tuple[str, list[Any]]] = []
             if message_key and "message_id" in existing_cols:
-                delete_attempts.append((
+                exact_attempts.append((
                     "account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s",
                     [account, message_key],
                 ))
 
             if data.folder and data.uid:
                 if data.uidvalidity and "uidvalidity" in existing_cols:
-                    delete_attempts.append(("account = %s AND folder = %s AND uid = %s AND uidvalidity = %s", [account, sanitize(data.folder), sanitize(data.uid), sanitize(data.uidvalidity)]))
+                    exact_attempts.append((
+                        "account = %s AND folder = %s AND uid = %s AND uidvalidity = %s",
+                        [account, sanitize(data.folder), sanitize(data.uid), sanitize(data.uidvalidity)],
+                    ))
                 elif not data.uidvalidity:
                     # Legacy clients do not know the mailbox epoch.
-                    delete_attempts.append(("account = %s AND folder = %s AND uid = %s", [account, sanitize(data.folder), sanitize(data.uid)]))
+                    exact_attempts.append((
+                        "account = %s AND folder = %s AND uid = %s",
+                        [account, sanitize(data.folder), sanitize(data.uid)],
+                    ))
 
+            fallback_attempt: Optional[tuple[str, list[Any]]] = None
             if len(matched) >= 2:
-                delete_attempts.append(
-                    (
-                        " AND ".join(["account = %s", *[f"{field} = %s" for field, _ in matched]]),
-                        [account, *[value for _, value in matched]],
-                    )
+                fallback_clauses = ["account = %s", *[f"{field} = %s" for field, _ in matched]]
+                if "message_id" in existing_cols:
+                    fallback_clauses.append("btrim(coalesce(message_id, ''), ' <>') = ''")
+                fallback_attempt = (
+                    " AND ".join(fallback_clauses),
+                    [account, *[value for _, value in matched]],
                 )
 
-            if not delete_attempts:
+            if not exact_attempts and fallback_attempt is None:
                 raise HTTPException(status_code=422, detail="Need message_id or folder+uid or at least two fallback fields")
 
             with conn.cursor() as cur:
                 deleted_ids: list[int] = []
-                for where_sql, values in delete_attempts:
+                for where_sql, values in exact_attempts:
+                    cur.execute(f"DELETE FROM {table_name} WHERE {where_sql} RETURNING id", values)
+                    deleted_ids.extend(row["id"] for row in cur.fetchall())
+                if not deleted_ids and fallback_attempt is not None:
+                    where_sql, values = fallback_attempt
                     cur.execute(f"DELETE FROM {table_name} WHERE {where_sql} RETURNING id", values)
                     deleted_ids.extend(row["id"] for row in cur.fetchall())
             conn.commit()

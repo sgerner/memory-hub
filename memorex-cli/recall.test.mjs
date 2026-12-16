@@ -191,7 +191,7 @@ test("explicit recall project overrides the environment and rejects blank scope"
   assert.equal(calls.length, 1);
 });
 
-test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment is truthy", async t => {
+test("CLI and MCP adapters skip stale enrichment and metadata fields while needs_enrichment is truthy", async t => {
   const rows = [
     {
       category: "agent",
@@ -199,6 +199,8 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
       document: "Updated fact for true string",
       metadata: {
         needs_enrichment: "true",
+        title: "Stale Meta Title 1",
+        summary: "Stale meta summary 1",
         enrichment_title: "Stale Title 1",
         enrichment_summary: "Stale summary 1",
       },
@@ -209,6 +211,8 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
       document: "Updated fact for 1 and yes",
       metadata: {
         needs_enrichment: "1",
+        title: "Stale Meta Title 2",
+        summary: "Stale meta summary 2",
         enrichment_title: "Stale Title 2",
         enrichment_summary: "Stale summary 2",
       },
@@ -219,6 +223,8 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
       document: "Updated fact for YES",
       metadata: {
         needs_enrichment: "YES",
+        title: "Stale Meta Title 3",
+        summary: "Stale meta summary 3",
         enrichment_title: "Stale Title 3",
         enrichment_summary: "Stale summary 3",
       },
@@ -229,6 +235,8 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
       document: "Updated fact for boolean true",
       metadata: {
         needs_enrichment: true,
+        title: "Stale Meta Title 4",
+        summary: "Stale meta summary 4",
         enrichment_title: "Stale Title 4",
         enrichment_summary: "Stale summary 4",
       },
@@ -239,8 +247,20 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
       document: "Re-enriched document text",
       metadata: {
         needs_enrichment: "False",
+        title: "Old Meta Title",
+        summary: "Old meta summary",
         enrichment_title: "Fresh Title",
         enrichment_summary: "Fresh enrichment summary",
+      },
+    },
+    {
+      category: "agent",
+      id: 6,
+      document: "Completed without enrichment fields",
+      metadata: {
+        needs_enrichment: false,
+        title: "Explicit Meta Title",
+        summary: "Explicit meta summary",
       },
     },
   ];
@@ -265,9 +285,10 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
     "Updated fact for YES",
     "Updated fact for boolean true",
     "Fresh Title: Fresh enrichment summary",
+    "Explicit Meta Title: Explicit meta summary",
   ];
 
-  const { stdout } = await run(process.execPath, [cli, "recall", "patched", "--limit", "5"], { env });
+  const { stdout } = await run(process.execPath, [cli, "recall", "patched", "--limit", "6"], { env });
   assert.deepEqual(JSON.parse(stdout).results.map(hit => hit.summary), expected);
 
   for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
@@ -278,7 +299,7 @@ test("CLI and MCP adapters skip stale enrichment fields while needs_enrichment i
     const client = new Client({ name: "test", version: "1" });
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
     try {
-      const result = await client.callTool({ name: "memory_recall", arguments: { query: "patched", limit: 5 } });
+      const result = await client.callTool({ name: "memory_recall", arguments: { query: "patched", limit: 6 } });
       assert.ok(!result.isError, result.content[0].text);
       assert.deepEqual(JSON.parse(result.content[0].text).results.map(hit => hit.summary), expected);
     } finally {
@@ -555,6 +576,109 @@ for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
     assert.ok((await call({ query: "policy", filters: { key: "importance", op: ">=", value: 0.8 } })).isError);
     assert.ok((await call({ query: "policy", filters: [{ key: "importance", op: "eq", value: 0.8 }] })).isError);
     assert.ok((await call({ query: "policy", filters: [{ key: "importance", op: ">=" }] })).isError);
+    assert.equal(calls.length, sentBeforeErrors);
+  });
+}
+
+for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
+  test(plugin + " MCP parses JSON string metadata and rejects invalid metadata across tool handlers", async t => {
+    const { calls, env } = await fixture(t);
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    t.after(() => client.close());
+
+    const call = (name, args) => client.callTool({ name, arguments: args });
+
+    // JSON string objects parse cleanly across all four metadata-accepting handlers
+    const recallJson = await call("memory_recall", {
+      query: "policy",
+      metadata: JSON.stringify({ memory_kind: "decision", topic: "auth" }),
+    });
+    assert.ok(!recallJson.isError, recallJson.content[0].text);
+    assert.deepEqual(calls.at(-1).metadata, { memory_kind: "decision", topic: "auth" });
+
+    // memory_store parses JSON string metadata and preserves storeMetadata project injection
+    const storeJson = await call("memory_store", {
+      content: "auth convention",
+      metadata: JSON.stringify({ topic: "auth" }),
+    });
+    assert.ok(!storeJson.isError, storeJson.content[0].text);
+    assert.deepEqual(calls.at(-1).metadata, { topic: "auth", project: "demo" });
+
+    // Explicit project in JSON string metadata is preserved over MEMORY_HUB_PROJECT
+    const storeJsonProject = await call("memory_store", {
+      content: "other repo convention",
+      metadata: JSON.stringify({ project: "custom-repo", topic: "ci" }),
+    });
+    assert.ok(!storeJsonProject.isError, storeJsonProject.content[0].text);
+    assert.deepEqual(calls.at(-1).metadata, { project: "custom-repo", topic: "ci" });
+
+    const patchJson = await call("memory_patch", {
+      category: "agent",
+      memoryId: "42",
+      metadata: JSON.stringify({ topic: "updated", verified: true }),
+    });
+    assert.ok(!patchJson.isError, patchJson.content[0].text);
+    assert.deepEqual(calls.at(-1).metadata, { topic: "updated", verified: true });
+
+    const supersedeJson = await call("memory_supersede", {
+      previousCategory: "agent",
+      previousId: "42",
+      content: "new fact",
+      metadata: JSON.stringify({ source: "audit" }),
+    });
+    assert.ok(!supersedeJson.isError, supersedeJson.content[0].text);
+    assert.deepEqual(calls.at(-1).metadata, { source: "audit" });
+
+    // Blank/whitespace-only strings fall back to {} (with project injection on store)
+    const recallBlank = await call("memory_recall", { query: "policy", metadata: "" });
+    assert.ok(!recallBlank.isError, recallBlank.content[0].text);
+    assert.deepEqual(calls.at(-1).metadata, {});
+
+    const storeWhitespace = await call("memory_store", { content: "blank meta", metadata: "   \t\n " });
+    assert.ok(!storeWhitespace.isError, storeWhitespace.content[0].text);
+    assert.deepEqual(calls.at(-1).metadata, { project: "demo" });
+
+    const patchBlank = await call("memory_patch", { category: "agent", memoryId: "42", metadata: "   " });
+    assert.ok(!patchBlank.isError, patchBlank.content[0].text);
+    assert.deepEqual(calls.at(-1).metadata, {});
+
+    // Plain objects continue to work as before
+    const patchObject = await call("memory_patch", {
+      category: "agent",
+      memoryId: "42",
+      metadata: { reviewed: true },
+    });
+    assert.ok(!patchObject.isError, patchObject.content[0].text);
+    assert.deepEqual(calls.at(-1).metadata, { reviewed: true });
+
+    // Malformed JSON and non-object JSON/native values fail before calling gateway
+    const sentBeforeErrors = calls.length;
+    const invalidCases = [
+      ["memory_recall", { query: "policy", metadata: "{bad-json" }],
+      ["memory_recall", { query: "policy", metadata: "[]" }],
+      ["memory_recall", { query: "policy", metadata: "123" }],
+      ["memory_recall", { query: "policy", metadata: "null" }],
+      ["memory_recall", { query: "policy", metadata: '"text"' }],
+      ["memory_recall", { query: "policy", metadata: [1, 2] }],
+      ["memory_store", { content: "x", metadata: "{bad-json" }],
+      ["memory_store", { content: "x", metadata: "[]" }],
+      ["memory_store", { content: "x", metadata: "123" }],
+      ["memory_patch", { category: "agent", memoryId: "42", metadata: "{bad-json" }],
+      ["memory_patch", { category: "agent", memoryId: "42", metadata: "[]" }],
+      ["memory_patch", { category: "agent", memoryId: "42", metadata: 123 }],
+      ["memory_supersede", { previousCategory: "agent", previousId: "42", content: "x", metadata: "{bad-json" }],
+      ["memory_supersede", { previousCategory: "agent", previousId: "42", content: "x", metadata: "[]" }],
+      ["memory_supersede", { previousCategory: "agent", previousId: "42", content: "x", metadata: "123" }],
+    ];
+    for (const [name, args] of invalidCases) {
+      const res = await call(name, args);
+      assert.ok(res.isError, `${name} should reject metadata=${JSON.stringify(args.metadata)}`);
+    }
     assert.equal(calls.length, sentBeforeErrors);
   });
 }

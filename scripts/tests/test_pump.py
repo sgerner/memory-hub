@@ -7,7 +7,7 @@ import subprocess
 def test_delivery(monkeypatch):
     pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
     env = pump["process"].__globals__
-    written, calls = [], []
+    written, calls, selects = [], [], []
     events = [
         dict(category="agent", source_id=i, revision=i, historical=i == 1)
         for i in range(1, 5)
@@ -19,25 +19,30 @@ def test_delivery(monkeypatch):
         if "pg_attribute" in statement:
             return ["created_at", "lifecycle_status"]
         if "FROM memory_agent" in statement:
-            if "id=4" in statement:
-                raise subprocess.CalledProcessError(1, "psql")
-            if "id=3" in statement:
-                return []
+            selects.append(statement)
+            assert "WHERE id IN (1,2,3,4)" in statement
             return [
                 json.dumps(
                     dict(
+                        id=i,
                         body="title",
                         meta=dict(created_at="1700000000", lifecycle_status=None),
                     )
                 )
+                for i in (1, 2, 4)
             ]
         written.append(statement)
+        return []
+
+    def fake_call(tool, action, **args):
+        if args.get("id") == "4":
+            raise pump["HubError"]("Upstream HTTP 503", status=503)
+        calls.append((tool, action))
 
     monkeypatch.setitem(env, "sql", sql)
-    monkeypatch.setitem(
-        env, "call", lambda tool, action, **args: calls.append((tool, action))
-    )
+    monkeypatch.setitem(env, "call", fake_call)
     assert pump["process"](10) == {"processed": 4, "failed": 1}
+    assert len(selects) == 1
     assert calls == [
         ("atlas", "ingest"),
         ("atlas", "ingest"),
@@ -45,8 +50,10 @@ def test_delivery(monkeypatch):
         ("radar", "forget"),
         ("atlas", "forget"),
     ]
-    assert "attempts+1" in written[-1] and "revision=4" in written[-1]
-    assert all("DELETE" in q for q in written[:3])
+    assert written == [
+        "DELETE FROM hub_pending WHERE revision IN (1,2,3)",
+        "UPDATE hub_pending SET attempts=attempts+1, due=now()+interval '1 minute' * (1 << least(attempts,10)) WHERE revision IN (4)",
+    ]
 
 
 def test_sql_preserves_unicode_separators(monkeypatch):
@@ -195,3 +202,347 @@ def test_repair_dates_guards_missing_schema_and_atlas(tmp_path, monkeypatch, cap
         pump["main"]()
         assert capsys.readouterr().out.strip() == "Corrected email dates 0"
         assert len(queries) == 1 and "to_regclass('memory_emails')" in queries[0]
+
+
+def test_call_uses_inprocess_hub_client(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    agent = pump["_AGENT"]
+    created = []
+    requests = []
+
+    class FakeClient:
+        def __init__(self, base_url, token):
+            self.base_url = base_url
+            self.token = token
+            created.append(self)
+
+        def call_tool(self, tool, action, args):
+            requests.append((self, tool, action, args))
+            return {"ok": True, "tool": tool, "action": action}
+
+    monkeypatch.setattr(agent, "HubClient", FakeClient)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected subprocess")),
+    )
+    monkeypatch.setenv("HUB_AGENT_URL", "http://127.0.0.1:3122")
+    monkeypatch.setenv("HUB_AGENT_TOKEN", "secret-token")
+
+    r1 = pump["call"]("atlas", "ingest", id="1")
+    r2 = pump["call"]("radar", "scan", items=[])
+    assert r1 == {"ok": True, "tool": "atlas", "action": "ingest"}
+    assert r2 == {"ok": True, "tool": "radar", "action": "scan"}
+    assert len(created) == 1
+    assert created[0].base_url == "http://127.0.0.1:3122"
+    assert created[0].token == "secret-token"
+    assert requests[0][0] is requests[1][0]
+
+    monkeypatch.setenv("HUB_AGENT_TOKEN", "bad token with space")
+    try:
+        pump["call"]("atlas", "ingest", id="2")
+    except pump["HubError"]:
+        pass
+    else:
+        raise AssertionError("Expected HubError for invalid HUB_AGENT_TOKEN")
+
+
+def test_research_catches_hub_error(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+
+    def call(tool, action, **args):
+        if action == "research":
+            return {"due": [dict(id=1, query="fail"), dict(id=2, query="ok")]}
+        if action == "search":
+            if args["query"] == "fail":
+                raise pump["HubError"]("Upstream unavailable")
+            return {"results": [dict(id="9", category="agent", summary="note")]}
+        return {}
+
+    monkeypatch.setitem(pump["research"].__globals__, "call", call)
+    assert pump["research"]() == 1
+
+
+def test_process_batch_fallback_and_invalid_event_isolation(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["process"].__globals__
+    written, calls, selects = [], [], []
+    events = [
+        dict(category="agent", source_id=1, revision=10, historical=True),
+        dict(category="agent", source_id=2, revision=11, historical=True),
+        dict(category="unknown", source_id=3, revision=12, historical=True),
+        dict(category="emails", source_id="bad-id", revision=13, historical=True),
+        dict(category="emails", source_id=5, revision=14, historical=True),
+    ]
+
+    def sql(statement):
+        if "hub_pending p" in statement:
+            return list(map(json.dumps, events))
+        if "pg_attribute" in statement:
+            return ["created_at", "date", "lifecycle_status"]
+        if "FROM memory_agent" in statement:
+            selects.append(statement)
+            if "WHERE id IN (" in statement:
+                raise subprocess.CalledProcessError(1, "psql")
+            if "WHERE id=2" in statement:
+                raise subprocess.CalledProcessError(1, "psql")
+            return [
+                json.dumps(
+                    dict(
+                        body="agent-1",
+                        meta=dict(created_at="1700000000", lifecycle_status=None),
+                    )
+                )
+            ]
+        if "FROM memory_emails" in statement:
+            selects.append(statement)
+            assert "WHERE id IN (5)" in statement
+            return [
+                json.dumps(
+                    dict(
+                        id=5,
+                        body="email-5",
+                        meta=dict(
+                            created_at="1700000000",
+                            date="2026-12-14T00:00:00Z",
+                            lifecycle_status=None,
+                        ),
+                    )
+                )
+            ]
+        written.append(statement)
+        return []
+
+    monkeypatch.setitem(env, "sql", sql)
+    monkeypatch.setitem(
+        env, "call", lambda tool, action, **args: calls.append((tool, action, args["id"]))
+    )
+
+    assert pump["process"](10) == {"processed": 5, "failed": 3}
+    assert calls == [("atlas", "ingest", "1"), ("atlas", "ingest", "5")]
+    assert any("FROM memory_agent" in q and "WHERE id IN (1,2)" in q for q in selects)
+    assert any("FROM memory_agent" in q and "WHERE id=1" in q for q in selects)
+    assert any("FROM memory_agent" in q and "WHERE id=2" in q for q in selects)
+    assert written == [
+        "DELETE FROM hub_pending WHERE revision IN (10,14)",
+        "UPDATE hub_pending SET attempts=attempts+1, due=now()+interval '1 minute' * (1 << least(attempts,10)) WHERE revision IN (11,12,13)",
+    ]
+
+
+def test_history_batches_inactive_updates(tmp_path, monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["history"].__globals__
+    state = tmp_path / "state"
+    state.mkdir()
+    written = []
+
+    rows = [
+        dict(revision=1, id=None, body=None, meta=dict(created_at=None, lifecycle_status=None)),
+        dict(revision=2, id=20, body="old", meta=dict(created_at="2026-01-01", lifecycle_status="archived")),
+        dict(revision=3, id=30, body="live", meta=dict(created_at="2026-01-01", lifecycle_status="active")),
+        dict(revision=4, id=40, body="live2", meta=dict(created_at="2026-01-02", lifecycle_status=None)),
+    ]
+
+    def sql(statement):
+        if "SELECT 1 FROM hub_pending WHERE category='agent'" in statement:
+            return ["1"]
+        if "SELECT 1 FROM hub_pending" in statement:
+            return []
+        if "pg_attribute" in statement:
+            return ["created_at", "lifecycle_status"]
+        if "LEFT JOIN memory_agent" in statement:
+            return [json.dumps(r) for r in rows]
+        written.append(statement)
+        return []
+
+    monkeypatch.setitem(env, "sql", sql)
+    assert pump["history"](tmp_path, 100) == 2
+    assert written == [
+        "UPDATE hub_pending SET historical=false WHERE revision IN (1,2)",
+        "DELETE FROM hub_pending WHERE historical AND revision IN (3,4)",
+    ]
+
+
+def test_process_100_events_subprocess_budget(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    agent = pump["_AGENT"]
+    categories = pump["CATEGORIES"]
+    events = [
+        dict(
+            category=categories[i % len(categories)],
+            source_id=i + 1,
+            revision=i + 1,
+            historical=False,
+        )
+        for i in range(100)
+    ]
+
+    spawns = []
+    http_calls = []
+
+    def fake_transport(method, url, headers, body, timeout):
+        http_calls.append((method, url))
+        return 200, "application/json", b'{"ok": true}'
+
+    monkeypatch.setattr(agent, "_urllib_transport", fake_transport)
+    monkeypatch.setenv("HUB_AGENT_URL", "http://127.0.0.1:3122")
+    monkeypatch.setenv("HUB_AGENT_TOKEN", "test-token")
+
+    def fake_run(cmd, *args, **kwargs):
+        spawns.append(cmd)
+        assert cmd[0] == "docker"
+        stmt = kwargs.get("input", "")
+        if "hub_pending p" in stmt:
+            return subprocess.CompletedProcess(
+                cmd, 0, "\n".join(map(json.dumps, events)) + "\n"
+            )
+        if "pg_attribute" in stmt:
+            return subprocess.CompletedProcess(
+                cmd, 0, "created_at\ndate\nlifecycle_status\ntitle\n"
+            )
+        if "FROM memory_" in stmt:
+            cat = stmt.split("FROM memory_")[1].split()[0]
+            out_rows = [
+                json.dumps(
+                    dict(
+                        id=e["source_id"],
+                        body="hello",
+                        meta=dict(
+                            created_at="2026-01-01T00:00:00Z",
+                            date="2026-12-14T00:00:00Z",
+                            lifecycle_status=None,
+                            title="t",
+                        ),
+                    )
+                )
+                for e in events
+                if e["category"] == cat
+            ]
+            return subprocess.CompletedProcess(cmd, 0, "\n".join(out_rows) + "\n")
+        return subprocess.CompletedProcess(cmd, 0, "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    result = pump["process"](100)
+    assert result == {"processed": 100, "failed": 0}
+    assert len(spawns) <= 12
+    assert len(http_calls) == 200
+
+
+def test_main_uses_env_token_without_operator_file(tmp_path, monkeypatch, capsys):
+    import os
+
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["main"].__globals__
+    seen = {}
+
+    def fake_process(limit):
+        seen["limit"] = limit
+        seen["token"] = os.environ.get("HUB_AGENT_TOKEN")
+        seen["url"] = os.environ.get("HUB_AGENT_URL")
+        return {"processed": 0, "failed": 0}
+
+    monkeypatch.setitem(env, "process", fake_process)
+    monkeypatch.setitem(env, "research", lambda: 0)
+    monkeypatch.setenv("HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("HUB_AGENT_TOKEN", "env-operator-token-value")
+    monkeypatch.delenv("HUB_AGENT_URL", raising=False)
+    monkeypatch.setattr("sys.argv", ["hub-pump.py", "--limit", "10"])
+
+    pump["main"]()
+    out = capsys.readouterr()
+    assert seen == {
+        "limit": 10,
+        "token": "env-operator-token-value",
+        "url": "http://127.0.0.1:3122",
+    }
+    assert json.loads(out.out) == {"processed": 0, "failed": 0, "monitors": 0}
+    assert "env-operator-token-value" not in out.out
+    assert "env-operator-token-value" not in out.err
+
+
+def test_main_falls_back_to_operator_file_and_errors_when_missing(
+    tmp_path, monkeypatch, capsys
+):
+    import os
+    import pytest
+
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["main"].__globals__
+    seen = {}
+
+    def fake_process(limit):
+        seen["token"] = os.environ.get("HUB_AGENT_TOKEN")
+        seen["url"] = os.environ.get("HUB_AGENT_URL")
+        return {"processed": 1, "failed": 0}
+
+    monkeypatch.setitem(env, "process", fake_process)
+    monkeypatch.setitem(env, "research", lambda: 0)
+    monkeypatch.setenv("HUB_HOME", str(tmp_path))
+    monkeypatch.delenv("HUB_AGENT_TOKEN", raising=False)
+    monkeypatch.delenv("HUB_AGENT_URL", raising=False)
+    monkeypatch.setattr("sys.argv", ["hub-pump.py", "--limit", "10"])
+
+    # Missing both env token and clients/operator must exit non-zero with concise stderr.
+    with pytest.raises(SystemExit) as exc_info:
+        pump["main"]()
+    assert exc_info.value.code != 0
+    captured = capsys.readouterr()
+    assert "HUB_AGENT_TOKEN" in captured.err
+    assert "clients/operator" in captured.err
+
+    # Fallback to clients/operator when HUB_AGENT_TOKEN is unset.
+    clients = tmp_path / "clients"
+    clients.mkdir(mode=0o700)
+    (clients / "operator").write_text("file-operator-token\n")
+    pump["main"]()
+    captured = capsys.readouterr()
+    assert seen == {
+        "token": "file-operator-token",
+        "url": "http://127.0.0.1:3122",
+    }
+    assert json.loads(captured.out) == {"processed": 1, "failed": 0, "monitors": 0}
+    assert "file-operator-token" not in captured.out
+    assert "file-operator-token" not in captured.err
+
+
+def test_main_preserves_custom_agent_url_and_defaults_when_unset(
+    tmp_path, monkeypatch, capsys
+):
+    import os
+
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["main"].__globals__
+    seen_urls = []
+
+    def fake_process(limit):
+        seen_urls.append(os.environ.get("HUB_AGENT_URL"))
+        return {"processed": 0, "failed": 0}
+
+    monkeypatch.setitem(env, "process", fake_process)
+    monkeypatch.setitem(env, "research", lambda: 0)
+    monkeypatch.setenv("HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("HUB_AGENT_TOKEN", "env-token")
+    monkeypatch.setattr("sys.argv", ["hub-pump.py", "--limit", "10"])
+
+    # Custom URL is preserved.
+    monkeypatch.setenv("HUB_AGENT_URL", "http://127.0.0.1:4122")
+    pump["main"]()
+    capsys.readouterr()
+
+    # Blank URL falls back to default.
+    monkeypatch.setenv("HUB_AGENT_URL", "   ")
+    pump["main"]()
+    capsys.readouterr()
+
+    # Unset URL falls back to default.
+    monkeypatch.delenv("HUB_AGENT_URL", raising=False)
+    pump["main"]()
+    capsys.readouterr()
+
+    assert seen_urls == [
+        "http://127.0.0.1:4122",
+        "http://127.0.0.1:3122",
+        "http://127.0.0.1:3122",
+    ]
+
+

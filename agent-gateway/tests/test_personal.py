@@ -1,8 +1,14 @@
+import asyncio
 import hashlib
 import json
+import os
 import sqlite3
+import threading
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -238,4 +244,149 @@ def test_audit_connection_resets_on_state_change_and_error(tmp_path, monkeypatch
         assert p._audit_conn is not None
     finally:
         p._close_audit()
+
+
+def test_policy_cache_off_loop_and_reuses_request_identity(tmp_path, monkeypatch):
+    import importlib
+    importlib.reload(p)
+    monkeypatch.setattr(p, "STATE", tmp_path)
+    monkeypatch.setattr(p, "POLICY", tmp_path / "agents.json")
+    p.POLICY.write_text(json.dumps({"one": GRANT}))
+
+    counts = {"loop_reads": 0, "total_reads": 0, "loop_stats": 0, "total_stats": 0}
+    orig_read_text = Path.read_text
+    orig_stat = Path.stat
+
+    async def exercise():
+        loop_thread = threading.get_ident()
+
+        def tracked_stat(self, *args, **kwargs):
+            if self == p.POLICY:
+                counts["total_stats"] += 1
+                if threading.get_ident() == loop_thread:
+                    counts["loop_stats"] += 1
+            return orig_stat(self, *args, **kwargs)
+
+        def tracked_read_text(self, *args, **kwargs):
+            if self == p.POLICY:
+                counts["total_reads"] += 1
+                if threading.get_ident() == loop_thread:
+                    counts["loop_reads"] += 1
+            return orig_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", tracked_stat)
+        monkeypatch.setattr(Path, "read_text", tracked_read_text)
+
+        async with p.lifespan(p.app):
+            transport = httpx.ASGITransport(app=p.app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://localhost:3122", headers=HEADER
+            ) as ac:
+                mcp_headers = {"Accept": "application/json, text/event-stream"}
+                responses = [
+                    await ac.get("/capabilities"),
+                    await ac.get("/capabilities"),
+                    await ac.post("/tools/operations", json={"action": "feedback", "args": {"rating": "helpful"}}),
+                    await ac.post("/tools/operations", json={"action": "feedback", "args": {"rating": "helpful"}}),
+                    await ac.post("/mcp", json={"jsonrpc": "2.0", "method": "tools/list", "params": {}, "id": 1}, headers=mcp_headers),
+                    await ac.post("/mcp", json={"jsonrpc": "2.0", "method": "tools/list", "params": {}, "id": 2}, headers=mcp_headers),
+                    await ac.post("/mcp", json={"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "operations", "arguments": {"action": "feedback", "args": {"rating": "helpful"}}}, "id": 3}, headers=mcp_headers),
+                ]
+                for resp in responses:
+                    assert resp.status_code == 200
+                    assert resp.headers["Cache-Control"] == "private, no-store"
+                assert responses[0].json()["actor"] == "one"
+                assert responses[2].json() == {"recorded": True}
+                assert not responses[6].json()["result"]["isError"]
+                return len(responses)
+
+    total_requests = asyncio.run(exercise())
+    assert counts["loop_reads"] == 0
+    assert counts["loop_stats"] == 0
+    assert counts["total_reads"] == 1
+    assert counts["total_stats"] == total_requests
+
+
+def test_policy_cache_invalidation_and_edge_cases(client, tmp_path, monkeypatch):
+    # Warm cache
+    assert client.get("/capabilities").json()["actor"] == "one"
+    assert p._policy_cache_data is not None
+
+    # 1. In-place write invalidates immediately
+    updated = dict(GRANT, allow=["operations.usage"])
+    p.POLICY.write_text(json.dumps({"one": updated}))
+    tools = client.get("/capabilities").json()["tools"]
+    assert [t["name"] for t in tools] == ["operations"]
+
+    # 2. Atomic os.replace invalidates immediately
+    staged = tmp_path / "agents.json.tmp"
+    staged.write_text(json.dumps({"renamed": GRANT}))
+    os.replace(staged, p.POLICY)
+    assert client.get("/capabilities").json()["actor"] == "renamed"
+
+    # 3. Monkeypatching p.POLICY invalidates immediately
+    alt_policy = tmp_path / "alt-agents.json"
+    alt_policy.write_text(json.dumps({"alt": GRANT}))
+    monkeypatch.setattr(p, "POLICY", alt_policy)
+    assert client.get("/capabilities").json()["actor"] == "alt"
+
+    # 4. Token expiry is checked on every cache hit without touching the file
+    now = time.time()
+    alt_policy.write_text(json.dumps({"expiring": dict(GRANT, expires=now + 10)}))
+    monkeypatch.setattr(p.time, "time", lambda: now)
+    assert client.get("/capabilities").json()["actor"] == "expiring"
+    reads = 0
+    orig_read_text = Path.read_text
+
+    def count_reads(self, *args, **kwargs):
+        nonlocal reads
+        if self == alt_policy:
+            reads += 1
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", count_reads)
+    monkeypatch.setattr(p.time, "time", lambda: now + 20)
+    assert client.get("/capabilities").status_code == 401
+    assert reads == 0
+    monkeypatch.setattr(Path, "read_text", orig_read_text)
+    monkeypatch.setattr(p.time, "time", time.time)
+
+    # 5. Duplicate sha256 rejection stays ahead of oauth_actor fallback
+    jwt_like = "x" * 40 + ".abc.def"
+    jwt_grant = dict(GRANT, sha256=hashlib.sha256(jwt_like.encode()).hexdigest())
+    alt_policy.write_text(json.dumps({"a": jwt_grant, "b": jwt_grant}))
+    monkeypatch.setattr(p.oauth_bridge, "metadata", lambda: {"resource": "https://hub.example/mcp"})
+    monkeypatch.setattr(p.oauth_bridge, "actor", lambda token: "a")
+    dup_resp = client.get("/capabilities", headers={"Authorization": "Bearer " + jwt_like})
+    assert dup_resp.status_code == 401
+    assert "/.well-known/oauth-protected-resource" in dup_resp.headers["WWW-Authenticate"]
+    monkeypatch.setattr(p.oauth_bridge, "metadata", lambda: None)
+
+    # 6. Missing file, invalid JSON, and malformed entries clear cache and fail closed with 503
+    alt_policy.unlink()
+    missing = client.get("/capabilities")
+    assert missing.status_code == 503
+    assert missing.json() == {"detail": "Policy unavailable"}
+    assert p._policy_cache_key is None and p._policy_cache_data is None
+
+    for bad_content in (
+        "{not valid json",
+        "[]",
+        json.dumps({"one": {"allow": ["operations.usage"]}}),
+        json.dumps({"one": {"sha256": GRANT["sha256"]}}),
+    ):
+        alt_policy.write_text(bad_content)
+        bad = client.get("/capabilities")
+        assert bad.status_code == 503
+        assert bad.json() == {"detail": "Policy unavailable"}
+        assert p._policy_cache_key is None and p._policy_cache_data is None
+
+    # Recovery after restoring valid policy
+    alt_policy.write_text(json.dumps({"one": GRANT}))
+    assert client.get("/capabilities").json()["actor"] == "one"
+
+    # 7. Direct identity() caller fallback without request.state.identity
+    direct_req = SimpleNamespace(headers={"authorization": "Bearer " + TOKEN}, state=SimpleNamespace())
+    assert p.identity(direct_req) == ("one", GRANT)
+
 

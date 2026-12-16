@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
 	attachmentHref,
 	buildProvenanceDetails,
+	clip,
 	formatBytes,
 	memoryHref,
 	memoryTitle,
@@ -11,7 +12,8 @@ import {
 	normalizeThread,
 	originalHref,
 	parseThreadOffset,
-	supersessionTarget
+	supersessionTarget,
+	threadSnippet
 } from './memory-reader.ts';
 
 test('builds encoded reader, original and attachment hrefs', () => {
@@ -98,6 +100,7 @@ test('normalizeThread computes pagination and previews', () => {
 					metadata: { subject: 'Re: Hi', sender: 'Bob <bob@example.com>', recorded_at: '2026-12-10T00:00:00Z' }
 				},
 				{ nonsense: true },
+				{ id: '', document: '  \t\n\u00A0\uFEFF  ', metadata: { subject: 'Empty' } },
 				{ id: 'm1', document: 'current body', metadata: {} }
 			]
 		},
@@ -115,9 +118,23 @@ test('normalizeThread computes pagination and previews', () => {
 	assert.equal(page.rangeStart, 11);
 	assert.equal(page.rangeEnd, 12);
 	assert.equal(page.messages[0].subject, 'Re: Hi');
+	assert.equal(page.messages[0].snippet, 'second message body');
 	assert.equal(page.messages[0].href, '/memories/emails/m2');
 	assert.equal(page.messages[1].isCurrent, true);
 	assert.equal(page.messages[1].href, '/memories/emails/m1');
+	for (const message of page.messages) {
+		assert.equal('document' in message, false);
+		assert.equal('metadata' in message, false);
+		assert.deepEqual(Object.keys(message).sort(), [
+			'dateLabel',
+			'href',
+			'id',
+			'isCurrent',
+			'sender',
+			'snippet',
+			'subject'
+		]);
+	}
 
 	const last = normalizeThread({ messages: [], total: 25 }, 20, 10, 'm1');
 	assert.equal(last.hasNext, false);
@@ -133,9 +150,11 @@ test('normalizeAttachments filters junk, dedupes and formats', () => {
 	const attachments = normalizeAttachments(
 		{
 			attachments: [
-				{ index: 1, name: 'report.pdf', size: 2048 },
+				{ index: 1, name: 'report.pdf', size: 2048, size_exact: true },
 				{ index: '0', name: '', size: 'nope' },
 				{ index: 1, name: 'dup.pdf', size: 1 },
+				{ index: 2, name: 'scan.pdf', size: null, size_exact: false, estimated_size: 2048, encoded_size: 2732 },
+				{ index: 3, name: 'mystery.bin', size: null, size_exact: false },
 				{ index: -2, name: 'bad.pdf' },
 				{ name: 'no-index.pdf', size: 10 },
 				'garbage'
@@ -143,12 +162,19 @@ test('normalizeAttachments filters junk, dedupes and formats', () => {
 		},
 		'e/1'
 	);
-	assert.equal(attachments.length, 2);
+	assert.equal(attachments.length, 4);
 	assert.equal(attachments[0].index, 0);
 	assert.equal(attachments[0].name, 'Attachment 1');
 	assert.equal(attachments[0].href, '/memories/emails/e%2F1/attachments/0');
 	assert.equal(attachments[1].name, 'report.pdf');
+	assert.equal(attachments[1].size, 2048);
 	assert.equal(attachments[1].sizeLabel, '2.0 KB');
+	assert.equal(attachments[2].name, 'scan.pdf');
+	assert.equal(attachments[2].size, null);
+	assert.equal(attachments[2].sizeLabel, '~2.0 KB');
+	assert.equal(attachments[3].name, 'mystery.bin');
+	assert.equal(attachments[3].size, null);
+	assert.equal(attachments[3].sizeLabel, null);
 	assert.deepEqual(normalizeAttachments(null, 'e1'), []);
 });
 
@@ -247,4 +273,28 @@ test('invalid metadata cannot produce a supersession link', () => {
 	for (const [category, id] of [['agent', '..'], ['..', 'm1'], ['emails', 'x/y']]) {
 		assert.equal(supersessionTarget({ category, metadata: { supersedes_id: id } }, 'supersedes'), null);
 	}
+});
+
+test('clip and threadSnippet handle exact limits, trailing whitespace, Unicode whitespace, and oversized bodies', () => {
+	assert.equal(clip('', 10), '');
+	assert.equal(clip('   \t\r\n\u00A0\uFEFF  ', 10), '');
+	assert.equal(clip('abcde', 5), 'abcde');
+	assert.equal(clip('abcde   \t\n\u00A0\uFEFF', 5), 'abcde');
+	assert.equal(clip('abcde   f', 5), 'abcd…');
+	assert.equal(clip('ab   cd', 4), 'ab …');
+	assert.equal(clip('ab   cd', 5), 'ab cd');
+	assert.equal(clip('ab   cd   e', 5), 'ab c…');
+	assert.equal(clip('\uFEFFhello\u00A0\u00A0world\t\nagain\u00A0', 20), 'hello world again');
+	assert.equal(clip('a', 1), 'a');
+	assert.equal(clip('ab', 1), '…');
+	assert.equal(clip('abc', 0), '');
+
+	const largeWords = `${'alpha beta gamma '.repeat(4000)}tail`;
+	const snippet = threadSnippet(largeWords);
+	const expected = `${largeWords.replace(/\s+/g, ' ').trim().slice(0, 279)}…`;
+	assert.equal(snippet.length, 280);
+	assert.equal(snippet, expected);
+
+	const largeSingleToken = 'x'.repeat(60_000);
+	assert.equal(threadSnippet(largeSingleToken), `${'x'.repeat(279)}…`);
 });

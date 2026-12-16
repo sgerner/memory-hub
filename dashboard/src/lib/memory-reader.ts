@@ -46,8 +46,6 @@ export type ReaderMemory = {
 
 export type ThreadMessage = {
 	id: string;
-	document: string;
-	metadata: Record<string, unknown>;
 	subject: string | null;
 	sender: string | null;
 	dateLabel: string | null;
@@ -148,9 +146,34 @@ function scalarText(value: unknown): string | null {
 	return null;
 }
 
+const clipRegexCache = new Map<number, RegExp>();
+
+function clipTokenRegex(maxChars: number): RegExp {
+	let re = clipRegexCache.get(maxChars);
+	if (!re) {
+		re = new RegExp(`\\S{1,${maxChars}}`, 'g');
+		if (clipRegexCache.size < 32) {
+			clipRegexCache.set(maxChars, re);
+		}
+	}
+	re.lastIndex = 0;
+	return re;
+}
+
 export function clip(value: string, limit = 240): string {
-	const text = value.replace(/\s+/g, ' ').trim();
-	return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+	if (!(limit > 0) || !value) return '';
+	if (!Number.isFinite(limit)) return value.replace(/\s+/g, ' ').trim();
+	const token = clipTokenRegex(Math.floor(limit) + 1);
+	let out = '';
+	let match: RegExpExecArray | null;
+	while ((match = token.exec(value)) !== null) {
+		const next = out ? `${out} ${match[0]}` : match[0];
+		if (next.length > limit) {
+			return `${next.slice(0, limit - 1)}…`;
+		}
+		out = next;
+	}
+	return out;
 }
 
 function metaText(metadata: Record<string, unknown>, ...keys: string[]): string | null {
@@ -292,18 +315,17 @@ export function normalizeThreadMessage(
 	const record = asRecord(raw);
 	const id = asString(record.id).trim();
 	const document = asString(record.document);
+	const snippet = threadSnippet(document);
+	if (!id && !snippet) return null;
 	const metadata = asRecord(record.metadata);
-	if (!id && !document.trim()) return null;
 	const subject = metaText(metadata, 'subject', 'title');
 	const sender = metaText(metadata, 'sender', 'from');
 	return {
 		id,
-		document,
-		metadata,
 		subject: subject ? clip(subject, 160) : null,
 		sender: sender ? clip(sender, 120) : null,
 		dateLabel: formatMemoryDate({ metadata }),
-		snippet: threadSnippet(document),
+		snippet,
 		isCurrent: Boolean(id) && id === currentId,
 		href: id ? memoryHref('emails', id) : null
 	};
@@ -338,6 +360,12 @@ export function normalizeThread(
 	};
 }
 
+function parseNonNegativeSize(value: unknown): number | null {
+	if (value === null || value === undefined || value === '') return null;
+	const numeric = Number(value);
+	return Number.isFinite(numeric) && numeric >= 0 ? numeric : null;
+}
+
 export function normalizeAttachments(raw: unknown, emailId: string): Attachment[] {
 	const record = asRecord(raw);
 	const list = Array.isArray(record.attachments) ? record.attachments : [];
@@ -350,14 +378,17 @@ export function normalizeAttachments(raw: unknown, emailId: string): Attachment[
 		const index = Math.floor(indexRaw);
 		if (seen.has(index)) continue;
 		seen.add(index);
-		const sizeRaw = Number(entry.size);
-		const size = Number.isFinite(sizeRaw) && sizeRaw >= 0 ? sizeRaw : null;
+		const size = parseNonNegativeSize(entry.size);
+		const estimatedSize = parseNonNegativeSize(entry.estimated_size);
+		const formattedExact = formatBytes(size);
+		const formattedEstimated = formatBytes(estimatedSize);
+		const sizeLabel = formattedExact ?? (formattedEstimated ? `~${formattedEstimated}` : null);
 		const name = asString(entry.name).trim() || `Attachment ${index + 1}`;
 		attachments.push({
 			index,
 			name: clip(name, 160),
 			size,
-			sizeLabel: formatBytes(size),
+			sizeLabel,
 			href: attachmentHref(emailId, index)
 		});
 	}

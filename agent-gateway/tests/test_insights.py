@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from insights import WINDOW_SECONDS, summary
+import focus
 import personal
 
 
@@ -147,4 +148,127 @@ def test_summary_reads_wal_activity_concurrently_with_writes(tmp_path, monkeypat
         assert final["items"][0]["calls"] == 81
     finally:
         personal._close_audit()
+
+
+def test_summary_matches_between_indexed_and_unindexed_focus_databases(tmp_path):
+    now = int(time.time())
+    indexed_dir = tmp_path / "indexed"
+    unindexed_dir = tmp_path / "unindexed"
+    indexed_dir.mkdir()
+    unindexed_dir.mkdir()
+
+    # Create indexed DB via focus.run, then clear the seed row so both DBs hold identical rows.
+    focus.run(
+        indexed_dir / "focus.sqlite",
+        "seed",
+        "context",
+        dict(query="penguin", results=[{"summary": "penguin migration", "id": 0}], ms=5),
+    )
+    with sqlite3.connect(indexed_dir / "focus.sqlite") as db:
+        db.execute("DELETE FROM impressions")
+
+    # Create legacy unindexed DB with no secondary indexes.
+    with sqlite3.connect(unindexed_dir / "focus.sqlite") as db:
+        db.execute(
+            """CREATE TABLE impressions(
+                id TEXT PRIMARY KEY, actor TEXT, ts INTEGER, count INTEGER, bytes INTEGER,
+                ms INTEGER, rating TEXT, query_hash TEXT)"""
+        )
+
+    rows = [
+        ("1", "alpha", now, 2, 300, 50, "helpful", "q1"),
+        ("2", "alpha", now - 10, 0, 0, 75, "missed", "q2"),
+        ("3", "alpha", now - 20, -3, -10, 20, "unknown-rating", "q3"),
+        ("4", "alpha", now - 30, None, None, 30, None, "q4"),
+        ("5", "beta", now - 40, 1, 120, 40, "irrelevant", "q5"),
+        ("6", "beta", now - 50, 3, 240, 60, "stale", "q6"),
+        ("7", "", now, 1, 50, 10, "helpful", "q7"),
+        ("8", None, now, 1, 50, 10, "helpful", "q8"),
+        ("9", b"raw-bytes", now, 1, 50, 10, "helpful", "q9"),
+        ("10", "alpha", now - WINDOW_SECONDS - 5, 4, 400, 90, "helpful", "q10"),
+    ]
+    for directory in (indexed_dir, unindexed_dir):
+        with sqlite3.connect(directory / "focus.sqlite") as db:
+            db.executemany("INSERT INTO impressions VALUES(?,?,?,?,?,?,?,?)", rows)
+
+    indexed_result = summary(indexed_dir)
+    unindexed_result = summary(unindexed_dir)
+    assert indexed_result == unindexed_result
+    assert [item["name"] for item in indexed_result["items"]] == ["alpha", "beta"]
+    alpha, beta = indexed_result["items"]
+    assert alpha["context_calls"] == 4
+    assert alpha["context_results"] == 2
+    assert alpha["context_bytes"] == 300
+    assert alpha["abstained"] == 1
+    assert alpha["ratings"] == {"helpful": 1, "missed": 1, "irrelevant": 0, "stale": 0}
+    assert beta["context_calls"] == 2
+    assert beta["context_results"] == 4
+    assert beta["context_bytes"] == 360
+    assert beta["ratings"] == {"helpful": 0, "missed": 0, "irrelevant": 1, "stale": 1}
+
+    with sqlite3.connect(indexed_dir / "focus.sqlite") as db:
+        plan = [
+            row[3]
+            for row in db.execute(
+                """EXPLAIN QUERY PLAN
+                   SELECT actor,
+                          COUNT(*),
+                          COALESCE(SUM(CASE WHEN CAST(count AS INTEGER) > 0 THEN CAST(count AS INTEGER) ELSE 0 END), 0),
+                          COALESCE(SUM(CASE WHEN CAST(bytes AS INTEGER) > 0 THEN CAST(bytes AS INTEGER) ELSE 0 END), 0),
+                          COALESCE(SUM(CASE WHEN count = 0 THEN 1 ELSE 0 END), 0),
+                          COALESCE(SUM(CASE WHEN rating = 'helpful' THEN 1 ELSE 0 END), 0),
+                          COALESCE(SUM(CASE WHEN rating = 'missed' THEN 1 ELSE 0 END), 0),
+                          COALESCE(SUM(CASE WHEN rating = 'irrelevant' THEN 1 ELSE 0 END), 0),
+                          COALESCE(SUM(CASE WHEN rating = 'stale' THEN 1 ELSE 0 END), 0)
+                   FROM impressions
+                   WHERE ts >= ? AND typeof(actor) = 'text' AND actor != ''
+                   GROUP BY actor""",
+                (now - WINDOW_SECONDS,),
+            ).fetchall()
+        ]
+        assert any("COVERING INDEX" in step for step in plan)
+        assert not any(step == "SCAN impressions" for step in plan)
+        assert not any("TEMP B-TREE" in step for step in plan)
+
+
+def test_summary_reads_wal_focus_concurrently_with_writes(tmp_path):
+    focus_path = tmp_path / "focus.sqlite"
+    hits = [{"summary": "penguin migration", "id": 1}]
+    focus.run(focus_path, "alpha", "context", dict(query="penguin", results=hits, ms=12, session="seed"))
+    with sqlite3.connect(focus_path) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+
+    def writer(worker_id):
+        for i in range(25):
+            res = focus.run(
+                focus_path,
+                "alpha",
+                "context",
+                dict(query="penguin", results=hits, ms=10 + (i % 5), session=f"w{worker_id}-{i}"),
+            )
+            if i % 5 == 0:
+                focus.run(focus_path, "alpha", "rate", dict(id=res["id"], rating="helpful"))
+
+    def reader():
+        for _ in range(20):
+            res = summary(tmp_path)
+            assert res["items"]
+            assert res["items"][0]["name"] == "alpha"
+            assert res["items"][0]["context_calls"] >= 1
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [
+            executor.submit(writer, 1),
+            executor.submit(writer, 2),
+            executor.submit(reader),
+            executor.submit(reader),
+        ]
+        for fut in futures:
+            fut.result()
+
+    final = summary(tmp_path)
+    assert len(final["items"]) == 1
+    assert final["items"][0]["name"] == "alpha"
+    assert final["items"][0]["context_calls"] == 51
+    assert final["items"][0]["ratings"]["helpful"] == 10
 

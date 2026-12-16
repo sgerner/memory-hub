@@ -3,6 +3,7 @@
 
 import argparse
 import fcntl
+import importlib.util
 import json
 from functools import cache
 import os
@@ -38,18 +39,27 @@ def sql(statement):
     return output.rstrip("\n").split("\n") if output else []
 
 
+def _load_agent_module():
+    spec = importlib.util.spec_from_file_location("hub_agent", ROOT / "hub-agent.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_AGENT = _load_agent_module()
+HubError = _AGENT.HubError
+_UNSET = object()
+
+
+@cache
+def _get_client(url, token):
+    return _AGENT.HubClient(url, token)
+
+
 def call(tool, action, **args):
-    command = [sys.executable, str(ROOT / "hub-agent.py"), tool, action]
-    return json.loads(
-        subprocess.run(
-            command,
-            input=json.dumps(args),
-            text=True,
-            capture_output=True,
-            check=True,
-            timeout=90,
-        ).stdout
-    )
+    url = os.environ.get("HUB_AGENT_URL") or _AGENT.DEFAULT_URL
+    token = _AGENT.get_token(os.environ)
+    return _get_client(url, token).call_tool(tool, action, args)
 
 
 def names(value):
@@ -93,16 +103,17 @@ def columns(cat):
     )
 
 
-def deliver(event):
+def deliver(event, row=_UNSET):
     cat, mid = event["category"], int(event["source_id"])
     if cat not in CATEGORIES:
         raise ValueError
     ref = dict(category=cat, id=str(mid))
-    # Select only small metadata fields. Never serialize the vector column.
-    rows = sql(f"""SELECT json_build_object('body',left(document,6000),'meta',
-        (SELECT row_to_json(m) FROM (SELECT {columns(cat)}) m))
-        FROM memory_{cat} t WHERE id={mid};""")
-    row = json.loads(rows[0]) if rows else None
+    if row is _UNSET:
+        # Select only small metadata fields. Never serialize the vector column.
+        rows = sql(f"""SELECT json_build_object('body',left(document,6000),'meta',
+            (SELECT row_to_json(m) FROM (SELECT {columns(cat)}) m))
+            FROM memory_{cat} t WHERE id={mid};""")
+        row = json.loads(rows[0]) if rows else None
     if not row or row["meta"]["lifecycle_status"] not in (None, "active"):
         for tool in ("radar", "atlas"):
             call(tool, "forget", **ref)
@@ -213,20 +224,24 @@ def history(home, size):
             FROM hub_pending p LEFT JOIN memory_{cat} t ON t.id=p.source_id
             WHERE p.category='{cat}' AND p.historical AND p.due<=now()
             ORDER BY p.revision LIMIT {size}""")
-        items, revisions = [], []
+        items, revisions, inactive = [], [], []
         for line in rows:
             row = json.loads(line)
             if row["id"] is None or row["meta"]["lifecycle_status"] not in (
                 None,
                 "active",
             ):
-                sql(
-                    f"UPDATE hub_pending SET historical=false WHERE revision={int(row['revision'])}"
-                )
+                inactive.append(str(int(row["revision"])))
                 continue
             ref = dict(category=cat, id=str(row["id"]))
             items.append(normalize(row, ref)[0])
             revisions.append(str(int(row["revision"])))
+        if inactive:
+            sql(
+                "UPDATE hub_pending SET historical=false WHERE revision IN ("
+                + ",".join(inactive)
+                + ")"
+            )
         if items:
             try:
                 atlas.ingest_batch(home / "state/atlas.sqlite", "operator", items)
@@ -244,22 +259,76 @@ def history(home, size):
 
 
 def process(limit):
-    failed = 0
     rows = sql(f"""SELECT row_to_json(p) FROM hub_pending p
         WHERE due<=now() ORDER BY due,revision LIMIT {limit}""")
-    for line in rows:
-        event = json.loads(line)
-        revision = int(event["revision"])
+    events = [json.loads(line) for line in rows]
+    ids_by_cat = {}
+    for event in events:
+        cat = event.get("category")
+        if cat not in CATEGORIES:
+            continue
         try:
-            deliver(event)
-        except (ValueError, KeyError, subprocess.SubprocessError, OSError):
-            failed += 1
-            sql(f"""UPDATE hub_pending SET attempts=attempts+1,
-                due=now()+interval '1 minute' * (1 << least(attempts,10))
-                WHERE revision={revision}""")
+            mid = int(event["source_id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        ids_by_cat.setdefault(cat, set()).add(mid)
+
+    prefetched = {}
+    for cat, mids in ids_by_cat.items():
+        id_list = ",".join(str(mid) for mid in sorted(mids))
+        try:
+            fetched = sql(f"""SELECT json_build_object('id',t.id,'body',left(document,6000),'meta',
+                (SELECT row_to_json(m) FROM (SELECT {columns(cat)}) m))
+                FROM memory_{cat} t WHERE id IN ({id_list});""")
+            cat_rows = {}
+            for line in fetched:
+                data = json.loads(line)
+                cat_rows[int(data["id"])] = data
+            prefetched[cat] = cat_rows
+        except (ValueError, KeyError, TypeError, subprocess.SubprocessError, OSError):
+            pass
+
+    succeeded, failed_revs = [], []
+    for event in events:
+        revision = int(event["revision"])
+        cat = event.get("category")
+        prefetched_row = _UNSET
+        if cat in prefetched:
+            try:
+                mid = int(event["source_id"])
+            except (KeyError, TypeError, ValueError):
+                pass
+            else:
+                prefetched_row = prefetched[cat].get(mid)
+        try:
+            deliver(event, row=prefetched_row)
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+            HubError,
+            subprocess.SubprocessError,
+            OSError,
+        ):
+            failed_revs.append(str(revision))
         else:
-            sql(f"DELETE FROM hub_pending WHERE revision={revision}")
-    return {"processed": len(rows), "failed": failed}
+            succeeded.append(str(revision))
+
+    if succeeded:
+        sql(
+            "DELETE FROM hub_pending WHERE revision IN ("
+            + ",".join(succeeded)
+            + ")"
+        )
+    if failed_revs:
+        sql(
+            "UPDATE hub_pending SET attempts=attempts+1, "
+            "due=now()+interval '1 minute' * (1 << least(attempts,10)) "
+            "WHERE revision IN ("
+            + ",".join(failed_revs)
+            + ")"
+        )
+    return {"processed": len(events), "failed": len(failed_revs)}
 
 
 def research():
@@ -281,7 +350,7 @@ def research():
             ]
             call("radar", "scan", items=items, subscription_id=monitor["id"])
             count += 1
-        except (ValueError, KeyError, subprocess.SubprocessError, OSError):
+        except (ValueError, KeyError, HubError, subprocess.SubprocessError, OSError):
             print("Research monitor deferred", file=sys.stderr)
     return count
 
@@ -326,10 +395,23 @@ def main():
             if not count:
                 break
         if args.limit:
-            os.environ["HUB_AGENT_TOKEN"] = (
-                (home / "clients/operator").read_text().strip()
+            token = os.environ.get("HUB_AGENT_TOKEN", "").strip()
+            if not token:
+                operator_client = home / "clients/operator"
+                try:
+                    token = operator_client.read_text().strip()
+                except OSError:
+                    token = ""
+            if not token:
+                print(
+                    f"Missing HUB_AGENT_TOKEN and {home / 'clients/operator'}",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            os.environ["HUB_AGENT_TOKEN"] = token
+            os.environ["HUB_AGENT_URL"] = (
+                os.environ.get("HUB_AGENT_URL", "").strip() or _AGENT.DEFAULT_URL
             )
-            os.environ["HUB_AGENT_URL"] = "http://127.0.0.1:3122"
             result = process(args.limit)
             result["monitors"] = research()
             print(json.dumps(result))

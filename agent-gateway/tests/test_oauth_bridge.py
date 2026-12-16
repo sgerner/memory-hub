@@ -1,8 +1,13 @@
 import base64
 import io
 import json
+import os
+import re
+import shutil
+import subprocess
 import time
 import urllib.error
+from pathlib import Path
 
 import jwt
 import pytest
@@ -446,3 +451,155 @@ def test_default_jwks_url_derived_from_issuer(
     # The derived URL is internal; metadata omits jwks_uri unless
     # HUB_OAUTH_JWKS_URL is set explicitly.
     assert "jwks_uri" not in oauth_bridge.metadata()
+
+
+OPTIONAL_OAUTH_VARS = [
+    "HUB_OAUTH_JWKS_URL",
+    "HUB_OAUTH_JWKS_JSON",
+    "HUB_OAUTH_RESOURCE",
+    "HUB_OAUTH_SCOPES",
+    "HUB_OAUTH_JWKS_TTL_SECONDS",
+    "HUB_OAUTH_LEEWAY_SECONDS",
+]
+
+REQUIRED_OAUTH_VARS = [
+    "HUB_OAUTH_ISSUER",
+    "HUB_OAUTH_AUDIENCE",
+    "HUB_OAUTH_SUBJECT_MAP",
+]
+
+
+def test_empty_optional_env_vars_match_unset_defaults(
+    monkeypatch, jwks_document, private_pem
+):
+    monkeypatch.setenv("HUB_OAUTH_ENABLED", "true")
+    monkeypatch.setenv("HUB_OAUTH_ISSUER", ISSUER)
+    monkeypatch.setenv("HUB_OAUTH_AUDIENCE", AUDIENCE)
+    monkeypatch.setenv("HUB_OAUTH_SUBJECT_MAP", json.dumps({SUBJECT: "one"}))
+
+    unset_metadata = oauth_bridge.metadata()
+    assert unset_metadata == {
+        "resource": AUDIENCE,
+        "authorization_servers": [ISSUER],
+        "bearer_methods_supported": ["header"],
+        "resource_signing_alg_values_supported": ["RS256"],
+    }
+
+    for name in OPTIONAL_OAUTH_VARS:
+        monkeypatch.setenv(name, "")
+
+    empty_metadata = oauth_bridge.metadata()
+    assert empty_metadata == unset_metadata
+    assert "jwks_uri" not in empty_metadata
+    assert "scopes_supported" not in empty_metadata
+
+    seen = []
+
+    def fake_urlopen(request, timeout=None):
+        seen.append(request.full_url)
+        return _FakeResponse(json.dumps(jwks_document).encode("utf-8"))
+
+    monkeypatch.setattr(oauth_bridge.urllib.request, "urlopen", fake_urlopen)
+    token = _token(private_pem)
+    assert oauth_bridge.actor(token) == "one"
+    assert oauth_bridge.actor(token) == "one"
+    assert seen == [ISSUER.rstrip("/") + "/.well-known/jwks.json"]
+
+    now = int(time.time())
+    expired = _token(private_pem, exp=now - 10, iat=now - 100, nbf=now - 100)
+    assert oauth_bridge.actor(expired) is None
+
+
+def _parse_compose_oauth_env(compose_path: Path) -> dict[str, str]:
+    env_vars: dict[str, str] = {}
+    in_environment = False
+    for raw_line in compose_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped == "environment:":
+            in_environment = True
+            continue
+        if in_environment:
+            if not raw_line.startswith("      "):
+                in_environment = False
+                continue
+            key, _, value = stripped.partition(":")
+            env_vars[key.strip()] = value.strip()
+    return env_vars
+
+
+def test_compose_oauth_overlay_contract():
+    repo_root = Path(__file__).resolve().parents[2]
+    compose_oauth = repo_root / "compose.oauth.yml"
+    compose_personal = repo_root / "compose.personal.yml"
+    assert compose_oauth.is_file()
+
+    env_vars = _parse_compose_oauth_env(compose_oauth)
+    assert set(env_vars) == set(OAUTH_VARS)
+    assert env_vars["HUB_OAUTH_ENABLED"] == '"true"'
+
+    required_in_compose = {
+        key
+        for key, value in env_vars.items()
+        if re.fullmatch(rf"\$\{{{re.escape(key)}:\?[^}}]+\}}", value)
+    }
+    assert required_in_compose == set(REQUIRED_OAUTH_VARS)
+
+    for key in OPTIONAL_OAUTH_VARS:
+        assert env_vars[key] == f"${{{key}:-}}"
+
+    docker = shutil.which("docker")
+    if docker is None:
+        return
+    version_check = subprocess.run(
+        [docker, "compose", "version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if version_check.returncode != 0:
+        return
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("HUB_OAUTH_")
+    }
+    base_env.update(
+        {
+            "MEMORY_GATEWAY_TOKEN": "test-gateway-token",
+            "HUB_HOME": "/tmp/test-hub-home",
+            "HUB_OAUTH_ISSUER": ISSUER,
+            "HUB_OAUTH_AUDIENCE": AUDIENCE,
+            "HUB_OAUTH_SUBJECT_MAP": json.dumps({SUBJECT: "one"}),
+        }
+    )
+    rendered = subprocess.run(
+        [
+            docker,
+            "compose",
+            "--env-file",
+            os.devnull,
+            "-f",
+            str(compose_personal),
+            "-f",
+            str(compose_oauth),
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=repo_root,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    config = json.loads(rendered.stdout)
+    service_env = config["services"]["personal-hub"]["environment"]
+    for key in OAUTH_VARS:
+        assert key in service_env
+    assert service_env["HUB_OAUTH_ENABLED"] == "true"
+    for key in OPTIONAL_OAUTH_VARS:
+        assert service_env[key] == ""
