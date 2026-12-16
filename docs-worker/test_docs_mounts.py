@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import json
 import os
@@ -349,6 +350,108 @@ class WatchDocsTests(unittest.TestCase):
                 status["details"]["skipped_roots"],
                 [{"path": str(unavailable_dir), "reason": "walk_error"}],
             )
+
+    def test_file_lstat_transient_oserror_protects_tracked_file(self):
+        for err_no, err_msg in ((errno.EIO, "Input/output error"), (errno.ESTALE, "Stale file handle")):
+            with self.subTest(errno=err_no):
+                with tempfile.TemporaryDirectory() as tmp:
+                    ingest_dir = Path(tmp) / "ingest"
+                    docs_dir = ingest_dir / "docs"
+                    docs_dir.mkdir(parents=True)
+
+                    kept_file = docs_dir / "kept.txt"
+                    kept_file.write_text("still here", encoding="utf-8")
+                    flaky_file = docs_dir / "flaky.txt"
+                    flaky_file.write_text("transient error", encoding="utf-8")
+
+                    state_path = Path(tmp) / "state.json"
+                    status_path = Path(tmp) / "status" / "docs-worker.json"
+                    state_path.write_text(
+                        json.dumps(
+                            {
+                                str(kept_file): {"mtime": os.lstat(kept_file).st_mtime, "id": "mem-kept"},
+                                str(flaky_file): {"mtime": os.lstat(flaky_file).st_mtime, "id": "mem-flaky"},
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+
+                    orig_lstat = os.lstat
+
+                    def lstat_with_file_error(path, *args, **kwargs):
+                        if os.path.normpath(str(path)) == os.path.normpath(str(flaky_file)):
+                            raise OSError(err_no, err_msg, str(flaky_file))
+                        return orig_lstat(path, *args, **kwargs)
+
+                    mock_post = MagicMock(return_value=_FakeResponse())
+                    with patch.object(worker, "DOCS_DIR", str(ingest_dir)), \
+                         patch.object(worker, "STATE_PATH", str(state_path)), \
+                         patch.object(worker, "STATUS_PATH", str(status_path)), \
+                         patch.object(worker.os, "lstat", side_effect=lstat_with_file_error), \
+                         patch.object(worker.session, "post", mock_post):
+                        worker.scan_directory(self._make_settings(["docs"]))
+
+                    saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+                    self.assertIn(str(kept_file), saved_state)
+                    self.assertIn(str(flaky_file), saved_state)
+                    self.assertEqual(saved_state[str(flaky_file)]["id"], "mem-flaky")
+                    mock_post.assert_not_called()
+
+                    status = json.loads(status_path.read_text(encoding="utf-8"))
+                    self.assertEqual(status["items_deleted"], 0)
+                    self.assertEqual(status["details"]["protected_files"], 1)
+                    self.assertEqual(status["details"]["skipped_roots"], [])
+
+    def test_file_lstat_enoent_deletes_tracked_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ingest_dir = Path(tmp) / "ingest"
+            docs_dir = ingest_dir / "docs"
+            docs_dir.mkdir(parents=True)
+
+            kept_file = docs_dir / "kept.txt"
+            kept_file.write_text("still here", encoding="utf-8")
+            vanished_file = docs_dir / "vanished.txt"
+            vanished_file.write_text("gone mid-scan", encoding="utf-8")
+
+            state_path = Path(tmp) / "state.json"
+            status_path = Path(tmp) / "status" / "docs-worker.json"
+            state_path.write_text(
+                json.dumps(
+                    {
+                        str(kept_file): {"mtime": os.lstat(kept_file).st_mtime, "id": "mem-kept"},
+                        str(vanished_file): {"mtime": os.lstat(vanished_file).st_mtime, "id": "mem-vanished"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            orig_lstat = os.lstat
+
+            def lstat_with_enoent(path, *args, **kwargs):
+                if os.path.normpath(str(path)) == os.path.normpath(str(vanished_file)):
+                    raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(vanished_file))
+                return orig_lstat(path, *args, **kwargs)
+
+            mock_post = MagicMock(return_value=_FakeResponse())
+            with patch.object(worker, "DOCS_DIR", str(ingest_dir)), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "STATUS_PATH", str(status_path)), \
+                 patch.object(worker.os, "lstat", side_effect=lstat_with_enoent), \
+                 patch.object(worker.session, "post", mock_post):
+                worker.scan_directory(self._make_settings(["docs"]))
+
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIn(str(kept_file), saved_state)
+            self.assertNotIn(str(vanished_file), saved_state)
+
+            self.assertEqual(mock_post.call_count, 1)
+            self.assertTrue(mock_post.call_args.args[0].endswith("/delete"))
+            self.assertEqual(mock_post.call_args.kwargs["json"]["id"], "mem-vanished")
+
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["items_deleted"], 1)
+            self.assertEqual(status["details"]["protected_files"], 0)
+            self.assertEqual(status["details"]["skipped_roots"], [])
 
     def test_healthy_single_file_deletion_removes_memory_and_state(self):
         with tempfile.TemporaryDirectory() as tmp:
