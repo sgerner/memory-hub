@@ -76,6 +76,10 @@ class FakeIMAPClient:
 
 
 class EmailWorkerTests(unittest.TestCase):
+    def setUp(self):
+        temp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(worker, "DEAD_LETTER_PATH", str(Path(temp_dir) / "dead-letter.json")))
+
     def test_uid_search_drops_wildcard_fallback_at_mailbox_end(self):
         self.assertEqual(worker.new_uids_after(100, [100]), [])
         self.assertEqual(worker.new_uids_after(100, [102, 101, 100]), [101, 102])
@@ -256,6 +260,132 @@ class EmailWorkerTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(statuses[-1]["last_error"], "Invalid password for account: work")
         self.assertNotIn("secret-detail", statuses[-1]["last_error"])
+
+    def _build_pdf_attachment_msg_data(self, body_text="See attached.", filename="report.pdf", pdf_bytes=b"%PDF-1.4 fake"):
+        from email.mime.application import MIMEApplication
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+
+        msg = MIMEMultipart()
+        msg["Message-ID"] = "<pdf-test@example.test>"
+        msg["Subject"] = "PDF Report"
+        msg["From"] = "sender@example.test"
+        msg["To"] = "recipient@example.test"
+        msg.attach(MIMEText(body_text, "plain"))
+        attachment = MIMEApplication(pdf_bytes, _subtype="pdf")
+        attachment.add_header("Content-Disposition", "attachment", filename=filename)
+        msg.attach(attachment)
+        return {
+            b"RFC822": msg.as_bytes(),
+            b"INTERNALDATE": "2026-01-01 00:00:00+00:00",
+        }
+
+    def test_parse_rfc822_email_pdf_stops_at_attachment_limit_and_matches_full_slice(self):
+        class _CountingPage:
+            def __init__(self, text, counter):
+                self._text = text
+                self._counter = counter
+
+            def extract_text(self):
+                self._counter["calls"] += 1
+                return self._text
+
+        class _FakePdfReader:
+            def __init__(self, pages, counter):
+                self.pages = [_CountingPage(text, counter) for text in pages]
+
+        pages = ["alpha", "bravo", "charlie", "delta", "echo"]
+        full_text = "\n".join(pages)
+        msg_data = self._build_pdf_attachment_msg_data()
+
+        for limit, expected_calls in [(5, 1), (6, 2), (11, 2), (12, 3), (100, 5)]:
+            with self.subTest(limit=limit):
+                counter = {"calls": 0}
+                with patch.object(worker, "PdfReader", return_value=_FakePdfReader(pages, counter)):
+                    parsed = worker._parse_rfc822_email(msg_data, limit)
+                expected_block = (
+                    f"See attached.\n\n--- Attachment Content: report.pdf ---\n"
+                    f"{full_text[:limit]}\n--- End Attachment ---\n\nAttachments: report.pdf"
+                )
+                self.assertEqual(parsed["body"], expected_block)
+                self.assertEqual(counter["calls"], expected_calls)
+
+    def test_extract_pdf_text_empty_pages_and_non_positive_limits(self):
+        class _CountingPage:
+            def __init__(self, text, counter):
+                self._text = text
+                self._counter = counter
+
+            def extract_text(self):
+                self._counter["calls"] += 1
+                return self._text
+
+        class _FakePdfReader:
+            def __init__(self, pages, counter):
+                self.pages = [_CountingPage(text, counter) for text in pages]
+
+        pages = [None, "", "abcd", None, "", "efgh"]
+        full_text = "\n".join(p or "" for p in pages)
+        msg_data = self._build_pdf_attachment_msg_data()
+
+        for limit in (1, 2, 5, 6, 7, 8, 20):
+            with self.subTest(limit=limit):
+                counter = {"calls": 0}
+                with patch.object(worker, "PdfReader", return_value=_FakePdfReader(pages, counter)):
+                    extracted = worker._extract_pdf_text(b"fake", limit)
+                self.assertEqual(extracted, full_text[:limit])
+
+        for non_positive_limit in (0, -1, -50):
+            with self.subTest(non_positive_limit=non_positive_limit):
+                with patch.object(worker, "PdfReader") as mock_reader:
+                    parsed = worker._parse_rfc822_email(msg_data, non_positive_limit)
+                mock_reader.assert_not_called()
+                self.assertEqual(parsed["body"], "See attached.\n\nAttachments: report.pdf")
+
+    def test_parse_rfc822_email_pdf_mid_read_exception_handling(self):
+        class _Page:
+            def __init__(self, text=None, exc=None, counter=None):
+                self._text = text
+                self._exc = exc
+                self._counter = counter
+
+            def extract_text(self):
+                if self._counter is not None:
+                    self._counter["calls"] += 1
+                if self._exc is not None:
+                    raise self._exc
+                return self._text
+
+        class _FakePdfReader:
+            def __init__(self, pages):
+                self.pages = pages
+
+        msg_data = self._build_pdf_attachment_msg_data()
+
+        # Exception before reaching limit leaves extracted_text empty (no attachment section added).
+        before_limit_pages = [
+            _Page("page one"),
+            _Page(exc=RuntimeError("corrupt page")),
+            _Page("page three"),
+        ]
+        with patch.object(worker, "PdfReader", return_value=_FakePdfReader(before_limit_pages)):
+            parsed = worker._parse_rfc822_email(msg_data, 50)
+        self.assertEqual(parsed["body"], "See attached.\n\nAttachments: report.pdf")
+
+        # Exception after reaching limit is never triggered.
+        counter = {"calls": 0}
+        after_limit_pages = [
+            _Page("1234567890", counter=counter),
+            _Page("abcdefghij", counter=counter),
+            _Page(exc=RuntimeError("corrupt trailing page"), counter=counter),
+        ]
+        with patch.object(worker, "PdfReader", return_value=_FakePdfReader(after_limit_pages)):
+            parsed = worker._parse_rfc822_email(msg_data, 15)
+        self.assertEqual(counter["calls"], 2)
+        self.assertEqual(
+            parsed["body"],
+            "See attached.\n\n--- Attachment Content: report.pdf ---\n1234567890\nabcd\n--- End Attachment ---\n\nAttachments: report.pdf",
+        )
 
 
 if __name__ == "__main__":

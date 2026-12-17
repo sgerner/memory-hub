@@ -1343,6 +1343,254 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
             uid1_entry = persisted["accounts"]["acct"]["INBOX"]["55"]["1"]
             self.assertEqual(uid1_entry["last_replayed_at"], "2026-01-01T00:02:00+00:00")
 
+    def test_decode_header_value_handles_unknown_and_invalid_charsets(self):
+        self.assertEqual(worker.decode_header_value("=?unknown-8bit?Q?test?="), "test")
+        self.assertEqual(worker.decode_header_value("=?x-nonexistent-charset?B?SGVsbG8=?="), "Hello")
+
+        raw_email = (
+            b"Message-ID: <charset-test@example.test>\r\n"
+            b"Subject: =?unknown-8bit?Q?Subject_Test?=\r\n"
+            b"From: sender@example.test\r\n"
+            b"To: recipient@example.test\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="b1"\r\n\r\n'
+            b"--b1\r\n"
+            b"Content-Type: text/plain\r\n\r\n"
+            b"Hello body\r\n"
+            b"--b1\r\n"
+            b"Content-Type: text/plain\r\n"
+            b'Content-Disposition: attachment; filename="=?unknown-8bit?Q?report.txt?="\r\n\r\n'
+            b"Attachment text\r\n"
+            b"--b1--\r\n"
+        )
+        summary = worker.parse_message_headers(
+            1,
+            {b"RFC822.HEADER": raw_email.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n", b"INTERNALDATE": "2026-01-01"},
+        )
+        self.assertEqual(summary["subject"], "Subject Test")
+
+        parsed = worker._parse_rfc822_email(
+            {b"RFC822": raw_email, b"INTERNALDATE": "2026-01-01"},
+            attachment_text_limit=1000,
+        )
+        self.assertEqual(parsed["subject"], "Subject Test")
+        self.assertIn("report.txt", parsed["body"])
+
+    def test_fetch_message_headers_with_errors_isolates_per_uid_parse_failures(self):
+        fake_client = MultiFolderFakeIMAPClient(
+            [("INBOX", [b"\\Inbox"])],
+            {"INBOX": {1: make_email_bytes(1), 2: make_email_bytes(2), 3: make_email_bytes(3)}},
+        )
+        fake_client.select_folder("INBOX", readonly=True)
+
+        real_parse = worker.parse_message_headers
+
+        def flaky_parse(uid, msg_data):
+            if uid == 2:
+                raise ValueError("synthetic header parse error")
+            return real_parse(uid, msg_data)
+
+        with patch.object(worker, "parse_message_headers", side_effect=flaky_parse):
+            headers, parse_errors = worker.fetch_message_headers_with_errors(fake_client, [1, 2, 3])
+
+        self.assertEqual(sorted(headers.keys()), [1, 3])
+        self.assertEqual(sorted(parse_errors.keys()), [2])
+        self.assertIsInstance(parse_errors[2], ValueError)
+
+        class BrokenTransportClient:
+            def fetch(self, uids, items):
+                raise RuntimeError("IMAP transport down")
+
+        with self.assertRaises(RuntimeError):
+            worker.fetch_message_headers_with_errors(BrokenTransportClient(), [1, 2])
+
+    def test_header_parse_error_on_uid2_dead_letters_in_order_and_ingests_uid1_and_uid3(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            events = []
+            body_fetched_uids = []
+            statuses = []
+
+            class TrackingIMAPClient(MultiFolderFakeIMAPClient):
+                def fetch(self, uids, items):
+                    if items == worker.BODY_FETCH_ITEMS:
+                        body_fetched_uids.extend(uids)
+                    return super().fetch(uids, items)
+
+            fake_client = TrackingIMAPClient(
+                [("INBOX", [b"\\Inbox"])],
+                {
+                    "INBOX": {
+                        1: make_email_bytes(1),
+                        2: make_email_bytes(2),
+                        3: make_email_bytes(3),
+                    }
+                },
+                {"INBOX": 55},
+            )
+
+            real_parse = worker.parse_message_headers
+            real_save_dl = worker.save_dead_letters
+
+            def flaky_parse(uid, msg_data):
+                if uid == 2:
+                    raise ValueError("malformed header on uid 2")
+                return real_parse(uid, msg_data)
+
+            def spy_save_dl(ledger, path=None):
+                events.append(("dead_letter", sorted(ledger["accounts"]["acct"]["INBOX"]["55"].keys())))
+                return real_save_dl(ledger, path)
+
+            class FakeSession:
+                def post(self, url, json=None, timeout=None, headers=None):
+                    uid = int(json["metadata"]["uid"])
+                    events.append(("ingest", uid))
+                    return FakeResponse(200, {"memory": {"id": uid}})
+
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "parse_message_headers", side_effect=flaky_parse), \
+                 patch.object(worker, "save_dead_letters", side_effect=spy_save_dl), \
+                 patch.object(worker, "session", FakeSession()), \
+                 patch.object(worker, "save_status", side_effect=statuses.append):
+                self.assertTrue(worker.process_account(
+                    {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+                ))
+
+            self.assertEqual(events, [("ingest", 1), ("dead_letter", ["2"]), ("ingest", 3)])
+            self.assertEqual(body_fetched_uids, [1, 3])
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_state["acct"]["INBOX"], {"uid": 3, "uidvalidity": "55"})
+
+            ledger = json.loads(dl_path.read_text(encoding="utf-8"))
+            self.assertEqual(ledger["version"], 1)
+            entry = ledger["accounts"]["acct"]["INBOX"]["55"]["2"]
+            self.assertEqual(entry["uid"], 2)
+            self.assertEqual(entry["operation"], "ingest")
+            self.assertIn("Header parse error (ValueError)", entry["error"])
+
+            self.assertEqual(statuses[-1]["status"], "idle")
+            self.assertIn("last_success_at", statuses[-1])
+            self.assertEqual(statuses[-1]["details"]["dead_letter_count"], 1)
+            self.assertEqual(len(statuses[-1]["details"]["failed_messages"]), 1)
+            self.assertEqual(statuses[-1]["details"]["failed_messages"][0]["uid"], 2)
+
+    def test_quarantine_header_parse_error_dead_letters_with_delete_operation(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            deleted_uids = []
+            statuses = []
+
+            fake_client = MultiFolderFakeIMAPClient(
+                [("Spam", [b"\\Junk"])],
+                {
+                    "Spam": {
+                        1: make_email_bytes(1),
+                        2: make_email_bytes(2),
+                        3: make_email_bytes(3),
+                    }
+                },
+                {"Spam": 88},
+            )
+
+            real_parse = worker.parse_message_headers
+
+            def flaky_parse(uid, msg_data):
+                if uid == 2:
+                    raise RuntimeError("corrupt spam header")
+                return real_parse(uid, msg_data)
+
+            class FakeSession:
+                def post(self, url, json=None, timeout=None, headers=None):
+                    if not url.endswith("/delete-email"):
+                        raise AssertionError(f"Unexpected URL: {url}")
+                    deleted_uids.append(int(json["uid"]))
+                    return FakeResponse(200, {"deleted": 1})
+
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "parse_message_headers", side_effect=flaky_parse), \
+                 patch.object(worker, "session", FakeSession()), \
+                 patch.object(worker, "save_status", side_effect=statuses.append):
+                self.assertTrue(worker.process_account(
+                    {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+                ))
+
+            self.assertEqual(deleted_uids, [1, 3])
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_state["acct"]["Spam"], {"uid": 3, "uidvalidity": "88"})
+
+            ledger = json.loads(dl_path.read_text(encoding="utf-8"))
+            entry = ledger["accounts"]["acct"]["Spam"]["88"]["2"]
+            self.assertEqual(entry["operation"], "delete")
+            self.assertIn("Header parse error (RuntimeError)", entry["error"])
+            self.assertEqual(statuses[-1]["status"], "idle")
+
+    def test_missing_rfc822_key_on_uid2_dead_letters_and_ingests_uid1_and_uid3(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            ingested_uids = []
+            statuses = []
+
+            class MissingRFC822IMAPClient(MultiFolderFakeIMAPClient):
+                def fetch(self, uids, items):
+                    result = super().fetch(uids, items)
+                    if items == worker.BODY_FETCH_ITEMS and 2 in result:
+                        result[2] = {b"INTERNALDATE": "2026-01-01 00:00:00+00:00"}
+                    return result
+
+            fake_client = MissingRFC822IMAPClient(
+                [("INBOX", [b"\\Inbox"])],
+                {
+                    "INBOX": {
+                        1: make_email_bytes(1),
+                        2: make_email_bytes(2, subject="Corrupt Body"),
+                        3: make_email_bytes(3),
+                    }
+                },
+                {"INBOX": 55},
+            )
+
+            class FakeSession:
+                def post(self, url, json=None, timeout=None, headers=None):
+                    uid = int(json["metadata"]["uid"])
+                    ingested_uids.append(uid)
+                    return FakeResponse(200, {"memory": {"id": uid}})
+
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "session", FakeSession()), \
+                 patch.object(worker, "save_status", side_effect=statuses.append):
+                self.assertTrue(worker.process_account(
+                    {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+                ))
+
+            self.assertEqual(ingested_uids, [1, 3])
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_state["acct"]["INBOX"], {"uid": 3, "uidvalidity": "55"})
+
+            ledger = json.loads(dl_path.read_text(encoding="utf-8"))
+            entry = ledger["accounts"]["acct"]["INBOX"]["55"]["2"]
+            self.assertEqual(entry["uid"], 2)
+            self.assertEqual(entry["operation"], "ingest")
+            self.assertEqual(entry["subject"], "Corrupt Body")
+            self.assertIn("Parse error (KeyError)", entry["error"])
+
+            self.assertEqual(statuses[-1]["status"], "idle")
+            self.assertIn("last_success_at", statuses[-1])
+            self.assertEqual(statuses[-1]["details"]["dead_letter_count"], 1)
+            self.assertEqual(len(statuses[-1]["details"]["failed_messages"]), 1)
+            self.assertEqual(statuses[-1]["details"]["failed_messages"][0]["uid"], 2)
+
     def test_save_dead_letters_uses_unique_temp_file_and_cleans_up_only_own_temp_file_on_error(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             dl_path = Path(temp_dir) / "dead-letter.json"
@@ -1765,6 +2013,38 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
             epoch = persisted["accounts"]["acct"]["INBOX"]["55"]
             self.assertNotIn("100", epoch)
             self.assertIn("202", epoch)
+
+    def test_lock_and_write_failures_fail_closed(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            statuses = []
+
+            # Lock creation PermissionError fails closed in load_dead_letters and process_account.
+            with patch.object(worker.os, "open", side_effect=PermissionError("cannot create lock file")):
+                with self.assertRaises(worker.DeadLetterLedgerError):
+                    worker.load_dead_letters(str(dl_path))
+                with self.assertRaises(PermissionError):
+                    worker.save_dead_letters({"version": 1, "accounts": {}}, str(dl_path))
+
+                with patch.object(worker, "STATE_PATH", str(state_path)), \
+                     patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                     patch.object(worker, "IMAPClient") as imap_factory, \
+                     patch.object(worker, "save_status", side_effect=statuses.append):
+                    ok = worker.process_account(
+                        {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                        {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+                    )
+                    self.assertFalse(ok)
+                    imap_factory.assert_not_called()
+
+            self.assertEqual(statuses[-1]["status"], "error")
+            self.assertFalse(state_path.exists())
+
+            # Lock acquisition FileNotFoundError also fails closed instead of returning empty ledger.
+            with patch.object(worker.os, "open", side_effect=FileNotFoundError("lock parent vanished")):
+                with self.assertRaises(worker.DeadLetterLedgerError):
+                    worker.load_dead_letters(str(dl_path))
 
 
 if __name__ == "__main__":

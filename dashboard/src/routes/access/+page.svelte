@@ -190,7 +190,7 @@ Available tools:
 						type="button"
 						onclick={() => copyToClipboard(data.gatewayToken, 'token')}
 						title="Copy to clipboard"
-						aria-label="Copy gateway bearer token"
+						aria-label={copiedId === 'token' ? 'Copied gateway bearer token' : 'Copy gateway bearer token'}
 					>
 						{#if copiedId === 'token'}
 							<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="text-success-400" aria-hidden="true" focusable="false"><polyline points="20 6 9 17 4 12"></polyline></svg>
@@ -228,7 +228,7 @@ Available tools:
 								type="button"
 								onclick={() => copyToClipboard(intg.code(), intg.codeId)}
 								title="Copy"
-								aria-label="Copy {intg.label} snippet"
+								aria-label={`${copiedId === intg.codeId ? 'Copied' : 'Copy'} ${intg.label} snippet`}
 							>
 								{#if copiedId === intg.codeId}
 									<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="text-success-400" aria-hidden="true" focusable="false"><polyline points="20 6 9 17 4 12"></polyline></svg>
@@ -270,7 +270,7 @@ Available tools:
 						type="button"
 						onclick={() => copyToClipboard(agentSnippet, 'instructions')}
 						title="Copy"
-						aria-label="Copy system instructions"
+						aria-label={copiedId === 'instructions' ? 'Copied system instructions' : 'Copy system instructions'}
 					>
 						{#if copiedId === 'instructions'}
 							<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="text-success-400" aria-hidden="true" focusable="false"><polyline points="20 6 9 17 4 12"></polyline></svg>

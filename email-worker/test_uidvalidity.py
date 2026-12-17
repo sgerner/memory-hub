@@ -21,6 +21,7 @@ class EpochTests(unittest.TestCase):
         ]:
             with self.subTest(cursor=cursor), tempfile.TemporaryDirectory() as directory:
                 state_path = Path(directory) / "state.json"
+                dl_path = Path(directory) / "dead-letter.json"
                 state_path.write_text(json.dumps({"mine": {"INBOX": cursor}}))
                 client = MagicMock()
                 client.list_folders.return_value = [([], b"/", "INBOX")]
@@ -28,7 +29,7 @@ class EpochTests(unittest.TestCase):
                 client.search.return_value = [1]
                 client.fetch.return_value = {1: {b"RFC822": b"Subject: hi\r\n\r\nbody", b"INTERNALDATE": "today"}}
                 summary = {1: {"uid": 1, "subject": "hi", "from": "a", "to": "b", "date": "today", "message_id": ""}}
-                with patch.object(worker, "STATE_PATH", str(state_path)), patch.object(worker, "save_status"), patch.object(worker.socket, "getaddrinfo", return_value=PUBLIC_ADDRINFO), patch.object(worker, "IMAPClient") as factory, patch.object(worker, "fetch_message_headers", return_value=summary), patch.object(worker, "push_to_memory", return_value=True) as push:
+                with patch.object(worker, "STATE_PATH", str(state_path)), patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), patch.object(worker, "save_status"), patch.object(worker.socket, "getaddrinfo", return_value=PUBLIC_ADDRINFO), patch.object(worker, "IMAPClient") as factory, patch.object(worker, "fetch_message_headers", return_value=summary), patch.object(worker, "push_to_memory", return_value=True) as push:
                     factory.return_value.__enter__.return_value = client
                     worker.process_account(dict(name="mine", host="imap", user="me", password="test"), {"batch_size": 10, "attachment_text_limit": 100})
                     client.search.assert_called_once_with(["UID", expected])
@@ -41,6 +42,7 @@ class EpochTests(unittest.TestCase):
     def test_epoch_change_during_header_scan_defers_without_advancing_cursor(self):
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "state.json"
+            dl_path = Path(directory) / "dead-letter.json"
             client = MagicMock()
             client.list_folders.return_value = [([], b"/", "INBOX")]
             client.select_folder.side_effect = [
@@ -52,6 +54,7 @@ class EpochTests(unittest.TestCase):
             statuses = []
 
             with patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
                  patch.object(worker, "save_status", side_effect=statuses.append), \
                  patch.object(worker.socket, "getaddrinfo", return_value=PUBLIC_ADDRINFO), \
                  patch.object(worker, "IMAPClient") as factory, \

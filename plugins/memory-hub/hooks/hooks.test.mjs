@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import { createServer } from 'node:http';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -604,4 +605,306 @@ test('Stop hook payloads omit unset session_id, turn_id, and conversation_id and
   assert.equal(agStores.length, 1);
   assert.equal(agStores[0].body.metadata.conversation_id, 'conv-present');
 });
+
+function referenceParseTranscriptLines(transcriptPath) {
+  try {
+    return fs
+      .readFileSync(transcriptPath, 'utf8')
+      .split(/\r?\n/)
+      .map((line) => {
+        if (!line.trim()) return null;
+        try {
+          return JSON.parse(line);
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function referenceLatestUserPrompt(transcriptPath) {
+  const rows = transcriptPath ? referenceParseTranscriptLines(transcriptPath) : [];
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const row = rows[i];
+    if (row?.source === 'USER_EXPLICIT' && row?.type === 'USER_INPUT') {
+      const raw = String(row.content || '');
+      const match = raw.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
+      return match?.[1] ? match[1].trim() : raw.trim();
+    }
+  }
+  return '';
+}
+
+function referenceLatestPlannerResponse(transcriptPath) {
+  const rows = transcriptPath ? referenceParseTranscriptLines(transcriptPath) : [];
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const row = rows[i];
+    if (row?.source === 'MODEL' && row?.type === 'PLANNER_RESPONSE' && row?.content) {
+      return String(row.content || '').trim() || '';
+    }
+  }
+  return '';
+}
+
+test('Antigravity reverse-chunk transcript reader matches full-file parsing across edge cases', async (t) => {
+  const {
+    findLatestUserPrompt,
+    findLatestPlannerResponse,
+  } = await import('../../antigravity-memory-hub/hooks/memory-hub-hooks.mjs');
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ag-transcript-edges-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // Missing, empty path, and directory paths
+  assert.equal(findLatestUserPrompt(''), '');
+  assert.equal(findLatestPlannerResponse(''), '');
+  assert.equal(findLatestUserPrompt(path.join(dir, 'does-not-exist.jsonl')), '');
+  assert.equal(findLatestPlannerResponse(path.join(dir, 'does-not-exist.jsonl')), '');
+  assert.equal(findLatestUserPrompt(dir), '');
+  assert.equal(findLatestPlannerResponse(dir), '');
+
+  // Unreadable file returns empty string cleanly
+  const unreadablePath = path.join(dir, 'unreadable.jsonl');
+  await writeFile(unreadablePath, `${JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'secret' })}\n`, 'utf8');
+  await chmod(unreadablePath, 0o000);
+  try {
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      assert.equal(findLatestUserPrompt(unreadablePath), '');
+      assert.equal(findLatestPlannerResponse(unreadablePath), '');
+    }
+  } finally {
+    await chmod(unreadablePath, 0o600);
+  }
+
+  const cases = [
+    { name: 'empty file', content: '' },
+    { name: 'whitespace and blank lines only', content: '   \r\n\n\t \n' },
+    { name: 'malformed JSON only', content: '{not json\n{"broken":\n' },
+    {
+      name: 'normal file without trailing newline',
+      content: [
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>Older prompt</USER_REQUEST>' }),
+        JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'Older response' }),
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>Latest prompt</USER_REQUEST>' }),
+        JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'Latest response' }),
+      ].join('\n'),
+    },
+    {
+      name: 'CRLF with blank lines and malformed JSON interleaved',
+      content: [
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'First prompt' }),
+        '',
+        '{truncated-middle',
+        JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'Valid planner response' }),
+        '   ',
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>  CRLF prompt  </USER_REQUEST>' }),
+        JSON.stringify({ source: 'TOOL', type: 'TOOL_RESULT', content: 'ignored tool output' }),
+        '{truncated-tail-without-brace',
+        '',
+      ].join('\r\n'),
+    },
+    {
+      name: 'matching record at byte 0 with non-matching lines after',
+      content: [
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Prompt at line 1' }),
+        JSON.stringify({ source: 'TOOL', type: 'TOOL_RESULT', content: 'noise 1' }),
+        JSON.stringify({ source: 'MODEL', type: 'THOUGHT', content: 'noise 2' }),
+      ].join('\n'),
+    },
+    {
+      name: 'latest USER_INPUT empty content stops instead of falling back',
+      content: [
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Earlier prompt' }),
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '' }),
+        JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'Earlier planner response' }),
+        JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: '' }),
+      ].join('\n'),
+    },
+    {
+      name: 'latest PLANNER_RESPONSE whitespace-only content stops and returns empty',
+      content: [
+        JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'Earlier planner response' }),
+        JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: '   \t  ' }),
+      ].join('\n'),
+    },
+  ];
+
+  for (const testCase of cases) {
+    const filePath = path.join(dir, `${testCase.name.replace(/[^a-z0-9]+/gi, '-')}.jsonl`);
+    await writeFile(filePath, testCase.content, 'utf8');
+
+    const expectedPrompt = referenceLatestUserPrompt(filePath);
+    const expectedResponse = referenceLatestPlannerResponse(filePath);
+
+    // Test with default chunk size and tiny chunk sizes to force chunk splits everywhere (including mid-CRLF).
+    for (const chunkSize of [undefined, 13, 32, 64]) {
+      const options = chunkSize ? { chunkSize } : undefined;
+      assert.equal(
+        findLatestUserPrompt(filePath, options),
+        expectedPrompt,
+        `${testCase.name} (prompt, chunkSize=${chunkSize})`
+      );
+      assert.equal(
+        findLatestPlannerResponse(filePath, options),
+        expectedResponse,
+        `${testCase.name} (response, chunkSize=${chunkSize})`
+      );
+    }
+  }
+});
+
+test('Antigravity reverse-chunk reader handles multi-byte UTF-8 across chunk boundaries and oversized lines', async (t) => {
+  const {
+    TRANSCRIPT_TAIL_CHUNK_BYTES,
+    findLatestUserPrompt,
+    findLatestPlannerResponse,
+  } = await import('../../antigravity-memory-hub/hooks/memory-hub-hooks.mjs');
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ag-transcript-utf8-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // Construct a transcript with 2-byte (é), 3-byte (中), and 4-byte (🚀, 😀) UTF-8 sequences.
+  const utf8Prompt = 'Recall café 日本語 decision 🚀🔥 and emoji 😀🎉 across chunk boundaries';
+  const utf8Response = 'Confirmed: use UTF-8 byte splitting 中文字体 🚀 before decoding café!';
+  const utf8File = path.join(dir, 'utf8.jsonl');
+  const utf8Content =
+    [
+      JSON.stringify({ source: 'TOOL', type: 'TOOL_RESULT', content: 'padding-before-utf8' }),
+      JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${utf8Prompt}</USER_REQUEST>` }),
+      JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: utf8Response }),
+    ].join('\r\n') + '\r\n';
+  await writeFile(utf8File, utf8Content, 'utf8');
+
+  // Sweep chunk sizes from 7 to 96 bytes so every byte offset inside multi-byte UTF-8 sequences
+  // and CRLF pairs falls directly on a chunk boundary.
+  for (let chunkSize = 7; chunkSize <= 96; chunkSize += 1) {
+    const prompt = findLatestUserPrompt(utf8File, { chunkSize });
+    const response = findLatestPlannerResponse(utf8File, { chunkSize });
+    assert.equal(prompt, utf8Prompt, `UTF-8 prompt mismatch at chunkSize=${chunkSize}`);
+    assert.equal(response, utf8Response, `UTF-8 response mismatch at chunkSize=${chunkSize}`);
+    assert.equal(prompt.includes('\uFFFD'), false);
+    assert.equal(response.includes('\uFFFD'), false);
+  }
+
+  // Single JSONL lines significantly larger than the default 64 KiB chunk size.
+  const hugePrompt = `Preserve huge prompt ${'🚀'.repeat(25000)} end-marker`;
+  const hugeResponse = `Huge planner response ${'中'.repeat(30000)} done-marker`;
+  const hugeNoise = 'x'.repeat(TRANSCRIPT_TAIL_CHUNK_BYTES * 2 + 123);
+  const hugeFile = path.join(dir, 'oversized-lines.jsonl');
+  const hugeContent =
+    [
+      JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${hugePrompt}</USER_REQUEST>` }),
+      JSON.stringify({ source: 'TOOL', type: 'TOOL_RESULT', content: hugeNoise }),
+      JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: hugeResponse }),
+      JSON.stringify({ source: 'TOOL', type: 'TOOL_RESULT', content: hugeNoise }),
+    ].join('\n') + '\n';
+  await writeFile(hugeFile, hugeContent, 'utf8');
+
+  assert.equal(findLatestUserPrompt(hugeFile), hugePrompt);
+  assert.equal(findLatestPlannerResponse(hugeFile), hugeResponse);
+});
+
+test('Antigravity reverse-chunk reader finds tail records in multi-megabyte transcripts without reading full file', async (t) => {
+  const {
+    TRANSCRIPT_TAIL_CHUNK_BYTES,
+    findLatestUserPrompt,
+    findLatestPlannerResponse,
+  } = await import('../../antigravity-memory-hub/hooks/memory-hub-hooks.mjs');
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ag-transcript-large-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const largeFile = path.join(dir, 'large.jsonl');
+  const fillerRow = `${JSON.stringify({
+    source: 'TOOL',
+    type: 'TOOL_RESULT',
+    content: 'a'.repeat(1000),
+  })}\n`;
+  // ~5 MB of preceding transcript history
+  const chunks = [
+    `${JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>Very old prompt</USER_REQUEST>' })}\n`,
+    fillerRow.repeat(4800),
+    `${JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>Latest tail prompt</USER_REQUEST>' })}\n`,
+    `${JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'Latest tail planner response' })}\n`,
+  ];
+  await writeFile(largeFile, chunks.join(''), 'utf8');
+  const fileSize = fs.statSync(largeFile).size;
+  assert.ok(fileSize > 4 * 1024 * 1024, `expected > 4 MB file, got ${fileSize}`);
+
+  const readSpy = t.mock.method(fs, 'readSync');
+  const closeSpy = t.mock.method(fs, 'closeSync');
+
+  const prompt = findLatestUserPrompt(largeFile);
+  const promptBytesRead = readSpy.mock.calls.reduce((sum, call) => sum + (call.result || 0), 0);
+  const promptCloses = closeSpy.mock.calls.length;
+
+  readSpy.mock.resetCalls();
+  closeSpy.mock.resetCalls();
+
+  const response = findLatestPlannerResponse(largeFile);
+  const responseBytesRead = readSpy.mock.calls.reduce((sum, call) => sum + (call.result || 0), 0);
+  const responseCloses = closeSpy.mock.calls.length;
+
+  assert.equal(prompt, 'Latest tail prompt');
+  assert.equal(response, 'Latest tail planner response');
+  assert.ok(
+    promptBytesRead > 0 && promptBytesRead <= TRANSCRIPT_TAIL_CHUNK_BYTES,
+    `expected prompt scan to read <= ${TRANSCRIPT_TAIL_CHUNK_BYTES} bytes, read ${promptBytesRead} of ${fileSize}`
+  );
+  assert.ok(
+    responseBytesRead > 0 && responseBytesRead <= TRANSCRIPT_TAIL_CHUNK_BYTES,
+    `expected response scan to read <= ${TRANSCRIPT_TAIL_CHUNK_BYTES} bytes, read ${responseBytesRead} of ${fileSize}`
+  );
+  assert.equal(promptCloses, 1);
+  assert.equal(responseCloses, 1);
+});
+
+test('Antigravity pre-invocation and stop hooks handle CRLF, malformed JSON, and UTF-8 transcripts end-to-end', async (t) => {
+  const harness = await makeHarness(t, () => ({
+    results: [{ category: 'agent', id: 91, summary: 'UTF-8 recall hit.' }],
+  }));
+  const transcriptPath = path.join(harness.root, 'crlf-utf8.jsonl');
+  const prompt = 'Recall prior decision for café 🚀 deployment workaround and project policy.';
+  const outcome =
+    'The confirmed workaround is to keep UTF-8 byte splitting café 🚀 enabled in production so deployments remain reliable for future agents.';
+  const content = [
+    '{corrupted-prefix',
+    JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${prompt}</USER_REQUEST>` }),
+    '   ',
+    JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: outcome }),
+    '{truncated-trailing-json',
+  ].join('\r\n');
+  await writeFile(transcriptPath, content, 'utf8');
+
+  const preOut = await runHook(harness, antigravityHook, 'pre-invocation', {
+    conversationId: 'crlf-utf8-conv',
+    transcriptPath,
+    cwd: harness.root,
+  });
+  assert.equal(preOut.output.injectSteps.length, 1);
+  assert.match(preOut.output.injectSteps[0].ephemeralMessage, /UTF-8 recall hit/);
+
+  const recallReq = harness.requests.find((r) => r.path === '/v1/recall');
+  assert.equal(recallReq.body.query, prompt);
+
+  await runHook(harness, antigravityHook, 'stop', {
+    fullyIdle: true,
+    conversationId: 'crlf-utf8-conv',
+    transcriptPath,
+  });
+  const storeReq = harness.requests.find((r) => r.path === '/v1/memories');
+  assert.ok(storeReq, 'expected durable memory to be stored');
+  assert.match(storeReq.body.content, /café 🚀/);
+  assert.equal(storeReq.body.metadata.prompt_excerpt, prompt);
+});
+
 

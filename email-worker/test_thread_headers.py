@@ -190,9 +190,11 @@ class ThreadHeaderTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             state_path = Path(temp_dir) / "state.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
             with patch.object(worker.socket, "getaddrinfo", return_value=PUBLIC_ADDRINFO), \
                  patch.object(worker, "IMAPClient", return_value=fake_client), \
                  patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
                  patch.object(worker, "save_status"), \
                  patch.object(worker, "push_to_memory", side_effect=lambda data: pushed.append(data) or True):
                 self.assertTrue(worker.process_account(

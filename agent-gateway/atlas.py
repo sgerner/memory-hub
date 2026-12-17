@@ -760,9 +760,9 @@ def run(path, actor, action, args):
                     if entity_id is None:
                         return {"items": []}
                     clauses.append(
-                        "EXISTS (SELECT 1 FROM source_entities se JOIN entities e ON e.id=se.entity_id WHERE se.category=sources.category AND se.source_id=sources.id AND se.type=? AND (se.entity_id=? OR e.merged_into=?))"
+                        "(category,id) IN (SELECT category,source_id FROM source_entities WHERE type=? AND entity_id=?)"
                     )
-                    params.extend([kind, entity_id, entity_id])
+                    params.extend([kind, entity_id])
             where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
             return {"items": _source_rows(db, where, params, _limit(args.get("limit")))}
         if action in ("people", "projects"):

@@ -16,6 +16,7 @@ const PROFILE_CATEGORIES = {
 };
 const MAX_RECALL_RESULTS = 3;
 const MAX_RECALL_QUERY_CODEPOINTS = 1000;
+const TRANSCRIPT_TAIL_CHUNK_BYTES = 64 * 1024;
 const HOOK_SOURCE = 'antigravity-hook';
 
 function readStdinJson() {
@@ -86,42 +87,143 @@ function extractAssistantResponse(content) {
   return raw || '';
 }
 
-function parseTranscriptLines(transcriptPath) {
+function readExactSync(fd, length, position) {
+  const buffer = Buffer.allocUnsafe(length);
+  let offset = 0;
+  while (offset < length) {
+    const bytesRead = fs.readSync(fd, buffer, offset, length - offset, position + offset);
+    if (bytesRead <= 0) {
+      return buffer.subarray(0, offset);
+    }
+    offset += bytesRead;
+  }
+  return buffer;
+}
+
+function assembleLine(prefix, trailingChunks) {
+  if (trailingChunks.length === 0) {
+    return prefix || Buffer.alloc(0);
+  }
+  const parts = [];
+  if (prefix && prefix.length > 0) {
+    parts.push(prefix);
+  }
+  for (let i = trailingChunks.length - 1; i >= 0; i -= 1) {
+    parts.push(trailingChunks[i]);
+  }
+  if (parts.length === 0) {
+    return Buffer.alloc(0);
+  }
+  return parts.length === 1 ? parts[0] : Buffer.concat(parts);
+}
+
+function parseAndMatchLine(lineBuffer, predicate) {
+  let raw = lineBuffer;
+  if (raw.length > 0 && raw[raw.length - 1] === 0x0d) {
+    raw = raw.subarray(0, raw.length - 1);
+  }
+  if (raw.length === 0) {
+    return null;
+  }
+  const text = raw.toString('utf8');
+  if (!text.trim()) {
+    return null;
+  }
+  let row;
   try {
-    const lines = fs.readFileSync(transcriptPath, 'utf8').split(/\r?\n/);
-    return lines
-      .map((line) => {
-        if (!line.trim()) return null;
-        try {
-          return JSON.parse(line);
-        } catch {
-          return null;
-        }
-      })
-      .filter(Boolean);
+    row = JSON.parse(text);
   } catch {
-    return [];
+    return null;
+  }
+  return row && predicate(row) ? row : null;
+}
+
+function findLatestTranscriptRow(transcriptPath, predicate, { chunkSize = TRANSCRIPT_TAIL_CHUNK_BYTES } = {}) {
+  if (!transcriptPath || typeof transcriptPath !== 'string') {
+    return null;
+  }
+
+  const stepSize = Math.max(1, Math.floor(Number(chunkSize) || TRANSCRIPT_TAIL_CHUNK_BYTES));
+  let fd;
+  try {
+    fd = fs.openSync(transcriptPath, 'r');
+    const stats = fs.fstatSync(fd);
+    if (!stats.isFile() || stats.size <= 0) {
+      return null;
+    }
+
+    let position = stats.size;
+    const trailingChunks = [];
+
+    while (position > 0) {
+      const bytesToRead = Math.min(stepSize, position);
+      position -= bytesToRead;
+      const chunk = readExactSync(fd, bytesToRead, position);
+      if (chunk.length === 0) {
+        break;
+      }
+
+      let lineEnd = chunk.length;
+      while (lineEnd > 0) {
+        const newlineIndex = chunk.lastIndexOf(0x0a, lineEnd - 1);
+        if (newlineIndex === -1) {
+          break;
+        }
+        const lineBuffer = assembleLine(chunk.subarray(newlineIndex + 1, lineEnd), trailingChunks);
+        trailingChunks.length = 0;
+        const matched = parseAndMatchLine(lineBuffer, predicate);
+        if (matched !== null) {
+          return matched;
+        }
+        lineEnd = newlineIndex;
+      }
+
+      if (lineEnd > 0) {
+        trailingChunks.push(chunk.subarray(0, lineEnd));
+      }
+    }
+
+    if (trailingChunks.length > 0) {
+      const lineBuffer = assembleLine(null, trailingChunks);
+      trailingChunks.length = 0;
+      const matched = parseAndMatchLine(lineBuffer, predicate);
+      if (matched !== null) {
+        return matched;
+      }
+    }
+
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
   }
 }
 
-function findLatestUserPrompt(rows) {
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const row = rows[i];
-    if (row?.source === 'USER_EXPLICIT' && row?.type === 'USER_INPUT') {
-      return extractUserRequest(row.content);
-    }
-  }
-  return '';
+export { TRANSCRIPT_TAIL_CHUNK_BYTES };
+
+export function findLatestUserPrompt(transcriptPath, options) {
+  const row = findLatestTranscriptRow(
+    transcriptPath,
+    (candidate) => candidate?.source === 'USER_EXPLICIT' && candidate?.type === 'USER_INPUT',
+    options
+  );
+  return row ? extractUserRequest(row.content) : '';
 }
 
-function findLatestPlannerResponse(rows) {
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const row = rows[i];
-    if (row?.source === 'MODEL' && row?.type === 'PLANNER_RESPONSE' && row?.content) {
-      return extractAssistantResponse(row.content);
-    }
-  }
-  return '';
+export function findLatestPlannerResponse(transcriptPath, options) {
+  const row = findLatestTranscriptRow(
+    transcriptPath,
+    (candidate) => candidate?.source === 'MODEL' && candidate?.type === 'PLANNER_RESPONSE' && Boolean(candidate?.content),
+    options
+  );
+  return row ? extractAssistantResponse(row.content) : '';
 }
 
 function turnStateFile(stateDir, conversationId) {
@@ -454,8 +556,7 @@ async function recallForPrompt(prompt, cwd) {
 async function preInvocation(input) {
   const { stateDir } = config();
   const transcriptPath = String(input?.transcriptPath || '');
-  const rows = transcriptPath ? parseTranscriptLines(transcriptPath) : [];
-  const prompt = findLatestUserPrompt(rows);
+  const prompt = findLatestUserPrompt(transcriptPath);
 
   const payload = {
     conversationId: input?.conversationId || null,
@@ -516,8 +617,7 @@ async function stop(input) {
 
   const state = input?.conversationId ? await readTurnState(stateDir, input.conversationId) : null;
   const transcriptPath = String(input?.transcriptPath || '');
-  const rows = transcriptPath ? parseTranscriptLines(transcriptPath) : [];
-  const assistantSummary = findLatestPlannerResponse(rows);
+  const assistantSummary = findLatestPlannerResponse(transcriptPath);
   const prompt = String(state?.prompt || '').trim();
 
   try {

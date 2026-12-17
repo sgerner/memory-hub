@@ -94,6 +94,8 @@ class FakeIMAPClient:
 
 class EmailWorkerTests(unittest.TestCase):
     def setUp(self):
+        temp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(worker, "DEAD_LETTER_PATH", str(Path(temp_dir) / "dead-letter.json")))
         self.enterContext(patch.object(worker, "validate_imap_host", side_effect=lambda h, p: h))
 
     def test_uid_search_drops_wildcard_fallback_at_mailbox_end(self):
@@ -743,6 +745,89 @@ class EmailWorkerTests(unittest.TestCase):
         self.assertEqual(saved_state, {"test": {"INBOX": {"uid": 44, "uidvalidity": "1"}}})
         self.assertEqual(fake_client.full_fetches, [])
         self.assertEqual(statuses[-1]["status"], "idle")
+
+    def test_transient_body_fetch_error_on_uid1_blocks_header_parse_error_on_uid2(self):
+        fake_client = FakeIMAPClient(
+            [("INBOX", [b"\\Inbox"])],
+            folder_uids={"INBOX": [1, 2, 3]},
+            headers_by_folder={
+                "INBOX": {
+                    1: make_header("<msg-1@example.test>", "Msg 1"),
+                    2: make_header("<msg-2@example.test>", "Msg 2"),
+                    3: make_header("<msg-3@example.test>", "Msg 3"),
+                }
+            },
+            fetch_errors={"INBOX": {1: RuntimeError("transient body fetch error")}},
+        )
+        pushed = []
+        statuses = []
+        real_parse = worker.parse_message_headers
+
+        def flaky_parse(uid, msg_data):
+            if uid == 2:
+                raise ValueError("synthetic header parse error")
+            return real_parse(uid, msg_data)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "parse_message_headers", side_effect=flaky_parse), \
+                 patch.object(worker, "save_status", side_effect=statuses.append), \
+                 patch.object(worker, "push_to_memory", side_effect=lambda data: pushed.append(data) or True):
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000},
+                ))
+            state_exists = state_path.exists()
+            dl_exists = dl_path.exists()
+
+        self.assertEqual(pushed, [])
+        self.assertFalse(state_exists)
+        self.assertFalse(dl_exists)
+        self.assertEqual(statuses[-1]["status"], "deferred")
+        self.assertNotIn("last_success_at", statuses[-1])
+        self.assertEqual(statuses[-1]["details"]["failed_messages"], [])
+        self.assertEqual(statuses[-1]["details"]["dead_letter_count"], 0)
+        self.assertIn("INBOX", statuses[-1]["last_error"])
+
+    def test_transport_header_fetch_error_records_blocked_folder_and_defers(self):
+        class HeaderFetchErrorClient(FakeIMAPClient):
+            def fetch(self, uids, items):
+                if items == worker.HEADER_FETCH_ITEMS and self.current_folder == "INBOX":
+                    raise RuntimeError("IMAP server transport error")
+                return super().fetch(uids, items)
+
+        fake_client = HeaderFetchErrorClient(
+            [("INBOX", [b"\\Inbox"]), ("Archive", [])],
+            folder_uids={"INBOX": [1, 2], "Archive": [10]},
+            headers_by_folder={
+                "Archive": {10: make_header("<msg-10@example.test>", "Archive 10")},
+            },
+        )
+        pushed = []
+        statuses = []
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "save_status", side_effect=statuses.append), \
+                 patch.object(worker, "push_to_memory", side_effect=lambda data: pushed.append(data) or True):
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000},
+                ))
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+
+        self.assertEqual([(item["folder"], item["uid"]) for item in pushed], [("Archive", 10)])
+        self.assertNotIn("INBOX", saved_state["test"])
+        self.assertEqual(saved_state["test"]["Archive"], {"uid": 10, "uidvalidity": "1"})
+        self.assertEqual(statuses[-1]["status"], "deferred")
+        self.assertNotIn("last_success_at", statuses[-1])
+        self.assertIn("INBOX", statuses[-1]["last_error"])
 
 
 if __name__ == "__main__":

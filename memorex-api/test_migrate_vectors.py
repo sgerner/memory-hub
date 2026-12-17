@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import os
+import signal
 import sys
 import types
 import unittest
@@ -31,6 +32,28 @@ def _ensure_stub_modules():
         except ModuleNotFoundError:
             psycopg2_stub = types.ModuleType("psycopg2")
             psycopg2_stub.__path__ = []
+
+            class _Psycopg2Error(Exception):
+                pass
+
+            class _Psycopg2DatabaseError(_Psycopg2Error):
+                pass
+
+            class _Psycopg2DataError(_Psycopg2DatabaseError):
+                pass
+
+            class _Psycopg2OperationalError(_Psycopg2DatabaseError):
+                pass
+
+            class _Psycopg2InterfaceError(_Psycopg2Error):
+                pass
+
+            psycopg2_stub.Error = _Psycopg2Error
+            psycopg2_stub.DatabaseError = _Psycopg2DatabaseError
+            psycopg2_stub.DataError = _Psycopg2DataError
+            psycopg2_stub.OperationalError = _Psycopg2OperationalError
+            psycopg2_stub.InterfaceError = _Psycopg2InterfaceError
+
             extras_stub = types.ModuleType("psycopg2.extras")
             extras_stub.RealDictCursor = object
             pool_stub = types.ModuleType("psycopg2.pool")
@@ -56,10 +79,13 @@ _SPEC.loader.exec_module(mv)
 
 class FakeCursor:
     rowcount = 1
-    def __init__(self, handler):
+    def __init__(self, handler, conn=None):
         self.handler = handler
+        self.conn = conn
         self.executed = []
         self._result = None
+        self._local_savepoints = []
+        self._local_savepoint_events = []
 
     def __enter__(self):
         return self
@@ -67,8 +93,40 @@ class FakeCursor:
     def __exit__(self, exc_type, exc, tb):
         return False
 
+    def _savepoint_state(self):
+        if self.conn is not None:
+            return self.conn.savepoints, self.conn.savepoint_events
+        return self._local_savepoints, self._local_savepoint_events
+
     def execute(self, query, params=None):
         self.executed.append((query, params))
+        normalized = " ".join(str(query).strip().split())
+        upper = normalized.upper()
+        savepoints, savepoint_events = self._savepoint_state()
+        if upper.startswith("SAVEPOINT "):
+            name = normalized.split(None, 1)[1].strip()
+            self._result = self.handler(query, params)
+            savepoints.append(name)
+            savepoint_events.append(("savepoint", name))
+            return
+        if upper.startswith("ROLLBACK TO SAVEPOINT "):
+            name = normalized.split(None, 3)[3].strip()
+            if name not in savepoints:
+                raise RuntimeError(f"savepoint {name!r} does not exist")
+            self._result = self.handler(query, params)
+            idx = len(savepoints) - 1 - savepoints[::-1].index(name)
+            del savepoints[idx + 1 :]
+            savepoint_events.append(("rollback_to", name))
+            return
+        if upper.startswith("RELEASE SAVEPOINT "):
+            name = normalized.split(None, 2)[2].strip()
+            if name not in savepoints:
+                raise RuntimeError(f"savepoint {name!r} does not exist")
+            self._result = self.handler(query, params)
+            idx = len(savepoints) - 1 - savepoints[::-1].index(name)
+            del savepoints[idx:]
+            savepoint_events.append(("release", name))
+            return
         self._result = self.handler(query, params)
 
     def fetchone(self):
@@ -93,25 +151,30 @@ class FakeConnection:
         self.close_count = 0
         self.events = []
         self.executed = []
+        self.savepoints = []
+        self.savepoint_events = []
 
     def cursor(self):
         def _wrapped(query, params):
             self.executed.append((query, params))
             return self.handler(query, params)
 
-        return FakeCursor(_wrapped)
+        return FakeCursor(_wrapped, conn=self)
 
     def commit(self):
         self.commit_count += 1
+        self.savepoints.clear()
         self.events.append("commit")
 
     def rollback(self):
         self.rollback_count += 1
+        self.savepoints.clear()
         self.events.append("rollback")
 
     def close(self):
         self.close_count += 1
         self.closed = 1
+        self.savepoints.clear()
         self.events.append("close")
 
 
@@ -1509,6 +1572,438 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(saved_statuses[-1]["details"]["circuit_breaker_tripped"])
         self.assertEqual(len(fake_redis.set_calls), 1)
         self.assertEqual(fake_redis.set_calls[0][0], "memorex:search:gen:agent")
+
+    async def test_migrate_table_savepoint_isolates_single_row_data_error_in_50_row_batch(self):
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"row {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1,
+            }
+            for i in range(1, 51)
+        ]
+        row_states = {row["id"]: "processing" for row in claimed_rows}
+        staged_updates = {}
+        update_attempts_per_row = {}
+        retry_transitions = []
+        batch_commits = 0
+
+        def db_handler(query, params):
+            nonlocal batch_commits
+            normalized = " ".join(query.strip().split())
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            if "SET embedding = %s" in query:
+                row_id = params[2]
+                update_attempts_per_row[row_id] = update_attempts_per_row.get(row_id, 0) + 1
+                if row_id == 25:
+                    raise mv.psycopg2.DataError("invalid input syntax for type vector")
+                staged_updates[row_id] = "done"
+                return None
+            if normalized.upper().startswith("ROLLBACK TO SAVEPOINT"):
+                staged_updates.pop(25, None)
+                return None
+            if "SET embedding_status = %s" in query:
+                next_status, err_msg, retry_after, _now_str, row_id, _started, _attempts = params
+                retry_transitions.append((row_id, next_status, err_msg, retry_after))
+                row_states[row_id] = next_status
+                return None
+            return None
+
+        class _TrackingConnection(FakeConnection):
+            def commit(self):
+                nonlocal batch_commits
+                if staged_updates:
+                    batch_commits += 1
+                    row_states.update(staged_updates)
+                    staged_updates.clear()
+                super().commit()
+
+        class _FakeRedis:
+            def __init__(self):
+                self.set_calls = []
+
+            def set(self, key, value):
+                self.set_calls.append((key, value))
+
+        conn = _TrackingConnection(db_handler)
+        fake_redis = _FakeRedis()
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "COMMIT_BATCH_SIZE", 50),
+            patch.object(mv, "EMBEDDING_MAX_ATTEMPTS", 12),
+            patch.object(mv, "redis_client", fake_redis),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent")
+
+        self.assertEqual(success_count, 49)
+        self.assertEqual(batch_commits, 1)
+        self.assertEqual(conn.rollback_count, 0)
+        # Rows 1..24 were executed exactly once (never rolled back or re-executed).
+        self.assertEqual(update_attempts_per_row, {i: 1 for i in range(1, 51)})
+        # Only row 25's savepoint (index 24) was rolled back.
+        rolled_back = [name for action, name in conn.savepoint_events if action == "rollback_to"]
+        self.assertEqual(rolled_back, ["embed_row_24"])
+        self.assertEqual(conn.savepoints, [])
+        # Row 25 transitioned via _update_row_retry to retry with backoff; zero rows remain in processing.
+        self.assertEqual(len(retry_transitions), 1)
+        row_id, next_status, err_msg, retry_after = retry_transitions[0]
+        self.assertEqual(row_id, 25)
+        self.assertEqual(next_status, "retry")
+        self.assertIn("invalid input syntax for type vector", err_msg)
+        self.assertIsNotNone(retry_after)
+        self.assertEqual(sum(1 for st in row_states.values() if st == "processing"), 0)
+        self.assertEqual(sum(1 for st in row_states.values() if st == "done"), 49)
+        self.assertEqual(row_states[25], "retry")
+        self.assertEqual(len(fake_redis.set_calls), 1)
+
+    async def test_batch_write_buffer_marks_failed_with_cooldown_at_max_attempts(self):
+        retry_transitions = []
+
+        def db_handler(query, params):
+            if "SET embedding = %s" in query and params[2] == 2:
+                raise mv.psycopg2.DataError("vector dimension mismatch")
+            if "SET embedding_status = %s" in query:
+                retry_transitions.append(params)
+            return None
+
+        conn = FakeConnection(db_handler)
+        db_lock = asyncio.Lock()
+        buf = mv._BatchWriteBuffer("memory_agent", 2)
+
+        with (
+            patch.object(mv, "EMBEDDING_MAX_ATTEMPTS", 5),
+            patch.object(mv, "EMBEDDING_FAILED_COOLDOWN_SECONDS", 1800.0),
+        ):
+            await buf.enqueue(conn, db_lock, ("[0.1,0.2]", "100.0", 1, "90.0", 1))
+            await buf.enqueue(conn, db_lock, ("[0.1,0.2]", "100.0", 2, "90.0", 5))
+
+        self.assertEqual(buf.committed_count, 1)
+        self.assertEqual(len(retry_transitions), 1)
+        next_status, err_msg, retry_after, _now_str, row_id, _started, attempts = retry_transitions[0]
+        self.assertEqual(row_id, 2)
+        self.assertEqual(attempts, 5)
+        self.assertEqual(next_status, "failed")
+        self.assertIn("vector dimension mismatch", err_msg)
+        self.assertGreater(float(retry_after), 0.0)
+
+    async def test_migrate_table_mid_chunk_operational_error_aborts_and_reconnects(self):
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"row {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1,
+            }
+            for i in range(1, 5)
+        ]
+        conn1_attempted = []
+        conn2_committed = []
+
+        def conn1_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            if "SET embedding = %s" in query:
+                conn1_attempted.append(params[2])
+                if params[2] == 3:
+                    raise mv.psycopg2.OperationalError("SSL connection has been closed unexpectedly")
+            return None
+
+        def conn2_handler(query, params):
+            if "SET embedding = %s" in query:
+                conn2_committed.append(params[2])
+            return None
+
+        conn1 = FakeConnection(conn1_handler)
+        conn2 = FakeConnection(conn2_handler)
+        connect_mock = AsyncMock(side_effect=[conn1, conn2])
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "COMMIT_BATCH_SIZE", 4),
+            patch.object(mv, "connect_db_with_retry", connect_mock),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent")
+
+        self.assertEqual(success_count, 4)
+        self.assertEqual(conn1_attempted, [1, 2, 3])
+        self.assertEqual(conn1.rollback_count, 1)
+        # OperationalError aborted the chunk instead of rolling back only the savepoint.
+        self.assertEqual(
+            [name for action, name in conn1.savepoint_events if action == "rollback_to"],
+            [],
+        )
+        self.assertEqual(conn2_committed, [1, 2, 3, 4])
+        self.assertEqual(conn2.commit_count, 1)
+        self.assertEqual(connect_mock.await_count, 2)
+
+    def test_write_row_embeddings_batch_rollback_to_savepoint_error_aborts_transaction(self):
+        def handler(query, params):
+            if "SET embedding = %s" in query:
+                raise mv.psycopg2.DataError("bad data")
+            if "ROLLBACK TO SAVEPOINT" in query:
+                raise RuntimeError("savepoint rollback failed")
+            return None
+
+        conn = FakeConnection(handler)
+        updates = [("[0.1]", "100.0", 1, "90.0", 1)]
+        with self.assertRaises(RuntimeError):
+            mv._write_row_embeddings_batch(conn, "memory_agent", updates)
+
+        self.assertEqual(conn.commit_count, 0)
+        self.assertEqual(conn.rollback_count, 1)
+
+    async def test_migrate_table_cancelled_error_flushes_buffered_embeddings_and_invalidates_cache(self):
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"row {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1,
+            }
+            for i in range(1, 6)
+        ]
+        committed_ids = []
+        staged_ids = []
+        row3_entered = asyncio.Event()
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            if "SET embedding = %s" in query:
+                staged_ids.append(params[2])
+            return None
+
+        class _TrackingConn(FakeConnection):
+            def commit(self):
+                committed_ids.extend(staged_ids)
+                staged_ids.clear()
+                super().commit()
+
+        class _FakeRedis:
+            def __init__(self):
+                self.set_calls = []
+
+            def set(self, key, value):
+                self.set_calls.append((key, value))
+
+        async def slow_get_embedding(session, text):
+            if text == "row 3":
+                row3_entered.set()
+                await asyncio.sleep(10)
+            return [0.1, 0.2]
+
+        conn = _TrackingConn(db_handler)
+        fake_redis = _FakeRedis()
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "COMMIT_BATCH_SIZE", 50),
+            patch.object(mv, "redis_client", fake_redis),
+            patch.object(mv, "get_embedding", side_effect=slow_get_embedding),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            task = asyncio.create_task(mv.migrate_table("agent"))
+            await asyncio.wait_for(row3_entered.wait(), timeout=2.0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        # Rows 1 and 2 were buffered before cancellation and flushed in finally.
+        self.assertEqual(committed_ids, [1, 2])
+        self.assertEqual(len(fake_redis.set_calls), 1)
+        self.assertEqual(fake_redis.set_calls[0][0], "memorex:search:gen:agent")
+        self.assertEqual(conn.close_count, 1)
+
+    async def test_migrate_table_shutdown_flush_respects_bounded_timeout(self):
+        claimed_rows = [
+            {
+                "id": 1,
+                "document": "row 1",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1,
+            },
+            {
+                "id": 2,
+                "document": "row 2",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1,
+            },
+        ]
+        row2_entered = asyncio.Event()
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            return None
+
+        async def slow_get_embedding(session, text):
+            if text == "row 2":
+                row2_entered.set()
+                await asyncio.sleep(10)
+            return [0.1, 0.2]
+
+        async def stalled_flush(self, conn, db_lock):
+            await asyncio.sleep(10)
+            return 0
+
+        conn = FakeConnection(db_handler)
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "COMMIT_BATCH_SIZE", 50),
+            patch.object(mv, "SHUTDOWN_FLUSH_TIMEOUT_SECONDS", 0.05),
+            patch.object(mv, "get_embedding", side_effect=slow_get_embedding),
+            patch.object(mv._BatchWriteBuffer, "flush", stalled_flush),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            task = asyncio.create_task(mv.migrate_table("agent"))
+            await asyncio.wait_for(row2_entered.wait(), timeout=2.0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2.0)
+
+        self.assertEqual(conn.close_count, 1)
+
+    async def test_main_sigterm_and_sigint_drain_release_flush_and_exit_cleanly(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=sig.name):
+                mv._clear_table_schema_cache()
+                mv._reset_redis_cooldown()
+                mv.pending_dirty_search_categories.clear()
+                claimed_rows = [
+                    {
+                        "id": i,
+                        "document": f"row {i}",
+                        "embedding_source_text": None,
+                        "embedding_started_at": "100.0",
+                        "embedding_attempts": 1,
+                    }
+                    for i in range(1, 6)
+                ]
+                committed_ids = []
+                staged_ids = []
+                released_rows = []
+                embedded_docs = []
+
+                def db_handler(query, params, rows=claimed_rows):
+                    if "to_regclass" in query:
+                        return {"to_regclass": "memory_agent"}
+                    if "information_schema.columns" in query and "column_name=%s" in query:
+                        return None
+                    if "information_schema.columns" in query:
+                        return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+                    if "SELECT COUNT(*) as count" in query:
+                        return {"count": len(rows)}
+                    if "WITH claimed AS" in query:
+                        return rows
+                    if "SET embedding = %s" in query:
+                        staged_ids.append(params[2])
+                    if "SET embedding_status = 'retry'" in query and "embedding_attempts = %s" in query:
+                        released_rows.append((params[4], params[3]))  # (row_id, restored_attempts)
+                    return None
+
+                class _TrackingConn(FakeConnection):
+                    def commit(self):
+                        committed_ids.extend(staged_ids)
+                        staged_ids.clear()
+                        super().commit()
+
+                class _FakeRedis:
+                    def __init__(self):
+                        self.set_calls = []
+
+                    def set(self, key, value):
+                        self.set_calls.append((key, value))
+
+                async def trigger_signal_on_row_2(session, text):
+                    embedded_docs.append(text)
+                    if text == "row 2":
+                        signal.raise_signal(sig)
+                        await asyncio.sleep(0.01)
+                    return [0.1, 0.2]
+
+                conn = _TrackingConn(db_handler)
+                fake_redis = _FakeRedis()
+                session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+
+                with (
+                    patch.dict(os.environ, {"MEMORY_CATEGORIES": "agent,emails"}),
+                    patch.object(mv, "CONCURRENCY", 1),
+                    patch.object(mv, "COMMIT_BATCH_SIZE", 50),
+                    patch.object(mv, "redis_client", fake_redis),
+                    patch.object(mv, "get_embedding", side_effect=trigger_signal_on_row_2),
+                    patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+                    patch.object(mv, "save_status", side_effect=lambda s: None),
+                    patch.object(mv.aiohttp, "ClientSession", return_value=session),
+                ):
+                    await asyncio.wait_for(mv.main(), timeout=5.0)
+
+                # Rows 1 and 2 completed in-flight and were flushed; rows 3..5 were released without embedding.
+                self.assertEqual(embedded_docs, ["row 1", "row 2"])
+                self.assertEqual(committed_ids, [1, 2])
+                self.assertEqual(released_rows, [(3, 0), (4, 0), (5, 0)])
+                self.assertEqual(len(fake_redis.set_calls), 1)
+                self.assertEqual(fake_redis.set_calls[0][0], "memorex:search:gen:agent")
+                self.assertEqual(conn.close_count, 1)
 
 if __name__ == "__main__":
     unittest.main()
