@@ -593,7 +593,26 @@ def is_path_under_root(path, root):
         return False
 
 
-def extract_text(file_path):
+def _extract_pdf_text(handle, max_chars=None):
+    if max_chars is not None and max_chars <= 0:
+        return ""
+    chunks = []
+    total_chars = 0
+    for page in PdfReader(handle).pages:
+        page_text = page.extract_text() or ""
+        if chunks:
+            total_chars += 1
+        chunks.append(page_text)
+        total_chars += len(page_text)
+        if max_chars is not None and total_chars >= max_chars:
+            break
+    text = "\n".join(chunks)
+    if max_chars is not None:
+        return text[:max_chars]
+    return text
+
+
+def extract_text(file_path, content_limit=None):
     try:
         ext = os.path.splitext(file_path)[1].lower()
         if ext == ".txt":
@@ -607,7 +626,7 @@ def extract_text(file_path):
         # copied into memory first.
         if ext == ".pdf":
             with handle:
-                return "\n".join(page.extract_text() or "" for page in PdfReader(handle).pages)
+                return _extract_pdf_text(handle, max_chars=content_limit)
         if ext == ".docx":
             with handle:
                 return docx2txt.process(handle) or ""
@@ -851,7 +870,7 @@ def scan_directory(settings):
                             content = (
                                 f"Spreadsheet Document: {filename}"
                                 if ext in {".xls", ".xlsx"}
-                                else extract_text(file_path)
+                                else extract_text(file_path, content_limit=settings["content_limit"])
                             )
                             if content is None:
                                 continue

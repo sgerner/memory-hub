@@ -1341,6 +1341,25 @@ def save_account_cursor(state, account_name, account_state, folder_name, uid, ui
         save_state(state)
 
 
+def _extract_pdf_text(stream, max_chars=None):
+    if max_chars is not None and max_chars <= 0:
+        return ""
+    chunks = []
+    total_chars = 0
+    for page in PdfReader(stream).pages:
+        page_text = page.extract_text() or ""
+        if chunks:
+            total_chars += 1
+        chunks.append(page_text)
+        total_chars += len(page_text)
+        if max_chars is not None and total_chars >= max_chars:
+            break
+    text = "\n".join(chunks)
+    if max_chars is not None:
+        return text[:max_chars]
+    return text
+
+
 def _parse_rfc822_email(msg_data, attachment_text_limit):
     raw_email = msg_data[b'RFC822']
     msg = email.message_from_bytes(raw_email)
@@ -1371,10 +1390,7 @@ def _parse_rfc822_email(msg_data, attachment_text_limit):
                                 extracted_text = payload_bytes.decode(errors='ignore')
                             elif ext == 'pdf':
                                 pdf_file = io.BytesIO(payload_bytes)
-                                reader = PdfReader(pdf_file)
-                                extracted_text = "\n".join(
-                                    page.extract_text() or "" for page in reader.pages
-                                )
+                                extracted_text = _extract_pdf_text(pdf_file, attachment_text_limit)
                             elif ext == 'docx':
                                 docx_file = io.BytesIO(payload_bytes)
                                 extracted_text = docx2txt.process(docx_file)
