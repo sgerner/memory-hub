@@ -2585,8 +2585,7 @@ def test_parallel_search_settings_end_with_the_transaction():
         cursor = db.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
         main.search_category_parallel("agent", "query", "[0]", 3, None, ef_search=42)
         assert cursor.execute.call_args_list == [
-            mock.call(f"SET LOCAL statement_timeout = {main.SEARCH_TOTAL_BUDGET_MS}"),
-            mock.call("SET LOCAL hnsw.ef_search = 42"),
+            mock.call(f"SET LOCAL statement_timeout = {main.SEARCH_TOTAL_BUDGET_MS}; SET LOCAL hnsw.ef_search = 42"),
         ]
 
 
@@ -3250,6 +3249,8 @@ def test_search_multi_retains_vector_candidates_when_budget_expires_before_lexic
 
     main.search_cache.clear()
     with (
+        mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 2),
+        mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
         mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
         mock.patch.object(main, "get_db_connection", side_effect=_fake_db),
         mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
@@ -3593,4 +3594,500 @@ class TestSearchDocumentMaxChars(unittest.TestCase):
             self.assertEqual(multi_results[0]["document"], doc_2[:120])
             self.assertEqual(multi_results[1]["document"], doc_1[:120])
             self.assertTrue(any("TARGET_MATCH_TOKEN" in doc for _, doc in seen_pairs))
+
+
+def test_search_runs_vector_and_lexical_in_parallel_and_falls_back_when_headroom_exhausted():
+    import threading
+
+    barrier = threading.Barrier(2, timeout=2.0)
+    traces_lock = threading.Lock()
+    cursor_traces: list[list[str]] = []
+
+    class _ParallelTraceCursor:
+        def __init__(self, use_barrier: bool):
+            self._use_barrier = use_barrier
+            self.sqls: list[str] = []
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            with traces_lock:
+                cursor_traces.append(list(self.sqls))
+            return False
+
+        def execute(self, sql, params=None):
+            self.sqls.append(sql)
+            if "ORDER BY embedding" in sql:
+                if self._use_barrier:
+                    barrier.wait()
+                self._rows = [{"id": 1, "created_at": None, "distance": 0.2, "lexical_rank": 0.0}]
+            elif "ts_rank_cd" in sql:
+                if self._use_barrier:
+                    barrier.wait()
+                self._rows = [{"id": 2, "created_at": None, "distance": None, "lexical_rank": 0.9}]
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _TrackedPool:
+        def __init__(self, use_barrier: bool):
+            self.use_barrier = use_barrier
+            self._lock = threading.Lock()
+            self.active = 0
+            self.peak = 0
+            self.checkouts = 0
+
+        def getconn(self):
+            with self._lock:
+                self.active += 1
+                self.checkouts += 1
+                self.peak = max(self.peak, self.active)
+
+            pool_ref = self
+
+            class _Conn:
+                autocommit = False
+
+                def cursor(self):
+                    return _ParallelTraceCursor(pool_ref.use_barrier)
+
+                def commit(self):
+                    return None
+
+                def rollback(self):
+                    return None
+
+            return _Conn()
+
+        def putconn(self, conn):
+            with self._lock:
+                self.active -= 1
+
+    def _fake_hydrate(candidates, cur=None, document_max_chars=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    observed_active = {}
+
+    # 1. Parallel execution when pool headroom is available
+    parallel_pool = _TrackedPool(use_barrier=True)
+
+    def _fake_embed(query):
+        observed_active["embedding"] = parallel_pool.active
+        return [0.1, 0.2]
+
+    def _fake_rerank(query, candidates, limit, **kwargs):
+        observed_active["rerank"] = parallel_pool.active
+        return candidates[:limit]
+
+    with (
+        mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 50),
+        mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+        mock.patch.object(main, "db_pool", parallel_pool),
+        mock.patch.object(main, "get_cached_embedding", side_effect=_fake_embed),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+        mock.patch.object(main, "rerank_candidates", side_effect=_fake_rerank),
+    ):
+        parallel_resp = main.search(
+            main.SearchQuery(query="deployment pipeline", category="agent", limit=5, explain=True),
+            token="test",
+        )
+
+    assert parallel_resp["success"] is True
+    assert {r["id"] for r in parallel_resp["results"]} == {1, 2}
+    assert observed_active["embedding"] == 0
+    assert observed_active["rerank"] == 0
+    assert parallel_pool.peak == 2
+    assert parallel_pool.active == 0
+    assert main._parallel_lexical_slots_in_use == 0
+
+    vector_trace = next(t for t in cursor_traces if any("ORDER BY embedding" in s for s in t))
+    lexical_trace = next(t for t in cursor_traces if any("ts_rank_cd" in s for s in t))
+    assert not any("SAVEPOINT" in s for s in vector_trace)
+    assert not any("SAVEPOINT" in s for s in lexical_trace)
+    assert [s for s in lexical_trace if s.startswith("SET LOCAL")] == [
+        f"SET LOCAL statement_timeout = {main.SEARCH_LEXICAL_TIMEOUT_MS}"
+    ]
+    assert [s for s in vector_trace if s.startswith("SET LOCAL")] == [
+        f"SET LOCAL hnsw.ef_search = {main.HNSW_EF_SEARCH}"
+    ]
+
+    # 2. Single-connection fallback when pool headroom is exhausted (small pool)
+    cursor_traces.clear()
+    small_pool = _TrackedPool(use_barrier=False)
+    with (
+        mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 2),
+        mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+        mock.patch.object(main, "db_pool", small_pool),
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+    ):
+        seq_resp = main.search(
+            main.SearchQuery(query="deployment pipeline", category="agent", limit=5, explain=True),
+            token="test",
+        )
+
+    assert seq_resp["success"] is True
+    assert [r["id"] for r in seq_resp["results"]] == [r["id"] for r in parallel_resp["results"]]
+    assert small_pool.peak == 1
+    assert small_pool.checkouts == 1
+    assert small_pool.active == 0
+    assert len(cursor_traces) == 1
+    assert any("SAVEPOINT lexical_search" in s for s in cursor_traces[0])
+
+    # 3. Single-connection fallback when all parallel lexical slots are already occupied
+    cursor_traces.clear()
+    busy_pool = _TrackedPool(use_barrier=False)
+    with (
+        mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 50),
+        mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+        mock.patch.object(main, "_parallel_lexical_slots_in_use", main._parallel_query_slot_limit()),
+        mock.patch.object(main, "db_pool", busy_pool),
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+    ):
+        busy_resp = main.search(
+            main.SearchQuery(query="deployment pipeline", category="agent", limit=5, explain=True),
+            token="test",
+        )
+    assert busy_resp["success"] is True
+    assert busy_pool.peak == 1
+    assert busy_pool.checkouts == 1
+    assert busy_pool.active == 0
+
+
+def test_search_multi_runs_vector_and_lexical_in_parallel_without_savepoints_or_redundant_timeouts():
+    import threading
+
+    barrier = threading.Barrier(2, timeout=2.0)
+    traces_lock = threading.Lock()
+    cursor_traces: list[list[str]] = []
+
+    class _ParallelMultiCursor:
+        def __init__(self):
+            self.sqls: list[str] = []
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            with traces_lock:
+                cursor_traces.append(list(self.sqls))
+            return False
+
+        def execute(self, sql, params=None):
+            self.sqls.append(sql)
+            if "ORDER BY embedding" in sql:
+                barrier.wait()
+                self._rows = [{"id": 10, "created_at": None, "distance": 0.15, "lexical_rank": 0.0}]
+            elif "ts_rank_cd" in sql:
+                barrier.wait()
+                self._rows = [{"id": 11, "created_at": None, "distance": None, "lexical_rank": 0.85}]
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+    @main.contextmanager
+    def _fake_db():
+        yield FakeConnection(_ParallelMultiCursor())
+
+    def _fake_hydrate(candidates, cur=None, document_max_chars=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    main.search_cache.clear()
+    with (
+        mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 50),
+        mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "get_db_connection", side_effect=_fake_db),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+    ):
+        resp = main.search_multi(
+            main.MultiSearchQuery(query="deployment pipeline", categories=["agent"], limit=5, explain=True),
+            token="test",
+        )
+
+    assert resp["success"] is True
+    assert resp["partial"] is False
+    assert resp["timed_out_categories"] == []
+    assert resp["failed_categories"] == []
+    assert {r["id"] for r in resp["results"]} == {10, 11}
+    assert len(main.search_cache) == 1
+    assert main._parallel_lexical_slots_in_use == 0
+
+    vector_trace = next(t for t in cursor_traces if any("ORDER BY embedding" in s for s in t))
+    lexical_trace = next(t for t in cursor_traces if any("ts_rank_cd" in s for s in t))
+    vector_set_locals = [s for s in vector_trace if s.startswith("SET LOCAL")]
+    lexical_set_locals = [s for s in lexical_trace if s.startswith("SET LOCAL")]
+    assert len(vector_set_locals) == 1
+    assert "SET LOCAL statement_timeout =" in vector_set_locals[0]
+    assert f"SET LOCAL hnsw.ef_search = {main.HNSW_EF_SEARCH}" in vector_set_locals[0]
+    assert len(lexical_set_locals) == 1
+    assert lexical_set_locals[0].startswith("SET LOCAL statement_timeout = ")
+    assert not any("SAVEPOINT" in s for s in vector_trace)
+    assert not any("SAVEPOINT" in s for s in lexical_trace)
+
+
+def test_search_multi_small_pool_parallel_gating_respects_headroom_bounds():
+    import threading
+
+    categories = ["agent", "emails", "obsidian", "documents", "code"]
+
+    class _QueryCursor:
+        def __init__(self):
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            if "ORDER BY embedding" in sql:
+                time.sleep(0.015)
+                self._rows = [{"id": 1, "created_at": None, "distance": 0.1, "lexical_rank": 0.0}]
+            elif "ts_rank_cd" in sql:
+                time.sleep(0.015)
+                self._rows = [{"id": 2, "created_at": None, "distance": None, "lexical_rank": 0.7}]
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _BoundedPool:
+        def __init__(self, maxconn: int):
+            self.maxconn = maxconn
+            self._lock = threading.Lock()
+            self.in_use = 0
+            self.peak_in_use = 0
+
+        def getconn(self):
+            with self._lock:
+                if self.in_use >= self.maxconn:
+                    raise psycopg2.pool.PoolError("connection pool exhausted")
+                self.in_use += 1
+                self.peak_in_use = max(self.peak_in_use, self.in_use)
+
+            class _Conn:
+                autocommit = False
+
+                def cursor(self):
+                    return _QueryCursor()
+
+                def commit(self):
+                    return None
+
+                def rollback(self):
+                    return None
+
+            return _Conn()
+
+        def putconn(self, conn):
+            with self._lock:
+                self.in_use -= 1
+
+    def _fake_hydrate(candidates, cur=None, document_max_chars=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    for pool_size, expected_workers in ((1, 1), (2, 1), (8, 3)):
+        bounded_pool = _BoundedPool(maxconn=pool_size)
+        with main.search_executor_lock:
+            previous_executor = main.search_executor
+            main.search_executor = None
+
+        try:
+            main.search_cache.clear()
+            with (
+                mock.patch.object(main, "ALLOWED_CATEGORIES", set(categories)),
+                mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", pool_size),
+                mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+                mock.patch.object(main, "db_pool", bounded_pool),
+                mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+                mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+                mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+                mock.patch.object(main, "reranker_model", None),
+            ):
+                resp = main.search_multi(
+                    main.MultiSearchQuery(
+                        query=f"small-pool-real-sql-{pool_size}",
+                        categories=categories,
+                        limit=5,
+                    ),
+                    token="test",
+                )
+                assert main.search_executor._max_workers == expected_workers
+                assert 1 <= bounded_pool.peak_in_use <= expected_workers
+                assert bounded_pool.peak_in_use <= pool_size
+                assert bounded_pool.in_use == 0
+                assert main._parallel_lexical_slots_in_use == 0
+                assert resp["success"] is True
+                assert resp["partial"] is False
+                assert resp["failed_categories"] == []
+                assert resp["timed_out_categories"] == []
+                assert len(resp["results"]) == 5
+                assert len(main.search_cache) == 1
+        finally:
+            with main.search_executor_lock:
+                created_executor = main.search_executor
+                main.search_executor = previous_executor
+            if created_executor is not None:
+                created_executor.shutdown(wait=True)
+
+
+def test_search_and_search_multi_parallel_lexical_query_canceled_isolation():
+    import threading
+
+    traces_lock = threading.Lock()
+    lexical_traces: list[list[str]] = []
+
+    class _CancelingLexicalParallelCursor:
+        def __init__(self):
+            self.sqls: list[str] = []
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            if any("ts_rank_cd" in s for s in self.sqls):
+                with traces_lock:
+                    lexical_traces.append(list(self.sqls))
+            return False
+
+        def execute(self, sql, params=None):
+            self.sqls.append(sql)
+            if "ORDER BY embedding" in sql:
+                self._rows = [{"id": 77, "created_at": None, "distance": 0.12, "lexical_rank": 0.0}]
+            elif "ts_rank_cd" in sql:
+                raise psycopg2.errors.QueryCanceled("canceling statement due to statement timeout")
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+    @main.contextmanager
+    def _fake_db():
+        yield FakeConnection(_CancelingLexicalParallelCursor())
+
+    def _fake_hydrate(candidates, cur=None, document_max_chars=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    main.search_cache.clear()
+    with (
+        mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 50),
+        mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "get_db_connection", side_effect=_fake_db),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+    ):
+        single_resp = main.search(
+            main.SearchQuery(query="deployment pipeline", category="agent", limit=5, explain=True),
+            token="test",
+        )
+        multi_resp = main.search_multi(
+            main.MultiSearchQuery(query="deployment pipeline", categories=["agent"], limit=5, explain=True),
+            token="test",
+        )
+
+    assert single_resp["success"] is True
+    assert [r["id"] for r in single_resp["results"]] == [77]
+    assert single_resp["explanation"]["lexical_timed_out"] is True
+    assert single_resp["explanation"]["budget_timed_out"] is False
+
+    assert multi_resp["success"] is True
+    assert [r["id"] for r in multi_resp["results"]] == [77]
+    assert multi_resp["partial"] is True
+    assert multi_resp["timed_out_categories"] == []
+    assert multi_resp["failed_categories"] == []
+    assert multi_resp["explanation"]["lexical_timed_out"] is True
+    assert len(main.search_cache) == 0
+    assert main._parallel_lexical_slots_in_use == 0
+    assert len(lexical_traces) == 2
+    for trace in lexical_traces:
+        assert not any("SAVEPOINT" in s for s in trace)
+
+
+def test_search_parallel_lexical_syntax_error_isolation():
+    class _SyntaxErrorParallelCursor:
+        def __init__(self):
+            self.sqls: list[str] = []
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            self.sqls.append(sql)
+            if "ORDER BY embedding" in sql:
+                self._rows = [{"id": 55, "created_at": None, "distance": 0.2, "lexical_rank": 0.0}]
+            elif "ts_rank_cd" in sql:
+                raise psycopg2.errors.SyntaxError("syntax error in tsquery")
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+    @main.contextmanager
+    def _fake_db():
+        yield FakeConnection(_SyntaxErrorParallelCursor())
+
+    def _fake_hydrate(candidates, cur=None, document_max_chars=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    with (
+        mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 50),
+        mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "get_db_connection", side_effect=_fake_db),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+    ):
+        resp = main.search(
+            main.SearchQuery(query="deployment pipeline", category="agent", limit=5, explain=True),
+            token="test",
+        )
+
+    assert resp["success"] is True
+    assert [r["id"] for r in resp["results"]] == [55]
+    assert resp["explanation"]["lexical_timed_out"] is False
+    assert main._parallel_lexical_slots_in_use == 0
+
 
