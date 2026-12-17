@@ -1733,12 +1733,52 @@ class MCPBearerMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+_mail_action_client: httpx.AsyncClient | None = None
+_mail_source_client: httpx.AsyncClient | None = None
+
+
+def _get_mail_action_client() -> httpx.AsyncClient:
+    global _mail_action_client
+    if _mail_action_client is None or _mail_action_client.is_closed:
+        _mail_action_client = httpx.AsyncClient(timeout=65, trust_env=False)
+    return _mail_action_client
+
+
+def _get_mail_source_client() -> httpx.AsyncClient:
+    global _mail_source_client
+    if _mail_source_client is None or _mail_source_client.is_closed:
+        _mail_source_client = httpx.AsyncClient(timeout=40, trust_env=False)
+    return _mail_source_client
+
+
+async def _close_mail_clients() -> None:
+    global _mail_action_client, _mail_source_client
+    action_client, _mail_action_client = _mail_action_client, None
+    source_client, _mail_source_client = _mail_source_client, None
+    errors: list[Exception] = []
+    for client in (action_client, source_client):
+        if client is not None and not client.is_closed:
+            try:
+                await client.aclose()
+            except Exception as exc:
+                errors.append(exc)
+    if errors:
+        raise errors[0]
+
+
 @contextlib.asynccontextmanager
 async def lifespan(_: FastAPI):
     verify_configuration()
-    async with mcp.session_manager.run():
-        yield
-    await backend.close()
+    _get_mail_action_client()
+    _get_mail_source_client()
+    try:
+        async with mcp.session_manager.run():
+            yield
+    finally:
+        try:
+            await _close_mail_clients()
+        finally:
+            await backend.close()
 
 
 app = FastAPI(title="Personal Memory Hub Gateway", version="0.1.0", lifespan=lifespan)
@@ -1761,9 +1801,9 @@ async def mail_action(action: str, request: Request):
             raise HTTPException(413, "Mail request too large")
         body.extend(part)
     try:
-        async with httpx.AsyncClient(timeout=65, trust_env=False) as client:
-            result = await client.post(f"{origin}/{action}", content=bytes(body),
-                                       headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        client = _get_mail_action_client()
+        result = await client.post(f"{origin}/{action}", content=bytes(body),
+                                   headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     except httpx.HTTPError:
         raise HTTPException(503, "Mail service unavailable. Check history before retrying.") from None
     return Response(result.content, status_code=result.status_code, media_type="application/json",
@@ -1802,9 +1842,9 @@ async def mail_source(memory_id: str, suffix: str):
     if not origin:
         raise HTTPException(404, "Mail originals disabled")
     try:
-        async with httpx.AsyncClient(timeout=40, trust_env=False) as client:
-            response = await client.get(f"{origin}/emails/{memory_id}/{suffix}",
-                                        headers={"Authorization": f"Bearer {BACKEND_TOKEN}"})
+        client = _get_mail_source_client()
+        response = await client.get(f"{origin}/emails/{memory_id}/{suffix}",
+                                    headers={"Authorization": f"Bearer {BACKEND_TOKEN}"})
     except httpx.HTTPError as exc:
         raise HTTPException(503, "Mailbox unreachable") from exc
     if response.status_code != 200:

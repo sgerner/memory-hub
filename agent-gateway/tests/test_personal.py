@@ -577,5 +577,86 @@ def test_explain_mode_knowledge_search_and_focus_context(client, monkeypatch):
         assert b"secret_signal" not in raw
 
 
+def test_upstream_reuses_lifespan_client_and_closes_on_shutdown(tmp_path, monkeypatch):
+    import importlib
+
+    importlib.reload(p)
+    monkeypatch.setattr(p, "STATE", tmp_path)
+    monkeypatch.setattr(p, "POLICY", tmp_path / "agents.json")
+    monkeypatch.setenv("MEMORY_GATEWAY_TOKEN", "gw-secret")
+    p.POLICY.write_text(json.dumps({
+        "one": dict(GRANT, allow=["knowledge.search", "operations.ready"]),
+    }))
+
+    created = []
+    calls = []
+    real_async_client = httpx.AsyncClient
+
+    class TrackingAsyncClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            self.init_kwargs = kwargs
+            created.append(self)
+            super().__init__(*args, **kwargs)
+
+        async def request(self, method, url, *, headers=None, params=None, json=None):
+            calls.append((self, method, url, headers, params, json))
+            return httpx.Response(200, json={"ok": True, "results": []})
+
+    monkeypatch.setattr(httpx, "AsyncClient", TrackingAsyncClient)
+
+    with TestClient(p.app, base_url="http://localhost:3122", headers=HEADER) as c:
+        assert len(created) == 1
+        first_client = created[0]
+        assert first_client.init_kwargs == {"timeout": 70, "trust_env": False}
+        assert not first_client.is_closed
+
+        assert c.post("/tools/operations", json={"action": "ready", "args": {}}).status_code == 200
+        assert c.post("/tools/knowledge", json={"action": "search", "args": {"query": "test"}}).status_code == 200
+        assert c.post("/tools/operations", json={"action": "ready", "args": {}}).status_code == 200
+
+        assert len(created) == 1
+        assert len(calls) == 3
+        assert all(call_client is first_client for call_client, *_ in calls)
+        assert all(headers["Authorization"] == "Bearer gw-secret" for _, _, _, headers, _, _ in calls)
+
+    assert first_client.is_closed
+    assert p._upstream_client is None
+
+    # Subsequent lifespan creates a fresh client and closes it on exit
+    import contextlib
+
+    @contextlib.asynccontextmanager
+    async def noop_session_manager():
+        yield
+
+    monkeypatch.setattr(p.mcp.session_manager, "run", noop_session_manager)
+    with TestClient(p.app, base_url="http://localhost:3122", headers=HEADER) as c:
+        assert len(created) == 2
+        second_client = created[1]
+        assert second_client is not first_client
+        assert not second_client.is_closed
+        assert c.post("/tools/operations", json={"action": "ready", "args": {}}).status_code == 200
+        assert calls[-1][0] is second_client
+
+    assert second_client.is_closed
+    assert p._upstream_client is None
+
+    # Lazy creation outside lifespan reuses one client until closed
+    async def run_lazy():
+        r1 = await p.upstream("/ready")
+        r2 = await p.upstream("/ready")
+        assert r1["ok"] and r2["ok"]
+        assert len(created) == 3
+        lazy_client = created[2]
+        assert lazy_client.init_kwargs == {"timeout": 70, "trust_env": False}
+        assert calls[-2][0] is lazy_client and calls[-1][0] is lazy_client
+        await p._close_upstream_client()
+        assert lazy_client.is_closed
+        assert p._upstream_client is None
+
+    asyncio.run(run_lazy())
+
+
+
 
 
