@@ -477,7 +477,8 @@ class GitHubWorkerTests(unittest.TestCase):
                     self.assertEqual(len(post_calls), 1)
                     self.assertTrue(post_calls[0][0].endswith("/update"))
                     self.assertEqual(post_calls[0][1]["id"], "2")
-                    self.assertEqual(post_calls[0][1]["metadata"]["updated_at"], "2026-05-02T12:00:00Z")
+                    self.assertEqual(post_calls[0][1]["metadata"]["github_updated_at"], "2026-05-02T12:00:00Z")
+                    self.assertNotIn("updated_at", post_calls[0][1]["metadata"])
 
                     persisted = json.loads(state_path.read_text(encoding="utf-8"))
                     self.assertEqual(persisted["file_101_src/tracked.py"], {"sha": "sha-tracked", "memory_id": "260"})
@@ -940,6 +941,191 @@ class GitHubWorkerTests(unittest.TestCase):
             self.assertEqual(files_indexed, 0)
             self.assertEqual(issues_indexed, 0)
             self.assertEqual(state_replaces["count"], 0)
+
+    def test_index_issues_and_prs_sends_github_updated_at_and_omits_updated_at(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state = {}
+            repo = self._sample_repo()
+            settings = {"content_limit": 100000, "issues_per_repo": 50}
+            issues_payload = [
+                {
+                    "id": 901,
+                    "number": 7,
+                    "title": "New issue",
+                    "state": "open",
+                    "updated_at": "2026-05-10T08:30:00Z",
+                    "user": {"login": "octocat"},
+                    "body": "Details",
+                    "html_url": "https://github.com/octo/demo/issues/7",
+                }
+            ]
+            requests_seen = []
+
+            def fake_memory_post(url, json=None, timeout=35):
+                requests_seen.append((url, dict(json)))
+                return _FakeResponse(200, {"memory": {"id": "mem-901"}})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "github_api_get", return_value=issues_payload),
+                patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
+            ):
+                indexed = worker.index_issues_and_prs(repo, state, settings, "tok")
+
+            self.assertEqual(indexed, 1)
+            self.assertEqual(len(requests_seen), 1)
+            sent_meta = requests_seen[0][1]["metadata"]
+            self.assertEqual(sent_meta["github_updated_at"], "2026-05-10T08:30:00Z")
+            self.assertNotIn("updated_at", sent_meta)
+            self.assertEqual(
+                state["issue_901"],
+                {"updated_at": "2026-05-10T08:30:00Z", "memory_id": "mem-901"},
+            )
+
+    def test_fetch_memories_from_api_prefers_github_updated_at_and_falls_back_to_updated_at(self):
+        backend_rows = [
+            {
+                "id": 20,
+                "document": "x",
+                "metadata": {
+                    "source": "github",
+                    "type": "github_discussion",
+                    "uid": "issue_601",
+                    "github_updated_at": "2026-05-10T09:00:00Z",
+                    "updated_at": "1715331600.123",
+                },
+            },
+            {
+                "id": 19,
+                "document": "x",
+                "metadata": {
+                    "source": "github",
+                    "type": "github_discussion",
+                    "uid": "issue_602",
+                    "updated_at": "2026-05-09T08:00:00Z",
+                },
+            },
+            {
+                "id": 18,
+                "document": "x",
+                "metadata": {
+                    "source": "github",
+                    "type": "github_discussion",
+                    "uid": "issue_603",
+                },
+            },
+        ]
+
+        def fake_memory_get(url, params=None, timeout=35):
+            return _FakeResponse(200, {"success": True, "memories": backend_rows})
+
+        with patch.object(worker.memory_session, "get", side_effect=fake_memory_get):
+            rebuilt = worker.fetch_memories_from_api()
+
+        self.assertEqual(
+            rebuilt["issue_601"],
+            {"updated_at": "2026-05-10T09:00:00Z", "memory_id": "20"},
+        )
+        self.assertEqual(
+            rebuilt["issue_602"],
+            {"updated_at": "2026-05-09T08:00:00Z", "memory_id": "19"},
+        )
+        self.assertEqual(
+            rebuilt["issue_603"],
+            {"updated_at": None, "memory_id": "18"},
+        )
+
+    def test_run_cycle_indexes_multiple_repos_when_first_repo_has_issues(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            status_path = Path(tmpdir) / "status" / "github.json"
+            repo1 = {
+                "id": 101,
+                "full_name": "octo/repo1",
+                "pushed_at": "2026-05-01T12:00:00Z",
+                "default_branch": "main",
+                "language": "Python",
+            }
+            repo2 = {
+                "id": 102,
+                "full_name": "octo/repo2",
+                "pushed_at": "2026-05-02T12:00:00Z",
+                "default_branch": "main",
+                "language": "Python",
+            }
+            encoded = base64.b64encode(b"print('ok')").decode("ascii")
+
+            def fake_github_get(url, headers=None, timeout=20):
+                if "/user/repos" in url:
+                    return _FakeResponse(200, [repo1, repo2])
+                if "/repos/octo/repo1/git/trees/" in url:
+                    return _FakeResponse(
+                        200,
+                        {"tree": [{"type": "blob", "path": "a.py", "sha": "sha-a"}]},
+                    )
+                if "/repos/octo/repo2/git/trees/" in url:
+                    return _FakeResponse(
+                        200,
+                        {"tree": [{"type": "blob", "path": "b.py", "sha": "sha-b"}]},
+                    )
+                if "/git/blobs/" in url:
+                    return _FakeResponse(200, {"content": encoded})
+                if "/repos/octo/repo1/issues?" in url:
+                    return _FakeResponse(
+                        200,
+                        [
+                            {
+                                "id": 801,
+                                "number": 1,
+                                "title": "First repo issue",
+                                "state": "open",
+                                "updated_at": "2026-05-01T12:10:00Z",
+                                "user": {"login": "octocat"},
+                                "body": "Issue body",
+                                "html_url": "https://github.com/octo/repo1/issues/1",
+                            }
+                        ],
+                    )
+                if "/repos/octo/repo2/issues?" in url:
+                    return _FakeResponse(200, [])
+                raise AssertionError(f"Unexpected GitHub URL: {url}")
+
+            post_calls = []
+            next_id = {"value": 100}
+
+            def fake_memory_post(url, json=None, timeout=35):
+                payload = dict(json or {})
+                post_calls.append((url, payload))
+                meta = payload.get("metadata") or {}
+                if "updated_at" in meta:
+                    return _FakeResponse(500, {"detail": 'column "updated_at" specified more than once'})
+                next_id["value"] += 1
+                return _FakeResponse(200, {"success": True, "memory": {"id": str(next_id["value"])}})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
+            ):
+                outcome = worker.run_cycle(
+                    settings={"content_limit": 100000, "issues_per_repo": 50},
+                    token="tok",
+                )
+
+            self.assertEqual(outcome, "idle")
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["status"], "idle")
+            persisted = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIn("file_101_a.py", persisted)
+            self.assertIn("issue_801", persisted)
+            self.assertIn("file_102_b.py", persisted)
+            self.assertEqual(persisted["issue_801"]["updated_at"], "2026-05-01T12:10:00Z")
+            issue_posts = [p for _, p in post_calls if (p.get("metadata") or {}).get("type") == "github_discussion"]
+            self.assertEqual(len(issue_posts), 1)
+            self.assertEqual(issue_posts[0]["metadata"]["github_updated_at"], "2026-05-01T12:10:00Z")
+            self.assertNotIn("updated_at", issue_posts[0]["metadata"])
 
 if __name__ == "__main__":
     unittest.main()
