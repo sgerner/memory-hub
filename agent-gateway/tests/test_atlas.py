@@ -485,6 +485,7 @@ def test_read_actions_use_constant_selects_and_skip_redundant_ddl(
 
     cases = [
         ("sources", {}, 2),
+        ("sources", {"person": "Person 000"}, 3),
         ("facts", {}, 2),
         ("people", {}, 3),
         ("projects", {}, 3),
@@ -568,6 +569,19 @@ def test_secondary_indexes_eliminate_table_scans(tmp_path):
             "SELECT id FROM entities WHERE created_from_category=? AND created_from_id=?",
             ("documents", "d1"),
         ),
+        (
+            "SELECT category,id,title,text,url,occurred_at,ingested_by FROM sources "
+            "WHERE (category,id) IN (SELECT category,source_id FROM source_entities WHERE type=? AND entity_id=?) "
+            "ORDER BY occurred_at DESC,category,id LIMIT ?",
+            ("person", 1, 50),
+        ),
+        (
+            "SELECT category,id,title,text,url,occurred_at,ingested_by FROM sources "
+            "WHERE (category,id) IN (SELECT category,source_id FROM source_entities WHERE type=? AND entity_id=?) "
+            "AND (category,id) IN (SELECT category,source_id FROM source_entities WHERE type=? AND entity_id=?) "
+            "ORDER BY occurred_at DESC,category,id LIMIT ?",
+            ("person", 1, "project", 2, 50),
+        ),
     ]
     conn = sqlite3.connect(path)
     try:
@@ -578,6 +592,14 @@ def test_secondary_indexes_eliminate_table_scans(tmp_path):
             ]
             assert not any("SCAN " in detail for detail in plan), (
                 f"Unexpected full table SCAN for {sql}: {plan}"
+            )
+        for sql, params in audited[-2:]:
+            plan = [
+                row[3]
+                for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+            ]
+            assert any("linked_entity" in detail for detail in plan), (
+                f"Expected linked_entity index usage for {sql}: {plan}"
             )
     finally:
         conn.close()
@@ -629,4 +651,131 @@ def test_opportunities_later_project_mentions_deduplicates_multi_project_items(t
     items = atlas.run(path, "one", "opportunities", {"query": "roadmap plan"})["items"]
     assert items[0]["id"] == "stale-plan"
     assert items[0]["evidence"]["later_project_mentions"] == 2
+
+
+def test_sources_entity_filters_preserve_merged_and_combined_results(tmp_path):
+    path = tmp_path / "atlas.sqlite"
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "category": "documents",
+            "id": "s1",
+            "title": "Kickoff",
+            "text": "Initial scope",
+            "occurred_at": "2026-01-01",
+            "people": ["Al"],
+            "projects": ["ProjA"],
+        },
+    )
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "category": "emails",
+            "id": "s2",
+            "title": "Follow-up",
+            "text": "Second milestone",
+            "occurred_at": "2026-01-02",
+            "people": ["Alex"],
+            "projects": ["Project Alpha"],
+        },
+    )
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "category": "documents",
+            "id": "s3",
+            "title": "Final review",
+            "text": "Launch readiness",
+            "occurred_at": "2026-01-03",
+            "people": ["Alexandra"],
+            "projects": ["Other"],
+        },
+    )
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "category": "emails",
+            "id": "s4",
+            "title": "Unrelated",
+            "text": "Different team",
+            "occurred_at": "2026-01-04",
+            "people": ["Jordan"],
+            "projects": ["Other"],
+        },
+    )
+    # Record-only entity with zero linked sources.
+    atlas.run(
+        path,
+        "one",
+        "record",
+        {
+            "id": "r-only",
+            "kind": "fact",
+            "title": "Record-only person",
+            "text": "No sources attached",
+            "occurred_at": "2026-01-05",
+            "people": ["NoSources"],
+        },
+    )
+
+    # Multi-hop person merge: Al -> Alex -> Alexandra
+    atlas.run(path, "one", "merge", {"type": "person", "from": "Al", "into": "Alex"})
+    atlas.run(
+        path, "one", "merge", {"type": "person", "from": "Alex", "into": "Alexandra"}
+    )
+    # Single-hop project merge: ProjA -> Project Alpha
+    atlas.run(
+        path,
+        "one",
+        "merge",
+        {"type": "project", "from": "ProjA", "into": "Project Alpha"},
+    )
+
+    # Querying by root, first-hop alias, and second-hop alias returns identical ordered results.
+    by_root = atlas.run(path, "one", "sources", {"person": "Alexandra"})["items"]
+    by_hop1 = atlas.run(path, "one", "sources", {"person": "Alex"})["items"]
+    by_hop2 = atlas.run(path, "one", "sources", {"person": "Al"})["items"]
+    assert [item["id"] for item in by_root] == ["s3", "s2", "s1"]
+    assert by_hop1 == by_root
+    assert by_hop2 == by_root
+
+    # Combined person + project filter works with root names and merged aliases.
+    combined_root = atlas.run(
+        path,
+        "one",
+        "sources",
+        {"person": "Alexandra", "project": "Project Alpha"},
+    )["items"]
+    combined_aliases = atlas.run(
+        path,
+        "one",
+        "sources",
+        {"person": "Al", "project": "ProjA"},
+    )["items"]
+    assert [item["id"] for item in combined_root] == ["s2", "s1"]
+    assert combined_aliases == combined_root
+    assert combined_root[0]["people"] == ["Alexandra"]
+    assert combined_root[0]["projects"] == ["Project Alpha"]
+
+    # Entity with zero linked sources and unknown entity both return empty list.
+    assert atlas.run(path, "one", "sources", {"person": "NoSources"})["items"] == []
+    assert atlas.run(path, "one", "sources", {"person": "Missing"})["items"] == []
+    assert (
+        atlas.run(
+            path,
+            "one",
+            "sources",
+            {"person": "Alexandra", "project": "Missing"},
+        )["items"]
+        == []
+    )
+
 
