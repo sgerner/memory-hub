@@ -5,6 +5,8 @@ import math
 import os
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -131,6 +133,8 @@ class GitHubWorkerTests(unittest.TestCase):
             with (
                 patch.object(worker, "STATE_PATH", str(state_path)),
                 patch.object(worker, "STATE_FLUSH_INTERVAL", 1),
+                patch.object(worker, "GITHUB_INDEX_CONCURRENCY", 1),
+                patch.object(worker, "GITHUB_MEMORY_PUSH_CONCURRENCY", None),
                 patch.object(worker, "github_api_get", side_effect=fake_github_get),
                 patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
             ):
@@ -823,6 +827,8 @@ class GitHubWorkerTests(unittest.TestCase):
                     with (
                         patch.object(worker, "STATE_PATH", str(state_path)),
                         patch.object(worker, "STATUS_PATH", str(status_path)),
+                        patch.object(worker, "GITHUB_INDEX_CONCURRENCY", 1),
+                        patch.object(worker, "GITHUB_MEMORY_PUSH_CONCURRENCY", None),
                         patch.object(worker.github_session, "get", side_effect=fake_github_get),
                         patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
                         patch.object(worker.time, "sleep") as sleep_mock,
@@ -1127,6 +1133,422 @@ class GitHubWorkerTests(unittest.TestCase):
             self.assertEqual(len(issue_posts), 1)
             self.assertEqual(issue_posts[0]["metadata"]["github_updated_at"], "2026-05-01T12:10:00Z")
             self.assertNotIn("updated_at", issue_posts[0]["metadata"])
+
+    def test_concurrent_indexing_overlaps_requests_respects_caps_and_matches_sequential_output(self):
+        repo = self._sample_repo()
+        settings = {"content_limit": 24, "issues_per_repo": 50}
+        tree_entries = [
+            {"type": "tree", "path": "src", "sha": "tree-1"},
+            {"type": "blob", "path": "node_modules/ignored.js", "sha": "sha-ign-dir"},
+            {"type": "blob", "path": "assets/logo.png", "sha": "sha-ign-ext"},
+            {"type": "blob", "path": "src/unchanged.py", "sha": "sha-unchanged"},
+        ]
+        blob_contents = {}
+        for idx in range(24):
+            path = f"src/mod_{idx:02d}.py"
+            sha = f"sha-{idx:02d}"
+            tree_entries.append({"type": "blob", "path": path, "sha": sha})
+            raw_text = f"def fn_{idx}(): return '{'x' * 40}'\n"
+            blob_contents[sha] = base64.b64encode(raw_text.encode("utf-8")).decode("ascii")
+
+        def run_with_concurrency(blob_cap, push_cap, delay_s):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state_path = Path(tmpdir) / "config" / "state.json"
+                state = {
+                    "file_101_src/unchanged.py": {"sha": "sha-unchanged", "memory_id": "mem-unchanged"},
+                    "file_101_src/mod_00.py": {"sha": "sha-old-00", "memory_id": "mem-existing-00"},
+                    "file_101_src/mod_05.py": {"sha": "sha-old-05", "memory_id": "mem-existing-05"},
+                }
+                progress = {"files_indexed": 0, "discussions_indexed": 0}
+                metrics_lock = threading.Lock()
+                metrics = {
+                    "in_flight_blobs": 0,
+                    "max_in_flight_blobs": 0,
+                    "in_flight_pushes": 0,
+                    "max_in_flight_pushes": 0,
+                    "in_flight_total": 0,
+                    "max_in_flight_total": 0,
+                }
+                payloads_by_path = {}
+
+                def fake_github_get(url, headers=None, timeout=20):
+                    if "/git/trees/" in url:
+                        return _FakeResponse(200, {"tree": tree_entries})
+                    if "/git/blobs/" in url:
+                        sha = url.rsplit("/", 1)[-1]
+                        with metrics_lock:
+                            metrics["in_flight_blobs"] += 1
+                            metrics["in_flight_total"] += 1
+                            metrics["max_in_flight_blobs"] = max(
+                                metrics["max_in_flight_blobs"], metrics["in_flight_blobs"]
+                            )
+                            metrics["max_in_flight_total"] = max(
+                                metrics["max_in_flight_total"], metrics["in_flight_total"]
+                            )
+                        try:
+                            if delay_s > 0:
+                                time.sleep(delay_s)
+                            return _FakeResponse(200, {"content": blob_contents[sha]})
+                        finally:
+                            with metrics_lock:
+                                metrics["in_flight_blobs"] -= 1
+                                metrics["in_flight_total"] -= 1
+                    raise AssertionError(f"Unexpected GitHub URL: {url}")
+
+                def fake_memory_post(url, json=None, timeout=35):
+                    body = dict(json or {})
+                    path = body["metadata"]["path"]
+                    with metrics_lock:
+                        metrics["in_flight_pushes"] += 1
+                        metrics["in_flight_total"] += 1
+                        metrics["max_in_flight_pushes"] = max(
+                            metrics["max_in_flight_pushes"], metrics["in_flight_pushes"]
+                        )
+                        metrics["max_in_flight_total"] = max(
+                            metrics["max_in_flight_total"], metrics["in_flight_total"]
+                        )
+                    try:
+                        if delay_s > 0:
+                            time.sleep(delay_s)
+                        with metrics_lock:
+                            payloads_by_path[path] = (url.rsplit("/", 1)[-1], body)
+                        if url.endswith("/update"):
+                            return _FakeResponse(200, {"success": True})
+                        return _FakeResponse(201, {"memory": {"id": f"mem-{path}"}})
+                    finally:
+                        with metrics_lock:
+                            metrics["in_flight_pushes"] -= 1
+                            metrics["in_flight_total"] -= 1
+
+                with (
+                    patch.object(worker, "STATE_PATH", str(state_path)),
+                    patch.object(worker, "GITHUB_INDEX_CONCURRENCY", blob_cap),
+                    patch.object(worker, "GITHUB_MEMORY_PUSH_CONCURRENCY", push_cap),
+                    patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                    patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
+                ):
+                    indexed = worker.index_repo_content(repo, state, settings, "tok", progress=progress)
+
+                persisted = json.loads(state_path.read_text(encoding="utf-8"))
+                return indexed, progress, persisted, payloads_by_path, metrics
+
+        seq_indexed, seq_progress, seq_state, seq_payloads, seq_metrics = run_with_concurrency(1, None, 0.0)
+        conc_indexed, conc_progress, conc_state, conc_payloads, conc_metrics = run_with_concurrency(4, 3, 0.006)
+
+        self.assertEqual(seq_indexed, 24)
+        self.assertEqual(conc_indexed, seq_indexed)
+        self.assertEqual(conc_progress, seq_progress)
+        self.assertEqual(conc_state, seq_state)
+        self.assertEqual(conc_payloads, seq_payloads)
+
+        # Regression guard: concurrent execution must overlap requests (max_in_flight > 1)
+        # while strictly respecting both configured concurrency caps.
+        self.assertEqual(seq_metrics["max_in_flight_total"], 1)
+        self.assertGreater(conc_metrics["max_in_flight_blobs"], 1)
+        self.assertLessEqual(conc_metrics["max_in_flight_blobs"], 4)
+        self.assertGreater(conc_metrics["max_in_flight_pushes"], 1)
+        self.assertLessEqual(conc_metrics["max_in_flight_pushes"], 3)
+        self.assertGreater(conc_metrics["max_in_flight_total"], 1)
+
+    def test_concurrent_throttling_and_transient_errors_abort_early_without_sleep(self):
+        cases = [
+            ("blob_403_ratelimit", "blob", _FakeResponse(403, {"message": "API rate limit exceeded"}, text="API rate limit exceeded", headers={"X-RateLimit-Remaining": "0"})),
+            ("blob_429", "blob", _FakeResponse(429, {"message": "Too Many Requests"}, text="Too Many Requests", headers={"Retry-After": "60"})),
+            ("blob_503", "blob", _FakeResponse(503, {"message": "Service Unavailable"}, text="Service Unavailable")),
+            ("memory_503", "memory", _FakeResponse(503, {"detail": "AgentMemory unavailable"}, text="Service Unavailable")),
+        ]
+        for case_name, fail_stage, error_response in cases:
+            with self.subTest(case=case_name):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    state_path = Path(tmpdir) / "config" / "state.json"
+                    status_path = Path(tmpdir) / "status" / "github-worker.json"
+                    repo = self._sample_repo()
+                    encoded = base64.b64encode(b"print('ok')").decode("ascii")
+                    tree = [
+                        {"type": "blob", "path": f"src/f_{idx:02d}.py", "sha": f"sha-{idx:02d}"}
+                        for idx in range(24)
+                    ]
+                    lock = threading.Lock()
+                    blob_calls = []
+                    push_calls = []
+                    ok_pushed = threading.Event()
+                    real_sleep = time.sleep
+
+                    def fake_github_get(url, headers=None, timeout=20):
+                        if "/user/repos" in url:
+                            return _FakeResponse(200, [repo])
+                        if "/git/trees/" in url:
+                            return _FakeResponse(200, {"tree": tree})
+                        if "/git/blobs/" in url:
+                            sha = url.rsplit("/", 1)[-1]
+                            with lock:
+                                blob_calls.append(sha)
+                            if fail_stage == "blob" and sha == "sha-01":
+                                ok_pushed.wait(timeout=1.0)
+                                return error_response
+                            if sha != "sha-00":
+                                real_sleep(0.01)
+                            return _FakeResponse(200, {"content": encoded})
+                        raise AssertionError(f"Should have aborted before calling {url}")
+
+                    def fake_memory_post(url, json=None, timeout=35):
+                        path = (json or {})["metadata"]["path"]
+                        with lock:
+                            push_calls.append(path)
+                        if path == "src/f_00.py":
+                            ok_pushed.set()
+                            return _FakeResponse(201, {"memory": {"id": "mem-00"}})
+                        if fail_stage == "memory" and path == "src/f_01.py":
+                            ok_pushed.wait(timeout=1.0)
+                            return error_response
+                        real_sleep(0.01)
+                        return _FakeResponse(201, {"memory": {"id": f"mem-{path}"}})
+
+                    with (
+                        patch.object(worker, "STATE_PATH", str(state_path)),
+                        patch.object(worker, "STATUS_PATH", str(status_path)),
+                        patch.object(worker, "GITHUB_INDEX_CONCURRENCY", 4),
+                        patch.object(worker, "GITHUB_MEMORY_PUSH_CONCURRENCY", 4),
+                        patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                        patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
+                        patch.object(worker.time, "sleep") as sleep_mock,
+                    ):
+                        outcome = worker.run_cycle(
+                            settings={"content_limit": 100000, "issues_per_repo": 50},
+                            token="tok",
+                        )
+
+                    self.assertEqual(outcome, "deferred")
+                    sleep_mock.assert_not_called()
+                    # Sliding window + stop_fetching prevents submitting the remaining backlog.
+                    self.assertLess(len(blob_calls), len(tree))
+
+                    saved = json.loads(state_path.read_text(encoding="utf-8"))
+                    self.assertEqual(saved["file_101_src/f_00.py"], {"sha": "sha-00", "memory_id": "mem-00"})
+                    self.assertNotIn("repo_meta_101", saved)
+
+                    status = json.loads(status_path.read_text(encoding="utf-8"))
+                    self.assertEqual(status["status"], "deferred")
+                    self.assertTrue(status.get("last_error"))
+                    self.assertGreaterEqual(status["items_processed"], 1)
+                    self.assertNotIn("last_success_at", status)
+
+    def test_throttled_blob_fetch_drains_already_fetched_inflight_and_queued_items_before_deferring(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            status_path = Path(tmpdir) / "status" / "github-worker.json"
+            repo = self._sample_repo()
+            encoded = base64.b64encode(b"print('ok')").decode("ascii")
+            tree = [
+                {"type": "blob", "path": f"src/f_{idx:02d}.py", "sha": f"sha-{idx:02d}"}
+                for idx in range(12)
+            ]
+            lock = threading.Lock()
+            blob_calls = []
+            push_calls = []
+            throttled = threading.Event()
+            push_0_started = threading.Event()
+
+            def fake_github_get(url, headers=None, timeout=20):
+                if "/user/repos" in url:
+                    return _FakeResponse(200, [repo])
+                if "/git/trees/" in url:
+                    return _FakeResponse(200, {"tree": tree})
+                if "/git/blobs/" in url:
+                    sha = url.rsplit("/", 1)[-1]
+                    with lock:
+                        blob_calls.append(sha)
+                    if sha == "sha-00":
+                        # Finishes immediately and enters push_pool (push_concurrency=1).
+                        return _FakeResponse(200, {"content": encoded})
+                    if sha == "sha-01":
+                        # Finishes after sha-00 starts pushing so it is queued in ready_to_push
+                        # when sha-03 hits 429.
+                        push_0_started.wait(timeout=1.0)
+                        return _FakeResponse(200, {"content": encoded})
+                    if sha == "sha-02":
+                        # Remains in-flight until AFTER sha-03 triggers 429, then succeeds.
+                        throttled.wait(timeout=1.0)
+                        return _FakeResponse(200, {"content": encoded})
+                    if sha == "sha-03":
+                        push_0_started.wait(timeout=1.0)
+                        throttled.set()
+                        return _FakeResponse(
+                            429,
+                            {"message": "Too Many Requests"},
+                            text="Too Many Requests",
+                            headers={"Retry-After": "60"},
+                        )
+                    return _FakeResponse(200, {"content": encoded})
+                raise AssertionError(f"Unexpected GitHub URL: {url}")
+
+            def fake_memory_post(url, json=None, timeout=35):
+                path = (json or {})["metadata"]["path"]
+                with lock:
+                    push_calls.append(path)
+                if path == "src/f_00.py":
+                    push_0_started.set()
+                    # Hold the single push worker until sha-03 has triggered throttling so
+                    # sha-01 is queued in ready_to_push and sha-02 is still in-flight.
+                    throttled.wait(timeout=1.0)
+                return _FakeResponse(201, {"memory": {"id": f"mem-{path}"}})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "GITHUB_INDEX_CONCURRENCY", 4),
+                patch.object(worker, "GITHUB_MEMORY_PUSH_CONCURRENCY", 1),
+                patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
+                patch.object(worker.time, "sleep") as sleep_mock,
+            ):
+                outcome = worker.run_cycle(
+                    settings={"content_limit": 100000, "issues_per_repo": 50},
+                    token="tok",
+                )
+
+            self.assertEqual(outcome, "deferred")
+            sleep_mock.assert_not_called()
+            # No new fetches scheduled beyond the initial window.
+            self.assertLess(len(blob_calls), len(tree))
+            self.assertNotIn("sha-05", blob_calls)
+
+            # All three already-fetched files (in-flight push, queued ready_to_push,
+            # and in-flight blob that succeeded) must be pushed and checkpointed.
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved["file_101_src/f_00.py"],
+                {"sha": "sha-00", "memory_id": "mem-src/f_00.py"},
+            )
+            self.assertEqual(
+                saved["file_101_src/f_01.py"],
+                {"sha": "sha-01", "memory_id": "mem-src/f_01.py"},
+            )
+            self.assertEqual(
+                saved["file_101_src/f_02.py"],
+                {"sha": "sha-02", "memory_id": "mem-src/f_02.py"},
+            )
+            self.assertNotIn("file_101_src/f_03.py", saved)
+            self.assertNotIn("repo_meta_101", saved)
+
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["status"], "deferred")
+            self.assertGreaterEqual(status["items_processed"], 3)
+            self.assertNotIn("last_success_at", status)
+
+    def test_concurrent_permanent_backend_error_isolates_only_failing_files(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            status_path = Path(tmpdir) / "status" / "github-worker.json"
+            repo = self._sample_repo()
+            encoded = base64.b64encode(b"x = 1").decode("ascii")
+            permanent_codes = {
+                "src/bad_400.py": 400,
+                "src/bad_413.py": 413,
+                "src/bad_422.py": 422,
+            }
+            tree = [
+                {"type": "blob", "path": path, "sha": f"sha-{idx}"}
+                for idx, path in enumerate(
+                    list(permanent_codes.keys()) + [f"src/good_{i}.py" for i in range(9)]
+                )
+            ]
+
+            def fake_github_get(url, headers=None, timeout=20):
+                if "/user/repos" in url:
+                    return _FakeResponse(200, [repo])
+                if "/git/trees/" in url:
+                    return _FakeResponse(200, {"tree": tree})
+                if "/git/blobs/" in url:
+                    return _FakeResponse(200, {"content": encoded})
+                if "/issues?" in url:
+                    return _FakeResponse(200, [])
+                raise AssertionError(f"Unexpected GitHub URL: {url}")
+
+            def fake_memory_post(url, json=None, timeout=35):
+                path = (json or {})["metadata"]["path"]
+                if path in permanent_codes:
+                    code = permanent_codes[path]
+                    return _FakeResponse(code, {"detail": f"permanent {code}"})
+                return _FakeResponse(201, {"memory": {"id": f"mem-{path}"}})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "GITHUB_INDEX_CONCURRENCY", 4),
+                patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
+            ):
+                outcome = worker.run_cycle(
+                    settings={"content_limit": 100000, "issues_per_repo": 50},
+                    token="tok",
+                )
+
+            self.assertEqual(outcome, "idle")
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertNotIn("repo_meta_101", saved)
+            for bad_path in permanent_codes:
+                self.assertNotIn(f"file_101_{bad_path}", saved)
+            for i in range(9):
+                self.assertIn(f"file_101_src/good_{i}.py", saved)
+
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["items_processed"], 9)
+            failed_paths = {item["path"] for item in status["details"]["failed_items"]}
+            self.assertEqual(failed_paths, set(permanent_codes.keys()))
+
+    def test_concurrent_checkpointing_and_shutdown_signal_are_thread_safe(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state = {}
+            repo = self._sample_repo()
+            settings = {"content_limit": 100000, "issues_per_repo": 50}
+            encoded = base64.b64encode(b"print('ok')").decode("ascii")
+            tree = [
+                {"type": "blob", "path": f"src/f_{idx:02d}.py", "sha": f"sha-{idx:02d}"}
+                for idx in range(40)
+            ]
+            lock = threading.Lock()
+            pushed_count = {"n": 0}
+            blob_calls = []
+
+            def fake_github_get(url, headers=None, timeout=20):
+                if "/git/trees/" in url:
+                    return _FakeResponse(200, {"tree": tree})
+                if "/git/blobs/" in url:
+                    with lock:
+                        blob_calls.append(url)
+                    time.sleep(0.003)
+                    return _FakeResponse(200, {"content": encoded})
+                raise AssertionError(f"Unexpected GitHub URL: {url}")
+
+            def fake_memory_post(url, json=None, timeout=35):
+                path = (json or {})["metadata"]["path"]
+                time.sleep(0.003)
+                with lock:
+                    pushed_count["n"] += 1
+                    if pushed_count["n"] == 8:
+                        worker._shutdown_requested = True
+                return _FakeResponse(201, {"memory": {"id": f"mem-{path}"}})
+
+            try:
+                with (
+                    patch.object(worker, "STATE_PATH", str(state_path)),
+                    patch.object(worker, "STATE_FLUSH_INTERVAL", 5),
+                    patch.object(worker, "GITHUB_INDEX_CONCURRENCY", 4),
+                    patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                    patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
+                ):
+                    indexed = worker.index_repo_content(repo, state, settings, "tok")
+            finally:
+                worker._shutdown_requested = False
+
+            self.assertGreaterEqual(indexed, 8)
+            self.assertLess(len(blob_calls), len(tree))
+            persisted = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertNotIn("repo_meta_101", persisted)
+            self.assertEqual(len(persisted), indexed)
+            self.assertFalse((state_path.parent / "state.pending").exists())
 
     def _make_issue(self, issue_id, number, updated_at, title=None, state="open"):
         return {
