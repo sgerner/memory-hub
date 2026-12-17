@@ -236,6 +236,8 @@ test("memorex recall --filter-json rejects malformed JSON and invalid filter pay
       ["123", /must be a JSON object or an array/],
       ["[null]", /must be objects/],
       ['{"key":"embedding","op":"=","value":"x"}', /invalid or disallowed filter key/],
+      ['{"key":"document_tsv","op":"=","value":"x"}', /invalid or disallowed filter key/],
+      ['{"key":"DOCUMENT_TSV","op":"=","value":"x"}', /invalid or disallowed filter key/],
       ['{"key":"id","op":"=","value":1}', /invalid or disallowed filter key/],
       ['{"key":"bad key","op":"=","value":1}', /invalid or disallowed filter key/],
       ['{"key":"version","op":"eq","value":10}', /unsupported filter operator/],
@@ -271,6 +273,28 @@ test("memorex recall --filter-json rejects malformed JSON and invalid filter pay
           return true;
         },
         `expected failure for payload: ${payload}`,
+      );
+    }
+
+    for (const badFilter of ["document_tsv:=:foo", "DOCUMENT_TSV:=:foo"]) {
+      await assert.rejects(
+        execFileAsync(process.execPath, [
+          cliPath,
+          "recall",
+          "release notes",
+          "--filter",
+          badFilter,
+          "--url",
+          gateway.url,
+          "--token",
+          "test-token",
+        ]),
+        (error) => {
+          assert.notEqual(error.code, 0);
+          assert.match(error.stderr, /invalid or disallowed filter key/);
+          return true;
+        },
+        `expected failure for --filter: ${badFilter}`,
       );
     }
 

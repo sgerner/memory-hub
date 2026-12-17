@@ -93,7 +93,7 @@ INTERNAL_METADATA_KEYS = {
     "embedding_attempts",
     "embedding_error",
 }
-DISALLOWED_METADATA_KEYS = {"id", "document", "embedding", *INTERNAL_METADATA_KEYS}
+DISALLOWED_METADATA_KEYS = {"id", "document", "document_tsv", "embedding", *INTERNAL_METADATA_KEYS}
 ALLOWED_FILTER_OPERATORS = ("=", "!=", ">", ">=", "<", "<=", "in", "contains")
 
 

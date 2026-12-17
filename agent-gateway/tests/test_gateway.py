@@ -1700,7 +1700,7 @@ def test_recall_rejects_invalid_filters_and_disallowed_keys(monkeypatch):
         assert resp.status_code == 422
 
         # Disallowed core/internal keys in filters -> 422
-        for bad_key in ("id", "document", "embedding", "embedding_status", ""):
+        for bad_key in ("id", "document", "document_tsv", "DOCUMENT_TSV", "embedding", "embedding_status", ""):
             resp = client.post(
                 "/v1/recall",
                 headers=headers,
@@ -1709,7 +1709,7 @@ def test_recall_rejects_invalid_filters_and_disallowed_keys(monkeypatch):
             assert resp.status_code == 422
 
         # Disallowed keys in metadata -> 422
-        for bad_key in ("id", "document", "embedding", "embedding_status"):
+        for bad_key in ("id", "document", "document_tsv", "DOCUMENT_TSV", "embedding", "embedding_status"):
             resp = client.post(
                 "/v1/recall",
                 headers=headers,
@@ -3378,7 +3378,7 @@ def test_recall_accepts_all_managed_metadata_and_normalizes_uppercase_keys(monke
         }
 
         # Disallowed internal keys (including uppercase) and non-scalar values fail with 422
-        for bad_key in ("ID", "Document", "EMBEDDING", "EMBEDDING_STATUS", "123bad", "bad-key"):
+        for bad_key in ("ID", "Document", "DOCUMENT_TSV", "EMBEDDING", "EMBEDDING_STATUS", "123bad", "bad-key"):
             resp = client.post(
                 "/v1/recall",
                 headers=headers,
@@ -3393,6 +3393,34 @@ def test_recall_accepts_all_managed_metadata_and_normalizes_uppercase_keys(monke
                 json={"query": "x", "categories": ["agent"], "metadata": {"memory_kind": bad_val}},
             )
             assert resp.status_code == 422
+
+        # Write-side MemoryStore, MemoryPatch, and MemorySupersede reject disallowed keys with 422
+        for bad_key in ("document_tsv", "DOCUMENT_TSV"):
+            store_resp = client.post(
+                "/v1/memories",
+                headers=headers,
+                json={"content": "synthetic", "metadata": {bad_key: "tampered"}},
+            )
+            assert store_resp.status_code == 422, f"MemoryStore should reject {bad_key}"
+
+            patch_resp = client.patch(
+                "/v1/memories/agent/recent-1",
+                headers=headers,
+                json={"metadata": {bad_key: "tampered"}},
+            )
+            assert patch_resp.status_code == 422, f"MemoryPatch should reject {bad_key}"
+
+            supersede_resp = client.post(
+                "/v1/memories/supersede",
+                headers=headers,
+                json={
+                    "previous_category": "agent",
+                    "previous_id": "recent-1",
+                    "content": "synthetic replacement",
+                    "metadata": {bad_key: "tampered"},
+                },
+            )
+            assert supersede_resp.status_code == 422, f"MemorySupersede should reject {bad_key}"
 
         # Write-side MemoryStore and MemoryPatch still reject all MANAGED_METADATA keys with 422
         for managed_key in sorted(module.MANAGED_METADATA):
@@ -3505,8 +3533,12 @@ def test_mcp_memory_recall_supports_managed_metadata_and_filters(monkeypatch):
         for bad_args in (
             {"query": "x", "filters": [{"key": "importance", "op": "eq", "value": 0.8}]},
             {"query": "x", "filters": [{"key": "embedding_status", "op": "=", "value": "done"}]},
+            {"query": "x", "filters": [{"key": "document_tsv", "op": "=", "value": "foo"}]},
+            {"query": "x", "filters": [{"key": "DOCUMENT_TSV", "op": "=", "value": "foo"}]},
             {"query": "x", "filters": [{"key": "importance", "op": ">=", "value": [0.8]}]},
             {"query": "x", "metadata": {"embedding_status": "done"}},
+            {"query": "x", "metadata": {"document_tsv": "foo"}},
+            {"query": "x", "metadata": {"DOCUMENT_TSV": "foo"}},
             {"query": "x", "metadata": {"memory_kind": ["procedure"]}},
         ):
             res_bad = client.post(
