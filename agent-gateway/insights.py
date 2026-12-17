@@ -61,7 +61,7 @@ def summary(state: Path):
             if _has_table(db, "activity"):
                 rows = db.execute(
                     """SELECT actor,tool,action,status,ms,bytes,feedback
-                       FROM activity WHERE ts>=? ORDER BY actor,ts""",
+                       FROM activity WHERE ts>=?""",
                     (cutoff,),
                 )
                 for actor, tool, action, status, ms, byte_count, feedback in rows:

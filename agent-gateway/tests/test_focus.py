@@ -408,3 +408,148 @@ def test_explain_has_no_observer_effect_on_selection_bytes_or_dedup(tmp_path):
     assert b"bm25" not in exp_db.read_bytes()
     assert b"x" * 50 not in exp_db.read_bytes()
 
+
+def test_short_token_queries_match_and_reject_unrelated_hits(tmp_path):
+    path = tmp_path / "focus.sqlite"
+    cases = [
+        ("CI/CD", "Migrated CI/CD pipeline to GitHub Actions", "Weekly grocery list"),
+        ("PR #42", "Merged PR #42 for auth retry fix", "Quarterly travel itinerary"),
+        ("Go DB", "Go DB connection pool tuning notes", "Weekend hiking trails"),
+        ("C++", "Updated C++ compiler flags for release", "C language pointer primer"),
+        ("S3 UI", "Built S3 UI bucket browser component", "Kitchen renovation checklist"),
+    ]
+    hashes = {}
+    empty_hash = focus.fingerprint([])
+
+    for idx, (query, matching_summary, unrelated_summary) in enumerate(cases):
+        # Matching summary alone passes with lexical_mismatch == 0.
+        match_only = focus.run(
+            path,
+            "alpha",
+            "context",
+            dict(
+                query=query,
+                results=[{"id": f"m-{idx}", "summary": matching_summary}],
+                ms=8,
+                explain=True,
+            ),
+        )
+        assert [h["id"] for h in match_only["results"]] == [f"m-{idx}"]
+        assert match_only["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 0
+
+        # Mixed candidates keep the matching hit and drop the unrelated hit as lexical_mismatch.
+        mixed = focus.run(
+            path,
+            "alpha",
+            "context",
+            dict(
+                query=query,
+                results=[
+                    {"id": f"u-{idx}", "summary": unrelated_summary},
+                    {"id": f"m2-{idx}", "summary": matching_summary},
+                ],
+                ms=9,
+                explain=True,
+            ),
+        )
+        assert [h["id"] for h in mixed["results"]] == [f"m2-{idx}"]
+        assert mixed["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 1
+
+        with sqlite3.connect(path) as db:
+            qhash = db.execute(
+                "SELECT query_hash FROM impressions WHERE id=?", (match_only["id"],)
+            ).fetchone()[0]
+        assert qhash != empty_hash
+        hashes[query] = qhash
+
+    # All 5 short-token queries must produce distinct query_hash values.
+    assert len(set(hashes.values())) == len(cases)
+
+    # Primary >=3-char queries keep their exact legacy query_hash.
+    primary_imp = focus.run(
+        path,
+        "alpha",
+        "context",
+        dict(query="penguin migration", results=[{"id": "p1", "summary": "penguin migration"}], ms=5),
+    )
+    with sqlite3.connect(path) as db:
+        primary_hash = db.execute(
+            "SELECT query_hash FROM impressions WHERE id=?", (primary_imp["id"],)
+        ).fetchone()[0]
+        assert primary_hash == focus.fingerprint(sorted(focus.words("penguin migration")))
+        assert primary_hash not in hashes.values()
+
+        # Index check on short-token query_hash lookup.
+        plan = [
+            row[3]
+            for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT rating FROM impressions WHERE actor=? AND query_hash=? "
+                "AND rating IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+                ("alpha", hashes["CI/CD"]),
+            ).fetchall()
+        ]
+        assert any("idx_impressions_actor_query_rated" in step for step in plan)
+        assert not any(step.startswith("SCAN ") for step in plan)
+
+    # Privacy invariant: zero plaintext short-token queries or summaries persisted on disk.
+    raw_db = path.read_bytes()
+    for token in (b"CI/CD", b"ci/cd", b"PR #42", b"Go DB", b"C++", b"c++", b"S3 UI", b"grocery"):
+        assert token not in raw_db
+
+
+def test_short_token_rating_isolation_and_blank_or_punctuation_queries(tmp_path):
+    path = tmp_path / "focus.sqlite"
+
+    def call(action="context", **args):
+        return focus.run(path, "alpha", action, args)
+
+    cicd_hits = [{"id": "c1", "summary": "CI/CD pipeline failure triage"}]
+    godb_hits = [{"id": "g1", "summary": "Go DB transaction timeout"}]
+
+    # Rate "CI/CD" as irrelevant -> lowers depth for "CI/CD" only.
+    first_cicd = call(query="CI/CD", results=cicd_hits, ms=10, explain=True)
+    assert first_cicd["depth"] == 2
+    assert first_cicd["explanation"]["focus"]["rating_adjusted"] is False
+
+    call("rate", id=first_cicd["id"], rating="irrelevant")
+
+    second_cicd = call(query="CI/CD", results=cicd_hits, ms=10, explain=True)
+    assert second_cicd["depth"] == 1
+    assert second_cicd["explanation"]["focus"]["rating_adjusted"] is True
+
+    # Unrelated short-token query "Go DB" stays at default depth 2 with rating_adjusted=False.
+    godb = call(query="Go DB", results=godb_hits, ms=10, explain=True)
+    assert [h["id"] for h in godb["results"]] == ["g1"]
+    assert godb["depth"] == 2
+    assert godb["explanation"]["focus"]["rating_adjusted"] is False
+
+    # Pure punctuation and whitespace-only queries skip the lexical gate instead of dropping hits.
+    punct_a = call(query="???", results=godb_hits, ms=7, explain=True)
+    punct_b = call(query="---", results=godb_hits, ms=7, explain=True)
+    assert [h["id"] for h in punct_a["results"]] == ["g1"]
+    assert punct_a["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 0
+    assert [h["id"] for h in punct_b["results"]] == ["g1"]
+    assert punct_b["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 0
+
+    # Blank query skips lexical gate AND skips rating lookup / depth adjustment.
+    blank_1 = call(query="   ", results=godb_hits, ms=6, explain=True)
+    assert [h["id"] for h in blank_1["results"]] == ["g1"]
+    assert blank_1["depth"] == 2
+    assert blank_1["explanation"]["focus"]["rating_adjusted"] is False
+
+    call("rate", id=blank_1["id"], rating="irrelevant")
+    blank_2 = call(query="\t  \n", results=godb_hits, ms=6, explain=True)
+    assert [h["id"] for h in blank_2["results"]] == ["g1"]
+    assert blank_2["depth"] == 2
+    assert blank_2["explanation"]["focus"]["rating_adjusted"] is False
+
+    # Punctuation queries have distinct hashes and never collide with fingerprint([]).
+    empty_hash = focus.fingerprint([])
+    with sqlite3.connect(path) as db:
+        ha = db.execute("SELECT query_hash FROM impressions WHERE id=?", (punct_a["id"],)).fetchone()[0]
+        hb = db.execute("SELECT query_hash FROM impressions WHERE id=?", (punct_b["id"],)).fetchone()[0]
+    assert ha != hb
+    assert ha != empty_hash
+    assert hb != empty_hash
+
+

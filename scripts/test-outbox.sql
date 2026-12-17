@@ -160,3 +160,39 @@ DO $$ BEGIN
  THEN RAISE EXCEPTION 'ON CONFLICT DO NOTHING must not overwrite live event with historical=true'; END IF;
 END $$;
 
+-- Regression test: hub_notify() must not use to_jsonb/row_to_json, and updating a large unwatched column must not enqueue.
+DO $$
+DECLARE
+    fn_def text;
+BEGIN
+    SELECT pg_get_functiondef(format('%I.hub_notify', current_schema())::regproc) INTO fn_def;
+    IF fn_def ~* '\b(to_jsonb|row_to_json)\b' THEN
+        RAISE EXCEPTION 'hub_notify() must not call to_jsonb or row_to_json';
+    END IF;
+END $$;
+
+DELETE FROM hub_pending;
+ALTER TABLE memory_emails ADD COLUMN large_unwatched_payload text;
+UPDATE memory_emails SET large_unwatched_payload = repeat('x', 200000);
+DO $$ BEGIN
+ IF (SELECT count(*) FROM hub_pending WHERE category='emails') <> 0
+ THEN RAISE EXCEPTION 'Large unwatched column update should not enqueue'; END IF;
+END $$;
+
+-- Table with no watched columns should return NULL cleanly on UPDATE without error.
+CREATE TEMP TABLE memory_obsidian(id serial primary key, unwatched_col text);
+DO $$ BEGIN
+    EXECUTE format(
+        'CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE OR UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION %I.hub_notify(%L)',
+        'memory_obsidian', current_schema(), 'obsidian'
+    );
+END $$;
+INSERT INTO memory_obsidian(unwatched_col) VALUES ('initial');
+DELETE FROM hub_pending WHERE category='obsidian';
+UPDATE memory_obsidian SET unwatched_col = repeat('y', 50000);
+DO $$ BEGIN
+ IF (SELECT count(*) FROM hub_pending WHERE category='obsidian') <> 0
+ THEN RAISE EXCEPTION 'Unwatched-only table update should not enqueue'; END IF;
+END $$;
+
+

@@ -74,8 +74,8 @@
 								<div class="py-6">
 									<div class="flex flex-wrap items-start justify-between gap-3">
 										<div class="min-w-0">
-											<p class="text-sm font-semibold text-surface-100">{secret.label}</p>
-											<p class="mt-1 text-sm leading-relaxed text-surface-300">{secret.description}</p>
+											<p id="secret-{secret.key}-title" class="text-sm font-semibold text-surface-100">{secret.label}</p>
+											<p id="secret-{secret.key}-desc" class="mt-1 text-sm leading-relaxed text-surface-300">{secret.description}</p>
 										</div>
 										<span class="badge {secret.configured ? 'preset-tonal-success' : 'preset-tonal-warning'}">
 											{secret.configured ? 'active' : 'missing'}
@@ -85,28 +85,47 @@
 										method="POST"
 										action="?/secret"
 										use:enhance={makeEnhancer(`secret-${secret.key}`)}
-										class="mt-4 flex flex-wrap items-end gap-3"
+										class="mt-4"
+										aria-labelledby="secret-{secret.key}-title"
 										aria-busy={actionBusy(`secret-${secret.key}`)}
 									>
 										<input type="hidden" name="key" value={secret.key} />
-										<div class="min-w-56 flex-1">
-											<label class="mb-1.5 block text-sm font-medium text-surface-300" for="secret-{secret.key}">New value</label>
-											<input
-												id="secret-{secret.key}"
-												class="input"
-												type="password"
-												name="value"
-												autocomplete="new-password"
-												placeholder={secret.configured ? '••••••••••••••••' : 'Enter API token…'}
-											/>
-										</div>
-										<button class="btn preset-filled-primary-500" type="submit" disabled={actionBusy(`secret-${secret.key}`)}>
-											{actionBusy(`secret-${secret.key}`) ? '…' : 'save'}
-										</button>
-										<button class="btn preset-tonal-error" type="submit" name="secret_action" value="delete" formnovalidate
-											disabled={actionBusy(`secret-${secret.key}`)}>
-											clear
-										</button>
+										<fieldset class="m-0 min-w-0 border-0 p-0">
+											<legend class="sr-only">{secret.label}</legend>
+											<div class="flex flex-wrap items-end gap-3">
+												<div class="min-w-56 flex-1">
+													<label class="mb-1.5 block text-sm font-medium text-surface-300" for="secret-{secret.key}">New {secret.label.toLowerCase()}</label>
+													<input
+														id="secret-{secret.key}"
+														aria-describedby="secret-{secret.key}-desc"
+														class="input"
+														type="password"
+														name="value"
+														autocomplete="new-password"
+														placeholder={secret.configured ? '••••••••••••••••' : 'Enter API token…'}
+													/>
+												</div>
+												<button
+													class="btn preset-filled-primary-500"
+													type="submit"
+													aria-label="Save {secret.label}"
+													disabled={actionBusy(`secret-${secret.key}`)}
+												>
+													{actionBusy(`secret-${secret.key}`) ? '…' : 'save'}
+												</button>
+												<button
+													class="btn preset-tonal-error"
+													type="submit"
+													name="secret_action"
+													value="delete"
+													formnovalidate
+													aria-label="Clear {secret.label}"
+													disabled={actionBusy(`secret-${secret.key}`)}
+												>
+													clear
+												</button>
+											</div>
+										</fieldset>
 									</form>
 								</div>
 							{/each}
@@ -295,26 +314,47 @@
 						{@const gs = data.sourceSecretDefinitions[0]}
 						<div>
 							<div class="flex flex-wrap items-start justify-between gap-3">
-								<h3 class="text-base font-semibold tracking-tight text-surface-100">GitHub Integration</h3>
+								<h3 id="github-integration-title" class="text-base font-semibold tracking-tight text-surface-100">GitHub Integration</h3>
 								<span class="badge {gs.configured ? 'preset-tonal-success' : 'preset-tonal-warning'}">{gs.configured ? 'configured' : 'missing'}</span>
 							</div>
 							<form
 								method="POST"
 								action="?/secret"
 								use:enhance={makeEnhancer('secret-github')}
-								class="mt-4 flex flex-wrap items-end gap-3"
+								class="mt-4"
+								aria-labelledby="github-integration-title"
 								aria-busy={actionBusy('secret-github')}
 							>
 								<input type="hidden" name="key" value={gs.key} />
-								<div class="min-w-56 flex-1">
-									<label class="mb-1.5 block text-sm font-medium text-surface-300" for="gh-token">Personal access token</label>
-									<input id="gh-token" class="input" type="password" name="value" autocomplete="new-password"
-										placeholder={gs.configured ? '••••••••••••••••' : 'ghp_…'} />
-								</div>
-								<button class="btn preset-filled-primary-500" type="submit" disabled={actionBusy('secret-github')}>
-									{actionBusy('secret-github') ? '…' : 'save'}
-								</button>
-								<button class="btn preset-tonal-error" type="submit" name="secret_action" value="delete" formnovalidate disabled={actionBusy('secret-github')}>clear</button>
+								<fieldset class="m-0 min-w-0 border-0 p-0">
+									<legend class="sr-only">{gs.label}</legend>
+									<div class="flex flex-wrap items-end gap-3">
+										<div class="min-w-56 flex-1">
+											<label class="mb-1.5 block text-sm font-medium text-surface-300" for="gh-token">Personal access token</label>
+											<input id="gh-token" class="input" type="password" name="value" autocomplete="new-password"
+												placeholder={gs.configured ? '••••••••••••••••' : 'ghp_…'} />
+										</div>
+										<button
+											class="btn preset-filled-primary-500"
+											type="submit"
+											aria-label="Save {gs.label}"
+											disabled={actionBusy('secret-github')}
+										>
+											{actionBusy('secret-github') ? '…' : 'save'}
+										</button>
+										<button
+											class="btn preset-tonal-error"
+											type="submit"
+											name="secret_action"
+											value="delete"
+											formnovalidate
+											aria-label="Clear {gs.label}"
+											disabled={actionBusy('secret-github')}
+										>
+											clear
+										</button>
+									</div>
+								</fieldset>
 							</form>
 						</div>
 					{/if}

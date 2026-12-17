@@ -103,6 +103,7 @@ _REQUIRED_SCHEMA_OBJECTS = frozenset({
     ("index", "chronicle_lookup"),
     ("index", "chronicle_key"),
     ("index", "chronicle_history_order"),
+    ("index", "chronicle_asof_order"),
     ("trigger", "chronicle_records_before_delete"),
     ("trigger", "chronicle_assertions_after_delete"),
 })
@@ -167,6 +168,8 @@ def _schema(db):
         ON chronicle_assertions(fact_key);
       CREATE INDEX IF NOT EXISTS chronicle_history_order
         ON chronicle_assertions(valid_from,recorded_at,seq);
+      CREATE INDEX IF NOT EXISTS chronicle_asof_order
+        ON chronicle_assertions(subject_norm,predicate_norm,valid_from,assertion_id);
       CREATE TABLE IF NOT EXISTS chronicle_dirty_slots(
         fact_id TEXT PRIMARY KEY);
       CREATE TRIGGER IF NOT EXISTS chronicle_records_before_delete
@@ -855,6 +858,59 @@ def _assert(path, actor, args):
         return _assert_response(db, row, chain, True, plan["conflict"], prev)
 
 
+def _unfiltered_asof_query(query_iso, known_iso, limit):
+    order = "ORDER BY a.subject_norm, a.predicate_norm, a.valid_from, a.assertion_id LIMIT ?"
+    if query_iso is None and known_iso is None:
+        sql = (
+            "SELECT a.*, NULL AS superseded_by "
+            "FROM chronicle_assertions a "
+            "WHERE NOT EXISTS ("
+            "SELECT 1 FROM chronicle_assertions nxt "
+            "WHERE nxt.supersedes = a.assertion_id"
+            ") "
+            f"{order}"
+        )
+        return sql, (limit,)
+    if query_iso is not None and known_iso is None:
+        sql = (
+            "SELECT a.*, nxt.assertion_id AS superseded_by "
+            "FROM chronicle_assertions a "
+            "LEFT JOIN chronicle_assertions nxt ON nxt.supersedes = a.assertion_id "
+            "WHERE +a.valid_from <= ? AND (a.valid_to IS NULL OR a.valid_to > ?) "
+            f"{order}"
+        )
+        return sql, (query_iso, query_iso, limit)
+    if query_iso is None:
+        sql = (
+            "SELECT a.*, NULL AS superseded_by "
+            "FROM chronicle_assertions a "
+            "WHERE a.recorded_at <= ? "
+            "AND NOT EXISTS ("
+            "SELECT 1 FROM chronicle_assertions b "
+            "WHERE b.fact_id = a.fact_id "
+            "AND b.recorded_at <= ? "
+            "AND (b.valid_from, b.recorded_at, b.seq) > (a.valid_from, a.recorded_at, a.seq)"
+            ") "
+            f"{order}"
+        )
+        return sql, (known_iso, known_iso, limit)
+    sql = (
+        "SELECT a.*, ("
+        "SELECT b.assertion_id FROM chronicle_assertions b "
+        "WHERE b.fact_id = a.fact_id "
+        "AND b.recorded_at <= ? "
+        "AND (b.valid_from, b.recorded_at, b.seq) > (a.valid_from, a.recorded_at, a.seq) "
+        "ORDER BY b.valid_from, b.recorded_at, b.seq LIMIT 1"
+        ") AS superseded_by "
+        "FROM chronicle_assertions a "
+        "WHERE a.recorded_at <= ? "
+        "AND +a.valid_from <= ? "
+        "AND (a.valid_to IS NULL OR a.valid_to > ?) "
+        f"{order}"
+    )
+    return sql, (known_iso, known_iso, query_iso, query_iso, limit)
+
+
 def _asof(path, actor, args):
     _, at_raw = _present(
         args, "at", "as_of", "asOf", "valid_at", "asof", "timestamp", "time",
@@ -870,44 +926,43 @@ def _asof(path, actor, args):
         _schema(db)
         _repair(db)
         slots, single_id = _resolve_query(db, args)
-        picked = []
-        if single_id is not None:
-            chain = _rows(db, slots[0])
-            row = next(r for r in chain if r["assertion_id"] == single_id)
-            if _valid_at(row, query, known):
-                picked.append((row, chain))
+        if single_id is None and slots is None:
+            sql, params = _unfiltered_asof_query(query_iso, known_iso, limit)
+            rows = [dict(r) for r in db.execute(sql, params)]
+            names_map = _entity_names(db, [row["assertion_id"] for row in rows])
+            items = [
+                _version(row, None, names_map, superseded_by=row["superseded_by"])
+                for row in rows
+            ]
         else:
-            if slots is None:
-                chains = {}
-                for r in db.execute("SELECT * FROM chronicle_assertions"):
-                    row = dict(r)
-                    chains.setdefault(row["fact_id"], []).append(row)
-                for chain in chains.values():
-                    chain.sort(
-                        key=lambda r: (_dt(r["valid_from"]), _dt(r["recorded_at"]), r["seq"])
-                    )
+            picked = []
+            if single_id is not None:
+                chain = _rows(db, slots[0])
+                row = next(r for r in chain if r["assertion_id"] == single_id)
+                if _valid_at(row, query, known):
+                    picked.append((row, chain))
             else:
                 chains = _rows_for_slots(db, slots)
-            for chain in chains.values():
-                if known is not None:
-                    visible = [r for r in chain if _dt(r["recorded_at"]) <= known]
-                else:
-                    visible = chain
-                if query is None:
-                    chosen = visible[-1] if visible else None
-                else:
-                    chosen = next(
-                        (r for r in visible if _valid_at(r, query, None)), None
-                    )
-                if chosen is not None:
-                    picked.append((chosen, visible))
-        picked.sort(key=lambda pair: (
-            pair[0]["subject_norm"], pair[0]["predicate_norm"],
-            pair[0]["valid_from"], pair[0]["assertion_id"],
-        ))
-        picked = picked[:limit]
-        names_map = _entity_names(db, [row["assertion_id"] for row, _ in picked])
-        items = [_version(row, chain, names_map) for row, chain in picked]
+                for chain in chains.values():
+                    if known is not None:
+                        visible = [r for r in chain if _dt(r["recorded_at"]) <= known]
+                    else:
+                        visible = chain
+                    if query is None:
+                        chosen = visible[-1] if visible else None
+                    else:
+                        chosen = next(
+                            (r for r in visible if _valid_at(r, query, None)), None
+                        )
+                    if chosen is not None:
+                        picked.append((chosen, visible))
+            picked.sort(key=lambda pair: (
+                pair[0]["subject_norm"], pair[0]["predicate_norm"],
+                pair[0]["valid_from"], pair[0]["assertion_id"],
+            ))
+            picked = picked[:limit]
+            names_map = _entity_names(db, [row["assertion_id"] for row, _ in picked])
+            items = [_version(row, chain, names_map) for row, chain in picked]
         item = items[0] if len(items) == 1 else None
         return {
             "items": items,
