@@ -322,21 +322,47 @@ def is_enrichment_pending(meta: dict[str, Any]) -> bool:
     return str(value).strip().lower() in {"true", "1", "yes"}
 
 
-def summary_parts(row: dict[str, Any]) -> tuple[str, str]:
+def _summary_parts_with_source(row: dict[str, Any]) -> tuple[str, str, bool]:
     meta = row.get("metadata") or {}
     pending = is_enrichment_pending(meta)
     if pending:
         title = ""
         body = row.get("document") or ""
+        used_document_fallback = True
     else:
         title = meta.get("enrichment_title") or meta.get("title") or ""
-        body = meta.get("enrichment_summary") or meta.get("summary") or row.get("document") or ""
-    return " ".join(str(title).split()), " ".join(str(body).split())
+        explicit_summary = meta.get("enrichment_summary") or meta.get("summary")
+        if explicit_summary:
+            body = explicit_summary
+            used_document_fallback = False
+        else:
+            body = row.get("document") or ""
+            used_document_fallback = True
+    return " ".join(str(title).split()), " ".join(str(body).split()), used_document_fallback
+
+
+def summary_parts(row: dict[str, Any]) -> tuple[str, str]:
+    title, body, _ = _summary_parts_with_source(row)
+    return title, body
+
+
+def _format_full_normalized_summary(title: str, body: str) -> str:
+    return f"{title}: {body}".strip() if title and title != body else body
 
 
 def full_normalized_summary(row: dict[str, Any]) -> str:
     title, body = summary_parts(row)
-    return f"{title}: {body}".strip() if title and title != body else body
+    return _format_full_normalized_summary(title, body)
+
+
+def compact_dedup_summary(row: dict[str, Any], document_max_chars: int | None) -> str | None:
+    title, body, used_document_fallback = _summary_parts_with_source(row)
+    if used_document_fallback and document_max_chars is not None:
+        raw_doc = row.get("document")
+        if isinstance(raw_doc, str) and len(raw_doc) >= document_max_chars:
+            return None
+    full_summary = _format_full_normalized_summary(title, body)
+    return full_summary or None
 
 
 PROVENANCE_MAX_PATH_LEN = 48
@@ -989,7 +1015,7 @@ class MemoryService:
                 # Different emails and files can share an identical introduction.
                 meta = row.get("metadata") or {}
                 if row.get("category") == "agent":
-                    full_summary = full_normalized_summary(row)
+                    full_summary = compact_dedup_summary(row, backend_document_max_chars)
                     if full_summary:
                         key = (
                             meta.get("project") or meta.get("repo") or meta.get("repository")

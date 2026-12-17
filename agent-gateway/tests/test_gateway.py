@@ -4526,5 +4526,207 @@ def test_overview_forwards_document_max_chars_default_override_and_validation(mo
             asyncio.run(module.memory_overview(sample_limit=4, document_max_chars=invalid))
 
 
+def test_compact_dedup_summary_helper_boundaries(monkeypatch):
+    module = app(monkeypatch)
+    cap = 1024
+
+    # Document fallback at exact cap or above skips dedup
+    at_cap = {"category": "agent", "document": "a" * cap, "metadata": {"project": "alpha"}}
+    above_cap = {"category": "agent", "document": "a" * (cap + 50), "metadata": {"project": "alpha"}}
+    below_cap = {"category": "agent", "document": "a" * (cap - 1), "metadata": {"project": "alpha"}}
+    assert module.compact_dedup_summary(at_cap, cap) is None
+    assert module.compact_dedup_summary(above_cap, cap) is None
+    assert module.compact_dedup_summary(below_cap, cap) == "a" * (cap - 1)
+
+    # Whitespace-heavy fallback document that hits raw truncation cap still skips dedup
+    whitespace_at_cap = {
+        "category": "agent",
+        "document": ("word   " * 200)[:cap],
+        "metadata": {"project": "alpha"},
+    }
+    assert len(whitespace_at_cap["document"]) == cap
+    assert len(" ".join(whitespace_at_cap["document"].split())) < cap
+    assert module.compact_dedup_summary(whitespace_at_cap, cap) is None
+
+    # Explicit enrichment_summary or summary still deduplicates even when raw document hits cap
+    enriched = {
+        "category": "agent",
+        "document": "a" * cap,
+        "metadata": {"enrichment_title": "Note", "enrichment_summary": "Concise summary"},
+    }
+    explicit = {
+        "category": "agent",
+        "document": "a" * cap,
+        "metadata": {"summary": "Explicit summary"},
+    }
+    assert module.compact_dedup_summary(enriched, cap) == "Note: Concise summary"
+    assert module.compact_dedup_summary(explicit, cap) == "Explicit summary"
+
+    # needs_enrichment=True ignores stale summaries and skips dedup when fallback hits cap
+    pending = {
+        "category": "agent",
+        "document": "a" * cap,
+        "metadata": {
+            "needs_enrichment": True,
+            "enrichment_summary": "Stale summary",
+            "summary": "Stale fallback",
+        },
+    }
+    assert module.compact_dedup_summary(pending, cap) is None
+
+
+def test_compact_recall_skips_dedup_when_fallback_hits_truncation_cap(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class TruncatingBackend(FakeBackend):
+        def __init__(self, rows: list[dict]):
+            super().__init__()
+            self._rows = rows
+
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path in ("/search", "/search-multi"):
+                cap = payload.get("document_max_chars")
+                results = []
+                for row in self._rows:
+                    item = {**row, "metadata": dict(row.get("metadata") or {})}
+                    doc = item.get("document")
+                    if cap is not None and isinstance(doc, str) and len(doc) > cap:
+                        item["document"] = doc[:cap]
+                    results.append(item)
+                return {"results": results}
+            return await super().post(path, payload)
+
+    backend = TruncatingBackend([])
+    module.service.backend = backend
+
+    long_prefix = "Preamble template line: " + ("x" * 1070)
+    assert len(long_prefix) > module.COMPACT_DOCUMENT_MAX_CHARS
+
+    with TestClient(module.app, headers=headers) as client:
+        # 1. Distinct unenriched agent memories sharing >1024-char prefix both appear (duplicate_summary=0)
+        backend._rows = [
+            {"id": "mem-a", "category": "agent", "metadata": {"project": "alpha"}, "document": f"{long_prefix} detail alpha one", "score": 0.95},
+            {"id": "mem-b", "category": "agent", "metadata": {"project": "alpha"}, "document": f"{long_prefix} detail beta two!", "score": 0.90},
+        ]
+        resp = client.post(
+            "/v1/recall",
+            json={"query": "template", "compact": True, "categories": ["agent"], "limit": 10, "explain": True},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [row["id"] for row in body["results"]] == ["mem-a", "mem-b"]
+        assert body["explanation"]["dropped"]["duplicate_summary"] == 0
+        assert all(len(row["summary"]) <= 260 for row in body["results"])
+        _, sent_payload = backend.calls[-1]
+        assert sent_payload["document_max_chars"] == module.COMPACT_DOCUMENT_MAX_CHARS
+
+        # 2. Distinct needs_enrichment=True agent memories (even with stale summaries) both appear
+        backend._rows = [
+            {
+                "id": "pend-a",
+                "category": "agent",
+                "metadata": {
+                    "project": "alpha",
+                    "needs_enrichment": True,
+                    "enrichment_summary": "Shared stale summary",
+                    "summary": "Shared stale summary",
+                },
+                "document": f"{long_prefix} patched A",
+                "score": 0.95,
+            },
+            {
+                "id": "pend-b",
+                "category": "agent",
+                "metadata": {
+                    "project": "alpha",
+                    "needs_enrichment": True,
+                    "enrichment_summary": "Shared stale summary",
+                    "summary": "Shared stale summary",
+                },
+                "document": f"{long_prefix} patched B",
+                "score": 0.90,
+            },
+        ]
+        resp = client.post(
+            "/v1/recall",
+            json={"query": "patched", "compact": True, "categories": ["agent"], "limit": 10, "explain": True},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [row["id"] for row in body["results"]] == ["pend-a", "pend-b"]
+        assert body["explanation"]["dropped"]["duplicate_summary"] == 0
+
+        # 3. Explicit smaller document_max_chars override (512) skips dedup for truncated fallback rows
+        override_prefix = ("Spaced   preamble   " * 30)  # 600 chars raw, <512 chars after whitespace collapse
+        assert len(override_prefix) > 512
+        backend._rows = [
+            {"id": "ov-a", "category": "agent", "metadata": {"project": "alpha"}, "document": f"{override_prefix} ending A", "score": 0.95},
+            {"id": "ov-b", "category": "agent", "metadata": {"project": "alpha"}, "document": f"{override_prefix} ending B", "score": 0.90},
+        ]
+        resp = client.post(
+            "/v1/recall",
+            json={
+                "query": "preamble",
+                "compact": True,
+                "categories": ["agent"],
+                "document_max_chars": 512,
+                "limit": 10,
+                "explain": True,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [row["id"] for row in body["results"]] == ["ov-a", "ov-b"]
+        assert body["explanation"]["dropped"]["duplicate_summary"] == 0
+        _, sent_payload = backend.calls[-1]
+        assert sent_payload["document_max_chars"] == 512
+
+        # 4. Duplicate agent memories with populated enrichment_summary still collapse even with >1024-char docs
+        backend._rows = [
+            {
+                "id": "enr-1",
+                "category": "agent",
+                "metadata": {"project": "alpha", "enrichment_summary": "Same enriched summary"},
+                "document": f"{long_prefix} first",
+                "score": 0.95,
+            },
+            {
+                "id": "enr-2",
+                "category": "agent",
+                "metadata": {"project": "alpha", "enrichment_summary": "  Same   enriched\nsummary  "},
+                "document": f"{long_prefix} second",
+                "score": 0.90,
+            },
+        ]
+        resp = client.post(
+            "/v1/recall",
+            json={"query": "enriched", "compact": True, "categories": ["agent"], "limit": 10, "explain": True},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [row["id"] for row in body["results"]] == ["enr-1"]
+        assert body["explanation"]["dropped"]["duplicate_summary"] == 1
+
+        # 5. Duplicate unenriched agent memories shorter than active cap still collapse (duplicate_summary=1)
+        short_doc = "Short unenriched agent note " + ("y" * 300)
+        assert len(short_doc) < 512
+        backend._rows = [
+            {"id": "short-1", "category": "agent", "metadata": {"project": "alpha"}, "document": short_doc, "score": 0.95},
+            {"id": "short-2", "category": "agent", "metadata": {"project": "alpha"}, "document": f"  {short_doc}  ", "score": 0.90},
+        ]
+        for extra in ({}, {"document_max_chars": 512}):
+            resp = client.post(
+                "/v1/recall",
+                json={"query": "short", "compact": True, "categories": ["agent"], "limit": 10, "explain": True, **extra},
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert [row["id"] for row in body["results"]] == ["short-1"]
+            assert body["explanation"]["dropped"]["duplicate_summary"] == 1
+
+
+
 
 
