@@ -948,7 +948,16 @@ class MemoryService:
                 0.0 if row.get("score") is None else row["score"],
             ), reverse=True)
 
-        searched = [c for c in categories if c not in failed and c not in timed_out]
+        retained_categories = {
+            row.get("category")
+            for row in rows
+            if isinstance(row, dict) and row.get("category") is not None
+        }
+        searched = [
+            c
+            for c in categories
+            if c not in failed and (c not in timed_out or c in retained_categories)
+        ]
         if not searched:
             raise HTTPException(503, "Memory search unavailable")
         # The backend has already applied cross-encoder reranking.
