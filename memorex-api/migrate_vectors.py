@@ -6,6 +6,7 @@ import math
 import random
 import re
 import secrets
+import signal
 import threading
 import time
 import uuid
@@ -93,6 +94,7 @@ REQUEST_TIMEOUT_SECONDS = int(os.getenv("REQUEST_TIMEOUT_SECONDS", "120"))
 GEMINI_RETRY_SLEEP_SECONDS = 0.0
 DB_RETRY_INITIAL_DELAY_SECONDS = float(os.getenv("DB_RETRY_INITIAL_DELAY_SECONDS", "2"))
 DB_RETRY_MAX_DELAY_SECONDS = float(os.getenv("DB_RETRY_MAX_DELAY_SECONDS", "30"))
+SHUTDOWN_FLUSH_TIMEOUT_SECONDS = _parse_float_env("EMBEDDING_SHUTDOWN_FLUSH_TIMEOUT_SECONDS", 5.0, minimum=0.1)
 def _parse_positive_float_env(name: str, default: float) -> float:
     raw = os.getenv(name)
     if raw is None or not str(raw).strip():
@@ -699,33 +701,46 @@ def _write_row_embedding(conn, table_name, emb_str, now_str, row_id, started, at
 
 def _write_row_embeddings_batch(conn, table_name, updates):
     if not updates:
-        return 0
+        return 0, []
     try:
         updated_count = 0
+        failed_rows = []
         with conn.cursor() as cur:
-            for emb_str, now_str, row_id, started, attempts in updates:
-                cur.execute(
-                    f"""
-                    UPDATE {table_name}
-                    SET embedding = %s,
-                        embedding_status = 'done',
-                        embedding_finished_at = %s,
-                        embedding_error = NULL,
-                        embedding_available_at = NULL
-                    WHERE id = %s
-                      AND embedding_status = 'processing'
-                      AND embedding_started_at = %s
-                      AND embedding_attempts = %s
-                    """,
-                    (emb_str, now_str, row_id, started, attempts),
-                )
-                if cur.rowcount == 1:
-                    updated_count += 1
+            for idx, update_tuple in enumerate(updates):
+                emb_str, now_str, row_id, started, attempts = update_tuple
+                savepoint = f"embed_row_{idx}"
+                cur.execute(f"SAVEPOINT {savepoint}")
+                try:
+                    cur.execute(
+                        f"""
+                        UPDATE {table_name}
+                        SET embedding = %s,
+                            embedding_status = 'done',
+                            embedding_finished_at = %s,
+                            embedding_error = NULL,
+                            embedding_available_at = NULL
+                        WHERE id = %s
+                          AND embedding_status = 'processing'
+                          AND embedding_started_at = %s
+                          AND embedding_attempts = %s
+                        """,
+                        (emb_str, now_str, row_id, started, attempts),
+                    )
+                    row_updated = cur.rowcount == 1
+                    cur.execute(f"RELEASE SAVEPOINT {savepoint}")
+                    if row_updated:
+                        updated_count += 1
+                except Exception as exc:
+                    if _is_connection_error(conn, exc):
+                        raise
+                    cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                    cur.execute(f"RELEASE SAVEPOINT {savepoint}")
+                    failed_rows.append((update_tuple, str(exc)))
         conn.commit()
     except Exception:
         safe_rollback(conn)
         raise
-    return updated_count
+    return updated_count, failed_rows
 
 
 class _BatchWriteBuffer:
@@ -767,8 +782,43 @@ class _BatchWriteBuffer:
         )
         if isinstance(result, bool):
             return 0
-        updated = int(result or 0)
+        if isinstance(result, tuple):
+            updated_raw, failed_rows = result
+        else:
+            updated_raw, failed_rows = result, []
+        updated = int(updated_raw or 0)
         self.committed_count += updated
+        for update_tuple, error_message in failed_rows:
+            if isinstance(conn, _ConnectionHolder) and conn.aborted:
+                break
+            _, _, row_id, started, attempts = update_tuple
+            attempt_count = int(attempts or 0)
+            now = time.time()
+            now_str = str(now)
+            if attempt_count >= EMBEDDING_MAX_ATTEMPTS:
+                next_status = "failed"
+                retry_after = str(now + EMBEDDING_FAILED_COOLDOWN_SECONDS)
+            else:
+                next_status = "retry"
+                retry_after = str(now + _compute_retry_delay(attempt_count))
+            failure_message = error_message or "DB error writing embedding."
+            try:
+                await _run_db_update_with_reconnect(
+                    conn,
+                    db_lock,
+                    _update_row_retry,
+                    self.table_name,
+                    next_status,
+                    failure_message,
+                    retry_after,
+                    now_str,
+                    row_id,
+                    started,
+                    attempts,
+                )
+            except Exception as exc:
+                _evict_table_schema_cache(self.table_name)
+                print(f"DB error marking failed row {row_id} in {self.table_name}: {exc}")
         return updated
 
 
@@ -995,14 +1045,33 @@ async def _run_db_update_with_reconnect(conn_or_holder, db_lock, update_fn, *arg
             return await asyncio.to_thread(update_fn, active_conn, *args)
 
 
-async def _release_unprocessed_row(table_name, row, conn, db_lock, circuit_breaker: _BatchCircuitBreaker) -> bool:
+async def _release_unprocessed_row(
+    table_name,
+    row,
+    conn,
+    db_lock,
+    circuit_breaker: Optional[_BatchCircuitBreaker] = None,
+    *,
+    failure_message: Optional[str] = None,
+    release_delay_seconds: Optional[float] = None,
+) -> bool:
     is_holder = isinstance(conn, _ConnectionHolder)
     if is_holder and conn.aborted:
         return False
 
     now = time.time()
     now_str = str(now)
-    retry_after = str(now + EMBEDDING_CIRCUIT_BREAKER_RELEASE_DELAY_SECONDS)
+    effective_delay = (
+        EMBEDDING_CIRCUIT_BREAKER_RELEASE_DELAY_SECONDS
+        if release_delay_seconds is None
+        else float(release_delay_seconds)
+    )
+    retry_after = str(now + effective_delay)
+    effective_message = (
+        failure_message
+        if failure_message is not None
+        else (circuit_breaker.trigger_error if circuit_breaker is not None else None)
+    )
     attempts = row.get("embedding_attempts")
     restored_attempts = max(0, int(attempts or 0) - 1)
     lease = (row["id"], row.get("embedding_started_at"), attempts)
@@ -1012,13 +1081,13 @@ async def _release_unprocessed_row(table_name, row, conn, db_lock, circuit_break
             db_lock,
             _release_row_for_retry,
             table_name,
-            circuit_breaker.trigger_error,
+            effective_message,
             retry_after,
             now_str,
             *lease,
             restored_attempts,
         )
-        if updated:
+        if updated and circuit_breaker is not None:
             circuit_breaker.released_count += 1
         return bool(updated)
     except Exception as exc:
@@ -1117,8 +1186,15 @@ async def process_row(session, table_name, row, conn, db_lock, circuit_breaker: 
     return False
 
 
-async def migrate_table(category, conn=None):
+async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Event] = None):
     table_name = f"memory_{category}"
+    active_shutdown_event = (
+        shutdown_event
+        if shutdown_event is not None
+        else (getattr(conn, "shutdown_event", None) if isinstance(conn, _ConnectionHolder) else None)
+    )
+    if active_shutdown_event is not None and active_shutdown_event.is_set():
+        return 0
     print(f"\n--- Processing {table_name} ---")
 
     owns_conn = conn is None
@@ -1239,6 +1315,17 @@ async def migrate_table(category, conn=None):
                 async with semaphore:
                     if conn_holder.aborted:
                         return False
+                    if active_shutdown_event is not None and active_shutdown_event.is_set():
+                        await _release_unprocessed_row(
+                            table_name,
+                            row,
+                            conn_holder,
+                            db_lock,
+                            None,
+                            failure_message="Worker shutdown requested",
+                            release_delay_seconds=0.0,
+                        )
+                        return False
                     if circuit_breaker.tripped:
                         await _release_unprocessed_row(
                             table_name, row, conn_holder, db_lock, circuit_breaker
@@ -1251,12 +1338,14 @@ async def migrate_table(category, conn=None):
                 snapshot_successful = 0
                 should_snapshot = False
                 is_final_row = False
+                shutting_down = active_shutdown_event is not None and active_shutdown_event.is_set()
                 async with status_lock:
                     completed_in_batch += 1
                     if result is True:
                         successful_in_batch += 1
                     if (
                         not circuit_breaker.tripped
+                        and not shutting_down
                         and (completed_in_batch % status_update_every == 0 or completed_in_batch == len(rows))
                     ):
                         should_snapshot = True
@@ -1299,20 +1388,53 @@ async def migrate_table(category, conn=None):
                             last_written_completed = snapshot_completed
                 return result
 
+            async def _flush_buffer_and_invalidate():
+                try:
+                    await write_buffer.flush(conn_holder, db_lock)
+                except Exception as exc:
+                    _evict_table_schema_cache(table_name)
+                    print(f"DB error flushing remaining batch in {table_name}: {exc}")
+                if write_buffer.committed_count > 0:
+                    try:
+                        await asyncio.to_thread(
+                            invalidate_search_cache_category, _category_from_table_name(table_name)
+                        )
+                    except Exception as exc:
+                        print(f"Error invalidating search cache for {table_name}: {exc}")
+
             try:
                 tasks = [throttled_process(row) for row in rows]
                 results = await asyncio.gather(*tasks, return_exceptions=True)
             finally:
                 conn_holder.circuit_breaker = prev_circuit_breaker
                 conn_holder.write_buffer = prev_write_buffer
-
-            try:
-                await write_buffer.flush(conn_holder, db_lock)
-            except Exception as exc:
-                _evict_table_schema_cache(table_name)
-                print(f"DB error flushing remaining batch in {table_name}: {exc}")
+                flush_task = asyncio.create_task(_flush_buffer_and_invalidate())
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(flush_task),
+                        timeout=SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    flush_task.cancel()
+                    try:
+                        await flush_task
+                    except BaseException:
+                        pass
+                    print(
+                        f"Timed out flushing buffered embeddings in {table_name} "
+                        f"after {SHUTDOWN_FLUSH_TIMEOUT_SECONDS}s."
+                    )
+                except asyncio.CancelledError:
+                    try:
+                        await asyncio.wait_for(flush_task, timeout=SHUTDOWN_FLUSH_TIMEOUT_SECONDS)
+                    except BaseException:
+                        if not flush_task.done():
+                            flush_task.cancel()
+                    raise
 
             for result in results:
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
                 if isinstance(result, Exception):
                     print(f"Row processing error in {table_name}: {result}")
 
@@ -1321,10 +1443,6 @@ async def migrate_table(category, conn=None):
                 if write_buffer.used
                 else sum(1 for result in results if result is True)
             )
-            if write_buffer.committed_count > 0:
-                await asyncio.to_thread(
-                    invalidate_search_cache_category, _category_from_table_name(table_name)
-                )
             if conn_holder.aborted:
                 print(
                     f"Batch aborted early due to database disconnection in {table_name}. "
@@ -1421,95 +1539,144 @@ async def migrate_table(category, conn=None):
                 pass
 
 
-async def main():
-    while True:
-        categories = [
-            item.strip()
-            for item in os.getenv("MEMORY_CATEGORIES", "agent,emails,documents,obsidian,code").split(",")
-            if item.strip()
-        ]
-        total_processed = 0
+async def _sleep_or_shutdown(seconds: float, shutdown_event: asyncio.Event) -> None:
+    if shutdown_event.is_set():
+        return
+    sleep_task = asyncio.create_task(asyncio.sleep(seconds))
+    wait_task = asyncio.create_task(shutdown_event.wait())
+    done, pending = await asyncio.wait(
+        {sleep_task, wait_task},
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    for task in pending:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    if sleep_task in done:
+        sleep_task.result()
 
-        await save_status_async(
-            {
+
+async def main(shutdown_event: Optional[asyncio.Event] = None):
+    shutdown_event = shutdown_event if shutdown_event is not None else asyncio.Event()
+    loop = asyncio.get_running_loop()
+    installed_signals = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, shutdown_event.set)
+            installed_signals.append(sig)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
+
+    try:
+        while not shutdown_event.is_set():
+            categories = [
+                item.strip()
+                for item in os.getenv("MEMORY_CATEGORIES", "agent,emails,documents,obsidian,code").split(",")
+                if item.strip()
+            ]
+            total_processed = 0
+
+            await save_status_async(
+                {
+                    "service": "embedding-worker",
+                    "status": "running",
+                    "current_table": None,
+                    "items_total": None,
+                    "items_processed": total_processed,
+                    "items_remaining": None,
+                    "updated_at": utc_now(),
+                }
+            )
+
+            conn_holder = _ConnectionHolder(await connect_db_with_retry())
+            conn_holder.shutdown_event = shutdown_event
+            any_left = False
+            due_left = False
+            failed_count = 0
+            try:
+                for category in categories:
+                    if shutdown_event.is_set():
+                        break
+                    total_processed += await migrate_table(category, conn=conn_holder)
+
+                if not shutdown_event.is_set():
+                    try:
+                        check_conn = await conn_holder.ensure_connected()
+                    except Exception:
+                        conn_holder = _ConnectionHolder(await connect_db_with_retry())
+                        conn_holder.shutdown_event = shutdown_event
+                        check_conn = conn_holder.conn
+                    any_left, due_left, failed_count = await asyncio.to_thread(
+                        _check_remaining_work, check_conn, categories
+                    )
+            finally:
+                if conn_holder.conn is not None:
+                    try:
+                        await asyncio.to_thread(conn_holder.conn.close)
+                    except Exception:
+                        pass
+
+            await asyncio.to_thread(flush_pending_dirty_search_categories)
+            if shutdown_event.is_set():
+                print("Shutdown signal received; exiting cleanly.")
+                break
+
+            if not any_left:
+                finished_at = utc_now()
+                if failed_count > 0:
+                    print(f"No pending items due; {failed_count} failed item(s) remain. Reporting degraded status...")
+                    await save_status_async(
+                        {
+                            "service": "embedding-worker",
+                            "status": "degraded",
+                            "current_table": None,
+                            "items_processed": total_processed,
+                            "items_remaining": 0,
+                            "last_success_at": finished_at,
+                            "updated_at": finished_at,
+                            "details": {
+                                "failed_items": failed_count,
+                            },
+                        }
+                    )
+                else:
+                    print("No more items to migrate. Waiting for new items...")
+                    await save_status_async(
+                        {
+                            "service": "embedding-worker",
+                            "status": "idle",
+                            "current_table": None,
+                            "items_processed": total_processed,
+                            "items_remaining": 0,
+                            "last_success_at": finished_at,
+                            "updated_at": finished_at,
+                        }
+                    )
+                await _sleep_or_shutdown(_cycle_sleep_seconds(60), shutdown_event)
+                continue
+
+            sleep_seconds = _cycle_sleep_seconds(5 if due_left else 30)
+            print(f"Completed a cycle. Starting next batch in {sleep_seconds}s...")
+            status_payload = {
                 "service": "embedding-worker",
-                "status": "running",
+                "status": "degraded" if (not due_left and failed_count > 0) else "running",
                 "current_table": None,
-                "items_total": None,
                 "items_processed": total_processed,
                 "items_remaining": None,
                 "updated_at": utc_now(),
             }
-        )
-
-        conn_holder = _ConnectionHolder(await connect_db_with_retry())
-        try:
-            for category in categories:
-                total_processed += await migrate_table(category, conn=conn_holder)
-
-            try:
-                check_conn = await conn_holder.ensure_connected()
-            except Exception:
-                conn_holder = _ConnectionHolder(await connect_db_with_retry())
-                check_conn = conn_holder.conn
-            any_left, due_left, failed_count = await asyncio.to_thread(_check_remaining_work, check_conn, categories)
-        finally:
-            if conn_holder.conn is not None:
-                try:
-                    await asyncio.to_thread(conn_holder.conn.close)
-                except Exception:
-                    pass
-
-        await asyncio.to_thread(flush_pending_dirty_search_categories)
-
-        if not any_left:
-            finished_at = utc_now()
             if failed_count > 0:
-                print(f"No pending items due; {failed_count} failed item(s) remain. Reporting degraded status...")
-                await save_status_async(
-                    {
-                        "service": "embedding-worker",
-                        "status": "degraded",
-                        "current_table": None,
-                        "items_processed": total_processed,
-                        "items_remaining": 0,
-                        "last_success_at": finished_at,
-                        "updated_at": finished_at,
-                        "details": {
-                            "failed_items": failed_count,
-                        },
-                    }
-                )
-            else:
-                print("No more items to migrate. Waiting for new items...")
-                await save_status_async(
-                    {
-                        "service": "embedding-worker",
-                        "status": "idle",
-                        "current_table": None,
-                        "items_processed": total_processed,
-                        "items_remaining": 0,
-                        "last_success_at": finished_at,
-                        "updated_at": finished_at,
-                    }
-                )
-            await asyncio.sleep(_cycle_sleep_seconds(60))
-            continue
-
-        sleep_seconds = _cycle_sleep_seconds(5 if due_left else 30)
-        print(f"Completed a cycle. Starting next batch in {sleep_seconds}s...")
-        status_payload = {
-            "service": "embedding-worker",
-            "status": "degraded" if (not due_left and failed_count > 0) else "running",
-            "current_table": None,
-            "items_processed": total_processed,
-            "items_remaining": None,
-            "updated_at": utc_now(),
-        }
-        if failed_count > 0:
-            status_payload["details"] = {"failed_items": failed_count}
-        await save_status_async(status_payload)
-        await asyncio.sleep(sleep_seconds)
+                status_payload["details"] = {"failed_items": failed_count}
+            await save_status_async(status_payload)
+            await _sleep_or_shutdown(sleep_seconds, shutdown_event)
+    finally:
+        for sig in installed_signals:
+            try:
+                loop.remove_signal_handler(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
 
 
 if __name__ == "__main__":
