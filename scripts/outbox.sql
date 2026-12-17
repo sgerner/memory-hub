@@ -12,24 +12,28 @@ CREATE UNIQUE INDEX IF NOT EXISTS hub_revision ON hub_pending(revision);
 CREATE INDEX IF NOT EXISTS hub_due ON hub_pending(due,revision);
 CREATE OR REPLACE FUNCTION hub_notify() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
-    old_row jsonb;
-    new_row jsonb;
-    col text;
+    expr text;
     changed boolean := false;
 BEGIN
     IF TG_OP = 'UPDATE' THEN
-        old_row := to_jsonb(OLD);
-        new_row := to_jsonb(NEW);
-        FOREACH col IN ARRAY ARRAY[
-            'document','lifecycle_status','date','title','subject',
-            'project','sender','enrichment_project','enrichment_people'
-        ] LOOP
-            IF (old_row -> col) IS DISTINCT FROM (new_row -> col) THEN
-                changed := true;
-                EXIT;
-            END IF;
-        END LOOP;
-        IF NOT changed THEN
+        SELECT string_agg(
+            format('(($1).%I IS DISTINCT FROM ($2).%I)', attname, attname),
+            ' OR '
+            ORDER BY attnum
+        )
+        INTO expr
+        FROM pg_catalog.pg_attribute
+        WHERE attrelid = TG_RELID
+          AND attnum > 0
+          AND NOT attisdropped
+          AND attname = ANY (ARRAY[
+              'document','lifecycle_status','date','title','subject',
+              'project','sender','enrichment_project','enrichment_people'
+          ]);
+        IF expr IS NOT NULL THEN
+            EXECUTE 'SELECT ' || expr INTO changed USING OLD, NEW;
+        END IF;
+        IF changed IS NOT TRUE THEN
             RETURN NULL;
         END IF;
     END IF;
