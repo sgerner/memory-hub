@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import json
 import math
@@ -7,7 +8,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 def _ensure_optional_stubs():
@@ -875,6 +876,112 @@ class ObsidianWorkerTests(unittest.TestCase):
                 status["details"]["skipped_roots"],
                 [{"path": str(unavailable_dir), "reason": "walk_error"}],
             )
+
+    def test_note_lstat_transient_oserror_protects_tracked_note(self):
+        for err_no, err_msg in ((errno.EIO, "Input/output error"), (errno.ESTALE, "Stale file handle")):
+            with self.subTest(errno=err_no):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    vault_dir = Path(tmpdir) / "obsidian"
+                    vault_dir.mkdir()
+                    kept_note = vault_dir / "kept.md"
+                    kept_note.write_text("# Still here", encoding="utf-8")
+                    flaky_note = vault_dir / "flaky.md"
+                    flaky_note.write_text("# Transient error", encoding="utf-8")
+
+                    state_path = Path(tmpdir) / "config" / "state.json"
+                    state_path.parent.mkdir(parents=True, exist_ok=True)
+                    state_path.write_text(
+                        json.dumps(
+                            {
+                                str(kept_note): {"mtime": os.lstat(kept_note).st_mtime, "id": "obs-kept"},
+                                str(flaky_note): {"mtime": os.lstat(flaky_note).st_mtime, "id": "obs-flaky"},
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    status_path = Path(tmpdir) / "status" / "obsidian-worker.json"
+
+                    orig_lstat = os.lstat
+
+                    def lstat_with_file_error(path, *args, **kwargs):
+                        if os.path.normpath(str(path)) == os.path.normpath(str(flaky_note)):
+                            raise OSError(err_no, err_msg, str(flaky_note))
+                        return orig_lstat(path, *args, **kwargs)
+
+                    mock_post = MagicMock(return_value=_FakeResponse(200, {"success": True}))
+                    with (
+                        patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
+                        patch.object(worker, "STATE_PATH", str(state_path)),
+                        patch.object(worker, "STATUS_PATH", str(status_path)),
+                        patch.object(worker.os, "lstat", side_effect=lstat_with_file_error),
+                        patch.object(worker.session, "post", mock_post),
+                    ):
+                        worker.scan_directory({"content_limit": 100000, "vault_path": ""})
+
+                    mock_post.assert_not_called()
+                    saved = json.loads(state_path.read_text(encoding="utf-8"))
+                    self.assertIn(str(kept_note), saved)
+                    self.assertIn(str(flaky_note), saved)
+                    self.assertEqual(saved[str(flaky_note)]["id"], "obs-flaky")
+
+                    status = json.loads(status_path.read_text(encoding="utf-8"))
+                    self.assertEqual(status["status"], "idle")
+                    self.assertEqual(status["items_deleted"], 0)
+                    self.assertEqual(status["details"]["protected_files"], 1)
+                    self.assertEqual(status["details"]["skipped_roots"], [])
+
+    def test_note_lstat_enoent_deletes_tracked_note(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_dir = Path(tmpdir) / "obsidian"
+            vault_dir.mkdir()
+            kept_note = vault_dir / "kept.md"
+            kept_note.write_text("# Still here", encoding="utf-8")
+            vanished_note = vault_dir / "vanished.md"
+            vanished_note.write_text("# Gone mid-scan", encoding="utf-8")
+
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(
+                json.dumps(
+                    {
+                        str(kept_note): {"mtime": os.lstat(kept_note).st_mtime, "id": "obs-kept"},
+                        str(vanished_note): {"mtime": os.lstat(vanished_note).st_mtime, "id": "obs-vanished"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            status_path = Path(tmpdir) / "status" / "obsidian-worker.json"
+
+            orig_lstat = os.lstat
+
+            def lstat_with_enoent(path, *args, **kwargs):
+                if os.path.normpath(str(path)) == os.path.normpath(str(vanished_note)):
+                    raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(vanished_note))
+                return orig_lstat(path, *args, **kwargs)
+
+            mock_post = MagicMock(return_value=_FakeResponse(200, {"success": True}))
+            with (
+                patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker.os, "lstat", side_effect=lstat_with_enoent),
+                patch.object(worker.session, "post", mock_post),
+            ):
+                worker.scan_directory({"content_limit": 100000, "vault_path": ""})
+
+            self.assertEqual(mock_post.call_count, 1)
+            self.assertTrue(mock_post.call_args.args[0].endswith("/delete"))
+            self.assertEqual(mock_post.call_args.kwargs["json"]["id"], "obs-vanished")
+
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIn(str(kept_note), saved)
+            self.assertNotIn(str(vanished_note), saved)
+
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["status"], "idle")
+            self.assertEqual(status["items_deleted"], 1)
+            self.assertEqual(status["details"]["protected_files"], 0)
+            self.assertEqual(status["details"]["skipped_roots"], [])
 
     def test_walk_onerror_without_filename_protects_entire_vault_root(self):
         with tempfile.TemporaryDirectory() as tmpdir:

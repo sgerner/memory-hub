@@ -2172,6 +2172,18 @@ def normalize_message_id(value: Optional[str]) -> Optional[str]:
     return message_id or None
 
 
+def normalize_uidvalidity(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = sanitize(value)
+    if cleaned is None:
+        return None
+    if not isinstance(cleaned, str):
+        cleaned = str(cleaned)
+    cleaned = cleaned.strip()
+    return cleaned or None
+
+
 def normalize_thread_message_id(value: Any) -> Optional[str]:
     if value is None:
         return None
@@ -2340,7 +2352,7 @@ def email_message_id(metadata: Dict[str, Any]) -> Optional[str]:
 def bind_legacy_mail(cur, metadata, document, has_lifecycle=True):
     """Claim only one unchanged, epoch-less row. Never infer identity from UID alone."""
     account, folder, uid = email_identity(metadata)
-    validity = metadata.get("uidvalidity")
+    validity = normalize_uidvalidity(metadata.get("uidvalidity"))
     signature = [metadata.get(k) for k in ("sender", "subject", "date")]
     if not (account and folder and uid and validity and "message_id" in metadata
             and all(isinstance(f, str) and f.strip() for f in signature)):
@@ -2357,7 +2369,7 @@ def bind_legacy_mail(cur, metadata, document, has_lifecycle=True):
         return None
     mid = matches[0]["id"]
     cur.execute("UPDATE memory_emails SET uidvalidity=%s,message_id=%s WHERE id=%s",
-                (str(validity),email_message_id(metadata) or "",mid))
+                (validity,email_message_id(metadata) or "",mid))
     return mid
 
 
@@ -2384,12 +2396,20 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                     if data.category == "emails":
                         account, folder, uid = email_identity(metadata)
                         message_key = _mail_message_key(metadata.get("message_id"))
-                        uidvalidity = str(metadata["uidvalidity"]) if metadata.get("uidvalidity") is not None else None
-                        if account and folder and uid and uidvalidity and metadata.get("date"):
+                        uidvalidity = normalize_uidvalidity(metadata.get("uidvalidity"))
+                        lock_keys = []
+                        if account and message_key:
+                            lock_keys.append(json.dumps([account, message_key]))
+                        if account and folder and uid:
+                            lock_keys.append(json.dumps([account, [folder, uid]]))
+                        if lock_keys:
                             with conn.cursor() as cur:
-                                # Serialize concurrent replays before checking any identity.
-                                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
-                                            (json.dumps([account, message_key or [folder,uid]]),))
+                                # Serialize concurrent replays on every present identity in deterministic order.
+                                for lock_key in sorted(set(lock_keys)):
+                                    cur.execute(
+                                        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                                        (lock_key,),
+                                    )
                         if account and message_key:
                             with conn.cursor() as cur:
                                 cur.execute(
@@ -2423,7 +2443,7 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                                     identity_values.append(uidvalidity)
                                 elif "uidvalidity" in existing_columns(cur, table_name):
                                     # Epoch-less clients must not match rows in a known epoch.
-                                    identity_sql += " AND uidvalidity IS NULL"
+                                    identity_sql += " AND NULLIF(uidvalidity, '') IS NULL"
                                 cur.execute(
                                     f"SELECT id FROM {table_name} WHERE {identity_sql} ORDER BY id DESC LIMIT 1",
                                     tuple(identity_values),
@@ -2489,6 +2509,8 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                             cols.append(safe_key)
                             if data.category == "emails" and safe_key == "message_id":
                                 vals.append(normalize_message_id(v))
+                            elif data.category == "emails" and safe_key == "uidvalidity":
+                                vals.append(normalize_uidvalidity(v))
                             else:
                                 vals.append(normalize_metadata_value(v))
 

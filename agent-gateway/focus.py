@@ -101,6 +101,12 @@ def words(text):
         "the and for are from that what where when how who this with was can you please".split())
 
 
+def _without_explanation(hit):
+    if isinstance(hit, dict) and isinstance(hit.get("explanation"), dict):
+        return {k: v for k, v in hit.items() if k != "explanation"}
+    return hit
+
+
 def run(path, actor, action, args):
     db_path = Path(path)
     if action == "metrics":
@@ -131,36 +137,78 @@ def run(path, actor, action, args):
                 return {"recorded": True}
             if not isinstance(args["query"], str):
                 raise ValueError
+            raw_explain = args.get("explain", False)
+            if raw_explain is None:
+                explain = False
+            elif isinstance(raw_explain, bool):
+                explain = raw_explain
+            else:
+                raise ValueError
             db.execute("DELETE FROM seen WHERE ts < unixepoch()-86400")
             db.execute("DELETE FROM impressions WHERE ts < unixepoch()-7776000")
             depth, budget = db.execute(
                 "SELECT depth,budget FROM limits WHERE actor=?", (actor,)
             ).fetchone() or (2, 1200)
+            base_depth = depth
             query = words(args["query"])
             key = fingerprint(sorted(query))
             previous = db.execute("""SELECT rating FROM impressions WHERE actor=? AND query_hash=?
                 AND rating IS NOT NULL ORDER BY rowid DESC LIMIT 1""", (actor, key)).fetchone()
             if depth and previous:
                 depth = max(1, min(4, depth + {"missed": 1, "irrelevant": -1, "stale": -1}.get(previous[0], 0)))
+            rating_adjusted = ("depth" not in args) and (depth != base_depth)
             depth = max(0, min(4, int(args.get("depth", depth))))
             budget = min(budget, int(args.get("budget", budget)))
             session = fingerprint(args.get("session")) if args.get("session") else None
+            depth_cap = (0, 1, 3, 6, 10)[depth]
+            semantic = args.get("semantic") is True
+            results = list(args["results"])
+            dropped = {
+                "depth_cap": 0,
+                "lexical_mismatch": 0,
+                "byte_budget": 0,
+                "session_dedup": 0,
+            } if explain else None
             picks, size = [], 0
-            for hit in args["results"]:
-                if len(picks) >= (0, 1, 3, 6, 10)[depth]:
+            for idx, hit in enumerate(results):
+                if len(picks) >= depth_cap:
+                    if dropped is not None:
+                        dropped["depth_cap"] += len(results) - idx
                     break
-                if args.get("semantic") is not True and not query.intersection(words(hit["summary"])):
+                if not semantic and not query.intersection(words(hit["summary"])):
+                    if dropped is not None:
+                        dropped["lexical_mismatch"] += 1
                     continue
-                item = fingerprint(hit)
-                cost = len(json.dumps(hit, ensure_ascii=False).encode()) + 2
+                normalized = _without_explanation(hit)
+                item = fingerprint(normalized)
+                cost = len(json.dumps(normalized, ensure_ascii=False).encode()) + 2
                 if size + cost > budget:
+                    if dropped is not None:
+                        dropped["byte_budget"] += 1
                     continue
                 if session and not db.execute("INSERT OR IGNORE INTO seen VALUES(?,?,?,unixepoch())",
                                               (actor, session, item)).rowcount:
+                    if dropped is not None:
+                        dropped["session_dedup"] += 1
                     continue
                 picks.append(hit)
                 size += cost
             ref = secrets.token_hex(12)
             db.execute("INSERT INTO impressions VALUES(?,?,unixepoch(),?,?,?,NULL,?)",
                        (ref, actor, len(picks), size, args["ms"], key))
-            return {"id": ref, "results": picks, "bytes": size, "depth": depth}
+            out = {"id": ref, "results": picks, "bytes": size, "depth": depth}
+            if explain:
+                out["explanation"] = {
+                    "focus": {
+                        "candidates": len(results),
+                        "selected": len(picks),
+                        "depth": depth,
+                        "depth_cap": depth_cap,
+                        "budget_bytes": budget,
+                        "used_bytes": size,
+                        "semantic": semantic,
+                        "rating_adjusted": rating_adjusted,
+                        "dropped": dropped,
+                    }
+                }
+            return out
