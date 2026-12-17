@@ -1342,7 +1342,7 @@ def test_rank_partial_and_outage(monkeypatch):
         result.update(failed_categories=["code"])
         partial = recall(["agent", "code"]).json()
         assert partial["partial"] and partial["searched_categories"] == ["agent"]
-        result.update(timed_out_categories=["agent"])
+        result.update(results=[], timed_out_categories=["agent"])
         assert recall(["agent", "code"]).status_code == 503
         result.clear()
         for categories in (["agent"], ["agent", "code"]):
@@ -1395,6 +1395,151 @@ def test_recall_forwards_backend_partial_with_empty_failure_lists(monkeypatch):
         healthy_body = healthy.json()
         assert "partial" not in healthy_body
         assert healthy_body["searched_categories"] == ["agent", "code"]
+
+
+def test_recall_retains_timed_out_category_vector_hits_partial_timeout(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    rows = [
+        {"id": "a1", "category": "agent", "document": "agent hit", "metadata": {}, "score": 0.9},
+        {"id": "c1", "category": "code", "document": "code vector hit 1", "metadata": {}, "score": 0.85},
+        {"id": "c2", "category": "code", "document": "code vector hit 2", "metadata": {}, "score": 0.75},
+    ]
+
+    class PartialTimeoutBackend(FakeBackend):
+        async def post(self, path, payload):
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                return {
+                    "results": rows,
+                    "partial": True,
+                    "failed_categories": [],
+                    "timed_out_categories": ["code"],
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = PartialTimeoutBackend()
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["code", "agent"], "explain": True},
+        )
+        assert recalled.status_code == 200
+        body = recalled.json()
+        assert body["partial"] is True
+        assert body["searched_categories"] == ["code", "agent"]
+        assert body["failed_categories"] == []
+        assert body["timed_out_categories"] == ["code"]
+        assert [row["id"] for row in body["results"]] == ["a1", "c1", "c2"]
+        assert body["explanation"]["dropped"]["category_excluded"] == 0
+
+
+def test_recall_retains_vector_hits_when_all_categories_time_out(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    rows = [
+        {"id": "c1", "category": "code", "document": "code vector hit", "metadata": {"project": "demo"}, "score": 0.91},
+        {"id": "a1", "category": "agent", "document": "agent vector hit", "metadata": {"project": "demo"}, "score": 0.88},
+        {"id": "c2", "category": "code", "document": "code vector hit 2", "metadata": {"project": "demo"}, "score": 0.82},
+    ]
+
+    class AllTimeoutRetainedBackend(FakeBackend):
+        async def post(self, path, payload):
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                return {
+                    "results": rows,
+                    "partial": True,
+                    "failed_categories": [],
+                    "timed_out_categories": ["code", "agent"],
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = AllTimeoutRetainedBackend()
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["code", "agent"], "limit": 2},
+        )
+        assert recalled.status_code == 200
+        body = recalled.json()
+        assert body["partial"] is True
+        assert body["searched_categories"] == ["code", "agent"]
+        assert body["failed_categories"] == []
+        assert body["timed_out_categories"] == ["code", "agent"]
+        assert [row["id"] for row in body["results"]] == ["c1", "a1"]
+
+
+def test_recall_empty_outage_returns_503_and_drops_failed_or_unrequested_rows(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    backend_response = {
+        "results": [],
+        "partial": True,
+        "failed_categories": [],
+        "timed_out_categories": ["code", "agent"],
+    }
+
+    class OutageBackend(FakeBackend):
+        async def post(self, path, payload):
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                return dict(backend_response)
+            return await super().post(path, payload)
+
+    module.service.backend = OutageBackend()
+    with TestClient(module.app) as client:
+        # True empty-result outage across all timed-out categories -> 503
+        empty_timeout = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["code", "agent"]},
+        )
+        assert empty_timeout.status_code == 503
+        assert empty_timeout.json()["detail"] == "Memory search unavailable"
+
+        # Rows only from failed or unrequested categories still yield empty searched -> 503
+        backend_response.update(
+            results=[
+                {"id": "f1", "category": "code", "document": "failed row", "metadata": {}, "score": 0.9},
+                {"id": "u1", "category": "emails", "document": "unrequested row", "metadata": {}, "score": 0.8},
+            ],
+            failed_categories=["code"],
+            timed_out_categories=["agent"],
+        )
+        failed_and_unrequested = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["code", "agent"]},
+        )
+        assert failed_and_unrequested.status_code == 503
+        assert failed_and_unrequested.json()["detail"] == "Memory search unavailable"
+
+        # When a timed-out category has retained rows, failed and unrequested rows are still dropped and counted
+        backend_response.update(
+            results=[
+                {"id": "a1", "category": "agent", "document": "retained agent hit", "metadata": {}, "score": 0.9},
+                {"id": "f1", "category": "code", "document": "failed code row", "metadata": {}, "score": 0.85},
+                {"id": "u1", "category": "emails", "document": "unrequested email row", "metadata": {}, "score": 0.8},
+            ],
+            failed_categories=["code"],
+            timed_out_categories=["agent"],
+        )
+        mixed = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["code", "agent"], "explain": True},
+        )
+        assert mixed.status_code == 200
+        mixed_body = mixed.json()
+        assert mixed_body["partial"] is True
+        assert mixed_body["searched_categories"] == ["agent"]
+        assert mixed_body["failed_categories"] == ["code"]
+        assert mixed_body["timed_out_categories"] == ["agent"]
+        assert [row["id"] for row in mixed_body["results"]] == ["a1"]
+        assert mixed_body["explanation"]["dropped"]["category_excluded"] == 2
 
 
 def test_profiles_project_and_compact_budget(monkeypatch):
