@@ -1,5 +1,6 @@
 import { env } from '$env/dynamic/private';
 import { fail } from '@sveltejs/kit';
+import type { HitExplanation, RecallExplanation } from '$lib/recall-explain';
 import type { Actions, PageServerLoad } from './$types';
 
 type Row = {
@@ -8,11 +9,13 @@ type Row = {
     actions?: {tool:string;action:string;calls:number;errors:number}[];
     people?:string[]; projects?:string[];
 	id: string; title?: string; name?: string; text?: string; summary?: string; category?: string;
+	provenance?: string; recorded_at?: string; explanation?: HitExplanation | null;
 	kind?: string; occurred_at?: string; status?: string; actor?: string; query?: string;
 	results?: {category:string; id:string; excerpt:string; title:string}[]; evidence?: {category:string; id:string; excerpt:string}[] | {signals:string[]; plan_age_days?:number};
 	body?: {name:string; root:string; operation:string; content:string; expectedSha256?:string};
 };
 type Result = {subscriptions?: Row[]; items?: Row[]; results?: Row[]; id?: string; partial?: boolean; status?: string;
+	explanation?: RecallExplanation | null;
 	calls?: number; abstained?: number; p95_ms?: number; bytes?: number; ratings?: Record<string,number>};
 
 async function call(tool:string, action:string, args:Record<string,unknown>={}):Promise<Result> {
@@ -60,9 +63,15 @@ export const actions:Actions = {
 		const id = get('id'), query = get('query'), decision=get('decision');
 		try {
 			switch(get('intent')){
-				case 'ask':
-					if(!query || query.length>500) return fail(400,{message:'Enter a shorter search.'});
-					return {answer:await call('focus','context',{query,semantic:true}), query};
+				case 'ask': {
+					const explain = form.get('explain') === 'true' || form.get('explain') === 'on';
+					if(!query || query.length>500) return fail(400,{message:'Enter a shorter search.', query, explain});
+					return {
+						answer:await call('focus','context',{query,semantic:true,...(explain ? {explain:true} : {})}),
+						query,
+						explain
+					};
+				}
 				case 'rate':
 					await call('focus','rate',{id,rating:get('rating')});
 					return {message:'Feedback recorded.'};
