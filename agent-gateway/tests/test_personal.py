@@ -565,9 +565,10 @@ def test_explain_mode_knowledge_search_and_focus_context(client, monkeypatch):
         "session_dedup": 1,
     }
 
-    # 5. MCP tool descriptions document explain?:bool.
+    # 5. MCP tool descriptions document explain?:bool and semantic?:bool.
     tools = {t["name"]: t["description"] for t in rpc(client, "tools/list")["tools"]}
     assert "explain?:bool" in tools["focus"]
+    assert "semantic?:bool" in tools["focus"]
     assert "explain?:bool" in tools["knowledge"]
 
     # 6. Zero query text or explanation payloads persisted in activity.sqlite or focus.sqlite.
@@ -575,6 +576,67 @@ def test_explain_mode_knowledge_search_and_focus_context(client, monkeypatch):
         raw = (p.STATE / db_name).read_bytes()
         assert b"secretquery" not in raw
         assert b"secret_signal" not in raw
+
+
+def test_focus_short_token_queries_and_rating_isolation_via_personal_hub(client, monkeypatch):
+    p.POLICY.write_text(
+        json.dumps({"one": dict(GRANT, allow=["knowledge.search", "focus.context", "focus.rate"])})
+    )
+
+    async def fake_upstream(path, body):
+        return {
+            "results": [
+                {"category": "agent", "id": "cicd-1", "summary": "CI/CD pipeline deployment steps"},
+                {"category": "agent", "id": "godb-1", "summary": "Go DB connection pool limits"},
+                {"category": "agent", "id": "other-1", "summary": "Unrelated dinner recipe"},
+            ],
+            "searched_categories": ["agent"],
+        }
+
+    monkeypatch.setattr(p, "upstream", fake_upstream)
+
+    # Short-token query "CI/CD" returns only the matching hit with lexical_mismatch for unrelated hits.
+    r_cicd = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "CI/CD", "explain": True}},
+    )
+    assert r_cicd.status_code == 200
+    cicd_body = r_cicd.json()
+    assert [h["id"] for h in cicd_body["results"]] == ["cicd-1"]
+    assert cicd_body["depth"] == 2
+    assert cicd_body["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 2
+
+    # Rate "CI/CD" as irrelevant -> reduces depth for "CI/CD", leaves "Go DB" unaffected.
+    r_rate = client.post(
+        "/tools/focus",
+        json={"action": "rate", "args": {"id": cicd_body["id"], "rating": "irrelevant"}},
+    )
+    assert r_rate.status_code == 200
+
+    r_cicd_2 = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "CI/CD", "explain": True}},
+    )
+    assert r_cicd_2.status_code == 200
+    assert r_cicd_2.json()["depth"] == 1
+    assert r_cicd_2.json()["explanation"]["focus"]["rating_adjusted"] is True
+
+    r_godb = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "Go DB", "explain": True}},
+    )
+    assert r_godb.status_code == 200
+    godb_body = r_godb.json()
+    assert [h["id"] for h in godb_body["results"]] == ["godb-1"]
+    assert godb_body["depth"] == 2
+    assert godb_body["explanation"]["focus"]["rating_adjusted"] is False
+
+    # Zero plaintext query strings persisted on disk.
+    for db_name in ("activity.sqlite", "focus.sqlite"):
+        raw = (p.STATE / db_name).read_bytes()
+        assert b"CI/CD" not in raw
+        assert b"Go DB" not in raw
+
 
 
 

@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from insights import WINDOW_SECONDS, summary
 import focus
+import insights
 import personal
 
 
@@ -271,4 +272,53 @@ def test_summary_reads_wal_focus_concurrently_with_writes(tmp_path):
     assert final["items"][0]["name"] == "alpha"
     assert final["items"][0]["context_calls"] == 51
     assert final["items"][0]["ratings"]["helpful"] == 10
+
+
+def test_summary_activity_query_uses_ts_index_without_analyze(tmp_path, monkeypatch):
+    monkeypatch.setattr(personal, "STATE", tmp_path)
+    try:
+        conn = personal._audit_connection()
+        indexes = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='activity'"
+            ).fetchall()
+        }
+        assert {"idx_activity_ts", "idx_activity_actor_ts"}.issubset(indexes)
+        assert (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'"
+            ).fetchone()
+            is None
+        )
+
+        captured = []
+        orig_connect = insights._connect_readonly
+
+        def traced_connect(path):
+            db = orig_connect(path)
+            db.set_trace_callback(captured.append)
+            return db
+
+        monkeypatch.setattr(insights, "_connect_readonly", traced_connect)
+        summary(tmp_path)
+
+        activity_queries = [sql for sql in captured if "FROM activity" in sql]
+        assert len(activity_queries) == 1
+
+        plan = [
+            row[3]
+            for row in conn.execute(
+                f"EXPLAIN QUERY PLAN {activity_queries[0]}"
+            ).fetchall()
+        ]
+        assert any(
+            "SEARCH activity USING INDEX idx_activity_ts (ts>?)" in step
+            for step in plan
+        )
+        assert not any("idx_activity_actor_ts" in step for step in plan)
+        assert not any("SCAN activity" in step for step in plan)
+    finally:
+        personal._close_audit()
+
 

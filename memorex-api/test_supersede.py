@@ -1028,6 +1028,216 @@ class SupersedeTests(unittest.TestCase):
         self.assertEqual(db.committed_tables["memory_agent"][7]["superseded_by_id"], winner_id)
         self.assertEqual(len(db.committed_tables["memory_agent"]), 2)
 
+    def test_supersede_emails_normalizes_message_id_and_uidvalidity_on_both_rows(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_emails": {
+                    7: {
+                        "id": 7,
+                        "document": "old email",
+                        "lifecycle_status": "active",
+                        "account": "mine",
+                        "folder": "INBOX",
+                        "uid": "10",
+                        "uidvalidity": "11",
+                        "message_id": "Old@Example.com",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            result = api.supersede(
+                api.MemorySupersede(
+                    previous_category="emails",
+                    previous_id="7",
+                    content="replacement email",
+                    category="emails",
+                    metadata={
+                        "account": "mine",
+                        "folder": "INBOX",
+                        "uid": "11",
+                        "uidvalidity": " 12 ",
+                        "message_id": "  <New-Msg@Example.com>  ",
+                        "lifecycle_status": "active",
+                    },
+                    previous_metadata={
+                        "lifecycle_status": "archived",
+                        "uidvalidity": "   ",
+                        "message_id": "  <Old-Msg@Example.com>  ",
+                    },
+                ),
+                token="test",
+            )
+
+        self.assertTrue(result["success"])
+        prev_row = db.committed_tables["memory_emails"][7]
+        new_row = db.committed_tables["memory_emails"][100]
+        self.assertIsNone(prev_row["uidvalidity"])
+        self.assertEqual(prev_row["message_id"], "Old-Msg@Example.com")
+        self.assertEqual(new_row["uidvalidity"], "12")
+        self.assertEqual(new_row["message_id"], "New-Msg@Example.com")
+
+    def test_supersede_emails_blank_replacement_uidvalidity_normalizes_to_null(self):
+        for blank_val in ("", "   ", "\x00", " \x00 \t "):
+            with self.subTest(blank_val=blank_val):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                db = FakeTransactionalDB(
+                    tables={
+                        "memory_emails": {
+                            8: {
+                                "id": 8,
+                                "document": "old email",
+                                "lifecycle_status": "active",
+                                "account": "mine",
+                            }
+                        }
+                    }
+                )
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+                    patch.object(api, "invalidate_search_cache"),
+                ):
+                    result = api.supersede(
+                        api.MemorySupersede(
+                            previous_category="emails",
+                            previous_id="8",
+                            content="replacement email",
+                            category="emails",
+                            metadata={
+                                "account": "mine",
+                                "folder": "INBOX",
+                                "uid": "15",
+                                "uidvalidity": blank_val,
+                                "message_id": " <Blank-Epoch@Example.com> ",
+                            },
+                            previous_metadata={
+                                "lifecycle_status": "archived",
+                                "uidvalidity": " 11 ",
+                            },
+                        ),
+                        token="test",
+                    )
+
+                self.assertTrue(result["success"])
+                self.assertEqual(db.committed_tables["memory_emails"][8]["uidvalidity"], "11")
+                self.assertIsNone(db.committed_tables["memory_emails"][100]["uidvalidity"])
+                self.assertEqual(db.committed_tables["memory_emails"][100]["message_id"], "Blank-Epoch@Example.com")
+
+    def test_supersede_cross_category_normalizes_each_side_by_its_own_category(self):
+        # emails -> agent: previous_metadata uses emails normalization, metadata uses agent (raw).
+        db_from_email = FakeTransactionalDB(
+            tables={
+                "memory_emails": {
+                    5: {
+                        "id": 5,
+                        "document": "original email",
+                        "lifecycle_status": "active",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_from_email.connection),
+            patch.object(api, "_ensure_table", side_effect=db_from_email.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            api.supersede(
+                api.MemorySupersede(
+                    previous_category="emails",
+                    previous_id="5",
+                    content="agent summary of email",
+                    category="agent",
+                    metadata={
+                        "message_id": "  <Keep-Raw@Example.com>  ",
+                        "uidvalidity": " 11 ",
+                    },
+                    previous_metadata={
+                        "lifecycle_status": "archived",
+                        "message_id": "  <Normalized-Prev@Example.com>  ",
+                        "uidvalidity": "   ",
+                    },
+                ),
+                token="test",
+            )
+
+        self.assertEqual(
+            db_from_email.committed_tables["memory_emails"][5]["message_id"],
+            "Normalized-Prev@Example.com",
+        )
+        self.assertIsNone(db_from_email.committed_tables["memory_emails"][5]["uidvalidity"])
+        self.assertEqual(
+            db_from_email.committed_tables["memory_agent"][100]["message_id"],
+            "  <Keep-Raw@Example.com>  ",
+        )
+        self.assertEqual(
+            db_from_email.committed_tables["memory_agent"][100]["uidvalidity"],
+            " 11 ",
+        )
+
+        # agent -> emails: previous_metadata uses agent (raw), metadata uses emails normalization.
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
+        db_to_email = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    6: {
+                        "id": 6,
+                        "document": "draft note",
+                        "lifecycle_status": "active",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_to_email.connection),
+            patch.object(api, "_ensure_table", side_effect=db_to_email.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            api.supersede(
+                api.MemorySupersede(
+                    previous_category="agent",
+                    previous_id="6",
+                    content="sent email record",
+                    category="emails",
+                    metadata={
+                        "account": "mine",
+                        "folder": "Sent",
+                        "uid": "44",
+                        "message_id": "  <Normalized-New@Example.com>  ",
+                        "uidvalidity": " 22 ",
+                    },
+                    previous_metadata={
+                        "lifecycle_status": "archived",
+                        "message_id": "  <Keep-Agent-Raw@Example.com>  ",
+                        "uidvalidity": "   ",
+                    },
+                ),
+                token="test",
+            )
+
+        self.assertEqual(
+            db_to_email.committed_tables["memory_agent"][6]["message_id"],
+            "  <Keep-Agent-Raw@Example.com>  ",
+        )
+        self.assertEqual(
+            db_to_email.committed_tables["memory_agent"][6]["uidvalidity"],
+            "   ",
+        )
+        self.assertEqual(
+            db_to_email.committed_tables["memory_emails"][100]["message_id"],
+            "Normalized-New@Example.com",
+        )
+        self.assertEqual(
+            db_to_email.committed_tables["memory_emails"][100]["uidvalidity"],
+            "22",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

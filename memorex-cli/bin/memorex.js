@@ -89,6 +89,7 @@ const FILTER_KEY_PATTERN = /^[a-z][a-z0-9_]{0,62}$/;
 const DISALLOWED_FILTER_KEYS = new Set([
   "id",
   "document",
+  "document_tsv",
   "embedding",
   "embedding_source_text",
   "embedding_status",

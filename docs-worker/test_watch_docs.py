@@ -686,6 +686,159 @@ class DocsWorkerTests(unittest.TestCase):
 
             self.assertEqual(state_replaces["count"], 0)
 
+    def test_extract_text_pdf_stops_at_content_limit_and_matches_full_slice(self):
+        class _CountingPage:
+            def __init__(self, text, counter):
+                self._text = text
+                self._counter = counter
+
+            def extract_text(self):
+                self._counter["calls"] += 1
+                return self._text
+
+        class _FakePdfReader:
+            def __init__(self, pages, counter):
+                self.pages = [_CountingPage(text, counter) for text in pages]
+
+        pages = ["alpha", "bravo", "charlie", "delta", "echo"]
+        full_text = "\n".join(pages)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docs_dir = Path(tmpdir) / "ingest"
+            docs_dir.mkdir()
+            pdf_path = docs_dir / "report.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4 fake")
+
+            # Exact boundary, mid-page boundary, and newline boundary cases.
+            for limit, expected_max_calls in [(5, 1), (6, 2), (11, 2), (12, 3), (100, 5)]:
+                with self.subTest(limit=limit):
+                    counter = {"calls": 0}
+                    with (
+                        patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                        patch.object(worker, "PdfReader", return_value=_FakePdfReader(pages, counter)),
+                    ):
+                        result = worker.extract_text(str(pdf_path), content_limit=limit)
+                    self.assertEqual(result, full_text[:limit])
+                    self.assertEqual(counter["calls"], expected_max_calls)
+
+            # Default content_limit=None remains unbounded.
+            counter = {"calls": 0}
+            with (
+                patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                patch.object(worker, "PdfReader", return_value=_FakePdfReader(pages, counter)),
+            ):
+                result = worker.extract_text(str(pdf_path))
+            self.assertEqual(result, full_text)
+            self.assertEqual(counter["calls"], len(pages))
+
+    def test_extract_text_pdf_counts_empty_and_none_page_separators_and_handles_zero_limits(self):
+        class _CountingPage:
+            def __init__(self, text, counter):
+                self._text = text
+                self._counter = counter
+
+            def extract_text(self):
+                self._counter["calls"] += 1
+                return self._text
+
+        class _FakePdfReader:
+            def __init__(self, pages, counter):
+                self.pages = [_CountingPage(text, counter) for text in pages]
+
+        pages = [None, "", "abcd", None, "", "efgh"]
+        full_text = "\n".join(p or "" for p in pages)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docs_dir = Path(tmpdir) / "ingest"
+            docs_dir.mkdir()
+            pdf_path = docs_dir / "sparse.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4 fake")
+
+            for limit in (1, 2, 5, 6, 7, 8, 20):
+                with self.subTest(limit=limit):
+                    counter = {"calls": 0}
+                    with (
+                        patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                        patch.object(worker, "PdfReader", return_value=_FakePdfReader(pages, counter)),
+                    ):
+                        result = worker.extract_text(str(pdf_path), content_limit=limit)
+                    self.assertEqual(result, full_text[:limit])
+
+            # Zero or negative limits return "" immediately without reading pages.
+            for non_positive_limit in (0, -1, -100):
+                with self.subTest(non_positive_limit=non_positive_limit):
+                    with (
+                        patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                        patch.object(worker, "PdfReader") as mock_reader,
+                    ):
+                        result = worker.extract_text(str(pdf_path), content_limit=non_positive_limit)
+                    self.assertEqual(result, "")
+                    mock_reader.assert_not_called()
+
+    def test_extract_text_pdf_mid_read_exception_and_scan_directory_passes_content_limit(self):
+        class _Page:
+            def __init__(self, text=None, exc=None, counter=None):
+                self._text = text
+                self._exc = exc
+                self._counter = counter
+
+            def extract_text(self):
+                if self._counter is not None:
+                    self._counter["calls"] += 1
+                if self._exc is not None:
+                    raise self._exc
+                return self._text
+
+        class _FakePdfReader:
+            def __init__(self, pages):
+                self.pages = pages
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docs_dir = Path(tmpdir) / "ingest"
+            docs_dir.mkdir()
+            pdf_path = docs_dir / "broken.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4 fake")
+
+            # Exception before limit preserves existing error handling (returns None).
+            before_limit_pages = [
+                _Page("ok"),
+                _Page(exc=RuntimeError("corrupt page")),
+                _Page("never"),
+            ]
+            with (
+                patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                patch.object(worker, "PdfReader", return_value=_FakePdfReader(before_limit_pages)),
+            ):
+                self.assertIsNone(worker.extract_text(str(pdf_path), content_limit=50))
+
+            # Exception after limit is never reached; scan_directory passes settings["content_limit"].
+            counter = {"calls": 0}
+            after_limit_pages = [
+                _Page("1234567890", counter=counter),
+                _Page("abcdefghij", counter=counter),
+                _Page(exc=RuntimeError("corrupt trailing page"), counter=counter),
+            ]
+            state_path = Path(tmpdir) / "config" / "state.json"
+            status_path = Path(tmpdir) / "status" / "docs-worker.json"
+            stored_payloads = []
+
+            def fake_post(url, json=None, timeout=35):
+                stored_payloads.append(json)
+                return _FakeResponse(200, {"memory": {"id": "mem-pdf-1"}})
+
+            with (
+                patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "PdfReader", return_value=_FakePdfReader(after_limit_pages)),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                worker.scan_directory({"content_limit": 15, "source_paths": []})
+
+            self.assertEqual(counter["calls"], 2)
+            self.assertEqual(len(stored_payloads), 1)
+            self.assertEqual(stored_payloads[0]["content"], "Title: broken\n\n1234567890\nabcd")
+
 
 if __name__ == "__main__":
     unittest.main()

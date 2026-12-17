@@ -1,6 +1,12 @@
 <script lang="ts">
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
+	import {
+		formatFocusDiagnostics,
+		formatRecallDiagnostics,
+		formatScoreBreakdown,
+		resolveRowScore
+	} from '$lib/recall-explain';
 
 	let {data, form} = $props();
 	const reducedMotion = $derived(prefersReducedMotion.current);
@@ -9,6 +15,27 @@
 	let moreOpen = $state(false);
 	let detailsEl = $state<HTMLDetailsElement | null>(null);
 	let summaryEl = $state<HTMLElement | null>(null);
+
+	const askExplanation = $derived(data.view === 'Ask' ? form?.answer?.explanation : null);
+	const recallDiagnostics = $derived(formatRecallDiagnostics(askExplanation));
+	const focusDiagnostics = $derived(formatFocusDiagnostics(askExplanation?.focus));
+	const diagnosticsSummaryText = $derived(
+		[recallDiagnostics?.summary, recallDiagnostics?.scope, focusDiagnostics?.summary]
+			.filter(Boolean)
+			.join(' · ')
+	);
+	const hasDiagnostics = $derived(
+		Boolean(
+			diagnosticsSummaryText ||
+				(recallDiagnostics?.warnings.length ?? 0) > 0 ||
+				(recallDiagnostics?.drops?.length ?? 0) > 0 ||
+				(focusDiagnostics?.drops?.length ?? 0) > 0
+		)
+	);
+	const activeDropLabels = $derived([
+		...(recallDiagnostics?.drops ?? []).map((drop) => drop.label),
+		...(focusDiagnostics?.drops ?? []).map((drop) => drop.label)
+	]);
 
 	function handleWindowKeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape' && moreOpen) {
@@ -102,22 +129,65 @@
 			</form>
 		{/if}
 		{#if data.view==='Ask'||data.view==='Research'}
-			<form method="POST" class="flex flex-col gap-3 py-10 sm:flex-row sm:items-center" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
+			<form method="POST" class="flex flex-col gap-3 {data.view==='Ask' ? 'pt-8 pb-5' : 'py-10'} sm:flex-row sm:items-center" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
 				<input type="hidden" name="intent" value={data.view==='Ask'?'ask':'watch'}/>
 				<input class="input min-w-0 flex-1 text-sm" aria-label="Search terms" name="query" value={form?.query || ''} placeholder="Search your indexed sources" maxlength="500" required/>
+				{#if data.view==='Ask'}
+					<label class="flex min-h-11 cursor-pointer items-center gap-2 text-sm whitespace-nowrap text-surface-200 select-none">
+						<input id="ask-explain" type="checkbox" class="checkbox" name="explain" value="true" checked={Boolean(form?.explain)}/>
+						<span>Explain ranking</span>
+					</label>
+				{/if}
 				{#if data.view==='Research'}
 					<select class="select text-sm sm:w-auto" name="days" aria-label="Frequency"><option value="7">Weekly</option><option value="1">Daily</option></select>
 				{/if}
 				<button class="btn preset-filled-primary-500 w-full text-sm sm:w-auto">{data.view==='Ask'?'Search':'Watch topic'}</button>
 			</form>
 		{/if}
-		{#if form?.answer?.partial}<p class="border-l-2 border-warning-400 pl-4 text-sm text-surface-300">Some sources did not respond.</p>{/if}
+		{#if form?.answer?.partial}<p class="mb-4 border-l-2 border-warning-400 pl-4 text-sm text-surface-300">Some sources did not respond.</p>{/if}
+		{#if data.view==='Ask' && hasDiagnostics}
+			<div class="flex flex-wrap items-center justify-between gap-3 pb-4" data-testid="ask-diagnostics">
+				{#if diagnosticsSummaryText}
+					<p class="text-xs text-surface-400 tabular-nums sm:text-sm">{diagnosticsSummaryText}</p>
+				{/if}
+				{#if (recallDiagnostics?.warnings.length ?? 0) > 0 || (recallDiagnostics?.drops?.length ?? 0) > 0 || (focusDiagnostics?.drops?.length ?? 0) > 0}
+					<div class="flex flex-wrap items-center gap-2">
+						{#each recallDiagnostics?.warnings ?? [] as warning}
+							<span class="badge preset-tonal-warning">{warning}</span>
+						{/each}
+						{#each recallDiagnostics?.drops ?? [] as drop}
+							<span class="badge {drop.tone === 'warning' ? 'preset-tonal-warning' : 'preset-tonal'} tabular-nums">{drop.label}</span>
+						{/each}
+						{#each focusDiagnostics?.drops ?? [] as drop}
+							<span class="badge preset-tonal tabular-nums">{drop.label}</span>
+						{/each}
+					</div>
+				{/if}
+			</div>
+		{/if}
 		<div class="divide-y divide-surface-800 border-t border-surface-800">
 			{#each (data.view==='Ask'?form?.answer?.results:data.result.items) || [] as item, i}
 				{@const href=link(item.category,item.id)}
-				{@const meta=[item.category || item.kind || item.actor,item.occurred_at?.slice(0,10),item.status].filter(Boolean).join(' · ')}
+				{@const date=(item.recorded_at || item.occurred_at)?.slice(0,10)}
+				{@const meta=[item.category || item.kind || item.actor,date,item.status].filter(Boolean).join(' · ')}
+				{@const scoreSummary=data.view==='Ask' && item.explanation ? resolveRowScore({category:item.category ?? '',id:item.id,explanation:item.explanation}) : null}
 				<article class="py-10" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
-					{#if meta}<p><span class="badge preset-tonal-primary max-w-full text-left text-sm leading-6">{meta}</span></p>{/if}
+					{#if meta || item.provenance || scoreSummary?.label}
+						<div class="flex flex-wrap items-center justify-between gap-2">
+							<div class="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+								{#if meta}<span class="badge preset-tonal-primary max-w-full text-left text-sm leading-6 tabular-nums">{meta}</span>{/if}
+								{#if item.provenance}<span class="max-w-full truncate text-sm text-surface-300" title={item.provenance}>{item.provenance}</span>{/if}
+							</div>
+							{#if scoreSummary?.label}
+								<div class="flex items-center gap-2">
+									{#if scoreSummary.badge}
+										<span class="badge {scoreSummary.badgeTone === 'hybrid' ? 'preset-tonal-primary' : 'preset-tonal-surface'}">{scoreSummary.badge}</span>
+									{/if}
+									<span class="text-sm text-surface-300 tabular-nums">{scoreSummary.label}</span>
+								</div>
+							{/if}
+						</div>
+					{/if}
 					<h2 class="mt-4 text-lg font-semibold leading-snug tracking-tight text-surface-100">{item.name || item.title || item.query || item.summary || item.body?.name}</h2>
 					{#if item.name && (data.view==='People' || data.view==='Projects')}
 						<p class="mt-3"><a href={'/personal?view=Timeline&'+(data.view==='People'?'person':'project')+'='+encodeURIComponent(item.name)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View timeline · {item.source_count} sources</a></p>
@@ -127,6 +197,23 @@
 					{/if}
 					{#if item.text}<p class="mt-4 max-w-3xl text-sm leading-7 text-surface-300">{item.text.slice(0,360)}</p>{/if}
 					{#if href}<p class="mt-5"><a href={href} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Open source ↗</a></p>{/if}
+					{#if data.view==='Ask' && item.explanation}
+						<details class="group mt-3">
+							<summary class="btn preset-tonal min-h-11 w-fit cursor-pointer list-none px-3 text-sm [&::-webkit-details-marker]:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">
+								<span aria-hidden="true" class="group-open:hidden">▸</span>
+								<span aria-hidden="true" class="hidden group-open:inline">▾</span>
+								Score breakdown
+							</summary>
+							<dl class="card preset-tonal-surface mt-3 grid grid-cols-2 gap-3 p-4 sm:grid-cols-5">
+								{#each formatScoreBreakdown(item.explanation) as metric}
+									<div>
+										<dt class="text-xs tracking-wide text-surface-400 uppercase">{metric.label}</dt>
+										<dd class="text-sm tabular-nums {metric.highlight ? 'font-semibold text-primary-300' : 'text-surface-100'}">{metric.value}</dd>
+									</div>
+								{/each}
+							</dl>
+						</details>
+					{/if}
 					{#if item.evidence && !Array.isArray(item.evidence)}
 						<p class="mt-4 text-sm text-surface-300">{item.evidence.signals.map(s=>s.replaceAll('_',' ')).join(' · ')}
 							{item.evidence.plan_age_days ? ' · '+item.evidence.plan_age_days+' days old' : ''}</p>
@@ -157,7 +244,14 @@
 					{/if}
 				</article>
 			{:else}
-				{#if data.view!=='Ask'||form?.answer}<p class="py-12 text-sm text-surface-300">{data.view==='Ask'?'No matching excerpts. Try different terms.':'Nothing here yet.'}</p>{/if}
+				{#if data.view!=='Ask'||form?.answer}
+					<div class="py-12 space-y-2">
+						<p class="text-sm text-surface-300">{data.view==='Ask'?'No matching excerpts. Try different terms.':'Nothing here yet.'}</p>
+						{#if data.view==='Ask' && activeDropLabels.length > 0}
+							<p class="text-sm text-warning-300" data-testid="ask-drop-hint">Filtered candidates: {activeDropLabels.join(' · ')}.</p>
+						{/if}
+					</div>
+				{/if}
 			{/each}
 		</div>
 		{#if data.view==='Ask' && form?.answer}

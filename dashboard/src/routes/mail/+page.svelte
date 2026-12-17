@@ -288,7 +288,6 @@
 										class="btn preset-tonal-surface"
 										type="submit"
 										disabled={busy(`flag-seen-${key}`)}
-										aria-pressed={hasSeen(message.flags)}
 										aria-label={`${hasSeen(message.flags) ? 'Mark unseen' : 'Mark seen'}: ${message.subject}`}
 									>
 										{busy(`flag-seen-${key}`) ? '…' : hasSeen(message.flags) ? 'mark unseen' : 'mark seen'}
@@ -305,8 +304,7 @@
 										class="btn preset-tonal-surface"
 										type="submit"
 										disabled={busy(`flag-flagged-${key}`)}
-										aria-pressed={hasFlagged(message.flags)}
-										aria-label={`${hasFlagged(message.flags) ? 'Remove flag' : 'Flag'}: ${message.subject}`}
+										aria-label={`${hasFlagged(message.flags) ? 'Unflag' : 'Flag'}: ${message.subject}`}
 									>
 										{busy(`flag-flagged-${key}`) ? '…' : hasFlagged(message.flags) ? 'unflag' : 'flag'}
 									</button>
