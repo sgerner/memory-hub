@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+	formatFocusDiagnostics,
 	formatRecallDiagnostics,
 	formatScoreBreakdown,
 	getInactiveDropHintCount,
@@ -409,4 +410,110 @@ test('getInactiveDropHintCount returns inactive drop count only when include_ina
 	assert.equal(getInactiveDropHintCount({ dropped: { inactive: 2 } }, true), 0);
 	assert.equal(getInactiveDropHintCount({ scope: { include_inactive: false }, dropped: { inactive: 0 } }, false), 0);
 	assert.equal(getInactiveDropHintCount(null, false), 0);
+});
+
+test('formatFocusDiagnostics formats selected counts, byte budget, depth cap, rating adjustment, and non-zero drops', () => {
+	const full = formatFocusDiagnostics({
+		candidates: 7,
+		selected: 2,
+		depth: 2,
+		depth_cap: 3,
+		budget_bytes: 1200,
+		used_bytes: 740,
+		semantic: true,
+		rating_adjusted: true,
+		dropped: {
+			depth_cap: 3,
+			lexical_mismatch: 0,
+			byte_budget: 2,
+			session_dedup: 1
+		}
+	});
+	assert.deepEqual(full, {
+		summary: 'Selected 2 of 7 · 740 / 1200 bytes · depth cap 3 · rating adjusted',
+		drops: [
+			{ key: 'depth_cap', count: 3, label: '3 depth cap', tone: 'neutral' },
+			{ key: 'byte_budget', count: 2, label: '2 byte budget', tone: 'neutral' },
+			{ key: 'session_dedup', count: 1, label: '1 session dedup', tone: 'neutral' }
+		]
+	});
+
+	const zeroDrops = formatFocusDiagnostics({
+		candidates: 2,
+		selected: 2,
+		depth: 2,
+		depth_cap: 3,
+		budget_bytes: 1200,
+		used_bytes: 410,
+		semantic: true,
+		rating_adjusted: false,
+		dropped: {
+			depth_cap: 0,
+			lexical_mismatch: 0,
+			byte_budget: 0,
+			session_dedup: 0
+		}
+	});
+	assert.deepEqual(zeroDrops, {
+		summary: 'Selected 2 of 2 · 410 / 1200 bytes · depth cap 3'
+	});
+
+	const lexicalOnlyDrop = formatFocusDiagnostics({
+		dropped: { lexical_mismatch: 4 }
+	});
+	assert.deepEqual(lexicalOnlyDrop, {
+		summary: '',
+		drops: [{ key: 'lexical_mismatch', count: 4, label: '4 lexical mismatch', tone: 'neutral' }]
+	});
+
+	assert.equal(formatFocusDiagnostics(null), null);
+	assert.equal(formatFocusDiagnostics(undefined), null);
+	assert.equal(formatFocusDiagnostics({}), null);
+});
+
+test('formatRecallDiagnostics keeps return shape unchanged when explanation.focus is present', () => {
+	const diag = formatRecallDiagnostics({
+		reranker_applied: true,
+		cache_hit: false,
+		latency_ms: 118,
+		focus: {
+			candidates: 7,
+			selected: 2,
+			depth_cap: 3,
+			budget_bytes: 1200,
+			used_bytes: 740,
+			dropped: { depth_cap: 3, byte_budget: 2 }
+		}
+	});
+	assert.deepEqual(diag, {
+		summary: 'Reranked · Cache miss · 118 ms',
+		warnings: []
+	});
+});
+
+test('resolveRowScore accepts compact focus.context hits without document', () => {
+	const compactReranked = resolveRowScore({
+		category: 'code',
+		id: 'tok-1',
+		explanation: {
+			matched_via: 'hybrid',
+			vector_score: 0.842,
+			text_score: 0.61,
+			recency_multiplier: 0.96,
+			hybrid_score: 0.781,
+			cross_encoder_score: 0.914,
+			ranked_by: 'cross_encoder'
+		}
+	});
+	assert.equal(compactReranked.badge, 'HYBRID');
+	assert.equal(compactReranked.badgeTone, 'hybrid');
+	assert.equal(compactReranked.label, 'rerank 0.914');
+
+	const compactNoExplanation = resolveRowScore({
+		category: 'obsidian',
+		id: 'note-1'
+	});
+	assert.equal(compactNoExplanation.badge, null);
+	assert.equal(compactNoExplanation.label, '');
+	assert.equal(compactNoExplanation.barWidth, null);
 });

@@ -32,6 +32,25 @@ export type RecallDroppedCounts = {
 	limit_trimmed?: number;
 };
 
+export type FocusDroppedCounts = {
+	depth_cap?: number;
+	lexical_mismatch?: number;
+	byte_budget?: number;
+	session_dedup?: number;
+};
+
+export type FocusExplanation = {
+	candidates?: number | null;
+	selected?: number | null;
+	depth?: number | null;
+	depth_cap?: number | null;
+	budget_bytes?: number | null;
+	used_bytes?: number | null;
+	semantic?: boolean;
+	rating_adjusted?: boolean;
+	dropped?: FocusDroppedCounts | null;
+};
+
 export type RecallExplanation = {
 	reranker_applied?: boolean;
 	lexical_timed_out?: boolean;
@@ -40,12 +59,13 @@ export type RecallExplanation = {
 	latency_ms?: number | null;
 	scope?: RecallScope | null;
 	dropped?: RecallDroppedCounts | null;
+	focus?: FocusExplanation | null;
 };
 
 export type RecallMemory = {
 	category: string;
 	id: string;
-	document: string;
+	document?: string;
 	metadata?: Record<string, unknown>;
 	distance?: number | null;
 	score?: number | null;
@@ -59,6 +79,18 @@ export type DropDiagnostic = {
 	count: number;
 	label: string;
 	tone: 'warning' | 'neutral';
+};
+
+export type FocusDropDiagnostic = {
+	key: keyof FocusDroppedCounts;
+	count: number;
+	label: string;
+	tone: 'warning' | 'neutral';
+};
+
+export type FocusDiagnosticsSummary = {
+	summary: string;
+	drops?: FocusDropDiagnostic[];
 };
 
 export type DiagnosticsSummary = {
@@ -93,6 +125,17 @@ const DROP_SPECS: ReadonlyArray<{
 		tone: 'neutral',
 		format: (n) => (n === 1 ? '1 duplicate summary' : `${n} duplicate summaries`)
 	}
+];
+
+const FOCUS_DROP_SPECS: ReadonlyArray<{
+	key: keyof FocusDroppedCounts;
+	tone: 'warning' | 'neutral';
+	format: (count: number) => string;
+}> = [
+	{ key: 'depth_cap', tone: 'neutral', format: (n) => `${n} depth cap` },
+	{ key: 'lexical_mismatch', tone: 'neutral', format: (n) => `${n} lexical mismatch` },
+	{ key: 'byte_budget', tone: 'neutral', format: (n) => `${n} byte budget` },
+	{ key: 'session_dedup', tone: 'neutral', format: (n) => `${n} session dedup` }
 ];
 
 export type RowScoreSummary = {
@@ -222,6 +265,70 @@ export function formatRecallDiagnostics(
 		warnings
 	};
 	if (scope) result.scope = scope;
+	if (drops) result.drops = drops;
+
+	return result;
+}
+
+function formatFocusDrops(
+	dropped: FocusDroppedCounts | null | undefined
+): FocusDropDiagnostic[] | undefined {
+	if (!dropped || typeof dropped !== 'object') return undefined;
+
+	const items: FocusDropDiagnostic[] = [];
+	for (const spec of FOCUS_DROP_SPECS) {
+		const raw = dropped[spec.key];
+		if (!isFiniteNumber(raw)) continue;
+		const count = Math.trunc(raw);
+		if (count <= 0) continue;
+		items.push({
+			key: spec.key,
+			count,
+			label: spec.format(count),
+			tone: spec.tone
+		});
+	}
+
+	return items.length > 0 ? items : undefined;
+}
+
+export function formatFocusDiagnostics(
+	focus: FocusExplanation | null | undefined
+): FocusDiagnosticsSummary | null {
+	if (!focus || typeof focus !== 'object') return null;
+
+	const parts: string[] = [];
+	if (isFiniteNumber(focus.selected) && isFiniteNumber(focus.candidates)) {
+		parts.push(`Selected ${Math.trunc(focus.selected)} of ${Math.trunc(focus.candidates)}`);
+	} else if (isFiniteNumber(focus.selected)) {
+		parts.push(`Selected ${Math.trunc(focus.selected)}`);
+	}
+
+	if (isFiniteNumber(focus.used_bytes) && isFiniteNumber(focus.budget_bytes)) {
+		parts.push(`${Math.trunc(focus.used_bytes)} / ${Math.trunc(focus.budget_bytes)} bytes`);
+	} else if (isFiniteNumber(focus.used_bytes)) {
+		parts.push(`${Math.trunc(focus.used_bytes)} bytes`);
+	} else if (isFiniteNumber(focus.budget_bytes)) {
+		parts.push(`budget ${Math.trunc(focus.budget_bytes)} bytes`);
+	}
+
+	if (isFiniteNumber(focus.depth_cap)) {
+		parts.push(`depth cap ${Math.trunc(focus.depth_cap)}`);
+	}
+
+	if (focus.rating_adjusted === true) {
+		parts.push('rating adjusted');
+	}
+
+	const drops = formatFocusDrops(focus.dropped);
+
+	if (parts.length === 0 && !drops) {
+		return null;
+	}
+
+	const result: FocusDiagnosticsSummary = {
+		summary: parts.join(' · ')
+	};
 	if (drops) result.drops = drops;
 
 	return result;
