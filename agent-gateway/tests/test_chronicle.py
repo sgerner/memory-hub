@@ -475,6 +475,257 @@ def test_asof_and_history_select_counts_are_constant_and_bounded(tmp_path, monke
         assert count_small == count_large
         assert count_large <= 6
 
+    for args in (
+        {"limit": 10},
+        {"at": "2026-01-15T00:00:00+00:00", "limit": 10},
+        {"known_at": "2026-01-15T00:00:00+00:00", "limit": 10},
+        {
+            "at": "2026-01-15T00:00:00+00:00",
+            "known_at": "2026-02-15T00:00:00+00:00",
+            "limit": 10,
+        },
+    ):
+        traced = []
+        orig_connect = sqlite3.connect
+
+        def traced_connect(*c_args, **c_kwargs):
+            conn = orig_connect(*c_args, **c_kwargs)
+
+            def trace(sql):
+                if "FROM chronicle_assertions a" in sql:
+                    traced.append(sql)
+
+            conn.set_trace_callback(trace)
+            return conn
+
+        monkeypatch.setattr(sqlite3, "connect", traced_connect)
+        chronicle.run(large, "one", "asof", args)
+        monkeypatch.setattr(sqlite3, "connect", orig_connect)
+        assert len(traced) == 1
+        with sqlite3.connect(large) as db:
+            plan = [
+                row[3]
+                for row in db.execute(f"EXPLAIN QUERY PLAN {traced[0]}")
+            ]
+        assert any("chronicle_asof_order" in step for step in plan), (args, plan)
+        assert not any("TEMP B-TREE" in step.upper() for step in plan), (args, plan)
+
+
+def test_unfiltered_asof_matches_filtered_across_all_modes(tmp_path):
+    path = _path_with_source(tmp_path)
+
+    # Same-instant correction + later supersession on Atlas / owner.
+    _assert_owner(
+        path,
+        "Riley",
+        "2026-01-01T00:00:00+00:00",
+        recorded_at="2026-01-02T00:00:00+00:00",
+    )
+    _assert_owner(
+        path,
+        "R. Smith",
+        "2026-01-01T00:00:00+00:00",
+        recorded_at="2026-01-05T00:00:00+00:00",
+    )
+    _assert_owner(
+        path,
+        "Morgan",
+        "2026-03-01T00:00:00+00:00",
+        recorded_at="2026-03-02T00:00:00+00:00",
+    )
+
+    # Backdated assertion recorded after known_at while a later-valid assertion was recorded earlier.
+    budget_v1 = chronicle.run(
+        path,
+        "one",
+        "assert",
+        {
+            "subject": "Atlas",
+            "predicate": "budget",
+            "value": "100k",
+            "valid_from": "2026-01-01T00:00:00+00:00",
+            "recorded_at": "2026-01-02T00:00:00+00:00",
+            "evidence_text": "Initial budget",
+        },
+    )
+    budget_v2 = chronicle.run(
+        path,
+        "one",
+        "assert",
+        {
+            "subject": "Atlas",
+            "predicate": "budget",
+            "value": "200k",
+            "valid_from": "2026-03-01T00:00:00+00:00",
+            "recorded_at": "2026-03-02T00:00:00+00:00",
+            "evidence_text": "Q2 budget",
+        },
+    )
+    chronicle.run(
+        path,
+        "one",
+        "assert",
+        {
+            "subject": "Atlas",
+            "predicate": "budget",
+            "value": "150k",
+            "valid_from": "2026-02-01T00:00:00+00:00",
+            "recorded_at": "2026-05-01T00:00:00+00:00",
+            "evidence_text": "Backdated Feb adjustment",
+        },
+    )
+
+    # explicit_valid_to creating a gap and an expired latest version.
+    chronicle.run(
+        path,
+        "one",
+        "assert",
+        {
+            "subject": "Beacon",
+            "predicate": "status",
+            "value": "alpha",
+            "valid_from": "2026-01-01T00:00:00+00:00",
+            "valid_to": "2026-02-01T00:00:00+00:00",
+            "recorded_at": "2026-01-02T00:00:00+00:00",
+            "evidence_text": "Alpha window",
+        },
+    )
+    chronicle.run(
+        path,
+        "one",
+        "assert",
+        {
+            "subject": "Beacon",
+            "predicate": "status",
+            "value": "beta",
+            "valid_from": "2026-03-01T00:00:00+00:00",
+            "valid_to": "2026-04-01T00:00:00+00:00",
+            "recorded_at": "2026-03-02T00:00:00+00:00",
+            "evidence_text": "Beta window",
+        },
+    )
+
+    # Late-recorded slot invisible to earlier known_at queries.
+    chronicle.run(
+        path,
+        "one",
+        "assert",
+        {
+            "subject": "Cobalt",
+            "predicate": "phase",
+            "value": "launch",
+            "valid_from": "2026-01-01T00:00:00+00:00",
+            "recorded_at": "2026-06-01T00:00:00+00:00",
+            "evidence_text": "Launch memo",
+        },
+    )
+
+    subjects = ("Atlas", "Beacon", "Cobalt")
+
+    def filtered_expected(base_args):
+        limit = base_args.get("limit", 50)
+        combined = []
+        for subject in subjects:
+            res = chronicle.run(
+                path, "one", "asof", {**base_args, "subject": subject, "limit": 100}
+            )
+            combined.extend(res["items"])
+        combined.sort(
+            key=lambda item: (
+                chronicle._norm(item["subject"]),
+                chronicle._norm(item["predicate"]),
+                item["valid_from"],
+                item["id"],
+            )
+        )
+        return combined[:limit]
+
+    query_cases = (
+        {},
+        {"limit": 1},
+        {"limit": 2},
+        {"at": "2026-01-01T00:00:00+00:00"},
+        {"at": "2026-01-15T00:00:00+00:00"},
+        {"at": "2026-02-15T00:00:00+00:00"},
+        {"at": "2026-03-15T00:00:00+00:00"},
+        {"at": "2026-04-15T00:00:00+00:00"},
+        {"known_at": "2026-01-03T00:00:00+00:00"},
+        {"known_at": "2026-02-01T00:00:00+00:00"},
+        {"known_at": "2026-04-01T00:00:00+00:00"},
+        {"known_at": "2026-06-15T00:00:00+00:00"},
+        {
+            "at": "2026-01-01T00:00:00+00:00",
+            "known_at": "2026-01-03T00:00:00+00:00",
+        },
+        {
+            "at": "2026-01-15T00:00:00+00:00",
+            "known_at": "2026-02-01T00:00:00+00:00",
+        },
+        {
+            "at": "2026-01-15T00:00:00+00:00",
+            "known_at": "2026-04-01T00:00:00+00:00",
+        },
+        {
+            "at": "2026-02-15T00:00:00+00:00",
+            "known_at": "2026-06-15T00:00:00+00:00",
+        },
+        {
+            "at": "2026-01-15T00:00:00+00:00",
+            "known_at": "2026-04-01T00:00:00+00:00",
+            "limit": 1,
+        },
+    )
+
+    for args in query_cases:
+        unfiltered = chronicle.run(path, "one", "asof", args)
+        expected = filtered_expected(args)
+        assert unfiltered["items"] == expected, args
+        expected_single = expected[0] if len(expected) == 1 else None
+        assert unfiltered["item"] == expected_single, args
+
+    # Explicitly verify backdated assertion recorded after known_at does not break superseded_by.
+    backdated_check = chronicle.run(
+        path,
+        "one",
+        "asof",
+        {
+            "at": "2026-01-15T00:00:00+00:00",
+            "known_at": "2026-04-01T00:00:00+00:00",
+        },
+    )
+    budget_item = next(
+        item for item in backdated_check["items"] if item["predicate"] == "budget"
+    )
+    assert budget_item["id"] == budget_v1["id"]
+    assert budget_item["superseded_by"] == budget_v2["id"]
+    assert budget_item["current"] is False
+
+
+def test_schema_migration_adds_asof_order_index_without_orphan_repair(
+    tmp_path, monkeypatch
+):
+    path = _path_with_source(tmp_path)
+    _assert_owner(path, "Riley", "2026-03-01")
+
+    with sqlite3.connect(path) as db:
+        db.execute("DROP INDEX chronicle_asof_order")
+
+    def fail_orphan_repair(_db):
+        raise AssertionError("_full_orphan_repair should not run")
+
+    monkeypatch.setattr(chronicle, "_full_orphan_repair", fail_orphan_repair)
+    res = chronicle.run(path, "one", "asof", {"limit": 5})
+    assert len(res["items"]) == 1
+
+    with sqlite3.connect(path) as db:
+        indexes = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            )
+        }
+    assert "chronicle_asof_order" in indexes
+
 
 def test_asof_known_at_respects_recorded_at_visibility(tmp_path):
     path = _path_with_source(tmp_path)
