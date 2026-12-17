@@ -254,8 +254,7 @@
 						{/if}
 					{/if}
 				</div>
-				<a href={memoryHref(memory.category,memory.id)} class="line-clamp-3 leading-relaxed wrap-anywhere text-surface-100 transition-colors hover:text-primary-200 focus-visible:underline"
-					aria-label={`Read source: ${String(memory.document).replace(/\s+/g,' ').trim().slice(0,120)}`}>{memory.document}</a>
+				<a href={memoryHref(memory.category,memory.id)} class="line-clamp-3 leading-relaxed wrap-anywhere text-surface-100 transition-colors hover:text-primary-200 focus-visible:underline">{memory.document}</a>
 				{#if audit || replacement}
 					<p class="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm wrap-anywhere text-surface-300">
 						{#if audit}<span>{audit}</span>{/if}
