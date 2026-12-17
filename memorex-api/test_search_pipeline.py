@@ -3594,3 +3594,336 @@ class TestSearchDocumentMaxChars(unittest.TestCase):
             self.assertEqual(multi_results[1]["document"], doc_1[:120])
             self.assertTrue(any("TARGET_MATCH_TOKEN" in doc for _, doc in seen_pairs))
 
+
+class TestTwoStageSearchHydration(unittest.TestCase):
+    def test_reranker_document_max_chars_default_and_clamping(self):
+        self.assertEqual(main.RERANKER_DOCUMENT_MAX_CHARS, 3000)
+        self.assertLessEqual(main.RERANKER_DOCUMENT_MAX_CHARS, main.SEARCH_DOCUMENT_MAX_CHARS)
+        with (
+            mock.patch.object(main, "SEARCH_DOCUMENT_MAX_CHARS", 2000),
+            mock.patch.object(main, "RERANKER_DOCUMENT_MAX_CHARS", 5000),
+        ):
+            self.assertEqual(main._effective_reranker_document_max_chars(), 2000)
+
+    def test_hydrate_candidates_stage_flags_control_sql_columns(self):
+        # Stage 1: document prefix only, no metadata projection and no table_search_metadata lookup.
+        stage1_cur = _StubCursor(rows=[{"id": 11, "document": "x" * 100}])
+        with mock.patch.object(main, "table_search_metadata") as mock_schema:
+            stage1_rows = main.hydrate_candidates(
+                [{"id": 11, "category": "code", "score": 0.7, "created_at": "2026-01-01"}],
+                cur=stage1_cur,
+                document_max_chars=3000,
+                include_document=True,
+                include_metadata=False,
+            )
+        mock_schema.assert_not_called()
+        self.assertEqual(len(stage1_cur.executed), 1)
+        sql1, params1 = stage1_cur.executed[0]
+        self.assertIn("left(document, %s) AS document", sql1)
+        self.assertNotIn("AS metadata", sql1)
+        self.assertEqual(params1, (3000, [11]))
+        self.assertEqual(stage1_rows[0]["document"], "x" * 100)
+        self.assertNotIn("metadata", stage1_rows[0])
+        self.assertNotIn("created_at", stage1_rows[0])
+
+        # Stage 2 (compact): metadata only, no document re-read.
+        stage2_cur = _StubCursor(rows=[{"id": 11, "metadata": {"project": "hub"}}])
+        with mock.patch.object(
+            main, "table_search_metadata", return_value=({"id", "document", "project"}, False)
+        ):
+            stage2_rows = main.hydrate_candidates(
+                stage1_rows,
+                cur=stage2_cur,
+                include_document=False,
+                include_metadata=True,
+            )
+        self.assertEqual(len(stage2_cur.executed), 1)
+        sql2, params2 = stage2_cur.executed[0]
+        self.assertNotIn("left(document", sql2)
+        self.assertIn("AS metadata", sql2)
+        self.assertEqual(params2, ([11],))
+        self.assertEqual(stage2_rows[0]["document"], "x" * 100)
+        self.assertEqual(stage2_rows[0]["metadata"], {"project": "hub"})
+
+    def test_rerank_candidates_clips_documents_to_reranker_max_chars(self):
+        seen_pairs: list[tuple[str, str]] = []
+
+        class RecordingReranker:
+            def predict(self, pairs):
+                seen_pairs.extend(pairs)
+                return [float(len(pairs) - idx) for idx in range(len(pairs))]
+
+        long_doc_1 = "A" * 12000
+        long_doc_2 = "B" * 8000
+        candidates = [
+            {"id": 1, "document": long_doc_1},
+            {"id": 2, "document": long_doc_2},
+        ]
+        with (
+            mock.patch.object(main, "reranker_model", RecordingReranker()),
+            mock.patch.object(main, "RERANKER_DOCUMENT_MAX_CHARS", 3000),
+            mock.patch.object(main, "SEARCH_DOCUMENT_MAX_CHARS", 12000),
+        ):
+            ranked = main.rerank_candidates("test query", candidates, limit=2)
+
+        self.assertEqual(len(seen_pairs), 2)
+        for _, doc in seen_pairs:
+            self.assertLessEqual(len(doc), 3000)
+        self.assertEqual(len(seen_pairs[0][1]), 3000)
+        self.assertEqual(len(seen_pairs[1][1]), 3000)
+        # Clipping for predict must not mutate candidate documents in place.
+        self.assertEqual(len(ranked[0]["document"]), 12000)
+        self.assertEqual(len(ranked[1]["document"]), 8000)
+
+    def _make_two_stage_db(self, docs: dict[int, str], metas: dict[int, dict]):
+        hydration_queries: list[tuple[str, tuple]] = []
+        pool_state = {"active": 0, "peak": 0, "checkouts": 0}
+
+        class TwoStageCursor:
+            def __init__(self):
+                self._rows = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=None):
+                if "SET LOCAL hnsw.ef_search" in sql:
+                    self._rows = []
+                    return
+                if "WHERE id = ANY(%s)" in sql:
+                    hydration_queries.append((sql, params))
+                    has_doc = "left(document, %s)" in sql
+                    has_meta = "AS metadata" in sql
+                    if has_doc:
+                        max_chars, ids = params[0], params[1]
+                    else:
+                        max_chars, ids = None, params[0]
+                    rows = []
+                    for row_id in ids:
+                        row = {"id": row_id}
+                        if has_doc:
+                            row["document"] = docs[row_id][:max_chars]
+                        if has_meta:
+                            row["metadata"] = metas[row_id]
+                        rows.append(row)
+                    self._rows = rows
+                    return
+                self._rows = []
+
+            def fetchall(self):
+                return list(self._rows)
+
+        class TwoStageConn:
+            def cursor(self):
+                return TwoStageCursor()
+
+        @contextmanager
+        def fake_get_db_connection():
+            pool_state["checkouts"] += 1
+            pool_state["active"] += 1
+            pool_state["peak"] = max(pool_state["peak"], pool_state["active"])
+            try:
+                yield TwoStageConn()
+            finally:
+                pool_state["active"] -= 1
+
+        return fake_get_db_connection, hydration_queries, pool_state
+
+    def test_search_two_stage_hydration_compact_and_full_with_active_reranker(self):
+        headers = {"Authorization": "Bearer test"}
+        client = TestClient(main.app)
+        docs = {
+            1: "A" * 12000,
+            2: ("B" * 250) + " TARGET_ONE " + ("b" * 12000),
+            3: "C" * 12000,
+            4: ("D" * 250) + " TARGET_TWO " + ("d" * 12000),
+        }
+        metas = {i: {"source": f"src-{i}"} for i in range(1, 5)}
+
+        def fake_search_category(cur, category, query_text, emb_str, limit, *args, **kwargs):
+            return [
+                {"id": i, "category": category, "score": 1.0 - (i * 0.1), "created_at": "2026-01-01"}
+                for i in range(1, 5)
+            ]
+
+        for doc_max_chars, expect_stage2_doc, expected_final_len, expected_stage2_sql_limit in (
+            (1024, False, 1024, None),
+            (3000, False, 3000, None),
+            (5000, True, 5000, 5000),
+            (None, True, 12000, 12000),
+        ):
+            with self.subTest(document_max_chars=doc_max_chars):
+                fake_conn, hydration_queries, pool_state = self._make_two_stage_db(docs, metas)
+                seen_pairs: list[tuple[str, str]] = []
+                active_during_rerank: list[int] = []
+
+                class TrackingReranker:
+                    def predict(self, pairs):
+                        active_during_rerank.append(pool_state["active"])
+                        seen_pairs.extend(pairs)
+                        scores = []
+                        for _, doc in pairs:
+                            if "TARGET_TWO" in doc:
+                                scores.append(9.0)
+                            elif "TARGET_ONE" in doc:
+                                scores.append(8.0)
+                            else:
+                                scores.append(1.0)
+                        return scores
+
+                payload = {"query": "find targets", "category": "agent", "limit": 2}
+                if doc_max_chars is not None:
+                    payload["document_max_chars"] = doc_max_chars
+
+                with (
+                    mock.patch.object(main, "get_db_connection", side_effect=fake_conn),
+                    mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+                    mock.patch.object(main, "search_category", side_effect=fake_search_category),
+                    mock.patch.object(
+                        main, "table_search_metadata", return_value=({"id", "document", "source"}, False)
+                    ),
+                    mock.patch.object(main, "reranker_model", TrackingReranker()),
+                    mock.patch.object(main, "RERANKER_DOCUMENT_MAX_CHARS", 3000),
+                    mock.patch.object(main, "SEARCH_DOCUMENT_MAX_CHARS", 12000),
+                ):
+                    resp = client.post("/search", headers=headers, json=payload)
+
+                self.assertEqual(resp.status_code, 200)
+                results = resp.json()["results"]
+                self.assertEqual([r["id"] for r in results], [4, 2])
+                for r in results:
+                    self.assertEqual(len(r["document"]), expected_final_len)
+                    self.assertEqual(r["metadata"], {"source": f"src-{r['id']}"})
+
+                # No DB connection held during reranking; peak stays 1.
+                self.assertEqual(active_during_rerank, [0])
+                self.assertEqual(pool_state["peak"], 1)
+                self.assertEqual(pool_state["active"], 0)
+
+                # Reranker received bounded inputs for all 4 candidates.
+                self.assertEqual(len(seen_pairs), 4)
+                self.assertTrue(all(len(doc) <= 3000 for _, doc in seen_pairs))
+
+                # Exactly 2 hydration SQL queries: stage 1 (all 4 IDs, doc only) + stage 2 (2 surviving IDs).
+                self.assertEqual(len(hydration_queries), 2)
+                s1_sql, s1_params = hydration_queries[0]
+                self.assertIn("left(document, %s) AS document", s1_sql)
+                self.assertNotIn("AS metadata", s1_sql)
+                self.assertEqual(s1_params, (3000, [1, 2, 3, 4]))
+
+                s2_sql, s2_params = hydration_queries[1]
+                self.assertIn("AS metadata", s2_sql)
+                if expect_stage2_doc:
+                    self.assertIn("left(document, %s) AS document", s2_sql)
+                    self.assertEqual(s2_params, (expected_stage2_sql_limit, [4, 2]))
+                else:
+                    self.assertNotIn("left(document", s2_sql)
+                    self.assertEqual(s2_params, ([4, 2],))
+
+    def test_search_multi_two_stage_hydration_compact_and_full_with_active_reranker(self):
+        headers = {"Authorization": "Bearer test"}
+        client = TestClient(main.app)
+        docs = {
+            1: "A" * 12000,
+            2: ("B" * 250) + " TARGET_ONE " + ("b" * 12000),
+            3: "C" * 12000,
+            4: ("D" * 250) + " TARGET_TWO " + ("d" * 12000),
+        }
+        metas = {i: {"project": f"proj-{i}"} for i in range(1, 5)}
+
+        def fake_parallel(category, *args, **kwargs):
+            if category == "agent":
+                return [
+                    {"id": 1, "category": "agent", "distance": 0.1, "score": 0.9, "lexical_rank": 0.0},
+                    {"id": 2, "category": "agent", "distance": 0.2, "score": 0.8, "lexical_rank": 0.0},
+                ]
+            return [
+                {"id": 3, "category": "code", "distance": 0.15, "score": 0.85, "lexical_rank": 0.0},
+                {"id": 4, "category": "code", "distance": 0.25, "score": 0.75, "lexical_rank": 0.0},
+            ]
+
+        for doc_max_chars, expect_stage2_doc, expected_final_len, expected_stage2_sql_limit in (
+            (1024, False, 1024, None),
+            (None, True, 12000, 12000),
+        ):
+            with self.subTest(document_max_chars=doc_max_chars):
+                main.search_cache.clear()
+                fake_conn, hydration_queries, pool_state = self._make_two_stage_db(docs, metas)
+                seen_pairs: list[tuple[str, str]] = []
+
+                class TrackingReranker:
+                    def predict(self, pairs):
+                        seen_pairs.extend(pairs)
+                        scores = []
+                        for _, doc in pairs:
+                            if "TARGET_TWO" in doc:
+                                scores.append(9.5)
+                            elif "TARGET_ONE" in doc:
+                                scores.append(8.5)
+                            else:
+                                scores.append(1.0)
+                        return scores
+
+                payload = {
+                    "query": "find targets multi",
+                    "categories": ["agent", "code"],
+                    "limit": 2,
+                }
+                if doc_max_chars is not None:
+                    payload["document_max_chars"] = doc_max_chars
+
+                with (
+                    mock.patch.object(main, "get_db_connection", side_effect=fake_conn),
+                    mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+                    mock.patch.object(main, "search_category_parallel", side_effect=fake_parallel),
+                    mock.patch.object(
+                        main, "table_search_metadata", return_value=({"id", "document", "project"}, False)
+                    ),
+                    mock.patch.object(main, "reranker_model", TrackingReranker()),
+                    mock.patch.object(main, "RERANKER_DOCUMENT_MAX_CHARS", 3000),
+                    mock.patch.object(main, "SEARCH_DOCUMENT_MAX_CHARS", 12000),
+                ):
+                    resp = client.post("/search-multi", headers=headers, json=payload)
+
+                self.assertEqual(resp.status_code, 200)
+                results = resp.json()["results"]
+                self.assertEqual([r["id"] for r in results], [4, 2])
+                for r in results:
+                    self.assertEqual(len(r["document"]), expected_final_len)
+                    self.assertEqual(r["metadata"], {"project": f"proj-{r['id']}"})
+
+                self.assertEqual(len(seen_pairs), 4)
+                self.assertTrue(all(len(doc) <= 3000 for _, doc in seen_pairs))
+                self.assertEqual(pool_state["peak"], 1)
+                self.assertEqual(pool_state["active"], 0)
+
+                # Stage 1: 2 category queries (agent + code), doc-only left(document, 3000).
+                stage1_queries = hydration_queries[:2]
+                stage2_queries = hydration_queries[2:]
+                self.assertEqual(len(stage1_queries), 2)
+                self.assertEqual(len(stage2_queries), 2)
+
+                s1_ids = []
+                for sql, params in stage1_queries:
+                    self.assertIn("left(document, %s) AS document", sql)
+                    self.assertNotIn("AS metadata", sql)
+                    self.assertEqual(params[0], 3000)
+                    s1_ids.extend(params[1])
+                self.assertCountEqual(s1_ids, [1, 2, 3, 4])
+
+                s2_ids = []
+                for sql, params in stage2_queries:
+                    self.assertIn("AS metadata", sql)
+                    if expect_stage2_doc:
+                        self.assertIn("left(document, %s) AS document", sql)
+                        self.assertEqual(params[0], expected_stage2_sql_limit)
+                        s2_ids.extend(params[1])
+                    else:
+                        self.assertNotIn("left(document", sql)
+                        s2_ids.extend(params[0])
+                self.assertCountEqual(s2_ids, [4, 2])
+
+
