@@ -96,9 +96,28 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+_STOPWORDS = frozenset(
+    "the and for are from that what where when how who this with was can you please".split()
+)
+
+
 def words(text):
-    return set(re.findall(r"\w{3,}", text.casefold())) - set(
-        "the and for are from that what where when how who this with was can you please".split())
+    return set(re.findall(r"\w{3,}", text.casefold())) - _STOPWORDS
+
+
+def short_tokens(text):
+    return set(re.findall(r"[^\W_]+(?:/[^\W_]+)*[+#]*", text.casefold())) - _STOPWORDS
+
+
+def _query_plan(raw_query):
+    normalized = " ".join(raw_query.casefold().split())
+    primary = words(raw_query)
+    if primary:
+        return primary, words, fingerprint(sorted(primary)), False
+    fallback = short_tokens(raw_query)
+    if fallback:
+        return fallback, short_tokens, fingerprint({"v": "short", "tokens": sorted(fallback)}), False
+    return set(), short_tokens, fingerprint({"v": "raw", "query": normalized}), not normalized
 
 
 def _without_explanation(hit):
@@ -150,10 +169,11 @@ def run(path, actor, action, args):
                 "SELECT depth,budget FROM limits WHERE actor=?", (actor,)
             ).fetchone() or (2, 1200)
             base_depth = depth
-            query = words(args["query"])
-            key = fingerprint(sorted(query))
-            previous = db.execute("""SELECT rating FROM impressions WHERE actor=? AND query_hash=?
-                AND rating IS NOT NULL ORDER BY rowid DESC LIMIT 1""", (actor, key)).fetchone()
+            query, tokenizer, key, is_blank = _query_plan(args["query"])
+            previous = None
+            if not is_blank:
+                previous = db.execute("""SELECT rating FROM impressions WHERE actor=? AND query_hash=?
+                    AND rating IS NOT NULL ORDER BY rowid DESC LIMIT 1""", (actor, key)).fetchone()
             if depth and previous:
                 depth = max(1, min(4, depth + {"missed": 1, "irrelevant": -1, "stale": -1}.get(previous[0], 0)))
             rating_adjusted = ("depth" not in args) and (depth != base_depth)
@@ -175,7 +195,7 @@ def run(path, actor, action, args):
                     if dropped is not None:
                         dropped["depth_cap"] += len(results) - idx
                     break
-                if not semantic and not query.intersection(words(hit["summary"])):
+                if not semantic and query and not query.intersection(tokenizer(hit["summary"])):
                     if dropped is not None:
                         dropped["lexical_mismatch"] += 1
                     continue
