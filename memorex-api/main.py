@@ -1,4 +1,5 @@
 import os
+import inspect
 import time
 import json
 import logging
@@ -78,6 +79,16 @@ def _parse_positive_int_env(name: str, default: Optional[int]) -> Optional[int]:
 
 DB_POOL_MAX_CONNECTIONS = _parse_positive_int_env("DB_POOL_MAX_CONNECTIONS", 50)
 SEARCH_EXECUTOR_MAX_WORKERS = _parse_positive_int_env("SEARCH_EXECUTOR_MAX_WORKERS", None)
+DEFAULT_RERANKER_DOCUMENT_MAX_CHARS = 3000
+RERANKER_DOCUMENT_MAX_CHARS = min(
+    SEARCH_DOCUMENT_MAX_CHARS,
+    _parse_positive_int_env("RERANKER_DOCUMENT_MAX_CHARS", DEFAULT_RERANKER_DOCUMENT_MAX_CHARS)
+    or DEFAULT_RERANKER_DOCUMENT_MAX_CHARS,
+)
+
+
+def _effective_reranker_document_max_chars() -> int:
+    return max(1, min(SEARCH_DOCUMENT_MAX_CHARS, RERANKER_DOCUMENT_MAX_CHARS))
 
 
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
@@ -237,7 +248,8 @@ def rerank_candidates(
     decay_requested = bool(recency_decay is not None and recency_decay > 0)
     reranker_applied = False
     if reranker_model and candidates:
-        pairs = [(query_text, str(cand.get("document", ""))) for cand in candidates]
+        max_chars = _effective_reranker_document_max_chars()
+        pairs = [(query_text, str(cand.get("document", ""))[:max_chars]) for cand in candidates]
         try:
             scores = [float(score) for score in reranker_model.predict(pairs)]
             for cand, score, multiplier in zip(candidates, scores, multipliers):
@@ -1927,9 +1939,16 @@ def hydrate_candidates(
     candidates: list[Dict[str, Any]],
     cur=None,
     document_max_chars: Optional[int] = None,
+    *,
+    include_document: bool = True,
+    include_metadata: bool = True,
 ) -> list[Dict[str, Any]]:
     if not candidates:
         return []
+    if not include_document and not include_metadata:
+        for candidate in candidates:
+            candidate.pop("created_at", None)
+        return candidates
     effective_max_chars = (
         min(SEARCH_DOCUMENT_MAX_CHARS, document_max_chars)
         if document_max_chars is not None
@@ -1943,10 +1962,18 @@ def hydrate_candidates(
     def _hydrate_with_cursor(active_cur):
         for category, ids in by_category.items():
             table_name = table_for(category)
-            columns, _ = table_search_metadata(active_cur, table_name)
+            select_parts = ["id"]
+            params: list[Any] = []
+            if include_document:
+                select_parts.append("left(document, %s) AS document")
+                params.append(effective_max_chars)
+            if include_metadata:
+                columns, _ = table_search_metadata(active_cur, table_name)
+                select_parts.append(metadata_projection_for_columns(columns, "t"))
+            params.append(ids)
             active_cur.execute(
-                f"SELECT id, left(document, %s) AS document, {metadata_projection_for_columns(columns, 't')} FROM {table_name} t WHERE id = ANY(%s)",
-                (effective_max_chars, ids),
+                f"SELECT {', '.join(select_parts)} FROM {table_name} t WHERE id = ANY(%s)",
+                tuple(params),
             )
             for row in active_cur.fetchall():
                 hydrated[(category, str(row["id"]))] = row
@@ -1962,10 +1989,59 @@ def hydrate_candidates(
         row = hydrated.get((candidate["category"], str(candidate["id"])))
         if row:
             candidate.pop("created_at", None)
-            candidate["document"] = row["document"]
-            candidate["metadata"] = row["metadata"]
+            if include_document and "document" in row:
+                candidate["document"] = row["document"]
+            if include_metadata and "metadata" in row:
+                candidate["metadata"] = row["metadata"]
             results.append(candidate)
     return results
+
+
+_HYDRATE_CANDIDATES_IMPL = hydrate_candidates
+
+
+def _hydrate_candidates_stage(
+    candidates: list[Dict[str, Any]],
+    *,
+    cur=None,
+    document_max_chars: Optional[int] = None,
+    include_document: bool = True,
+    include_metadata: bool = True,
+) -> list[Dict[str, Any]]:
+    target = hydrate_candidates
+    if target is _HYDRATE_CANDIDATES_IMPL:
+        return target(
+            candidates,
+            cur=cur,
+            document_max_chars=document_max_chars,
+            include_document=include_document,
+            include_metadata=include_metadata,
+        )
+    sig_target = getattr(target, "side_effect", None)
+    sig_target = sig_target if callable(sig_target) else target
+    try:
+        params = inspect.signature(sig_target).parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        accepts_var_kw = True
+
+    candidate_kwargs: Dict[str, Any] = {}
+    if cur is not None:
+        candidate_kwargs["cur"] = cur
+    if document_max_chars is not None:
+        candidate_kwargs["document_max_chars"] = document_max_chars
+    if not include_document or "include_document" in params or accepts_var_kw:
+        candidate_kwargs["include_document"] = include_document
+    if not include_metadata or "include_metadata" in params or accepts_var_kw:
+        candidate_kwargs["include_metadata"] = include_metadata
+
+    call_kwargs = {
+        key: value
+        for key, value in candidate_kwargs.items()
+        if accepts_var_kw or key in params
+    }
+    return target(candidates, **call_kwargs)
 
 
 def _truncate_result_documents(
@@ -2593,18 +2669,42 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                     base_limit=result_limit,
                     **search_kwargs,
                 )
-                if reranker_model is None and data.document_max_chars is not None:
-                    results = hydrate_candidates(results, cur=cur, document_max_chars=data.document_max_chars)
+                if reranker_model is None:
+                    if data.document_max_chars is not None:
+                        results = hydrate_candidates(results, cur=cur, document_max_chars=data.document_max_chars)
+                    else:
+                        results = hydrate_candidates(results, cur=cur)
                 else:
-                    results = hydrate_candidates(results, cur=cur)
+                    reranker_max_chars = _effective_reranker_document_max_chars()
+                    results = _hydrate_candidates_stage(
+                        results,
+                        cur=cur,
+                        document_max_chars=reranker_max_chars,
+                        include_document=True,
+                        include_metadata=False,
+                    )
         results = rerank_candidates(
             data.query,
             results,
-            max(1, min(int(data.limit or 10), 100)),
+            result_limit,
             explain=data.explain,
             diagnostics=rerank_diag,
             recency_decay=data.recency_decay,
         )
+        if reranker_model is not None and results:
+            reranker_max_chars = _effective_reranker_document_max_chars()
+            effective_target_max_chars = (
+                min(SEARCH_DOCUMENT_MAX_CHARS, data.document_max_chars)
+                if data.document_max_chars is not None
+                else SEARCH_DOCUMENT_MAX_CHARS
+            )
+            need_stage2_document = effective_target_max_chars > reranker_max_chars
+            results = _hydrate_candidates_stage(
+                results,
+                document_max_chars=data.document_max_chars if need_stage2_document else None,
+                include_document=need_stage2_document,
+                include_metadata=True,
+            )
         results = _truncate_result_documents(results, data.document_max_chars)
 
         response: Dict[str, Any] = {"success": True, "results": results}
@@ -2724,10 +2824,19 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         partial = bool(failed_categories or timed_out_categories or lexical_timed_out)
 
         combined = combine_candidates("multi", combined, fetch_limit, data.recency_decay, explain=data.explain)
-        if reranker_model is None and data.document_max_chars is not None:
-            combined = hydrate_candidates(combined, document_max_chars=data.document_max_chars)
+        if reranker_model is None:
+            if data.document_max_chars is not None:
+                combined = hydrate_candidates(combined, document_max_chars=data.document_max_chars)
+            else:
+                combined = hydrate_candidates(combined)
         else:
-            combined = hydrate_candidates(combined)
+            reranker_max_chars = _effective_reranker_document_max_chars()
+            combined = _hydrate_candidates_stage(
+                combined,
+                document_max_chars=reranker_max_chars,
+                include_document=True,
+                include_metadata=False,
+            )
         rerank_diag: Dict[str, Any] = {}
         final_results = rerank_candidates(
             data.query,
@@ -2737,6 +2846,20 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             diagnostics=rerank_diag,
             recency_decay=data.recency_decay,
         )
+        if reranker_model is not None and final_results:
+            reranker_max_chars = _effective_reranker_document_max_chars()
+            effective_target_max_chars = (
+                min(SEARCH_DOCUMENT_MAX_CHARS, data.document_max_chars)
+                if data.document_max_chars is not None
+                else SEARCH_DOCUMENT_MAX_CHARS
+            )
+            need_stage2_document = effective_target_max_chars > reranker_max_chars
+            final_results = _hydrate_candidates_stage(
+                final_results,
+                document_max_chars=data.document_max_chars if need_stage2_document else None,
+                include_document=need_stage2_document,
+                include_metadata=True,
+            )
         final_results = _truncate_result_documents(final_results, data.document_max_chars)
 
         latency_ms = round((time.time() - started_at) * 1000, 2)
@@ -3249,7 +3372,7 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                 )
                 set_vals.extend(["pending", embedding_source_override, now_str, None, None, now_str, 0, None])
                 
-            for safe_key, val in sanitize_metadata_columns(metadata).items():
+            for safe_key, val in sanitize_metadata_columns(metadata, category=data.category).items():
                 set_clauses.append(f"{safe_key} = %s")
                 set_vals.append(val)
                 
@@ -3374,7 +3497,7 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
 
         set_clauses = ["updated_at = %s"]
         set_vals: list[Any] = [now_str]
-        for safe_key, val in sanitize_metadata_columns(previous_metadata).items():
+        for safe_key, val in sanitize_metadata_columns(previous_metadata, category=data.previous_category).items():
             set_clauses.append(f"{safe_key} = %s")
             set_vals.append(val)
         set_vals.append(previous_id)
@@ -3408,7 +3531,7 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             0,
             None,
         ]
-        for safe_key, val in sanitize_metadata_columns(metadata).items():
+        for safe_key, val in sanitize_metadata_columns(metadata, category=data.category).items():
             cols.append(safe_key)
             vals.append(val)
 

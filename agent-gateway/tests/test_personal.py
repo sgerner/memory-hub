@@ -565,9 +565,10 @@ def test_explain_mode_knowledge_search_and_focus_context(client, monkeypatch):
         "session_dedup": 1,
     }
 
-    # 5. MCP tool descriptions document explain?:bool.
+    # 5. MCP tool descriptions document explain?:bool and semantic?:bool.
     tools = {t["name"]: t["description"] for t in rpc(client, "tools/list")["tools"]}
     assert "explain?:bool" in tools["focus"]
+    assert "semantic?:bool" in tools["focus"]
     assert "explain?:bool" in tools["knowledge"]
 
     # 6. Zero query text or explanation payloads persisted in activity.sqlite or focus.sqlite.
@@ -575,6 +576,66 @@ def test_explain_mode_knowledge_search_and_focus_context(client, monkeypatch):
         raw = (p.STATE / db_name).read_bytes()
         assert b"secretquery" not in raw
         assert b"secret_signal" not in raw
+
+
+def test_focus_short_token_queries_and_rating_isolation_via_personal_hub(client, monkeypatch):
+    p.POLICY.write_text(
+        json.dumps({"one": dict(GRANT, allow=["knowledge.search", "focus.context", "focus.rate"])})
+    )
+
+    async def fake_upstream(path, body):
+        return {
+            "results": [
+                {"category": "agent", "id": "cicd-1", "summary": "CI/CD pipeline deployment steps"},
+                {"category": "agent", "id": "godb-1", "summary": "Go DB connection pool limits"},
+                {"category": "agent", "id": "other-1", "summary": "Unrelated dinner recipe"},
+            ],
+            "searched_categories": ["agent"],
+        }
+
+    monkeypatch.setattr(p, "upstream", fake_upstream)
+
+    # Short-token query "CI/CD" returns only the matching hit with lexical_mismatch for unrelated hits.
+    r_cicd = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "CI/CD", "explain": True}},
+    )
+    assert r_cicd.status_code == 200
+    cicd_body = r_cicd.json()
+    assert [h["id"] for h in cicd_body["results"]] == ["cicd-1"]
+    assert cicd_body["depth"] == 2
+    assert cicd_body["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 2
+
+    # Rate "CI/CD" as irrelevant -> reduces depth for "CI/CD", leaves "Go DB" unaffected.
+    r_rate = client.post(
+        "/tools/focus",
+        json={"action": "rate", "args": {"id": cicd_body["id"], "rating": "irrelevant"}},
+    )
+    assert r_rate.status_code == 200
+
+    r_cicd_2 = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "CI/CD", "explain": True}},
+    )
+    assert r_cicd_2.status_code == 200
+    assert r_cicd_2.json()["depth"] == 1
+    assert r_cicd_2.json()["explanation"]["focus"]["rating_adjusted"] is True
+
+    r_godb = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "Go DB", "explain": True}},
+    )
+    assert r_godb.status_code == 200
+    godb_body = r_godb.json()
+    assert [h["id"] for h in godb_body["results"]] == ["godb-1"]
+    assert godb_body["depth"] == 2
+    assert godb_body["explanation"]["focus"]["rating_adjusted"] is False
+
+    # Zero plaintext query strings persisted on disk.
+    for db_name in ("activity.sqlite", "focus.sqlite"):
+        raw = (p.STATE / db_name).read_bytes()
+        assert b"CI/CD" not in raw
+        assert b"Go DB" not in raw
 
 
 def test_upstream_reuses_lifespan_client_and_closes_on_shutdown(tmp_path, monkeypatch):
@@ -607,7 +668,8 @@ def test_upstream_reuses_lifespan_client_and_closes_on_shutdown(tmp_path, monkey
     with TestClient(p.app, base_url="http://localhost:3122", headers=HEADER) as c:
         assert len(created) == 1
         first_client = created[0]
-        assert first_client.init_kwargs == {"timeout": 70, "trust_env": False}
+        assert first_client.init_kwargs["timeout"] == 70
+        assert first_client.init_kwargs["trust_env"] is False
         assert not first_client.is_closed
 
         assert c.post("/tools/operations", json={"action": "ready", "args": {}}).status_code == 200
@@ -648,13 +710,63 @@ def test_upstream_reuses_lifespan_client_and_closes_on_shutdown(tmp_path, monkey
         assert r1["ok"] and r2["ok"]
         assert len(created) == 3
         lazy_client = created[2]
-        assert lazy_client.init_kwargs == {"timeout": 70, "trust_env": False}
+        assert lazy_client.init_kwargs["timeout"] == 70
+        assert lazy_client.init_kwargs["trust_env"] is False
         assert calls[-2][0] is lazy_client and calls[-1][0] is lazy_client
         await p._close_upstream_client()
         assert lazy_client.is_closed
         assert p._upstream_client is None
 
     asyncio.run(run_lazy())
+
+
+def test_upstream_pooled_client_does_not_replay_cookies_across_callers(tmp_path, monkeypatch):
+    import importlib
+
+    importlib.reload(p)
+    monkeypatch.setattr(p, "STATE", tmp_path)
+    monkeypatch.setattr(p, "POLICY", tmp_path / "agents.json")
+    monkeypatch.setenv("MEMORY_GATEWAY_TOKEN", "gw-secret")
+    p.POLICY.write_text(json.dumps({
+        "one": dict(GRANT, allow=["operations.ready"]),
+    }))
+
+    seen_requests = []
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append({k.lower(): v for k, v in request.headers.items()})
+        return httpx.Response(
+            200,
+            headers=[
+                ("Set-Cookie", "session=caller-a-secret; Path=/; HttpOnly"),
+                ("Set-Cookie", "pref=caller-a; Path=/"),
+            ],
+            json={"ok": True},
+        )
+
+    real_async_client = httpx.AsyncClient
+
+    def make_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(transport_handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", make_client)
+
+    async def run_calls():
+        try:
+            r1 = await p.upstream("/v1/mail/list", body={}, mail="mail-token-caller-a")
+            r2 = await p.upstream("/v1/mail/list", body={}, mail="mail-token-caller-b")
+            assert r1["ok"] and r2["ok"]
+            assert len(seen_requests) == 2
+            assert seen_requests[0]["authorization"] == "Bearer mail-token-caller-a"
+            assert seen_requests[1]["authorization"] == "Bearer mail-token-caller-b"
+            assert "cookie" not in seen_requests[0]
+            assert "cookie" not in seen_requests[1]
+            assert len(p._upstream_client.cookies) == 0
+        finally:
+            await p._close_upstream_client()
+
+    asyncio.run(run_calls())
 
 
 

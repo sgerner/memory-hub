@@ -2,6 +2,7 @@ import runpy
 from pathlib import Path
 import json
 import subprocess
+import pytest
 
 
 def test_delivery(monkeypatch):
@@ -822,6 +823,149 @@ def test_main_reconciles_triggers_before_draining(tmp_path, monkeypatch, capsys)
         "monitors": 0,
     }
     assert "Reconciled outbox trigger for memory_code" in captured.err
+
+
+def test_reconcile_triggers_isolates_per_table_lock_timeout(monkeypatch, capsys):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["reconcile_triggers"].__globals__
+    attempted = []
+
+    def fake_sql(statement):
+        if "FROM unnest(" in statement:
+            return ["code", "documents"]
+        if "pg_attribute" in statement:
+            return ["id", "document", "lifecycle_status"]
+        if "CREATE OR REPLACE TRIGGER hub_change_event" in statement:
+            if "memory_code" in statement:
+                attempted.append("code")
+                raise subprocess.CalledProcessError(
+                    3,
+                    ["docker", "exec", "-i", "memory-db", "sh", "-ec", "psql"],
+                    stderr="ERROR:  canceling statement due to lock timeout\n",
+                )
+            if "memory_documents" in statement:
+                attempted.append("documents")
+                return []
+        return []
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    reconciled = pump["reconcile_triggers"]()
+    captured = capsys.readouterr()
+
+    assert attempted == ["code", "documents"]
+    assert reconciled == ["documents"]
+    assert captured.out == ""
+    assert "memory_code" in captured.err
+    assert "canceling statement due to lock timeout" in captured.err
+    assert "Reconciled outbox trigger for memory_code" not in captured.err
+    assert "Reconciled outbox trigger for memory_documents" in captured.err
+
+
+def test_reconcile_triggers_isolates_columns_lookup_failure(monkeypatch, capsys):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["reconcile_triggers"].__globals__
+
+    def fake_sql(statement):
+        if "FROM unnest(" in statement:
+            return ["code", "documents"]
+        if "pg_attribute" in statement:
+            if "memory_code" in statement:
+                raise subprocess.CalledProcessError(
+                    1,
+                    ["docker", "exec", "-i", "memory-db", "sh", "-ec", "psql"],
+                    stderr="ERROR:  relation memory_code does not exist\n",
+                )
+            return ["id", "document"]
+        return []
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    reconciled = pump["reconcile_triggers"]()
+    captured = capsys.readouterr()
+
+    assert reconciled == ["documents"]
+    assert captured.out == ""
+    assert "memory_code" in captured.err
+    assert "relation memory_code does not exist" in captured.err
+    assert "Reconciled outbox trigger for memory_code" not in captured.err
+    assert "Reconciled outbox trigger for memory_documents" in captured.err
+
+
+def test_reconcile_triggers_initial_discovery_fails_fast(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["reconcile_triggers"].__globals__
+
+    def fake_sql(statement):
+        raise subprocess.CalledProcessError(
+            2,
+            ["docker", "exec", "-i", "memory-db", "sh", "-ec", "psql"],
+            stderr="psql: error: connection to server failed\n",
+        )
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    with pytest.raises(subprocess.CalledProcessError):
+        pump["reconcile_triggers"]()
+
+
+def test_main_drains_after_reconcile_trigger_timeout(tmp_path, monkeypatch, capsys):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["main"].__globals__
+    order = []
+
+    def fake_sql(statement):
+        if "FROM unnest(" in statement:
+            order.append("reconcile_check")
+            return ["code", "documents"]
+        if "pg_attribute" in statement:
+            return ["id", "document", "lifecycle_status"]
+        if "CREATE OR REPLACE TRIGGER hub_change_event" in statement:
+            if "memory_code" in statement:
+                order.append("reconcile_timeout_code")
+                raise subprocess.CalledProcessError(
+                    3,
+                    ["docker", "exec", "-i", "memory-db", "sh", "-ec", "psql"],
+                    stderr="ERROR:  canceling statement due to lock timeout\n",
+                )
+            if "memory_documents" in statement:
+                order.append("reconcile_apply_documents")
+                return []
+        return []
+
+    def fake_history(home, size):
+        order.append("history")
+        return 0
+
+    def fake_process(limit):
+        order.append("process")
+        return {"processed": 2, "failed": 0}
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    monkeypatch.setitem(env, "history", fake_history)
+    monkeypatch.setitem(env, "process", fake_process)
+    monkeypatch.setitem(env, "research", lambda: 0)
+    monkeypatch.setenv("HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("HUB_AGENT_TOKEN", "test-token")
+    monkeypatch.setattr(
+        "sys.argv", ["hub-pump.py", "--history-batches", "3", "--limit", "100"]
+    )
+
+    pump["main"]()
+    captured = capsys.readouterr()
+    assert order == [
+        "reconcile_check",
+        "reconcile_timeout_code",
+        "reconcile_apply_documents",
+        "history",
+        "process",
+    ]
+    assert "Indexed 0" in captured.out
+    assert json.loads(captured.out.splitlines()[-1]) == {
+        "processed": 2,
+        "failed": 0,
+        "monitors": 0,
+    }
+    assert "memory_code" in captured.err
+    assert "canceling statement due to lock timeout" in captured.err
+    assert "Reconciled outbox trigger for memory_documents" in captured.err
 
 
 

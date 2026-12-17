@@ -1342,7 +1342,7 @@ def test_rank_partial_and_outage(monkeypatch):
         result.update(failed_categories=["code"])
         partial = recall(["agent", "code"]).json()
         assert partial["partial"] and partial["searched_categories"] == ["agent"]
-        result.update(timed_out_categories=["agent"])
+        result.update(results=[], timed_out_categories=["agent"])
         assert recall(["agent", "code"]).status_code == 503
         result.clear()
         for categories in (["agent"], ["agent", "code"]):
@@ -1395,6 +1395,151 @@ def test_recall_forwards_backend_partial_with_empty_failure_lists(monkeypatch):
         healthy_body = healthy.json()
         assert "partial" not in healthy_body
         assert healthy_body["searched_categories"] == ["agent", "code"]
+
+
+def test_recall_retains_timed_out_category_vector_hits_partial_timeout(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    rows = [
+        {"id": "a1", "category": "agent", "document": "agent hit", "metadata": {}, "score": 0.9},
+        {"id": "c1", "category": "code", "document": "code vector hit 1", "metadata": {}, "score": 0.85},
+        {"id": "c2", "category": "code", "document": "code vector hit 2", "metadata": {}, "score": 0.75},
+    ]
+
+    class PartialTimeoutBackend(FakeBackend):
+        async def post(self, path, payload):
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                return {
+                    "results": rows,
+                    "partial": True,
+                    "failed_categories": [],
+                    "timed_out_categories": ["code"],
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = PartialTimeoutBackend()
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["code", "agent"], "explain": True},
+        )
+        assert recalled.status_code == 200
+        body = recalled.json()
+        assert body["partial"] is True
+        assert body["searched_categories"] == ["code", "agent"]
+        assert body["failed_categories"] == []
+        assert body["timed_out_categories"] == ["code"]
+        assert [row["id"] for row in body["results"]] == ["a1", "c1", "c2"]
+        assert body["explanation"]["dropped"]["category_excluded"] == 0
+
+
+def test_recall_retains_vector_hits_when_all_categories_time_out(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    rows = [
+        {"id": "c1", "category": "code", "document": "code vector hit", "metadata": {"project": "demo"}, "score": 0.91},
+        {"id": "a1", "category": "agent", "document": "agent vector hit", "metadata": {"project": "demo"}, "score": 0.88},
+        {"id": "c2", "category": "code", "document": "code vector hit 2", "metadata": {"project": "demo"}, "score": 0.82},
+    ]
+
+    class AllTimeoutRetainedBackend(FakeBackend):
+        async def post(self, path, payload):
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                return {
+                    "results": rows,
+                    "partial": True,
+                    "failed_categories": [],
+                    "timed_out_categories": ["code", "agent"],
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = AllTimeoutRetainedBackend()
+    with TestClient(module.app) as client:
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["code", "agent"], "limit": 2},
+        )
+        assert recalled.status_code == 200
+        body = recalled.json()
+        assert body["partial"] is True
+        assert body["searched_categories"] == ["code", "agent"]
+        assert body["failed_categories"] == []
+        assert body["timed_out_categories"] == ["code", "agent"]
+        assert [row["id"] for row in body["results"]] == ["c1", "a1"]
+
+
+def test_recall_empty_outage_returns_503_and_drops_failed_or_unrequested_rows(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    backend_response = {
+        "results": [],
+        "partial": True,
+        "failed_categories": [],
+        "timed_out_categories": ["code", "agent"],
+    }
+
+    class OutageBackend(FakeBackend):
+        async def post(self, path, payload):
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                return dict(backend_response)
+            return await super().post(path, payload)
+
+    module.service.backend = OutageBackend()
+    with TestClient(module.app) as client:
+        # True empty-result outage across all timed-out categories -> 503
+        empty_timeout = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["code", "agent"]},
+        )
+        assert empty_timeout.status_code == 503
+        assert empty_timeout.json()["detail"] == "Memory search unavailable"
+
+        # Rows only from failed or unrequested categories still yield empty searched -> 503
+        backend_response.update(
+            results=[
+                {"id": "f1", "category": "code", "document": "failed row", "metadata": {}, "score": 0.9},
+                {"id": "u1", "category": "emails", "document": "unrequested row", "metadata": {}, "score": 0.8},
+            ],
+            failed_categories=["code"],
+            timed_out_categories=["agent"],
+        )
+        failed_and_unrequested = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["code", "agent"]},
+        )
+        assert failed_and_unrequested.status_code == 503
+        assert failed_and_unrequested.json()["detail"] == "Memory search unavailable"
+
+        # When a timed-out category has retained rows, failed and unrequested rows are still dropped and counted
+        backend_response.update(
+            results=[
+                {"id": "a1", "category": "agent", "document": "retained agent hit", "metadata": {}, "score": 0.9},
+                {"id": "f1", "category": "code", "document": "failed code row", "metadata": {}, "score": 0.85},
+                {"id": "u1", "category": "emails", "document": "unrequested email row", "metadata": {}, "score": 0.8},
+            ],
+            failed_categories=["code"],
+            timed_out_categories=["agent"],
+        )
+        mixed = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["code", "agent"], "explain": True},
+        )
+        assert mixed.status_code == 200
+        mixed_body = mixed.json()
+        assert mixed_body["partial"] is True
+        assert mixed_body["searched_categories"] == ["agent"]
+        assert mixed_body["failed_categories"] == ["code"]
+        assert mixed_body["timed_out_categories"] == ["agent"]
+        assert [row["id"] for row in mixed_body["results"]] == ["a1"]
+        assert mixed_body["explanation"]["dropped"]["category_excluded"] == 2
 
 
 def test_profiles_project_and_compact_budget(monkeypatch):
@@ -1700,7 +1845,7 @@ def test_recall_rejects_invalid_filters_and_disallowed_keys(monkeypatch):
         assert resp.status_code == 422
 
         # Disallowed core/internal keys in filters -> 422
-        for bad_key in ("id", "document", "embedding", "embedding_status", ""):
+        for bad_key in ("id", "document", "document_tsv", "DOCUMENT_TSV", "embedding", "embedding_status", ""):
             resp = client.post(
                 "/v1/recall",
                 headers=headers,
@@ -1709,7 +1854,7 @@ def test_recall_rejects_invalid_filters_and_disallowed_keys(monkeypatch):
             assert resp.status_code == 422
 
         # Disallowed keys in metadata -> 422
-        for bad_key in ("id", "document", "embedding", "embedding_status"):
+        for bad_key in ("id", "document", "document_tsv", "DOCUMENT_TSV", "embedding", "embedding_status"):
             resp = client.post(
                 "/v1/recall",
                 headers=headers,
@@ -3378,7 +3523,7 @@ def test_recall_accepts_all_managed_metadata_and_normalizes_uppercase_keys(monke
         }
 
         # Disallowed internal keys (including uppercase) and non-scalar values fail with 422
-        for bad_key in ("ID", "Document", "EMBEDDING", "EMBEDDING_STATUS", "123bad", "bad-key"):
+        for bad_key in ("ID", "Document", "DOCUMENT_TSV", "EMBEDDING", "EMBEDDING_STATUS", "123bad", "bad-key"):
             resp = client.post(
                 "/v1/recall",
                 headers=headers,
@@ -3393,6 +3538,34 @@ def test_recall_accepts_all_managed_metadata_and_normalizes_uppercase_keys(monke
                 json={"query": "x", "categories": ["agent"], "metadata": {"memory_kind": bad_val}},
             )
             assert resp.status_code == 422
+
+        # Write-side MemoryStore, MemoryPatch, and MemorySupersede reject disallowed keys with 422
+        for bad_key in ("document_tsv", "DOCUMENT_TSV"):
+            store_resp = client.post(
+                "/v1/memories",
+                headers=headers,
+                json={"content": "synthetic", "metadata": {bad_key: "tampered"}},
+            )
+            assert store_resp.status_code == 422, f"MemoryStore should reject {bad_key}"
+
+            patch_resp = client.patch(
+                "/v1/memories/agent/recent-1",
+                headers=headers,
+                json={"metadata": {bad_key: "tampered"}},
+            )
+            assert patch_resp.status_code == 422, f"MemoryPatch should reject {bad_key}"
+
+            supersede_resp = client.post(
+                "/v1/memories/supersede",
+                headers=headers,
+                json={
+                    "previous_category": "agent",
+                    "previous_id": "recent-1",
+                    "content": "synthetic replacement",
+                    "metadata": {bad_key: "tampered"},
+                },
+            )
+            assert supersede_resp.status_code == 422, f"MemorySupersede should reject {bad_key}"
 
         # Write-side MemoryStore and MemoryPatch still reject all MANAGED_METADATA keys with 422
         for managed_key in sorted(module.MANAGED_METADATA):
@@ -3505,8 +3678,12 @@ def test_mcp_memory_recall_supports_managed_metadata_and_filters(monkeypatch):
         for bad_args in (
             {"query": "x", "filters": [{"key": "importance", "op": "eq", "value": 0.8}]},
             {"query": "x", "filters": [{"key": "embedding_status", "op": "=", "value": "done"}]},
+            {"query": "x", "filters": [{"key": "document_tsv", "op": "=", "value": "foo"}]},
+            {"query": "x", "filters": [{"key": "DOCUMENT_TSV", "op": "=", "value": "foo"}]},
             {"query": "x", "filters": [{"key": "importance", "op": ">=", "value": [0.8]}]},
             {"query": "x", "metadata": {"embedding_status": "done"}},
+            {"query": "x", "metadata": {"document_tsv": "foo"}},
+            {"query": "x", "metadata": {"DOCUMENT_TSV": "foo"}},
             {"query": "x", "metadata": {"memory_kind": ["procedure"]}},
         ):
             res_bad = client.post(
@@ -4526,6 +4703,207 @@ def test_overview_forwards_document_max_chars_default_override_and_validation(mo
             asyncio.run(module.memory_overview(sample_limit=4, document_max_chars=invalid))
 
 
+def test_compact_dedup_summary_helper_boundaries(monkeypatch):
+    module = app(monkeypatch)
+    cap = 1024
+
+    # Document fallback at exact cap or above skips dedup
+    at_cap = {"category": "agent", "document": "a" * cap, "metadata": {"project": "alpha"}}
+    above_cap = {"category": "agent", "document": "a" * (cap + 50), "metadata": {"project": "alpha"}}
+    below_cap = {"category": "agent", "document": "a" * (cap - 1), "metadata": {"project": "alpha"}}
+    assert module.compact_dedup_summary(at_cap, cap) is None
+    assert module.compact_dedup_summary(above_cap, cap) is None
+    assert module.compact_dedup_summary(below_cap, cap) == "a" * (cap - 1)
+
+    # Whitespace-heavy fallback document that hits raw truncation cap still skips dedup
+    whitespace_at_cap = {
+        "category": "agent",
+        "document": ("word   " * 200)[:cap],
+        "metadata": {"project": "alpha"},
+    }
+    assert len(whitespace_at_cap["document"]) == cap
+    assert len(" ".join(whitespace_at_cap["document"].split())) < cap
+    assert module.compact_dedup_summary(whitespace_at_cap, cap) is None
+
+    # Explicit enrichment_summary or summary still deduplicates even when raw document hits cap
+    enriched = {
+        "category": "agent",
+        "document": "a" * cap,
+        "metadata": {"enrichment_title": "Note", "enrichment_summary": "Concise summary"},
+    }
+    explicit = {
+        "category": "agent",
+        "document": "a" * cap,
+        "metadata": {"summary": "Explicit summary"},
+    }
+    assert module.compact_dedup_summary(enriched, cap) == "Note: Concise summary"
+    assert module.compact_dedup_summary(explicit, cap) == "Explicit summary"
+
+    # needs_enrichment=True ignores stale summaries and skips dedup when fallback hits cap
+    pending = {
+        "category": "agent",
+        "document": "a" * cap,
+        "metadata": {
+            "needs_enrichment": True,
+            "enrichment_summary": "Stale summary",
+            "summary": "Stale fallback",
+        },
+    }
+    assert module.compact_dedup_summary(pending, cap) is None
+
+
+def test_compact_recall_skips_dedup_when_fallback_hits_truncation_cap(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class TruncatingBackend(FakeBackend):
+        def __init__(self, rows: list[dict]):
+            super().__init__()
+            self._rows = rows
+
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path in ("/search", "/search-multi"):
+                cap = payload.get("document_max_chars")
+                results = []
+                for row in self._rows:
+                    item = {**row, "metadata": dict(row.get("metadata") or {})}
+                    doc = item.get("document")
+                    if cap is not None and isinstance(doc, str) and len(doc) > cap:
+                        item["document"] = doc[:cap]
+                    results.append(item)
+                return {"results": results}
+            return await super().post(path, payload)
+
+    backend = TruncatingBackend([])
+    module.service.backend = backend
+
+    long_prefix = "Preamble template line: " + ("x" * 1070)
+    assert len(long_prefix) > module.COMPACT_DOCUMENT_MAX_CHARS
+
+    with TestClient(module.app, headers=headers) as client:
+        # 1. Distinct unenriched agent memories sharing >1024-char prefix both appear (duplicate_summary=0)
+        backend._rows = [
+            {"id": "mem-a", "category": "agent", "metadata": {"project": "alpha"}, "document": f"{long_prefix} detail alpha one", "score": 0.95},
+            {"id": "mem-b", "category": "agent", "metadata": {"project": "alpha"}, "document": f"{long_prefix} detail beta two!", "score": 0.90},
+        ]
+        resp = client.post(
+            "/v1/recall",
+            json={"query": "template", "compact": True, "categories": ["agent"], "limit": 10, "explain": True},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [row["id"] for row in body["results"]] == ["mem-a", "mem-b"]
+        assert body["explanation"]["dropped"]["duplicate_summary"] == 0
+        assert all(len(row["summary"]) <= 260 for row in body["results"])
+        _, sent_payload = backend.calls[-1]
+        assert sent_payload["document_max_chars"] == module.COMPACT_DOCUMENT_MAX_CHARS
+
+        # 2. Distinct needs_enrichment=True agent memories (even with stale summaries) both appear
+        backend._rows = [
+            {
+                "id": "pend-a",
+                "category": "agent",
+                "metadata": {
+                    "project": "alpha",
+                    "needs_enrichment": True,
+                    "enrichment_summary": "Shared stale summary",
+                    "summary": "Shared stale summary",
+                },
+                "document": f"{long_prefix} patched A",
+                "score": 0.95,
+            },
+            {
+                "id": "pend-b",
+                "category": "agent",
+                "metadata": {
+                    "project": "alpha",
+                    "needs_enrichment": True,
+                    "enrichment_summary": "Shared stale summary",
+                    "summary": "Shared stale summary",
+                },
+                "document": f"{long_prefix} patched B",
+                "score": 0.90,
+            },
+        ]
+        resp = client.post(
+            "/v1/recall",
+            json={"query": "patched", "compact": True, "categories": ["agent"], "limit": 10, "explain": True},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [row["id"] for row in body["results"]] == ["pend-a", "pend-b"]
+        assert body["explanation"]["dropped"]["duplicate_summary"] == 0
+
+        # 3. Explicit smaller document_max_chars override (512) skips dedup for truncated fallback rows
+        override_prefix = ("Spaced   preamble   " * 30)  # 600 chars raw, <512 chars after whitespace collapse
+        assert len(override_prefix) > 512
+        backend._rows = [
+            {"id": "ov-a", "category": "agent", "metadata": {"project": "alpha"}, "document": f"{override_prefix} ending A", "score": 0.95},
+            {"id": "ov-b", "category": "agent", "metadata": {"project": "alpha"}, "document": f"{override_prefix} ending B", "score": 0.90},
+        ]
+        resp = client.post(
+            "/v1/recall",
+            json={
+                "query": "preamble",
+                "compact": True,
+                "categories": ["agent"],
+                "document_max_chars": 512,
+                "limit": 10,
+                "explain": True,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [row["id"] for row in body["results"]] == ["ov-a", "ov-b"]
+        assert body["explanation"]["dropped"]["duplicate_summary"] == 0
+        _, sent_payload = backend.calls[-1]
+        assert sent_payload["document_max_chars"] == 512
+
+        # 4. Duplicate agent memories with populated enrichment_summary still collapse even with >1024-char docs
+        backend._rows = [
+            {
+                "id": "enr-1",
+                "category": "agent",
+                "metadata": {"project": "alpha", "enrichment_summary": "Same enriched summary"},
+                "document": f"{long_prefix} first",
+                "score": 0.95,
+            },
+            {
+                "id": "enr-2",
+                "category": "agent",
+                "metadata": {"project": "alpha", "enrichment_summary": "  Same   enriched\nsummary  "},
+                "document": f"{long_prefix} second",
+                "score": 0.90,
+            },
+        ]
+        resp = client.post(
+            "/v1/recall",
+            json={"query": "enriched", "compact": True, "categories": ["agent"], "limit": 10, "explain": True},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [row["id"] for row in body["results"]] == ["enr-1"]
+        assert body["explanation"]["dropped"]["duplicate_summary"] == 1
+
+        # 5. Duplicate unenriched agent memories shorter than active cap still collapse (duplicate_summary=1)
+        short_doc = "Short unenriched agent note " + ("y" * 300)
+        assert len(short_doc) < 512
+        backend._rows = [
+            {"id": "short-1", "category": "agent", "metadata": {"project": "alpha"}, "document": short_doc, "score": 0.95},
+            {"id": "short-2", "category": "agent", "metadata": {"project": "alpha"}, "document": f"  {short_doc}  ", "score": 0.90},
+        ]
+        for extra in ({}, {"document_max_chars": 512}):
+            resp = client.post(
+                "/v1/recall",
+                json={"query": "short", "compact": True, "categories": ["agent"], "limit": 10, "explain": True, **extra},
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert [row["id"] for row in body["results"]] == ["short-1"]
+            assert body["explanation"]["dropped"]["duplicate_summary"] == 1
+
+
 def test_mail_clients_reused_across_requests_dynamic_urls_and_closed_on_shutdown(monkeypatch):
     module = app(monkeypatch)
     created = []
@@ -4565,8 +4943,10 @@ def test_mail_clients_reused_across_requests_dynamic_urls_and_closed_on_shutdown
         assert action_client is not source_client
         assert action_client is not module.backend.client
         assert source_client is not module.backend.client
-        assert action_client.init_kwargs == {"timeout": 65, "trust_env": False}
-        assert source_client.init_kwargs == {"timeout": 40, "trust_env": False}
+        assert action_client.init_kwargs["timeout"] == 65
+        assert action_client.init_kwargs["trust_env"] is False
+        assert source_client.init_kwargs["timeout"] == 40
+        assert source_client.init_kwargs["trust_env"] is False
         assert str(action_client.base_url) == ""
         assert str(source_client.base_url) == ""
         assert not action_client.is_closed
@@ -4637,13 +5017,71 @@ def test_mail_clients_reused_across_requests_dynamic_urls_and_closed_on_shutdown
         assert res1["attachments"] == [] and res2["attachments"] == []
         assert len(created) == 5
         lazy_source = created[4]
-        assert lazy_source.init_kwargs == {"timeout": 40, "trust_env": False}
+        assert lazy_source.init_kwargs["timeout"] == 40
+        assert lazy_source.init_kwargs["trust_env"] is False
         assert get_calls[-2][0] is lazy_source and get_calls[-1][0] is lazy_source
         await module._close_mail_clients()
         assert lazy_source.is_closed
         assert module._mail_source_client is None
 
     asyncio.run(run_lazy())
+
+
+def test_mail_pooled_clients_do_not_replay_cookies_across_callers(monkeypatch):
+    module = app(monkeypatch)
+    seen_action = []
+    seen_source = []
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        headers_lower = {k.lower(): v for k, v in request.headers.items()}
+        if request.url.host == "mail-a.local":
+            seen_action.append(headers_lower)
+            return httpx.Response(
+                200,
+                headers=[("Set-Cookie", "mail_sid=caller-1-secret; Path=/; HttpOnly")],
+                json={"ok": True},
+            )
+        seen_source.append(headers_lower)
+        return httpx.Response(
+            200,
+            headers=[("Set-Cookie", "src_sid=caller-1-secret; Path=/; HttpOnly")],
+            json={"attachments": []},
+        )
+
+    real_async_client = httpx.AsyncClient
+
+    def make_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(transport_handler)
+        return real_async_client(*args, **kwargs)
+
+    async def active_email_get(path: str, params: dict | None = None):
+        return {"memory": {"id": "42", "metadata": {"lifecycle_status": "active"}}}
+
+    monkeypatch.setattr(httpx, "AsyncClient", make_client)
+    monkeypatch.setattr(module.service.backend, "get", active_email_get)
+    monkeypatch.setenv("MAIL_ACTIONS_URL", "http://mail-a.local")
+    monkeypatch.setenv("EMAIL_SOURCE_URL", "http://source-a.local")
+
+    gw_headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        r1 = client.post("/v1/mail/list", json={}, headers={"Authorization": "Bearer scoped-caller-1"})
+        r2 = client.post("/v1/mail/list", json={}, headers={"Authorization": "Bearer scoped-caller-2"})
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert len(seen_action) == 2
+        assert seen_action[0]["authorization"] == "Bearer scoped-caller-1"
+        assert seen_action[1]["authorization"] == "Bearer scoped-caller-2"
+        assert "cookie" not in seen_action[0]
+        assert "cookie" not in seen_action[1]
+        assert len(module._mail_action_client.cookies) == 0
+
+        s1 = client.get("/v1/memories/emails/42/attachments", headers=gw_headers)
+        s2 = client.get("/v1/memories/emails/42/attachments", headers=gw_headers)
+        assert s1.status_code == 200 and s2.status_code == 200
+        assert len(seen_source) == 2
+        assert "cookie" not in seen_source[0]
+        assert "cookie" not in seen_source[1]
+        assert len(module._mail_source_client.cookies) == 0
 
 
 
