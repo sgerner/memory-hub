@@ -1144,7 +1144,11 @@ def decode_header_value(value):
     decoded = []
     for fragment, encoding in decode_header(str(value)):
         if isinstance(fragment, bytes):
-            decoded.append(fragment.decode(encoding or "utf-8", errors="replace"))
+            charset = encoding or "utf-8"
+            try:
+                decoded.append(fragment.decode(charset, errors="replace"))
+            except (LookupError, UnicodeError, ValueError, TypeError):
+                decoded.append(fragment.decode("utf-8", errors="replace"))
         else:
             decoded.append(str(fragment))
     return "".join(decoded)
@@ -1190,6 +1194,24 @@ def fetch_message_headers(client, uids):
         uid: parse_message_headers(uid, msg_data)
         for uid, msg_data in fetched.items()
     }
+
+
+_DEFAULT_FETCH_MESSAGE_HEADERS = fetch_message_headers
+
+
+def fetch_message_headers_with_errors(client, uids):
+    """Fetch small headers and isolate per-UID parse errors from IMAP transport errors."""
+    if not uids:
+        return {}, {}
+    fetched = client.fetch(uids, HEADER_FETCH_ITEMS)
+    headers = {}
+    parse_errors = {}
+    for uid, msg_data in fetched.items():
+        try:
+            headers[uid] = parse_message_headers(uid, msg_data)
+        except Exception as error:
+            parse_errors[uid] = error
+    return headers, parse_errors
 
 
 def fetch_message_bodies(client, uids):
@@ -1651,11 +1673,16 @@ def process_account(account, settings):
                         folder_name,
                     )
                     try:
-                        header_map = fetch_message_headers(client, uids_to_process)
+                        if fetch_message_headers is _DEFAULT_FETCH_MESSAGE_HEADERS:
+                            header_map, header_parse_errors = fetch_message_headers_with_errors(client, uids_to_process)
+                        else:
+                            header_map = fetch_message_headers(client, uids_to_process)
+                            header_parse_errors = {}
                     except Exception as error:
                         logger.warning("Could not fetch headers from folder %s: %s", folder_name, error)
+                        blocked_folders[folder_name] = f"header fetch failed: {sanitize_worker_error(name, error)}"
                         continue
-                    headers_fetched += len(header_map)
+                    headers_fetched += len(header_map) + len(header_parse_errors)
 
                     # Header fetches can overlap a mailbox reset. Recheck before using
                     # the UID/header pairs or advancing any cursor for this epoch.
@@ -1673,6 +1700,22 @@ def process_account(account, settings):
                         return True
 
                     for uid in uids_to_process:
+                        if uid in header_parse_errors:
+                            candidates.append({
+                                "folder": folder_name,
+                                "kind": folder_kind,
+                                "uidvalidity": uidvalidity,
+                                "summary": {
+                                    "uid": uid,
+                                    "subject": "",
+                                    "from": "",
+                                    "to": "",
+                                    "date": "",
+                                    "message_id": "",
+                                },
+                                "header_parse_error": header_parse_errors[uid],
+                            })
+                            continue
                         summary = header_map.get(uid)
                         if summary is None:
                             logger.warning(
@@ -1716,6 +1759,36 @@ def process_account(account, settings):
                     uid = summary["uid"]
                     uidvalidity = candidate["uidvalidity"]
                     if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
+                        continue
+                    header_parse_error = candidate.get("header_parse_error")
+                    if header_parse_error is not None:
+                        operation = "delete" if folder_kind == "quarantine" else "ingest"
+                        error_detail = sanitize_str(
+                            f"Header parse error ({type(header_parse_error).__name__}): {header_parse_error}"
+                        )
+                        persist_permanent_failure(
+                            folder_name=folder_name,
+                            uidvalidity=uidvalidity,
+                            uid=uid,
+                            operation=operation,
+                            error=error_detail,
+                            subject="",
+                            message_id="",
+                        )
+                        failed_messages.append({
+                            "folder": folder_name,
+                            "uid": uid,
+                            "uidvalidity": uidvalidity,
+                            "operation": operation,
+                            "error": error_detail,
+                        })
+                        save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                        logger.error(
+                            "Dead-lettered email UID %s in %s after header parse error: %s",
+                            uid,
+                            folder_name,
+                            type(header_parse_error).__name__,
+                        )
                         continue
                     key = message_dedupe_key(summary)
 
@@ -1805,6 +1878,8 @@ def process_account(account, settings):
                         for upcoming in ordered_candidates[candidate_index:]:
                             if upcoming["kind"] != "normal" or upcoming["folder"] != folder_name:
                                 break
+                            if upcoming.get("header_parse_error") is not None:
+                                continue
                             upcoming_summary = upcoming["summary"]
                             upcoming_uid = upcoming_summary["uid"]
                             upcoming_key = message_dedupe_key(upcoming_summary)
@@ -1840,7 +1915,36 @@ def process_account(account, settings):
                         msg_data = body_cache.pop(uid, None)
                         if msg_data is None:
                             msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
-                        parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
+                        try:
+                            parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
+                        except Exception as parse_error:
+                            error_detail = sanitize_str(
+                                f"Parse error ({type(parse_error).__name__}): {parse_error}"
+                            )
+                            persist_permanent_failure(
+                                folder_name=folder_name,
+                                uidvalidity=uidvalidity,
+                                uid=uid,
+                                operation="ingest",
+                                error=error_detail,
+                                subject=summary["subject"],
+                                message_id=summary["message_id"],
+                            )
+                            failed_messages.append({
+                                "folder": folder_name,
+                                "uid": uid,
+                                "uidvalidity": uidvalidity,
+                                "operation": "ingest",
+                                "error": error_detail,
+                            })
+                            save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                            logger.error(
+                                "Dead-lettered email UID %s in %s after parse error: %s",
+                                uid,
+                                folder_name,
+                                type(parse_error).__name__,
+                            )
+                            continue
                         message_id = parsed_email["message_id"]
 
                         push_result = _normalize_push_result(push_to_memory({
