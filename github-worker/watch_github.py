@@ -2,10 +2,12 @@ import base64
 import json
 import logging
 import os
+import re
 import signal
 import time
 from datetime import datetime, timezone
 from typing import NamedTuple, Optional
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -511,7 +513,93 @@ def reconcile_pending_entries(state, category=MEMORY_CATEGORY):
     return state
 
 
-def github_api_get(url, token):
+GITHUB_API_ALLOWED_HOSTS = {"api.github.com"}
+_LINK_ENTRY_RE = re.compile(r'<([^>]+)>((?:[^,"]|"[^"]*")*)')
+
+
+def _parse_iso_timestamp(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _is_newer_timestamp(candidate, current):
+    if not isinstance(candidate, str) or not candidate.strip():
+        return False
+    if current is None:
+        return True
+    cand_dt = _parse_iso_timestamp(candidate)
+    curr_dt = _parse_iso_timestamp(current)
+    if cand_dt is not None and curr_dt is not None:
+        return cand_dt > curr_dt
+    return candidate > current
+
+
+def _validate_github_api_next_url(url):
+    if not isinstance(url, str):
+        return None
+    candidate = url.strip()
+    if not candidate:
+        return None
+    try:
+        parsed = urlparse(candidate)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https":
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    hostname = (parsed.hostname or "").lower()
+    if hostname not in GITHUB_API_ALLOWED_HOSTS:
+        return None
+    if parsed.port not in (None, 443):
+        return None
+    return candidate
+
+
+def _parse_next_link(link_header):
+    """Parse RFC 5988 Link header for rel="next".
+
+    Returns (next_url, invalid_next_link). If no rel="next" entry exists,
+    returns (None, False). If a rel="next" entry exists but is malformed or
+    targets a disallowed host, returns (None, True).
+    """
+    if not isinstance(link_header, str) or not link_header.strip():
+        return None, False
+
+    for match in _LINK_ENTRY_RE.finditer(link_header):
+        raw_url = match.group(1).strip()
+        params_str = match.group(2)
+        for param in params_str.split(";"):
+            param = param.strip()
+            if not param or "=" not in param:
+                continue
+            key, value = param.split("=", 1)
+            if key.strip().lower() != "rel":
+                continue
+            rel_value = value.strip()
+            if len(rel_value) >= 2 and rel_value[0] == rel_value[-1] and rel_value[0] in ('"', "'"):
+                rel_value = rel_value[1:-1]
+            rels = {token.lower() for token in rel_value.split()}
+            if "next" in rels:
+                validated = _validate_github_api_next_url(raw_url)
+                if validated is None:
+                    logger.warning("Ignoring disallowed or malformed GitHub pagination Link URL: %s", raw_url)
+                    return None, True
+                return validated, False
+    return None, False
+
+
+def _github_api_get_page(url, token):
     try:
         headers = {
             "Accept": "application/vnd.github.v3+json",
@@ -543,15 +631,80 @@ def github_api_get(url, token):
         if status_code >= 400:
             detail = _response_error_detail(response, status_code)
             logger.error("GitHub API error on %s: %s", url, detail)
-            return None
+            return None, None, False
         if hasattr(response, "raise_for_status"):
             response.raise_for_status()
-        return response.json()
+        next_url, invalid_next = _parse_next_link(response_headers.get("link"))
+        return response.json(), next_url, invalid_next
     except TransientWorkerError:
         raise
     except Exception as exc:
         logger.error("GitHub API error on %s: %s", url, exc)
         raise TransientWorkerError(f"GitHub API error on {url}: {exc}") from exc
+
+
+def github_api_get(url, token):
+    payload, _, _ = _github_api_get_page(url, token)
+    return payload
+
+
+_ORIGINAL_GITHUB_API_GET = github_api_get
+
+
+def github_api_iter_pages(url, token, max_pages=None, status=None):
+    """Yield pages from a GitHub REST collection endpoint following RFC 5988 Link rel="next"."""
+    if status is not None:
+        status["complete"] = False
+
+    if github_api_get is not _ORIGINAL_GITHUB_API_GET:
+        if _shutdown_requested:
+            return
+        payload = github_api_get(url, token)
+        if payload is None:
+            return
+        yield payload
+        if status is not None and not _shutdown_requested:
+            status["complete"] = True
+        return
+
+    visited = set()
+    current_url = url
+    pages_fetched = 0
+
+    while current_url:
+        if _shutdown_requested:
+            return
+        if max_pages is not None and pages_fetched >= max_pages:
+            if status is not None:
+                status["complete"] = True
+            return
+        if current_url in visited:
+            logger.warning("Stopping GitHub pagination due to cyclic Link URL: %s", current_url)
+            return
+        visited.add(current_url)
+
+        payload, next_url, invalid_next = _github_api_get_page(current_url, token)
+        pages_fetched += 1
+        if payload is None:
+            return
+        yield payload
+
+        if _shutdown_requested:
+            return
+        if max_pages is not None and pages_fetched >= max_pages:
+            if status is not None:
+                status["complete"] = True
+            return
+        if invalid_next:
+            return
+        if not next_url:
+            if status is not None:
+                status["complete"] = True
+            return
+        if next_url in visited:
+            logger.warning("Stopping GitHub pagination due to cyclic Link URL: %s", next_url)
+            return
+        current_url = next_url
 
 
 def push_to_memory(uid, title, content, category, metadata, content_limit, memory_id=None, on_before_remember=None):
@@ -747,93 +900,131 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
 
 def index_issues_and_prs(repo, state, settings, token, failed_items=None, progress=None, checkpointer=None):
     repo_name = repo['full_name']
+    repo_id = str(repo['id'])
+    watermark_key = f"repo_issues_since_{repo_id}"
+    raw_watermark = state.get(watermark_key)
+    since_watermark = raw_watermark.strip() if isinstance(raw_watermark, str) and raw_watermark.strip() else None
+
     logger.info("Checking issues and PRs for %s...", repo_name)
 
-    issues = github_api_get(
-        f"https://api.github.com/repos/{repo_name}/issues?state=all&per_page={settings['issues_per_repo']}",
-        token,
-    )
-    if not issues:
-        return 0
+    if since_watermark:
+        encoded_since = quote(since_watermark, safe=":-TZ.")
+        issues_url = (
+            f"https://api.github.com/repos/{repo_name}/issues"
+            f"?state=all&sort=updated&direction=desc&per_page=100&since={encoded_since}"
+        )
+        max_pages = None
+    else:
+        per_page = max(1, min(int(settings["issues_per_repo"]), 100))
+        issues_url = (
+            f"https://api.github.com/repos/{repo_name}/issues"
+            f"?state=all&sort=updated&direction=desc&per_page={per_page}"
+        )
+        max_pages = 1
 
     active_checkpointer = checkpointer if checkpointer is not None else StateCheckpointer(state, on_flush=_clear_pending_sidecar)
     indexed = 0
+    highest_updated_at = since_watermark
+    scan_complete = True
+    pagination_status = {"complete": False}
     try:
-        for issue in issues:
+        for issues_page in github_api_iter_pages(issues_url, token, max_pages=max_pages, status=pagination_status):
             if _shutdown_requested:
+                scan_complete = False
                 break
-            issue_id = f"issue_{issue['id']}"
-            updated_at = issue['updated_at']
-            previous = state.get(issue_id)
-            if previous is not None and not state_is_pending(previous) and state_marker(previous, "updated_at") == updated_at:
-                continue
+            if not isinstance(issues_page, list):
+                scan_complete = False
+                break
+            for issue in issues_page:
+                if _shutdown_requested:
+                    scan_complete = False
+                    break
+                issue_id = f"issue_{issue['id']}"
+                updated_at = issue['updated_at']
+                if _is_newer_timestamp(updated_at, highest_updated_at):
+                    highest_updated_at = updated_at
+                previous = state.get(issue_id)
+                if previous is not None and not state_is_pending(previous) and state_marker(previous, "updated_at") == updated_at:
+                    continue
 
-            is_pr = 'pull_request' in issue
-            type_str = "Pull Request" if is_pr else "Issue"
-            content = f"{type_str} #{issue['number']}: {issue['title']}\n"
-            content += f"Status: {issue['state']}\n"
-            content += f"Author: {issue['user']['login']}\n\n"
-            content += f"Description:\n{issue.get('body', 'No description provided.')}\n"
+                is_pr = 'pull_request' in issue
+                type_str = "Pull Request" if is_pr else "Issue"
+                content = f"{type_str} #{issue['number']}: {issue['title']}\n"
+                content += f"Status: {issue['state']}\n"
+                content += f"Author: {issue['user']['login']}\n\n"
+                content += f"Description:\n{issue.get('body', 'No description provided.')}\n"
 
-            metadata = {
-                "repo": repo_name,
-                "number": issue['number'],
-                "type": "github_discussion",
-                "is_pr": is_pr,
-                "url": issue['html_url'],
-                "github_updated_at": updated_at,
-            }
+                metadata = {
+                    "repo": repo_name,
+                    "number": issue['number'],
+                    "type": "github_discussion",
+                    "is_pr": is_pr,
+                    "url": issue['html_url'],
+                    "github_updated_at": updated_at,
+                }
 
-            def mark_pending(key=issue_id):
-                state[key] = {"updated_at": None, "memory_id": None, "pending": True}
-                try:
-                    _append_pending_key(key)
-                except OSError as exc:
-                    logger.warning(
-                        "Could not append pending key %s to sidecar (%s); falling back to immediate state flush",
-                        key,
-                        exc,
-                    )
-                    active_checkpointer.flush(force=True)
+                def mark_pending(key=issue_id):
+                    state[key] = {"updated_at": None, "memory_id": None, "pending": True}
+                    try:
+                        _append_pending_key(key)
+                    except OSError as exc:
+                        logger.warning(
+                            "Could not append pending key %s to sidecar (%s); falling back to immediate state flush",
+                            key,
+                            exc,
+                        )
+                        active_checkpointer.flush(force=True)
 
-            raw_result = push_to_memory(
-                issue_id,
-                f"{type_str} #{issue['number']} in {repo_name}",
-                content,
-                MEMORY_CATEGORY,
-                metadata,
-                settings["content_limit"],
-                memory_id=state_memory_id(previous),
-                on_before_remember=mark_pending,
-            )
-            result = _normalize_push_result(raw_result)
-            if result is None:
-                continue
-            if result.status == PUSH_OK and result.memory_id:
-                state[issue_id] = {"updated_at": updated_at, "memory_id": result.memory_id}
-                indexed += 1
-                if progress is not None:
-                    progress["discussions_indexed"] = progress.get("discussions_indexed", 0) + 1
-                active_checkpointer.mark_dirty()
-            elif result.status == PERMANENT_FAILURE:
-                if state_is_pending(state.get(issue_id)):
-                    state.pop(issue_id, None)
+                raw_result = push_to_memory(
+                    issue_id,
+                    f"{type_str} #{issue['number']} in {repo_name}",
+                    content,
+                    MEMORY_CATEGORY,
+                    metadata,
+                    settings["content_limit"],
+                    memory_id=state_memory_id(previous),
+                    on_before_remember=mark_pending,
+                )
+                result = _normalize_push_result(raw_result)
+                if result is None:
+                    scan_complete = False
+                    continue
+                if result.status == PUSH_OK and result.memory_id:
+                    state[issue_id] = {"updated_at": updated_at, "memory_id": result.memory_id}
+                    indexed += 1
+                    if progress is not None:
+                        progress["discussions_indexed"] = progress.get("discussions_indexed", 0) + 1
                     active_checkpointer.mark_dirty()
-                if failed_items is not None:
-                    failed_items.append(
-                        {"key": issue_id, "repo": repo_name, "number": issue['number'], "error": result.error}
+                elif result.status == PERMANENT_FAILURE:
+                    scan_complete = False
+                    if state_is_pending(state.get(issue_id)):
+                        state.pop(issue_id, None)
+                        active_checkpointer.mark_dirty()
+                    if failed_items is not None:
+                        failed_items.append(
+                            {"key": issue_id, "repo": repo_name, "number": issue['number'], "error": result.error}
+                        )
+                    logger.error(
+                        "Skipping %s #%s in %s after permanent backend error: %s",
+                        type_str,
+                        issue['number'],
+                        repo_name,
+                        result.error,
                     )
-                logger.error(
-                    "Skipping %s #%s in %s after permanent backend error: %s",
-                    type_str,
-                    issue['number'],
-                    repo_name,
-                    result.error,
-                )
-            else:
-                raise TransientWorkerError(
-                    result.error or f"Transient memory backend error while indexing {issue_id}"
-                )
+                else:
+                    raise TransientWorkerError(
+                        result.error or f"Transient memory backend error while indexing {issue_id}"
+                    )
+
+            if not scan_complete and _shutdown_requested:
+                break
+
+        if _shutdown_requested or not pagination_status.get("complete", False):
+            scan_complete = False
+
+        if scan_complete and highest_updated_at and state.get(watermark_key) != highest_updated_at:
+            state[watermark_key] = highest_updated_at
+            active_checkpointer.mark_dirty()
 
         return indexed
     finally:
@@ -901,11 +1092,21 @@ def run_cycle(settings=None, token=None):
     checkpointer = StateCheckpointer(state, on_flush=_clear_pending_sidecar)
 
     try:
-        repos = github_api_get("https://api.github.com/user/repos?affiliation=owner&sort=updated", token)
-        if repos:
-            for repo in repos:
+        seen_repo_ids = set()
+        repos_url = "https://api.github.com/user/repos?affiliation=owner&sort=updated&per_page=100"
+        for repos_page in github_api_iter_pages(repos_url, token):
+            if _shutdown_requested:
+                break
+            if not isinstance(repos_page, list):
+                continue
+            for repo in repos_page:
                 if _shutdown_requested:
                     break
+                repo_id = repo.get("id") if isinstance(repo, dict) else None
+                if repo_id is not None:
+                    if repo_id in seen_repo_ids:
+                        continue
+                    seen_repo_ids.add(repo_id)
                 try:
                     repos_scanned += 1
                     index_repo_content(repo, state, settings, token, failed_items=failed_items, progress=progress, checkpointer=checkpointer)
