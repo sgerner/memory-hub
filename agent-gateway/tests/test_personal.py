@@ -638,6 +638,137 @@ def test_focus_short_token_queries_and_rating_isolation_via_personal_hub(client,
         assert b"Go DB" not in raw
 
 
+def test_upstream_reuses_lifespan_client_and_closes_on_shutdown(tmp_path, monkeypatch):
+    import importlib
+
+    importlib.reload(p)
+    monkeypatch.setattr(p, "STATE", tmp_path)
+    monkeypatch.setattr(p, "POLICY", tmp_path / "agents.json")
+    monkeypatch.setenv("MEMORY_GATEWAY_TOKEN", "gw-secret")
+    p.POLICY.write_text(json.dumps({
+        "one": dict(GRANT, allow=["knowledge.search", "operations.ready"]),
+    }))
+
+    created = []
+    calls = []
+    real_async_client = httpx.AsyncClient
+
+    class TrackingAsyncClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            self.init_kwargs = kwargs
+            created.append(self)
+            super().__init__(*args, **kwargs)
+
+        async def request(self, method, url, *, headers=None, params=None, json=None):
+            calls.append((self, method, url, headers, params, json))
+            return httpx.Response(200, json={"ok": True, "results": []})
+
+    monkeypatch.setattr(httpx, "AsyncClient", TrackingAsyncClient)
+
+    with TestClient(p.app, base_url="http://localhost:3122", headers=HEADER) as c:
+        assert len(created) == 1
+        first_client = created[0]
+        assert first_client.init_kwargs["timeout"] == 70
+        assert first_client.init_kwargs["trust_env"] is False
+        assert not first_client.is_closed
+
+        assert c.post("/tools/operations", json={"action": "ready", "args": {}}).status_code == 200
+        assert c.post("/tools/knowledge", json={"action": "search", "args": {"query": "test"}}).status_code == 200
+        assert c.post("/tools/operations", json={"action": "ready", "args": {}}).status_code == 200
+
+        assert len(created) == 1
+        assert len(calls) == 3
+        assert all(call_client is first_client for call_client, *_ in calls)
+        assert all(headers["Authorization"] == "Bearer gw-secret" for _, _, _, headers, _, _ in calls)
+
+    assert first_client.is_closed
+    assert p._upstream_client is None
+
+    # Subsequent lifespan creates a fresh client and closes it on exit
+    import contextlib
+
+    @contextlib.asynccontextmanager
+    async def noop_session_manager():
+        yield
+
+    monkeypatch.setattr(p.mcp.session_manager, "run", noop_session_manager)
+    with TestClient(p.app, base_url="http://localhost:3122", headers=HEADER) as c:
+        assert len(created) == 2
+        second_client = created[1]
+        assert second_client is not first_client
+        assert not second_client.is_closed
+        assert c.post("/tools/operations", json={"action": "ready", "args": {}}).status_code == 200
+        assert calls[-1][0] is second_client
+
+    assert second_client.is_closed
+    assert p._upstream_client is None
+
+    # Lazy creation outside lifespan reuses one client until closed
+    async def run_lazy():
+        r1 = await p.upstream("/ready")
+        r2 = await p.upstream("/ready")
+        assert r1["ok"] and r2["ok"]
+        assert len(created) == 3
+        lazy_client = created[2]
+        assert lazy_client.init_kwargs["timeout"] == 70
+        assert lazy_client.init_kwargs["trust_env"] is False
+        assert calls[-2][0] is lazy_client and calls[-1][0] is lazy_client
+        await p._close_upstream_client()
+        assert lazy_client.is_closed
+        assert p._upstream_client is None
+
+    asyncio.run(run_lazy())
+
+
+def test_upstream_pooled_client_does_not_replay_cookies_across_callers(tmp_path, monkeypatch):
+    import importlib
+
+    importlib.reload(p)
+    monkeypatch.setattr(p, "STATE", tmp_path)
+    monkeypatch.setattr(p, "POLICY", tmp_path / "agents.json")
+    monkeypatch.setenv("MEMORY_GATEWAY_TOKEN", "gw-secret")
+    p.POLICY.write_text(json.dumps({
+        "one": dict(GRANT, allow=["operations.ready"]),
+    }))
+
+    seen_requests = []
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append({k.lower(): v for k, v in request.headers.items()})
+        return httpx.Response(
+            200,
+            headers=[
+                ("Set-Cookie", "session=caller-a-secret; Path=/; HttpOnly"),
+                ("Set-Cookie", "pref=caller-a; Path=/"),
+            ],
+            json={"ok": True},
+        )
+
+    real_async_client = httpx.AsyncClient
+
+    def make_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(transport_handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", make_client)
+
+    async def run_calls():
+        try:
+            r1 = await p.upstream("/v1/mail/list", body={}, mail="mail-token-caller-a")
+            r2 = await p.upstream("/v1/mail/list", body={}, mail="mail-token-caller-b")
+            assert r1["ok"] and r2["ok"]
+            assert len(seen_requests) == 2
+            assert seen_requests[0]["authorization"] == "Bearer mail-token-caller-a"
+            assert seen_requests[1]["authorization"] == "Bearer mail-token-caller-b"
+            assert "cookie" not in seen_requests[0]
+            assert "cookie" not in seen_requests[1]
+            assert len(p._upstream_client.cookies) == 0
+        finally:
+            await p._close_upstream_client()
+
+    asyncio.run(run_calls())
+
+
 
 
 

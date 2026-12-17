@@ -4904,6 +4904,186 @@ def test_compact_recall_skips_dedup_when_fallback_hits_truncation_cap(monkeypatc
             assert body["explanation"]["dropped"]["duplicate_summary"] == 1
 
 
+def test_mail_clients_reused_across_requests_dynamic_urls_and_closed_on_shutdown(monkeypatch):
+    module = app(monkeypatch)
+    created = []
+    post_calls = []
+    get_calls = []
+    real_async_client = httpx.AsyncClient
+
+    class TrackingAsyncClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            self.init_kwargs = kwargs
+            created.append(self)
+            super().__init__(*args, **kwargs)
+
+        async def post(self, url, *, content, headers):
+            post_calls.append((self, url, content, headers))
+            return httpx.Response(200, json={"ok": True, "url": url})
+
+        async def get(self, url, headers=None):
+            get_calls.append((self, url, headers))
+            return httpx.Response(200, json={"attachments": [], "url": url})
+
+    async def active_email_get(path: str, params: dict | None = None):
+        return {"memory": {"id": "42", "metadata": {"lifecycle_status": "active"}}}
+
+    monkeypatch.setattr(httpx, "AsyncClient", TrackingAsyncClient)
+    monkeypatch.setattr(module.service.backend, "get", active_email_get)
+    monkeypatch.setenv("MAIL_ACTIONS_URL", "http://mail-a.local")
+    monkeypatch.setenv("EMAIL_SOURCE_URL", "http://source-a.local")
+
+    gw_headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        assert len(created) == 2
+        action_client = module._mail_action_client
+        source_client = module._mail_source_client
+        assert action_client is not None and source_client is not None
+        assert action_client is not source_client
+        assert action_client is not module.backend.client
+        assert source_client is not module.backend.client
+        assert action_client.init_kwargs["timeout"] == 65
+        assert action_client.init_kwargs["trust_env"] is False
+        assert source_client.init_kwargs["timeout"] == 40
+        assert source_client.init_kwargs["trust_env"] is False
+        assert str(action_client.base_url) == ""
+        assert str(source_client.base_url) == ""
+        assert not action_client.is_closed
+        assert not source_client.is_closed
+
+        # Repeated mail_action calls reuse action_client and pick up dynamic MAIL_ACTIONS_URL
+        r1 = client.post("/v1/mail/list", json={"a": 1}, headers={"Authorization": "Bearer scoped-1"})
+        assert r1.status_code == 200
+        monkeypatch.setenv("MAIL_ACTIONS_URL", "http://mail-b.local")
+        r2 = client.post("/v1/mail/accounts", json={}, headers={"Authorization": "Bearer scoped-2"})
+        assert r2.status_code == 200
+
+        assert len(post_calls) == 2
+        assert post_calls[0][0] is action_client and post_calls[1][0] is action_client
+        assert post_calls[0][1] == "http://mail-a.local/list"
+        assert post_calls[0][3]["Authorization"] == "Bearer scoped-1"
+        assert post_calls[1][1] == "http://mail-b.local/accounts"
+        assert post_calls[1][3]["Authorization"] == "Bearer scoped-2"
+
+        # Repeated mail_source calls reuse source_client and pick up dynamic EMAIL_SOURCE_URL
+        s1 = client.get("/v1/memories/emails/42/attachments", headers=gw_headers)
+        assert s1.status_code == 200
+        monkeypatch.setenv("EMAIL_SOURCE_URL", "http://source-b.local")
+        s2 = client.get("/v1/memories/emails/42/attachments", headers=gw_headers)
+        assert s2.status_code == 200
+
+        assert len(get_calls) == 2
+        assert get_calls[0][0] is source_client and get_calls[1][0] is source_client
+        assert get_calls[0][1] == "http://source-a.local/emails/42/attachments"
+        assert get_calls[0][2]["Authorization"] == "Bearer backend-test"
+        assert get_calls[1][1] == "http://source-b.local/emails/42/attachments"
+        assert get_calls[1][2]["Authorization"] == "Bearer backend-test"
+        assert len(created) == 2
+
+    assert action_client.is_closed
+    assert source_client.is_closed
+    assert module._mail_action_client is None
+    assert module._mail_source_client is None
+
+    # Subsequent lifespan creates fresh clients and closes them on shutdown
+    import contextlib
+
+    @contextlib.asynccontextmanager
+    async def noop_session_manager():
+        yield
+
+    monkeypatch.setattr(module.mcp.session_manager, "run", noop_session_manager)
+    with TestClient(module.app) as client:
+        assert len(created) == 4
+        action_client_2 = module._mail_action_client
+        source_client_2 = module._mail_source_client
+        assert action_client_2 is not action_client and not action_client_2.is_closed
+        assert source_client_2 is not source_client and not source_client_2.is_closed
+        assert client.post("/v1/mail/list", json={}, headers={"Authorization": "Bearer scoped-3"}).status_code == 200
+        assert client.get("/v1/memories/emails/42/attachments", headers=gw_headers).status_code == 200
+        assert post_calls[-1][0] is action_client_2
+        assert get_calls[-1][0] is source_client_2
+
+    assert action_client_2.is_closed
+    assert source_client_2.is_closed
+    assert module._mail_action_client is None
+    assert module._mail_source_client is None
+
+    # Lazy creation outside lifespan reuses one client until closed
+    async def run_lazy():
+        res1 = await module.mail_source("42", "attachments")
+        res2 = await module.mail_source("42", "attachments")
+        assert res1["attachments"] == [] and res2["attachments"] == []
+        assert len(created) == 5
+        lazy_source = created[4]
+        assert lazy_source.init_kwargs["timeout"] == 40
+        assert lazy_source.init_kwargs["trust_env"] is False
+        assert get_calls[-2][0] is lazy_source and get_calls[-1][0] is lazy_source
+        await module._close_mail_clients()
+        assert lazy_source.is_closed
+        assert module._mail_source_client is None
+
+    asyncio.run(run_lazy())
+
+
+def test_mail_pooled_clients_do_not_replay_cookies_across_callers(monkeypatch):
+    module = app(monkeypatch)
+    seen_action = []
+    seen_source = []
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        headers_lower = {k.lower(): v for k, v in request.headers.items()}
+        if request.url.host == "mail-a.local":
+            seen_action.append(headers_lower)
+            return httpx.Response(
+                200,
+                headers=[("Set-Cookie", "mail_sid=caller-1-secret; Path=/; HttpOnly")],
+                json={"ok": True},
+            )
+        seen_source.append(headers_lower)
+        return httpx.Response(
+            200,
+            headers=[("Set-Cookie", "src_sid=caller-1-secret; Path=/; HttpOnly")],
+            json={"attachments": []},
+        )
+
+    real_async_client = httpx.AsyncClient
+
+    def make_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(transport_handler)
+        return real_async_client(*args, **kwargs)
+
+    async def active_email_get(path: str, params: dict | None = None):
+        return {"memory": {"id": "42", "metadata": {"lifecycle_status": "active"}}}
+
+    monkeypatch.setattr(httpx, "AsyncClient", make_client)
+    monkeypatch.setattr(module.service.backend, "get", active_email_get)
+    monkeypatch.setenv("MAIL_ACTIONS_URL", "http://mail-a.local")
+    monkeypatch.setenv("EMAIL_SOURCE_URL", "http://source-a.local")
+
+    gw_headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        r1 = client.post("/v1/mail/list", json={}, headers={"Authorization": "Bearer scoped-caller-1"})
+        r2 = client.post("/v1/mail/list", json={}, headers={"Authorization": "Bearer scoped-caller-2"})
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert len(seen_action) == 2
+        assert seen_action[0]["authorization"] == "Bearer scoped-caller-1"
+        assert seen_action[1]["authorization"] == "Bearer scoped-caller-2"
+        assert "cookie" not in seen_action[0]
+        assert "cookie" not in seen_action[1]
+        assert len(module._mail_action_client.cookies) == 0
+
+        s1 = client.get("/v1/memories/emails/42/attachments", headers=gw_headers)
+        s2 = client.get("/v1/memories/emails/42/attachments", headers=gw_headers)
+        assert s1.status_code == 200 and s2.status_code == 200
+        assert len(seen_source) == 2
+        assert "cookie" not in seen_source[0]
+        assert "cookie" not in seen_source[1]
+        assert len(module._mail_source_client.cookies) == 0
+
+
 
 
 
