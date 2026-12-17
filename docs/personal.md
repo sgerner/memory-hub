@@ -46,7 +46,7 @@ For stdio MCP launch python3 with arguments /absolute/path/scripts/hub-agent.py 
 
 | Tool | Individual grants (prefix each action with tool name and a dot) | Arguments |
 |---|---|---|
-| knowledge | search, read, open, thread | query and optional category/limit for search. category and id for read/open. id for email thread. Page reads with offset and limit. |
+| knowledge | search, read, open, thread | query and optional category, limit, min_score (0–1) and explain (bool) for search. category and id for read/open. id for email thread. Page reads with offset and limit. |
 | work | brief, list, get, create, update, history | kind, title, owner, status, next_step, due_date, evidence_pointers. Use id for get/history/update. Writes require idempotency_key. Updates also require expected_version. List by status, overdue, owner, search or kind. |
 | files | list, read, create, replace, append | Flat .txt, .md and .json names. Use name, content for writes and expectedSha256 from read for replace/append. Page with offset and limit. |
 | operations | ready, queue, usage, feedback | No args except feedback rating helpful, irrelevant, stale or missed. Queue may include global information. |
@@ -120,7 +120,11 @@ suppresses identical snippets for 24 hours. Use knowledge search for semantic
 matches without term overlap. Rate a response with focus rate and its id and rating
 (helpful, missed, irrelevant, stale). The last rating on the same normalized terms
 adjusts depth by one for misses or noise. Focus metrics covers 90 days per client.
-Focus preferences accepts depth and budget (0–8000). Existing grants need the
+Focus preferences accepts depth and budget (0–8000). Pass optional `explain: true`
+to `focus context` (or `knowledge search`) to return an ephemeral `explanation`
+object with upstream `/v1/recall` ranking details and per-gate `focus` drop counts
+(`depth_cap`, `lexical_mismatch`, `byte_budget`, `session_dedup`) without changing
+selection or persisting query text. Existing grants need the
 focus.context, focus.rate, focus.preferences and focus.metrics actions explicitly.
 
 ### File proposals

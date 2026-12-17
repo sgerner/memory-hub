@@ -258,3 +258,153 @@ def test_concurrent_wal_metrics_reads_and_writes(tmp_path):
     final = focus.run(path, "alpha", "metrics", {})
     assert final["calls"] == 51
     assert final["ratings"].get("helpful") == 10
+
+
+def test_explain_tracks_all_four_gates_and_rating_adjustment(tmp_path):
+    path = tmp_path / "focus.sqlite"
+
+    def call(action="context", **args):
+        return focus.run(path, "alpha", action, args)
+
+    # Default and explain=False omit explanation.
+    base_hits = [{"summary": "penguin migration", "id": 1}]
+    assert "explanation" not in call(query="penguin", results=base_hits, ms=10, session="s0")
+    assert "explanation" not in call(query="penguin", results=base_hits, ms=10, session="s0", explain=False)
+    assert "explanation" not in call(query="penguin", results=base_hits, ms=10, session="s0", explain=None)
+
+    # Invalid non-boolean explain raises ValueError.
+    for bad in ("true", "false", 1, 0, [], {}):
+        with pytest.raises(ValueError):
+            call(query="penguin", results=base_hits, ms=10, explain=bad)
+
+    # Seed one hit into session "s1" so it triggers session_dedup on the next call.
+    seen_hit = {"summary": "penguin seen before", "id": "seen-1"}
+    call(query="penguin", results=[seen_hit], ms=5, session="s1")
+
+    oversized = {"summary": "penguin " + ("z" * 400), "id": "big-1"}
+    candidates = [
+        {"summary": "unrelated recipe note", "id": "lex-1"},   # lexical_mismatch
+        seen_hit,                                              # session_dedup
+        oversized,                                             # byte_budget
+        {"summary": "penguin match one", "id": "ok-1"},        # selected (1/1 at depth=1)
+        {"summary": "penguin match two", "id": "cap-1"},       # depth_cap
+        {"summary": "unrelated trailing", "id": "cap-2"},      # depth_cap (counted when cap reached)
+    ]
+    res = call(
+        query="penguin",
+        results=candidates,
+        ms=12,
+        session="s1",
+        depth=1,
+        budget=200,
+        explain=True,
+    )
+    assert [h["id"] for h in res["results"]] == ["ok-1"]
+    fexp = res["explanation"]["focus"]
+    assert fexp == {
+        "candidates": 6,
+        "selected": 1,
+        "depth": 1,
+        "depth_cap": 1,
+        "budget_bytes": 200,
+        "used_bytes": res["bytes"],
+        "semantic": False,
+        "rating_adjusted": False,
+        "dropped": {
+            "depth_cap": 2,
+            "lexical_mismatch": 1,
+            "byte_budget": 1,
+            "session_dedup": 1,
+        },
+    }
+    assert fexp["selected"] + sum(fexp["dropped"].values()) == fexp["candidates"]
+
+    # depth=0 counts all candidates under depth_cap.
+    zero = call(query="penguin", results=candidates, ms=8, depth=0, explain=True)
+    assert zero["results"] == []
+    assert zero["explanation"]["focus"]["depth_cap"] == 0
+    assert zero["explanation"]["focus"]["dropped"] == {
+        "depth_cap": 6,
+        "lexical_mismatch": 0,
+        "byte_budget": 0,
+        "session_dedup": 0,
+    }
+
+    # semantic=True bypasses lexical_mismatch.
+    sem = call(
+        query="automobile",
+        semantic=True,
+        results=[{"summary": "electric car", "id": "car-1"}],
+        ms=4,
+        explain=True,
+    )
+    assert [h["id"] for h in sem["results"]] == ["car-1"]
+    assert sem["explanation"]["focus"]["semantic"] is True
+    assert sem["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 0
+
+    # Rating adjustment sets rating_adjusted=True only when it actually changes effective depth.
+    imp = call(query="glacier", results=[{"summary": "glacier melt", "id": "g1"}], ms=9, explain=True)
+    assert imp["explanation"]["focus"]["depth"] == 2
+    assert imp["explanation"]["focus"]["rating_adjusted"] is False
+
+    call("rate", id=imp["id"], rating="missed")
+    boosted = call(query="glacier", results=[{"summary": "glacier melt", "id": "g1"}], ms=9, explain=True)
+    assert boosted["explanation"]["focus"]["depth"] == 3
+    assert boosted["explanation"]["focus"]["depth_cap"] == 6
+    assert boosted["explanation"]["focus"]["rating_adjusted"] is True
+
+    # Explicit depth override disables rating_adjusted.
+    overridden = call(query="glacier", results=[{"summary": "glacier melt", "id": "g1"}], ms=9, depth=3, explain=True)
+    assert overridden["explanation"]["focus"]["rating_adjusted"] is False
+
+    # Helpful rating does not adjust depth.
+    call("rate", id=boosted["id"], rating="helpful")
+    steady = call(query="glacier", results=[{"summary": "glacier melt", "id": "g1"}], ms=9, explain=True)
+    assert steady["explanation"]["focus"]["depth"] == 2
+    assert steady["explanation"]["focus"]["rating_adjusted"] is False
+
+    # Privacy invariant: no query text persisted in focus.sqlite.
+    raw_db = path.read_bytes()
+    assert b"penguin" not in raw_db
+    assert b"glacier" not in raw_db
+
+
+def test_explain_has_no_observer_effect_on_selection_bytes_or_dedup(tmp_path):
+    plain_db = tmp_path / "plain.sqlite"
+    exp_db = tmp_path / "explained.sqlite"
+
+    plain_hits = [
+        {"category": "agent", "id": f"m{i}", "summary": f"penguin migration note {i}"}
+        for i in range(4)
+    ]
+    explained_hits = [
+        dict(h, explanation={"score": 0.9 - i * 0.1, "signals": {"bm25": 0.8}, "padding": "x" * 500})
+        for i, h in enumerate(plain_hits)
+    ]
+
+    # Tight budget fits 2 plain hits, but would fit 0 hits if per-hit explanation were counted.
+    budget = 160
+    r_plain = focus.run(plain_db, "alpha", "context", dict(query="penguin", results=plain_hits, ms=10, session="s", budget=budget))
+    r_exp = focus.run(exp_db, "alpha", "context", dict(query="penguin", results=explained_hits, ms=10, session="s", budget=budget, explain=True))
+
+    assert len(r_plain["results"]) == 2
+    assert [h["id"] for h in r_exp["results"]] == [h["id"] for h in r_plain["results"]]
+    assert r_exp["bytes"] == r_plain["bytes"]
+    assert r_exp["depth"] == r_plain["depth"]
+    # Per-hit explanations remain attached in explained output.
+    assert all(isinstance(h.get("explanation"), dict) for h in r_exp["results"])
+    assert r_exp["explanation"]["focus"]["used_bytes"] == r_plain["bytes"]
+    assert r_exp["explanation"]["focus"]["dropped"]["byte_budget"] == 2
+
+    # Cross-mode session dedup: plain -> explained and explained -> plain must share fingerprints.
+    r_plain_to_exp = focus.run(plain_db, "alpha", "context", dict(query="penguin", results=explained_hits[:2], ms=10, session="s", budget=budget, explain=True))
+    assert r_plain_to_exp["results"] == []
+    assert r_plain_to_exp["explanation"]["focus"]["dropped"]["session_dedup"] == 2
+
+    r_exp_to_plain = focus.run(exp_db, "alpha", "context", dict(query="penguin", results=plain_hits[:2], ms=10, session="s", budget=budget))
+    assert r_exp_to_plain["results"] == []
+
+    # Per-hit explanation strings must not leak into SQLite.
+    assert b"bm25" not in exp_db.read_bytes()
+    assert b"x" * 50 not in exp_db.read_bytes()
+
