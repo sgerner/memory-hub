@@ -74,18 +74,23 @@ def sync(db, source, content, prune, send=post):
         key = ref["category"], ref["id"]
         old = previous.pop(key, None)
         if item is None:
+            if old is None:
+                continue
             send("forget", ref)
             db.execute("DELETE FROM exports WHERE source=? AND category=? AND id=?", (source, *key))
+            db.commit()
         elif old == digest(item):
             continue
         else:
             send("ingest", item)
             db.execute("INSERT OR REPLACE INTO exports VALUES(?,?,?,?)", (source, *key, digest(item)))
+            db.commit()
         changes += 1
     if prune and seen:
         for cat, mid in previous:
             send("forget", dict(category=cat, id=mid))
             db.execute("DELETE FROM exports WHERE source=? AND category=? AND id=?", (source, cat, mid))
+            db.commit()
             changes += 1
     return changes
 
