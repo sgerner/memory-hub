@@ -76,6 +76,10 @@ class FakeIMAPClient:
 
 
 class EmailWorkerTests(unittest.TestCase):
+    def setUp(self):
+        temp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(worker, "DEAD_LETTER_PATH", str(Path(temp_dir) / "dead-letter.json")))
+
     def test_uid_search_drops_wildcard_fallback_at_mailbox_end(self):
         self.assertEqual(worker.new_uids_after(100, [100]), [])
         self.assertEqual(worker.new_uids_after(100, [102, 101, 100]), [101, 102])

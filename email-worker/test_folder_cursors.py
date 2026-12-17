@@ -94,6 +94,8 @@ class FakeIMAPClient:
 
 class EmailWorkerTests(unittest.TestCase):
     def setUp(self):
+        temp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(worker, "DEAD_LETTER_PATH", str(Path(temp_dir) / "dead-letter.json")))
         self.enterContext(patch.object(worker, "validate_imap_host", side_effect=lambda h, p: h))
 
     def test_uid_search_drops_wildcard_fallback_at_mailbox_end(self):

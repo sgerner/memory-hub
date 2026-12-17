@@ -268,10 +268,12 @@ class PinnedConnectionTests(unittest.TestCase):
             }
             with tempfile.TemporaryDirectory() as temp_dir:
                 state_path = Path(temp_dir) / "state.json"
+                dl_path = Path(temp_dir) / "dead-letter.json"
                 with patch.dict(os.environ, {"EMAIL_ALLOWED_INTERNAL_HOSTS": ""}, clear=False), \
                      patch.object(socket, "getaddrinfo", side_effect=fake_getaddrinfo), \
                      patch.object(socket.socket, "connect", spy_connect), \
                      patch.object(worker, "STATE_PATH", str(state_path)), \
+                     patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
                      patch.object(worker, "save_status"):
                     ok = worker.process_account(
                         account,
