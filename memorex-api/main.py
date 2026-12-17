@@ -3249,7 +3249,7 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                 )
                 set_vals.extend(["pending", embedding_source_override, now_str, None, None, now_str, 0, None])
                 
-            for safe_key, val in sanitize_metadata_columns(metadata).items():
+            for safe_key, val in sanitize_metadata_columns(metadata, category=data.category).items():
                 set_clauses.append(f"{safe_key} = %s")
                 set_vals.append(val)
                 
@@ -3374,7 +3374,7 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
 
         set_clauses = ["updated_at = %s"]
         set_vals: list[Any] = [now_str]
-        for safe_key, val in sanitize_metadata_columns(previous_metadata).items():
+        for safe_key, val in sanitize_metadata_columns(previous_metadata, category=data.previous_category).items():
             set_clauses.append(f"{safe_key} = %s")
             set_vals.append(val)
         set_vals.append(previous_id)
@@ -3408,7 +3408,7 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             0,
             None,
         ]
-        for safe_key, val in sanitize_metadata_columns(metadata).items():
+        for safe_key, val in sanitize_metadata_columns(metadata, category=data.category).items():
             cols.append(safe_key)
             vals.append(val)
 

@@ -209,6 +209,7 @@ class EmailIdentityTests(unittest.TestCase):
             def __init__(self):
                 self._one = None
                 self._all = []
+                self.rowcount = 0
 
             def __enter__(self):
                 return self
@@ -219,10 +220,30 @@ class EmailIdentityTests(unittest.TestCase):
             def execute(self, sql, params=None):
                 params = list(params or [])
                 normalized = " ".join(sql.split())
-                if "pg_advisory_xact_lock" in normalized:
+                self.rowcount = 0
+                self._one = None
+                self._all = []
+                if normalized.startswith("SELECT to_regclass"):
+                    self._one = {"to_regclass": "memory_emails"}
+                elif "pg_advisory_xact_lock" in normalized:
                     locks.append(params[0])
-                    self._one = None
-                    self._all = []
+                elif normalized.startswith("SELECT superseded_by_category, superseded_by_id FROM memory_emails WHERE id = %s FOR UPDATE"):
+                    row_id = params[0]
+                    match = next((r for r in rows if r["id"] == row_id), None)
+                    if match is not None:
+                        self._one = {
+                            "superseded_by_category": match.get("superseded_by_category"),
+                            "superseded_by_id": match.get("superseded_by_id"),
+                        }
+                        self.rowcount = 1
+                elif normalized.startswith("SELECT id FROM memory_emails WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s"):
+                    account, msg_key = params
+                    matches = [
+                        r for r in rows
+                        if r.get("account") == account and api._mail_message_key(r.get("message_id")) == msg_key
+                    ]
+                    matches.sort(key=lambda r: r["id"], reverse=True)
+                    self._one = {"id": matches[0]["id"]} if matches else None
                 elif normalized.startswith("SELECT id FROM memory_emails WHERE account = %s AND folder = %s AND uid = %s"):
                     account, folder, uid = params[:3]
                     if "NULLIF(uidvalidity, '') IS NULL" in normalized:
@@ -246,7 +267,54 @@ class EmailIdentityTests(unittest.TestCase):
                         raise AssertionError(f"Unexpected uidvalidity filter: {normalized}")
                     matches.sort(key=lambda r: r["id"], reverse=True)
                     self._one = {"id": matches[0]["id"]} if matches else None
-                    self._all = []
+                elif normalized.startswith("SELECT t.account, t.message_id, t.folder, t.uid, t.uidvalidity FROM memory_emails t"):
+                    memory_id, account = params
+                    match = next(
+                        (
+                            r for r in rows
+                            if r["id"] == memory_id
+                            and r.get("account") == account
+                            and (r.get("lifecycle_status") is None or r.get("lifecycle_status") == "active")
+                        ),
+                        None,
+                    )
+                    self._one = dict(match) if match else None
+                elif normalized.startswith("SELECT t.id FROM memory_emails t WHERE t.account = %s AND t.id <> %s"):
+                    account, memory_id, msg_key, folder, uid, uidvalidity = params
+                    self._all = [
+                        {"id": r["id"]}
+                        for r in rows
+                        if r.get("account") == account
+                        and r["id"] != memory_id
+                        and (r.get("lifecycle_status") is None or r.get("lifecycle_status") == "active")
+                        and (
+                            api._mail_message_key(r.get("message_id")) == msg_key
+                            or (r.get("folder") == folder and r.get("uid") == uid and r.get("uidvalidity") == uidvalidity)
+                        )
+                    ]
+                elif normalized.startswith("UPDATE memory_emails SET "):
+                    set_part = normalized.split(" SET ", 1)[1].split(" WHERE ", 1)[0]
+                    cols = [clause.split(" = ")[0].strip() for clause in set_part.split(",")]
+                    row_id = params[-1]
+                    for r in rows:
+                        if r["id"] == row_id:
+                            for col, val in zip(cols, params[:-1]):
+                                r[col] = val
+                            self.rowcount = 1
+                            break
+                elif normalized.startswith("DELETE FROM memory_emails WHERE account = %s AND folder = %s AND uid = %s AND uidvalidity = %s"):
+                    account, folder, uid, uidvalidity = params
+                    deleted = [
+                        r for r in rows
+                        if r.get("account") == account
+                        and r.get("folder") == folder
+                        and r.get("uid") == uid
+                        and r.get("uidvalidity") == uidvalidity
+                    ]
+                    for r in deleted:
+                        rows.remove(r)
+                    self._all = [{"id": r["id"]} for r in deleted]
+                    self.rowcount = len(deleted)
                 elif normalized.startswith("INSERT INTO memory_emails"):
                     cols = [c.strip() for c in normalized.split("(", 1)[1].split(")", 1)[0].split(",")]
                     row = dict(zip(cols, params))
@@ -254,7 +322,7 @@ class EmailIdentityTests(unittest.TestCase):
                     next_id[0] += 1
                     rows.append(row)
                     self._one = {"id": row["id"]}
-                    self._all = []
+                    self.rowcount = 1
                 else:
                     raise AssertionError(f"Unexpected SQL: {normalized}")
 
@@ -378,6 +446,274 @@ class EmailIdentityTests(unittest.TestCase):
         self.assertNotIn("uid =", query)
         self.assertEqual(values, ["mine", "same subject", "sender@example.test"])
         self.assertEqual(result["deleted_ids"], [7])
+
+    def test_update_email_normalizes_message_id_and_uidvalidity_and_preserves_non_email(self):
+        email_cols = {"account", "folder", "uid", "uidvalidity", "message_id", "lifecycle_status"}
+        conn, rows, _ = self._make_in_memory_db([
+            {
+                "id": 1,
+                "account": "mine",
+                "folder": "INBOX",
+                "uid": "5",
+                "uidvalidity": "10",
+                "message_id": "old@example.com",
+                "lifecycle_status": "active",
+            }
+        ])
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "_ensure_table"), \
+             patch.object(api, "existing_columns", return_value=email_cols), \
+             patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+            res = api.update(
+                api.MemoryUpdate(
+                    id="1",
+                    category="emails",
+                    metadata={
+                        "uidvalidity": " 11 ",
+                        "message_id": "  <Abc@Example.com>  ",
+                    },
+                ),
+                token="test",
+            )
+            self.assertEqual(res, {"success": True, "embedding_queued": False})
+            self.assertEqual(rows[0]["uidvalidity"], "11")
+            self.assertEqual(rows[0]["message_id"], "Abc@Example.com")
+
+            for blank_validity in ("", "   ", "\x00", " \x00 \t "):
+                api.update(
+                    api.MemoryUpdate(
+                        id="1",
+                        category="emails",
+                        metadata={"uidvalidity": blank_validity},
+                    ),
+                    token="test",
+                )
+                self.assertIsNone(rows[0]["uidvalidity"])
+
+        # Non-email category keeps raw values via normalize_metadata_value.
+        cursor = MagicMock()
+        cursor.fetchone.return_value = {"to_regclass": "memory_agent"}
+        cursor.rowcount = 1
+        agent_conn = MagicMock()
+        agent_conn.cursor.return_value.__enter__.return_value = cursor
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "_ensure_table"), \
+             patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = agent_conn
+            api.update(
+                api.MemoryUpdate(
+                    id="1",
+                    category="agent",
+                    metadata={
+                        "uidvalidity": " 11 ",
+                        "message_id": "  <Keep@Raw.com>  ",
+                    },
+                ),
+                token="test",
+            )
+        update_sql, update_vals = cursor.execute.call_args.args
+        set_part = update_sql.split(" SET ", 1)[1].split(" WHERE ", 1)[0]
+        set_cols = [clause.split(" = ")[0].strip() for clause in set_part.split(",")]
+        updated = dict(zip(set_cols, update_vals[:-1]))
+        self.assertEqual(updated["uidvalidity"], " 11 ")
+        self.assertEqual(updated["message_id"], "  <Keep@Raw.com>  ")
+
+    def test_update_email_normalized_uidvalidity_supports_remember_relocate_and_delete(self):
+        email_cols = {"account", "folder", "uid", "uidvalidity", "message_id", "lifecycle_status"}
+        conn, rows, _ = self._make_in_memory_db([
+            {
+                "id": 1,
+                "account": "mine",
+                "folder": "INBOX",
+                "uid": "5",
+                "uidvalidity": "9",
+                "message_id": "initial@example.com",
+                "lifecycle_status": "active",
+            }
+        ])
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "_ensure_table"), \
+             patch.object(api, "existing_columns", return_value=email_cols), \
+             patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+
+            api.update(
+                api.MemoryUpdate(
+                    id="1",
+                    category="emails",
+                    metadata={
+                        "uidvalidity": " 11 ",
+                        "message_id": "  <Abc@Example.com>  ",
+                    },
+                ),
+                token="test",
+            )
+            self.assertEqual(rows[0]["uidvalidity"], "11")
+            self.assertEqual(rows[0]["message_id"], "Abc@Example.com")
+
+            # Follow-up /remember without message_id deduplicates via exact uidvalidity match.
+            dedup = api.remember(
+                api.MemoryCreate(
+                    content="duplicate mail",
+                    category="emails",
+                    metadata=dict(account="mine", folder="INBOX", uid="5", uidvalidity="11"),
+                )
+            )
+            self.assertTrue(dedup["memory"]["deduplicated"])
+            self.assertEqual(dedup["memory"]["id"], 1)
+            self.assertEqual(len(rows), 1)
+
+            # Follow-up /mail/relocate succeeds (no HTTP 409) when checking previous.uidvalidity.
+            relocated = api.mail_relocate(
+                api.MailRelocateRequest(
+                    account="mine",
+                    memory_id="1",
+                    message_id="Abc@Example.com",
+                    folder="Archive",
+                    uid=25,
+                    uidvalidity="12",
+                    previous={
+                        "message_id": "Abc@Example.com",
+                        "folder": "INBOX",
+                        "uid": 5,
+                        "uidvalidity": "11",
+                    },
+                ),
+                token="test",
+            )
+            self.assertEqual(relocated, {"status": "relocated", "memory_id": "1"})
+            self.assertEqual((rows[0]["folder"], rows[0]["uid"], rows[0]["uidvalidity"]), ("Archive", "25", "12"))
+
+            # Follow-up /delete-email matches by exact uidvalidity.
+            deleted = api.delete_email(
+                api.EmailDelete(account="mine", folder="Archive", uid="25", uidvalidity="12")
+            )
+            self.assertEqual(deleted["deleted_ids"], [1])
+            self.assertEqual(rows, [])
+
+    def test_update_email_blank_uidvalidity_deduplicates_on_remember(self):
+        email_cols = {"account", "folder", "uid", "uidvalidity", "message_id", "lifecycle_status"}
+        conn, rows, _ = self._make_in_memory_db([
+            {
+                "id": 1,
+                "account": "mine",
+                "folder": "INBOX",
+                "uid": "7",
+                "uidvalidity": "11",
+                "lifecycle_status": "active",
+            }
+        ])
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "_ensure_table"), \
+             patch.object(api, "existing_columns", return_value=email_cols), \
+             patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+
+            api.update(
+                api.MemoryUpdate(
+                    id="1",
+                    category="emails",
+                    metadata={"uidvalidity": "   "},
+                ),
+                token="test",
+            )
+            self.assertIsNone(rows[0]["uidvalidity"])
+
+            dedup = api.remember(
+                api.MemoryCreate(
+                    content="epoch-less replay",
+                    category="emails",
+                    metadata=dict(account="mine", folder="INBOX", uid="7", uidvalidity="   "),
+                )
+            )
+            self.assertTrue(dedup["memory"]["deduplicated"])
+            self.assertEqual(dedup["memory"]["id"], 1)
+            self.assertEqual(len(rows), 1)
+
+    def test_supersede_email_normalized_uidvalidity_supports_remember_relocate_and_delete(self):
+        email_cols = {"account", "folder", "uid", "uidvalidity", "message_id", "lifecycle_status"}
+        conn, rows, _ = self._make_in_memory_db([
+            {
+                "id": 1,
+                "account": "mine",
+                "folder": "INBOX",
+                "uid": "21",
+                "uidvalidity": "10",
+                "message_id": "Old@Example.com",
+                "lifecycle_status": "active",
+            }
+        ])
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "_ensure_table"), \
+             patch.object(api, "existing_columns", return_value=email_cols), \
+             patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+
+            superseded = api.supersede(
+                api.MemorySupersede(
+                    previous_category="emails",
+                    previous_id="1",
+                    content="replacement email body",
+                    category="emails",
+                    metadata={
+                        "account": "mine",
+                        "folder": "INBOX",
+                        "uid": "22",
+                        "uidvalidity": " 11 ",
+                        "message_id": "  <New@Example.com>  ",
+                        "lifecycle_status": "active",
+                    },
+                    previous_metadata={
+                        "lifecycle_status": "archived",
+                        "uidvalidity": "   ",
+                        "message_id": "  <Old@Example.com>  ",
+                    },
+                ),
+                token="test",
+            )
+            new_id = superseded["memory"]["id"]
+            self.assertIsNone(rows[0]["uidvalidity"])
+            self.assertEqual(rows[0]["message_id"], "Old@Example.com")
+            self.assertEqual(rows[1]["uidvalidity"], "11")
+            self.assertEqual(rows[1]["message_id"], "New@Example.com")
+
+            # Follow-up /remember deduplicates on the replacement row's normalized uidvalidity.
+            dedup = api.remember(
+                api.MemoryCreate(
+                    content="duplicate replacement",
+                    category="emails",
+                    metadata=dict(account="mine", folder="INBOX", uid="22", uidvalidity="11"),
+                )
+            )
+            self.assertTrue(dedup["memory"]["deduplicated"])
+            self.assertEqual(dedup["memory"]["id"], new_id)
+
+            # Follow-up /mail/relocate succeeds against normalized previous.uidvalidity.
+            relocated = api.mail_relocate(
+                api.MailRelocateRequest(
+                    account="mine",
+                    memory_id=str(new_id),
+                    message_id="New@Example.com",
+                    folder="Archive",
+                    uid=33,
+                    uidvalidity="12",
+                    previous={
+                        "message_id": "New@Example.com",
+                        "folder": "INBOX",
+                        "uid": 22,
+                        "uidvalidity": "11",
+                    },
+                ),
+                token="test",
+            )
+            self.assertEqual(relocated, {"status": "relocated", "memory_id": str(new_id)})
+
+            # Follow-up /delete-email deletes the relocated row by exact uidvalidity.
+            deleted = api.delete_email(
+                api.EmailDelete(account="mine", folder="Archive", uid="33", uidvalidity="12")
+            )
+            self.assertEqual(deleted["deleted_ids"], [new_id])
 
 if __name__ == "__main__":
     unittest.main()
