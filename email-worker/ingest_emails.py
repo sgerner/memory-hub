@@ -2713,163 +2713,286 @@ def replay_dead_letters(
         [account_name] if account_name is not None else list(ledger_accounts.keys())
     )
     dirty = False
+    pending_exc = False
 
-    for acct_name in target_accounts:
-        if acct_name not in ledger_accounts:
-            continue
-        account = accounts_by_name.get(acct_name)
-        if account is None:
-            logger.warning("Replay: no configured account %s; skipping dead-letter entries", acct_name)
-            stats["skipped"] += count_dead_letters(ledger, acct_name)
-            continue
+    try:
+        for acct_name in target_accounts:
+            if limit is not None and stats["attempted"] >= limit:
+                break
+            if acct_name not in ledger_accounts:
+                continue
+            account = accounts_by_name.get(acct_name)
+            if account is None:
+                logger.warning("Replay: no configured account %s; skipping dead-letter entries", acct_name)
+                stats["skipped"] += count_dead_letters(ledger, acct_name)
+                continue
 
-        host = account["host"]
-        port = int(account.get("port") or 993)
-        use_ssl = parse_bool(account.get("ssl"), True)
-        user = account["user"]
-        password = account["password"]
+            host = account["host"]
+            port = int(account.get("port") or 993)
+            use_ssl = parse_bool(account.get("ssl"), True)
+            user = account["user"]
+            password = account["password"]
 
-        with open_imap_client(host, port, ssl=use_ssl, timeout=IMAP_TIMEOUT_SECONDS) as client:
-            client.login(user, password)
-            account_bucket = ledger_accounts.get(acct_name, {})
-            target_folders = (
-                [folder_name] if folder_name is not None else list(account_bucket.keys())
-            )
-            transient_abort = False
+            try:
+                client_cm = open_imap_client(host, port, ssl=use_ssl, timeout=IMAP_TIMEOUT_SECONDS)
+            except Exception as error:
+                logger.warning(
+                    "Replay: could not connect account %s (%s)",
+                    acct_name,
+                    type(error).__name__,
+                )
+                stats["transient_failures"] += 1
+                continue
 
-            for current_folder in target_folders:
-                if transient_abort:
-                    break
-                if current_folder not in account_bucket:
-                    continue
-                if limit is not None and stats["attempted"] >= limit:
-                    break
-
-                selected = client.select_folder(current_folder, readonly=True)
-                live_uidvalidity = sanitize_str(
-                    selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")
-                ).strip()
-                if not live_uidvalidity:
-                    logger.warning("Replay: missing UIDVALIDITY for %s/%s; skipping folder", acct_name, current_folder)
-                    continue
-
-                pruned = prune_dead_letters_for_uidvalidity(ledger, acct_name, current_folder, live_uidvalidity)
-                if pruned > 0:
-                    dirty = True
-                    stats["pruned"] += pruned
-
-                folder_bucket = ledger.get("accounts", {}).get(acct_name, {}).get(current_folder)
-                if not isinstance(folder_bucket, dict):
+            with client_cm as client:
+                try:
+                    client.login(user, password)
+                except Exception as error:
+                    logger.warning(
+                        "Replay: could not login account %s (%s)",
+                        acct_name,
+                        type(error).__name__,
+                    )
+                    stats["transient_failures"] += 1
                     continue
 
-                matching_epochs = [
-                    stored_validity
-                    for stored_validity in list(folder_bucket.keys())
-                    if _same_uidvalidity(stored_validity, live_uidvalidity)
-                ]
-                for stored_validity in matching_epochs:
+                account_bucket = ledger_accounts.get(acct_name, {})
+                target_folders = (
+                    [folder_name] if folder_name is not None else list(account_bucket.keys())
+                )
+                transient_abort = False
+
+                for current_folder in target_folders:
                     if transient_abort:
                         break
-                    epoch_bucket = folder_bucket.get(stored_validity)
-                    if not isinstance(epoch_bucket, dict):
+                    if current_folder not in account_bucket:
                         continue
-                    uid_keys = sorted(
-                        epoch_bucket.keys(),
-                        key=lambda val: int(val) if str(val).isdigit() else 0,
-                    )
-                    for uid_key in uid_keys:
-                        if limit is not None and stats["attempted"] >= limit:
+                    if limit is not None and stats["attempted"] >= limit:
+                        break
+
+                    try:
+                        selected = client.select_folder(current_folder, readonly=True)
+                    except Exception as error:
+                        logger.warning(
+                            "Replay: could not select folder %s/%s (%s)",
+                            acct_name,
+                            current_folder,
+                            type(error).__name__,
+                        )
+                        stats["transient_failures"] += 1
+                        continue
+
+                    live_uidvalidity = sanitize_str(
+                        selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")
+                    ).strip()
+                    if not live_uidvalidity:
+                        logger.warning("Replay: missing UIDVALIDITY for %s/%s; skipping folder", acct_name, current_folder)
+                        continue
+
+                    pruned = prune_dead_letters_for_uidvalidity(ledger, acct_name, current_folder, live_uidvalidity)
+                    if pruned > 0:
+                        dirty = True
+                        stats["pruned"] += pruned
+
+                    folder_bucket = ledger.get("accounts", {}).get(acct_name, {}).get(current_folder)
+                    if not isinstance(folder_bucket, dict):
+                        continue
+
+                    matching_epochs = [
+                        stored_validity
+                        for stored_validity in list(folder_bucket.keys())
+                        if _same_uidvalidity(stored_validity, live_uidvalidity)
+                    ]
+                    folder_abort = False
+                    for stored_validity in matching_epochs:
+                        if transient_abort or folder_abort:
                             break
-                        entry = epoch_bucket.get(uid_key)
-                        if not isinstance(entry, dict):
-                            continue
-                        try:
-                            uid = int(entry.get("uid", uid_key))
-                        except (TypeError, ValueError):
-                            stats["skipped"] += 1
+                        epoch_bucket = folder_bucket.get(stored_validity)
+                        if not isinstance(epoch_bucket, dict):
                             continue
 
-                        stats["attempted"] += 1
-                        operation = entry.get("operation") or "ingest"
+                        def _entry_sort_key(val):
+                            candidate = epoch_bucket.get(val)
+                            if not isinstance(candidate, dict):
+                                return ("", "", int(val) if str(val).isdigit() else 0)
+                            try:
+                                candidate_uid = int(candidate.get("uid", val))
+                            except (TypeError, ValueError):
+                                candidate_uid = int(val) if str(val).isdigit() else 0
+                            return (
+                                str(candidate.get("last_replayed_at") or ""),
+                                str(candidate.get("recorded_at") or ""),
+                                candidate_uid,
+                            )
 
-                        if operation == "delete":
-                            header_map = fetch_message_headers(client, [uid])
-                            selected_after = client.select_folder(current_folder, readonly=True)
-                            after_uidvalidity = sanitize_str(
-                                selected_after.get(b"UIDVALIDITY") or selected_after.get("UIDVALIDITY")
-                            ).strip()
-                            if not _same_uidvalidity(after_uidvalidity, live_uidvalidity):
-                                pruned_now = prune_dead_letters_for_uidvalidity(
-                                    ledger, acct_name, current_folder, after_uidvalidity
-                                )
-                                if pruned_now > 0:
-                                    dirty = True
-                                    stats["pruned"] += pruned_now
+                        uid_keys = sorted(epoch_bucket.keys(), key=_entry_sort_key)
+                        for uid_key in uid_keys:
+                            if limit is not None and stats["attempted"] >= limit:
                                 break
-                            summary = header_map.get(uid) or {}
-                            result = _normalize_push_result(delete_from_memory({
-                                "account_name": acct_name,
-                                "uid": uid,
-                                "uidvalidity": live_uidvalidity,
-                                "subject": summary.get("subject", entry.get("subject", "")),
-                                "from": summary.get("from", ""),
-                                "to": summary.get("to", ""),
-                                "date": summary.get("date", ""),
-                                "folder": current_folder,
-                                "message_id": summary.get("message_id", entry.get("message_id", "")),
-                                "reason": "quarantine folder",
-                            }))
-                        else:
-                            fetched = fetch_message_bodies(client, [uid])
-                            selected_after = client.select_folder(current_folder, readonly=True)
-                            after_uidvalidity = sanitize_str(
-                                selected_after.get(b"UIDVALIDITY") or selected_after.get("UIDVALIDITY")
-                            ).strip()
-                            if not _same_uidvalidity(after_uidvalidity, live_uidvalidity):
-                                pruned_now = prune_dead_letters_for_uidvalidity(
-                                    ledger, acct_name, current_folder, after_uidvalidity
-                                )
-                                if pruned_now > 0:
-                                    dirty = True
-                                    stats["pruned"] += pruned_now
-                                break
-                            msg_data = fetched.get(uid) if isinstance(fetched, dict) else None
-                            if msg_data is None:
-                                logger.warning(
-                                    "Replay: UID %s not found in %s/%s; skipping",
-                                    uid,
-                                    acct_name,
-                                    current_folder,
-                                )
+                            entry = epoch_bucket.get(uid_key)
+                            if not isinstance(entry, dict):
+                                continue
+                            try:
+                                uid = int(entry.get("uid", uid_key))
+                            except (TypeError, ValueError):
+                                entry["last_replayed_at"] = utc_now()
+                                dirty = True
                                 stats["skipped"] += 1
                                 continue
-                            parsed_email = _parse_rfc822_email(msg_data, attachment_text_limit)
-                            result = _normalize_push_result(push_to_memory({
-                                "account_name": acct_name,
-                                "uid": uid,
-                                "uidvalidity": live_uidvalidity,
-                                "folder": current_folder,
-                                "content_limit": content_limit,
-                                **parsed_email,
-                            }))
 
-                        if result.status == PUSH_OK:
-                            if remove_dead_letter(ledger, acct_name, current_folder, stored_validity, uid):
+                            stats["attempted"] += 1
+                            operation = entry.get("operation") or "ingest"
+
+                            if operation == "delete":
+                                try:
+                                    header_map = fetch_message_headers(client, [uid])
+                                    selected_after = client.select_folder(current_folder, readonly=True)
+                                except Exception as error:
+                                    logger.warning(
+                                        "Replay: IMAP fetch failed for %s/%s UID %s (%s)",
+                                        acct_name,
+                                        current_folder,
+                                        uid,
+                                        type(error).__name__,
+                                    )
+                                    entry["last_replayed_at"] = utc_now()
+                                    dirty = True
+                                    stats["transient_failures"] += 1
+                                    folder_abort = True
+                                    break
+                                after_uidvalidity = sanitize_str(
+                                    selected_after.get(b"UIDVALIDITY") or selected_after.get("UIDVALIDITY")
+                                ).strip()
+                                if not _same_uidvalidity(after_uidvalidity, live_uidvalidity):
+                                    pruned_now = prune_dead_letters_for_uidvalidity(
+                                        ledger, acct_name, current_folder, after_uidvalidity
+                                    )
+                                    if pruned_now > 0:
+                                        dirty = True
+                                        stats["pruned"] += pruned_now
+                                    folder_abort = True
+                                    break
+                                summary = header_map.get(uid) or {}
+                                result = _normalize_push_result(delete_from_memory({
+                                    "account_name": acct_name,
+                                    "uid": uid,
+                                    "uidvalidity": live_uidvalidity,
+                                    "subject": summary.get("subject", entry.get("subject", "")),
+                                    "from": summary.get("from", ""),
+                                    "to": summary.get("to", ""),
+                                    "date": summary.get("date", ""),
+                                    "folder": current_folder,
+                                    "message_id": summary.get("message_id", entry.get("message_id", "")),
+                                    "reason": "quarantine folder",
+                                }))
+                            else:
+                                try:
+                                    fetched = fetch_message_bodies(client, [uid])
+                                    selected_after = client.select_folder(current_folder, readonly=True)
+                                except Exception as error:
+                                    logger.warning(
+                                        "Replay: IMAP fetch failed for %s/%s UID %s (%s)",
+                                        acct_name,
+                                        current_folder,
+                                        uid,
+                                        type(error).__name__,
+                                    )
+                                    entry["last_replayed_at"] = utc_now()
+                                    dirty = True
+                                    stats["transient_failures"] += 1
+                                    folder_abort = True
+                                    break
+                                after_uidvalidity = sanitize_str(
+                                    selected_after.get(b"UIDVALIDITY") or selected_after.get("UIDVALIDITY")
+                                ).strip()
+                                if not _same_uidvalidity(after_uidvalidity, live_uidvalidity):
+                                    pruned_now = prune_dead_letters_for_uidvalidity(
+                                        ledger, acct_name, current_folder, after_uidvalidity
+                                    )
+                                    if pruned_now > 0:
+                                        dirty = True
+                                        stats["pruned"] += pruned_now
+                                    folder_abort = True
+                                    break
+                                msg_data = fetched.get(uid) if isinstance(fetched, dict) else None
+                                if msg_data is None:
+                                    logger.warning(
+                                        "Replay: UID %s not found in %s/%s under UIDVALIDITY %s; pruning expunged entry",
+                                        uid,
+                                        acct_name,
+                                        current_folder,
+                                        live_uidvalidity,
+                                    )
+                                    if remove_dead_letter(ledger, acct_name, current_folder, stored_validity, uid):
+                                        dirty = True
+                                        stats["pruned"] += 1
+                                    continue
+                                try:
+                                    parsed_email = _parse_rfc822_email(msg_data, attachment_text_limit)
+                                except Exception as error:
+                                    logger.warning(
+                                        "Replay: failed to parse email UID %s in %s/%s (%s)",
+                                        uid,
+                                        acct_name,
+                                        current_folder,
+                                        type(error).__name__,
+                                    )
+                                    now = utc_now()
+                                    entry["error"] = sanitize_str(f"Parse error ({type(error).__name__}): {error}")
+                                    entry["recorded_at"] = now
+                                    entry["last_replayed_at"] = now
+                                    dirty = True
+                                    stats["permanent_failures"] += 1
+                                    continue
+                                result = _normalize_push_result(push_to_memory({
+                                    "account_name": acct_name,
+                                    "uid": uid,
+                                    "uidvalidity": live_uidvalidity,
+                                    "folder": current_folder,
+                                    "content_limit": content_limit,
+                                    **parsed_email,
+                                }))
+
+                            if result.status == PUSH_OK:
+                                if remove_dead_letter(ledger, acct_name, current_folder, stored_validity, uid):
+                                    dirty = True
+                                    stats["removed"] += 1
+                                stats["replayed"] += 1
+                            elif result.status == PERMANENT_FAILURE:
+                                now = utc_now()
+                                entry["error"] = sanitize_str(result.error)
+                                entry["recorded_at"] = now
+                                entry["last_replayed_at"] = now
                                 dirty = True
-                                stats["removed"] += 1
-                            stats["replayed"] += 1
-                        elif result.status == PERMANENT_FAILURE:
-                            entry["error"] = sanitize_str(result.error)
-                            entry["recorded_at"] = utc_now()
-                            dirty = True
-                            stats["permanent_failures"] += 1
-                        else:
-                            stats["transient_failures"] += 1
-                            transient_abort = True
-                            break
+                                stats["permanent_failures"] += 1
+                            else:
+                                entry["last_replayed_at"] = utc_now()
+                                dirty = True
+                                stats["transient_failures"] += 1
+                                transient_abort = True
+                                break
 
-    if dirty:
-        save_dead_letters(ledger, dead_letter_path)
+            if dirty:
+                save_dead_letters(ledger, dead_letter_path)
+                dirty = False
+    except BaseException:
+        pending_exc = True
+        raise
+    finally:
+        if dirty:
+            if pending_exc:
+                try:
+                    save_dead_letters(ledger, dead_letter_path)
+                    dirty = False
+                except Exception as flush_error:
+                    logger.error(
+                        "Replay: failed to flush dead-letter ledger after error (%s)",
+                        type(flush_error).__name__,
+                    )
+            else:
+                save_dead_letters(ledger, dead_letter_path)
+                dirty = False
+
     stats["remaining"] = count_dead_letters(ledger, account_name)
     return stats
 
