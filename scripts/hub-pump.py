@@ -123,36 +123,48 @@ def reconcile_triggers():
     for cat in missing:
         if cat not in CATEGORIES:
             continue
-        active = (
-            "WHERE lifecycle_status IS NULL OR lifecycle_status='active'"
-            if "t.lifecycle_status" in columns(cat)
-            else ""
-        )
-        sql(
-            f"""BEGIN;
-            SET LOCAL lock_timeout = '2s';
-            DO $$
-            DECLARE
-                tbl text := 'memory_{cat}';
-                tbl_oid regclass := to_regclass('memory_{cat}');
-            BEGIN
-                IF tbl_oid IS NOT NULL AND NOT EXISTS (
-                    SELECT 1 FROM pg_trigger
-                    WHERE tgrelid = tbl_oid
-                      AND tgname = 'hub_change_event'
-                      AND NOT tgisinternal
-                ) THEN
-                    EXECUTE format(
-                        'CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE OR UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION %I.hub_notify(%L)',
-                        tbl, current_schema(), '{cat}'
-                    );
-                END IF;
-            END $$;
-            INSERT INTO hub_pending(category,source_id,historical)
-            SELECT '{cat}',id,true FROM memory_{cat} {active}
-            ON CONFLICT DO NOTHING;
-            COMMIT;"""
-        )
+        try:
+            active = (
+                "WHERE lifecycle_status IS NULL OR lifecycle_status='active'"
+                if "t.lifecycle_status" in columns(cat)
+                else ""
+            )
+            sql(
+                f"""BEGIN;
+                SET LOCAL lock_timeout = '2s';
+                DO $$
+                DECLARE
+                    tbl text := 'memory_{cat}';
+                    tbl_oid regclass := to_regclass('memory_{cat}');
+                BEGIN
+                    IF tbl_oid IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM pg_trigger
+                        WHERE tgrelid = tbl_oid
+                          AND tgname = 'hub_change_event'
+                          AND NOT tgisinternal
+                    ) THEN
+                        EXECUTE format(
+                            'CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE OR UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION %I.hub_notify(%L)',
+                            tbl, current_schema(), '{cat}'
+                        );
+                    END IF;
+                END $$;
+                INSERT INTO hub_pending(category,source_id,historical)
+                SELECT '{cat}',id,true FROM memory_{cat} {active}
+                ON CONFLICT DO NOTHING;
+                COMMIT;"""
+            )
+        except subprocess.CalledProcessError as exc:
+            raw_stderr = exc.stderr
+            if isinstance(raw_stderr, bytes):
+                raw_stderr = raw_stderr.decode("utf-8", errors="replace")
+            detail = (raw_stderr or "").strip()
+            suffix = f": {detail}" if detail else ""
+            print(
+                f"Warning: failed to reconcile outbox trigger for memory_{cat}{suffix}",
+                file=sys.stderr,
+            )
+            continue
         reconciled.append(cat)
         print(f"Reconciled outbox trigger for memory_{cat}", file=sys.stderr)
     return reconciled
