@@ -325,6 +325,11 @@ def history(home, size):
                 atlas.ingest_batch(home / "state/atlas.sqlite", "operator", items)
             except (ValueError, OverflowError, sqlite3.Error, OSError):
                 # Fall back to per-row delivery with independent backoff.
+                sql(
+                    "UPDATE hub_pending SET historical=false WHERE historical AND revision IN ("
+                    + ",".join(revisions)
+                    + ")"
+                )
                 print("Batch deferred for individual delivery", file=sys.stderr)
                 continue
             sql(

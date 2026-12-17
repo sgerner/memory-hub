@@ -791,6 +791,7 @@ def scan_directory(settings):
         return
 
     current_files = set()
+    protected_files = set()
     updated_count = 0
     failed_files = []
     checkpointer = StateCheckpointer(state, on_flush=_clear_pending_sidecar)
@@ -838,8 +839,16 @@ def scan_directory(settings):
                     file_path = os.path.join(root, filename)
                     try:
                         file_stat = os.lstat(file_path)
-                    except OSError:
-                        logger.warning("Skipping symlinked or out-of-root file %s", file_path)
+                    except FileNotFoundError:
+                        logger.warning("Obsidian note %s vanished during scan", file_path)
+                        continue
+                    except OSError as exc:
+                        logger.warning(
+                            "Error inspecting Obsidian note %s (%s). Protecting tracked note from deletion.",
+                            file_path,
+                            exc,
+                        )
+                        protected_files.add(file_path)
                         continue
                     if not stat.S_ISREG(file_stat.st_mode):
                         logger.warning("Skipping symlinked or out-of-root file %s", file_path)
@@ -933,7 +942,7 @@ def scan_directory(settings):
         for missing_file in missing:
             if _shutdown_requested:
                 break
-            if any(is_path_under_root(missing_file, root) for root in protected_roots):
+            if missing_file in protected_files or any(is_path_under_root(missing_file, root) for root in protected_roots):
                 protected_count += 1
                 continue
             if delete_from_memory(missing_file, state_id(state[missing_file])):

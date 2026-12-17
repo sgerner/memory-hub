@@ -312,6 +312,123 @@ class ReservedMetadataKeyTests(unittest.TestCase):
         self.assertEqual(insert_cols.count("foo"), 1)
         self.assertEqual(insert_vals[insert_cols.index("foo")], "new")
 
+    def test_sanitize_metadata_columns_email_uidvalidity_and_reserved_keys(self):
+        populated = api.sanitize_metadata_columns(
+            {
+                "updated_at": "2026-05-01T12:00:00Z",
+                "created_at": "2026-04-01T00:00:00Z",
+                "UIDVALIDITY": "99",
+                "uidvalidity": " \x0011\t ",
+                "message_id": " <Abc-123@Example.com> ",
+                "Foo": "first",
+                "foo": "second",
+            },
+            category="emails",
+        )
+        self.assertEqual(
+            populated,
+            {
+                "uidvalidity": "11",
+                "message_id": "Abc-123@Example.com",
+                "foo": "second",
+            },
+        )
+
+        for blank_value in ("", "   ", "\x00", " \x00 \t ", None):
+            blank = api.sanitize_metadata_columns(
+                {
+                    "updated_at": "2026-05-01T12:00:00Z",
+                    "uidvalidity": blank_value,
+                    "account": "mine",
+                },
+                category="emails",
+            )
+            self.assertEqual(blank, {"uidvalidity": None, "account": "mine"})
+
+    def test_remember_email_normalizes_populated_and_blank_uidvalidity_with_reserved_keys(self):
+        # Populated uidvalidity with surrounding whitespace/NUL, reserved keys, and colliding keys.
+        state, conn_factory = self._make_db()
+        with (
+            patch.object(api, "get_db_connection", side_effect=conn_factory),
+            patch.object(api, "_ensure_table"),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            res = api.remember(
+                api.MemoryCreate(
+                    content="Populated uidvalidity email",
+                    category="emails",
+                    metadata={
+                        "account": "mine",
+                        "folder": "INBOX",
+                        "uid": "101",
+                        "UIDVALIDITY": "stale",
+                        "uidvalidity": " \x0011 ",
+                        "message_id": " <Msg-101@Example.com> ",
+                        "updated_at": "2026-05-01T12:00:00Z",
+                        "created_at": "2026-04-01T00:00:00Z",
+                        "UPDATED_AT": "2026-05-02T00:00:00Z",
+                        "Tag": "first",
+                        "tag": "second",
+                    },
+                ),
+                token="test",
+            )
+
+        self.assertTrue(res["success"])
+        inserts = [(sql, vals) for sql, vals in state["statements"] if sql.startswith("INSERT INTO ")]
+        self.assertEqual(len(inserts), 1)
+        sql, vals = inserts[0]
+        cols = _extract_insert_columns(sql)
+        self.assertEqual(len(cols), len(set(cols)))
+        self.assertEqual(cols.count("updated_at"), 1)
+        self.assertEqual(cols.count("created_at"), 1)
+        self.assertEqual(cols.count("uidvalidity"), 1)
+        self.assertEqual(vals[cols.index("uidvalidity")], "11")
+        self.assertEqual(vals[cols.index("message_id")], "Msg-101@Example.com")
+        self.assertEqual(vals[cols.index("tag")], "second")
+
+        # Blank/whitespace/NUL uidvalidity normalizes to SQL NULL alongside reserved-key filtering.
+        for blank_value in ("", "   ", " \x00 \t "):
+            blank_state, blank_conn_factory = self._make_db()
+            with (
+                patch.object(api, "get_db_connection", side_effect=blank_conn_factory),
+                patch.object(api, "_ensure_table"),
+                patch.object(api, "invalidate_search_cache"),
+            ):
+                blank_res = api.remember(
+                    api.MemoryCreate(
+                        content="Blank uidvalidity email",
+                        category="emails",
+                        metadata={
+                            "account": "mine",
+                            "folder": "INBOX",
+                            "uid": "102",
+                            "uidvalidity": blank_value,
+                            "updated_at": "2026-05-01T12:00:00Z",
+                            "created_at": "2026-04-01T00:00:00Z",
+                            "Label": "a",
+                            "label": "b",
+                        },
+                    ),
+                    token="test",
+                )
+
+            self.assertTrue(blank_res["success"])
+            blank_inserts = [
+                (stmt_sql, stmt_vals)
+                for stmt_sql, stmt_vals in blank_state["statements"]
+                if stmt_sql.startswith("INSERT INTO ")
+            ]
+            self.assertEqual(len(blank_inserts), 1)
+            b_sql, b_vals = blank_inserts[0]
+            b_cols = _extract_insert_columns(b_sql)
+            self.assertEqual(len(b_cols), len(set(b_cols)))
+            self.assertEqual(b_cols.count("updated_at"), 1)
+            self.assertEqual(b_cols.count("created_at"), 1)
+            self.assertEqual(b_cols.count("uidvalidity"), 1)
+            self.assertIsNone(b_vals[b_cols.index("uidvalidity")])
+            self.assertEqual(b_vals[b_cols.index("label")], "b")
+
 
 if __name__ == "__main__":
     unittest.main()
