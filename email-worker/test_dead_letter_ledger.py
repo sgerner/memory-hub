@@ -1,7 +1,9 @@
 import io
 import json
+import os
 import socket
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -1340,6 +1342,429 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
             persisted = json.loads(dl_path.read_text(encoding="utf-8"))
             uid1_entry = persisted["accounts"]["acct"]["INBOX"]["55"]["1"]
             self.assertEqual(uid1_entry["last_replayed_at"], "2026-01-01T00:02:00+00:00")
+
+    def test_save_dead_letters_uses_unique_temp_file_and_cleans_up_only_own_temp_file_on_error(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            original = {"version": 1, "accounts": {}}
+            worker.save_dead_letters(original, str(dl_path))
+            original_raw = dl_path.read_text(encoding="utf-8")
+
+            sibling_tmp = Path(temp_dir) / ".dead-letter.json.other.tmp"
+            sibling_tmp.write_text("unrelated temp file", encoding="utf-8")
+
+            created_temps = []
+            real_replace = worker.os.replace
+
+            def failing_replace(src, dst):
+                created_temps.append(src)
+                raise OSError("simulated replace failure")
+
+            with patch.object(worker.os, "replace", side_effect=failing_replace):
+                with self.assertRaisesRegex(OSError, "simulated replace failure"):
+                    worker.save_dead_letters(
+                        {"version": 1, "accounts": {"acct": {}}},
+                        str(dl_path),
+                    )
+
+            self.assertEqual(len(created_temps), 1)
+            self.assertNotEqual(created_temps[0], f"{dl_path}.tmp")
+            self.assertFalse(os.path.exists(created_temps[0]))
+            self.assertTrue(sibling_tmp.exists())
+            self.assertEqual(sibling_tmp.read_text(encoding="utf-8"), "unrelated temp file")
+            self.assertEqual(dl_path.read_text(encoding="utf-8"), original_raw)
+
+            # Verify two consecutive saves create distinct temp filenames.
+            seen_temps = []
+
+            def recording_replace(src, dst):
+                seen_temps.append(src)
+                return real_replace(src, dst)
+
+            with patch.object(worker.os, "replace", side_effect=recording_replace):
+                worker.save_dead_letters(original, str(dl_path))
+                worker.save_dead_letters(original, str(dl_path))
+
+            self.assertEqual(len(seen_temps), 2)
+            self.assertNotEqual(seen_temps[0], seen_temps[1])
+
+    def test_concurrent_save_and_load_dead_letters_stress_no_errors(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            worker.save_dead_letters({"version": 1, "accounts": {}}, str(dl_path))
+
+            num_writers = 8
+            writes_per_thread = 40
+            num_readers = 4
+            reads_per_thread = 60
+            start_barrier = threading.Barrier(num_writers + num_readers)
+            errors = []
+            errors_lock = threading.Lock()
+
+            def writer_worker(worker_id):
+                try:
+                    start_barrier.wait(timeout=10)
+                    for i in range(writes_per_thread):
+                        ledger = {"version": 1, "accounts": {}}
+                        worker.record_dead_letter(
+                            ledger,
+                            account_name="acct",
+                            folder_name="INBOX",
+                            uidvalidity="55",
+                            uid=worker_id * 1000 + i,
+                            operation="ingest",
+                            error=f"HTTP 422: worker {worker_id} iter {i}",
+                        )
+                        worker.save_dead_letters(ledger, str(dl_path))
+                except BaseException as exc:
+                    with errors_lock:
+                        errors.append(exc)
+
+            def reader_worker():
+                try:
+                    start_barrier.wait(timeout=10)
+                    for _ in range(reads_per_thread):
+                        loaded = worker.load_dead_letters(str(dl_path))
+                        self.assertEqual(loaded.get("version"), 1)
+                except BaseException as exc:
+                    with errors_lock:
+                        errors.append(exc)
+
+            threads = [
+                threading.Thread(target=writer_worker, args=(wid,))
+                for wid in range(num_writers)
+            ] + [
+                threading.Thread(target=reader_worker)
+                for _ in range(num_readers)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+                self.assertFalse(t.is_alive(), "stress test thread timed out")
+
+            self.assertEqual(errors, [])
+            final_ledger = worker.load_dead_letters(str(dl_path))
+            self.assertEqual(final_ledger["version"], 1)
+            leftover_tmps = [p.name for p in Path(temp_dir).glob("*.tmp")]
+            self.assertEqual(leftover_tmps, [])
+
+    def test_concurrent_process_account_records_uid201_while_replay_removes_uid100(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            accounts_path = Path(temp_dir) / "accounts.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            accounts_path.write_text(json.dumps([
+                {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+            ]))
+            state_path.write_text(json.dumps({
+                "acct": {"INBOX": {"uid": 200, "uidvalidity": "55"}},
+            }))
+
+            initial_ledger = {"version": 1, "accounts": {}}
+            worker.record_dead_letter(
+                initial_ledger,
+                account_name="acct",
+                folder_name="INBOX",
+                uidvalidity="55",
+                uid=100,
+                operation="ingest",
+                error="HTTP 422: prior failure",
+            )
+            worker.save_dead_letters(initial_ledger, str(dl_path))
+
+            replay_in_flight = threading.Event()
+            process_finished = threading.Event()
+            replay_result = {}
+            replay_errors = []
+
+            class SynchronizedSession:
+                def post(self, url, json=None, timeout=None, headers=None):
+                    uid = int(json["metadata"]["uid"])
+                    if uid == 100:
+                        replay_in_flight.set()
+                        assert process_finished.wait(timeout=10), "timed out waiting for process_account"
+                        return FakeResponse(200, {"memory": {"id": 100}})
+                    if uid == 201:
+                        return FakeResponse(422, {"detail": "permanent failure on 201"})
+                    return FakeResponse(200, {"memory": {"id": uid}})
+
+            def make_client(_host, **_kwargs):
+                return MultiFolderFakeIMAPClient(
+                    [("INBOX", [b"\\Inbox"])],
+                    {
+                        "INBOX": {
+                            100: make_email_bytes(100, subject="Replayed 100"),
+                            201: make_email_bytes(201, subject="New Poison 201"),
+                        }
+                    },
+                    {"INBOX": 55},
+                )
+
+            def run_replay():
+                try:
+                    replay_result["stats"] = worker.replay_dead_letters(dead_letter_path=str(dl_path))
+                except BaseException as exc:
+                    replay_errors.append(exc)
+
+            statuses = []
+            with patch.object(worker, "ACCOUNTS_PATH", str(accounts_path)), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "IMAPClient", side_effect=make_client), \
+                 patch.object(worker, "session", SynchronizedSession()), \
+                 patch.object(worker, "save_status", side_effect=statuses.append):
+                replay_thread = threading.Thread(target=run_replay)
+                replay_thread.start()
+                self.assertTrue(replay_in_flight.wait(timeout=10))
+
+                ok = worker.process_account(
+                    {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+                )
+                process_finished.set()
+                replay_thread.join(timeout=10)
+
+            self.assertTrue(ok)
+            self.assertEqual(replay_errors, [])
+            self.assertFalse(replay_thread.is_alive())
+
+            persisted = json.loads(dl_path.read_text(encoding="utf-8"))
+            epoch = persisted["accounts"]["acct"]["INBOX"]["55"]
+            self.assertNotIn("100", epoch)
+            self.assertIn("201", epoch)
+
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_state["acct"]["INBOX"], {"uid": 201, "uidvalidity": "55"})
+
+            self.assertEqual(replay_result["stats"]["replayed"], 1)
+            self.assertEqual(replay_result["stats"]["removed"], 1)
+            self.assertEqual(replay_result["stats"]["remaining"], 1)
+
+    def test_concurrent_replay_removes_uid100_before_process_account_records_uid201(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            accounts_path = Path(temp_dir) / "accounts.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            accounts_path.write_text(json.dumps([
+                {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+            ]))
+            state_path.write_text(json.dumps({
+                "acct": {"INBOX": {"uid": 200, "uidvalidity": "55"}},
+            }))
+
+            initial_ledger = {"version": 1, "accounts": {}}
+            worker.record_dead_letter(
+                initial_ledger,
+                account_name="acct",
+                folder_name="INBOX",
+                uidvalidity="55",
+                uid=100,
+                operation="ingest",
+                error="HTTP 422: prior failure",
+            )
+            worker.save_dead_letters(initial_ledger, str(dl_path))
+
+            process_in_flight = threading.Event()
+            replay_finished = threading.Event()
+            process_result = {}
+            process_errors = []
+            statuses = []
+
+            class SynchronizedSession:
+                def post(self, url, json=None, timeout=None, headers=None):
+                    uid = int(json["metadata"]["uid"])
+                    if uid == 201:
+                        process_in_flight.set()
+                        assert replay_finished.wait(timeout=10), "timed out waiting for replay_dead_letters"
+                        return FakeResponse(422, {"detail": "permanent failure on 201"})
+                    if uid == 100:
+                        return FakeResponse(200, {"memory": {"id": 100}})
+                    return FakeResponse(200, {"memory": {"id": uid}})
+
+            def make_client(_host, **_kwargs):
+                return MultiFolderFakeIMAPClient(
+                    [("INBOX", [b"\\Inbox"])],
+                    {
+                        "INBOX": {
+                            100: make_email_bytes(100, subject="Replayed 100"),
+                            201: make_email_bytes(201, subject="New Poison 201"),
+                        }
+                    },
+                    {"INBOX": 55},
+                )
+
+            def run_process():
+                try:
+                    process_result["ok"] = worker.process_account(
+                        {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                        {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+                    )
+                except BaseException as exc:
+                    process_errors.append(exc)
+
+            with patch.object(worker, "ACCOUNTS_PATH", str(accounts_path)), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "IMAPClient", side_effect=make_client), \
+                 patch.object(worker, "session", SynchronizedSession()), \
+                 patch.object(worker, "save_status", side_effect=statuses.append):
+                process_thread = threading.Thread(target=run_process)
+                process_thread.start()
+                self.assertTrue(process_in_flight.wait(timeout=10))
+
+                replay_stats = worker.replay_dead_letters(dead_letter_path=str(dl_path))
+                replay_finished.set()
+                process_thread.join(timeout=10)
+
+            self.assertEqual(process_errors, [])
+            self.assertFalse(process_thread.is_alive())
+            self.assertTrue(process_result.get("ok"))
+            self.assertEqual(replay_stats["removed"], 1)
+            self.assertEqual(replay_stats["remaining"], 0)
+
+            persisted = json.loads(dl_path.read_text(encoding="utf-8"))
+            epoch = persisted["accounts"]["acct"]["INBOX"]["55"]
+            self.assertNotIn("100", epoch)
+            self.assertIn("201", epoch)
+
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_state["acct"]["INBOX"], {"uid": 201, "uidvalidity": "55"})
+            self.assertEqual(statuses[-1]["details"]["dead_letter_count"], 1)
+
+    def test_concurrent_uidvalidity_prune_preserves_concurrent_additions_in_other_folder(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            statuses = []
+
+            ledger = {"version": 1, "accounts": {}}
+            worker.record_dead_letter(
+                ledger,
+                account_name="acct",
+                folder_name="INBOX",
+                uidvalidity="10",
+                uid=2,
+                operation="ingest",
+                error="HTTP 422: old epoch",
+            )
+            worker.record_dead_letter(
+                ledger,
+                account_name="acct",
+                folder_name="Archive",
+                uidvalidity="20",
+                uid=5,
+                operation="ingest",
+                error="HTTP 422: existing archive failure",
+            )
+            worker.save_dead_letters(ledger, str(dl_path))
+
+            concurrent_added = False
+
+            class ConcurrentInjectingIMAPClient(MultiFolderFakeIMAPClient):
+                def select_folder(self, name, readonly=True):
+                    nonlocal concurrent_added
+                    if name == "INBOX" and not concurrent_added:
+                        concurrent_added = True
+                        worker.mutate_dead_letters(
+                            lambda current: worker.record_dead_letter(
+                                current,
+                                account_name="acct",
+                                folder_name="Archive",
+                                uidvalidity="20",
+                                uid=99,
+                                operation="ingest",
+                                error="HTTP 422: concurrent addition",
+                            ),
+                            str(dl_path),
+                        )
+                    return super().select_folder(name, readonly=readonly)
+
+            fake_client = ConcurrentInjectingIMAPClient(
+                [("INBOX", [b"\\Inbox"]), ("Archive", [])],
+                {"INBOX": {1: make_email_bytes(1)}, "Archive": {}},
+                {"INBOX": 11, "Archive": 20},
+            )
+
+            class FakeSession:
+                def post(self, url, json=None, timeout=None, headers=None):
+                    return FakeResponse(200, {"memory": {"id": 1}})
+
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "session", FakeSession()), \
+                 patch.object(worker, "save_status", side_effect=statuses.append):
+                self.assertTrue(worker.process_account(
+                    {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+                ))
+
+            persisted = json.loads(dl_path.read_text(encoding="utf-8"))
+            self.assertNotIn("INBOX", persisted["accounts"]["acct"])
+            archive_epoch = persisted["accounts"]["acct"]["Archive"]["20"]
+            self.assertIn("5", archive_epoch)
+            self.assertIn("99", archive_epoch)
+            self.assertEqual(statuses[-1]["details"]["dead_letter_count"], 2)
+
+    def test_replay_metadata_update_does_not_resurrect_concurrently_removed_entry(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            accounts_path = Path(temp_dir) / "accounts.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            accounts_path.write_text(json.dumps([
+                {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+            ]))
+
+            ledger = {"version": 1, "accounts": {}}
+            worker.record_dead_letter(
+                ledger,
+                account_name="acct",
+                folder_name="INBOX",
+                uidvalidity="55",
+                uid=100,
+                operation="ingest",
+                error="HTTP 422: prior failure",
+            )
+            worker.save_dead_letters(ledger, str(dl_path))
+
+            class ConcurrentRemoveSession:
+                def post(self, url, json=None, timeout=None, headers=None):
+                    # Simulate another process removing UID 100 and adding UID 202 while replay runs.
+                    worker.mutate_dead_letters(
+                        lambda current: (
+                            worker.remove_dead_letter(current, "acct", "INBOX", "55", 100),
+                            worker.record_dead_letter(
+                                current,
+                                account_name="acct",
+                                folder_name="INBOX",
+                                uidvalidity="55",
+                                uid=202,
+                                operation="ingest",
+                                error="HTTP 422: concurrent failure",
+                            ),
+                        )[1],
+                        str(dl_path),
+                    )
+                    return FakeResponse(422, {"detail": "still rejected"})
+
+            fake_client = MultiFolderFakeIMAPClient(
+                [("INBOX", [b"\\Inbox"])],
+                {"INBOX": {100: make_email_bytes(100)}},
+                {"INBOX": 55},
+            )
+
+            with patch.object(worker, "ACCOUNTS_PATH", str(accounts_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "session", ConcurrentRemoveSession()):
+                stats = worker.replay_dead_letters(dead_letter_path=str(dl_path))
+
+            self.assertEqual(stats["permanent_failures"], 1)
+            self.assertEqual(stats["remaining"], 1)
+            persisted = json.loads(dl_path.read_text(encoding="utf-8"))
+            epoch = persisted["accounts"]["acct"]["INBOX"]["55"]
+            self.assertNotIn("100", epoch)
+            self.assertIn("202", epoch)
 
 
 if __name__ == "__main__":

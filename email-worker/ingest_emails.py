@@ -1,9 +1,13 @@
 import os
 import re
 import copy
+import contextlib
+import fcntl
 import signal
 import ssl
 import sys
+import tempfile
+import threading
 import time
 import json
 import socket
@@ -769,11 +773,50 @@ def _validate_dead_letter_ledger(data, target_path):
     return data
 
 
+_DEAD_LETTER_LOCK_STATE = threading.local()
+
+
+@contextlib.contextmanager
+def _dead_letter_lock(path=None, *, exclusive=True):
+    """Acquire an advisory inter-process/inter-thread flock on ``<target_path>.lock``."""
+    target_path = os.fspath(path or DEAD_LETTER_PATH)
+    lock_path = f"{os.path.abspath(target_path)}.lock"
+    held = getattr(_DEAD_LETTER_LOCK_STATE, "held", None)
+    if held is None:
+        held = {}
+        _DEAD_LETTER_LOCK_STATE.held = held
+
+    current = held.get(lock_path)
+    if current is not None and (current["exclusive"] or not exclusive):
+        current["depth"] += 1
+        try:
+            yield
+        finally:
+            current["depth"] -= 1
+        return
+
+    target_dir = os.path.dirname(lock_path)
+    if target_dir:
+        os.makedirs(target_dir, exist_ok=True)
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        held[lock_path] = {"exclusive": exclusive, "depth": 1}
+        try:
+            yield
+        finally:
+            held.pop(lock_path, None)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
+
+
 def load_dead_letters(path=None):
     target_path = path or DEAD_LETTER_PATH
     try:
-        with open(target_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
+        with _dead_letter_lock(target_path, exclusive=False):
+            with open(target_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
     except FileNotFoundError:
         return {"version": 1, "accounts": {}}
     except (json.JSONDecodeError, ValueError, TypeError) as exc:
@@ -790,25 +833,74 @@ def load_dead_letters(path=None):
 
 
 def save_dead_letters(ledger, path=None):
-    target_path = path or DEAD_LETTER_PATH
-    target_dir = os.path.dirname(os.path.abspath(target_path))
+    target_path = os.fspath(path or DEAD_LETTER_PATH)
+    abs_target_path = os.path.abspath(target_path)
+    target_dir = os.path.dirname(abs_target_path)
+    target_name = os.path.basename(abs_target_path)
     if target_dir:
         os.makedirs(target_dir, exist_ok=True)
-    temp_path = f"{target_path}.tmp"
     payload = json.dumps(ledger)
-    try:
-        with open(temp_path, 'w', encoding='utf-8') as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temp_path, target_path)
-    except BaseException:
+    with _dead_letter_lock(target_path, exclusive=True):
+        temp_path = None
         try:
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
-        except OSError:
-            pass
-        raise
+            with tempfile.NamedTemporaryFile(
+                mode='w',
+                encoding='utf-8',
+                dir=target_dir or None,
+                prefix=f".{target_name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                temp_path = f.name
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, target_path)
+            temp_path = None
+        except BaseException:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+            raise
+
+
+def mutate_dead_letters(mutator, path=None, *, save_if_unchanged=False):
+    """Acquire the ledger lock, reload from disk, apply ``mutator``, and save atomically.
+
+    ``mutator(ledger)`` mutates the freshly loaded ledger in place and returns a result.
+    The ledger is persisted via ``save_dead_letters`` when ``mutator`` returns a truthy
+    value or ``save_if_unchanged=True``. Returns ``(ledger, result)``.
+    """
+    target_path = path or DEAD_LETTER_PATH
+    with _dead_letter_lock(target_path, exclusive=True):
+        ledger = load_dead_letters(path)
+        result = mutator(ledger)
+        if save_if_unchanged or result:
+            save_dead_letters(ledger, path)
+        return ledger, result
+
+
+def _update_dead_letter_entry(ledger, account_name, folder_name, uidvalidity, uid_key, fields):
+    """Update fields on an existing dead-letter entry without resurrecting removed entries."""
+    accounts = ledger.get("accounts")
+    if not isinstance(accounts, dict):
+        return False
+    account_bucket = accounts.get(account_name)
+    if not isinstance(account_bucket, dict):
+        return False
+    folder_bucket = account_bucket.get(folder_name)
+    if not isinstance(folder_bucket, dict):
+        return False
+    epoch_bucket = folder_bucket.get(str(uidvalidity))
+    if not isinstance(epoch_bucket, dict):
+        return False
+    entry = epoch_bucket.get(str(uid_key))
+    if not isinstance(entry, dict):
+        return False
+    entry.update(fields)
+    return True
 
 
 def _iter_account_dead_letters(ledger, account_name):
@@ -1491,22 +1583,13 @@ def process_account(account, settings):
         })
         return False
 
-    dead_letters_dirty = False
-
-    def flush_dead_letters(ignore_errors=False):
-        nonlocal dead_letters_dirty
-        if dead_letters_dirty:
-            try:
-                save_dead_letters(dead_letters)
-                dead_letters_dirty = False
-            except Exception as exc:
-                if ignore_errors:
-                    logger.error("Could not flush dead-letter ledger for %s: %s", name, exc)
-                    return False
-                raise DeadLetterLedgerError(
-                    f"Failed to persist dead-letter ledger for {name}: {exc}"
-                ) from exc
-        return True
+    def current_dead_letter_count():
+        nonlocal dead_letters
+        try:
+            dead_letters = load_dead_letters()
+        except DeadLetterLedgerError as exc:
+            logger.warning("Could not refresh dead-letter count for %s: %s", name, exc)
+        return count_dead_letters(dead_letters, name)
 
     def persist_permanent_failure(
         *,
@@ -1518,28 +1601,28 @@ def process_account(account, settings):
         subject,
         message_id,
     ):
-        nonlocal dead_letters, dead_letters_dirty
-        candidate_ledger = copy.deepcopy(dead_letters)
-        record_dead_letter(
-            candidate_ledger,
-            account_name=name,
-            folder_name=folder_name,
-            uidvalidity=uidvalidity,
-            uid=uid,
-            operation=operation,
-            error=error,
-            subject=subject,
-            message_id=message_id,
-            max_entries=dead_letter_max,
-        )
+        nonlocal dead_letters
         try:
-            save_dead_letters(candidate_ledger)
+            dead_letters, _ = mutate_dead_letters(
+                lambda current_ledger: record_dead_letter(
+                    current_ledger,
+                    account_name=name,
+                    folder_name=folder_name,
+                    uidvalidity=uidvalidity,
+                    uid=uid,
+                    operation=operation,
+                    error=error,
+                    subject=subject,
+                    message_id=message_id,
+                    max_entries=dead_letter_max,
+                )
+            )
+        except DeadLetterLedgerError:
+            raise
         except Exception as exc:
             raise DeadLetterLedgerError(
                 f"Failed to persist dead-letter entry for {name}/{folder_name} UID {uid}: {exc}"
             ) from exc
-        dead_letters = candidate_ledger
-        dead_letters_dirty = False
 
     save_status({
         "service": "email-worker",
@@ -1607,9 +1690,12 @@ def process_account(account, settings):
                     try:
                         selected = client.select_folder(folder_name, readonly=True)
                         uidvalidity = str(selected[b'UIDVALIDITY'])
-                        pruned = prune_dead_letters_for_uidvalidity(dead_letters, name, folder_name, uidvalidity)
+                        dead_letters, pruned = mutate_dead_letters(
+                            lambda current_ledger: prune_dead_letters_for_uidvalidity(
+                                current_ledger, name, folder_name, uidvalidity
+                            )
+                        )
                         if pruned > 0:
-                            dead_letters_dirty = True
                             logger.info(
                                 "Pruned %s stale dead-letter entries for %s/%s after UIDVALIDITY change to %s",
                                 pruned,
@@ -1626,6 +1712,8 @@ def process_account(account, settings):
                             last_uid,
                             client.search(['UID', f'{last_uid + 1}:*']),
                         )
+                    except DeadLetterLedgerError:
+                        raise
                     except Exception as error:
                         logger.warning("Could not scan folder %s: %s", folder_name, error)
                         continue
@@ -1662,13 +1750,12 @@ def process_account(account, settings):
                     selected = client.select_folder(folder_name, readonly=True)
                     if str(selected[b'UIDVALIDITY']) != uidvalidity:
                         logger.warning("UIDVALIDITY changed while scanning %s; deferring account", folder_name)
-                        flush_dead_letters()
                         checkpointer.flush()
                         deferred_status(
                             name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
                             "UIDVALIDITY changed during scan; remaining email messages were deferred.",
                             failed_messages=failed_messages,
-                            dead_letter_count=count_dead_letters(dead_letters, name),
+                            dead_letter_count=current_dead_letter_count(),
                         )
                         return True
 
@@ -1768,13 +1855,12 @@ def process_account(account, settings):
                             )
                             continue
 
-                        flush_dead_letters()
                         checkpointer.flush()
                         deferred_status(
                             name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
                             reason=delete_result.error,
                             failed_messages=failed_messages,
-                            dead_letter_count=count_dead_letters(dead_letters, name),
+                            dead_letter_count=current_dead_letter_count(),
                         )
                         return True
 
@@ -1787,13 +1873,12 @@ def process_account(account, settings):
                         selected = client.select_folder(folder_name, readonly=True)
                         if str(selected[b'UIDVALIDITY']) != uidvalidity:
                             logger.warning("UIDVALIDITY changed during scan of %s; deferring account", folder_name)
-                            flush_dead_letters()
                             checkpointer.flush()
                             deferred_status(
                                 name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
                                 "UIDVALIDITY changed during scan; remaining email messages were deferred.",
                                 failed_messages=failed_messages,
-                                dead_letter_count=count_dead_letters(dead_letters, name),
+                                dead_letter_count=current_dead_letter_count(),
                             )
                             return True
                         selected_folder = folder_name
@@ -1881,13 +1966,12 @@ def process_account(account, settings):
                                 push_result.error,
                             )
                         else:
-                            flush_dead_letters()
                             checkpointer.flush()
                             deferred_status(
                                 name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
                                 reason=push_result.error,
                                 failed_messages=failed_messages,
-                                dead_letter_count=count_dead_letters(dead_letters, name),
+                                dead_letter_count=current_dead_letter_count(),
                             )
                             return True
                     except DeadLetterLedgerError:
@@ -1898,7 +1982,6 @@ def process_account(account, settings):
                         blocked_from_uid[folder_name] = uid
 
         except Exception as error:
-            flush_dead_letters(ignore_errors=True)
             checkpointer.flush()
             human_error = sanitize_worker_error(name, error)
             logger.error("Error connecting to account %s: %s", name, error)
@@ -1915,13 +1998,12 @@ def process_account(account, settings):
                     "headers_fetched": headers_fetched,
                     "deduplicated": deduplicated,
                     "failed_messages": failed_messages,
-                    "dead_letter_count": count_dead_letters(dead_letters, name),
+                    "dead_letter_count": current_dead_letter_count(),
                 },
                 "updated_at": utc_now(),
             })
             return False
 
-        flush_dead_letters()
         checkpointer.flush()
 
         if blocked_folders:
@@ -1937,7 +2019,7 @@ def process_account(account, settings):
                 deduplicated,
                 f"Halted folder cursor advancement due to per-UID errors: {summary_text}",
                 failed_messages=failed_messages,
-                dead_letter_count=count_dead_letters(dead_letters, name),
+                dead_letter_count=current_dead_letter_count(),
             )
             return True
 
@@ -1954,13 +2036,12 @@ def process_account(account, settings):
                 "headers_fetched": headers_fetched,
                 "deduplicated": deduplicated,
                 "failed_messages": failed_messages,
-                "dead_letter_count": count_dead_letters(dead_letters, name),
+                "dead_letter_count": current_dead_letter_count(),
             },
             "updated_at": utc_now(),
         })
         return True
     finally:
-        flush_dead_letters(ignore_errors=True)
         checkpointer.flush()
 
 def load_accounts(path=None):
@@ -2688,7 +2769,8 @@ def replay_dead_letters(
     content_limit = active_settings.get("content_limit", DEFAULT_CONTENT_LIMIT)
     attachment_text_limit = active_settings.get("attachment_text_limit", 50000)
 
-    ledger = load_dead_letters(dead_letter_path)
+    worklist_ledger = load_dead_letters(dead_letter_path)
+    latest_ledger = worklist_ledger
     stats = {
         "attempted": 0,
         "replayed": 0,
@@ -2697,7 +2779,7 @@ def replay_dead_letters(
         "permanent_failures": 0,
         "transient_failures": 0,
         "skipped": 0,
-        "remaining": count_dead_letters(ledger, account_name),
+        "remaining": count_dead_letters(worklist_ledger, account_name),
     }
     if limit == 0 or stats["remaining"] == 0:
         return stats
@@ -2708,12 +2790,67 @@ def replay_dead_letters(
         if acct_name and acct_name not in accounts_by_name:
             accounts_by_name[acct_name] = account
 
-    ledger_accounts = ledger.get("accounts", {})
+    ledger_accounts = worklist_ledger.get("accounts", {})
     target_accounts = (
         [account_name] if account_name is not None else list(ledger_accounts.keys())
     )
-    dirty = False
+    pending_mutations = []
     pending_exc = False
+
+    def flush_pending_mutations(ignore_errors=False):
+        nonlocal latest_ledger
+        if not pending_mutations:
+            return
+        mutations_to_apply = list(pending_mutations)
+
+        def _apply_mutations(current_ledger):
+            changed = False
+            delta_pruned = 0
+            delta_removed = 0
+            for mutation in mutations_to_apply:
+                kind = mutation[0]
+                if kind == "prune_uidvalidity":
+                    _, m_acct, m_folder, m_validity = mutation
+                    pruned_count = prune_dead_letters_for_uidvalidity(
+                        current_ledger, m_acct, m_folder, m_validity
+                    )
+                    if pruned_count > 0:
+                        delta_pruned += pruned_count
+                        changed = True
+                elif kind == "prune_entry":
+                    _, m_acct, m_folder, m_validity, m_uid = mutation
+                    if remove_dead_letter(current_ledger, m_acct, m_folder, m_validity, m_uid):
+                        delta_pruned += 1
+                        changed = True
+                elif kind == "remove_entry":
+                    _, m_acct, m_folder, m_validity, m_uid = mutation
+                    if remove_dead_letter(current_ledger, m_acct, m_folder, m_validity, m_uid):
+                        delta_removed += 1
+                        changed = True
+                elif kind == "update_entry":
+                    _, m_acct, m_folder, m_validity, m_uid_key, m_fields = mutation
+                    if _update_dead_letter_entry(
+                        current_ledger, m_acct, m_folder, m_validity, m_uid_key, m_fields
+                    ):
+                        changed = True
+            if not changed:
+                return None
+            return {"pruned": delta_pruned, "removed": delta_removed}
+
+        try:
+            latest_ledger, delta = mutate_dead_letters(_apply_mutations, dead_letter_path)
+            pending_mutations.clear()
+            if isinstance(delta, dict):
+                stats["pruned"] += delta["pruned"]
+                stats["removed"] += delta["removed"]
+        except Exception as flush_error:
+            if ignore_errors:
+                logger.error(
+                    "Replay: failed to flush dead-letter ledger after error (%s)",
+                    type(flush_error).__name__,
+                )
+                return
+            raise
 
     try:
         for acct_name in target_accounts:
@@ -2724,7 +2861,7 @@ def replay_dead_letters(
             account = accounts_by_name.get(acct_name)
             if account is None:
                 logger.warning("Replay: no configured account %s; skipping dead-letter entries", acct_name)
-                stats["skipped"] += count_dead_letters(ledger, acct_name)
+                stats["skipped"] += count_dead_letters(worklist_ledger, acct_name)
                 continue
 
             host = account["host"]
@@ -2789,14 +2926,18 @@ def replay_dead_letters(
                         logger.warning("Replay: missing UIDVALIDITY for %s/%s; skipping folder", acct_name, current_folder)
                         continue
 
-                    pruned = prune_dead_letters_for_uidvalidity(ledger, acct_name, current_folder, live_uidvalidity)
-                    if pruned > 0:
-                        dirty = True
-                        stats["pruned"] += pruned
-
-                    folder_bucket = ledger.get("accounts", {}).get(acct_name, {}).get(current_folder)
+                    folder_bucket = account_bucket.get(current_folder)
                     if not isinstance(folder_bucket, dict):
                         continue
+
+                    has_stale_epochs = any(
+                        not _same_uidvalidity(stored_validity, live_uidvalidity)
+                        for stored_validity in folder_bucket.keys()
+                    )
+                    if has_stale_epochs:
+                        pending_mutations.append(
+                            ("prune_uidvalidity", acct_name, current_folder, live_uidvalidity)
+                        )
 
                     matching_epochs = [
                         stored_validity
@@ -2835,8 +2976,14 @@ def replay_dead_letters(
                             try:
                                 uid = int(entry.get("uid", uid_key))
                             except (TypeError, ValueError):
-                                entry["last_replayed_at"] = utc_now()
-                                dirty = True
+                                pending_mutations.append((
+                                    "update_entry",
+                                    acct_name,
+                                    current_folder,
+                                    stored_validity,
+                                    uid_key,
+                                    {"last_replayed_at": utc_now()},
+                                ))
                                 stats["skipped"] += 1
                                 continue
 
@@ -2855,8 +3002,14 @@ def replay_dead_letters(
                                         uid,
                                         type(error).__name__,
                                     )
-                                    entry["last_replayed_at"] = utc_now()
-                                    dirty = True
+                                    pending_mutations.append((
+                                        "update_entry",
+                                        acct_name,
+                                        current_folder,
+                                        stored_validity,
+                                        uid_key,
+                                        {"last_replayed_at": utc_now()},
+                                    ))
                                     stats["transient_failures"] += 1
                                     folder_abort = True
                                     break
@@ -2864,12 +3017,9 @@ def replay_dead_letters(
                                     selected_after.get(b"UIDVALIDITY") or selected_after.get("UIDVALIDITY")
                                 ).strip()
                                 if not _same_uidvalidity(after_uidvalidity, live_uidvalidity):
-                                    pruned_now = prune_dead_letters_for_uidvalidity(
-                                        ledger, acct_name, current_folder, after_uidvalidity
+                                    pending_mutations.append(
+                                        ("prune_uidvalidity", acct_name, current_folder, after_uidvalidity)
                                     )
-                                    if pruned_now > 0:
-                                        dirty = True
-                                        stats["pruned"] += pruned_now
                                     folder_abort = True
                                     break
                                 summary = header_map.get(uid) or {}
@@ -2897,8 +3047,14 @@ def replay_dead_letters(
                                         uid,
                                         type(error).__name__,
                                     )
-                                    entry["last_replayed_at"] = utc_now()
-                                    dirty = True
+                                    pending_mutations.append((
+                                        "update_entry",
+                                        acct_name,
+                                        current_folder,
+                                        stored_validity,
+                                        uid_key,
+                                        {"last_replayed_at": utc_now()},
+                                    ))
                                     stats["transient_failures"] += 1
                                     folder_abort = True
                                     break
@@ -2906,12 +3062,9 @@ def replay_dead_letters(
                                     selected_after.get(b"UIDVALIDITY") or selected_after.get("UIDVALIDITY")
                                 ).strip()
                                 if not _same_uidvalidity(after_uidvalidity, live_uidvalidity):
-                                    pruned_now = prune_dead_letters_for_uidvalidity(
-                                        ledger, acct_name, current_folder, after_uidvalidity
+                                    pending_mutations.append(
+                                        ("prune_uidvalidity", acct_name, current_folder, after_uidvalidity)
                                     )
-                                    if pruned_now > 0:
-                                        dirty = True
-                                        stats["pruned"] += pruned_now
                                     folder_abort = True
                                     break
                                 msg_data = fetched.get(uid) if isinstance(fetched, dict) else None
@@ -2923,9 +3076,9 @@ def replay_dead_letters(
                                         current_folder,
                                         live_uidvalidity,
                                     )
-                                    if remove_dead_letter(ledger, acct_name, current_folder, stored_validity, uid):
-                                        dirty = True
-                                        stats["pruned"] += 1
+                                    pending_mutations.append(
+                                        ("prune_entry", acct_name, current_folder, stored_validity, uid)
+                                    )
                                     continue
                                 try:
                                     parsed_email = _parse_rfc822_email(msg_data, attachment_text_limit)
@@ -2938,10 +3091,18 @@ def replay_dead_letters(
                                         type(error).__name__,
                                     )
                                     now = utc_now()
-                                    entry["error"] = sanitize_str(f"Parse error ({type(error).__name__}): {error}")
-                                    entry["recorded_at"] = now
-                                    entry["last_replayed_at"] = now
-                                    dirty = True
+                                    pending_mutations.append((
+                                        "update_entry",
+                                        acct_name,
+                                        current_folder,
+                                        stored_validity,
+                                        uid_key,
+                                        {
+                                            "error": sanitize_str(f"Parse error ({type(error).__name__}): {error}"),
+                                            "recorded_at": now,
+                                            "last_replayed_at": now,
+                                        },
+                                    ))
                                     stats["permanent_failures"] += 1
                                     continue
                                 result = _normalize_push_result(push_to_memory({
@@ -2954,46 +3115,47 @@ def replay_dead_letters(
                                 }))
 
                             if result.status == PUSH_OK:
-                                if remove_dead_letter(ledger, acct_name, current_folder, stored_validity, uid):
-                                    dirty = True
-                                    stats["removed"] += 1
+                                pending_mutations.append(
+                                    ("remove_entry", acct_name, current_folder, stored_validity, uid)
+                                )
                                 stats["replayed"] += 1
                             elif result.status == PERMANENT_FAILURE:
                                 now = utc_now()
-                                entry["error"] = sanitize_str(result.error)
-                                entry["recorded_at"] = now
-                                entry["last_replayed_at"] = now
-                                dirty = True
+                                pending_mutations.append((
+                                    "update_entry",
+                                    acct_name,
+                                    current_folder,
+                                    stored_validity,
+                                    uid_key,
+                                    {
+                                        "error": sanitize_str(result.error),
+                                        "recorded_at": now,
+                                        "last_replayed_at": now,
+                                    },
+                                ))
                                 stats["permanent_failures"] += 1
                             else:
-                                entry["last_replayed_at"] = utc_now()
-                                dirty = True
+                                pending_mutations.append((
+                                    "update_entry",
+                                    acct_name,
+                                    current_folder,
+                                    stored_validity,
+                                    uid_key,
+                                    {"last_replayed_at": utc_now()},
+                                ))
                                 stats["transient_failures"] += 1
                                 transient_abort = True
                                 break
 
-            if dirty:
-                save_dead_letters(ledger, dead_letter_path)
-                dirty = False
+            flush_pending_mutations(ignore_errors=False)
     except BaseException:
         pending_exc = True
         raise
     finally:
-        if dirty:
-            if pending_exc:
-                try:
-                    save_dead_letters(ledger, dead_letter_path)
-                    dirty = False
-                except Exception as flush_error:
-                    logger.error(
-                        "Replay: failed to flush dead-letter ledger after error (%s)",
-                        type(flush_error).__name__,
-                    )
-            else:
-                save_dead_letters(ledger, dead_letter_path)
-                dirty = False
+        flush_pending_mutations(ignore_errors=pending_exc)
 
-    stats["remaining"] = count_dead_letters(ledger, account_name)
+    latest_ledger = load_dead_letters(dead_letter_path)
+    stats["remaining"] = count_dead_letters(latest_ledger, account_name)
     return stats
 
 
