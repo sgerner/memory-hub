@@ -1,8 +1,11 @@
 import base64
+from collections import deque
+import concurrent.futures
 import json
 import logging
 import os
 import signal
+import threading
 import time
 from datetime import datetime, timezone
 from typing import NamedTuple, Optional
@@ -39,6 +42,16 @@ def _parse_positive_int_env(name, default):
         return default
 
 
+def _parse_optional_positive_int_env(name):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return None
+
+
 def _parse_non_negative_float_env(name, default):
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -51,6 +64,8 @@ def _parse_non_negative_float_env(name, default):
 
 STATE_FLUSH_INTERVAL = _parse_positive_int_env("STATE_FLUSH_INTERVAL", 50)
 STATE_FLUSH_MAX_SECONDS = _parse_non_negative_float_env("STATE_FLUSH_MAX_SECONDS", 5.0)
+GITHUB_INDEX_CONCURRENCY = _parse_positive_int_env("GITHUB_INDEX_CONCURRENCY", 4)
+GITHUB_MEMORY_PUSH_CONCURRENCY = _parse_optional_positive_int_env("GITHUB_MEMORY_PUSH_CONCURRENCY")
 _shutdown_requested = False
 
 
@@ -82,8 +97,26 @@ SOURCE_EXTENSIONS = {
 
 IGNORE_DIRS = {'node_modules', '.git', '.github', 'dist', 'build', 'vending', 'vendor', '__pycache__', '.svelte-kit'}
 
+def _configure_session_pool(session, pool_size):
+    try:
+        from requests.adapters import HTTPAdapter
+    except Exception:
+        return
+    if not hasattr(session, "mount"):
+        return
+    effective_pool_size = max(10, int(pool_size))
+    adapter = HTTPAdapter(pool_connections=effective_pool_size, pool_maxsize=effective_pool_size)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+
+
 github_session = requests.Session()
 memory_session = requests.Session()
+_configure_session_pool(github_session, GITHUB_INDEX_CONCURRENCY)
+_configure_session_pool(
+    memory_session,
+    GITHUB_MEMORY_PUSH_CONCURRENCY if GITHUB_MEMORY_PUSH_CONCURRENCY is not None else GITHUB_INDEX_CONCURRENCY,
+)
 if AGENTMEMORY_TOKEN:
     memory_session.headers.update({"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"})
 
@@ -620,6 +653,34 @@ def _normalize_push_result(result):
     return None
 
 
+_TASK_CANCELLED = object()
+
+
+def _filter_tree_candidates(tree_items, repo_id, state):
+    candidates = []
+    for item in tree_items:
+        if item['type'] != 'blob':
+            continue
+
+        path = item['path']
+        if any(ignore in path.split('/') for ignore in IGNORE_DIRS):
+            continue
+
+        ext = os.path.splitext(path)[1].lower()
+        filename = os.path.basename(path)
+        if ext not in SOURCE_EXTENSIONS and filename not in SOURCE_EXTENSIONS:
+            continue
+
+        sha = item['sha']
+        file_state_key = f"file_{repo_id}_{path}"
+        previous = state.get(file_state_key)
+        if previous is not None and not state_is_pending(previous) and state_marker(previous, "sha") == sha:
+            continue
+
+        candidates.append((path, sha, file_state_key, state_memory_id(previous)))
+    return candidates
+
+
 def index_repo_content(repo, state, settings, token, failed_items=None, progress=None, checkpointer=None):
     repo_name = repo['full_name']
     repo_id = str(repo['id'])
@@ -637,112 +698,271 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
 
     active_checkpointer = checkpointer if checkpointer is not None else StateCheckpointer(state, on_flush=_clear_pending_sidecar)
     files_indexed = 0
-    scan_complete = not tree_data.get("truncated") and isinstance(tree_data.get("tree"), list)
-    try:
-        for item in tree_data.get('tree', []):
-            if _shutdown_requested:
-                scan_complete = False
-                break
-            if item['type'] != 'blob':
-                continue
+    tree_items = tree_data.get("tree")
+    scan_complete = not tree_data.get("truncated") and isinstance(tree_items, list)
+    state_lock = threading.Lock()
+    cancel_event = threading.Event()
 
-            path = item['path']
-            if any(ignore in path.split('/') for ignore in IGNORE_DIRS):
-                continue
-
-            ext = os.path.splitext(path)[1].lower()
-            filename = os.path.basename(path)
-            if ext not in SOURCE_EXTENSIONS and filename not in SOURCE_EXTENSIONS:
-                continue
-
-            sha = item['sha']
-            file_state_key = f"file_{repo_id}_{path}"
-            previous = state.get(file_state_key)
-            if previous is not None and not state_is_pending(previous) and state_marker(previous, "sha") == sha:
-                continue
-
+    def mark_pending_for(key):
+        with state_lock:
+            state[key] = {"sha": None, "memory_id": None, "pending": True}
             try:
-                file_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/blobs/{sha}", token)
-            except TransientWorkerError:
-                raise
+                _append_pending_key(key)
+            except OSError as exc:
+                logger.warning(
+                    "Could not append pending key %s to sidecar (%s); falling back to immediate state flush",
+                    key,
+                    exc,
+                )
+                active_checkpointer.flush(force=True)
 
-            if file_data and 'content' in file_data:
-                try:
-                    raw_content = base64.b64decode(file_data['content']).decode('utf-8', errors='ignore')
-                    metadata = {
-                        "repo": repo_name,
-                        "repo_id": repo_id,
-                        "path": path,
-                        "sha": sha,
-                        "language": repo.get('language'),
-                        "type": "source_code",
-                    }
-
-                    def mark_pending(key=file_state_key):
-                        state[key] = {"sha": None, "memory_id": None, "pending": True}
-                        try:
-                            _append_pending_key(key)
-                        except OSError as exc:
-                            logger.warning(
-                                "Could not append pending key %s to sidecar (%s); falling back to immediate state flush",
-                                key,
-                                exc,
-                            )
-                            active_checkpointer.flush(force=True)
-
-                    raw_result = push_to_memory(
-                        f"{repo_id}_{sha}",
-                        f"File: {path} ({repo_name})",
-                        raw_content,
-                        MEMORY_CATEGORY,
-                        metadata,
-                        settings["content_limit"],
-                        memory_id=state_memory_id(previous),
-                        on_before_remember=mark_pending,
+    def apply_push_outcome(path, sha, file_state_key, raw_result):
+        nonlocal files_indexed, scan_complete
+        result = _normalize_push_result(raw_result)
+        if result is None:
+            scan_complete = False
+            return None
+        if result.status == PUSH_OK and result.memory_id:
+            with state_lock:
+                state[file_state_key] = {"sha": sha, "memory_id": result.memory_id}
+                files_indexed += 1
+                if progress is not None:
+                    progress["files_indexed"] = progress.get("files_indexed", 0) + 1
+                active_checkpointer.mark_dirty()
+            return None
+        if result.status == PERMANENT_FAILURE:
+            scan_complete = False
+            with state_lock:
+                if state_is_pending(state.get(file_state_key)):
+                    state.pop(file_state_key, None)
+                    active_checkpointer.mark_dirty()
+                if failed_items is not None:
+                    failed_items.append(
+                        {"key": file_state_key, "repo": repo_name, "path": path, "error": result.error}
                     )
-                    result = _normalize_push_result(raw_result)
-                    if result is None:
-                        scan_complete = False
-                    elif result.status == PUSH_OK and result.memory_id:
-                        state[file_state_key] = {"sha": sha, "memory_id": result.memory_id}
-                        files_indexed += 1
-                        if progress is not None:
-                            progress["files_indexed"] = progress.get("files_indexed", 0) + 1
-                        active_checkpointer.mark_dirty()
-                    elif result.status == PERMANENT_FAILURE:
-                        scan_complete = False
-                        if state_is_pending(state.get(file_state_key)):
-                            state.pop(file_state_key, None)
-                            active_checkpointer.mark_dirty()
-                        if failed_items is not None:
-                            failed_items.append(
-                                {"key": file_state_key, "repo": repo_name, "path": path, "error": result.error}
-                            )
-                        logger.error(
-                            "Skipping file %s in %s after permanent backend error: %s",
-                            path,
-                            repo_name,
-                            result.error,
-                        )
-                    else:
-                        raise TransientWorkerError(
-                            result.error or f"Transient memory backend error while indexing {path}"
-                        )
+            logger.error(
+                "Skipping file %s in %s after permanent backend error: %s",
+                path,
+                repo_name,
+                result.error,
+            )
+            return None
+        return TransientWorkerError(
+            result.error or f"Transient memory backend error while indexing {path}"
+        )
+
+    def decode_blob(path, sha, file_data):
+        raw_content = base64.b64decode(file_data['content']).decode('utf-8', errors='ignore')
+        metadata = {
+            "repo": repo_name,
+            "repo_id": repo_id,
+            "path": path,
+            "sha": sha,
+            "language": repo.get('language'),
+            "type": "source_code",
+        }
+        return raw_content, metadata
+
+    try:
+        candidates = _filter_tree_candidates(tree_items if isinstance(tree_items, list) else [], repo_id, state)
+        if _shutdown_requested:
+            scan_complete = False
+            return files_indexed
+
+        blob_concurrency = max(1, int(GITHUB_INDEX_CONCURRENCY))
+        push_concurrency = max(
+            1,
+            int(GITHUB_MEMORY_PUSH_CONCURRENCY if GITHUB_MEMORY_PUSH_CONCURRENCY is not None else blob_concurrency),
+        )
+
+        if len(candidates) <= 1 or (blob_concurrency == 1 and push_concurrency == 1):
+            for path, sha, file_state_key, previous_memory_id in candidates:
+                if _shutdown_requested:
+                    scan_complete = False
+                    break
+
+                try:
+                    file_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/blobs/{sha}", token)
                 except TransientWorkerError:
                     raise
-                except Exception as exc:
+
+                if file_data and 'content' in file_data:
+                    try:
+                        raw_content, metadata = decode_blob(path, sha, file_data)
+                        raw_result = push_to_memory(
+                            f"{repo_id}_{sha}",
+                            f"File: {path} ({repo_name})",
+                            raw_content,
+                            MEMORY_CATEGORY,
+                            metadata,
+                            settings["content_limit"],
+                            memory_id=previous_memory_id,
+                            on_before_remember=lambda key=file_state_key: mark_pending_for(key),
+                        )
+                        transient_err = apply_push_outcome(path, sha, file_state_key, raw_result)
+                        if transient_err is not None:
+                            raise transient_err
+                    except TransientWorkerError:
+                        raise
+                    except Exception as exc:
+                        scan_complete = False
+                        logger.error("Error decoding/pushing %s: %s", path, exc)
+                else:
                     scan_complete = False
+        else:
+            def fetch_blob_task(candidate):
+                path, sha, _file_state_key, _previous_memory_id = candidate
+                if cancel_event.is_set() or _shutdown_requested:
+                    return (_TASK_CANCELLED, None)
+                try:
+                    file_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/blobs/{sha}", token)
+                except TransientWorkerError:
+                    cancel_event.set()
+                    raise
+                if not file_data or 'content' not in file_data:
+                    return (None, None)
+                try:
+                    return decode_blob(path, sha, file_data)
+                except Exception as exc:
                     logger.error("Error decoding/pushing %s: %s", path, exc)
+                    return (None, None)
 
-            else:
+            def push_memory_task(candidate, raw_content, metadata):
+                path, sha, file_state_key, previous_memory_id = candidate
+                if cancel_event.is_set() or _shutdown_requested:
+                    return _TASK_CANCELLED
+                raw_result = push_to_memory(
+                    f"{repo_id}_{sha}",
+                    f"File: {path} ({repo_name})",
+                    raw_content,
+                    MEMORY_CATEGORY,
+                    metadata,
+                    settings["content_limit"],
+                    memory_id=previous_memory_id,
+                    on_before_remember=lambda key=file_state_key: mark_pending_for(key),
+                )
+                normalized = _normalize_push_result(raw_result)
+                if normalized is not None and normalized.status not in (PUSH_OK, PERMANENT_FAILURE):
+                    cancel_event.set()
+                return raw_result
+
+            candidate_iter = iter(candidates)
+            exhausted = False
+            blob_futures = {}
+            push_futures = {}
+            ready_to_push = deque()
+            first_transient_error = None
+            max_pipeline_items = blob_concurrency + push_concurrency
+
+            with (
+                concurrent.futures.ThreadPoolExecutor(max_workers=blob_concurrency) as blob_pool,
+                concurrent.futures.ThreadPoolExecutor(max_workers=push_concurrency) as push_pool,
+            ):
+                while True:
+                    if _shutdown_requested:
+                        cancel_event.set()
+                        scan_complete = False
+
+                    while (
+                        ready_to_push
+                        and not cancel_event.is_set()
+                        and not _shutdown_requested
+                        and len(push_futures) < push_concurrency
+                    ):
+                        candidate, raw_content, metadata = ready_to_push.popleft()
+                        fut = push_pool.submit(push_memory_task, candidate, raw_content, metadata)
+                        push_futures[fut] = candidate
+
+                    while (
+                        not exhausted
+                        and not cancel_event.is_set()
+                        and not _shutdown_requested
+                        and len(blob_futures) < blob_concurrency
+                        and (len(blob_futures) + len(ready_to_push) + len(push_futures)) < max_pipeline_items
+                    ):
+                        try:
+                            candidate = next(candidate_iter)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        fut = blob_pool.submit(fetch_blob_task, candidate)
+                        blob_futures[fut] = candidate
+
+                    active_futures = set(blob_futures) | set(push_futures)
+                    if not active_futures:
+                        break
+
+                    done, _ = concurrent.futures.wait(
+                        active_futures,
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+
+                    for fut in done:
+                        if fut in blob_futures:
+                            candidate = blob_futures.pop(fut)
+                            path = candidate[0]
+                            try:
+                                raw_content, metadata = fut.result()
+                            except TransientWorkerError as exc:
+                                cancel_event.set()
+                                scan_complete = False
+                                if first_transient_error is None:
+                                    first_transient_error = exc
+                                continue
+                            except Exception as exc:
+                                scan_complete = False
+                                logger.error("Error decoding/pushing %s: %s", path, exc)
+                                continue
+
+                            if raw_content is _TASK_CANCELLED:
+                                scan_complete = False
+                            elif raw_content is None:
+                                scan_complete = False
+                            elif cancel_event.is_set() or _shutdown_requested:
+                                scan_complete = False
+                            else:
+                                ready_to_push.append((candidate, raw_content, metadata))
+                        else:
+                            candidate = push_futures.pop(fut)
+                            path, sha, file_state_key, _previous_memory_id = candidate
+                            try:
+                                raw_result = fut.result()
+                            except TransientWorkerError as exc:
+                                cancel_event.set()
+                                scan_complete = False
+                                if first_transient_error is None:
+                                    first_transient_error = exc
+                                continue
+                            except Exception as exc:
+                                scan_complete = False
+                                logger.error("Error decoding/pushing %s: %s", path, exc)
+                                continue
+
+                            if raw_result is _TASK_CANCELLED:
+                                scan_complete = False
+                                continue
+
+                            transient_err = apply_push_outcome(path, sha, file_state_key, raw_result)
+                            if transient_err is not None:
+                                cancel_event.set()
+                                scan_complete = False
+                                if first_transient_error is None:
+                                    first_transient_error = transient_err
+
+            if cancel_event.is_set() or _shutdown_requested or ready_to_push or not exhausted:
                 scan_complete = False
+            if first_transient_error is not None:
+                raise first_transient_error
 
-        if scan_complete and state.get(f"repo_meta_{repo_id}") != last_pushed:
-            state[f"repo_meta_{repo_id}"] = last_pushed
-            active_checkpointer.mark_dirty()
+        if scan_complete:
+            with state_lock:
+                if state.get(f"repo_meta_{repo_id}") != last_pushed:
+                    state[f"repo_meta_{repo_id}"] = last_pushed
+                    active_checkpointer.mark_dirty()
         return files_indexed
     finally:
-        active_checkpointer.flush()
+        with state_lock:
+            active_checkpointer.flush()
 
 
 def index_issues_and_prs(repo, state, settings, token, failed_items=None, progress=None, checkpointer=None):
