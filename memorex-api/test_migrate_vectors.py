@@ -2006,6 +2006,164 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(fake_redis.set_calls[0][0], "memorex:search:gen:agent")
                 self.assertEqual(conn.close_count, 1)
 
+    def test_polling_queries_include_partial_index_predicate_guard(self):
+        expected_guard = "(embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')"
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query:
+                return {"column_name": "needs_enrichment"}
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": 0, "total_count": 0, "due_count": 0, "failed_count": 0}
+            if "WITH claimed AS" in query:
+                return []
+            if "AS total_count" in query:
+                return {"total_count": 0, "due_count": 0, "failed_count": 0}
+            return None
+
+        conn = FakeConnection(db_handler)
+        enrichment_filter = "AND (needs_enrichment IS NULL OR LOWER(needs_enrichment) NOT IN ('true', '1', 'yes'))"
+
+        mv._count_todo(conn, "memory_agent", enrichment_filter)
+        mv._claim_batch(conn, "memory_agent", enrichment_filter, 10, "1000.0")
+        mv._check_remaining_work(conn, ["agent"])
+
+        count_sqls = [q for q, _ in conn.executed if "SELECT COUNT(*) as count" in q]
+        claim_sqls = [q for q, _ in conn.executed if "WITH claimed AS" in q]
+        remaining_sqls = [q for q, _ in conn.executed if "AS total_count" in q and "SELECT COUNT(*) as count" not in q]
+
+        self.assertEqual(len(count_sqls), 1)
+        self.assertEqual(len(claim_sqls), 1)
+        self.assertEqual(len(remaining_sqls), 1)
+
+        for sql in count_sqls + claim_sqls + remaining_sqls:
+            self.assertIn(expected_guard, sql)
+            self.assertIn("LOWER(embedding_status) NOT IN ('processing', 'failed')", sql)
+            self.assertIn("LOWER(embedding_status) IN ('pending', 'retry')", sql)
+            self.assertIn("LOWER(embedding_status) IS NULL", sql)
+            self.assertIn("LOWER(embedding_status) = 'processing'", sql)
+            self.assertIn("LOWER(embedding_status) = 'failed'", sql)
+            self.assertIn(mv._AVAILABLE_DUE_SQL, sql)
+
+    async def test_idle_cycle_runs_at_most_one_queue_query_per_table(self):
+        cycle_conns = []
+        saved_statuses = []
+        sleep_calls = []
+
+        def make_conn():
+            def db_handler(query, params):
+                if "to_regclass" in query:
+                    return {"to_regclass": params[0].split(".", 1)[-1]}
+                if "information_schema.columns" in query and "column_name=%s" in query:
+                    return {"column_name": "needs_enrichment"}
+                if "information_schema.columns" in query:
+                    cols = list(mv.INTERNAL_CONTROL_COLUMNS) + ["needs_enrichment"]
+                    return [{"column_name": c} for c in cols]
+                if "SELECT COUNT(*) as count" in query:
+                    return {"count": 0, "total_count": 0, "due_count": 0, "failed_count": 0}
+                if "AS total_count" in query:
+                    raise AssertionError("Idle cycle must not run redundant _check_remaining_work query")
+                return None
+
+            conn = FakeConnection(db_handler)
+            cycle_conns.append(conn)
+            return conn
+
+        class _StopLoop(Exception):
+            pass
+
+        async def fake_sleep(seconds):
+            sleep_calls.append(seconds)
+            if len(sleep_calls) >= 2:
+                raise _StopLoop()
+
+        async def fake_connect():
+            return make_conn()
+
+        with (
+            patch.dict(os.environ, {"MEMORY_CATEGORIES": "agent,emails,documents,obsidian,code"}),
+            patch.object(mv, "connect_db_with_retry", side_effect=fake_connect),
+            patch.object(mv, "save_status", side_effect=saved_statuses.append),
+            patch.object(mv.asyncio, "sleep", side_effect=fake_sleep),
+        ):
+            with self.assertRaises(_StopLoop):
+                await mv.main()
+
+        self.assertEqual(len(cycle_conns), 2)
+        warm_conn = cycle_conns[1]
+        # Warm idle cycle over 5 tables executes exactly 5 indexed queue queries total (1 per table).
+        self.assertEqual(len(warm_conn.executed), 5)
+        self.assertTrue(all("SELECT COUNT(*) as count" in q for q, _ in warm_conn.executed))
+        self.assertTrue(all(mv._QUEUE_INDEX_PREDICATE_SQL in q for q, _ in warm_conn.executed))
+        self.assertEqual(sleep_calls, [60, 60])
+        self.assertEqual(saved_statuses[-1]["status"], "idle")
+
+    async def test_mixed_cycle_rechecks_only_active_tables_and_preserves_non_due_status(self):
+        rechecked_tables = []
+        saved_statuses = []
+        sleep_calls = []
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": params[0].split(".", 1)[-1]}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return {"column_name": "needs_enrichment"}
+            if "information_schema.columns" in query:
+                cols = list(mv.INTERNAL_CONTROL_COLUMNS) + ["needs_enrichment"]
+                return [{"column_name": c} for c in cols]
+            if "SELECT COUNT(*) as count" in query:
+                if "FROM memory_agent" in query:
+                    return {"count": 1, "total_count": 1, "due_count": 0, "failed_count": 0}
+                if "FROM memory_emails" in query:
+                    return {"count": 2, "total_count": 0, "due_count": 0, "failed_count": 2}
+                if "FROM memory_documents" in query:
+                    return {"count": 1, "total_count": 1, "due_count": 1, "failed_count": 0}
+                return {"count": 0, "total_count": 0, "due_count": 0, "failed_count": 0}
+            if "WITH claimed AS" in query:
+                return [
+                    {
+                        "id": 7,
+                        "document": "doc to embed",
+                        "embedding_source_text": None,
+                        "embedding_started_at": "100.0",
+                        "embedding_attempts": 1,
+                    }
+                ]
+            if "AS total_count" in query:
+                for cat in ("agent", "emails", "documents", "obsidian", "code"):
+                    if f"FROM memory_{cat}" in query:
+                        rechecked_tables.append(f"memory_{cat}")
+                return {"total_count": 0, "due_count": 0, "failed_count": 0}
+            return None
+
+        conn = FakeConnection(db_handler)
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+
+        class _StopLoop(Exception):
+            pass
+
+        async def fake_sleep(seconds):
+            sleep_calls.append(seconds)
+            raise _StopLoop()
+
+        with (
+            patch.dict(os.environ, {"MEMORY_CATEGORIES": "agent,emails,documents,obsidian,code"}),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=saved_statuses.append),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+            patch.object(mv.asyncio, "sleep", side_effect=fake_sleep),
+        ):
+            with self.assertRaises(_StopLoop):
+                await mv.main()
+
+        # Only memory_documents had due work, so only it is re-checked in _check_remaining_work.
+        self.assertEqual(rechecked_tables, ["memory_documents"])
+        # Active processing in agent (any_left=True, due_left=False) + 2 failed in emails -> degraded + 30s sleep.
+        self.assertEqual(sleep_calls, [30])
+        self.assertEqual(saved_statuses[-1]["status"], "degraded")
+        self.assertEqual(saved_statuses[-1]["details"]["failed_items"], 2)
+
     async def test_migrate_table_1000_row_shutdown_flushes_before_bulk_release(self):
         mv._clear_table_schema_cache()
         mv._reset_redis_cooldown()

@@ -336,6 +336,68 @@ class QueueStatusTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 500)
         self.assertEqual(conn.rollback_calls, 2)
 
+    def test_ensure_vector_indexes_creates_partial_embedding_queue_index_concurrently(self):
+        schema_map = {
+            "memory_agent": {"id", "document", "embedding", "embedding_status"},
+            "memory_emails": {"id", "document", "embedding", "embedding_status"},
+            "memory_code": {"id", "document", "embedding"},
+            "memory_documents": {"id", "document", "embedding_status"},
+        }
+        executed_sql = []
+
+        class BootstrapCursor:
+            def __init__(self):
+                self._one = None
+                self._all = []
+
+            def execute(self, query, params=None):
+                executed_sql.append((query, params))
+                normalized = " ".join(query.split())
+                if "SELECT to_regclass(%s)" in normalized and params:
+                    rel = params[0].split(".", 1)[-1]
+                    self._one = {"to_regclass": rel if rel in schema_map else None}
+                elif "FROM information_schema.columns" in normalized and params:
+                    cols = sorted(schema_map.get(params[0], set()))
+                    self._all = [{"column_name": col} for col in cols]
+                elif "FROM pg_index i" in normalized:
+                    self._one = None
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return list(self._all)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        class BootstrapConn:
+            def __init__(self):
+                self.autocommit = False
+
+            def cursor(self):
+                return BootstrapCursor()
+
+        conn = BootstrapConn()
+        categories = {"agent", "emails", "code", "documents", "obsidian"}
+        with patch.object(main, "ALLOWED_CATEGORIES", categories), self._patch_db(conn):
+            main.ensure_vector_indexes()
+
+        self.assertTrue(conn.autocommit)
+        queue_index_sqls = [sql for sql, _ in executed_sql if "_embedding_queue_id_idx" in sql and "CREATE INDEX" in sql]
+        self.assertEqual(
+            queue_index_sqls,
+            [
+                "CREATE INDEX CONCURRENTLY memory_agent_embedding_queue_id_idx ON memory_agent (id DESC) "
+                "WHERE (embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')",
+                "CREATE INDEX CONCURRENTLY memory_emails_embedding_queue_id_idx ON memory_emails (id DESC) "
+                "WHERE (embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

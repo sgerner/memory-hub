@@ -343,6 +343,14 @@ def ensure_vector_indexes():
                                 f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (id) WHERE embedding IS NULL",
                             )
                         )
+                    if {"embedding", "embedding_status"}.issubset(existing_cols):
+                        operational_indexes.append(
+                            (
+                                f"{table_name}_embedding_queue_id_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (id DESC) "
+                                "WHERE (embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')",
+                            )
+                        )
                     if "needs_enrichment" in existing_cols:
                         operational_indexes.append(
                             (
