@@ -20,7 +20,9 @@ registerHooks({
 	}
 });
 
-const { browseDirectory } = await import('./filesystem-browser');
+const { browseDirectory, createUnloadedDirectoryBrowser, DEFAULT_BROWSE_LIMIT, MAX_BROWSE_LIMIT } = await import(
+	'./filesystem-browser'
+);
 
 describe('browseDirectory', () => {
 	let tempRoot: string;
@@ -191,5 +193,128 @@ describe('browseDirectory', () => {
 		});
 		assert.equal(result.error, 'Selected path is not a directory.');
 		assert.deepEqual(result.entries, []);
+		assert.equal(result.loaded, true);
+		assert.equal(result.totalCount, 0);
+		assert.equal(result.hasMore, false);
+	});
+
+	it('paginates large directories with default limit 100, clamps limit to 200, and sets totalCount/hasMore', async () => {
+		const largeDir = join(tempRoot, 'large-ingest');
+		await mkdir(largeDir, { recursive: true });
+		const creates: Promise<unknown>[] = [];
+		for (let i = 0; i < 235; i += 1) {
+			creates.push(mkdir(join(largeDir, `dir-${String(i).padStart(4, '0')}`)));
+		}
+		await Promise.all(creates);
+
+		// Default limit is 100
+		const page1 = await browseDirectory({
+			label: 'Documents',
+			rootPath: largeDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path'
+		});
+		assert.equal(page1.error, null);
+		assert.equal(page1.loaded, true);
+		assert.equal(page1.totalCount, 235);
+		assert.equal(page1.offset, 0);
+		assert.equal(page1.limit, DEFAULT_BROWSE_LIMIT);
+		assert.equal(page1.entries.length, 100);
+		assert.equal(page1.hasMore, true);
+		assert.equal(page1.entries[0].name, 'dir-0000');
+		assert.equal(page1.entries[99].name, 'dir-0099');
+
+		// Second page with custom offset & limit
+		const page2 = await browseDirectory({
+			label: 'Documents',
+			rootPath: largeDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path',
+			offset: 100,
+			limit: 100
+		});
+		assert.equal(page2.entries.length, 100);
+		assert.equal(page2.offset, 100);
+		assert.equal(page2.hasMore, true);
+		assert.equal(page2.entries[0].name, 'dir-0100');
+
+		// Last page
+		const page3 = await browseDirectory({
+			label: 'Documents',
+			rootPath: largeDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path',
+			offset: 200,
+			limit: 100
+		});
+		assert.equal(page3.entries.length, 35);
+		assert.equal(page3.hasMore, false);
+		assert.equal(page3.entries[34].name, 'dir-0234');
+
+		// Limit above MAX_BROWSE_LIMIT (200) is clamped to 200; negative offset clamped to 0
+		const clamped = await browseDirectory({
+			label: 'Documents',
+			rootPath: largeDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path',
+			offset: -10,
+			limit: 500
+		});
+		assert.equal(clamped.offset, 0);
+		assert.equal(clamped.limit, MAX_BROWSE_LIMIT);
+		assert.equal(clamped.entries.length, 200);
+		assert.equal(clamped.hasMore, true);
+
+		// Out-of-range offset returns empty slice with hasMore: false
+		const beyond = await browseDirectory({
+			label: 'Documents',
+			rootPath: largeDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path',
+			offset: 500,
+			limit: 50
+		});
+		assert.deepEqual(beyond.entries, []);
+		assert.equal(beyond.totalCount, 235);
+		assert.equal(beyond.hasMore, false);
+	});
+
+	it('creates lightweight unloaded browser metadata without scanning the filesystem', () => {
+		const missingRoot = join(tempRoot, 'never-scanned-missing-root');
+		const browser = createUnloadedDirectoryBrowser({
+			label: 'Documents',
+			rootPath: missingRoot,
+			currentPath: 'docs',
+			url: baseUrl,
+			queryKey: 'docs_path'
+		});
+		assert.equal(browser.loaded, false);
+		assert.equal(browser.error, null);
+		assert.equal(browser.label, 'Documents');
+		assert.equal(browser.rootPath, missingRoot);
+		assert.equal(browser.currentPath, 'docs');
+		assert.equal(browser.currentLabel, 'docs');
+		assert.deepEqual(browser.entries, []);
+		assert.equal(browser.totalCount, 0);
+		assert.equal(browser.offset, 0);
+		assert.equal(browser.limit, DEFAULT_BROWSE_LIMIT);
+		assert.equal(browser.hasMore, false);
+
+		// Invalid currentPath falls back cleanly to root
+		const invalid = createUnloadedDirectoryBrowser({
+			label: 'Obsidian',
+			rootPath: missingRoot,
+			currentPath: '../escape',
+			url: baseUrl,
+			queryKey: 'obsidian_path'
+		});
+		assert.equal(invalid.currentPath, '');
+		assert.equal(invalid.currentLabel, 'root');
+		assert.equal(invalid.loaded, false);
 	});
 });

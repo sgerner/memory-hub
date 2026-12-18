@@ -1,7 +1,7 @@
 import { fail } from '@sveltejs/kit';
 
 import { loadBackupManifest } from '$lib/server/observability';
-import { browseDirectory } from '$lib/server/filesystem-browser';
+import { browseDirectory, createUnloadedDirectoryBrowser } from '$lib/server/filesystem-browser';
 import { deleteSecret, readSecretsMap, saveSecret } from '$lib/server/secrets';
 import {
 	loadDocumentSettings,
@@ -54,6 +54,8 @@ const secretKeys = new Set(
 );
 
 export const load: PageServerLoad = async ({ url }) => {
+	const hasDocsPath = url.searchParams.has('docs_path');
+	const hasObsidianPath = url.searchParams.has('obsidian_path');
 	const docsPath = url.searchParams.get('docs_path') ?? '';
 	const obsidianPath = url.searchParams.get('obsidian_path') ?? '';
 	const [
@@ -71,20 +73,42 @@ export const load: PageServerLoad = async ({ url }) => {
 		loadObsidianSettings(),
 		loadBackupManifest()
 	]);
-	const documentBrowser = await browseDirectory({
-		label: 'Documents',
-		rootPath: memoryIngestDir,
-		currentPath: docsPath || documentSettings.source_paths[0] || '',
-		url,
-		queryKey: 'docs_path'
-	});
-	const obsidianBrowser = await browseDirectory({
-		label: 'Obsidian',
-		rootPath: memoryObsidianDir,
-		currentPath: obsidianPath || obsidianSettings.vault_path,
-		url,
-		queryKey: 'obsidian_path'
-	});
+	const [documentBrowser, obsidianBrowser] = await Promise.all([
+		hasDocsPath
+			? browseDirectory({
+					label: 'Documents',
+					rootPath: memoryIngestDir,
+					currentPath: docsPath,
+					url,
+					queryKey: 'docs_path'
+				})
+			: Promise.resolve(
+					createUnloadedDirectoryBrowser({
+						label: 'Documents',
+						rootPath: memoryIngestDir,
+						currentPath: documentSettings.source_paths[0] || '',
+						url,
+						queryKey: 'docs_path'
+					})
+				),
+		hasObsidianPath
+			? browseDirectory({
+					label: 'Obsidian',
+					rootPath: memoryObsidianDir,
+					currentPath: obsidianPath,
+					url,
+					queryKey: 'obsidian_path'
+				})
+			: Promise.resolve(
+					createUnloadedDirectoryBrowser({
+						label: 'Obsidian',
+						rootPath: memoryObsidianDir,
+						currentPath: obsidianSettings.vault_path,
+						url,
+						queryKey: 'obsidian_path'
+					})
+				)
+	]);
 
 	return {
 		workerSettings,

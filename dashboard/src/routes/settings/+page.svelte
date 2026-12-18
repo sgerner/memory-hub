@@ -1,13 +1,56 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { afterNavigate, pushState } from '$app/navigation';
+	import { page } from '$app/state';
 	import { flattenBackupManifest } from '$lib/backup-ui';
 	import { toDomIdSlug } from '$lib/dom-id';
+	import {
+		buildSettingsBrowseHref,
+		hasAnyBrowserQueryParam,
+		normalizeBrowserPath,
+		resolveBrowserPathFromUrl,
+		shouldInterceptBrowseClick,
+		type BrowserRoot
+	} from '$lib/settings-browser-navigation';
+	import type { DirectoryBrowser } from '$lib/server/filesystem-browser';
 	import { Accordion } from '@skeletonlabs/skeleton-svelte';
+	import { onMount, untrack } from 'svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade } from 'svelte/transition';
 
 	let { data, form } = $props();
 	let pendingAction = $state<string | null>(null);
+	let currentUrl = $state(untrack(() => new URL(page.url.href)));
+	let openSections = $state<string[]>(
+		untrack(() => (data.documentBrowser.loaded || data.obsidianBrowser.loaded ? ['sources'] : []))
+	);
+	let loadedBrowsers = $state<{
+		documents: DirectoryBrowser | null;
+		obsidian: DirectoryBrowser | null;
+	}>({
+		documents: null,
+		obsidian: null
+	});
+	let loadingBrowsers = $state<{ documents: boolean; obsidian: boolean }>({
+		documents: false,
+		obsidian: false
+	});
+	const browserRequestIds: Record<BrowserRoot, number> = { documents: 0, obsidian: 0 };
+
+	const documentBrowser = $derived(loadedBrowsers.documents ?? data.documentBrowser);
+	const obsidianBrowser = $derived(loadedBrowsers.obsidian ?? data.obsidianBrowser);
+	const defaultDocumentPath = $derived(
+		normalizeBrowserPath(data.documentSettings.source_paths[0] || '')
+	);
+	const defaultObsidianPath = $derived(
+		normalizeBrowserPath(data.obsidianSettings.vault_path || '')
+	);
+
+	const defaultPathForRoot = (root: BrowserRoot) =>
+		root === 'documents' ? defaultDocumentPath : defaultObsidianPath;
+
+	const browserHref = (root: BrowserRoot, targetPath: string) =>
+		buildSettingsBrowseHref(currentUrl, root, targetPath, defaultPathForRoot(root));
 
 	const makeEnhancer = (action: string) => {
 		return () => {
@@ -22,6 +65,158 @@
 	const workerById = (id: string) => data.workerSettings.find((w: { id: string }) => w.id === id);
 	const configuredSecrets = () =>
 		data.enrichmentSecretDefinitions.filter((s: { configured: boolean }) => s.configured).length;
+
+	async function fetchBrowser(root: BrowserRoot, targetPath: string, offset = 0, limit?: number) {
+		const requestId = ++browserRequestIds[root];
+		loadingBrowsers[root] = true;
+		const params = new URLSearchParams({
+			root,
+			path: targetPath,
+			offset: String(Math.max(0, offset))
+		});
+		if (limit !== undefined) {
+			params.set('limit', String(limit));
+		}
+
+		try {
+			const response = await fetch(`/settings/browse?${params.toString()}`);
+			if (!response.ok) {
+				throw new Error(`Could not load directories (${response.status}).`);
+			}
+			const payload = (await response.json()) as DirectoryBrowser;
+			if (requestId === browserRequestIds[root]) {
+				loadedBrowsers[root] = payload;
+			}
+		} catch (error) {
+			if (requestId === browserRequestIds[root]) {
+				const current = root === 'documents' ? documentBrowser : obsidianBrowser;
+				loadedBrowsers[root] = {
+					...current,
+					loaded: true,
+					entries: [],
+					totalCount: 0,
+					hasMore: false,
+					error: error instanceof Error ? error.message : 'Could not load directories.'
+				};
+			}
+		} finally {
+			if (requestId === browserRequestIds[root]) {
+				loadingBrowsers[root] = false;
+			}
+		}
+	}
+
+	function ensureBrowsersLoaded() {
+		const docsDesired = resolveBrowserPathFromUrl(currentUrl, 'documents', defaultDocumentPath);
+		const obsidianDesired = resolveBrowserPathFromUrl(currentUrl, 'obsidian', defaultObsidianPath);
+		const tasks: Promise<void>[] = [];
+		if (
+			(!documentBrowser.loaded || documentBrowser.currentPath !== docsDesired) &&
+			!loadingBrowsers.documents
+		) {
+			tasks.push(fetchBrowser('documents', docsDesired, 0, documentBrowser.limit));
+		}
+		if (
+			(!obsidianBrowser.loaded || obsidianBrowser.currentPath !== obsidianDesired) &&
+			!loadingBrowsers.obsidian
+		) {
+			tasks.push(fetchBrowser('obsidian', obsidianDesired, 0, obsidianBrowser.limit));
+		}
+		if (tasks.length > 0) {
+			void Promise.all(tasks);
+		}
+	}
+
+	function syncBrowserToPath(root: BrowserRoot, desiredPath: string) {
+		const current = root === 'documents' ? documentBrowser : obsidianBrowser;
+		const serverBrowser = root === 'documents' ? data.documentBrowser : data.obsidianBrowser;
+		if (!openSections.includes('sources') && !current.loaded) {
+			return;
+		}
+		if (current.loaded && current.currentPath === desiredPath && current.error === null) {
+			return;
+		}
+		if (
+			serverBrowser.loaded &&
+			serverBrowser.currentPath === desiredPath &&
+			serverBrowser.error === null
+		) {
+			browserRequestIds[root] += 1;
+			loadingBrowsers[root] = false;
+			loadedBrowsers[root] = null;
+			return;
+		}
+		void fetchBrowser(root, desiredPath, 0, current.limit);
+	}
+
+	function syncBrowsersToUrl(nextUrl: URL) {
+		currentUrl = nextUrl;
+		if (hasAnyBrowserQueryParam(nextUrl) && !openSections.includes('sources')) {
+			openSections = [...openSections, 'sources'];
+		}
+		if (openSections.includes('sources')) {
+			syncBrowserToPath(
+				'documents',
+				resolveBrowserPathFromUrl(nextUrl, 'documents', defaultDocumentPath)
+			);
+			syncBrowserToPath(
+				'obsidian',
+				resolveBrowserPathFromUrl(nextUrl, 'obsidian', defaultObsidianPath)
+			);
+		}
+	}
+
+	function handleAccordionChange(details: { value: string[] }) {
+		openSections = details.value;
+		if (details.value.includes('sources')) {
+			ensureBrowsersLoaded();
+		}
+	}
+
+	function handleBrowseClick(event: MouseEvent, root: BrowserRoot, targetPath: string) {
+		if (!shouldInterceptBrowseClick(event)) {
+			return;
+		}
+		event.preventDefault();
+		const current = root === 'documents' ? documentBrowser : obsidianBrowser;
+		const nextHref = browserHref(root, targetPath);
+		const nextUrl = new URL(nextHref, currentUrl.origin);
+		if (nextUrl.href !== window.location.href) {
+			pushState(nextHref, page.state);
+		}
+		currentUrl = nextUrl;
+		void fetchBrowser(root, targetPath, 0, current.limit);
+	}
+
+	function handlePageChange(root: BrowserRoot, nextOffset: number) {
+		const current = root === 'documents' ? documentBrowser : obsidianBrowser;
+		void fetchBrowser(root, current.currentPath, Math.max(0, nextOffset), current.limit);
+	}
+
+	function pageRangeLabel(browser: DirectoryBrowser): string {
+		const start = browser.entries.length === 0 ? 0 : browser.offset + 1;
+		const end = browser.offset + browser.entries.length;
+		return `Showing ${start}–${end} of ${browser.totalCount}`;
+	}
+
+	afterNavigate(({ type }) => {
+		if (type !== 'enter') {
+			syncBrowsersToUrl(new URL(page.url.href));
+		}
+	});
+
+	onMount(() => {
+		if (data.documentBrowser.loaded || data.obsidianBrowser.loaded) {
+			ensureBrowsersLoaded();
+		}
+		const handlePopState = () => {
+			syncBrowsersToUrl(new URL(window.location.href));
+		};
+		window.addEventListener('popstate', handlePopState);
+		return () => {
+			window.removeEventListener('popstate', handlePopState);
+		};
+	});
 </script>
 
 <svelte:head>
@@ -47,7 +242,13 @@
 		</div>
 	{/if}
 
-	<Accordion multiple collapsible defaultValue={[]} class="divide-y divide-surface-800 border-y border-surface-800">
+	<Accordion
+		multiple
+		collapsible
+		value={openSections}
+		onValueChange={handleAccordionChange}
+		class="divide-y divide-surface-800 border-y border-surface-800"
+	>
 
 		<!-- Section 1: Enrichment -->
 		<Accordion.Item value="enrichment">
@@ -421,31 +622,48 @@
 							<div class="flex flex-wrap items-start justify-between gap-3">
 								<div class="min-w-0">
 									<p class="text-sm font-medium uppercase tracking-wider text-surface-300">File Explorer</p>
-									<p class="mt-1 truncate font-mono text-sm text-surface-300">{data.documentBrowser.rootPath}</p>
+									<p class="mt-1 truncate font-mono text-sm text-surface-300">{documentBrowser.rootPath}</p>
 								</div>
-								<a class="btn btn-sm preset-tonal-surface shrink-0" href={data.documentBrowser.rootHref}>root</a>
+								<a
+									class="btn btn-sm preset-tonal-surface shrink-0"
+									href={browserHref('documents', '')}
+									onclick={(event) => handleBrowseClick(event, 'documents', '')}
+								>root</a>
 							</div>
 
-							{#if data.documentBrowser.error}
-								<p class="mt-3 text-sm text-error-400">{data.documentBrowser.error}</p>
+							{#if documentBrowser.error}
+								<p class="mt-3 text-sm text-error-400">{documentBrowser.error}</p>
+							{/if}
+
+							{#if loadingBrowsers.documents && !documentBrowser.loaded}
+								<p class="mt-3 text-sm text-surface-300" role="status">Loading directories…</p>
 							{/if}
 
 							<nav aria-label="Documents browser" class="mt-4 flex flex-wrap items-center gap-1.5 text-sm">
-								{#each data.documentBrowser.breadcrumbs as crumb, idx}
+								{#each documentBrowser.breadcrumbs as crumb, idx}
 									{#if idx > 0}<span class="text-surface-600" aria-hidden="true">/</span>{/if}
-									<a class="text-surface-300 transition-colors hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-primary-400" href={crumb.href}>{crumb.label}</a>
+									<a
+										class="text-surface-300 transition-colors hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-primary-400"
+										href={browserHref('documents', crumb.path)}
+										onclick={(event) => handleBrowseClick(event, 'documents', crumb.path)}
+									>{crumb.label}</a>
 								{/each}
 							</nav>
 
-							<ul class="mt-2 divide-y divide-surface-800">
-								{#each data.documentBrowser.entries as entry}
+							<ul class="mt-2 divide-y divide-surface-800" aria-busy={loadingBrowsers.documents}>
+								{#each documentBrowser.entries as entry}
 									<li class="flex items-center justify-between gap-3 py-3">
 										<span class="flex min-w-0 items-center gap-2 text-sm text-surface-200">
 											<svg class="h-4 w-4 shrink-0 text-surface-300" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" /></svg>
 											<span class="truncate">{entry.name}</span>
 										</span>
 										<span class="flex shrink-0 gap-2">
-											<a class="btn btn-sm preset-tonal-surface" href={entry.href} aria-label="Browse {entry.name}">browse</a>
+											<a
+												class="btn btn-sm preset-tonal-surface"
+												href={browserHref('documents', entry.path)}
+												aria-label="Browse {entry.name}"
+												onclick={(event) => handleBrowseClick(event, 'documents', entry.path)}
+											>browse</a>
 											<form method="POST" action="?/document_source_add" use:enhance={makeEnhancer(`add-doc-${entry.path}`)} aria-busy={actionBusy(`add-doc-${entry.path}`)}>
 												<input type="hidden" name="path" value={entry.path} />
 												<button class="btn btn-sm preset-filled-primary-500" type="submit" aria-label="Add {entry.name}">add</button>
@@ -455,9 +673,35 @@
 								{/each}
 							</ul>
 
+							{#if documentBrowser.totalCount > documentBrowser.limit}
+								<div class="mt-4 flex flex-wrap items-center justify-between gap-3 text-sm">
+									<span class="text-surface-300">{pageRangeLabel(documentBrowser)}</span>
+									<div class="flex gap-2">
+										<button
+											type="button"
+											class="btn btn-sm preset-tonal-surface"
+											aria-label="Previous Documents page"
+											disabled={documentBrowser.offset <= 0 || loadingBrowsers.documents}
+											onclick={() => handlePageChange('documents', documentBrowser.offset - documentBrowser.limit)}
+										>
+											Previous
+										</button>
+										<button
+											type="button"
+											class="btn btn-sm preset-tonal-surface"
+											aria-label="Next Documents page"
+											disabled={!documentBrowser.hasMore || loadingBrowsers.documents}
+											onclick={() => handlePageChange('documents', documentBrowser.offset + documentBrowser.limit)}
+										>
+											Next
+										</button>
+									</div>
+								</div>
+							{/if}
+
 							<div class="flex justify-end pt-4">
 								<form method="POST" action="?/document_source_add" use:enhance={makeEnhancer('add-source')} aria-busy={actionBusy('add-source')}>
-									<input type="hidden" name="path" value={data.documentBrowser.currentPath || '.'} />
+									<input type="hidden" name="path" value={documentBrowser.currentPath || '.'} />
 									<button class="btn preset-filled-primary-500" type="submit" disabled={actionBusy('add-source')}>
 										{actionBusy('add-source') ? '…' : 'add current directory'}
 									</button>
@@ -486,31 +730,48 @@
 							<div class="flex flex-wrap items-start justify-between gap-3">
 								<div class="min-w-0">
 									<p class="text-sm font-medium uppercase tracking-wider text-surface-300">Vault Explorer</p>
-									<p class="mt-1 truncate font-mono text-sm text-surface-300">{data.obsidianBrowser.rootPath}</p>
+									<p class="mt-1 truncate font-mono text-sm text-surface-300">{obsidianBrowser.rootPath}</p>
 								</div>
-								<a class="btn btn-sm preset-tonal-surface shrink-0" href={data.obsidianBrowser.rootHref}>root</a>
+								<a
+									class="btn btn-sm preset-tonal-surface shrink-0"
+									href={browserHref('obsidian', '')}
+									onclick={(event) => handleBrowseClick(event, 'obsidian', '')}
+								>root</a>
 							</div>
 
-							{#if data.obsidianBrowser.error}
-								<p class="mt-3 text-sm text-error-400">{data.obsidianBrowser.error}</p>
+							{#if obsidianBrowser.error}
+								<p class="mt-3 text-sm text-error-400">{obsidianBrowser.error}</p>
+							{/if}
+
+							{#if loadingBrowsers.obsidian && !obsidianBrowser.loaded}
+								<p class="mt-3 text-sm text-surface-300" role="status">Loading directories…</p>
 							{/if}
 
 							<nav aria-label="Obsidian browser" class="mt-4 flex flex-wrap items-center gap-1.5 text-sm">
-								{#each data.obsidianBrowser.breadcrumbs as crumb, idx}
+								{#each obsidianBrowser.breadcrumbs as crumb, idx}
 									{#if idx > 0}<span class="text-surface-600" aria-hidden="true">/</span>{/if}
-									<a class="text-surface-300 transition-colors hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-primary-400" href={crumb.href}>{crumb.label}</a>
+									<a
+										class="text-surface-300 transition-colors hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-primary-400"
+										href={browserHref('obsidian', crumb.path)}
+										onclick={(event) => handleBrowseClick(event, 'obsidian', crumb.path)}
+									>{crumb.label}</a>
 								{/each}
 							</nav>
 
-							<ul class="mt-2 divide-y divide-surface-800">
-								{#each data.obsidianBrowser.entries as entry}
+							<ul class="mt-2 divide-y divide-surface-800" aria-busy={loadingBrowsers.obsidian}>
+								{#each obsidianBrowser.entries as entry}
 									<li class="flex items-center justify-between gap-3 py-3">
 										<span class="flex min-w-0 items-center gap-2 text-sm text-surface-200">
 											<svg class="h-4 w-4 shrink-0 text-surface-300" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" /></svg>
 											<span class="truncate">{entry.name}</span>
 										</span>
 										<span class="flex shrink-0 gap-2">
-											<a class="btn btn-sm preset-tonal-surface" href={entry.href} aria-label="Browse {entry.name}">browse</a>
+											<a
+												class="btn btn-sm preset-tonal-surface"
+												href={browserHref('obsidian', entry.path)}
+												aria-label="Browse {entry.name}"
+												onclick={(event) => handleBrowseClick(event, 'obsidian', entry.path)}
+											>browse</a>
 											<form method="POST" action="?/obsidian_settings" use:enhance={makeEnhancer(`obsidian-${entry.path}`)} aria-busy={actionBusy(`obsidian-${entry.path}`)}>
 												<input type="hidden" name="vault_path" value={entry.path} />
 												<button class="btn btn-sm preset-filled-primary-500" type="submit" aria-label="Select {entry.name}">select</button>
@@ -520,9 +781,35 @@
 								{/each}
 							</ul>
 
+							{#if obsidianBrowser.totalCount > obsidianBrowser.limit}
+								<div class="mt-4 flex flex-wrap items-center justify-between gap-3 text-sm">
+									<span class="text-surface-300">{pageRangeLabel(obsidianBrowser)}</span>
+									<div class="flex gap-2">
+										<button
+											type="button"
+											class="btn btn-sm preset-tonal-surface"
+											aria-label="Previous Obsidian page"
+											disabled={obsidianBrowser.offset <= 0 || loadingBrowsers.obsidian}
+											onclick={() => handlePageChange('obsidian', obsidianBrowser.offset - obsidianBrowser.limit)}
+										>
+											Previous
+										</button>
+										<button
+											type="button"
+											class="btn btn-sm preset-tonal-surface"
+											aria-label="Next Obsidian page"
+											disabled={!obsidianBrowser.hasMore || loadingBrowsers.obsidian}
+											onclick={() => handlePageChange('obsidian', obsidianBrowser.offset + obsidianBrowser.limit)}
+										>
+											Next
+										</button>
+									</div>
+								</div>
+							{/if}
+
 							<div class="flex justify-end pt-4">
 								<form method="POST" action="?/obsidian_settings" use:enhance={makeEnhancer('obsidian-current')} aria-busy={actionBusy('obsidian-current')}>
-									<input type="hidden" name="vault_path" value={data.obsidianBrowser.currentPath || '.'} />
+									<input type="hidden" name="vault_path" value={obsidianBrowser.currentPath || '.'} />
 									<button class="btn preset-filled-primary-500" type="submit" disabled={actionBusy('obsidian-current')}>
 										{actionBusy('obsidian-current') ? '…' : 'use current directory'}
 									</button>

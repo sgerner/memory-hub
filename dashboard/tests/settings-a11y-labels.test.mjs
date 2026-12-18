@@ -253,15 +253,19 @@ test('GET /settings renders safe IMAP IDs, semantic grouping, ul/li source_paths
 			);
 		}
 
-		// 3. File Explorer rows have Browse and Add item-specific aria-labels.
+		// 3. File Explorer and Vault Explorer rows (SSR-loaded via deep link) have item-specific aria-labels.
+		const browseHtmlRes = await fetch(`${baseUrl}/settings?docs_path=gdrive&obsidian_path=.`);
+		assert.equal(browseHtmlRes.status, 200, `Expected 200 from deep-linked /settings; stderr=${stderr}`);
+		const browseHtml = await browseHtmlRes.text();
+
 		for (const entryName of ['invoices', 'reports']) {
 			assert.match(
-				html,
+				browseHtml,
 				new RegExp(`<a\\b[^>]*\\baria-label="Browse ${escapeRegExp(entryName)}"[^>]*>\\s*browse\\s*</a>`),
 				`File Explorer entry "${entryName}" must have aria-label="Browse ${entryName}"`
 			);
 			assert.match(
-				html,
+				browseHtml,
 				new RegExp(`<button\\b[^>]*\\baria-label="Add ${escapeRegExp(entryName)}"[^>]*>\\s*add\\s*</button>`),
 				`File Explorer entry "${entryName}" must have aria-label="Add ${entryName}"`
 			);
@@ -270,12 +274,12 @@ test('GET /settings renders safe IMAP IDs, semantic grouping, ul/li source_paths
 		// 4. Vault Explorer rows have Browse and Select item-specific aria-labels.
 		for (const entryName of ['daily', 'projects']) {
 			assert.match(
-				html,
+				browseHtml,
 				new RegExp(`<a\\b[^>]*\\baria-label="Browse ${escapeRegExp(entryName)}"[^>]*>\\s*browse\\s*</a>`),
 				`Vault Explorer entry "${entryName}" must have aria-label="Browse ${entryName}"`
 			);
 			assert.match(
-				html,
+				browseHtml,
 				new RegExp(`<button\\b[^>]*\\baria-label="Select ${escapeRegExp(entryName)}"[^>]*>\\s*select\\s*</button>`),
 				`Vault Explorer entry "${entryName}" must have aria-label="Select ${entryName}"`
 			);

@@ -3,6 +3,9 @@ import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 import { sanitizeRelativePath } from './memory-hub';
 
+export const DEFAULT_BROWSE_LIMIT = 100;
+export const MAX_BROWSE_LIMIT = 200;
+
 export type BrowserEntry = {
 	name: string;
 	path: string;
@@ -24,8 +27,34 @@ export type DirectoryBrowser = {
 	parentHref: string;
 	breadcrumbs: BrowserBreadcrumb[];
 	entries: BrowserEntry[];
+	totalCount: number;
+	offset: number;
+	limit: number;
+	hasMore: boolean;
+	loaded: boolean;
 	error: string | null;
 };
+
+function normalizeLimit(limit?: number): number {
+	if (typeof limit !== 'number' || !Number.isFinite(limit)) {
+		return DEFAULT_BROWSE_LIMIT;
+	}
+	const floored = Math.floor(limit);
+	if (floored < 1) {
+		return 1;
+	}
+	if (floored > MAX_BROWSE_LIMIT) {
+		return MAX_BROWSE_LIMIT;
+	}
+	return floored;
+}
+
+function normalizeOffset(offset?: number): number {
+	if (typeof offset !== 'number' || !Number.isFinite(offset)) {
+		return 0;
+	}
+	return Math.max(0, Math.floor(offset));
+}
 
 function buildHref(url: URL, key: string, value: string): string {
 	const next = new URLSearchParams(url.searchParams);
@@ -42,14 +71,57 @@ function currentPathLabel(path: string): string {
 	return path ? path : 'root';
 }
 
+export function createUnloadedDirectoryBrowser(options: {
+	label: string;
+	rootPath: string;
+	currentPath: string;
+	url: URL;
+	queryKey: string;
+	limit?: number;
+}): DirectoryBrowser {
+	const { label, rootPath, currentPath, url, queryKey, limit } = options;
+	const safeLimit = normalizeLimit(limit);
+	let browsingPath = '';
+	if (currentPath) {
+		try {
+			const normalized = sanitizeRelativePath(currentPath);
+			browsingPath = normalized === '.' ? '' : normalized;
+		} catch {
+			browsingPath = '';
+		}
+	}
+	const rootHref = buildHref(url, queryKey, '');
+
+	return {
+		label,
+		rootPath,
+		currentPath: browsingPath,
+		currentLabel: currentPathLabel(browsingPath),
+		rootHref,
+		parentHref: rootHref,
+		breadcrumbs: [{ label: 'root', path: '', href: rootHref }],
+		entries: [],
+		totalCount: 0,
+		offset: 0,
+		limit: safeLimit,
+		hasMore: false,
+		loaded: false,
+		error: null
+	};
+}
+
 export async function browseDirectory(options: {
 	label: string;
 	rootPath: string;
 	currentPath: string;
 	url: URL;
 	queryKey: string;
+	offset?: number;
+	limit?: number;
 }): Promise<DirectoryBrowser> {
 	const { label, rootPath, currentPath, url, queryKey } = options;
+	const safeOffset = normalizeOffset(options.offset);
+	const safeLimit = normalizeLimit(options.limit);
 	let browsingPath = '';
 
 	try {
@@ -63,8 +135,7 @@ export async function browseDirectory(options: {
 			throw new Error('Path must stay inside the mounted source root.');
 		}
 
-		const realRoot = await realpath(rootAbsolute);
-		const realTarget = await realpath(targetPath);
+		const [realRoot, realTarget] = await Promise.all([realpath(rootAbsolute), realpath(targetPath)]);
 		const targetRelative = relative(realRoot, realTarget);
 		if (targetRelative === '..' || targetRelative.startsWith(`..${sep}`) || isAbsolute(targetRelative)) {
 			throw new Error('Path must stay inside the mounted source root.');
@@ -75,19 +146,25 @@ export async function browseDirectory(options: {
 			throw new Error('Selected path is not a directory.');
 		}
 
-		const entries = (await readdir(realTarget, { withFileTypes: true }))
+		const directoryNames = (await readdir(realTarget, { withFileTypes: true }))
 			.filter((entry) => entry.isDirectory())
-			.map((entry) => {
-				const childPath = browsingPath ? `${browsingPath}/${entry.name}` : entry.name;
-				return {
-					name: entry.name,
-					path: childPath,
-					href: buildHref(url, queryKey, childPath)
-				};
-			})
-			.sort((left, right) => left.name.localeCompare(right.name));
+			.map((entry) => entry.name)
+			.sort((left, right) => left.localeCompare(right));
 
-		const breadcrumbs: BrowserBreadcrumb[] = [{ label: 'root', path: '', href: buildHref(url, queryKey, '') }];
+		const totalCount = directoryNames.length;
+		const pageNames = directoryNames.slice(safeOffset, safeOffset + safeLimit);
+		const entries: BrowserEntry[] = pageNames.map((name) => {
+			const childPath = browsingPath ? `${browsingPath}/${name}` : name;
+			return {
+				name,
+				path: childPath,
+				href: buildHref(url, queryKey, childPath)
+			};
+		});
+		const hasMore = safeOffset + entries.length < totalCount;
+
+		const rootHref = buildHref(url, queryKey, '');
+		const breadcrumbs: BrowserBreadcrumb[] = [{ label: 'root', path: '', href: rootHref }];
 		if (browsingPath) {
 			const parts = browsingPath.split('/').filter(Boolean);
 			let accumulated = '';
@@ -105,23 +182,34 @@ export async function browseDirectory(options: {
 			rootPath,
 			currentPath: browsingPath,
 			currentLabel: currentPathLabel(browsingPath),
-			rootHref: buildHref(url, queryKey, ''),
+			rootHref,
 			parentHref,
 			breadcrumbs,
 			entries,
+			totalCount,
+			offset: safeOffset,
+			limit: safeLimit,
+			hasMore,
+			loaded: true,
 			error: null
 		};
 	} catch (error) {
 		const message = error instanceof Error ? error.message : `Could not browse ${label.toLowerCase()}.`;
+		const rootHref = buildHref(url, queryKey, '');
 		return {
 			label,
 			rootPath,
 			currentPath: browsingPath,
 			currentLabel: currentPathLabel(browsingPath),
-			rootHref: buildHref(url, queryKey, ''),
-			parentHref: buildHref(url, queryKey, ''),
-			breadcrumbs: [{ label: 'root', path: '', href: buildHref(url, queryKey, '') }],
+			rootHref,
+			parentHref: rootHref,
+			breadcrumbs: [{ label: 'root', path: '', href: rootHref }],
 			entries: [],
+			totalCount: 0,
+			offset: safeOffset,
+			limit: safeLimit,
+			hasMore: false,
+			loaded: true,
 			error: message
 		};
 	}
