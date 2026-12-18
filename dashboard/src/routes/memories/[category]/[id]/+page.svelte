@@ -306,7 +306,7 @@
 						</div>
 
 						{#if supersedeError?.message}
-							<p role="status" class="card preset-tonal-error mt-4 p-3 text-sm">{supersedeError.message}</p>
+							<p id="supersede-error" role="status" class="card preset-tonal-error mt-4 p-3 text-sm">{supersedeError.message}</p>
 						{/if}
 
 						<form
@@ -325,6 +325,7 @@
 									rows="5"
 									aria-required="true"
 									aria-invalid={Boolean(supersedeError)}
+									aria-describedby={supersedeError?.message ? 'supersede-error' : undefined}
 									disabled={pendingSupersede}
 									bind:value={() => draftContent ?? initialContent, (v) => (draftContent = v)}
 								></textarea>

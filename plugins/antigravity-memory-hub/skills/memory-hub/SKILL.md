@@ -10,6 +10,7 @@ Use Memory Hub to keep agents consistent across turns.
 - Call `memory_read` for a bounded character slice (`offset`/`limit`, limit is characters, max 16000) when the full record may be long; page with `offset` instead of repeated full fetches.
 - Call `memory_thread` (emails category only, `limit` is messages, max 30) when you need surrounding messages in an email thread.
 - Call `memory_open` only when the user needs the dashboard link for a memory; share its `url` rather than fetching content.
+- Call `memory_history` to inspect a memory's supersession chain from oldest to newest for any active or inactive revision (`maxHops` default 20, max 50).
 - Call `memory_store` after a fact, preference, decision, or procedure is confirmed and should persist.
 - Use `memory_patch`, `memory_archive`, `memory_forget`, `memory_restore`, and `memory_supersede` for lifecycle updates.
 - Use `memory_overview` and `memory_queue_status` when backlog health affects the task.

@@ -2046,6 +2046,190 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                 with self.assertRaises(worker.DeadLetterLedgerError):
                     worker.load_dead_letters(str(dl_path))
 
+    def test_replay_delete_isolates_malformed_rfc2047_header_parse_error_and_continues(self):
+        from email.errors import HeaderParseError
+
+        malformed_subject = "=?utf-8?b?abcde?="
+        with self.assertRaises(HeaderParseError):
+            worker.decode_header_value(malformed_subject)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            accounts_path = Path(temp_dir) / "accounts.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            accounts_path.write_text(json.dumps([
+                {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+            ]))
+
+            ledger = {"version": 1, "accounts": {}}
+            worker.record_dead_letter(
+                ledger,
+                account_name="acct",
+                folder_name="Spam",
+                uidvalidity="88",
+                uid=10,
+                operation="delete",
+                error="Header parse error (HeaderParseError): Base64 decoding error",
+                subject="Stored Subject 10",
+                message_id="<stored-10@example.test>",
+            )
+            worker.record_dead_letter(
+                ledger,
+                account_name="acct",
+                folder_name="Spam",
+                uidvalidity="88",
+                uid=11,
+                operation="delete",
+                error="HTTP 422: prior delete failure",
+            )
+            worker.save_dead_letters(ledger, str(dl_path))
+
+            malformed_headers = (
+                "Message-ID: <ignored-10@example.test>\r\n"
+                f"Subject: {malformed_subject}\r\n"
+                "From: sender@example.test\r\n"
+                "To: recipient@example.test\r\n"
+                "Date: Thu, 01 Jan 2026 00:00:00 +0000\r\n"
+                "Content-Type: text/plain\r\n\r\n"
+            ).encode("utf-8")
+
+            fake_client = MultiFolderFakeIMAPClient(
+                [("Spam", [b"\\Junk"])],
+                {
+                    "Spam": {
+                        10: (malformed_headers, malformed_headers + b"Body 10"),
+                        11: make_email_bytes(11, subject="Valid Spam 11", message_id="<msg-11@example.test>"),
+                    }
+                },
+                {"Spam": 88},
+            )
+
+            delete_payloads = []
+
+            class FakeSession:
+                def post(self, url, json=None, timeout=None, headers=None):
+                    if not url.endswith("/delete-email"):
+                        raise AssertionError(f"Unexpected URL: {url}")
+                    delete_payloads.append(dict(json))
+                    return FakeResponse(200, {"deleted": 1})
+
+            with patch.object(worker, "ACCOUNTS_PATH", str(accounts_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "session", FakeSession()):
+                stats = worker.replay_dead_letters(dead_letter_path=str(dl_path))
+
+            self.assertEqual(stats["attempted"], 2)
+            self.assertEqual(stats["replayed"], 2)
+            self.assertEqual(stats["removed"], 2)
+            self.assertEqual(stats["transient_failures"], 0)
+            self.assertEqual(stats["permanent_failures"], 0)
+            self.assertEqual(stats["remaining"], 0)
+
+            self.assertEqual(len(delete_payloads), 2)
+            self.assertEqual(delete_payloads[0]["account"], "acct")
+            self.assertEqual(delete_payloads[0]["folder"], "Spam")
+            self.assertEqual(delete_payloads[0]["uid"], "10")
+            self.assertEqual(delete_payloads[0]["uidvalidity"], "88")
+            self.assertEqual(delete_payloads[0]["subject"], "Stored Subject 10")
+            self.assertEqual(delete_payloads[0]["message_id"], "stored-10@example.test")
+            self.assertEqual(delete_payloads[0]["sender"], "")
+            self.assertEqual(delete_payloads[0]["receiver"], "")
+            self.assertEqual(delete_payloads[0]["date"], "")
+
+            self.assertEqual(delete_payloads[1]["account"], "acct")
+            self.assertEqual(delete_payloads[1]["folder"], "Spam")
+            self.assertEqual(delete_payloads[1]["uid"], "11")
+            self.assertEqual(delete_payloads[1]["uidvalidity"], "88")
+            self.assertEqual(delete_payloads[1]["subject"], "Valid Spam 11")
+            self.assertEqual(delete_payloads[1]["message_id"], "msg-11@example.test")
+
+            persisted = json.loads(dl_path.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["accounts"], {})
+
+    def test_replay_delete_imap_transport_error_aborts_folder_and_keeps_entries_for_retry(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            accounts_path = Path(temp_dir) / "accounts.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            accounts_path.write_text(json.dumps([
+                {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+            ]))
+
+            ledger = {"version": 1, "accounts": {}}
+            for uid in (10, 11):
+                worker.record_dead_letter(
+                    ledger,
+                    account_name="acct",
+                    folder_name="Spam",
+                    uidvalidity="88",
+                    uid=uid,
+                    operation="delete",
+                    error="HTTP 422: prior delete failure",
+                )
+            worker.record_dead_letter(
+                ledger,
+                account_name="acct",
+                folder_name="Trash",
+                uidvalidity="99",
+                uid=20,
+                operation="delete",
+                error="HTTP 422: prior delete failure",
+            )
+            worker.save_dead_letters(ledger, str(dl_path))
+
+            fetched_uids = []
+
+            class FaultyDeleteFetchIMAPClient(MultiFolderFakeIMAPClient):
+                def fetch(self, uids, items):
+                    fetched_uids.append((self.current_folder, list(uids)))
+                    if self.current_folder == "Spam":
+                        raise OSError("imap fetch timeout")
+                    return super().fetch(uids, items)
+
+            fake_client = FaultyDeleteFetchIMAPClient(
+                [("Spam", [b"\\Junk"]), ("Trash", [b"\\Trash"])],
+                {
+                    "Spam": {
+                        10: make_email_bytes(10),
+                        11: make_email_bytes(11),
+                    },
+                    "Trash": {
+                        20: make_email_bytes(20),
+                    },
+                },
+                {"Spam": 88, "Trash": 99},
+            )
+
+            deleted_uids = []
+
+            class FakeSession:
+                def post(self, url, json=None, timeout=None, headers=None):
+                    if not url.endswith("/delete-email"):
+                        raise AssertionError(f"Unexpected URL: {url}")
+                    deleted_uids.append(int(json["uid"]))
+                    return FakeResponse(200, {"deleted": 1})
+
+            with patch.object(worker, "ACCOUNTS_PATH", str(accounts_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "session", FakeSession()):
+                stats = worker.replay_dead_letters(dead_letter_path=str(dl_path))
+
+            self.assertEqual(stats["attempted"], 2)
+            self.assertEqual(stats["replayed"], 1)
+            self.assertEqual(stats["removed"], 1)
+            self.assertEqual(stats["transient_failures"], 1)
+            self.assertEqual(stats["remaining"], 2)
+            self.assertEqual(fetched_uids, [("Spam", [10]), ("Trash", [20])])
+            self.assertEqual(deleted_uids, [20])
+
+            persisted = json.loads(dl_path.read_text(encoding="utf-8"))
+            self.assertNotIn("Trash", persisted["accounts"]["acct"])
+            spam_epoch = persisted["accounts"]["acct"]["Spam"]["88"]
+            self.assertIn("10", spam_epoch)
+            self.assertIn("11", spam_epoch)
+            self.assertTrue(spam_epoch["10"].get("last_replayed_at"))
+            self.assertNotIn("last_replayed_at", spam_epoch["11"])
+
 
 if __name__ == "__main__":
     unittest.main()

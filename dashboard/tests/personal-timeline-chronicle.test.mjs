@@ -1,0 +1,327 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import net from 'node:net';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const dashboardDir = path.resolve(__dirname, '..');
+const serverEntry = path.join(dashboardDir, 'build', 'index.js');
+
+const PASSWORD = 'test-password-123';
+const HUB_TOKEN = 'test-hub-token';
+const authHeader = 'Basic ' + Buffer.from(`memory:${PASSWORD}`).toString('base64');
+
+function getFreePort() {
+	return new Promise((resolve, reject) => {
+		const srv = net.createServer();
+		srv.unref();
+		srv.on('error', reject);
+		srv.listen(0, '127.0.0.1', () => {
+			const addr = srv.address();
+			if (!addr || typeof addr === 'string') {
+				srv.close(() => reject(new Error('Failed to allocate port')));
+				return;
+			}
+			const { port } = addr;
+			srv.close(() => resolve(port));
+		});
+	});
+}
+
+async function waitForServer(baseUrl, proc, headers = {}) {
+	const deadline = Date.now() + 15000;
+	while (Date.now() < deadline) {
+		if (proc.exitCode !== null) throw new Error(`Dashboard exited early with code ${proc.exitCode}`);
+		try {
+			const res = await fetch(`${baseUrl}/`, { headers });
+			if (res.ok || res.status === 401) return;
+		} catch {
+			// still starting
+		}
+		await new Promise((r) => setTimeout(r, 150));
+	}
+	throw new Error('Timed out waiting for dashboard server');
+}
+
+const fetchStubSource = `
+const origFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+	const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+	if (url === 'http://personal-hub:3122/tools/atlas') {
+		const body = JSON.parse(String(init?.body || '{}'));
+		if (body.action !== 'timeline') {
+			return new Response(JSON.stringify({ items: [] }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+		const args = body.args || {};
+		return new Response(JSON.stringify({
+			items: [
+				{
+					id: 'msg-409',
+					category: 'emails',
+					title: 'Re: Revised architecture document timing',
+					text: 'Riley Chen confirmed that the updated Atlas architecture review will be delivered on March 20 following the schema alignment sync.',
+					provenance: 'mail: thread-409',
+					occurred_at: '2026-03-14T15:00:00Z',
+					people: args.person ? [args.person] : ['Riley Chen'],
+					projects: ['Atlas']
+				},
+				{
+					id: 'doc-101',
+					category: 'documents',
+					title: 'Atlas milestone kickoff notes',
+					text: 'Initial milestone schedule established during the Q1 kickoff, targeting March 15 for the revised architecture specification.',
+					provenance: 'docs: atlas-review.md',
+					occurred_at: '2026-03-01T09:00:00Z',
+					people: args.person ? [args.person] : ['Riley Chen'],
+					projects: ['Atlas']
+				}
+			]
+		}), {
+			status: 200,
+			headers: { 'content-type': 'application/json' }
+		});
+	}
+	if (url === 'http://personal-hub:3122/tools/chronicle') {
+		const body = JSON.parse(String(init?.body || '{}'));
+		const args = body.args || {};
+
+		if (args.person === 'FailChronicle') {
+			return new Response(JSON.stringify({ error: 'chronicle offline' }), {
+				status: 503,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+
+		if (args.person === 'EmptyChronicle') {
+			return new Response(JSON.stringify({ items: [], count: 0 }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+
+		if (body.action === 'asof') {
+			if (args.at !== '2026-04-01' || args.person !== 'Riley') {
+				return new Response(JSON.stringify({ error: 'unexpected asof args', args }), { status: 400 });
+			}
+			return new Response(JSON.stringify({
+				at: '2026-04-01T00:00:00Z',
+				as_of: '2026-04-01T00:00:00Z',
+				items: [
+					{
+						id: 'assert-v2',
+						assertion_id: 'assert-v2',
+						subject: 'Atlas',
+						predicate: 'delivery_date',
+						value: '2026-03-20',
+						valid_from: '2026-03-14T15:00:00Z',
+						valid_to: null,
+						recorded_at: '2026-03-14T15:10:00Z',
+						supersedes: 'assert-v1',
+						superseded_by: null,
+						current: true,
+						conflict: true,
+						source: { category: 'emails', id: 'msg-409' },
+						evidence: {
+							source: { category: 'emails', id: 'msg-409' },
+							text: 'Moved revised document deadline to March 20.',
+							references: [{ category: 'emails', id: 'msg-409' }]
+						}
+					}
+				]
+			}), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+
+		if (body.action === 'history') {
+			if (args.project === 'Atlas') {
+				return new Response(JSON.stringify({
+					items: [
+						{
+							id: 'assert-proj-1',
+							assertion_id: 'assert-proj-1',
+							subject: 'Atlas',
+							predicate: 'owner',
+							value: 'Riley',
+							valid_from: '2026-03-01T00:00:00Z',
+							valid_to: null,
+							recorded_at: '2026-03-01T00:00:00Z',
+							supersedes: null,
+							superseded_by: null,
+							current: true,
+							conflict: false,
+							evidence: {
+								source: { category: 'documents', id: 'doc-101' },
+								text: 'Assigned Atlas ownership to Riley.',
+								references: [{ category: 'documents', id: 'doc-101' }]
+							}
+						}
+					]
+				}), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+
+			if (args.person !== 'Riley') {
+				return new Response(JSON.stringify({ error: 'unexpected history args', args }), { status: 400 });
+			}
+
+			return new Response(JSON.stringify({
+				items: [
+					{
+						id: 'assert-v1',
+						assertion_id: 'assert-v1',
+						subject: 'Atlas',
+						predicate: 'delivery_date',
+						value: '2026-03-15',
+						valid_from: '2026-03-01T09:00:00Z',
+						valid_to: '2026-03-14T15:00:00Z',
+						recorded_at: '2026-03-01T09:05:00Z',
+						supersedes: null,
+						superseded_by: 'assert-v2',
+						current: false,
+						conflict: false,
+						source: { category: 'documents', id: 'doc-101' },
+						evidence: {
+							source: { category: 'documents', id: 'doc-101' },
+							text: 'Requested revised document by March 15.',
+							references: [{ category: 'documents', id: 'doc-101' }]
+						}
+					},
+					{
+						id: 'assert-v2',
+						assertion_id: 'assert-v2',
+						subject: 'Atlas',
+						predicate: 'delivery_date',
+						value: '2026-03-20',
+						valid_from: '2026-03-14T15:00:00Z',
+						valid_to: null,
+						recorded_at: '2026-03-14T15:10:00Z',
+						supersedes: 'assert-v1',
+						superseded_by: null,
+						current: true,
+						conflict: true,
+						source: { category: 'emails', id: 'msg-409' },
+						evidence: {
+							source: { category: 'emails', id: 'msg-409' },
+							text: 'Moved revised document deadline to March 20.',
+							references: [{ category: 'emails', id: 'msg-409' }]
+						}
+					}
+				]
+			}), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	}
+	return origFetch(input, init);
+};
+`;
+
+const fetchStubImport = `data:text/javascript,${encodeURIComponent(fetchStubSource)}`;
+
+test('Personal Hub Timeline renders inline Chronicle lineage, supports as_of, and degrades gracefully on Chronicle errors', async (t) => {
+	const port = await getFreePort();
+	const baseUrl = `http://127.0.0.1:${port}`;
+	const stderrChunks = [];
+
+	const proc = spawn(process.execPath, ['--import', fetchStubImport, serverEntry], {
+		cwd: dashboardDir,
+		env: {
+			...process.env,
+			HOST: '127.0.0.1',
+			PORT: String(port),
+			ORIGIN: baseUrl,
+			MEMORY_DASHBOARD_PASSWORD: PASSWORD,
+			HUB_DASHBOARD_TOKEN: HUB_TOKEN
+		},
+		stdio: ['ignore', 'pipe', 'pipe']
+	});
+	proc.stderr.on('data', (chunk) => stderrChunks.push(chunk));
+	t.after(() => {
+		if (proc.exitCode === null) proc.kill('SIGTERM');
+	});
+
+	await waitForServer(baseUrl, proc, { authorization: authHeader });
+
+	// 1. Timeline with person=Riley fetches atlas.timeline + chronicle.history and renders Chronicle above Atlas
+	const historyRes = await fetch(`${baseUrl}/personal?view=Timeline&person=Riley`, {
+		headers: { authorization: authHeader }
+	});
+	assert.equal(historyRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const historyHtml = await historyRes.text();
+
+	assert.match(historyHtml, /data-testid="chronicle-lineage"/, 'renders Chronicle lineage section');
+	assert.match(historyHtml, /Chronicle fact lineage/, 'renders Chronicle heading');
+	assert.match(historyHtml, /2 fact versions for Riley/, 'renders version count and person scope');
+	assert.match(historyHtml, />Current</, 'renders Current status badge');
+	assert.match(historyHtml, />Conflict</, 'renders Conflict status badge');
+	assert.match(historyHtml, />Superseded</, 'renders Superseded status badge');
+	assert.match(historyHtml, /Valid 2026-03-14 to present/, 'renders open validity interval');
+	assert.match(historyHtml, /Valid 2026-03-01 to 2026-03-14/, 'renders closed validity interval');
+	assert.match(historyHtml, /Atlas · delivery_date — 2026-03-20/, 'renders current fact heading');
+	assert.match(historyHtml, /Atlas · delivery_date — 2026-03-15/, 'renders superseded fact heading');
+	assert.match(historyHtml, /href="#chronicle-assert-v1"/, 'renders supersession anchor link');
+	assert.match(historyHtml, /href="#chronicle-assert-v2"/, 'renders superseded_by anchor link');
+	assert.match(historyHtml, /href="\/memories\/emails\/msg-409"/, 'renders Chronicle evidence link');
+	assert.match(historyHtml, /Moved revised document deadline to March 20\./, 'renders evidence text');
+	assert.match(historyHtml, /Re: Revised architecture document timing/, 'renders Atlas timeline item');
+
+	const chronicleIdx = historyHtml.indexOf('data-testid="chronicle-lineage"');
+	const atlasIdx = historyHtml.indexOf('Re: Revised architecture document timing');
+	assert.ok(chronicleIdx > 0 && atlasIdx > chronicleIdx, 'Chronicle lineage renders above Atlas timeline');
+
+	// Filter form preserves person and includes As of date input
+	assert.match(historyHtml, /<input type="hidden" name="person" value="Riley"/, 'preserves person in GET form');
+	assert.match(historyHtml, /id="timeline-as-of"[^>]*name="as_of"[^>]*type="date"/, 'renders As of date input');
+
+	// 2. Timeline with person=Riley&as_of=2026-04-01 calls chronicle.asof with at: "2026-04-01"
+	const asOfRes = await fetch(`${baseUrl}/personal?view=Timeline&person=Riley&as_of=2026-04-01`, {
+		headers: { authorization: authHeader }
+	});
+	assert.equal(asOfRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const asOfHtml = await asOfRes.text();
+	assert.match(asOfHtml, /1 fact version for Riley as of 2026-04-01/, 'renders as_of subtitle');
+	assert.match(asOfHtml, /value="2026-04-01"/, 'preserves as_of value in date input');
+	assert.match(asOfHtml, /Atlas · delivery_date — 2026-03-20/, 'renders as_of matching version');
+	assert.doesNotMatch(asOfHtml, /Atlas · delivery_date — 2026-03-15/, 'omits versions outside as_of point');
+	assert.match(asOfHtml, /Re: Revised architecture document timing/, 'keeps Atlas timeline intact');
+
+	// 3. Timeline with project=Atlas forwards project filter to Chronicle
+	const projectRes = await fetch(`${baseUrl}/personal?view=Timeline&project=Atlas`, {
+		headers: { authorization: authHeader }
+	});
+	assert.equal(projectRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const projectHtml = await projectRes.text();
+	assert.match(projectHtml, /1 fact version for Atlas/, 'renders project scope subtitle');
+	assert.match(projectHtml, /Atlas · owner — Riley/, 'renders project Chronicle fact');
+	assert.match(projectHtml, /Project: Atlas/, 'renders active project filter chip');
+
+	// 4. Chronicle failure degrades gracefully with HTTP 200, non-blocking notice, and Atlas timeline visible
+	const failRes = await fetch(`${baseUrl}/personal?view=Timeline&person=FailChronicle`, {
+		headers: { authorization: authHeader }
+	});
+	assert.equal(failRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const failHtml = await failRes.text();
+	assert.match(failHtml, /data-testid="chronicle-unavailable"/, 'renders non-blocking Chronicle failure notice');
+	assert.match(failHtml, /Re: Revised architecture document timing/, 'keeps Atlas timeline visible on Chronicle error');
+	assert.doesNotMatch(failHtml, /This view is unavailable\./, 'does not replace page with full view error');
+
+	// 5. Empty Chronicle (no error) omits failure notice and renders Atlas timeline cleanly
+	const emptyRes = await fetch(`${baseUrl}/personal?view=Timeline&person=EmptyChronicle`, {
+		headers: { authorization: authHeader }
+	});
+	assert.equal(emptyRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const emptyHtml = await emptyRes.text();
+	assert.doesNotMatch(emptyHtml, /data-testid="chronicle-unavailable"/, 'omits failure notice when Chronicle is empty');
+	assert.doesNotMatch(emptyHtml, /data-testid="chronicle-lineage"/, 'omits empty Chronicle panel when no as_of filter');
+	assert.match(emptyHtml, /Re: Revised architecture document timing/, 'renders Atlas timeline when Chronicle is empty');
+});
