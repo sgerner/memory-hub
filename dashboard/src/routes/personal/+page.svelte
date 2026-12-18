@@ -2,6 +2,11 @@
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import {
+		buildTimelineHref,
+		formatChronicleSubtitle,
+		normalizeChronicleItems
+	} from '$lib/chronicle-lineage';
+	import {
 		formatFocusDiagnostics,
 		formatRecallDiagnostics,
 		formatScoreBreakdown,
@@ -36,6 +41,14 @@
 		...(recallDiagnostics?.drops ?? []).map((drop) => drop.label),
 		...(focusDiagnostics?.drops ?? []).map((drop) => drop.label)
 	]);
+	const chronicleItems = $derived(
+		data.view === 'Timeline' ? normalizeChronicleItems(data.chronicle?.items) : []
+	);
+	const chronicleSubtitle = $derived(
+		data.view === 'Timeline'
+			? formatChronicleSubtitle(chronicleItems.length, data.timelineFilters ?? {}, data.chronicle?.asOf)
+			: ''
+	);
 
 	function handleWindowKeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape' && moreOpen) {
@@ -115,6 +128,110 @@
 			</div>
 		</section>
 	{:else}
+		{#if data.view==='Timeline'}
+			<form method="GET" aria-label="Timeline filters" class="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-surface-800 bg-surface-900/60 px-4 py-3" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
+				<input type="hidden" name="view" value="Timeline"/>
+				{#if data.timelineFilters?.person}<input type="hidden" name="person" value={data.timelineFilters.person}/>{/if}
+				{#if data.timelineFilters?.project}<input type="hidden" name="project" value={data.timelineFilters.project}/>{/if}
+				{#if data.timelineFilters?.query}<input type="hidden" name="query" value={data.timelineFilters.query}/>{/if}
+				{#if data.timelineFilters?.category}<input type="hidden" name="category" value={data.timelineFilters.category}/>{/if}
+				<div class="flex flex-wrap items-center gap-3">
+					{#if data.timelineFilters?.person}
+						<span class="badge preset-tonal-primary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium">
+							<span>Person: {data.timelineFilters.person}</span>
+							<a href={buildTimelineHref(data.timelineFilters, 'person')} aria-label="Remove person filter" class="leading-none hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">×</a>
+						</span>
+					{/if}
+					{#if data.timelineFilters?.project}
+						<span class="badge preset-tonal-primary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium">
+							<span>Project: {data.timelineFilters.project}</span>
+							<a href={buildTimelineHref(data.timelineFilters, 'project')} aria-label="Remove project filter" class="leading-none hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">×</a>
+						</span>
+					{/if}
+					<div class="flex items-center gap-2">
+						<label class="text-xs font-medium text-surface-300" for="timeline-as-of">As of</label>
+						<input id="timeline-as-of" name="as_of" type="date" value={data.timelineFilters?.as_of || ''} class="input w-auto px-2.5 py-1 text-sm tabular-nums"/>
+						{#if data.timelineFilters?.as_of}
+							<a href={buildTimelineHref(data.timelineFilters, 'as_of')} class="text-xs font-medium text-surface-300 underline-offset-4 hover:text-surface-100 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Clear</a>
+						{/if}
+					</div>
+				</div>
+				<button type="submit" class="btn preset-filled-primary-500 min-h-9 px-4 text-sm">Apply</button>
+			</form>
+
+			{#if data.chronicle?.error}
+				<p role="status" data-testid="chronicle-unavailable" class="mt-6 border-l-2 border-warning-400 pl-4 text-sm text-surface-300">
+					Chronicle fact lineage is unavailable right now. Showing Atlas timeline records.
+				</p>
+			{:else if chronicleItems.length > 0 || data.chronicle?.asOf}
+				<section aria-labelledby="chronicle-lineage-heading" data-testid="chronicle-lineage" class="mt-6 rounded-xl border border-surface-800 bg-surface-900/50 p-5 sm:p-6" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300 }}>
+					<div class="space-y-1">
+						<h2 id="chronicle-lineage-heading" class="text-lg font-semibold tracking-tight text-surface-100">Chronicle fact lineage</h2>
+						<p class="text-sm text-surface-400 tabular-nums">{chronicleSubtitle}</p>
+					</div>
+					{#if chronicleItems.length > 0}
+						<div class="mt-4 divide-y divide-surface-800">
+							{#each chronicleItems as version}
+								<article id={version.anchorId ?? undefined} class="space-y-2.5 py-4 first:pt-2 last:pb-0">
+									<div class="flex flex-wrap items-center justify-between gap-2">
+										<div class="flex flex-wrap items-center gap-2">
+											<span class="badge {version.isCurrent ? 'preset-tonal-primary' : 'preset-tonal'} text-xs">{version.statusLabel}</span>
+											{#if version.conflict}
+												<span class="badge preset-tonal-warning text-xs">Conflict</span>
+											{/if}
+											<span class="text-xs text-surface-400 tabular-nums">{version.validityLabel}</span>
+										</div>
+										{#if version.sourceLinks.length > 0}
+											<div class="flex flex-wrap items-center gap-3">
+												{#each version.sourceLinks as source, idx}
+													<a href={source.href} class="text-xs font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">
+														{idx === 0 && version.sourceLinks.length === 1 ? 'Open source ↗' : `${source.label} ↗`}
+													</a>
+												{/each}
+											</div>
+										{/if}
+									</div>
+									<h3 class="text-base font-medium tracking-tight text-surface-100 tabular-nums">{version.heading}</h3>
+									{#if version.supersedes || version.supersededBy}
+										<p class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-400">
+											{#if version.supersedes}
+												<span>
+													Supersedes
+													{#if version.supersedes.href}
+														<a href={version.supersedes.href} class="font-mono text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline">{version.supersedes.id}</a>
+													{:else}
+														<span class="font-mono text-surface-300">{version.supersedes.id}</span>
+													{/if}
+												</span>
+											{/if}
+											{#if version.supersededBy}
+												<span>
+													Superseded by
+													{#if version.supersededBy.href}
+														<a href={version.supersededBy.href} class="font-mono text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline">{version.supersededBy.id}</a>
+													{:else}
+														<span class="font-mono text-surface-300">{version.supersededBy.id}</span>
+													{/if}
+												</span>
+											{/if}
+										</p>
+									{/if}
+									{#if version.evidenceText}
+										<blockquote class="max-w-3xl border-l-2 {version.isCurrent ? 'border-primary-500' : 'border-surface-700'} pl-4 text-sm leading-6 text-surface-300">
+											{version.evidenceText}
+										</blockquote>
+									{/if}
+								</article>
+							{/each}
+						</div>
+					{:else}
+						<p class="mt-4 text-sm text-surface-400">No Chronicle facts valid as of {data.chronicle?.asOf}.</p>
+					{/if}
+				</section>
+			{/if}
+
+			<h2 class="mt-8 mb-3 text-lg font-semibold tracking-tight text-surface-100">Atlas timeline</h2>
+		{/if}
 		{#if data.view==='Library'}
 			<form method="GET" class="flex flex-col gap-3 py-10 sm:flex-row sm:items-center" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
 				<input type="hidden" name="view" value="Library"/>
