@@ -490,7 +490,7 @@ def test_schema_cache_invalidates_when_db_file_replaced_and_bypasses_memory(db, 
 
     create(db, title="first")
     with sqlite3.connect(db) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == work_items._SCHEMA_VERSION
 
     # Replace the file at the exact same path with a fresh empty SQLite file (new inode)
     replacement = tmp_path / "replacement.db"
@@ -503,11 +503,129 @@ def test_schema_cache_invalidates_when_db_file_replaced_and_bypasses_memory(db, 
     created = create(db, title="after-replace")
     assert created["item"]["title"] == "after-replace"
     with sqlite3.connect(db) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == work_items._SCHEMA_VERSION
 
     # :memory: must always bypass _INITIALIZED and create schema on every call
     before_cache = dict(work_items._INITIALIZED)
     assert run(":memory:", "alice", "list", {})["total"] == 0
     assert run(":memory:", "alice", "list", {})["total"] == 0
     assert dict(work_items._INITIALIZED) == before_cache
+
+
+def test_brief_uses_partial_index_for_unfiltered_and_owner_filtered_queries(db):
+    import work_items
+
+    for status in work_items._BRIEF_TERMINAL_STATUSES:
+        create(db, title=f"term-{status}", status=status, owner="alice")
+    create(db, title="alice-open", status="open", owner="alice")
+    create(db, title="bob-blocked", status="blocked", owner="bob")
+
+    unfiltered = work_items.brief(db, {"limit": 10})
+    assert unfiltered["unresolved"] == 2
+    assert {i["title"] for i in unfiltered["items"]} == {"alice-open", "bob-blocked"}
+
+    filtered = work_items.brief(db, {"owner": "alice", "limit": 10})
+    assert filtered["unresolved"] == 1
+    assert [i["title"] for i in filtered["items"]] == ["alice-open"]
+
+    conn = work_items._connect(db)
+    try:
+        base_where = f"status NOT IN ({work_items._BRIEF_TERMINAL_STATUSES_SQL})"
+        unfiltered_plan = " ".join(
+            row["detail"]
+            for row in conn.execute(
+                f"""EXPLAIN QUERY PLAN
+                SELECT id, title, kind, version, owner, due_date, status, next_step,
+                       count(*) OVER () AS total
+                FROM work_items
+                WHERE {base_where}
+                ORDER BY CASE WHEN due_date < ? THEN 0
+                              WHEN status='blocked' THEN 1
+                              WHEN due_date IS NOT NULL THEN 2 ELSE 3 END,
+                         due_date, updated_at DESC, id
+                LIMIT ?""",
+                ("2026-01-02", 8),
+            ).fetchall()
+        )
+        assert "idx_work_items_brief_unresolved" in unfiltered_plan, unfiltered_plan
+
+        filtered_plan = " ".join(
+            row["detail"]
+            for row in conn.execute(
+                f"""EXPLAIN QUERY PLAN
+                SELECT id, title, kind, version, owner, due_date, status, next_step,
+                       count(*) OVER () AS total
+                FROM work_items
+                WHERE {base_where} AND owner = ?
+                ORDER BY CASE WHEN due_date < ? THEN 0
+                              WHEN status='blocked' THEN 1
+                              WHEN due_date IS NOT NULL THEN 2 ELSE 3 END,
+                         due_date, updated_at DESC, id
+                LIMIT ?""",
+                ("alice", "2026-01-02", 8),
+            ).fetchall()
+        )
+        assert "idx_work_items_brief_unresolved" in filtered_plan, filtered_plan
+        assert "owner=?" in filtered_plan, filtered_plan
+    finally:
+        conn.close()
+
+
+def test_schema_v1_migrates_to_v2_and_adds_partial_index(tmp_path, monkeypatch):
+    import sqlite3
+    import work_items
+
+    v1_db = tmp_path / "v1_work.sqlite"
+    with sqlite3.connect(str(v1_db)) as raw:
+        for stmt in work_items._SCHEMA_STATEMENTS:
+            if "idx_work_items_brief_unresolved" in stmt:
+                continue
+            raw.execute(stmt)
+        raw.execute("PRAGMA user_version = 1")
+        raw.execute(
+            """INSERT INTO work_items (
+                id, kind, title, description, status, owner, due_date, next_step,
+                evidence_json, tags_json, metadata_json, priority_json, version,
+                created_by, updated_by, created_at, updated_at, idempotency_key
+            ) VALUES
+                ('w-1', 'task', 'still-open', '', 'open', 'alice', NULL, NULL,
+                 '[]', '[]', '{}', '{}', 1, 'alice', 'alice',
+                 '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', NULL),
+                ('w-2', 'task', 'already-done', '', 'done', 'alice', NULL, NULL,
+                 '[]', '[]', '{}', '{}', 1, 'alice', 'alice',
+                 '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', NULL)
+            """
+        )
+        raw.commit()
+        indexes_before = {
+            r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "idx_work_items_brief_unresolved" not in indexes_before
+
+    # First read migrates schema from v1 to v2 and creates the partial index
+    res = work_items.brief(str(v1_db), {"owner": "alice", "limit": 8})
+    assert res["unresolved"] == 1
+    assert [i["title"] for i in res["items"]] == ["still-open"]
+
+    with sqlite3.connect(str(v1_db)) as raw:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 2
+        indexes_after = {
+            r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "idx_work_items_brief_unresolved" in indexes_after
+
+    # Subsequent reads must skip DDL
+    traced_sql = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(traced_sql.append)
+        return conn
+
+    monkeypatch.setattr(work_items.sqlite3, "connect", tracing_connect)
+    work_items.brief(str(v1_db), {"limit": 8})
+    upper_sql = [s.strip().upper() for s in traced_sql]
+    assert not any(s.startswith("CREATE ") for s in upper_sql), traced_sql
+    assert not any("JOURNAL_MODE" in s for s in upper_sql), traced_sql
 

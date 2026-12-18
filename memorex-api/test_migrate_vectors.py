@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import math
 import os
 import signal
 import sys
@@ -2004,6 +2005,30 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(fake_redis.set_calls), 1)
                 self.assertEqual(fake_redis.set_calls[0][0], "memorex:search:gen:agent")
                 self.assertEqual(conn.close_count, 1)
+
+    def test_average_embeddings_rejects_zero_norm_and_non_finite(self):
+        self.assertEqual(mv.average_embeddings([]), [])
+        self.assertEqual(mv.average_embeddings([[]]), [])
+        self.assertEqual(mv.average_embeddings([[0.0, 0.0, 0.0]]), [])
+        self.assertEqual(mv.average_embeddings([[1.0, 0.0], [-1.0, 0.0]]), [])
+        self.assertEqual(mv.average_embeddings([[float("nan"), 1.0]]), [])
+        self.assertEqual(mv.average_embeddings([[float("inf"), 1.0]]), [])
+        self.assertEqual(mv.average_embeddings([[float("-inf"), 1.0]]), [])
+        self.assertEqual(mv.average_embeddings([[1.0, 0.0], [float("nan"), 0.0]]), [])
+        self.assertEqual(mv.average_embeddings([[1e200, 1e200]]), [])
+        self.assertEqual(mv.average_embeddings([[1e308, 0.0], [1e308, 0.0]]), [])
+
+        self.assertEqual(mv.average_embeddings([[3.0, 4.0]]), [3.0, 4.0])
+        avg = mv.average_embeddings([[1.0, 0.0], [0.0, 1.0]])
+        self.assertEqual(len(avg), 2)
+        self.assertAlmostEqual(avg[0], math.sqrt(0.5), places=6)
+        self.assertAlmostEqual(avg[1], math.sqrt(0.5), places=6)
+
+    async def test_get_embedding_rejects_zero_norm_and_non_finite_provider_vectors(self):
+        for bad_embedding in ([0.0, 0.0], [float("nan"), 1.0], [float("inf"), 0.0]):
+            session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": bad_embedding}))
+            with self.assertRaises(mv.TransientEmbeddingError):
+                await mv.get_embedding(session, "hello world")
 
 if __name__ == "__main__":
     unittest.main()

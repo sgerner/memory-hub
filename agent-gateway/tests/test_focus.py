@@ -553,3 +553,82 @@ def test_short_token_rating_isolation_and_blank_or_punctuation_queries(tmp_path)
     assert hb != empty_hash
 
 
+def test_short_token_natural_language_stopwords_filtered(tmp_path):
+    path = tmp_path / "focus.sqlite"
+
+    def call(action="context", **args):
+        return focus.run(path, "alpha", action, args)
+
+    # Natural-language short-token questions reject unrelated summaries containing
+    # common 1-2 char English stopwords ("is", "in", "on", "to", "of", "it").
+    cases = [
+        ("What is AI?", "AI model evaluation notes", "The lunch menu is in the kitchen"),
+        ("Where is CI?", "CI build pipeline status", "The meeting is on Tuesday to review it"),
+        ("What is in Go?", "Go concurrency patterns", "Coffee is in the breakroom of building B"),
+        ("What is C++?", "C++ memory safety guidelines", "The report is ready for review"),
+    ]
+    for idx, (query, matching_summary, unrelated_summary) in enumerate(cases):
+        res = call(
+            query=query,
+            results=[
+                {"id": f"u1-{idx}", "summary": unrelated_summary},
+                {"id": f"u2-{idx}", "summary": "Status is green in production"},
+                {"id": f"m-{idx}", "summary": matching_summary},
+            ],
+            ms=8,
+            explain=True,
+        )
+        assert [h["id"] for h in res["results"]] == [f"m-{idx}"]
+        assert res["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 2
+
+    # Technical 1-2 char tokens remain preserved in short_tokens().
+    for token in ("go", "c", "r", "id", "db", "ui", "ai", "ci", "cd", "pr", "c++"):
+        assert token in focus.short_tokens(f"What is in {token}?")
+
+    # Cross-phrasing query_hash equivalence and rating reuse between "What is AI?" and "AI".
+    ai_hits = [{"id": "ai-1", "summary": "AI inference latency notes"}]
+    nl_first = call(query="What is AI?", results=ai_hits, ms=9, explain=True)
+    bare_first = call(query="AI", results=ai_hits, ms=9, explain=True)
+    assert nl_first["depth"] == 2
+    assert bare_first["depth"] == 2
+
+    with sqlite3.connect(path) as db:
+        nl_hash = db.execute(
+            "SELECT query_hash FROM impressions WHERE id=?", (nl_first["id"],)
+        ).fetchone()[0]
+        bare_hash = db.execute(
+            "SELECT query_hash FROM impressions WHERE id=?", (bare_first["id"],)
+        ).fetchone()[0]
+    assert nl_hash == bare_hash
+    assert nl_hash == focus.fingerprint({"v": "short", "tokens": ["ai"]})
+
+    call("rate", id=nl_first["id"], rating="irrelevant")
+    bare_after_rate = call(query="AI", results=ai_hits, ms=9, explain=True)
+    assert bare_after_rate["depth"] == 1
+    assert bare_after_rate["explanation"]["focus"]["rating_adjusted"] is True
+
+    # Stopword-only short query produces an empty fallback set and falls through to
+    # the raw-query branch without stopword-based lexical filtering.
+    assert focus.short_tokens("is it in") == set()
+    stopword_only = call(
+        query="is it in",
+        results=[{"id": "s1", "summary": "Quarterly roadmap draft"}],
+        ms=7,
+        explain=True,
+    )
+    assert [h["id"] for h in stopword_only["results"]] == ["s1"]
+    assert stopword_only["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 0
+    with sqlite3.connect(path) as db:
+        sw_hash = db.execute(
+            "SELECT query_hash FROM impressions WHERE id=?", (stopword_only["id"],)
+        ).fetchone()[0]
+    assert sw_hash == focus.fingerprint({"v": "raw", "query": "is it in"})
+    assert sw_hash != focus.fingerprint([])
+
+    # Privacy invariant: no plaintext queries or summaries persisted in SQLite.
+    raw_db = path.read_bytes()
+    for text in (b"What is AI?", b"is it in", b"breakroom", b"concurrency"):
+        assert text not in raw_db
+
+
+
