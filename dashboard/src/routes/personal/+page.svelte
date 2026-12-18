@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
+	import { toDomIdSlug } from '$lib/dom-id';
 	import {
 		formatFocusDiagnostics,
 		formatRecallDiagnostics,
@@ -171,6 +172,8 @@
 				{@const date=(item.recorded_at || item.occurred_at)?.slice(0,10)}
 				{@const meta=[item.category || item.kind || item.actor,date,item.status].filter(Boolean).join(' · ')}
 				{@const scoreSummary=data.view==='Ask' && item.explanation ? resolveRowScore({category:item.category ?? '',id:item.id,explanation:item.explanation}) : null}
+				{@const itemLabel=item.name?.trim() || item.title?.trim() || item.query?.trim() || item.summary?.trim() || item.body?.name?.trim() || item.id?.trim() || `item ${i + 1}`}
+				{@const itemHeadingId=`personal-item-${toDomIdSlug(item.id || itemLabel, i)}-title`}
 				<article class="py-10" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
 					{#if meta || item.provenance || scoreSummary?.label}
 						<div class="flex flex-wrap items-center justify-between gap-2">
@@ -188,7 +191,7 @@
 							{/if}
 						</div>
 					{/if}
-					<h2 class="mt-4 text-lg font-semibold leading-snug tracking-tight text-surface-100">{item.name || item.title || item.query || item.summary || item.body?.name}</h2>
+					<h2 id={itemHeadingId} class="mt-4 text-lg font-semibold leading-snug tracking-tight text-surface-100">{item.name || item.title || item.query || item.summary || item.body?.name}</h2>
 					{#if item.name && (data.view==='People' || data.view==='Projects')}
 						<p class="mt-3"><a href={'/personal?view=Timeline&'+(data.view==='People'?'person':'project')+'='+encodeURIComponent(item.name)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View timeline · {item.source_count} sources</a></p>
 					{/if}
@@ -229,16 +232,16 @@
 						<pre tabindex="0" role="region" aria-label={item.body.name ? `Proposed file change for ${item.body.name}` : 'Proposed file change preview'} class="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words bg-surface-900 p-5 text-sm leading-6 text-surface-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">{item.body.content}</pre>
 					{/if}
 					{#if ['Inbox','Approvals','Research'].includes(data.view)}
-						<form method="POST" class="mt-6 flex flex-wrap gap-2">
+						<form method="POST" aria-labelledby={itemHeadingId} class="mt-6 flex flex-wrap gap-2">
 							<input type="hidden" name="id" value={item.id}/>
 							{#if data.view==='Research'}
-								<button name="intent" value="stop" class="btn preset-tonal text-sm">Stop watching</button>
+								<button name="intent" value="stop" aria-label="Stop watching {itemLabel}" class="btn preset-tonal text-sm">Stop watching</button>
 							{:else if data.view==='Approvals'}
 								<input type="hidden" name="intent" value="change"/>
-								<button name="decision" value="approve" class="btn preset-filled-primary-500 text-sm">Apply change</button><button name="decision" value="reject" class="btn preset-tonal text-sm">Reject</button>
+								<button name="decision" value="approve" aria-label="Apply change for {itemLabel}" class="btn preset-filled-primary-500 text-sm">Apply change</button><button name="decision" value="reject" aria-label="Reject {itemLabel}" class="btn preset-tonal text-sm">Reject</button>
 							{:else}
 								<input type="hidden" name="intent" value="review"/>
-								<button name="decision" value="accept" class="btn preset-filled-primary-500 text-sm">Accept</button><button name="decision" value="dismiss" class="btn preset-tonal text-sm">Dismiss</button>
+								<button name="decision" value="accept" aria-label="Accept {itemLabel}" class="btn preset-filled-primary-500 text-sm">Accept</button><button name="decision" value="dismiss" aria-label="Dismiss {itemLabel}" class="btn preset-tonal text-sm">Dismiss</button>
 							{/if}
 						</form>
 					{/if}
