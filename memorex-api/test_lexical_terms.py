@@ -312,6 +312,9 @@ class SearchPipelineTests(unittest.TestCase):
             def execute(self, sql, params=None):
                 self.executed.append((sql, params))
 
+            def fetchone(self):
+                return None
+
             def fetchall(self):
                 return [{"column_name": c} for c in (set(main.BASE_TABLE_COLUMNS) | set(main.CONTROL_COLUMNS.keys()))]
 
