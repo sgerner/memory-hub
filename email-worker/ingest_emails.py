@@ -3113,7 +3113,11 @@ def replay_dead_letters(
 
                             if operation == "delete":
                                 try:
-                                    header_map = fetch_message_headers(client, [uid])
+                                    if fetch_message_headers is _DEFAULT_FETCH_MESSAGE_HEADERS:
+                                        header_map, header_parse_errors = fetch_message_headers_with_errors(client, [uid])
+                                    else:
+                                        header_map = fetch_message_headers(client, [uid])
+                                        header_parse_errors = {}
                                     selected_after = client.select_folder(current_folder, readonly=True)
                                 except Exception as error:
                                     logger.warning(
@@ -3143,7 +3147,18 @@ def replay_dead_letters(
                                     )
                                     folder_abort = True
                                     break
-                                summary = header_map.get(uid) or {}
+                                if uid in header_parse_errors:
+                                    logger.warning(
+                                        "Replay: header parse failed for %s/%s UID %s (%s); "
+                                        "falling back to stored entry metadata for delete",
+                                        acct_name,
+                                        current_folder,
+                                        uid,
+                                        type(header_parse_errors[uid]).__name__,
+                                    )
+                                    summary = {}
+                                else:
+                                    summary = header_map.get(uid) or {}
                                 result = _normalize_push_result(delete_from_memory({
                                     "account_name": acct_name,
                                     "uid": uid,
