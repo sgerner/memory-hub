@@ -7,6 +7,7 @@
 		formatScoreBreakdown,
 		resolveRowScore
 	} from '$lib/recall-explain';
+	import { contextualActionLabel } from '$lib/a11y-links';
 
 	let {data, form} = $props();
 	const reducedMotion = $derived(prefersReducedMotion.current);
@@ -168,6 +169,7 @@
 		<div class="divide-y divide-surface-800 border-t border-surface-800">
 			{#each (data.view==='Ask'?form?.answer?.results:data.result.items) || [] as item, i}
 				{@const href=link(item.category,item.id)}
+				{@const itemLabel=item.name || item.title || item.query || item.summary || item.body?.name}
 				{@const date=(item.recorded_at || item.occurred_at)?.slice(0,10)}
 				{@const meta=[item.category || item.kind || item.actor,date,item.status].filter(Boolean).join(' · ')}
 				{@const scoreSummary=data.view==='Ask' && item.explanation ? resolveRowScore({category:item.category ?? '',id:item.id,explanation:item.explanation}) : null}
@@ -188,15 +190,15 @@
 							{/if}
 						</div>
 					{/if}
-					<h2 class="mt-4 text-lg font-semibold leading-snug tracking-tight text-surface-100">{item.name || item.title || item.query || item.summary || item.body?.name}</h2>
+					<h2 class="mt-4 text-lg font-semibold leading-snug tracking-tight text-surface-100">{itemLabel}</h2>
 					{#if item.name && (data.view==='People' || data.view==='Projects')}
-						<p class="mt-3"><a href={'/personal?view=Timeline&'+(data.view==='People'?'person':'project')+'='+encodeURIComponent(item.name)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View timeline · {item.source_count} sources</a></p>
+						<p class="mt-3"><a href={'/personal?view=Timeline&'+(data.view==='People'?'person':'project')+'='+encodeURIComponent(item.name)} aria-label={contextualActionLabel(`View timeline · ${item.source_count ?? ''} sources`, item.name)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View timeline · {item.source_count} sources</a></p>
 					{/if}
 					{#if item.projects?.length || item.people?.length}
 						<p class="mt-3 text-sm text-surface-300">{[...(item.projects || []), ...(item.people || [])].join(' · ')}</p>
 					{/if}
 					{#if item.text}<p class="mt-4 max-w-3xl text-sm leading-7 text-surface-300">{item.text.slice(0,360)}</p>{/if}
-					{#if href}<p class="mt-5"><a href={href} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Open source ↗</a></p>{/if}
+					{#if href}<p class="mt-5"><a href={href} aria-label={contextualActionLabel('Open source', itemLabel)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Open source <span aria-hidden="true">↗</span></a></p>{/if}
 					{#if data.view==='Ask' && item.explanation}
 						<details class="group mt-3">
 							<summary class="btn preset-tonal min-h-11 w-fit cursor-pointer list-none px-3 text-sm [&::-webkit-details-marker]:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">
@@ -221,7 +223,7 @@
 					{#each (Array.isArray(item.evidence) ? item.evidence : item.results || []) as proof}
 						{@const source=link(proof.category,proof.id)}
 						<blockquote class="mt-5 max-w-3xl border-l-2 border-primary-500 pl-4 text-sm leading-7 text-surface-300">{proof.excerpt}</blockquote>
-						{#if source}<p class="mt-2"><a href={source} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View evidence ↗</a></p>{/if}
+						{#if source}<p class="mt-2"><a href={source} aria-label={contextualActionLabel('View evidence', ['title' in proof && typeof proof.title === 'string' ? proof.title : undefined, proof.excerpt, itemLabel])} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View evidence <span aria-hidden="true">↗</span></a></p>{/if}
 					{/each}
 					{#if item.body}
 						<p class="mt-5 text-sm text-surface-300">{item.body.operation} · {item.body.root} / {item.body.name}</p>

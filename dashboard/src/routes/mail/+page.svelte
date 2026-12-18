@@ -9,6 +9,7 @@
 		replyHrefForMessage,
 		type MailPageParams
 	} from '$lib/mail';
+	import { contextualActionLabel } from '$lib/a11y-links';
 
 	let { data, form } = $props();
 
@@ -259,9 +260,17 @@
 
 						{#if message.isIndexed && message.memory_id}
 							<div class="mt-4 flex flex-wrap items-center gap-2">
-								<a class="btn preset-tonal-surface" href={message.href}>read message</a>
+								<a
+									class="btn preset-tonal-surface"
+									href={message.href}
+									aria-label={contextualActionLabel('Read message', message.subject)}>read message</a
+								>
 								{#if replyHrefForMessage(message, pageParams)}
-									<a class="btn preset-tonal-surface" href={replyHrefForMessage(message, pageParams)}>reply</a>
+									<a
+										class="btn preset-tonal-surface"
+										href={replyHrefForMessage(message, pageParams)}
+										aria-label={contextualActionLabel('Reply', message.subject)}>reply</a
+									>
 								{/if}
 
 								<form method="POST" action="?/archive" use:enhance={makeEnhancer(`archive-${key}`)}>
