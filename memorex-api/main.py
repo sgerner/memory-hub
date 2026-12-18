@@ -2605,6 +2605,7 @@ _DEFAULT_SEARCH_CATEGORY_PARALLEL = search_category_parallel
 BASE_TABLE_COLUMNS = frozenset({"id", "document", "embedding", "created_at", "updated_at"})
 OUTBOX_CATEGORIES = frozenset({"agent", "emails", "documents", "obsidian", "code"})
 OUTBOX_TRIGGER_NAME = "hub_change_event"
+OUTBOX_UPDATE_TRIGGER_NAME = "hub_change_event_update"
 CONTROL_COLUMNS = {
     "embedding_source_text": "TEXT",
     "embedding_status": "TEXT",
@@ -2632,9 +2633,11 @@ def _ensure_outbox_trigger(cur, category: str, table_name: str) -> bool:
         SELECT n.nspname AS schema_name
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
-        WHERE p.proname = 'hub_notify'
+        WHERE p.proname IN ('hub_notify', 'hub_notify_update')
           AND p.pronargs = 0
           AND n.nspname = current_schema()
+        GROUP BY n.nspname
+        HAVING count(DISTINCT p.proname) = 2
         LIMIT 1
         """
     )
@@ -2651,13 +2654,14 @@ def _ensure_outbox_trigger(cur, category: str, table_name: str) -> bool:
         FROM pg_trigger t
         JOIN pg_class c ON c.oid = t.tgrelid
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE t.tgname = %s
+        WHERE t.tgname IN (%s, %s)
           AND NOT t.tgisinternal
           AND c.relname = %s
           AND n.nspname = %s
+        HAVING count(DISTINCT t.tgname) = 2
         LIMIT 1
         """,
-        (OUTBOX_TRIGGER_NAME, table_name, notify_schema),
+        (OUTBOX_TRIGGER_NAME, OUTBOX_UPDATE_TRIGGER_NAME, table_name, notify_schema),
     )
     trigger_row = cur.fetchone()
     if isinstance(trigger_row, dict) and trigger_row.get("exists"):
@@ -2666,8 +2670,14 @@ def _ensure_outbox_trigger(cur, category: str, table_name: str) -> bool:
     quoted_schema = '"' + notify_schema.replace('"', '""') + '"'
     cur.execute(
         f"CREATE OR REPLACE TRIGGER {OUTBOX_TRIGGER_NAME} "
-        f"AFTER INSERT OR DELETE OR UPDATE ON {quoted_schema}.{table_name} "
+        f"AFTER INSERT OR DELETE ON {quoted_schema}.{table_name} "
         f"FOR EACH ROW EXECUTE FUNCTION {quoted_schema}.hub_notify('{category}')"
+    )
+    cur.execute(
+        f"CREATE OR REPLACE TRIGGER {OUTBOX_UPDATE_TRIGGER_NAME} "
+        f"AFTER UPDATE ON {quoted_schema}.{table_name} "
+        f"REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows "
+        f"FOR EACH STATEMENT EXECUTE FUNCTION {quoted_schema}.hub_notify_update('{category}')"
     )
     return True
 

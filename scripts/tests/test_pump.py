@@ -162,6 +162,7 @@ def test_install_seed_partial_schema(tmp_path, monkeypatch):
     pump["main"]()
 
     assert any("CREATE OR REPLACE FUNCTION hub_notify()" in q for q in queries)
+    assert any("CREATE OR REPLACE FUNCTION hub_notify_update()" in q for q in queries)
     inserts = [q for q in queries if q.lstrip().startswith("INSERT INTO hub_pending")]
     assert len(inserts) == 1
     assert "FROM memory_emails" in inserts[0]
@@ -718,6 +719,7 @@ def test_install_reports_installed_and_skipped_tables(tmp_path, monkeypatch, cap
         in out
     )
     assert any("CREATE OR REPLACE FUNCTION hub_notify()" in q for q in queries)
+    assert any("CREATE OR REPLACE FUNCTION hub_notify_update()" in q for q in queries)
 
 
 def test_reconcile_triggers_noop_when_all_present(monkeypatch):
@@ -734,6 +736,8 @@ def test_reconcile_triggers_noop_when_all_present(monkeypatch):
     assert len(queries) == 1
     assert "pg_trigger" in queries[0]
     assert "hub_notify" in queries[0]
+    assert "hub_notify_update" in queries[0]
+    assert "hub_change_event_update" in queries[0]
     assert "CREATE OR REPLACE TRIGGER" not in queries[0]
 
 
@@ -768,12 +772,16 @@ def test_reconcile_triggers_attaches_and_backfills_missing_table(monkeypatch, ca
     assert "SET LOCAL lock_timeout = '2s'" in code_sql
     assert "pg_trigger" in code_sql
     assert "memory_code" in code_sql
+    assert "CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION %I.hub_notify(%L)" in code_sql
+    assert "CREATE OR REPLACE TRIGGER hub_change_event_update AFTER UPDATE ON %I REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION %I.hub_notify_update(%L)" in code_sql
     assert "INSERT INTO hub_pending(category,source_id,historical)" in code_sql
     assert "SELECT 'code',id,true FROM memory_code WHERE lifecycle_status IS NULL OR lifecycle_status='active'" in code_sql
     assert "ON CONFLICT DO NOTHING" in code_sql
 
     docs_sql = reconcile_sqls[1]
     assert "memory_documents" in docs_sql
+    assert "CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION %I.hub_notify(%L)" in docs_sql
+    assert "CREATE OR REPLACE TRIGGER hub_change_event_update AFTER UPDATE ON %I REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION %I.hub_notify_update(%L)" in docs_sql
     assert "SELECT 'documents',id,true FROM memory_documents" in docs_sql
     assert "WHERE lifecycle_status" not in docs_sql
     assert "ON CONFLICT DO NOTHING" in docs_sql
