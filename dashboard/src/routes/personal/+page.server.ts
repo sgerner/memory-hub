@@ -1,5 +1,6 @@
 import { env } from '$env/dynamic/private';
 import { fail } from '@sveltejs/kit';
+import type { ChronicleState, ChronicleVersion, TimelineFilters } from '$lib/chronicle-lineage';
 import type { HitExplanation, RecallExplanation } from '$lib/recall-explain';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -17,8 +18,9 @@ type Row = {
 type Result = {subscriptions?: Row[]; items?: Row[]; results?: Row[]; id?: string; partial?: boolean; status?: string;
 	explanation?: RecallExplanation | null;
 	calls?: number; abstained?: number; p95_ms?: number; bytes?: number; ratings?: Record<string,number>};
+type ChronicleResult = { items?: ChronicleVersion[] };
 
-async function call(tool:string, action:string, args:Record<string,unknown>={}):Promise<Result> {
+async function call<T = Result>(tool:string, action:string, args:Record<string,unknown>={}):Promise<T> {
 	if (!env.HUB_DASHBOARD_TOKEN) throw new Error('Unavailable');
 	const response = await fetch('http://personal-hub:3122/tools/'+tool,{
 		method:'POST', redirect:'error', signal:AbortSignal.timeout(25000),
@@ -41,18 +43,70 @@ export const load:PageServerLoad = async ({url})=>{
 	const view = Object.hasOwn(views,requested) ? requested : 'Today';
 	const [tool,action] = views[view];
 	const base = {view,views:Object.keys(views)};
+	if (view === 'Timeline') {
+		const filters:Record<string,string> = {};
+		for (const key of ['person','project','query','category']) {
+			const value = url.searchParams.get(key)?.trim();
+			if (value) filters[key] = value.slice(0,256);
+		}
+		const asOf = url.searchParams.get('as_of')?.trim().slice(0,64) || '';
+		const timelineFilters: TimelineFilters = {
+			person: filters.person || '',
+			project: filters.project || '',
+			query: filters.query || '',
+			category: filters.category || '',
+			as_of: asOf
+		};
+		const chronicleArgs: Record<string,string> = {};
+		if (filters.person) chronicleArgs.person = filters.person;
+		if (filters.project) chronicleArgs.project = filters.project;
+		if (asOf) chronicleArgs.at = asOf;
+		const chronicleMode: ChronicleState['mode'] = asOf ? 'asof' : 'history';
+
+		const [atlasOutcome, chronicleOutcome] = await Promise.allSettled([
+			call<Result>(tool, action, filters),
+			call<ChronicleResult>('chronicle', chronicleMode, chronicleArgs)
+		]);
+
+		const chronicle: ChronicleState =
+			chronicleOutcome.status === 'fulfilled'
+				? {
+						items: Array.isArray(chronicleOutcome.value.items) ? chronicleOutcome.value.items : [],
+						mode: chronicleMode,
+						asOf: asOf || null,
+						error: false
+					}
+				: {
+						items: [],
+						mode: chronicleMode,
+						asOf: asOf || null,
+						error: true
+					};
+
+		if (atlasOutcome.status === 'rejected') {
+			return {...base,result:{} as Result,chronicle,timelineFilters,error:true};
+		}
+		const result = atlasOutcome.value;
+		return {
+			...base,
+			result:{...result,items:result.items ?? result.subscriptions},
+			chronicle,
+			timelineFilters,
+			error:false
+		};
+	}
 	try {
 		const filters:Record<string,string>={};
-        if (view==='Timeline' || view==='Library') {
+        if (view==='Library') {
             for(const key of ['person','project','query','category']) {
                 const value=url.searchParams.get(key);
                 if(value) filters[key]=value.slice(0,256);
             }
         }
         const result = tool ? await call(tool,action,filters) : {};
-		return {...base,result:{...result,items:result.items ?? result.subscriptions},error:false};
+		return {...base,result:{...result,items:result.items ?? result.subscriptions},chronicle:null as ChronicleState | null,timelineFilters:null as TimelineFilters | null,error:false};
 	} catch {
-		return {...base,result:{} as Result,error:true};
+		return {...base,result:{} as Result,chronicle:null as ChronicleState | null,timelineFilters:null as TimelineFilters | null,error:true};
 	}
 };
 

@@ -130,8 +130,8 @@ test('GET /settings sets WCAG 2.2 H98 autocomplete attributes on all IMAP creden
 		const html = await htmlRes.text();
 
 		const expectedInputs = [
-			{ id: 'euser-Work Mailbox', autocomplete: 'username' },
-			{ id: 'epw-Work Mailbox', autocomplete: 'new-password' },
+			{ id: 'euser-work-mailbox-0', autocomplete: 'username' },
+			{ id: 'epw-work-mailbox-0', autocomplete: 'new-password' },
 			{ id: 'new-euser', autocomplete: 'username' },
 			{ id: 'new-epw', autocomplete: 'current-password' }
 		];
