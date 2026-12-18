@@ -11,35 +11,44 @@ CREATE TABLE IF NOT EXISTS hub_pending (
 CREATE UNIQUE INDEX IF NOT EXISTS hub_revision ON hub_pending(revision);
 CREATE INDEX IF NOT EXISTS hub_due ON hub_pending(due,revision);
 CREATE OR REPLACE FUNCTION hub_notify() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE
-    expr text;
-    changed boolean := false;
 BEGIN
-    IF TG_OP = 'UPDATE' THEN
-        SELECT string_agg(
-            format('(($1).%I IS DISTINCT FROM ($2).%I)', attname, attname),
-            ' OR '
-            ORDER BY attnum
-        )
-        INTO expr
-        FROM pg_catalog.pg_attribute
-        WHERE attrelid = TG_RELID
-          AND attnum > 0
-          AND NOT attisdropped
-          AND attname = ANY (ARRAY[
-              'document','lifecycle_status','date','title','subject',
-              'project','sender','enrichment_project','enrichment_people'
-          ]);
-        IF expr IS NOT NULL THEN
-            EXECUTE 'SELECT ' || expr INTO changed USING OLD, NEW;
-        END IF;
-        IF changed IS NOT TRUE THEN
-            RETURN NULL;
-        END IF;
-    END IF;
     INSERT INTO hub_pending(category,source_id) VALUES (TG_ARGV[0],COALESCE(NEW.id, OLD.id))
     ON CONFLICT(category,source_id) DO UPDATE SET
       revision=excluded.revision, historical=false, attempts=0, due=now();
+    RETURN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION hub_notify_update() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    expr text;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM new_rows) THEN
+        RETURN NULL;
+    END IF;
+    SELECT string_agg(
+        format('(o.%I IS DISTINCT FROM n.%I)', attname, attname),
+        ' OR '
+        ORDER BY attnum
+    )
+    INTO expr
+    FROM pg_catalog.pg_attribute
+    WHERE attrelid = TG_RELID
+      AND attnum > 0
+      AND NOT attisdropped
+      AND attname = ANY (ARRAY[
+          'document','lifecycle_status','date','title','subject',
+          'project','sender','enrichment_project','enrichment_people'
+      ]);
+    IF expr IS NULL THEN
+        RETURN NULL;
+    END IF;
+    EXECUTE format(
+        'INSERT INTO hub_pending(category,source_id) '
+        'SELECT $1, n.id FROM new_rows n JOIN old_rows o ON o.id = n.id WHERE %s '
+        'ORDER BY n.id '
+        'ON CONFLICT(category,source_id) DO UPDATE SET '
+        'revision=excluded.revision, historical=false, attempts=0, due=now()',
+        expr
+    ) USING TG_ARGV[0];
     RETURN NULL;
 END $$;
 DO $$
@@ -56,8 +65,11 @@ BEGIN
             RAISE NOTICE 'outbox: skipped absent table %', tbl;
             CONTINUE;
         END IF;
-        EXECUTE format('CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE OR UPDATE ON %I
+        EXECUTE format('CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE ON %I
             FOR EACH ROW EXECUTE FUNCTION %I.hub_notify(%L)',tbl,current_schema(),cat);
+        EXECUTE format('CREATE OR REPLACE TRIGGER hub_change_event_update AFTER UPDATE ON %I
+            REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+            FOR EACH STATEMENT EXECUTE FUNCTION %I.hub_notify_update(%L)',tbl,current_schema(),cat);
         installed := array_append(installed, tbl);
     END LOOP;
     RAISE NOTICE 'outbox: installed=[%] skipped=[%]',

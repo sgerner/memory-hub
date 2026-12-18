@@ -106,18 +106,19 @@ def reconcile_triggers():
             SELECT 1
             FROM pg_proc p
             JOIN pg_namespace n ON n.oid = p.pronamespace
-            WHERE p.proname = 'hub_notify'
+            WHERE p.proname IN ('hub_notify', 'hub_notify_update')
               AND p.pronargs = 0
               AND n.nspname = current_schema()
+            HAVING count(DISTINCT p.proname) = 2
         )
           AND to_regclass('memory_' || cat) IS NOT NULL
-          AND NOT EXISTS (
-            SELECT 1
+          AND (
+            SELECT count(DISTINCT tgname)
             FROM pg_trigger
             WHERE tgrelid = to_regclass('memory_' || cat)
-              AND tgname = 'hub_change_event'
+              AND tgname IN ('hub_change_event', 'hub_change_event_update')
               AND NOT tgisinternal
-          )"""
+          ) < 2"""
     )
     reconciled = []
     for cat in missing:
@@ -137,14 +138,18 @@ def reconcile_triggers():
                     tbl text := 'memory_{cat}';
                     tbl_oid regclass := to_regclass('memory_{cat}');
                 BEGIN
-                    IF tbl_oid IS NOT NULL AND NOT EXISTS (
-                        SELECT 1 FROM pg_trigger
+                    IF tbl_oid IS NOT NULL AND (
+                        SELECT count(DISTINCT tgname) FROM pg_trigger
                         WHERE tgrelid = tbl_oid
-                          AND tgname = 'hub_change_event'
+                          AND tgname IN ('hub_change_event', 'hub_change_event_update')
                           AND NOT tgisinternal
-                    ) THEN
+                    ) < 2 THEN
                         EXECUTE format(
-                            'CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE OR UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION %I.hub_notify(%L)',
+                            'CREATE OR REPLACE TRIGGER hub_change_event AFTER INSERT OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION %I.hub_notify(%L)',
+                            tbl, current_schema(), '{cat}'
+                        );
+                        EXECUTE format(
+                            'CREATE OR REPLACE TRIGGER hub_change_event_update AFTER UPDATE ON %I REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION %I.hub_notify_update(%L)',
                             tbl, current_schema(), '{cat}'
                         );
                     END IF;
