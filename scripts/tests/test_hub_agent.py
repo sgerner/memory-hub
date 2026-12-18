@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -38,6 +39,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 "authorization": self.headers.get("Authorization"),
                 "accept": self.headers.get("Accept"),
                 "content_type": self.headers.get("Content-Type"),
+                "cookie": self.headers.get("Cookie"),
                 "body": body,
                 "json": json.loads(body) if body else None,
             }
@@ -56,6 +58,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self._record(b"")
+        if getattr(self.server, "drop_next_get", False):
+            self.server.drop_next_get = False
+            self.close_connection = True
+            return
         if self.path == "/capabilities":
             self._send(200, {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]})
         else:
@@ -77,6 +83,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send(500, {"detail": f"boom for {auth}"})
         elif self.path == "/tools/redir":
             self._send(302, raw=b"", headers={"Location": "/tools/echo"})
+        elif self.path == "/tools/big":
+            self._send(200, raw=b'{"data":"' + (b"x" * 2048) + b'"}')
+        elif self.path == "/tools/cookie":
+            self._send(200, {"ok": True}, headers={"Set-Cookie": "sid=should-not-replay; Path=/"})
+        elif self.path == "/tools/drop-after":
+            self._send(200, {"ok": True})
+            # Simulate server closing an idle keep-alive socket without sending Connection: close.
+            self.close_connection = True
+        elif self.path == "/tools/drop-before":
+            self.close_connection = True
+            return
         elif self.path == "/mcp":
             self._mcp(payload)
         else:
@@ -88,6 +105,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
         mode = getattr(self.server, "mcp_mode", "json")
         if method == "notifications/initialized":
             self._send(202, raw=b"")
+            return
+        if mode == "drop-before":
+            self.close_connection = True
             return
         if mode == "redirect":
             self._send(302, raw=b"", headers={"Location": "/mcp"})
@@ -120,9 +140,38 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self._send(200, message)
 
 
+class CountingThreadingHTTPServer(ThreadingHTTPServer):
+    def __init__(self, server_address, handler_cls):
+        super().__init__(server_address, handler_cls)
+        self._conn_lock = threading.Lock()
+        self._close_cond = threading.Condition(self._conn_lock)
+        self.connection_count = 0
+        self.closed_count = 0
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        with self._conn_lock:
+            self.connection_count += 1
+        return sock, addr
+
+    def shutdown_request(self, request):
+        try:
+            super().shutdown_request(request)
+        finally:
+            with self._close_cond:
+                self.closed_count += 1
+                self._close_cond.notify_all()
+
+    def wait_closed(self, expected: int, timeout: float = 2.0) -> bool:
+        with self._close_cond:
+            return self._close_cond.wait_for(
+                lambda: self.closed_count >= expected, timeout=timeout
+            )
+
+
 @pytest.fixture()
 def bridge():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), BridgeHandler)
+    server = CountingThreadingHTTPServer(("127.0.0.1", 0), BridgeHandler)
     server.records = []
     server.mcp_mode = "json"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -400,3 +449,201 @@ def test_mcp_alias_stdio(bridge):
         stdout=out, stderr=err, env=env_for(base_url),
     )
     assert code == 0 and json.loads(out.getvalue())["id"] == 1
+
+
+# -- Connection pooling & transport security ----------------------------------
+
+def test_hub_client_reuses_persistent_connections(bridge):
+    server, base_url = bridge
+    client = hub.HubClient(base_url, TOKEN)
+    try:
+        for i in range(10):
+            res = client.call_tool("echo", "ping", {"n": i})
+            assert res == {"ok": True, "action": "ping", "args": {"n": i}}
+        assert len(server.records) == 10
+        # Regression check: sequential calls must reuse one keep-alive TCP socket.
+        assert server.connection_count == 1
+    finally:
+        client.close()
+
+
+def test_hub_client_pool_is_thread_safe_and_bounded(bridge):
+    server, base_url = bridge
+    client = hub.HubClient(base_url, TOKEN, pool_size=4)
+    try:
+        def invoke(i):
+            return client.call_tool("echo", "ping", {"n": i})
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(invoke, range(24)))
+        assert len(results) == 24
+        assert all(r["ok"] for r in results)
+        assert len(server.records) == 24
+        assert 1 <= server.connection_count <= 4
+    finally:
+        client.close()
+
+
+def test_hub_client_reconnects_on_stale_idle_socket(bridge):
+    server, base_url = bridge
+    client = hub.HubClient(base_url, TOKEN)
+    try:
+        assert client.call_tool("drop-after", "ping", {}) == {"ok": True}
+        assert server.connection_count == 1
+        assert server.wait_closed(1)
+        # The server closed the idle socket after the first response; _acquire()
+        # must detect the closed socket and open a fresh connection before sending.
+        res = client.call_tool("echo", "ping", {"after": "stale"})
+        assert res == {"ok": True, "action": "ping", "args": {"after": "stale"}}
+        assert server.connection_count == 2
+        assert [r["path"] for r in server.records] == ["/tools/drop-after", "/tools/echo"]
+    finally:
+        client.close()
+
+
+def test_hub_client_retries_safe_get_on_reused_connection_drop(bridge):
+    server, base_url = bridge
+    client = hub.HubClient(base_url, TOKEN)
+    try:
+        caps = client.get_capabilities()
+        assert caps["tools"][0]["name"] == "echo"
+        assert server.connection_count == 1
+        # Simulate the reused connection dropping after acquire, before GET response arrives.
+        server.drop_next_get = True
+        caps_after = client.get_capabilities()
+        assert caps_after["tools"][0]["name"] == "echo"
+        assert server.connection_count == 2
+        assert [r["path"] for r in server.records] == [
+            "/capabilities",
+            "/capabilities",
+            "/capabilities",
+        ]
+    finally:
+        client.close()
+
+
+def test_hub_client_does_not_replay_post_on_reused_connection_drop(bridge):
+    server, base_url = bridge
+    client = hub.HubClient(base_url, TOKEN)
+    try:
+        # Warm up a persistent keep-alive connection in the pool.
+        assert client.call_tool("echo", "warmup", {}) == {
+            "ok": True,
+            "action": "warmup",
+            "args": {},
+        }
+        assert server.connection_count == 1
+        # Server accepts the POST on the reused connection and closes before responding.
+        with pytest.raises(
+            hub.HubError,
+            match="Upstream disconnected during POST before responding; request outcome is unknown",
+        ) as exc_info:
+            client.call_tool("drop-before", "mutate", {"id": 42})
+        assert exc_info.value.status is None
+        # Must NOT retry the POST on a new connection: server sees only one POST.
+        assert server.connection_count == 1
+        assert [r["path"] for r in server.records] == ["/tools/echo", "/tools/drop-before"]
+        # Subsequent requests recover cleanly on a new connection.
+        assert client.call_tool("echo", "after", {})["ok"] is True
+        assert server.connection_count == 2
+    finally:
+        client.close()
+
+
+def test_hub_client_does_not_replay_mcp_post_on_reused_connection_drop(bridge):
+    server, base_url = bridge
+    client = hub.HubClient(base_url, TOKEN)
+    try:
+        warmup = hub.process_mcp_line(
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}), client
+        )
+        assert warmup == [{"jsonrpc": "2.0", "id": 1, "result": {}}]
+        assert server.connection_count == 1
+
+        server.mcp_mode = "drop-before"
+        responses = hub.process_mcp_line(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "write_note", "arguments": {"id": 1}},
+                }
+            ),
+            client,
+        )
+        assert len(responses) == 1
+        assert responses[0]["id"] == 2
+        assert responses[0]["error"]["code"] == -32603
+        assert "Upstream disconnected during POST before responding" in responses[0]["error"]["message"]
+        # Server must see only the single tools/call POST (plus initial ping).
+        assert server.connection_count == 1
+        assert [r["json"]["method"] for r in server.records] == ["ping", "tools/call"]
+    finally:
+        client.close()
+
+
+def test_hub_client_does_not_retry_fresh_connection_drop(bridge):
+    server, base_url = bridge
+    client = hub.HubClient(base_url, TOKEN)
+    try:
+        with pytest.raises(
+            hub.HubError,
+            match="Upstream disconnected during POST before responding; request outcome is unknown",
+        ):
+            client.call_tool("drop-before", "mutate", {"id": 1})
+        # Fresh connection failure must not be retried blindly.
+        assert server.connection_count == 1
+        assert len(server.records) == 1
+    finally:
+        client.close()
+
+
+def test_hub_client_ignores_proxy_env_vars(bridge, monkeypatch):
+    server, base_url = bridge
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    client = hub.HubClient(base_url, TOKEN)
+    try:
+        res = client.call_tool("echo", "direct", {})
+        assert res["ok"] is True
+        assert server.connection_count == 1
+    finally:
+        client.close()
+
+
+def test_hub_client_enforces_max_response_bytes_and_discards_socket(bridge, monkeypatch):
+    server, base_url = bridge
+    monkeypatch.setattr(hub, "MAX_RESPONSE_BYTES", 128)
+    client = hub.HubClient(base_url, TOKEN)
+    try:
+        with pytest.raises(hub.HubError, match="Upstream response too large") as exc_info:
+            client.call_tool("big", "fetch", {})
+        assert exc_info.value.status == 200
+        # The oversized socket must have been closed, not returned to the pool,
+        # so the next normal request succeeds cleanly on a fresh connection.
+        res = client.call_tool("echo", "ok", {})
+        assert res["ok"] is True
+        assert server.connection_count == 2
+    finally:
+        client.close()
+
+
+def test_hub_client_does_not_replay_cookies_and_rejects_redirects(bridge):
+    server, base_url = bridge
+    client = hub.HubClient(base_url, TOKEN)
+    try:
+        assert client.call_tool("cookie", "set", {}) == {"ok": True}
+        assert client.call_tool("echo", "check", {})["ok"] is True
+        assert server.records[-1]["cookie"] is None
+        with pytest.raises(hub.HubError, match="302") as exc_info:
+            client.call_tool("redir", "go", {})
+        assert exc_info.value.status == 302
+        assert [r["path"] for r in server.records] == [
+            "/tools/cookie",
+            "/tools/echo",
+            "/tools/redir",
+        ]
+    finally:
+        client.close()

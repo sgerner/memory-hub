@@ -44,13 +44,17 @@ def test_delivery(monkeypatch):
     monkeypatch.setitem(env, "call", fake_call)
     assert pump["process"](10) == {"processed": 4, "failed": 1}
     assert len(selects) == 1
-    assert calls == [
-        ("atlas", "ingest"),
-        ("atlas", "ingest"),
-        ("radar", "scan"),
-        ("radar", "forget"),
-        ("atlas", "forget"),
-    ]
+    assert sorted(calls) == sorted(
+        [
+            ("atlas", "ingest"),
+            ("atlas", "ingest"),
+            ("radar", "scan"),
+            ("radar", "forget"),
+            ("atlas", "forget"),
+        ]
+    )
+    assert calls.index(("radar", "forget")) < calls.index(("atlas", "forget"))
+    assert calls[-1] == ("radar", "scan")
     assert written == [
         "DELETE FROM hub_pending WHERE revision IN (1,2,3)",
         "UPDATE hub_pending SET attempts=attempts+1, due=now()+interval '1 minute' * (1 << least(attempts,10)) WHERE revision IN (4)",
@@ -321,7 +325,7 @@ def test_process_batch_fallback_and_invalid_event_isolation(monkeypatch):
     )
 
     assert pump["process"](10) == {"processed": 5, "failed": 3}
-    assert calls == [("atlas", "ingest", "1"), ("atlas", "ingest", "5")]
+    assert sorted(calls) == [("atlas", "ingest", "1"), ("atlas", "ingest", "5")]
     assert any("FROM memory_agent" in q and "WHERE id IN (1,2)" in q for q in selects)
     assert any("FROM memory_agent" in q and "WHERE id=1" in q for q in selects)
     assert any("FROM memory_agent" in q and "WHERE id=2" in q for q in selects)
@@ -570,7 +574,12 @@ def test_process_100_events_subprocess_budget(monkeypatch):
     result = pump["process"](100)
     assert result == {"processed": 100, "failed": 0}
     assert len(spawns) <= 12
-    assert len(http_calls) == 200
+    # 100 atlas/ingest calls + 1 batched radar/scan call for all 100 eligible items.
+    assert len(http_calls) == 101
+    atlas_calls = [u for _, u in http_calls if u.endswith("/tools/atlas")]
+    radar_calls = [u for _, u in http_calls if u.endswith("/tools/radar")]
+    assert len(atlas_calls) == 100
+    assert len(radar_calls) == 1
 
 
 def test_main_uses_env_token_without_operator_file(tmp_path, monkeypatch, capsys):
@@ -974,6 +983,262 @@ def test_main_drains_after_reconcile_trigger_timeout(tmp_path, monkeypatch, caps
     assert "memory_code" in captured.err
     assert "canceling statement due to lock timeout" in captured.err
     assert "Reconciled outbox trigger for memory_documents" in captured.err
+
+
+def test_process_batches_radar_scan_by_item_limit(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["process"].__globals__
+    events = [
+        dict(category="agent", source_id=i, revision=i, historical=False)
+        for i in range(1, 151)
+    ]
+    radar_batches = []
+    atlas_count = 0
+    written = []
+
+    def fake_sql(statement):
+        if "hub_pending p" in statement:
+            return list(map(json.dumps, events))
+        if "pg_attribute" in statement:
+            return ["created_at", "lifecycle_status"]
+        if "FROM memory_agent" in statement:
+            return [
+                json.dumps(
+                    dict(
+                        id=i,
+                        body=f"note {i}",
+                        meta=dict(created_at="2026-12-15T00:00:00Z", lifecycle_status=None),
+                    )
+                )
+                for i in range(1, 151)
+            ]
+        written.append(statement)
+        return []
+
+    def fake_call(tool, action, **args):
+        nonlocal atlas_count
+        if tool == "atlas" and action == "ingest":
+            atlas_count += 1
+            return {"ok": True}
+        if tool == "radar" and action == "scan":
+            radar_batches.append(args["items"])
+            return {"ok": True}
+        raise AssertionError(f"Unexpected call: {tool} {action}")
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    monkeypatch.setitem(env, "call", fake_call)
+
+    assert pump["process"](150) == {"processed": 150, "failed": 0}
+    assert atlas_count == 150
+    assert [len(batch) for batch in radar_batches] == [100, 50]
+    assert len(written) == 1 and written[0].startswith("DELETE FROM hub_pending WHERE revision IN (")
+
+
+def test_process_batches_radar_scan_by_payload_bytes(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["process"].__globals__
+    n_events = 80
+    events = [
+        dict(category="documents", source_id=i, revision=i, historical=False)
+        for i in range(1, n_events + 1)
+    ]
+    radar_batches = []
+
+    def fake_sql(statement):
+        if "hub_pending p" in statement:
+            return list(map(json.dumps, events))
+        if "pg_attribute" in statement:
+            return ["created_at", "lifecycle_status", "title"]
+        if "FROM memory_documents" in statement:
+            return [
+                json.dumps(
+                    dict(
+                        id=i,
+                        body="A" * 6000,
+                        meta=dict(
+                            created_at="2026-12-15T00:00:00Z",
+                            lifecycle_status=None,
+                            title=f"Doc {i}",
+                        ),
+                    )
+                )
+                for i in range(1, n_events + 1)
+            ]
+        return []
+
+    def fake_call(tool, action, **args):
+        if tool == "radar" and action == "scan":
+            radar_batches.append(args["items"])
+        return {"ok": True}
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    monkeypatch.setitem(env, "call", fake_call)
+
+    assert pump["process"](n_events) == {"processed": n_events, "failed": 0}
+    # 80 * ~6 KiB > 400 KiB limit, so it must split into at least 2 chunks.
+    assert len(radar_batches) >= 2
+    assert sum(len(b) for b in radar_batches) == n_events
+    for batch in radar_batches:
+        payload = json.dumps({"action": "scan", "args": {"items": batch}}, ensure_ascii=False).encode("utf-8")
+        assert len(payload) <= pump["MAX_RADAR_SCAN_BYTES"]
+        assert len(payload) < 512 * 1024
+
+
+def test_process_radar_scan_chunk_failure_falls_back_per_item(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["process"].__globals__
+    events = [
+        dict(category="agent", source_id=i, revision=i, historical=False)
+        for i in range(1, 6)
+    ]
+    radar_calls = []
+    written = []
+
+    def fake_sql(statement):
+        if "hub_pending p" in statement:
+            return list(map(json.dumps, events))
+        if "pg_attribute" in statement:
+            return ["created_at", "lifecycle_status"]
+        if "FROM memory_agent" in statement:
+            return [
+                json.dumps(
+                    dict(
+                        id=i,
+                        body=f"body-{i}",
+                        meta=dict(created_at="2026-12-15T00:00:00Z", lifecycle_status=None),
+                    )
+                )
+                for i in range(1, 6)
+            ]
+        written.append(statement)
+        return []
+
+    def fake_call(tool, action, **args):
+        if tool == "radar" and action == "scan":
+            items = args["items"]
+            radar_calls.append([it["id"] for it in items])
+            if any(it["id"] == "3" for it in items):
+                raise pump["HubError"]("Upstream HTTP 400: bad item 3", status=400)
+        return {"ok": True}
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    monkeypatch.setitem(env, "call", fake_call)
+
+    assert pump["process"](10) == {"processed": 5, "failed": 1}
+    # First attempt is the full 5-item batch, followed by 5 single-item fallbacks.
+    assert radar_calls[0] == ["1", "2", "3", "4", "5"]
+    assert radar_calls[1:] == [["1"], ["2"], ["3"], ["4"], ["5"]]
+    assert written == [
+        "DELETE FROM hub_pending WHERE revision IN (1,2,4,5)",
+        "UPDATE hub_pending SET attempts=attempts+1, due=now()+interval '1 minute' * (1 << least(attempts,10)) WHERE revision IN (3)",
+    ]
+
+
+def test_process_and_research_reuse_pooled_connections_over_loopback(monkeypatch):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class CountingServer(ThreadingHTTPServer):
+        def __init__(self, addr, handler_cls):
+            super().__init__(addr, handler_cls)
+            self._lock = threading.Lock()
+            self.connection_count = 0
+            self.requests = []
+
+        def get_request(self):
+            sock, addr = super().get_request()
+            with self._lock:
+                self.connection_count += 1
+            return sock, addr
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else b""
+            payload = json.loads(body) if body else {}
+            action = payload.get("action")
+            args = payload.get("args", {})
+            with self.server._lock:
+                self.server.requests.append((self.path, action, args))
+            if self.path == "/tools/radar" and action == "research":
+                resp = {"due": [{"id": f"m{i}", "query": f"q{i}"} for i in range(6)]}
+            elif self.path == "/tools/knowledge" and action == "search":
+                resp = {"results": [{"id": "1", "category": "agent", "summary": "match"}]}
+            else:
+                resp = {"ok": True}
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = CountingServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+
+    try:
+        pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+        env = pump["process"].__globals__
+        events = [
+            dict(category="agent", source_id=i, revision=i, historical=False)
+            for i in range(1, 26)
+        ]
+
+        def fake_sql(statement):
+            if "hub_pending p" in statement:
+                return list(map(json.dumps, events))
+            if "pg_attribute" in statement:
+                return ["created_at", "lifecycle_status"]
+            if "FROM memory_agent" in statement:
+                return [
+                    json.dumps(
+                        dict(
+                            id=i,
+                            body=f"item {i}",
+                            meta=dict(created_at="2026-12-15T00:00:00Z", lifecycle_status=None),
+                        )
+                    )
+                    for i in range(1, 26)
+                ]
+            return []
+
+        monkeypatch.setitem(env, "sql", fake_sql)
+        monkeypatch.setenv("HUB_AGENT_URL", base_url)
+        monkeypatch.setenv("HUB_AGENT_TOKEN", "loopback-token")
+
+        assert pump["process"](25) == {"processed": 25, "failed": 0}
+        assert pump["research"]() == 6
+
+        atlas_ingests = [r for r in server.requests if r[0] == "/tools/atlas" and r[1] == "ingest"]
+        event_radar_scans = [
+            r
+            for r in server.requests
+            if r[0] == "/tools/radar" and r[1] == "scan" and "subscription_id" not in r[2]
+        ]
+        monitor_radar_scans = [
+            r
+            for r in server.requests
+            if r[0] == "/tools/radar" and r[1] == "scan" and "subscription_id" in r[2]
+        ]
+
+        assert len(atlas_ingests) == 25
+        assert len(event_radar_scans) == 1
+        assert len(event_radar_scans[0][2]["items"]) == 25
+        assert len(monitor_radar_scans) == 6
+        # Total requests = 25 atlas + 1 radar scan + 1 research + 6 search + 6 monitor scan = 39.
+        # Pooled connections must stay bounded by MAX_WORKERS.
+        assert len(server.requests) == 39
+        assert 1 <= server.connection_count <= pump["MAX_WORKERS"]
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 
