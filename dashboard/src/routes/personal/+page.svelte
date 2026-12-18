@@ -93,7 +93,7 @@
 			<div class="mt-4 divide-y divide-surface-800 border-t border-surface-800">
 				{#each data.result.items || [] as agent, i}
 					<article class="py-10" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
-						<h2 class="text-lg font-semibold tracking-tight text-surface-100">{agent.name}</h2>
+						<h3 class="text-lg font-semibold tracking-tight text-surface-100">{agent.name}</h3>
 						<dl class="mt-8 grid grid-cols-2 gap-x-6 gap-y-8 sm:grid-cols-3 lg:grid-cols-4">
 							{#each [['Calls',agent.calls],['Errors',agent.errors],['p95 latency (ms)',agent.p95_ms],['Result bytes',agent.bytes],['Adaptive recalls',agent.context_calls],['Abstentions',agent.abstained],['Helpful ratings',agent.helpful]] as metric}
 								<div>

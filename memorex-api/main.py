@@ -629,27 +629,47 @@ def average_embeddings(vectors: List[List[float]]) -> List[float]:
     usable = [vector for vector in vectors if vector]
     if not usable:
         return []
-    if len(usable) == 1:
-        return usable[0]
 
-    width = len(usable[0])
+    parsed_vectors: List[List[float]] = []
+    for vector in usable:
+        try:
+            parsed = [float(value) for value in vector]
+        except (TypeError, ValueError):
+            return []
+        if not all(math.isfinite(value) for value in parsed):
+            return []
+        parsed_vectors.append(parsed)
+
+    if len(parsed_vectors) == 1:
+        single = parsed_vectors[0]
+        norm = math.sqrt(sum(value * value for value in single))
+        if not math.isfinite(norm) or norm <= 0:
+            return []
+        return single
+
+    width = len(parsed_vectors[0])
     totals = [0.0] * width
     count = 0
-    for vector in usable:
+    for vector in parsed_vectors:
         if len(vector) != width:
             continue
         for index, value in enumerate(vector):
-            totals[index] += float(value)
+            totals[index] += value
         count += 1
 
     if count == 0:
         return []
 
     averaged = [value / count for value in totals]
+    if not all(math.isfinite(value) for value in averaged):
+        return []
     norm = math.sqrt(sum(value * value for value in averaged))
-    if norm > 0:
-        averaged = [value / norm for value in averaged]
-    return averaged
+    if not math.isfinite(norm) or norm <= 0:
+        return []
+    normalized = [value / norm for value in averaged]
+    if not all(math.isfinite(value) for value in normalized):
+        return []
+    return normalized
 
 
 def request_embedding_chunk(text: str, chunk_size: int = EMBED_CHUNK_SIZE) -> List[float]:
@@ -1511,16 +1531,19 @@ def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, ali
 
 NUMERIC_METADATA_REGEX = r"^-?(0|[1-9][0-9]*)([.][0-9]+)?$"
 NUMERIC_METADATA_PATTERN = re.compile(NUMERIC_METADATA_REGEX)
+NUMERIC_METADATA_KEYS = frozenset({"score", "confidence", "importance", "priority", "delta"})
+NUMERIC_RANGE_OPERATORS = frozenset({">", ">=", "<", "<="})
 
-def parse_numeric_filter_value(value: Any, key: str) -> Optional[str]:
+def parse_numeric_filter_value(value: Any, key: str, *, allow_any_key: bool = False) -> Optional[str]:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
         return str(value) if math.isfinite(value) else None
-    # Keep exact matches for numeric-looking string identifiers, e.g. project names.
-    if isinstance(value, str) and key in {"score", "confidence", "importance", "priority", "delta"}:
+    # Keep exact matches for numeric-looking string identifiers, e.g. project names,
+    # while parsing canonical numeric strings for ordered range comparisons on any key.
+    if isinstance(value, str) and (allow_any_key or key in NUMERIC_METADATA_KEYS):
         trimmed = value.strip()
         if trimmed and NUMERIC_METADATA_PATTERN.fullmatch(trimmed):
             return trimmed
@@ -1689,7 +1712,11 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                 if safe_key not in existing_cols:
                     unsatisfiable = True
                     continue
-                numeric_val = parse_numeric_filter_value(f.value, safe_key)
+                numeric_val = parse_numeric_filter_value(
+                    f.value,
+                    safe_key,
+                    allow_any_key=op in NUMERIC_RANGE_OPERATORS,
+                )
                 if numeric_val is not None:
                     where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", op))
                     where_vals.append(numeric_val)
@@ -1739,21 +1766,39 @@ def build_lexical_tsquery(query_text: str) -> str:
             break
     return " | ".join(f"{term}:*" for term in terms)
 
+def _finite_float_or_none(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _finite_float_or_zero(value: Any) -> float:
+    parsed = _finite_float_or_none(value)
+    return parsed if parsed is not None else 0.0
+
+
 def vector_score(distance: Any) -> float:
     try:
         value = float(distance)
     except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value):
         return 0.0
     return max(0.0, min(1.0, 1.0 - (value / 1.5)))
 
 def text_score(rank: Any, max_rank: float) -> float:
     try:
         value = float(rank)
+        max_value = float(max_rank)
     except (TypeError, ValueError):
         return 0.0
-    if max_rank <= 0:
+    if not math.isfinite(value) or not math.isfinite(max_value) or max_value <= 0:
         return 0.0
-    return max(0.0, min(1.0, value / max_rank))
+    return max(0.0, min(1.0, value / max_value))
 
 def combine_candidates(
     category: str,
@@ -1762,27 +1807,31 @@ def combine_candidates(
     recency_decay: Optional[float] = None,
     explain: bool = False,
 ) -> list[Dict[str, Any]]:
-    max_rank = max((float(row.get("lexical_rank") or 0) for row in rows), default=0.0)
     by_id: dict[str, Dict[str, Any]] = {}
+    max_rank = 0.0
     for row in rows:
         row_category = row.get("category") or category
         memory_id = f"{row_category}:{row['id']}"
+        distance = _finite_float_or_none(row.get("distance"))
+        lexical_rank = _finite_float_or_zero(row.get("lexical_rank"))
+        if lexical_rank > max_rank:
+            max_rank = lexical_rank
         current = by_id.get(memory_id)
         if current is None:
             current = {
                 "id": row["id"],
-                "distance": row.get("distance"),
-                "lexical_rank": float(row.get("lexical_rank") or 0),
+                "distance": distance,
+                "lexical_rank": lexical_rank,
                 "category": row_category,
                 "created_at": row.get("created_at"),
             }
             by_id[memory_id] = current
             continue
-        if row.get("distance") is not None and (
-            current.get("distance") is None or float(row["distance"]) < float(current["distance"])
+        if distance is not None and (
+            current["distance"] is None or distance < current["distance"]
         ):
-            current["distance"] = row["distance"]
-        current["lexical_rank"] = max(float(current.get("lexical_rank") or 0), float(row.get("lexical_rank") or 0))
+            current["distance"] = distance
+        current["lexical_rank"] = max(current["lexical_rank"], lexical_rank)
 
     results = []
     now_ts = time.time()
@@ -1811,7 +1860,7 @@ def combine_candidates(
         row["_recency_multiplier"] = recency_multiplier
         if explain:
             has_vector = row.get("distance") is not None
-            has_lexical = float(row.get("lexical_rank") or 0) > 0 or not has_vector
+            has_lexical = _finite_float_or_zero(row.get("lexical_rank")) > 0 or not has_vector
             if has_vector and has_lexical:
                 matched_via = "hybrid"
             elif has_lexical:
@@ -1830,7 +1879,17 @@ def combine_candidates(
             }
         results.append(row)
 
-    results.sort(key=lambda item: (-float(item.get("score") or 0), float(item["distance"]) if item.get("distance") is not None else math.inf, -float(item.get("lexical_rank") or 0)))
+    results.sort(
+        key=lambda item: (
+            -_finite_float_or_zero(item.get("score")),
+            (
+                dist
+                if (dist := _finite_float_or_none(item.get("distance"))) is not None
+                else math.inf
+            ),
+            -_finite_float_or_zero(item.get("lexical_rank")),
+        )
+    )
     return results[:limit]
 
 def _remaining_deadline_ms(deadline: Optional[float]) -> Optional[int]:

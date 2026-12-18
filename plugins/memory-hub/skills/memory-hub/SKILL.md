@@ -15,6 +15,7 @@ Use the Memory Hub tools directly when the task benefits from prior context or d
 - Call `memory_read` for a bounded character slice (`offset`/`limit`, limit is characters, max 16000) when the full record may be long; page with `offset` instead of repeated full fetches.
 - Call `memory_thread` (emails category only, `limit` is messages, max 30) when you need surrounding messages in an email thread.
 - Call `memory_open` only when the user needs the dashboard link for a memory; share its `url` rather than fetching content.
+- Call `memory_history` to inspect a memory's supersession chain from oldest to newest for any active or inactive revision (`maxHops` default 20, max 50).
 - Call `memory_store` after a fact, preference, decision, or procedure is confirmed and should persist.
 - Call `memory_list` when you need to inspect recent records or confirm provenance.
 - Call `memory_patch` to correct content or add non-lifecycle metadata.

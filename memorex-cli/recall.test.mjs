@@ -118,14 +118,25 @@ for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
   });
 }
 
-test("both MCP adapters expose bounded memory_read/memory_thread/memory_open alongside memory_get", async t => {
+test("both MCP adapters expose bounded memory_read/memory_thread/memory_open/memory_history alongside memory_get", async t => {
   const paths = [];
+  const historyPayload = {
+    category: "agent",
+    id: "2",
+    items: [
+      { category: "agent", id: "1", lifecycle_status: "archived" },
+      { category: "agent", id: "2", lifecycle_status: "active" },
+    ],
+    truncated: true,
+    broken_link: true,
+  };
   const server = createServer((req, res) => {
     paths.push(req.url);
     res.writeHead(200, { "Content-Type": "application/json" });
     if (req.url.includes("/read?")) res.end(JSON.stringify({ text: "slice", total_chars: 9000 }));
     else if (req.url.includes("/thread?")) res.end(JSON.stringify({ messages: [{ id: "9" }], total: 12 }));
     else if (req.url.endsWith("/open")) res.end(JSON.stringify({ url: "https://dashboard.example/m/1", category: "agent", id: "1" }));
+    else if (req.url.includes("/history?")) res.end(JSON.stringify(historyPayload));
     else res.end(JSON.stringify({ ok: true }));
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -142,7 +153,7 @@ test("both MCP adapters expose bounded memory_read/memory_thread/memory_open alo
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
     try {
       const tools = (await client.listTools()).tools.map(tool => tool.name);
-      for (const name of ["memory_get", "memory_read", "memory_thread", "memory_open"]) {
+      for (const name of ["memory_get", "memory_read", "memory_thread", "memory_open", "memory_history"]) {
         assert.ok(tools.includes(name), plugin + " missing " + name);
       }
       const call = (args, name) => client.callTool({ name, arguments: args });
@@ -163,6 +174,16 @@ test("both MCP adapters expose bounded memory_read/memory_thread/memory_open alo
       assert.equal(JSON.parse(open.content[0].text).url, "https://dashboard.example/m/1");
       assert.equal(paths.at(-1), "/v1/memories/agent/1/open");
 
+      const historyDefault = await call({ category: "agent", memoryId: "2" }, "memory_history");
+      assert.ok(!historyDefault.isError, historyDefault.content[0].text);
+      assert.equal(paths.at(-1), "/v1/memories/agent/2/history?max_hops=20");
+      assert.deepEqual(JSON.parse(historyDefault.content[0].text), historyPayload);
+
+      const historyCustom = await call({ category: "agent", memoryId: "a/b", maxHops: 5 }, "memory_history");
+      assert.ok(!historyCustom.isError, historyCustom.content[0].text);
+      assert.equal(paths.at(-1), "/v1/memories/agent/a%2Fb/history?max_hops=5");
+      assert.deepEqual(JSON.parse(historyCustom.content[0].text), historyPayload);
+
       await call({ category: "agent", memoryId: "1", includeInactive: true }, "memory_read");
       assert.equal(paths.at(-1), "/v1/memories/agent/1/read?offset=0&limit=4000&include_inactive=true");
 
@@ -175,6 +196,14 @@ test("both MCP adapters expose bounded memory_read/memory_thread/memory_open alo
       assert.ok((await call({ category: "agent", memoryId: "1", limit: 16001 }, "memory_read")).isError);
       assert.ok((await call({ category: "agent", memoryId: "1", offset: -1 }, "memory_read")).isError);
       assert.ok((await call({ category: "agent", memoryId: "" }, "memory_open")).isError);
+      assert.ok((await call({ category: "", memoryId: "1" }, "memory_history")).isError);
+      assert.ok((await call({ category: "   ", memoryId: "1" }, "memory_history")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "" }, "memory_history")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "   " }, "memory_history")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "1", maxHops: 0 }, "memory_history")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "1", maxHops: 51 }, "memory_history")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "1", maxHops: 1.5 }, "memory_history")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "1", maxHops: "5" }, "memory_history")).isError);
       assert.equal(paths.length, sent);
     } finally {
       await client.close();
