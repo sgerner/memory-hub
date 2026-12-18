@@ -1,9 +1,12 @@
+import atexit
+from concurrent.futures import ThreadPoolExecutor
+from http.cookiejar import DefaultCookiePolicy
 import json
 import asyncio
 import os
-import time
 import logging
 import requests
+from requests.adapters import HTTPAdapter
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -27,6 +30,56 @@ MAX_MEMORY_PAGES = 100
 MIN_REFLECTION_GROUP_SIZE = 5
 REFLECTION_BATCH_SIZE = 20
 MAX_SYNTHESIS_BATCHES_PER_PASS = 5
+DEFAULT_UPDATE_CONCURRENCY = 8
+
+
+def _parse_positive_int(raw_value, default):
+    try:
+        parsed = int(raw_value)
+    except (TypeError, ValueError):
+        return default
+    return max(1, parsed)
+
+
+REFLECTION_UPDATE_CONCURRENCY = _parse_positive_int(
+    os.getenv("REFLECTION_UPDATE_CONCURRENCY"),
+    DEFAULT_UPDATE_CONCURRENCY,
+)
+
+
+def _resolve_update_concurrency(concurrency=None):
+    raw = REFLECTION_UPDATE_CONCURRENCY if concurrency is None else concurrency
+    return _parse_positive_int(raw, DEFAULT_UPDATE_CONCURRENCY)
+
+
+def create_http_session(pool_maxsize=None):
+    pool_size = max(10, _resolve_update_concurrency(pool_maxsize))
+    session = requests.Session()
+    session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
+http_session = create_http_session()
+
+
+def get_http_session():
+    global http_session
+    if http_session is None:
+        http_session = create_http_session()
+    return http_session
+
+
+def close_http_session():
+    global http_session
+    if http_session is not None:
+        http_session.close()
+        http_session = None
+
+
+atexit.register(close_http_session)
 
 
 def get_memories(
@@ -38,7 +91,9 @@ def get_memories(
     exclude_source=None,
     exclude_retention=None,
     document_max_chars=1000,
+    session=None,
 ):
+    active_session = session or get_http_session()
     headers = {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"}
     page_size = max(1, min(int(limit), MEMORY_PAGE_SIZE))
     page_cap = max(0, int(max_pages))
@@ -59,7 +114,7 @@ def get_memories(
             params["exclude_retention"] = exclude_retention
         if before_id is not None:
             params["before_id"] = before_id
-        resp = requests.get(
+        resp = active_session.get(
             f"{AGENTMEMORY_URL}/memories/{category}",
             params=params,
             headers=headers,
@@ -151,9 +206,10 @@ def unreflected_synthesized_memories(memories, synthesized_ids):
     return pending_backfill
 
 
-def mark_memory_reflected(memory_id):
+def mark_memory_reflected(memory_id, session=None):
+    active_session = session or get_http_session()
     try:
-        resp = requests.post(
+        resp = active_session.post(
             f"{AGENTMEMORY_URL}/update",
             json={"id": memory_id, "category": "agent", "metadata": {"reflected": True}},
             headers={"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"},
@@ -175,7 +231,27 @@ def mark_memory_reflected(memory_id):
         logger.warning("Failed to mark memory %s as reflected: %s", memory_id, exc)
         return False
 
-def store_reflection(content, related_to, project):
+
+async def mark_memories_reflected(memory_ids, concurrency=None, session=None):
+    ids = list(memory_ids)
+    if not ids:
+        return []
+    limit = _resolve_update_concurrency(concurrency)
+    semaphore = asyncio.Semaphore(limit)
+    loop = asyncio.get_running_loop()
+
+    with ThreadPoolExecutor(max_workers=min(limit, len(ids))) as executor:
+        async def _mark_one(memory_id):
+            async with semaphore:
+                if session is None:
+                    return await loop.run_in_executor(executor, mark_memory_reflected, memory_id)
+                return await loop.run_in_executor(executor, mark_memory_reflected, memory_id, session)
+
+        return await asyncio.gather(*(_mark_one(memory_id) for memory_id in ids))
+
+
+def store_reflection(content, related_to, project, session=None):
+    active_session = session or get_http_session()
     headers = {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"}
     payload = {
         "content": content,
@@ -183,16 +259,17 @@ def store_reflection(content, related_to, project):
         "metadata": {"kind": "synthesis", "source": "reflection_worker", "project": project},
         "related_to": related_to
     }
-    requests.post(f"{AGENTMEMORY_URL}/remember", json=payload, headers=headers, timeout=30).raise_for_status()
+    active_session.post(f"{AGENTMEMORY_URL}/remember", json=payload, headers=headers, timeout=30).raise_for_status()
 
-async def synthesize_memories(memories):
+
+async def synthesize_memories(memories, session=None):
     if not NVIDIA_API_KEY:
         logger.warning("No NVIDIA_API_KEY provided.")
         return None
-    
+
     docs = "\n".join(f"- {m['id']}: {m['document'][:1000]}" for m in memories)
     prompt = f"Synthesize these memories into broader concepts:\n{docs}\nProvide a concise summary of the key themes."
-    
+
     headers = {
         "Authorization": f"Bearer {NVIDIA_API_KEY}",
         "Content-Type": "application/json"
@@ -203,9 +280,16 @@ async def synthesize_memories(memories):
         "max_tokens": 512,
         "temperature": 0.2
     }
-    
+
+    active_session = session or get_http_session()
     try:
-        resp = requests.post(f"{NVIDIA_BASE_URL}/chat/completions", json=payload, headers=headers, timeout=90)
+        resp = await asyncio.to_thread(
+            active_session.post,
+            f"{NVIDIA_BASE_URL}/chat/completions",
+            json=payload,
+            headers=headers,
+            timeout=90,
+        )
         if resp.status_code == 200:
             return resp.json()["choices"][0]["message"]["content"]
     except Exception as e:
@@ -236,7 +320,8 @@ def reflection_groups(memories, synthesized_ids=None):
 
 
 async def reflection_pass():
-    candidates = get_memories(
+    candidates = await asyncio.to_thread(
+        get_memories,
         "agent",
         reflected="false",
         exclude_source="reflection_worker",
@@ -253,15 +338,17 @@ async def reflection_pass():
     if has_synthesis_rows:
         synthesis_rows = candidates
     else:
-        synthesis_rows = get_memories(
+        synthesis_rows = await asyncio.to_thread(
+            get_memories,
             "agent",
             source="reflection_worker",
             document_max_chars=1,
         )
 
     synthesized_ids = synthesized_memory_ids(synthesis_rows)
-    for memory in unreflected_synthesized_memories(candidates, synthesized_ids):
-        mark_memory_reflected(memory["id"])
+    backfill_ids = [memory["id"] for memory in unreflected_synthesized_memories(candidates, synthesized_ids)]
+    if backfill_ids:
+        await mark_memories_reflected(backfill_ids)
 
     remaining = MAX_SYNTHESIS_BATCHES_PER_PASS
     for project, group in reflection_groups(candidates, synthesized_ids=synthesized_ids).items():
@@ -274,18 +361,20 @@ async def reflection_pass():
             remaining -= 1
             summary = await synthesize_memories(batch)
             if summary:
-                store_reflection(summary, [str(m["id"]) for m in batch], project)
-                for memory in batch:
-                    mark_memory_reflected(memory["id"])
+                await asyncio.to_thread(store_reflection, summary, [str(m["id"]) for m in batch], project)
+                await mark_memories_reflected(memory["id"] for memory in batch)
 
 
 async def worker_loop():
-    while True:
-        try:
-            await reflection_pass()
-        except requests.RequestException as exc:
-            logger.warning("Reflection request failed: %s", type(exc).__name__)
-        await asyncio.sleep(3600)
+    try:
+        while True:
+            try:
+                await reflection_pass()
+            except requests.RequestException as exc:
+                logger.warning("Reflection request failed: %s", type(exc).__name__)
+            await asyncio.sleep(3600)
+    finally:
+        close_http_session()
 
 if __name__ == "__main__":
     asyncio.run(worker_loop())
