@@ -1,6 +1,12 @@
 <script lang="ts">
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
+	import { toDomIdSlug } from '$lib/dom-id';
+	import {
+		buildTimelineHref,
+		formatChronicleSubtitle,
+		normalizeChronicleItems
+	} from '$lib/chronicle-lineage';
 	import {
 		formatFocusDiagnostics,
 		formatRecallDiagnostics,
@@ -37,6 +43,14 @@
 		...(recallDiagnostics?.drops ?? []).map((drop) => drop.label),
 		...(focusDiagnostics?.drops ?? []).map((drop) => drop.label)
 	]);
+	const chronicleItems = $derived(
+		data.view === 'Timeline' ? normalizeChronicleItems(data.chronicle?.items) : []
+	);
+	const chronicleSubtitle = $derived(
+		data.view === 'Timeline'
+			? formatChronicleSubtitle(chronicleItems.length, data.timelineFilters ?? {}, data.chronicle?.asOf)
+			: ''
+	);
 
 	function handleWindowKeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape' && moreOpen) {
@@ -94,7 +108,7 @@
 			<div class="mt-4 divide-y divide-surface-800 border-t border-surface-800">
 				{#each data.result.items || [] as agent, i}
 					<article class="py-10" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
-						<h2 class="text-lg font-semibold tracking-tight text-surface-100">{agent.name}</h2>
+						<h3 class="text-lg font-semibold tracking-tight text-surface-100">{agent.name}</h3>
 						<dl class="mt-8 grid grid-cols-2 gap-x-6 gap-y-8 sm:grid-cols-3 lg:grid-cols-4">
 							{#each [['Calls',agent.calls],['Errors',agent.errors],['p95 latency (ms)',agent.p95_ms],['Result bytes',agent.bytes],['Adaptive recalls',agent.context_calls],['Abstentions',agent.abstained],['Helpful ratings',agent.helpful]] as metric}
 								<div>
@@ -116,6 +130,111 @@
 			</div>
 		</section>
 	{:else}
+		{#if data.view==='Timeline'}
+			<form method="GET" aria-label="Timeline filters" class="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-surface-800 bg-surface-900/60 px-4 py-3" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
+				<input type="hidden" name="view" value="Timeline"/>
+				{#if data.timelineFilters?.person}<input type="hidden" name="person" value={data.timelineFilters.person}/>{/if}
+				{#if data.timelineFilters?.project}<input type="hidden" name="project" value={data.timelineFilters.project}/>{/if}
+				{#if data.timelineFilters?.query}<input type="hidden" name="query" value={data.timelineFilters.query}/>{/if}
+				{#if data.timelineFilters?.category}<input type="hidden" name="category" value={data.timelineFilters.category}/>{/if}
+				<div class="flex flex-wrap items-center gap-3">
+					{#if data.timelineFilters?.person}
+						<span class="badge preset-tonal-primary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium">
+							<span>Person: {data.timelineFilters.person}</span>
+							<a href={buildTimelineHref(data.timelineFilters, 'person')} aria-label="Remove person filter" class="leading-none hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">×</a>
+						</span>
+					{/if}
+					{#if data.timelineFilters?.project}
+						<span class="badge preset-tonal-primary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium">
+							<span>Project: {data.timelineFilters.project}</span>
+							<a href={buildTimelineHref(data.timelineFilters, 'project')} aria-label="Remove project filter" class="leading-none hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">×</a>
+						</span>
+					{/if}
+					<div class="flex items-center gap-2">
+						<label class="text-xs font-medium text-surface-300" for="timeline-as-of">As of</label>
+						<input id="timeline-as-of" name="as_of" type="date" value={data.timelineFilters?.as_of || ''} class="input w-auto px-2.5 py-1 text-sm tabular-nums"/>
+						{#if data.timelineFilters?.as_of}
+							<a href={buildTimelineHref(data.timelineFilters, 'as_of')} class="text-xs font-medium text-surface-300 underline-offset-4 hover:text-surface-100 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Clear</a>
+						{/if}
+					</div>
+				</div>
+				<button type="submit" class="btn preset-filled-primary-500 min-h-9 px-4 text-sm">Apply</button>
+			</form>
+
+			{#if data.chronicle?.error}
+				<p role="status" data-testid="chronicle-unavailable" class="mt-6 border-l-2 border-warning-400 pl-4 text-sm text-surface-300">
+					Chronicle fact lineage is unavailable right now. Showing Atlas timeline records.
+				</p>
+			{:else if chronicleItems.length > 0 || data.chronicle?.asOf}
+				<section aria-labelledby="chronicle-lineage-heading" data-testid="chronicle-lineage" class="mt-6 rounded-xl border border-surface-800 bg-surface-900/50 p-5 sm:p-6" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300 }}>
+					<div class="space-y-1">
+						<h2 id="chronicle-lineage-heading" class="text-lg font-semibold tracking-tight text-surface-100">Chronicle fact lineage</h2>
+						<p class="text-sm text-surface-400 tabular-nums">{chronicleSubtitle}</p>
+					</div>
+					{#if chronicleItems.length > 0}
+						<div class="mt-4 divide-y divide-surface-800">
+							{#each chronicleItems as version}
+								<article id={version.anchorId ?? undefined} class="space-y-2.5 py-4 first:pt-2 last:pb-0">
+									<div class="flex flex-wrap items-center justify-between gap-2">
+										<div class="flex flex-wrap items-center gap-2">
+											<span class="badge {version.isCurrent ? 'preset-tonal-primary' : 'preset-tonal'} text-xs">{version.statusLabel}</span>
+											{#if version.conflict}
+												<span class="badge preset-tonal-warning text-xs">Conflict</span>
+											{/if}
+											<span class="text-xs text-surface-400 tabular-nums">{version.validityLabel}</span>
+										</div>
+										{#if version.sourceLinks.length > 0}
+											<div class="flex flex-wrap items-center gap-3">
+												{#each version.sourceLinks as source, idx}
+													{@const sourceLinkLabel = idx === 0 && version.sourceLinks.length === 1 ? 'Open source' : source.label}
+													<a href={source.href} aria-label={contextualActionLabel(sourceLinkLabel, version.heading)} class="text-xs font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">
+														{sourceLinkLabel} <span aria-hidden="true">↗</span>
+													</a>
+												{/each}
+											</div>
+										{/if}
+									</div>
+									<h3 class="text-base font-medium tracking-tight text-surface-100 tabular-nums">{version.heading}</h3>
+									{#if version.supersedes || version.supersededBy}
+										<p class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-400">
+											{#if version.supersedes}
+												<span>
+													Supersedes
+													{#if version.supersedes.href}
+														<a href={version.supersedes.href} class="font-mono text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline">{version.supersedes.id}</a>
+													{:else}
+														<span class="font-mono text-surface-300">{version.supersedes.id}</span>
+													{/if}
+												</span>
+											{/if}
+											{#if version.supersededBy}
+												<span>
+													Superseded by
+													{#if version.supersededBy.href}
+														<a href={version.supersededBy.href} class="font-mono text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline">{version.supersededBy.id}</a>
+													{:else}
+														<span class="font-mono text-surface-300">{version.supersededBy.id}</span>
+													{/if}
+												</span>
+											{/if}
+										</p>
+									{/if}
+									{#if version.evidenceText}
+										<blockquote class="max-w-3xl border-l-2 {version.isCurrent ? 'border-primary-500' : 'border-surface-700'} pl-4 text-sm leading-6 text-surface-300">
+											{version.evidenceText}
+										</blockquote>
+									{/if}
+								</article>
+							{/each}
+						</div>
+					{:else}
+						<p class="mt-4 text-sm text-surface-400">No Chronicle facts valid as of {data.chronicle?.asOf}.</p>
+					{/if}
+				</section>
+			{/if}
+
+			<h2 class="mt-8 mb-3 text-lg font-semibold tracking-tight text-surface-100">Atlas timeline</h2>
+		{/if}
 		{#if data.view==='Library'}
 			<form method="GET" class="flex flex-col gap-3 py-10 sm:flex-row sm:items-center" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
 				<input type="hidden" name="view" value="Library"/>
@@ -169,10 +288,12 @@
 		<div class="divide-y divide-surface-800 border-t border-surface-800">
 			{#each (data.view==='Ask'?form?.answer?.results:data.result.items) || [] as item, i}
 				{@const href=link(item.category,item.id)}
-				{@const itemLabel=item.name || item.title || item.query || item.summary || item.body?.name}
 				{@const date=(item.recorded_at || item.occurred_at)?.slice(0,10)}
 				{@const meta=[item.category || item.kind || item.actor,date,item.status].filter(Boolean).join(' · ')}
 				{@const scoreSummary=data.view==='Ask' && item.explanation ? resolveRowScore({category:item.category ?? '',id:item.id,explanation:item.explanation}) : null}
+				{@const itemHeading=item.name || item.title || item.query || item.summary || item.body?.name}
+				{@const itemLabel=item.name?.trim() || item.title?.trim() || item.query?.trim() || item.summary?.trim() || item.body?.name?.trim() || item.id?.trim() || `item ${i + 1}`}
+				{@const itemHeadingId=`personal-item-${toDomIdSlug(item.id || itemLabel, i)}-title`}
 				<article class="py-10" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
 					{#if meta || item.provenance || scoreSummary?.label}
 						<div class="flex flex-wrap items-center justify-between gap-2">
@@ -190,7 +311,7 @@
 							{/if}
 						</div>
 					{/if}
-					<h2 class="mt-4 text-lg font-semibold leading-snug tracking-tight text-surface-100">{itemLabel}</h2>
+					<h2 id={itemHeadingId} class="mt-4 text-lg font-semibold leading-snug tracking-tight text-surface-100">{itemHeading}</h2>
 					{#if item.name && (data.view==='People' || data.view==='Projects')}
 						<p class="mt-3"><a href={'/personal?view=Timeline&'+(data.view==='People'?'person':'project')+'='+encodeURIComponent(item.name)} aria-label={contextualActionLabel(`View timeline · ${item.source_count ?? ''} sources`, item.name)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View timeline · {item.source_count} sources</a></p>
 					{/if}
@@ -198,7 +319,7 @@
 						<p class="mt-3 text-sm text-surface-300">{[...(item.projects || []), ...(item.people || [])].join(' · ')}</p>
 					{/if}
 					{#if item.text}<p class="mt-4 max-w-3xl text-sm leading-7 text-surface-300">{item.text.slice(0,360)}</p>{/if}
-					{#if href}<p class="mt-5"><a href={href} aria-label={contextualActionLabel('Open source', itemLabel)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Open source <span aria-hidden="true">↗</span></a></p>{/if}
+					{#if href}<p class="mt-5"><a href={href} aria-label={contextualActionLabel('Open source', itemHeading)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Open source <span aria-hidden="true">↗</span></a></p>{/if}
 					{#if data.view==='Ask' && item.explanation}
 						<details class="group mt-3">
 							<summary class="btn preset-tonal min-h-11 w-fit cursor-pointer list-none px-3 text-sm [&::-webkit-details-marker]:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">
@@ -223,7 +344,7 @@
 					{#each (Array.isArray(item.evidence) ? item.evidence : item.results || []) as proof}
 						{@const source=link(proof.category,proof.id)}
 						<blockquote class="mt-5 max-w-3xl border-l-2 border-primary-500 pl-4 text-sm leading-7 text-surface-300">{proof.excerpt}</blockquote>
-						{#if source}<p class="mt-2"><a href={source} aria-label={contextualActionLabel('View evidence', ['title' in proof && typeof proof.title === 'string' ? proof.title : undefined, proof.excerpt, itemLabel])} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View evidence <span aria-hidden="true">↗</span></a></p>{/if}
+						{#if source}<p class="mt-2"><a href={source} aria-label={contextualActionLabel('View evidence', ['title' in proof && typeof proof.title === 'string' ? proof.title : undefined, proof.excerpt, itemHeading])} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View evidence <span aria-hidden="true">↗</span></a></p>{/if}
 					{/each}
 					{#if item.body}
 						<p class="mt-5 text-sm text-surface-300">{item.body.operation} · {item.body.root} / {item.body.name}</p>
@@ -231,16 +352,16 @@
 						<pre tabindex="0" role="region" aria-label={item.body.name ? `Proposed file change for ${item.body.name}` : 'Proposed file change preview'} class="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words bg-surface-900 p-5 text-sm leading-6 text-surface-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">{item.body.content}</pre>
 					{/if}
 					{#if ['Inbox','Approvals','Research'].includes(data.view)}
-						<form method="POST" class="mt-6 flex flex-wrap gap-2">
+						<form method="POST" aria-labelledby={itemHeadingId} class="mt-6 flex flex-wrap gap-2">
 							<input type="hidden" name="id" value={item.id}/>
 							{#if data.view==='Research'}
-								<button name="intent" value="stop" class="btn preset-tonal text-sm">Stop watching</button>
+								<button name="intent" value="stop" aria-label="Stop watching {itemLabel}" class="btn preset-tonal text-sm">Stop watching</button>
 							{:else if data.view==='Approvals'}
 								<input type="hidden" name="intent" value="change"/>
-								<button name="decision" value="approve" class="btn preset-filled-primary-500 text-sm">Apply change</button><button name="decision" value="reject" class="btn preset-tonal text-sm">Reject</button>
+								<button name="decision" value="approve" aria-label="Apply change for {itemLabel}" class="btn preset-filled-primary-500 text-sm">Apply change</button><button name="decision" value="reject" aria-label="Reject {itemLabel}" class="btn preset-tonal text-sm">Reject</button>
 							{:else}
 								<input type="hidden" name="intent" value="review"/>
-								<button name="decision" value="accept" class="btn preset-filled-primary-500 text-sm">Accept</button><button name="decision" value="dismiss" class="btn preset-tonal text-sm">Dismiss</button>
+								<button name="decision" value="accept" aria-label="Accept {itemLabel}" class="btn preset-filled-primary-500 text-sm">Accept</button><button name="decision" value="dismiss" aria-label="Dismiss {itemLabel}" class="btn preset-tonal text-sm">Dismiss</button>
 							{/if}
 						</form>
 					{/if}

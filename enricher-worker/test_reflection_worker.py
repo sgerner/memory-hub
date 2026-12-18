@@ -1,5 +1,7 @@
 import asyncio
 import json as json_lib
+import threading
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -32,7 +34,7 @@ def test_failed_synthesis_store_does_not_mark_inputs():
     rows = [{"id": i, "metadata": {"project": "a"}} for i in range(5)]
     with (patch.object(worker, "get_memories", return_value=rows),
           patch.object(worker, "synthesize_memories", AsyncMock(return_value="summary")),
-          patch.object(worker.requests, "post") as post):
+          patch.object(worker.http_session, "post") as post):
         post.return_value.raise_for_status.side_effect = requests.HTTPError()
         with pytest.raises(requests.HTTPError):
             asyncio.run(worker.reflection_pass())
@@ -42,7 +44,7 @@ def test_failed_synthesis_store_does_not_mark_inputs():
 
 def test_synthesis_bounds_each_document(monkeypatch):
     monkeypatch.setattr(worker, "NVIDIA_API_KEY", "test")
-    with patch.object(worker.requests, "post") as post:
+    with patch.object(worker.http_session, "post") as post:
         asyncio.run(worker.synthesize_memories([{"id": 1, "document": "x" * 2000}]))
         assert "x" * 1001 not in post.call_args.kwargs["json"]["messages"][0]["content"]
 
@@ -58,7 +60,7 @@ def test_get_memories_paginates_with_before_id_and_clamps_limit():
             return _mock_response(200, {"memories": [{"id": 20}, {"id": 15}]})
         return _mock_response(200, {"memories": [{"id": 10}]})
 
-    with patch.object(worker.requests, "get", side_effect=fake_get):
+    with patch.object(worker.http_session, "get", side_effect=fake_get):
         result = worker.get_memories("agent", limit=2)
 
     assert [row["id"] for row in result] == [30, 25, 20, 15, 10]
@@ -73,7 +75,7 @@ def test_get_memories_paginates_with_before_id_and_clamps_limit():
         clamped_calls.append(dict(params or {}))
         return _mock_response(200, {"memories": []})
 
-    with patch.object(worker.requests, "get", side_effect=fake_get_clamped):
+    with patch.object(worker.http_session, "get", side_effect=fake_get_clamped):
         assert worker.get_memories("agent", limit=500) == []
     assert clamped_calls == [{"limit": 250, "include_inactive": "false", "document_max_chars": 1000}]
 
@@ -85,7 +87,7 @@ def test_get_memories_stops_on_non_decreasing_id_and_page_cap():
         non_decreasing_calls.append(dict(params or {}))
         return _mock_response(200, {"memories": [{"id": 50}, {"id": 50}]})
 
-    with patch.object(worker.requests, "get", side_effect=fake_non_decreasing):
+    with patch.object(worker.http_session, "get", side_effect=fake_non_decreasing):
         rows = worker.get_memories("agent", limit=2, max_pages=10)
     assert len(non_decreasing_calls) == 2
     assert len(rows) == 4
@@ -97,7 +99,7 @@ def test_get_memories_stops_on_non_decreasing_id_and_page_cap():
         top = 100 - len(capped_calls) * 2
         return _mock_response(200, {"memories": [{"id": top}, {"id": top - 1}]})
 
-    with patch.object(worker.requests, "get", side_effect=fake_many_pages):
+    with patch.object(worker.http_session, "get", side_effect=fake_many_pages):
         rows = worker.get_memories("agent", limit=2, max_pages=3)
     assert len(capped_calls) == 3
     assert len(rows) == 6
@@ -155,8 +157,8 @@ def test_reconciles_related_to_after_503_update_failures_without_duplicate_synth
         raise AssertionError(f"Unexpected URL {url}")
 
     synth_mock = AsyncMock(return_value="alpha synthesis")
-    with (patch.object(worker.requests, "get", side_effect=fake_get),
-          patch.object(worker.requests, "post", side_effect=fake_post),
+    with (patch.object(worker.http_session, "get", side_effect=fake_get),
+          patch.object(worker.http_session, "post", side_effect=fake_post),
           patch.object(worker, "synthesize_memories", synth_mock)):
         asyncio.run(worker.reflection_pass())
         assert len(remember_calls) == 1
@@ -200,11 +202,13 @@ def test_http_404_on_update_continues_remaining_rows_and_other_projects():
 
     with (patch.object(worker, "get_memories", return_value=rows),
           patch.object(worker, "synthesize_memories", AsyncMock(return_value="summary")),
-          patch.object(worker.requests, "post", side_effect=fake_post)):
+          patch.object(worker.http_session, "post", side_effect=fake_post)):
         asyncio.run(worker.reflection_pass())
 
     assert remembered_projects == ["alpha", "beta"]
-    assert updated_ids == [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+    assert len(updated_ids) == 10
+    assert set(updated_ids[:5]) == {10, 9, 8, 7, 6}
+    assert set(updated_ids[5:]) == {5, 4, 3, 2, 1}
 
 
 def test_reflection_pass_chunks_large_groups_and_respects_minimum():
@@ -231,7 +235,7 @@ def test_reflection_pass_chunks_large_groups_and_respects_minimum():
 
     with (patch.object(worker, "get_memories", return_value=rows),
           patch.object(worker, "synthesize_memories", side_effect=fake_synthesize),
-          patch.object(worker.requests, "post", side_effect=fake_post)):
+          patch.object(worker.http_session, "post", side_effect=fake_post)):
         asyncio.run(worker.reflection_pass())
 
     assert [len(b) for b in synthesized_batches] == [20, 5, 20]
@@ -278,8 +282,8 @@ def test_reflection_pass_drains_older_unreflected_rows_across_pages():
             return _mock_response(200, {"success": True})
         raise AssertionError(f"Unexpected URL {url}")
 
-    with (patch.object(worker.requests, "get", side_effect=fake_get),
-          patch.object(worker.requests, "post", side_effect=fake_post),
+    with (patch.object(worker.http_session, "get", side_effect=fake_get),
+          patch.object(worker.http_session, "post", side_effect=fake_post),
           patch.object(worker, "synthesize_memories", AsyncMock(return_value="older summary"))):
         asyncio.run(worker.reflection_pass())
 
@@ -304,7 +308,8 @@ def test_reflection_pass_drains_older_unreflected_rows_across_pages():
     assert get_calls[3] == {**expected_synthesis_params, "before_id": 16}
     assert len(remember_calls) == 1
     assert remember_calls[0]["related_to"] == ["5", "4", "3", "2", "1"]
-    assert updated_ids == [5, 4, 3, 2, 1]
+    assert set(updated_ids) == {5, 4, 3, 2, 1}
+    assert len(updated_ids) == 5
 
 
 def _filter_aware_page(store, params):
@@ -350,7 +355,7 @@ def test_get_memories_forwards_optional_filter_params():
         calls.append(dict(params or {}))
         return _mock_response(200, {"memories": []})
 
-    with patch.object(worker.requests, "get", side_effect=fake_get):
+    with patch.object(worker.http_session, "get", side_effect=fake_get):
         worker.get_memories(
             "agent",
             reflected="false",
@@ -410,8 +415,8 @@ def test_reconciles_related_to_after_503_with_filter_aware_backend():
         raise AssertionError(f"Unexpected URL {url}")
 
     synth_mock = AsyncMock(return_value="alpha synthesis")
-    with (patch.object(worker.requests, "get", side_effect=fake_get),
-          patch.object(worker.requests, "post", side_effect=fake_post),
+    with (patch.object(worker.http_session, "get", side_effect=fake_get),
+          patch.object(worker.http_session, "post", side_effect=fake_post),
           patch.object(worker, "synthesize_memories", synth_mock)):
         # Pass 1: synthesizes 5 rows, /update fails with 503 on 1, 2, 3.
         asyncio.run(worker.reflection_pass())
@@ -476,8 +481,8 @@ def test_reflection_pass_requests_single_candidate_page_on_500_reflected_and_5_u
             return _mock_response(200, {"success": True})
         raise AssertionError(f"Unexpected URL {url}")
 
-    with (patch.object(worker.requests, "get", side_effect=fake_get),
-          patch.object(worker.requests, "post", side_effect=fake_post),
+    with (patch.object(worker.http_session, "get", side_effect=fake_get),
+          patch.object(worker.http_session, "post", side_effect=fake_post),
           patch.object(worker, "synthesize_memories", AsyncMock(return_value="summary"))):
         asyncio.run(worker.reflection_pass())
 
@@ -487,7 +492,8 @@ def test_reflection_pass_requests_single_candidate_page_on_500_reflected_and_5_u
     assert len(synthesis_calls) == 1
     assert len(remember_calls) == 1
     assert remember_calls[0]["related_to"] == ["5", "4", "3", "2", "1"]
-    assert updated_ids == [5, 4, 3, 2, 1]
+    assert set(updated_ids) == {5, 4, 3, 2, 1}
+    assert len(updated_ids) == 5
 
 
 def test_reflection_bounds_synthesis_calls_per_pass():
@@ -500,7 +506,7 @@ def test_reflection_bounds_synthesis_calls_per_pass():
 
 def test_get_memories_raises_on_non_200_page_1():
     with patch.object(
-        worker.requests,
+        worker.http_session,
         "get",
         return_value=_mock_response(503, {"detail": "service unavailable"}),
     ):
@@ -518,7 +524,7 @@ def test_get_memories_raises_on_non_200_page_2():
             return _mock_response(200, {"memories": [{"id": 30}, {"id": 25}]})
         return _mock_response(503, {"detail": "service unavailable"})
 
-    with patch.object(worker.requests, "get", side_effect=fake_get):
+    with patch.object(worker.http_session, "get", side_effect=fake_get):
         with pytest.raises(requests.HTTPError) as exc_info:
             worker.get_memories("agent", limit=2)
 
@@ -528,7 +534,7 @@ def test_get_memories_raises_on_non_200_page_2():
 
 
 def test_get_memories_raises_on_unexpected_non_200_status():
-    with patch.object(worker.requests, "get", return_value=_mock_response(204)):
+    with patch.object(worker.http_session, "get", return_value=_mock_response(204)):
         with pytest.raises(requests.HTTPError) as exc_info:
             worker.get_memories("agent", limit=2)
     assert exc_info.value.response is not None
@@ -539,11 +545,11 @@ def test_reflection_pass_aborts_on_503_during_candidate_fetch():
     synth_mock = AsyncMock(return_value="summary")
     with (
         patch.object(
-            worker.requests,
+            worker.http_session,
             "get",
             return_value=_mock_response(503, {"detail": "service unavailable"}),
         ),
-        patch.object(worker.requests, "post") as post_mock,
+        patch.object(worker.http_session, "post") as post_mock,
         patch.object(worker, "synthesize_memories", synth_mock),
     ):
         with pytest.raises(requests.HTTPError) as exc_info:
@@ -570,8 +576,8 @@ def test_reflection_pass_aborts_on_503_during_synthesis_dedup_page_1():
 
     synth_mock = AsyncMock(return_value="duplicate synthesis")
     with (
-        patch.object(worker.requests, "get", side_effect=fake_get),
-        patch.object(worker.requests, "post") as post_mock,
+        patch.object(worker.http_session, "get", side_effect=fake_get),
+        patch.object(worker.http_session, "post") as post_mock,
         patch.object(worker, "synthesize_memories", synth_mock),
     ):
         with pytest.raises(requests.HTTPError) as exc_info:
@@ -610,8 +616,8 @@ def test_reflection_pass_aborts_on_503_during_synthesis_dedup_page_2():
 
     synth_mock = AsyncMock(return_value="duplicate synthesis")
     with (
-        patch.object(worker.requests, "get", side_effect=fake_get),
-        patch.object(worker.requests, "post") as post_mock,
+        patch.object(worker.http_session, "get", side_effect=fake_get),
+        patch.object(worker.http_session, "post") as post_mock,
         patch.object(worker, "synthesize_memories", synth_mock),
     ):
         with pytest.raises(requests.HTTPError) as exc_info:
@@ -622,3 +628,209 @@ def test_reflection_pass_aborts_on_503_during_synthesis_dedup_page_2():
     assert synthesis_calls[1]["before_id"] == 500 - worker.MEMORY_PAGE_SIZE + 1
     assert synth_mock.await_count == 0
     post_mock.assert_not_called()
+
+
+def test_all_http_calls_reuse_pooled_session_without_top_level_requests(monkeypatch):
+    monkeypatch.setattr(worker, "NVIDIA_API_KEY", "test-key")
+    session = worker.create_http_session(pool_maxsize=12)
+    try:
+        http_adapter = session.get_adapter("http://agentmemory:3111")
+        https_adapter = session.get_adapter("https://integrate.api.nvidia.com/v1")
+        assert http_adapter._pool_maxsize == 12
+        assert https_adapter._pool_maxsize == 12
+        assert session.cookies.get_policy().allowed_domains() == ()
+
+        get_calls = []
+        post_calls = []
+
+        def fake_get(url, params=None, headers=None, timeout=30):
+            get_calls.append((url, dict(params or {})))
+            if params and params.get("source") == "reflection_worker":
+                return _mock_response(200, {"memories": []})
+            return _mock_response(
+                200,
+                {
+                    "memories": [
+                        {"id": i, "document": f"doc {i}", "metadata": {"project": "alpha"}}
+                        for i in range(5, 0, -1)
+                    ]
+                },
+            )
+
+        def fake_post(url, json=None, headers=None, timeout=30):
+            post_calls.append(url)
+            if url.endswith("/chat/completions"):
+                return _mock_response(200, {"choices": [{"message": {"content": "pooled summary"}}]})
+            return _mock_response(200, {"success": True})
+
+        with (
+            patch.object(worker.requests, "get", side_effect=AssertionError("top-level requests.get used")),
+            patch.object(worker.requests, "post", side_effect=AssertionError("top-level requests.post used")),
+            patch.object(worker, "http_session", session),
+            patch.object(session, "get", side_effect=fake_get),
+            patch.object(session, "post", side_effect=fake_post),
+        ):
+            asyncio.run(worker.reflection_pass())
+
+        assert len(get_calls) == 2
+        assert any(url.endswith("/chat/completions") for url in post_calls)
+        assert any(url.endswith("/remember") for url in post_calls)
+        assert sum(1 for url in post_calls if url.endswith("/update")) == 5
+    finally:
+        session.close()
+
+
+def test_mark_memories_reflected_enforces_concurrency_cap():
+    cap = 4
+    in_flight = 0
+    max_in_flight = 0
+    completed = []
+    lock = threading.Lock()
+
+    def fake_post(url, json=None, headers=None, timeout=30):
+        nonlocal in_flight, max_in_flight
+        with lock:
+            in_flight += 1
+            if in_flight > max_in_flight:
+                max_in_flight = in_flight
+        time.sleep(0.03)
+        with lock:
+            in_flight -= 1
+            completed.append(json["id"])
+        return _mock_response(200, {"success": True})
+
+    with patch.object(worker.http_session, "post", side_effect=fake_post):
+        results = asyncio.run(worker.mark_memories_reflected(range(1, 21), concurrency=cap))
+
+    assert results == [True] * 20
+    assert set(completed) == set(range(1, 21))
+    assert 1 < max_in_flight <= cap
+
+
+def test_reflection_pass_backfill_respects_configured_concurrency_cap(monkeypatch):
+    cap = 3
+    monkeypatch.setattr(worker, "REFLECTION_UPDATE_CONCURRENCY", cap)
+    candidates = [
+        {"id": i, "document": f"doc {i}", "metadata": {"project": "alpha"}}
+        for i in range(1, 13)
+    ]
+    synthesis_rows = [
+        {
+            "id": 999,
+            "document": "s",
+            "metadata": {
+                "source": "reflection_worker",
+                "related_to": json_lib.dumps([str(i) for i in range(1, 13)]),
+            },
+        }
+    ]
+    in_flight = 0
+    max_in_flight = 0
+    updated_ids = []
+    lock = threading.Lock()
+
+    def fake_get(url, params=None, headers=None, timeout=30):
+        if params and params.get("source") == "reflection_worker":
+            return _mock_response(200, {"memories": synthesis_rows})
+        return _mock_response(200, {"memories": candidates})
+
+    def fake_post(url, json=None, headers=None, timeout=30):
+        nonlocal in_flight, max_in_flight
+        assert url.endswith("/update")
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        time.sleep(0.025)
+        with lock:
+            in_flight -= 1
+            updated_ids.append(json["id"])
+        return _mock_response(200, {"success": True})
+
+    with (
+        patch.object(worker.http_session, "get", side_effect=fake_get),
+        patch.object(worker.http_session, "post", side_effect=fake_post),
+    ):
+        asyncio.run(worker.reflection_pass())
+
+    assert set(updated_ids) == set(range(1, 13))
+    assert 1 < max_in_flight <= cap
+
+
+def test_concurrent_updates_isolate_404_503_and_connection_errors():
+    attempted = []
+    lock = threading.Lock()
+
+    def fake_post(url, json=None, headers=None, timeout=30):
+        row_id = json["id"]
+        with lock:
+            attempted.append(row_id)
+        if row_id == 2:
+            return _mock_response(404, {"detail": "Memory not found"})
+        if row_id == 5:
+            return _mock_response(503, {"detail": "service unavailable"})
+        if row_id == 7:
+            raise requests.ConnectionError("transient reset")
+        return _mock_response(200, {"success": True})
+
+    with patch.object(worker.http_session, "post", side_effect=fake_post):
+        results = asyncio.run(worker.mark_memories_reflected(range(1, 11), concurrency=4))
+
+    assert set(attempted) == set(range(1, 11))
+    assert results == [
+        row_id not in {2, 5, 7}
+        for row_id in range(1, 11)
+    ]
+
+
+def test_synthesize_memories_does_not_block_event_loop(monkeypatch):
+    monkeypatch.setattr(worker, "NVIDIA_API_KEY", "test-key")
+
+    def slow_post(url, json=None, headers=None, timeout=90):
+        time.sleep(0.12)
+        return _mock_response(200, {"choices": [{"message": {"content": "async summary"}}]})
+
+    async def run_with_heartbeat():
+        ticks = 0
+        stop = asyncio.Event()
+
+        async def heartbeat():
+            nonlocal ticks
+            while not stop.is_set():
+                ticks += 1
+                await asyncio.sleep(0.015)
+
+        hb_task = asyncio.create_task(heartbeat())
+        try:
+            summary = await worker.synthesize_memories([{"id": 1, "document": "hello"}])
+        finally:
+            stop.set()
+            await hb_task
+        return summary, ticks
+
+    with patch.object(worker.http_session, "post", side_effect=slow_post):
+        summary, ticks = asyncio.run(run_with_heartbeat())
+
+    assert summary == "async summary"
+    assert ticks >= 3
+
+
+def test_worker_loop_closes_http_session_on_shutdown():
+    session = worker.create_http_session()
+    close_spy = MagicMock(wraps=session.close)
+
+    async def cancel_on_sleep(_seconds):
+        raise asyncio.CancelledError()
+
+    with (
+        patch.object(worker, "http_session", session),
+        patch.object(session, "close", close_spy),
+        patch.object(worker, "reflection_pass", AsyncMock(return_value=None)),
+        patch.object(worker.asyncio, "sleep", side_effect=cancel_on_sleep),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(worker.worker_loop())
+
+    close_spy.assert_called_once()
+    recreated = worker.get_http_session()
+    assert isinstance(recreated, requests.Session)
+

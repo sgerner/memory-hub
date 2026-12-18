@@ -88,6 +88,47 @@ const mockResponses = {
 				source_count: 4
 			}
 		]
+	},
+	'atlas:timeline': {
+		items: [
+			{
+				id: 'msg-409',
+				category: 'emails',
+				title: 'Re: Revised architecture document timing',
+				occurred_at: '2026-03-14T15:00:00Z'
+			}
+		]
+	},
+	'chronicle:history': {
+		items: [
+			{
+				id: 'assert-v2',
+				assertion_id: 'assert-v2',
+				subject: 'Atlas',
+				predicate: 'delivery_date',
+				value: '2026-03-20',
+				valid_from: '2026-03-14T15:00:00Z',
+				valid_to: null,
+				current: true,
+				source: { category: 'emails', id: 'msg-409' }
+			},
+			{
+				id: 'assert-v1',
+				assertion_id: 'assert-v1',
+				subject: 'Atlas',
+				predicate: 'delivery_date',
+				value: '2026-03-15',
+				valid_from: '2026-03-01T09:00:00Z',
+				valid_to: '2026-03-14T15:00:00Z',
+				current: false,
+				evidence: {
+					references: [
+						{ category: 'documents', id: 'doc-101' },
+						{ category: 'obsidian', id: 'note-7' }
+					]
+				}
+			}
+		]
 	}
 };
 
@@ -188,5 +229,23 @@ test('Personal Hub action links expose contextual aria-labels and hide decorativ
 		peopleHtml,
 		/<a[^>]*href="\/personal\?view=Timeline&amp;person=Alice%20Chen"[^>]*aria-label="View timeline · 4 sources: Alice Chen"[^>]*>View timeline · 4 sources<\/a>/,
 		'People view timeline link renders contextual aria-label with source count and name'
+	);
+
+	// 3. Timeline view: Chronicle lineage source links carry contextual aria-labels and hide decorative arrows
+	const timelineRes = await fetch(`${baseUrl}/personal?view=Timeline&person=Alice%20Chen`, {
+		headers: { authorization: authHeader }
+	});
+	assert.equal(timelineRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const timelineHtml = await timelineRes.text();
+
+	assert.match(
+		timelineHtml,
+		/<a[^>]*href="\/memories\/emails\/msg-409"[^>]*aria-label="Open source: Atlas · delivery_date — 2026-03-20"[^>]*>\s*Open source <span aria-hidden="true">↗<\/span>\s*<\/a>/,
+		'Chronicle single source link renders contextual aria-label with version heading and hides decorative arrow'
+	);
+	assert.match(
+		timelineHtml,
+		/<a[^>]*href="\/memories\/documents\/doc-101"[^>]*aria-label="documents:doc-101: Atlas · delivery_date — 2026-03-15"[^>]*>\s*documents:doc-101 <span aria-hidden="true">↗<\/span>\s*<\/a>/,
+		'Chronicle multi-source link renders contextual aria-label with source label and version heading'
 	);
 });

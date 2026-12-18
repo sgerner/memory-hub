@@ -26,7 +26,7 @@ test("OpenCode scopes recall and stores without idle or compaction requests", as
   assert.equal(requests.length, 3);
 });
 
-test("memory_read/thread/open use bounded paging, encode ids, and reject invalid input before fetching", async (t) => {
+test("memory_read/thread/open/history use bounded paging, encode ids, and reject invalid input before fetching", async (t) => {
   process.env.MEMORY_GATEWAY_TOKEN = "test";
   const previousUrl = process.env.MEMORY_GATEWAY_URL;
   process.env.MEMORY_GATEWAY_URL = "http://127.0.0.1:3112";
@@ -34,13 +34,25 @@ test("memory_read/thread/open use bounded paging, encode ids, and reject invalid
     if (previousUrl === undefined) delete process.env.MEMORY_GATEWAY_URL;
     else process.env.MEMORY_GATEWAY_URL = previousUrl;
   });
+  const historyPayload = {
+    category: "agent",
+    id: "2",
+    items: [
+      { category: "agent", id: "1", lifecycle_status: "archived" },
+      { category: "agent", id: "2", lifecycle_status: "active" },
+    ],
+    truncated: true,
+    broken_link: true,
+  };
   const urls = [];
   t.mock.method(globalThis, "fetch", async (url) => {
-    urls.push(String(url));
+    const target = String(url);
+    urls.push(target);
+    if (target.includes("/history?")) return Response.json(historyPayload);
     return Response.json({ text: "slice", url: "https://dashboard.example/m/1" });
   });
   const { tool } = await MemoryHubPlugin({});
-  for (const name of ["memory_get", "memory_read", "memory_thread", "memory_open"]) {
+  for (const name of ["memory_get", "memory_read", "memory_thread", "memory_open", "memory_history"]) {
     assert.ok(tool[name], name);
   }
   await tool.memory_read.execute({ category: "agent", memoryId: "a/b" });
@@ -53,6 +65,14 @@ test("memory_read/thread/open use bounded paging, encode ids, and reject invalid
   assert.equal(opened.url, "https://dashboard.example/m/1");
   assert.equal(urls.at(-1), "http://127.0.0.1:3112/v1/memories/agent/1/open");
 
+  const historyDefault = JSON.parse(await tool.memory_history.execute({ category: "agent", memoryId: "2" }));
+  assert.equal(urls.at(-1), "http://127.0.0.1:3112/v1/memories/agent/2/history?max_hops=20");
+  assert.deepEqual(historyDefault, historyPayload);
+
+  const historyCustom = JSON.parse(await tool.memory_history.execute({ category: "agent", memoryId: "a/b", maxHops: 5 }));
+  assert.equal(urls.at(-1), "http://127.0.0.1:3112/v1/memories/agent/a%2Fb/history?max_hops=5");
+  assert.deepEqual(historyCustom, historyPayload);
+
   const sent = urls.length;
   await assert.rejects(tool.memory_read.execute({ category: "agent", memoryId: "1", limit: 16001 }), /between 1 and 16000/);
   await assert.rejects(tool.memory_read.execute({ category: "agent", memoryId: "1", limit: 0 }));
@@ -62,6 +82,15 @@ test("memory_read/thread/open use bounded paging, encode ids, and reject invalid
   await assert.rejects(tool.memory_thread.execute({ category: "emails", memoryId: "1", limit: 31 }), /between 1 and 30/);
   await assert.rejects(tool.memory_open.execute({ category: "", memoryId: "1" }));
   await assert.rejects(tool.memory_open.execute({ category: "agent", memoryId: "" }));
+  await assert.rejects(tool.memory_history.execute({ category: "", memoryId: "1" }));
+  await assert.rejects(tool.memory_history.execute({ category: "   ", memoryId: "1" }));
+  await assert.rejects(tool.memory_history.execute({ category: "agent", memoryId: "" }));
+  await assert.rejects(tool.memory_history.execute({ category: "agent", memoryId: "   " }));
+  await assert.rejects(tool.memory_history.execute({ category: "agent", memoryId: "1", maxHops: 0 }), /between 1 and 50/);
+  await assert.rejects(tool.memory_history.execute({ category: "agent", memoryId: "1", maxHops: 51 }), /between 1 and 50/);
+  await assert.rejects(tool.memory_history.execute({ category: "agent", memoryId: "1", maxHops: 1.5 }), /between 1 and 50/);
+  await assert.rejects(tool.memory_history.execute({ category: "agent", memoryId: "1", maxHops: "5" }), /between 1 and 50/);
+  await assert.rejects(tool.memory_history.execute({ category: "agent", memoryId: "1", maxHops: null }), /between 1 and 50/);
   assert.equal(urls.length, sent);
 });
 

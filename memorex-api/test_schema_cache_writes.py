@@ -397,14 +397,25 @@ class SchemaCacheWriteTests(unittest.TestCase):
         self.assertEqual(result["memory"]["id"], 303)
         sqls = [sql for sql, _ in executed]
         self.assertEqual(sqls[0], "SET LOCAL lock_timeout = '1s'")
-        trigger_indices = [i for i, sql in enumerate(sqls) if "CREATE OR REPLACE TRIGGER hub_change_event" in sql]
+        row_trigger_indices = [
+            i for i, sql in enumerate(sqls) if "CREATE OR REPLACE TRIGGER hub_change_event " in sql
+        ]
+        update_trigger_indices = [
+            i for i, sql in enumerate(sqls) if "CREATE OR REPLACE TRIGGER hub_change_event_update " in sql
+        ]
         insert_indices = [i for i, sql in enumerate(sqls) if sql.strip().startswith("INSERT INTO memory_documents")]
-        self.assertEqual(len(trigger_indices), 1)
+        self.assertEqual(len(row_trigger_indices), 1)
+        self.assertEqual(len(update_trigger_indices), 1)
         self.assertEqual(len(insert_indices), 1)
-        self.assertLess(trigger_indices[0], insert_indices[0])
+        self.assertLess(row_trigger_indices[0], insert_indices[0])
+        self.assertLess(update_trigger_indices[0], insert_indices[0])
         self.assertIn(
-            'AFTER INSERT OR DELETE OR UPDATE ON "public".memory_documents FOR EACH ROW EXECUTE FUNCTION "public".hub_notify(\'documents\')',
-            sqls[trigger_indices[0]],
+            'AFTER INSERT OR DELETE ON "public".memory_documents FOR EACH ROW EXECUTE FUNCTION "public".hub_notify(\'documents\')',
+            sqls[row_trigger_indices[0]],
+        )
+        self.assertIn(
+            'AFTER UPDATE ON "public".memory_documents REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION "public".hub_notify_update(\'documents\')',
+            sqls[update_trigger_indices[0]],
         )
         self.assertEqual(conn.commit.call_count, 2)
 

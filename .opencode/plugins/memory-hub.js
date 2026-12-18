@@ -478,6 +478,27 @@ function memoryTools(worktree) {
         );
       },
     }),
+    memory_history: tool({
+      description: "Traverse the supersession chain for a memory (oldest to newest) from any active or inactive revision. Bounded by maxHops (default 20, max 50).",
+      args: {
+        category: tool.schema.string(),
+        memoryId: tool.schema.string(),
+        maxHops: tool.schema.number().int().min(1).max(50).optional(),
+      },
+      async execute(args) {
+        const { category, memoryId } = memoryTarget(args);
+        const maxHops = args?.maxHops === undefined ? 20 : args.maxHops;
+        if (!Number.isInteger(maxHops) || maxHops < 1 || maxHops > 50) {
+          throw new Error("maxHops must be an integer between 1 and 50");
+        }
+        const params = new URLSearchParams({ max_hops: String(maxHops) });
+        return memoryOutput(
+          await gatewayRequest(
+            `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/history?${params}`
+          )
+        );
+      },
+    }),
     memory_patch: tool({
       description: "Patch memory content or metadata.",
       args: {
