@@ -134,6 +134,7 @@ services:
     container_name: embedding-worker
     profiles: ["local-backend"]
     restart: unless-stopped
+    stop_grace_period: 30s
     command: python migrate_vectors.py
     environment:
       PYTHONUNBUFFERED: "1"
@@ -181,6 +182,7 @@ services:
     container_name: embedding-worker-remote
     profiles: ["remote-embedding"]
     restart: unless-stopped
+    stop_grace_period: 30s
     command: python migrate_vectors.py
     environment:
       PYTHONUNBUFFERED: "1"

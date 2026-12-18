@@ -84,6 +84,7 @@ DB_RECONNECT_MAX_ATTEMPTS = _parse_positive_int_env("DB_RECONNECT_MAX_ATTEMPTS",
 
 BATCH_SIZE = int(os.getenv("MIGRATION_BATCH_SIZE", "1000"))
 COMMIT_BATCH_SIZE = _parse_positive_int_env("MIGRATION_COMMIT_BATCH_SIZE", 50, minimum=1)
+RELEASE_BATCH_SIZE = _parse_positive_int_env("MIGRATION_RELEASE_BATCH_SIZE", 1000, minimum=1)
 CONCURRENCY = int(os.getenv("MIGRATION_CONCURRENCY", "1"))
 GEMINI_CONCURRENCY = 1
 STATUS_UPDATE_EVERY = max(1, int(os.getenv("MIGRATION_STATUS_UPDATE_EVERY", "25")))
@@ -890,6 +891,45 @@ def _release_row_for_retry(
         raise
 
 
+def _release_rows_for_retry_batch(conn, table_name, releases):
+    if not releases:
+        return 0
+    try:
+        updated_count = 0
+        with conn.cursor() as cur:
+            for (
+                failure_message,
+                retry_after,
+                now_str,
+                row_id,
+                started,
+                attempts,
+                restored_attempts,
+            ) in releases:
+                cur.execute(
+                    f"""
+                    UPDATE {table_name}
+                    SET embedding_status = 'retry',
+                        embedding_error = %s,
+                        embedding_available_at = %s,
+                        embedding_finished_at = %s,
+                        embedding_attempts = %s
+                    WHERE id = %s
+                      AND embedding_status = 'processing'
+                      AND embedding_started_at = %s
+                      AND embedding_attempts = %s
+                    """,
+                    (failure_message, retry_after, now_str, restored_attempts, row_id, started, attempts),
+                )
+                if cur.rowcount == 1:
+                    updated_count += 1
+        conn.commit()
+        return updated_count
+    except Exception:
+        safe_rollback(conn)
+        raise
+
+
 def _table_exists(conn, table_name: str) -> bool:
     entry = _TABLE_SCHEMA_CACHE.get(table_name)
     if entry and entry.get("exists"):
@@ -1094,6 +1134,78 @@ async def _release_unprocessed_row(
         _evict_table_schema_cache(table_name)
         print(f"DB error releasing row {row.get('id')} in {table_name}: {exc}")
         return False
+
+
+async def _release_unprocessed_rows(
+    table_name,
+    rows,
+    conn,
+    db_lock,
+    circuit_breaker: Optional[_BatchCircuitBreaker] = None,
+    *,
+    failure_message: Optional[str] = None,
+    release_delay_seconds: Optional[float] = None,
+    chunk_size: Optional[int] = None,
+) -> int:
+    if not rows:
+        return 0
+    is_holder = isinstance(conn, _ConnectionHolder)
+    if is_holder and conn.aborted:
+        return 0
+
+    now = time.time()
+    now_str = str(now)
+    effective_delay = (
+        EMBEDDING_CIRCUIT_BREAKER_RELEASE_DELAY_SECONDS
+        if release_delay_seconds is None
+        else float(release_delay_seconds)
+    )
+    retry_after = str(now + effective_delay)
+    effective_message = (
+        failure_message
+        if failure_message is not None
+        else (circuit_breaker.trigger_error if circuit_breaker is not None else None)
+    )
+    effective_chunk_size = max(1, int(RELEASE_BATCH_SIZE if chunk_size is None else chunk_size))
+
+    releases = []
+    for row in rows:
+        attempts = row.get("embedding_attempts")
+        restored_attempts = max(0, int(attempts or 0) - 1)
+        releases.append(
+            (
+                effective_message,
+                retry_after,
+                now_str,
+                row["id"],
+                row.get("embedding_started_at"),
+                attempts,
+                restored_attempts,
+            )
+        )
+
+    total_released = 0
+    for start in range(0, len(releases), effective_chunk_size):
+        if is_holder and conn.aborted:
+            break
+        chunk = releases[start : start + effective_chunk_size]
+        try:
+            result = await _run_db_update_with_reconnect(
+                conn,
+                db_lock,
+                _release_rows_for_retry_batch,
+                table_name,
+                chunk,
+            )
+            released = 0 if isinstance(result, bool) else int(result or 0)
+            total_released += released
+            if released and circuit_breaker is not None:
+                circuit_breaker.released_count += released
+        except Exception as exc:
+            _evict_table_schema_cache(table_name)
+            print(f"DB error bulk-releasing {len(chunk)} row(s) in {table_name}: {exc}")
+            break
+    return total_released
 
 
 async def process_row(session, table_name, row, conn, db_lock, circuit_breaker: Optional[_BatchCircuitBreaker] = None):
@@ -1309,6 +1421,8 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
             write_buffer = _BatchWriteBuffer(table_name, COMMIT_BATCH_SIZE)
             prev_write_buffer = getattr(conn_holder, "write_buffer", None)
             conn_holder.write_buffer = write_buffer
+            shutdown_unprocessed_rows: list[dict] = []
+            circuit_breaker_unprocessed_rows: list[dict] = []
 
             async def throttled_process(row):
                 nonlocal completed_in_batch, successful_in_batch, last_written_completed
@@ -1316,20 +1430,10 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
                     if conn_holder.aborted:
                         return False
                     if active_shutdown_event is not None and active_shutdown_event.is_set():
-                        await _release_unprocessed_row(
-                            table_name,
-                            row,
-                            conn_holder,
-                            db_lock,
-                            None,
-                            failure_message="Worker shutdown requested",
-                            release_delay_seconds=0.0,
-                        )
+                        shutdown_unprocessed_rows.append(row)
                         return False
                     if circuit_breaker.tripped:
-                        await _release_unprocessed_row(
-                            table_name, row, conn_holder, db_lock, circuit_breaker
-                        )
+                        circuit_breaker_unprocessed_rows.append(row)
                         return False
                     result = await process_row(session, table_name, row, conn_holder, db_lock)
 
@@ -1402,13 +1506,34 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
                     except Exception as exc:
                         print(f"Error invalidating search cache for {table_name}: {exc}")
 
+            async def _flush_and_release_unprocessed():
+                await _flush_buffer_and_invalidate()
+                if shutdown_unprocessed_rows:
+                    await _release_unprocessed_rows(
+                        table_name,
+                        shutdown_unprocessed_rows,
+                        conn_holder,
+                        db_lock,
+                        None,
+                        failure_message="Worker shutdown requested",
+                        release_delay_seconds=0.0,
+                    )
+                if circuit_breaker_unprocessed_rows:
+                    await _release_unprocessed_rows(
+                        table_name,
+                        circuit_breaker_unprocessed_rows,
+                        conn_holder,
+                        db_lock,
+                        circuit_breaker,
+                    )
+
             try:
                 tasks = [throttled_process(row) for row in rows]
                 results = await asyncio.gather(*tasks, return_exceptions=True)
             finally:
                 conn_holder.circuit_breaker = prev_circuit_breaker
                 conn_holder.write_buffer = prev_write_buffer
-                flush_task = asyncio.create_task(_flush_buffer_and_invalidate())
+                flush_task = asyncio.create_task(_flush_and_release_unprocessed())
                 try:
                     await asyncio.wait_for(
                         asyncio.shield(flush_task),
