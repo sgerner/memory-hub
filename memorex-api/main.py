@@ -21,7 +21,9 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
 from contextlib import contextmanager
+from http.cookiejar import DefaultCookiePolicy
 import requests
+from requests.adapters import HTTPAdapter
 try:
     import redis
 except ImportError:
@@ -163,7 +165,14 @@ app = FastAPI(title="Memorex Core API")
 EMBED_CHUNK_SIZE = int(os.getenv("EMBED_CHUNK_SIZE", "1500"))
 EMBED_CHUNK_OVERLAP = int(os.getenv("EMBED_CHUNK_OVERLAP", "150"))
 EMBED_RETRY_MIN_CHUNK = int(os.getenv("EMBED_RETRY_MIN_CHUNK", "256"))
+EMBED_BATCH_SIZE = _parse_positive_int_env("EMBED_BATCH_SIZE", 64) or 64
+EMBED_HTTP_POOL_CONNECTIONS = _parse_positive_int_env("EMBED_HTTP_POOL_CONNECTIONS", 16) or 16
+EMBED_HTTP_POOL_MAXSIZE = _parse_positive_int_env("EMBED_HTTP_POOL_MAXSIZE", 32) or 32
 OLLAMA_EMBED_TIMEOUT = int(os.getenv("OLLAMA_EMBED_TIMEOUT", "120"))
+_embed_session_lock = threading.Lock()
+_embed_session: Optional[requests.Session] = None
+_ollama_embed_capability_lock = threading.Lock()
+_ollama_embed_unsupported_hosts: set[str] = set()
 embedding_cache_lock = threading.Lock()
 embedding_cache: dict[str, tuple[float, List[float]]] = {}
 search_cache_lock = threading.Lock()
@@ -569,6 +578,7 @@ async def shutdown_db_pool():
     global search_executor
     if db_pool:
         db_pool.closeall()
+    _close_embed_session()
     with search_executor_lock:
         if search_executor is not None:
             search_executor.shutdown(wait=False, cancel_futures=True)
@@ -672,38 +682,155 @@ def average_embeddings(vectors: List[List[float]]) -> List[float]:
     return normalized
 
 
-def request_embedding_chunk(text: str, chunk_size: int = EMBED_CHUNK_SIZE) -> List[float]:
-    if VERCEL_API_KEY:
-        try:
-            vercel_resp = requests.post(
-                "https://ai-gateway.vercel.sh/v1/embeddings",
-                headers={"Authorization": f"Bearer {VERCEL_API_KEY}", "Content-Type": "application/json"},
-                json={"input": text, "model": "alibaba/qwen3-embedding-4b"},
-                timeout=OLLAMA_EMBED_TIMEOUT
-            )
-            if vercel_resp.status_code == 200:
-                data = vercel_resp.json()
-                if "data" in data and len(data["data"]) > 0:
-                    return data["data"][0]["embedding"]
-            else:
-                logger.warning("Vercel Gateway failed (HTTP %s): %s. Falling back to local Ollama.", vercel_resp.status_code, vercel_resp.text)
-        except Exception as e:
-            logger.warning("Vercel Gateway error: %s. Falling back to local Ollama.", e)
+def _get_embed_session() -> requests.Session:
+    global _embed_session
+    if _embed_session is None:
+        with _embed_session_lock:
+            if _embed_session is None:
+                session = requests.Session()
+                adapter = HTTPAdapter(
+                    pool_connections=EMBED_HTTP_POOL_CONNECTIONS,
+                    pool_maxsize=EMBED_HTTP_POOL_MAXSIZE,
+                )
+                session.mount("http://", adapter)
+                session.mount("https://", adapter)
+                session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+                _embed_session = session
+    return _embed_session
 
+
+def _close_embed_session() -> None:
+    global _embed_session
+    with _embed_session_lock:
+        session = _embed_session
+        _embed_session = None
+    if session is not None:
+        try:
+            session.close()
+        except Exception as exc:
+            logger.warning("Failed to close embedding HTTP session: %s", exc)
+
+
+def _clear_ollama_embed_capability_cache() -> None:
+    with _ollama_embed_capability_lock:
+        _ollama_embed_unsupported_hosts.clear()
+
+
+def _ollama_base_url() -> str:
+    return OLLAMA_HOST.rstrip("/")
+
+
+def _is_ollama_embed_endpoint_unsupported(status_code: int, body: str) -> bool:
+    if status_code == 405:
+        return True
+    if status_code == 404:
+        lowered = (body or "").lower()
+        if "model" in lowered and "not found" in lowered:
+            return False
+        return True
+    return False
+
+
+def _is_ollama_embed_unsupported(host: str) -> bool:
+    with _ollama_embed_capability_lock:
+        return host in _ollama_embed_unsupported_hosts
+
+
+def _mark_ollama_embed_unsupported(host: str) -> None:
+    with _ollama_embed_capability_lock:
+        _ollama_embed_unsupported_hosts.add(host)
+
+
+def _split_overflow_chunk(text: str, chunk_size: int) -> Optional[List[str]]:
+    if len(text) <= EMBED_RETRY_MIN_CHUNK:
+        return None
+    smaller_chunk = max(1, EMBED_RETRY_MIN_CHUNK, min(chunk_size, len(text)) // 2)
+    if smaller_chunk >= len(text):
+        return None
+    sub_overlap = min(max(EMBED_CHUNK_OVERLAP // 2, 50), max(0, smaller_chunk // 2))
+    sub_chunks = split_embedding_text(text, smaller_chunk, sub_overlap)
+    if not sub_chunks or any(len(sub_chunk) >= len(text) for sub_chunk in sub_chunks):
+        return None
+    return sub_chunks
+
+
+def _request_vercel_embedding_batch(
+    session: requests.Session,
+    chunks: List[str],
+) -> Optional[List[List[float]]]:
     try:
-        response = requests.post(
-            f"{OLLAMA_HOST}/api/embeddings",
+        vercel_resp = session.post(
+            "https://ai-gateway.vercel.sh/v1/embeddings",
+            headers={"Authorization": f"Bearer {VERCEL_API_KEY}", "Content-Type": "application/json"},
+            json={"input": chunks, "model": "alibaba/qwen3-embedding-4b"},
+            timeout=OLLAMA_EMBED_TIMEOUT,
+        )
+        if vercel_resp.status_code != 200:
+            logger.warning(
+                "Vercel Gateway failed (HTTP %s): %s. Falling back to local Ollama.",
+                vercel_resp.status_code,
+                vercel_resp.text,
+            )
+            return None
+        data = vercel_resp.json()
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list) or len(items) != len(chunks):
+            logger.warning(
+                "Vercel Gateway returned invalid batch payload (expected %s vectors). Falling back to local Ollama.",
+                len(chunks),
+            )
+            return None
+        indexed_items: List[tuple[int, List[float]]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                return None
+            idx = item.get("index")
+            vec = item.get("embedding")
+            if (
+                not isinstance(idx, int)
+                or isinstance(idx, bool)
+                or not isinstance(vec, list)
+                or not vec
+            ):
+                logger.warning("Vercel Gateway returned malformed embedding item. Falling back to local Ollama.")
+                return None
+            indexed_items.append((idx, vec))
+        indexed_items.sort(key=lambda pair: pair[0])
+        if [idx for idx, _ in indexed_items] != list(range(len(chunks))):
+            logger.warning("Vercel Gateway returned non-contiguous embedding indices. Falling back to local Ollama.")
+            return None
+        return [vec for _, vec in indexed_items]
+    except Exception as e:
+        logger.warning("Vercel Gateway error: %s. Falling back to local Ollama.", e)
+        return None
+
+
+def _request_ollama_legacy_chunk(
+    session: requests.Session,
+    text: str,
+    chunk_size: int = EMBED_CHUNK_SIZE,
+) -> List[float]:
+    host = _ollama_base_url()
+    try:
+        response = session.post(
+            f"{host}/api/embeddings",
             json={"model": DEFAULT_MODEL, "prompt": text, "keep_alive": -1},
             timeout=OLLAMA_EMBED_TIMEOUT,
         )
         if response.status_code == 200:
-            return response.json().get("embedding", [])
+            data = response.json()
+            vector = data.get("embedding", []) if isinstance(data, dict) else []
+            return vector if isinstance(vector, list) else []
 
         body = response.text
-        if "context length" in body.lower() and chunk_size > EMBED_RETRY_MIN_CHUNK:
-            smaller_chunk = max(EMBED_RETRY_MIN_CHUNK, chunk_size // 2)
-            sub_vectors = [request_embedding_chunk(chunk, smaller_chunk) for chunk in split_embedding_text(text, smaller_chunk, max(EMBED_CHUNK_OVERLAP // 2, 50))]
-            return average_embeddings(sub_vectors)
+        if "context length" in body.lower():
+            sub_chunks = _split_overflow_chunk(text, chunk_size)
+            if sub_chunks:
+                smaller_chunk = max(1, EMBED_RETRY_MIN_CHUNK, min(chunk_size, len(text)) // 2)
+                sub_vectors = [_request_ollama_legacy_chunk(session, sub_chunk, smaller_chunk) for sub_chunk in sub_chunks]
+                if any(not vec for vec in sub_vectors):
+                    return []
+                return average_embeddings(sub_vectors)
 
         logger.error("Ollama error %s: %s", response.status_code, body)
         return []
@@ -712,11 +839,121 @@ def request_embedding_chunk(text: str, chunk_size: int = EMBED_CHUNK_SIZE) -> Li
         return []
 
 
+def _request_ollama_legacy_batch(
+    session: requests.Session,
+    chunks: List[str],
+    chunk_size: int = EMBED_CHUNK_SIZE,
+) -> List[List[float]]:
+    vectors: List[List[float]] = []
+    for chunk in chunks:
+        vec = _request_ollama_legacy_chunk(session, chunk, chunk_size=chunk_size)
+        if not vec:
+            return []
+        vectors.append(vec)
+    return vectors
+
+
+def _request_ollama_embedding_batch(
+    session: requests.Session,
+    chunks: List[str],
+    chunk_size: int = EMBED_CHUNK_SIZE,
+) -> List[List[float]]:
+    if not chunks:
+        return []
+
+    host = _ollama_base_url()
+    if _is_ollama_embed_unsupported(host):
+        return _request_ollama_legacy_batch(session, chunks, chunk_size=chunk_size)
+
+    try:
+        response = session.post(
+            f"{host}/api/embed",
+            json={"model": DEFAULT_MODEL, "input": chunks, "keep_alive": -1},
+            timeout=OLLAMA_EMBED_TIMEOUT,
+        )
+        if response.status_code == 200:
+            data = response.json()
+            embeddings = data.get("embeddings") if isinstance(data, dict) else None
+            if (
+                isinstance(embeddings, list)
+                and len(embeddings) == len(chunks)
+                and all(isinstance(vec, list) and len(vec) > 0 for vec in embeddings)
+            ):
+                return embeddings
+            logger.error("Ollama /api/embed returned invalid or incomplete embeddings payload.")
+            return []
+
+        body = response.text
+        if _is_ollama_embed_endpoint_unsupported(response.status_code, body):
+            logger.info(
+                "Ollama host %s returned HTTP %s on /api/embed; falling back to /api/embeddings.",
+                host,
+                response.status_code,
+            )
+            _mark_ollama_embed_unsupported(host)
+            return _request_ollama_legacy_batch(session, chunks, chunk_size=chunk_size)
+
+        if "context length" in body.lower():
+            if len(chunks) > 1:
+                mid = len(chunks) // 2
+                left = _request_ollama_embedding_batch(session, chunks[:mid], chunk_size=chunk_size)
+                if len(left) != mid:
+                    return []
+                right = _request_ollama_embedding_batch(session, chunks[mid:], chunk_size=chunk_size)
+                if len(right) != len(chunks) - mid:
+                    return []
+                return left + right
+
+            single_chunk = chunks[0]
+            sub_chunks = _split_overflow_chunk(single_chunk, chunk_size)
+            if sub_chunks:
+                smaller_chunk = max(1, EMBED_RETRY_MIN_CHUNK, min(chunk_size, len(single_chunk)) // 2)
+                sub_vectors = _request_ollama_embedding_batch(session, sub_chunks, chunk_size=smaller_chunk)
+                if len(sub_vectors) != len(sub_chunks):
+                    return []
+                averaged = average_embeddings(sub_vectors)
+                return [averaged] if averaged else []
+
+        logger.error("Ollama error %s: %s", response.status_code, body)
+        return []
+    except Exception as exc:
+        logger.error("Ollama embedding error: %s", exc)
+        return []
+
+
+def request_embedding_chunks(chunks: List[str], chunk_size: int = EMBED_CHUNK_SIZE) -> List[List[float]]:
+    if not chunks:
+        return []
+    session = _get_embed_session()
+    batch_size = max(1, EMBED_BATCH_SIZE)
+    all_vectors: List[List[float]] = []
+
+    for start in range(0, len(chunks), batch_size):
+        batch = chunks[start : start + batch_size]
+        batch_vectors: Optional[List[List[float]]] = None
+        if VERCEL_API_KEY:
+            batch_vectors = _request_vercel_embedding_batch(session, batch)
+        if batch_vectors is None:
+            batch_vectors = _request_ollama_embedding_batch(session, batch, chunk_size=chunk_size)
+        if len(batch_vectors) != len(batch):
+            return []
+        all_vectors.extend(batch_vectors)
+
+    return all_vectors
+
+
+def request_embedding_chunk(text: str, chunk_size: int = EMBED_CHUNK_SIZE) -> List[float]:
+    vectors = request_embedding_chunks([text], chunk_size=chunk_size)
+    return vectors[0] if vectors else []
+
+
 def get_embedding(text: str) -> List[float]:
     chunks = split_embedding_text(text)
     if not chunks:
         return []
-    vectors = [request_embedding_chunk(chunk) for chunk in chunks]
+    vectors = request_embedding_chunks(chunks)
+    if len(vectors) != len(chunks):
+        return []
     return average_embeddings(vectors)
 
 def get_cached_embedding(text: str) -> List[float]:

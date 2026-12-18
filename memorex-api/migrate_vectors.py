@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -91,7 +92,9 @@ STATUS_UPDATE_EVERY = max(1, int(os.getenv("MIGRATION_STATUS_UPDATE_EVERY", "25"
 EMBED_CHUNK_SIZE = int(os.getenv("EMBED_CHUNK_SIZE", "1500"))
 EMBED_CHUNK_OVERLAP = int(os.getenv("EMBED_CHUNK_OVERLAP", "150"))
 EMBED_RETRY_MIN_CHUNK = int(os.getenv("EMBED_RETRY_MIN_CHUNK", "256"))
+EMBED_BATCH_SIZE = _parse_positive_int_env("EMBED_BATCH_SIZE", 64, minimum=1)
 REQUEST_TIMEOUT_SECONDS = int(os.getenv("REQUEST_TIMEOUT_SECONDS", "120"))
+_ollama_embed_unsupported_hosts: set[str] = set()
 GEMINI_RETRY_SLEEP_SECONDS = 0.0
 DB_RETRY_INITIAL_DELAY_SECONDS = float(os.getenv("DB_RETRY_INITIAL_DELAY_SECONDS", "2"))
 DB_RETRY_MAX_DELAY_SECONDS = float(os.getenv("DB_RETRY_MAX_DELAY_SECONDS", "30"))
@@ -515,11 +518,93 @@ def _compute_retry_delay(attempts: int) -> float:
     return max(1.0, base_delay)
 
 
+def _clear_ollama_embed_capability_cache() -> None:
+    _ollama_embed_unsupported_hosts.clear()
+
+
+def _ollama_base_url() -> str:
+    return OLLAMA_HOST.rstrip("/")
+
+
+def _is_ollama_embed_endpoint_unsupported(status_code: int, body: str) -> bool:
+    if status_code == 405:
+        return True
+    if status_code == 404:
+        lowered = (body or "").lower()
+        if "model" in lowered and "not found" in lowered:
+            return False
+        return True
+    return False
+
+
+def _raise_ollama_http_error(status: int, body: str) -> None:
+    print(f"Ollama error {status}: {body}")
+    snippet = body.strip()[:200]
+    if status in (404, 408, 429) or status >= 500:
+        raise TransientEmbeddingError(
+            f"Ollama transient error {status}: {snippet}",
+            status_code=status,
+        )
+    if 400 <= status < 500:
+        raise ProviderClientEmbeddingError(
+            f"Ollama provider client error {status}: {snippet}",
+            status_code=status,
+        )
+    raise TransientEmbeddingError(
+        f"Ollama unexpected status {status}: {snippet}",
+        status_code=status,
+    )
+
+
+def _split_overflow_chunk_or_raise(chunk: str) -> List[str]:
+    if len(chunk) <= EMBED_RETRY_MIN_CHUNK:
+        raise PermanentEmbeddingError(
+            f"Ollama context length error: unable to shrink chunk of length {len(chunk)}."
+        )
+    smaller_size = max(1, EMBED_RETRY_MIN_CHUNK, len(chunk) // 2)
+    if smaller_size >= len(chunk):
+        raise PermanentEmbeddingError(
+            f"Ollama context length error: unable to shrink chunk of length {len(chunk)}."
+        )
+    sub_overlap = min(max(EMBED_CHUNK_OVERLAP // 2, 50), max(0, smaller_size // 2))
+    sub_chunks = split_embedding_text(chunk, smaller_size, sub_overlap)
+    if not sub_chunks or any(len(sub_chunk) >= len(chunk) for sub_chunk in sub_chunks):
+        raise PermanentEmbeddingError(
+            f"Ollama context length error: unable to split chunk of length {len(chunk)} smaller."
+        )
+    return sub_chunks
+
+
+def _create_http_session():
+    session_cls = aiohttp.ClientSession
+    kwargs = {}
+    try:
+        sig = inspect.signature(session_cls)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        accepts_var_kw = True
+
+    connector_cls = getattr(aiohttp, "TCPConnector", None)
+    if connector_cls is not None and (accepts_var_kw or "connector" in params):
+        kwargs["connector"] = connector_cls(
+            limit=max(16, CONCURRENCY * 4),
+            limit_per_host=max(8, CONCURRENCY * 2),
+            keepalive_timeout=60,
+        )
+    cookie_jar_cls = getattr(aiohttp, "DummyCookieJar", None)
+    if cookie_jar_cls is not None and (accepts_var_kw or "cookie_jar" in params):
+        kwargs["cookie_jar"] = cookie_jar_cls()
+    return session_cls(**kwargs)
+
+
 async def _embed_chunk(session, chunk):
-    # Embed one chunk, splitting smaller on context-length errors. Any
-    # failure raises: callers must not average a partial set of chunks.
+    # Embed one chunk via legacy /api/embeddings, splitting smaller on context-length errors.
+    # Any failure raises: callers must not average a partial set of chunks.
+    host = _ollama_base_url()
     async with session.post(
-        f"{OLLAMA_HOST}/api/embeddings",
+        f"{host}/api/embeddings",
         json={"model": DEFAULT_MODEL, "prompt": chunk},
         timeout=REQUEST_TIMEOUT_SECONDS,
     ) as response:
@@ -532,43 +617,67 @@ async def _embed_chunk(session, chunk):
 
         body = await response.text()
         if "context length" in body.lower():
-            if len(chunk) <= EMBED_RETRY_MIN_CHUNK:
-                raise PermanentEmbeddingError(
-                    f"Ollama context length error: unable to shrink chunk of length {len(chunk)}."
-                )
-            smaller_size = max(1, EMBED_RETRY_MIN_CHUNK, len(chunk) // 2)
-            if smaller_size >= len(chunk):
-                raise PermanentEmbeddingError(
-                    f"Ollama context length error: unable to shrink chunk of length {len(chunk)}."
-                )
-            sub_overlap = min(max(EMBED_CHUNK_OVERLAP // 2, 50), max(0, smaller_size // 2))
-            sub_chunks = split_embedding_text(chunk, smaller_size, sub_overlap)
-            if not sub_chunks or any(len(sub_chunk) >= len(chunk) for sub_chunk in sub_chunks):
-                raise PermanentEmbeddingError(
-                    f"Ollama context length error: unable to split chunk of length {len(chunk)} smaller."
-                )
+            sub_chunks = _split_overflow_chunk_or_raise(chunk)
             nested_vectors = [await _embed_chunk(session, sub_chunk) for sub_chunk in sub_chunks]
             averaged = average_embeddings(nested_vectors)
             if not averaged:
                 raise TransientEmbeddingError("Ollama returned an empty embedding for sub-chunks.")
             return averaged
 
-        print(f"Ollama error {response.status}: {body}")
-        snippet = body.strip()[:200]
-        if response.status in (404, 408, 429) or response.status >= 500:
-            raise TransientEmbeddingError(
-                f"Ollama transient error {response.status}: {snippet}",
-                status_code=response.status,
+        _raise_ollama_http_error(response.status, body)
+
+
+async def _embed_chunks_batch(session, chunks: List[str]) -> List[List[float]]:
+    if not chunks:
+        return []
+
+    host = _ollama_base_url()
+    if host in _ollama_embed_unsupported_hosts:
+        return [await _embed_chunk(session, chunk) for chunk in chunks]
+
+    async with session.post(
+        f"{host}/api/embed",
+        json={"model": DEFAULT_MODEL, "input": chunks},
+        timeout=REQUEST_TIMEOUT_SECONDS,
+    ) as response:
+        if response.status == 200:
+            data = await response.json()
+            embeddings = data.get("embeddings") if isinstance(data, dict) else None
+            if (
+                not isinstance(embeddings, list)
+                or len(embeddings) != len(chunks)
+                or any(not isinstance(vector, list) or not vector for vector in embeddings)
+            ):
+                raise TransientEmbeddingError(
+                    "Ollama returned an empty, partial, or invalid batch embedding payload."
+                )
+            return embeddings
+
+        body = await response.text()
+        if _is_ollama_embed_endpoint_unsupported(response.status, body):
+            logger.info(
+                "Ollama host %s returned HTTP %s on /api/embed; falling back to /api/embeddings.",
+                host,
+                response.status,
             )
-        if 400 <= response.status < 500:
-            raise ProviderClientEmbeddingError(
-                f"Ollama provider client error {response.status}: {snippet}",
-                status_code=response.status,
-            )
-        raise TransientEmbeddingError(
-            f"Ollama unexpected status {response.status}: {snippet}",
-            status_code=response.status,
-        )
+            _ollama_embed_unsupported_hosts.add(host)
+            return [await _embed_chunk(session, chunk) for chunk in chunks]
+
+        if "context length" in body.lower():
+            if len(chunks) > 1:
+                mid = len(chunks) // 2
+                left = await _embed_chunks_batch(session, chunks[:mid])
+                right = await _embed_chunks_batch(session, chunks[mid:])
+                return left + right
+
+            sub_chunks = _split_overflow_chunk_or_raise(chunks[0])
+            nested_vectors = await _embed_chunks_batch(session, sub_chunks)
+            averaged = average_embeddings(nested_vectors)
+            if not averaged:
+                raise TransientEmbeddingError("Ollama returned an empty embedding for sub-chunks.")
+            return [averaged]
+
+        _raise_ollama_http_error(response.status, body)
 
 
 async def get_embedding(session, text):
@@ -577,9 +686,14 @@ async def get_embedding(session, text):
         if not chunks:
             raise PermanentEmbeddingError("Empty text; cannot generate embedding.")
 
+        batch_size = max(1, EMBED_BATCH_SIZE)
         vectors = []
-        for chunk in chunks:
-            vectors.append(await _embed_chunk(session, chunk))
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start : start + batch_size]
+            vectors.extend(await _embed_chunks_batch(session, batch))
+
+        if len(vectors) != len(chunks):
+            raise TransientEmbeddingError("Ollama returned a partial set of chunk embeddings.")
 
         averaged = average_embeddings(vectors)
         if not averaged:
@@ -1476,7 +1590,7 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
             }
         )
 
-        async with aiohttp.ClientSession() as session:
+        async with _create_http_session() as session:
             provider_concurrency = CONCURRENCY
             status_update_every = max(1, STATUS_UPDATE_EVERY)
             print(f"Generating embeddings for batch of {len(rows)} with concurrency {max(1, provider_concurrency)}...")

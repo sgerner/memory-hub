@@ -219,9 +219,11 @@ class FakeHTTPSession:
 class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         mv._clear_table_schema_cache()
+        mv._clear_ollama_embed_capability_cache()
 
     def tearDown(self):
         mv._clear_table_schema_cache()
+        mv._clear_ollama_embed_capability_cache()
 
     def test_enrichment_filter_sql_guards_missing_column(self):
         cur_missing = FakeCursor(lambda q, p: None)
@@ -241,7 +243,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         for doc in ["", "   \n\t ", None]:
             with self.subTest(doc=doc):
                 conn = FakeConnection(lambda q, p: None)
-                session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+                session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
                 db_lock = asyncio.Lock()
 
                 result = await mv.process_row(
@@ -358,7 +360,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         # Success embedding path DB error
         conn_ok_path = FakeConnection(raise_db_error)
-        session_ok = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.5, 0.5]}))
+        session_ok = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.5, 0.5]]}))
         result_ok = await mv.process_row(
             session_ok,
             "memory_agent",
@@ -393,7 +395,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError("server closed the connection unexpectedly")
 
         conn = FakeConnection(drop_connection)
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
 
         result = await mv.process_row(
             session,
@@ -572,19 +574,19 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 return list(sub_chunks)
             return original_split(text, chunk_size, overlap)
 
+        vector_by_chunk = {
+            chunks[0]: [1.0, 0.0],
+            sub_chunks[0]: [0.0, 1.0],
+            sub_chunks[1]: [0.0, 1.0],
+            chunks[2]: [1.0, 0.0],
+        }
+
         def responder(url, payload, timeout):
-            prompt = payload["prompt"]
-            if prompt == chunks[0]:
-                return FakeHTTPResponse(status=200, json_data={"embedding": [1.0, 0.0]})
-            if prompt == chunks[1]:
+            self.assertTrue(url.endswith("/api/embed"))
+            inputs = payload["input"]
+            if chunks[1] in inputs:
                 return FakeHTTPResponse(status=400, text_data="input exceeds context length")
-            if prompt == sub_chunks[0]:
-                return FakeHTTPResponse(status=200, json_data={"embedding": [0.0, 1.0]})
-            if prompt == sub_chunks[1]:
-                return FakeHTTPResponse(status=200, json_data={"embedding": [0.0, 1.0]})
-            if prompt == chunks[2]:
-                return FakeHTTPResponse(status=200, json_data={"embedding": [1.0, 0.0]})
-            raise AssertionError(f"Unexpected prompt: {prompt}")
+            return FakeHTTPResponse(status=200, json_data={"embeddings": [vector_by_chunk[item] for item in inputs]})
 
         session = FakeHTTPSession(responder)
         with (
@@ -593,8 +595,9 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         ):
             result = await mv.get_embedding(session, "full-document")
 
-        requested_prompts = [payload["prompt"] for _, payload, _ in session.calls]
-        self.assertEqual(requested_prompts, [chunks[0], chunks[1], sub_chunks[0], sub_chunks[1], chunks[2]])
+        requested_batches = [payload["input"] for _, payload, _ in session.calls]
+        self.assertEqual(requested_batches[0], chunks)
+        self.assertIn(sub_chunks, requested_batches)
         expected_chunk2 = mv.average_embeddings([[0.0, 1.0], [0.0, 1.0]])
         expected = mv.average_embeddings([[1.0, 0.0], expected_chunk2, [1.0, 0.0]])
         self.assertEqual(result, expected)
@@ -611,16 +614,14 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             return [text]
 
         def responder(url, payload, timeout):
-            prompt = payload["prompt"]
-            if prompt == chunks[0]:
-                return FakeHTTPResponse(status=200, json_data={"embedding": [1.0, 0.0]})
-            if prompt == chunks[1]:
+            inputs = payload["input"]
+            if chunks[1] in inputs:
                 return FakeHTTPResponse(status=400, text_data="context length exceeded")
-            if prompt == sub_chunks[0]:
-                return FakeHTTPResponse(status=200, json_data={"embedding": [0.0, 1.0]})
-            if prompt == sub_chunks[1]:
+            if sub_chunks[1] in inputs:
                 return FakeHTTPResponse(status=500, text_data="ollama error")
-            raise AssertionError(f"Should not request remaining chunks after failure: {prompt}")
+            if inputs == [chunks[0]]:
+                return FakeHTTPResponse(status=200, json_data={"embeddings": [[1.0, 0.0]]})
+            raise AssertionError(f"Should not request remaining chunks after failure: {inputs}")
 
         session = FakeHTTPSession(responder)
         with (
@@ -630,32 +631,28 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(mv.TransientEmbeddingError):
                 await mv.get_embedding(session, "full-document")
 
-        requested_prompts = [payload["prompt"] for _, payload, _ in session.calls]
-        self.assertEqual(requested_prompts, [chunks[0], chunks[1], sub_chunks[0], sub_chunks[1]])
+        self.assertFalse(any(payload["input"] == [chunks[2]] for _, payload, _ in session.calls))
 
     async def test_get_embedding_empty_or_invalid_http_200_raises_transient(self):
         chunks = ["chunk-one", "chunk-two"]
         invalid_payloads = [
-            {"embedding": []},
-            {"embedding": None},
-            {"embedding": "not-a-list"},
+            {"embeddings": []},
+            {"embeddings": [[1.0, 0.0]]},
+            {"embeddings": [[1.0, 0.0], []]},
+            {"embeddings": None},
+            {"embeddings": "not-a-list"},
             {},
             ["not-a-dict"],
         ]
 
         for bad_payload in invalid_payloads:
             with self.subTest(bad_payload=bad_payload):
-                def responder(url, payload, timeout, bad=bad_payload):
-                    if payload["prompt"] == chunks[0]:
-                        return FakeHTTPResponse(status=200, json_data={"embedding": [1.0, 0.0]})
-                    return FakeHTTPResponse(status=200, json_data=bad)
-
-                session = FakeHTTPSession(responder)
+                session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data=bad_payload))
                 with patch.object(mv, "split_embedding_text", return_value=list(chunks)):
                     with self.assertRaises(mv.TransientEmbeddingError):
                         await mv.get_embedding(session, "two-chunk-doc")
 
-                self.assertEqual(len(session.calls), 2)
+                self.assertEqual(len(session.calls), 1)
 
     async def test_get_embedding_stops_recursion_when_chunk_cannot_shrink(self):
         # Cannot-shrink overflow is permanent: retrying the same chunk cannot succeed.
@@ -679,9 +676,10 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         chunk = " ".join(["word"] * 12)  # length 59
 
         def responder(url, payload, timeout):
-            if len(payload["prompt"]) > 35:
+            inputs = payload["input"]
+            if any(len(item) > 35 for item in inputs):
                 return FakeHTTPResponse(status=400, text_data="context length exceeded")
-            return FakeHTTPResponse(status=200, json_data={"embedding": [0.6, 0.8]})
+            return FakeHTTPResponse(status=200, json_data={"embeddings": [[0.6, 0.8] for _ in inputs]})
 
         session = FakeHTTPSession(responder)
         with (
@@ -694,7 +692,8 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(result)
         self.assertGreater(len(session.calls), 1)
         for _, payload, _ in session.calls[1:]:
-            self.assertLess(len(payload["prompt"]), len(chunk))
+            for item in payload["input"]:
+                self.assertLess(len(item), len(chunk))
 
     async def test_process_row_retries_on_partial_chunk_or_empty_embedding(self):
         chunks = ["chunk-1", "chunk-2"]
@@ -702,20 +701,22 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         scenarios = [
             (
-                "empty_200_second_chunk",
-                lambda url, payload, timeout: (
-                    FakeHTTPResponse(status=200, json_data={"embedding": [1.0, 0.0]})
-                    if payload["prompt"] == chunks[0]
-                    else FakeHTTPResponse(status=200, json_data={"embedding": []})
+                "partial_200_missing_second_chunk",
+                lambda url, payload, timeout: FakeHTTPResponse(
+                    status=200,
+                    json_data={"embeddings": [[1.0, 0.0]]},
                 ),
             ),
             (
-                "failed_second_chunk",
-                lambda url, payload, timeout: (
-                    FakeHTTPResponse(status=200, json_data={"embedding": [1.0, 0.0]})
-                    if payload["prompt"] == chunks[0]
-                    else FakeHTTPResponse(status=500, text_data="ollama error")
+                "empty_200_second_chunk",
+                lambda url, payload, timeout: FakeHTTPResponse(
+                    status=200,
+                    json_data={"embeddings": [[1.0, 0.0], []]},
                 ),
+            ),
+            (
+                "failed_batch",
+                lambda url, payload, timeout: FakeHTTPResponse(status=500, text_data="ollama error"),
             ),
         ]
 
@@ -976,7 +977,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         conn1 = FakeConnection(conn1_handler)
         conn2 = FakeConnection(conn2_handler)
         connect_mock = AsyncMock(side_effect=[conn1, conn2])
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
         saved_statuses = []
 
         with (
@@ -1031,7 +1032,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         conn1 = FakeConnection(conn1_handler)
         conn2 = FakeConnection(conn2_handler)
         connect_mock = AsyncMock(side_effect=[conn1, conn2])
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
 
         with (
             patch.object(mv, "CONCURRENCY", 1),
@@ -1085,7 +1086,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError("postgres unreachable")
 
         connect_then_fail.calls = 0
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
         saved_statuses = []
 
         with (
@@ -1216,11 +1217,11 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         # Row 1 -> 404, Row 2 -> 404, Row 3 -> empty (no Ollama call), Row 4 -> 200 (resets counter),
         # Row 5 -> 404, Row 6 -> 404 (counter=2 < 3, does not trip)
         responses = iter([
-            FakeHTTPResponse(status=404, text_data="missing"),
-            FakeHTTPResponse(status=404, text_data="missing"),
-            FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.9]}),
-            FakeHTTPResponse(status=404, text_data="missing"),
-            FakeHTTPResponse(status=404, text_data="missing"),
+            FakeHTTPResponse(status=404, text_data='{"error":"model not found"}'),
+            FakeHTTPResponse(status=404, text_data='{"error":"model not found"}'),
+            FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.9]]}),
+            FakeHTTPResponse(status=404, text_data='{"error":"model not found"}'),
+            FakeHTTPResponse(status=404, text_data='{"error":"model not found"}'),
         ])
 
         conn = FakeConnection(db_handler)
@@ -1279,7 +1280,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
                 conn = FakeConnection(db_handler)
                 fake_redis = _FakeRedis()
-                session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+                session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
 
                 with (
                     patch.object(mv, "CONCURRENCY", 4),
@@ -1346,7 +1347,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         conn = _ZeroRowcountConnection(db_handler)
         fake_redis = _FakeRedis()
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
 
         with (
             patch.object(mv, "CONCURRENCY", 2),
@@ -1416,7 +1417,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         conn = _SelectiveConnection(db_handler)
         fake_redis = _FakeRedis()
         saved_statuses = []
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
 
         with (
             patch.object(mv, "CONCURRENCY", 2),
@@ -1486,7 +1487,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         conn2 = FakeConnection(conn2_handler)
         fake_redis = _FakeRedis()
         connect_mock = AsyncMock(side_effect=[conn1, conn2])
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
 
         with (
             patch.object(mv, "CONCURRENCY", 1),
@@ -1544,11 +1545,11 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         # Rows 1-2 succeed (buffered, < COMMIT_BATCH_SIZE=50), rows 3-5 fail with 404 (trip circuit breaker),
         # row 6 is released without calling Ollama.
         responses = iter([
-            FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}),
-            FakeHTTPResponse(status=200, json_data={"embedding": [0.3, 0.4]}),
-            FakeHTTPResponse(status=404, text_data="missing"),
-            FakeHTTPResponse(status=404, text_data="missing"),
-            FakeHTTPResponse(status=404, text_data="missing"),
+            FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}),
+            FakeHTTPResponse(status=200, json_data={"embeddings": [[0.3, 0.4]]}),
+            FakeHTTPResponse(status=404, text_data='{"error":"model not found"}'),
+            FakeHTTPResponse(status=404, text_data='{"error":"model not found"}'),
+            FakeHTTPResponse(status=404, text_data='{"error":"model not found"}'),
         ])
 
         conn = FakeConnection(db_handler)
@@ -1641,7 +1642,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         conn = _TrackingConnection(db_handler)
         fake_redis = _FakeRedis()
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
 
         with (
             patch.object(mv, "CONCURRENCY", 1),
@@ -1746,7 +1747,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         conn1 = FakeConnection(conn1_handler)
         conn2 = FakeConnection(conn2_handler)
         connect_mock = AsyncMock(side_effect=[conn1, conn2])
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
 
         with (
             patch.object(mv, "CONCURRENCY", 1),
@@ -1838,7 +1839,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         conn = _TrackingConn(db_handler)
         fake_redis = _FakeRedis()
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
 
         with (
             patch.object(mv, "CONCURRENCY", 1),
@@ -1904,7 +1905,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             return 0
 
         conn = FakeConnection(db_handler)
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
 
         with (
             patch.object(mv, "CONCURRENCY", 1),
@@ -1984,7 +1985,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
                 conn = _TrackingConn(db_handler)
                 fake_redis = _FakeRedis()
-                session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+                session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
 
                 with (
                     patch.dict(os.environ, {"MEMORY_CATEGORIES": "agent,emails"}),
@@ -2226,7 +2227,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         conn = _TimelineConn(db_handler)
         fake_redis = _FakeRedis()
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
 
         with (
             patch.object(mv, "BATCH_SIZE", 1000),
@@ -2314,8 +2315,8 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 timeline.append(("cache_invalidate", key))
 
         responses = iter(
-            [FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}) for _ in range(10)]
-            + [FakeHTTPResponse(status=404, text_data="missing") for _ in range(3)]
+            [FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}) for _ in range(10)]
+            + [FakeHTTPResponse(status=404, text_data='{"error":"model not found"}') for _ in range(3)]
         )
         conn = _TimelineConn(db_handler)
         fake_redis = _FakeRedis()
@@ -2423,7 +2424,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_get_embedding_rejects_zero_norm_and_non_finite_provider_vectors(self):
         for bad_embedding in ([0.0, 0.0], [float("nan"), 1.0], [float("inf"), 0.0]):
-            session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": bad_embedding}))
+            session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [bad_embedding]}))
             with self.assertRaises(mv.TransientEmbeddingError):
                 await mv.get_embedding(session, "hello world")
 
