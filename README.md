@@ -535,7 +535,7 @@ The optional reflection worker only synthesizes active, non-ephemeral agent note
 
 Use the [paired evaluation protocol](scripts/recall_eval.md) to compare no recall, selective compact recall and broad recall on the same tasks. The offline report accepts task metrics without prompts or message contents. Gateway request volume alone cannot measure the impact of recall on completed work.
 
-To enforce a category boundary, set `MEMORY_GATEWAY_CATEGORIES=agent,code` on a coding gateway or `MEMORY_GATEWAY_CATEGORIES=emails` on an email gateway. This allowlist can only narrow the backend's `MEMORY_CATEGORIES`. An empty intersection stops startup. Explicit categories outside the allowlist are rejected. Use distinct gateway tokens and keep the backend token private. This controls category access, including writes. It does not provide read-only access, mailbox isolation or project authorization.
+To enforce a category boundary, set `MEMORY_GATEWAY_CATEGORIES=agent,code` on a coding gateway or `MEMORY_GATEWAY_CATEGORIES=emails` on an email gateway. This allowlist can only narrow the backend's `MEMORY_CATEGORIES`. An empty intersection stops startup. Explicit categories outside the allowlist are rejected, except when a recall request passes the exact canonical category list for its `profile`, in which case the gateway intersects that profile with the allowlist (and returns HTTP 422 if the intersection is empty) instead of rejecting disabled entries. Use distinct gateway tokens and keep the backend token private. This controls category access, including writes. It does not provide read-only access, mailbox isolation or project authorization.
 
 ### Agent configuration
 

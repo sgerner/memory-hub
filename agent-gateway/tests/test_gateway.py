@@ -1737,6 +1737,76 @@ def test_gateway_allowlist_cannot_be_widened(monkeypatch):
         assert result.json()["searched_categories"] == ["emails"]
 
 
+def test_canonical_profile_categories_intersect_with_gateway_allowlist(monkeypatch):
+    monkeypatch.setenv("MEMORY_GATEWAY_CATEGORIES", "emails")
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app, headers=headers) as client:
+        for payload in (
+            {"profile": "all", "categories": ["agent", "emails", "obsidian", "documents", "code"]},
+            {"profile": "personal", "categories": ["agent", "emails", "documents", "obsidian"]},
+            {"profile": "email", "categories": ["emails"]},
+        ):
+            module.service.backend.calls.clear()
+            response = client.post("/v1/recall", json={"query": "invoice", **payload})
+            assert response.status_code == 200
+            assert response.json()["searched_categories"] == ["emails"]
+            assert [call[1]["category"] for call in module.service.backend.calls] == ["emails"]
+
+        module.service.backend.calls.clear()
+        coding_response = client.post(
+            "/v1/recall",
+            json={"query": "invoice", "profile": "coding", "categories": ["agent", "code"]},
+        )
+        assert coding_response.status_code == 422
+        assert coding_response.json()["detail"] == "No enabled categories for this profile"
+
+        for rejected in (
+            {"profile": "email", "categories": ["code"]},
+            {"profile": "all", "categories": ["code"]},
+            {"profile": "all", "categories": ["agent", "emails"]},
+            {"profile": "personal", "categories": ["agent", "emails", "obsidian", "documents", "code"]},
+            {"profile": "all", "categories": ["agent", "emails", "obsidian", "documents", "code", "extra"]},
+        ):
+            response = client.post("/v1/recall", json={"query": "invoice", **rejected})
+            assert response.status_code == 422
+
+        assert not module.service.backend.calls
+
+
+def test_canonical_profile_categories_respect_custom_configured_categories_and_coding_allowlist(monkeypatch):
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails,custom")
+    monkeypatch.setenv("MEMORY_GATEWAY_CATEGORIES", "agent,custom")
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app, headers=headers) as client:
+        all_response = client.post(
+            "/v1/recall",
+            json={"query": "notes", "profile": "all", "categories": ["agent", "emails", "custom"]},
+        )
+        assert all_response.status_code == 200
+        assert all_response.json()["searched_categories"] == ["agent", "custom"]
+
+        module.service.backend.calls.clear()
+        email_response = client.post(
+            "/v1/recall",
+            json={"query": "notes", "profile": "email", "categories": ["emails"]},
+        )
+        assert email_response.status_code == 422
+        assert email_response.json()["detail"] == "No enabled categories for this profile"
+
+        default_five_response = client.post(
+            "/v1/recall",
+            json={
+                "query": "notes",
+                "profile": "all",
+                "categories": ["agent", "emails", "obsidian", "documents", "code"],
+            },
+        )
+        assert default_five_response.status_code == 422
+        assert not module.service.backend.calls
+
+
 def test_compact_dedup_uses_visible_summary_and_project(monkeypatch):
     module = app(monkeypatch)
     class Repeated(FakeBackend):
