@@ -523,14 +523,14 @@
 			<Accordion.ItemContent>
 				<div class="pb-8" transition:fade={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
 					{#if data.backupManifest}
-						<div class="divide-y divide-surface-800">
+						<dl class="divide-y divide-surface-800">
 							{#each flattenBackupManifest(data.backupManifest) as entry (entry.key)}
 								<div class="flex items-center justify-between gap-4 py-3">
-									<span class="truncate font-mono text-sm text-surface-300">{entry.key}</span>
-									<span class="max-w-64 truncate font-mono text-sm text-surface-100" title={entry.value}>{entry.value}</span>
+									<dt class="truncate font-mono text-sm text-surface-300">{entry.key}</dt>
+									<dd class="max-w-64 truncate font-mono text-sm text-surface-100" title={entry.value}>{entry.value}</dd>
 								</div>
 							{/each}
-						</div>
+						</dl>
 					{:else}
 						<p class="py-10 text-center text-sm text-surface-300">No system backups recorded yet.</p>
 					{/if}
