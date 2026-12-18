@@ -1503,16 +1503,19 @@ def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, ali
 
 NUMERIC_METADATA_REGEX = r"^-?(0|[1-9][0-9]*)([.][0-9]+)?$"
 NUMERIC_METADATA_PATTERN = re.compile(NUMERIC_METADATA_REGEX)
+NUMERIC_METADATA_KEYS = frozenset({"score", "confidence", "importance", "priority", "delta"})
+NUMERIC_RANGE_OPERATORS = frozenset({">", ">=", "<", "<="})
 
-def parse_numeric_filter_value(value: Any, key: str) -> Optional[str]:
+def parse_numeric_filter_value(value: Any, key: str, *, allow_any_key: bool = False) -> Optional[str]:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
         return str(value) if math.isfinite(value) else None
-    # Keep exact matches for numeric-looking string identifiers, e.g. project names.
-    if isinstance(value, str) and key in {"score", "confidence", "importance", "priority", "delta"}:
+    # Keep exact matches for numeric-looking string identifiers, e.g. project names,
+    # while parsing canonical numeric strings for ordered range comparisons on any key.
+    if isinstance(value, str) and (allow_any_key or key in NUMERIC_METADATA_KEYS):
         trimmed = value.strip()
         if trimmed and NUMERIC_METADATA_PATTERN.fullmatch(trimmed):
             return trimmed
@@ -1681,7 +1684,11 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                 if safe_key not in existing_cols:
                     unsatisfiable = True
                     continue
-                numeric_val = parse_numeric_filter_value(f.value, safe_key)
+                numeric_val = parse_numeric_filter_value(
+                    f.value,
+                    safe_key,
+                    allow_any_key=op in NUMERIC_RANGE_OPERATORS,
+                )
                 if numeric_val is not None:
                     where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", op))
                     where_vals.append(numeric_val)
