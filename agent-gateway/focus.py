@@ -100,13 +100,21 @@ _STOPWORDS = frozenset(
     "the and for are from that what where when how who this with was can you please".split()
 )
 
+_SHORT_STOPWORDS = frozenset(
+    "a an am as at be by do he i if in is it me my of on or so to up us we".split()
+)
+
 
 def words(text):
     return set(re.findall(r"\w{3,}", text.casefold())) - _STOPWORDS
 
 
 def short_tokens(text):
-    return set(re.findall(r"[^\W_]+(?:/[^\W_]+)*[+#]*", text.casefold())) - _STOPWORDS
+    return (
+        set(re.findall(r"[^\W_]+(?:/[^\W_]+)*[+#]*", text.casefold()))
+        - _STOPWORDS
+        - _SHORT_STOPWORDS
+    )
 
 
 def _query_plan(raw_query):
