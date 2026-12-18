@@ -606,6 +606,33 @@ server.registerTool(
 );
 
 server.registerTool(
+  "memory_history",
+  {
+    description: "Traverse the supersession chain for a memory (oldest to newest) from any active or inactive revision. Bounded by maxHops (default 20, max 50).",
+    inputSchema: z.object({
+      category: z.string().min(1),
+      memoryId: z.string().min(1),
+      maxHops: z.number().int().min(1).max(50).optional(),
+    }),
+  },
+  async ({ category, memoryId, maxHops }) => {
+    if (!category.trim() || !memoryId.trim()) {
+      throw new Error("category and memoryId are required");
+    }
+    const hops = maxHops ?? 20;
+    if (!Number.isInteger(hops) || hops < 1 || hops > 50) {
+      throw new Error("maxHops must be an integer between 1 and 50");
+    }
+    const params = new URLSearchParams({ max_hops: String(hops) });
+    return textResult(
+      await gatewayRequest(
+        `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/history?${params}`
+      )
+    );
+  }
+);
+
+server.registerTool(
   "memory_patch",
   {
     description: "Patch memory content or metadata.",

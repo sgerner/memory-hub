@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
 	import { flattenBackupManifest } from '$lib/backup-ui';
+	import { toDomIdSlug } from '$lib/dom-id';
 	import type { DirectoryBrowser } from '$lib/server/filesystem-browser';
 	import { Accordion } from '@skeletonlabs/skeleton-svelte';
 	import { onMount } from 'svelte';
@@ -320,11 +321,12 @@
 			<Accordion.ItemContent>
 				<div class="pb-8" transition:fade={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
 					<div class="divide-y divide-surface-800">
-					{#each data.emailAccounts as account}
+					{#each data.emailAccounts as account, i}
+						{@const accountId = toDomIdSlug(account.name, i)}
 						<details class="group">
 							<summary class="flex cursor-pointer list-none items-center justify-between gap-4 py-5 focus-visible:outline-2 focus-visible:outline-primary-400 [&::-webkit-details-marker]:hidden">
 								<span class="min-w-0">
-									<span class="block text-sm font-semibold text-surface-100">{account.name}</span>
+									<span id="imap-{accountId}-title" class="block text-sm font-semibold text-surface-100">{account.name}</span>
 									<span class="mt-1 block truncate font-mono text-sm text-surface-300">
 										{account.host}:{account.port ?? 993} · {account.ssl === false ? 'plain' : 'ssl/tls'} · {account.user}
 									</span>
@@ -335,29 +337,50 @@
 								method="POST"
 								action="?/email_account"
 								use:enhance={makeEnhancer(`email-${account.name}`)}
-								class="grid gap-4 pb-6"
+								class="pb-6"
+								aria-labelledby="imap-{accountId}-title"
 								aria-busy={actionBusy(`email-${account.name}`)}
 							>
 								<input type="hidden" name="mode" value="save" />
 								<input type="hidden" name="original_name" value={account.name} />
-								<div class="grid gap-4 sm:grid-cols-2">
-									<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="ename-{account.name}">Account Name</label><input id="ename-{account.name}" class="input" name="name" value={account.name} required /></div>
-									<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="ehost-{account.name}">IMAP Host</label><input id="ehost-{account.name}" class="input" name="host" value={account.host} required /></div>
-									<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="euser-{account.name}">Username</label><input id="euser-{account.name}" class="input" name="user" value={account.user} required /></div>
-									<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="eport-{account.name}">IMAP Port</label><input id="eport-{account.name}" class="input" type="number" name="port" min="1" max="65535" value={account.port ?? 993} required /></div>
-									<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="efolder-{account.name}">Folder Filter</label><input id="efolder-{account.name}" class="input" name="folder" value={account.folder ?? ''} placeholder="INBOX" /></div>
-									<div class="flex items-center gap-2.5 self-end pb-2">
-										<input id="essl-{account.name}" class="checkbox" type="checkbox" name="ssl" checked={account.ssl ?? true} />
-										<label class="text-sm font-medium text-surface-300" for="essl-{account.name}">Use SSL/TLS</label>
+								<fieldset class="m-0 min-w-0 border-0 p-0">
+									<legend class="sr-only">{account.name}</legend>
+									<div class="grid gap-4">
+										<div class="grid gap-4 sm:grid-cols-2">
+											<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="ename-{accountId}">Account Name</label><input id="ename-{accountId}" class="input" name="name" value={account.name} required /></div>
+											<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="ehost-{accountId}">IMAP Host</label><input id="ehost-{accountId}" class="input" name="host" value={account.host} required /></div>
+											<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="euser-{accountId}">Username</label><input id="euser-{accountId}" class="input" name="user" autocomplete="username" value={account.user} required /></div>
+											<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="eport-{accountId}">IMAP Port</label><input id="eport-{accountId}" class="input" type="number" name="port" min="1" max="65535" value={account.port ?? 993} required /></div>
+											<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="efolder-{accountId}">Folder Filter</label><input id="efolder-{accountId}" class="input" name="folder" value={account.folder ?? ''} placeholder="INBOX" /></div>
+											<div class="flex items-center gap-2.5 self-end pb-2">
+												<input id="essl-{accountId}" class="checkbox" type="checkbox" name="ssl" checked={account.ssl ?? true} />
+												<label class="text-sm font-medium text-surface-300" for="essl-{accountId}">Use SSL/TLS</label>
+											</div>
+										</div>
+										<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="epw-{accountId}">Password</label><input id="epw-{accountId}" class="input" type="password" name="password" autocomplete="new-password" placeholder={account.hasPassword ? 'Leave blank to keep existing…' : 'App password or token…'} /></div>
+										<div class="flex flex-wrap justify-end gap-2 pt-1">
+											<button
+												class="btn preset-filled-primary-500"
+												type="submit"
+												aria-label="Save account {account.name}"
+												disabled={actionBusy(`email-${account.name}`)}
+											>
+												{actionBusy(`email-${account.name}`) ? '…' : 'save account'}
+											</button>
+											<button
+												class="btn preset-tonal-error"
+												type="submit"
+												name="mode"
+												value="delete"
+												formnovalidate
+												aria-label="Remove {account.name}"
+												disabled={actionBusy(`email-${account.name}`)}
+											>
+												remove
+											</button>
+										</div>
 									</div>
-								</div>
-								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="epw-{account.name}">Password</label><input id="epw-{account.name}" class="input" type="password" name="password" placeholder={account.hasPassword ? 'Leave blank to keep existing…' : 'App password or token…'} /></div>
-								<div class="flex flex-wrap justify-end gap-2 pt-1">
-									<button class="btn preset-filled-primary-500" type="submit" disabled={actionBusy(`email-${account.name}`)}>
-										{actionBusy(`email-${account.name}`) ? '…' : 'save account'}
-									</button>
-									<button class="btn preset-tonal-error" type="submit" name="mode" value="delete" formnovalidate disabled={actionBusy(`email-${account.name}`)}>remove</button>
-								</div>
+								</fieldset>
 							</form>
 						</details>
 					{/each}
@@ -381,7 +404,7 @@
 							<div class="grid gap-4 sm:grid-cols-2">
 								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-ename">Account Name</label><input id="new-ename" class="input" name="name" placeholder="Work Mailbox" required /></div>
 								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-ehost">IMAP Host</label><input id="new-ehost" class="input" name="host" placeholder="imap.example.com" required /></div>
-								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-euser">Username</label><input id="new-euser" class="input" name="user" placeholder="you@example.com" required /></div>
+								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-euser">Username</label><input id="new-euser" class="input" name="user" autocomplete="username" placeholder="you@example.com" required /></div>
 								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-eport">IMAP Port</label><input id="new-eport" class="input" type="number" name="port" min="1" max="65535" value="993" required /></div>
 								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-efolder">Folder Filter</label><input id="new-efolder" class="input" name="folder" placeholder="INBOX" /></div>
 								<div class="flex items-center gap-2.5 self-end pb-2">
@@ -389,7 +412,7 @@
 									<label class="text-sm font-medium text-surface-300" for="new-essl">Use SSL/TLS</label>
 								</div>
 							</div>
-							<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-epw">Password</label><input id="new-epw" class="input" type="password" name="password" placeholder="App password or token…" required /></div>
+							<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-epw">Password</label><input id="new-epw" class="input" type="password" name="password" autocomplete="current-password" placeholder="App password or token…" required /></div>
 							<div class="flex justify-end pt-1">
 								<button class="btn preset-filled-primary-500" type="submit" disabled={actionBusy('email-add')}>
 									{actionBusy('email-add') ? '…' : 'add mailbox'}
@@ -477,23 +500,30 @@
 						</div>
 
 						{#if data.documentSettings.source_paths.length > 0}
-							<div class="mt-2 divide-y divide-surface-800">
+							<ul class="mt-2 divide-y divide-surface-800">
 								{#each data.documentSettings.source_paths as source}
-									<form
-										method="POST"
-										action="?/document_source_remove"
-										use:enhance={makeEnhancer(`remove-source-${source}`)}
-										class="flex items-center justify-between gap-4 py-3"
-										aria-busy={actionBusy(`remove-source-${source}`)}
-									>
-										<input type="hidden" name="path" value={source} />
-										<span class="min-w-0 truncate font-mono text-sm text-surface-200">{source}</span>
-										<button class="btn preset-tonal-error shrink-0" type="submit" disabled={actionBusy(`remove-source-${source}`)}>
-											{actionBusy(`remove-source-${source}`) ? '…' : 'remove'}
-										</button>
-									</form>
+									<li>
+										<form
+											method="POST"
+											action="?/document_source_remove"
+											use:enhance={makeEnhancer(`remove-source-${source}`)}
+											class="flex items-center justify-between gap-4 py-3"
+											aria-busy={actionBusy(`remove-source-${source}`)}
+										>
+											<input type="hidden" name="path" value={source} />
+											<span class="min-w-0 truncate font-mono text-sm text-surface-200">{source}</span>
+											<button
+												class="btn preset-tonal-error shrink-0"
+												type="submit"
+												aria-label="Remove {source}"
+												disabled={actionBusy(`remove-source-${source}`)}
+											>
+												{actionBusy(`remove-source-${source}`) ? '…' : 'remove'}
+											</button>
+										</form>
+									</li>
 								{/each}
-							</div>
+							</ul>
 						{/if}
 
 						<!-- File Explorer -->
@@ -540,11 +570,12 @@
 											<a
 												class="btn btn-sm preset-tonal-surface"
 												href={entry.href}
+												aria-label="Browse {entry.name}"
 												onclick={(event) => handleBrowseClick(event, 'documents', entry.path)}
 											>browse</a>
 											<form method="POST" action="?/document_source_add" use:enhance={makeEnhancer(`add-doc-${entry.path}`)} aria-busy={actionBusy(`add-doc-${entry.path}`)}>
 												<input type="hidden" name="path" value={entry.path} />
-												<button class="btn btn-sm preset-filled-primary-500" type="submit">add</button>
+												<button class="btn btn-sm preset-filled-primary-500" type="submit" aria-label="Add {entry.name}">add</button>
 											</form>
 										</span>
 									</li>
@@ -647,11 +678,12 @@
 											<a
 												class="btn btn-sm preset-tonal-surface"
 												href={entry.href}
+												aria-label="Browse {entry.name}"
 												onclick={(event) => handleBrowseClick(event, 'obsidian', entry.path)}
 											>browse</a>
 											<form method="POST" action="?/obsidian_settings" use:enhance={makeEnhancer(`obsidian-${entry.path}`)} aria-busy={actionBusy(`obsidian-${entry.path}`)}>
 												<input type="hidden" name="vault_path" value={entry.path} />
-												<button class="btn btn-sm preset-filled-primary-500" type="submit">select</button>
+												<button class="btn btn-sm preset-filled-primary-500" type="submit" aria-label="Select {entry.name}">select</button>
 											</form>
 										</span>
 									</li>
@@ -717,14 +749,14 @@
 			<Accordion.ItemContent>
 				<div class="pb-8" transition:fade={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
 					{#if data.backupManifest}
-						<div class="divide-y divide-surface-800">
+						<dl class="divide-y divide-surface-800">
 							{#each flattenBackupManifest(data.backupManifest) as entry (entry.key)}
 								<div class="flex items-center justify-between gap-4 py-3">
-									<span class="truncate font-mono text-sm text-surface-300">{entry.key}</span>
-									<span class="max-w-64 truncate font-mono text-sm text-surface-100" title={entry.value}>{entry.value}</span>
+									<dt class="truncate font-mono text-sm text-surface-300">{entry.key}</dt>
+									<dd class="max-w-64 truncate font-mono text-sm text-surface-100" title={entry.value}>{entry.value}</dd>
 								</div>
 							{/each}
-						</div>
+						</dl>
 					{:else}
 						<p class="py-10 text-center text-sm text-surface-300">No system backups recorded yet.</p>
 					{/if}

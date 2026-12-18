@@ -86,10 +86,10 @@
 	</header>
 	<div class="min-w-0 px-5 pt-5 pb-[calc(7rem+env(safe-area-inset-bottom))] sm:px-9 lg:px-14 lg:py-12 xl:px-20">
 		{#if page.url.pathname === '/'}
-			<div id="health" class="mx-auto max-w-5xl">
+			<aside id="health" aria-label="System status" class="mx-auto max-w-5xl">
 				{#if expanded}
 					<section class="mb-8 space-y-3 border-b border-surface-800 pb-6" transition:slide={{ duration }}>
-						<h2 class="text-xl font-semibold">System status</h2>
+						<p class="text-xl font-semibold">System status</p>
 						{#if page.data.queueStatus?.totals && !page.data.backendError}
 							<p class="text-sm text-surface-200">Pending embeddings · {formatBacklog(page.data.queueStatus.totals.embedding_pending)} &nbsp; Pending enrichment · {formatBacklog(page.data.queueStatus.totals.enrichment_pending)}</p>
 						{/if}
@@ -108,7 +108,7 @@
 						<a href="/settings" class="underline">Update settings</a>
 					</div>
 				{/each}
-			</div>
+			</aside>
 		{/if}
 		{#key page.url.pathname}
 			<div in:fade={{ duration }}>{@render children()}</div>
