@@ -49,15 +49,23 @@ class FakeResponse:
 class FakeBackendSession:
     def __init__(self, records):
         self.records = {str(r["id"]): copy.deepcopy(r) for r in records}
+        self.gets = []
         self.posts = []
         self.mutate_single_once = False
 
     def get(self, url, params=None, headers=None, timeout=None):
+        self.gets.append({"url": url, "params": copy.deepcopy(params)})
         if url.endswith("/memories/emails"):
             items = [copy.deepcopy(self.records[k]) for k in sorted(self.records, key=lambda v: int(v), reverse=True)]
             before_id = (params or {}).get("before_id")
             if before_id is not None:
                 items = [r for r in items if int(r["id"]) < int(before_id)]
+            document_max_chars = (params or {}).get("document_max_chars")
+            if document_max_chars is not None:
+                max_chars = int(document_max_chars)
+                for item in items:
+                    if isinstance(item.get("document"), str):
+                        item["document"] = item["document"][:max_chars]
             limit = int((params or {}).get("limit", 50))
             return FakeResponse(200, {"success": True, "memories": items[:limit]})
         record_id = url.rsplit("/", 1)[-1]
@@ -67,7 +75,10 @@ class FakeBackendSession:
         if self.mutate_single_once:
             self.mutate_single_once = False
             record["metadata"]["uid"] = "8"
-        return FakeResponse(200, {"success": True, "memory": copy.deepcopy(record)})
+        result = copy.deepcopy(record)
+        if str((params or {}).get("include_document", "")).lower() == "false":
+            result.pop("document", None)
+        return FakeResponse(200, {"success": True, "memory": result})
 
     def post(self, url, json=None, headers=None, timeout=None):
         self.posts.append({"url": url, "json": copy.deepcopy(json)})
@@ -304,6 +315,72 @@ class BackfillThreadHeaderTests(unittest.TestCase):
 
         with self.assertRaises(SystemExit):
             worker.run_backfill_cli(["--backfill-thread-headers", "--apply", "--dry-run"])
+
+    def test_backfill_passes_projection_params_on_page_and_single_row_lookups(self):
+        records = [make_record(memory_id=43), make_record(memory_id=42)]
+        stats, backend, _imap = self.run_backfill(records, apply_changes=True, page_size=1)
+        self.assertEqual(stats["updated"], 2)
+
+        page_gets = [g for g in backend.gets if g["url"].endswith("/memories/emails")]
+        single_gets = [g for g in backend.gets if "/memories/emails/" in g["url"]]
+        self.assertEqual(len(page_gets), 3)
+        for req in page_gets:
+            self.assertEqual((req["params"] or {}).get("document_max_chars"), 1)
+        self.assertEqual(len(single_gets), 2)
+        for req in single_gets:
+            self.assertEqual((req["params"] or {}).get("include_document"), "false")
+
+    def test_collect_backfill_candidates_passes_projection_params(self):
+        records = [make_record(memory_id=43), make_record(memory_id=42)]
+        backend = FakeBackendSession(records)
+        with patch.object(worker, "session", backend), \
+             patch.object(worker, "AGENTMEMORY_URL", "http://backend.test"), \
+             patch.object(worker, "AGENTMEMORY_TOKEN", "tok"):
+            stats_page = {"scanned": 0, "eligible": 0, "skipped": 0}
+            candidates = worker._collect_backfill_candidates(
+                limit=None,
+                account_name=None,
+                memory_id=None,
+                page_size=1,
+                stats=stats_page,
+            )
+            self.assertEqual([c["id"] for c in candidates], ["43", "42"])
+
+            stats_single = {"scanned": 0, "eligible": 0, "skipped": 0}
+            single = worker._collect_backfill_candidates(
+                limit=1,
+                account_name=None,
+                memory_id="42",
+                page_size=1,
+                stats=stats_single,
+            )
+            self.assertEqual([c["id"] for c in single], ["42"])
+
+        page_gets = [g for g in backend.gets if g["url"].endswith("/memories/emails")]
+        single_gets = [g for g in backend.gets if g["url"].endswith("/memories/emails/42")]
+        self.assertGreaterEqual(len(page_gets), 2)
+        for req in page_gets:
+            self.assertEqual((req["params"] or {}).get("document_max_chars"), 1)
+        self.assertEqual(len(single_gets), 1)
+        self.assertEqual((single_gets[0]["params"] or {}).get("include_document"), "false")
+
+    def test_fetch_backend_memory_defaults_to_include_document_false(self):
+        backend = FakeBackendSession([make_record(memory_id=42)])
+        with patch.object(worker, "session", backend), \
+             patch.object(worker, "AGENTMEMORY_URL", "http://backend.test"), \
+             patch.object(worker, "AGENTMEMORY_TOKEN", "tok"):
+            metadata_only = worker.fetch_backend_memory("42")
+            with_doc = worker.fetch_backend_memory("42", include_document=True)
+
+        self.assertIsNotNone(metadata_only)
+        self.assertNotIn("document", metadata_only)
+        self.assertEqual(metadata_only["id"], 42)
+        self.assertIsNotNone(with_doc)
+        self.assertEqual(with_doc["document"], "Subject: x")
+        self.assertEqual(backend.gets[0]["url"], "http://backend.test/memories/emails/42")
+        self.assertEqual(backend.gets[0]["params"], {"include_document": "false"})
+        self.assertEqual(backend.gets[1]["url"], "http://backend.test/memories/emails/42")
+        self.assertIsNone(backend.gets[1]["params"])
 
 
 if __name__ == "__main__":

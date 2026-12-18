@@ -21,7 +21,9 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
 from contextlib import contextmanager
+from http.cookiejar import DefaultCookiePolicy
 import requests
+from requests.adapters import HTTPAdapter
 try:
     import redis
 except ImportError:
@@ -163,7 +165,14 @@ app = FastAPI(title="Memorex Core API")
 EMBED_CHUNK_SIZE = int(os.getenv("EMBED_CHUNK_SIZE", "1500"))
 EMBED_CHUNK_OVERLAP = int(os.getenv("EMBED_CHUNK_OVERLAP", "150"))
 EMBED_RETRY_MIN_CHUNK = int(os.getenv("EMBED_RETRY_MIN_CHUNK", "256"))
+EMBED_BATCH_SIZE = _parse_positive_int_env("EMBED_BATCH_SIZE", 64) or 64
+EMBED_HTTP_POOL_CONNECTIONS = _parse_positive_int_env("EMBED_HTTP_POOL_CONNECTIONS", 16) or 16
+EMBED_HTTP_POOL_MAXSIZE = _parse_positive_int_env("EMBED_HTTP_POOL_MAXSIZE", 32) or 32
 OLLAMA_EMBED_TIMEOUT = int(os.getenv("OLLAMA_EMBED_TIMEOUT", "120"))
+_embed_session_lock = threading.Lock()
+_embed_session: Optional[requests.Session] = None
+_ollama_embed_capability_lock = threading.Lock()
+_ollama_embed_unsupported_hosts: set[str] = set()
 embedding_cache_lock = threading.Lock()
 embedding_cache: dict[str, tuple[float, List[float]]] = {}
 search_cache_lock = threading.Lock()
@@ -341,6 +350,14 @@ def ensure_vector_indexes():
                             (
                                 f"{table_name}_embedding_missing_idx",
                                 f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (id) WHERE embedding IS NULL",
+                            )
+                        )
+                    if {"embedding", "embedding_status"}.issubset(existing_cols):
+                        operational_indexes.append(
+                            (
+                                f"{table_name}_embedding_queue_id_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (id DESC) "
+                                "WHERE (embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')",
                             )
                         )
                     if "needs_enrichment" in existing_cols:
@@ -561,6 +578,7 @@ async def shutdown_db_pool():
     global search_executor
     if db_pool:
         db_pool.closeall()
+    _close_embed_session()
     with search_executor_lock:
         if search_executor is not None:
             search_executor.shutdown(wait=False, cancel_futures=True)
@@ -621,61 +639,198 @@ def average_embeddings(vectors: List[List[float]]) -> List[float]:
     usable = [vector for vector in vectors if vector]
     if not usable:
         return []
-    if len(usable) == 1:
-        return usable[0]
 
-    width = len(usable[0])
+    parsed_vectors: List[List[float]] = []
+    for vector in usable:
+        try:
+            parsed = [float(value) for value in vector]
+        except (TypeError, ValueError):
+            return []
+        if not all(math.isfinite(value) for value in parsed):
+            return []
+        parsed_vectors.append(parsed)
+
+    if len(parsed_vectors) == 1:
+        single = parsed_vectors[0]
+        norm = math.sqrt(sum(value * value for value in single))
+        if not math.isfinite(norm) or norm <= 0:
+            return []
+        return single
+
+    width = len(parsed_vectors[0])
     totals = [0.0] * width
     count = 0
-    for vector in usable:
+    for vector in parsed_vectors:
         if len(vector) != width:
             continue
         for index, value in enumerate(vector):
-            totals[index] += float(value)
+            totals[index] += value
         count += 1
 
     if count == 0:
         return []
 
     averaged = [value / count for value in totals]
+    if not all(math.isfinite(value) for value in averaged):
+        return []
     norm = math.sqrt(sum(value * value for value in averaged))
-    if norm > 0:
-        averaged = [value / norm for value in averaged]
-    return averaged
+    if not math.isfinite(norm) or norm <= 0:
+        return []
+    normalized = [value / norm for value in averaged]
+    if not all(math.isfinite(value) for value in normalized):
+        return []
+    return normalized
 
 
-def request_embedding_chunk(text: str, chunk_size: int = EMBED_CHUNK_SIZE) -> List[float]:
-    if VERCEL_API_KEY:
+def _get_embed_session() -> requests.Session:
+    global _embed_session
+    if _embed_session is None:
+        with _embed_session_lock:
+            if _embed_session is None:
+                session = requests.Session()
+                adapter = HTTPAdapter(
+                    pool_connections=EMBED_HTTP_POOL_CONNECTIONS,
+                    pool_maxsize=EMBED_HTTP_POOL_MAXSIZE,
+                )
+                session.mount("http://", adapter)
+                session.mount("https://", adapter)
+                session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+                _embed_session = session
+    return _embed_session
+
+
+def _close_embed_session() -> None:
+    global _embed_session
+    with _embed_session_lock:
+        session = _embed_session
+        _embed_session = None
+    if session is not None:
         try:
-            vercel_resp = requests.post(
-                "https://ai-gateway.vercel.sh/v1/embeddings",
-                headers={"Authorization": f"Bearer {VERCEL_API_KEY}", "Content-Type": "application/json"},
-                json={"input": text, "model": "alibaba/qwen3-embedding-4b"},
-                timeout=OLLAMA_EMBED_TIMEOUT
-            )
-            if vercel_resp.status_code == 200:
-                data = vercel_resp.json()
-                if "data" in data and len(data["data"]) > 0:
-                    return data["data"][0]["embedding"]
-            else:
-                logger.warning("Vercel Gateway failed (HTTP %s): %s. Falling back to local Ollama.", vercel_resp.status_code, vercel_resp.text)
-        except Exception as e:
-            logger.warning("Vercel Gateway error: %s. Falling back to local Ollama.", e)
+            session.close()
+        except Exception as exc:
+            logger.warning("Failed to close embedding HTTP session: %s", exc)
 
+
+def _clear_ollama_embed_capability_cache() -> None:
+    with _ollama_embed_capability_lock:
+        _ollama_embed_unsupported_hosts.clear()
+
+
+def _ollama_base_url() -> str:
+    return OLLAMA_HOST.rstrip("/")
+
+
+def _is_ollama_embed_endpoint_unsupported(status_code: int, body: str) -> bool:
+    if status_code == 405:
+        return True
+    if status_code == 404:
+        lowered = (body or "").lower()
+        if "model" in lowered and "not found" in lowered:
+            return False
+        return True
+    return False
+
+
+def _is_ollama_embed_unsupported(host: str) -> bool:
+    with _ollama_embed_capability_lock:
+        return host in _ollama_embed_unsupported_hosts
+
+
+def _mark_ollama_embed_unsupported(host: str) -> None:
+    with _ollama_embed_capability_lock:
+        _ollama_embed_unsupported_hosts.add(host)
+
+
+def _split_overflow_chunk(text: str, chunk_size: int) -> Optional[List[str]]:
+    if len(text) <= EMBED_RETRY_MIN_CHUNK:
+        return None
+    smaller_chunk = max(1, EMBED_RETRY_MIN_CHUNK, min(chunk_size, len(text)) // 2)
+    if smaller_chunk >= len(text):
+        return None
+    sub_overlap = min(max(EMBED_CHUNK_OVERLAP // 2, 50), max(0, smaller_chunk // 2))
+    sub_chunks = split_embedding_text(text, smaller_chunk, sub_overlap)
+    if not sub_chunks or any(len(sub_chunk) >= len(text) for sub_chunk in sub_chunks):
+        return None
+    return sub_chunks
+
+
+def _request_vercel_embedding_batch(
+    session: requests.Session,
+    chunks: List[str],
+) -> Optional[List[List[float]]]:
     try:
-        response = requests.post(
-            f"{OLLAMA_HOST}/api/embeddings",
+        vercel_resp = session.post(
+            "https://ai-gateway.vercel.sh/v1/embeddings",
+            headers={"Authorization": f"Bearer {VERCEL_API_KEY}", "Content-Type": "application/json"},
+            json={"input": chunks, "model": "alibaba/qwen3-embedding-4b"},
+            timeout=OLLAMA_EMBED_TIMEOUT,
+        )
+        if vercel_resp.status_code != 200:
+            logger.warning(
+                "Vercel Gateway failed (HTTP %s): %s. Falling back to local Ollama.",
+                vercel_resp.status_code,
+                vercel_resp.text,
+            )
+            return None
+        data = vercel_resp.json()
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list) or len(items) != len(chunks):
+            logger.warning(
+                "Vercel Gateway returned invalid batch payload (expected %s vectors). Falling back to local Ollama.",
+                len(chunks),
+            )
+            return None
+        indexed_items: List[tuple[int, List[float]]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                return None
+            idx = item.get("index")
+            vec = item.get("embedding")
+            if (
+                not isinstance(idx, int)
+                or isinstance(idx, bool)
+                or not isinstance(vec, list)
+                or not vec
+            ):
+                logger.warning("Vercel Gateway returned malformed embedding item. Falling back to local Ollama.")
+                return None
+            indexed_items.append((idx, vec))
+        indexed_items.sort(key=lambda pair: pair[0])
+        if [idx for idx, _ in indexed_items] != list(range(len(chunks))):
+            logger.warning("Vercel Gateway returned non-contiguous embedding indices. Falling back to local Ollama.")
+            return None
+        return [vec for _, vec in indexed_items]
+    except Exception as e:
+        logger.warning("Vercel Gateway error: %s. Falling back to local Ollama.", e)
+        return None
+
+
+def _request_ollama_legacy_chunk(
+    session: requests.Session,
+    text: str,
+    chunk_size: int = EMBED_CHUNK_SIZE,
+) -> List[float]:
+    host = _ollama_base_url()
+    try:
+        response = session.post(
+            f"{host}/api/embeddings",
             json={"model": DEFAULT_MODEL, "prompt": text, "keep_alive": -1},
             timeout=OLLAMA_EMBED_TIMEOUT,
         )
         if response.status_code == 200:
-            return response.json().get("embedding", [])
+            data = response.json()
+            vector = data.get("embedding", []) if isinstance(data, dict) else []
+            return vector if isinstance(vector, list) else []
 
         body = response.text
-        if "context length" in body.lower() and chunk_size > EMBED_RETRY_MIN_CHUNK:
-            smaller_chunk = max(EMBED_RETRY_MIN_CHUNK, chunk_size // 2)
-            sub_vectors = [request_embedding_chunk(chunk, smaller_chunk) for chunk in split_embedding_text(text, smaller_chunk, max(EMBED_CHUNK_OVERLAP // 2, 50))]
-            return average_embeddings(sub_vectors)
+        if "context length" in body.lower():
+            sub_chunks = _split_overflow_chunk(text, chunk_size)
+            if sub_chunks:
+                smaller_chunk = max(1, EMBED_RETRY_MIN_CHUNK, min(chunk_size, len(text)) // 2)
+                sub_vectors = [_request_ollama_legacy_chunk(session, sub_chunk, smaller_chunk) for sub_chunk in sub_chunks]
+                if any(not vec for vec in sub_vectors):
+                    return []
+                return average_embeddings(sub_vectors)
 
         logger.error("Ollama error %s: %s", response.status_code, body)
         return []
@@ -684,11 +839,121 @@ def request_embedding_chunk(text: str, chunk_size: int = EMBED_CHUNK_SIZE) -> Li
         return []
 
 
+def _request_ollama_legacy_batch(
+    session: requests.Session,
+    chunks: List[str],
+    chunk_size: int = EMBED_CHUNK_SIZE,
+) -> List[List[float]]:
+    vectors: List[List[float]] = []
+    for chunk in chunks:
+        vec = _request_ollama_legacy_chunk(session, chunk, chunk_size=chunk_size)
+        if not vec:
+            return []
+        vectors.append(vec)
+    return vectors
+
+
+def _request_ollama_embedding_batch(
+    session: requests.Session,
+    chunks: List[str],
+    chunk_size: int = EMBED_CHUNK_SIZE,
+) -> List[List[float]]:
+    if not chunks:
+        return []
+
+    host = _ollama_base_url()
+    if _is_ollama_embed_unsupported(host):
+        return _request_ollama_legacy_batch(session, chunks, chunk_size=chunk_size)
+
+    try:
+        response = session.post(
+            f"{host}/api/embed",
+            json={"model": DEFAULT_MODEL, "input": chunks, "keep_alive": -1},
+            timeout=OLLAMA_EMBED_TIMEOUT,
+        )
+        if response.status_code == 200:
+            data = response.json()
+            embeddings = data.get("embeddings") if isinstance(data, dict) else None
+            if (
+                isinstance(embeddings, list)
+                and len(embeddings) == len(chunks)
+                and all(isinstance(vec, list) and len(vec) > 0 for vec in embeddings)
+            ):
+                return embeddings
+            logger.error("Ollama /api/embed returned invalid or incomplete embeddings payload.")
+            return []
+
+        body = response.text
+        if _is_ollama_embed_endpoint_unsupported(response.status_code, body):
+            logger.info(
+                "Ollama host %s returned HTTP %s on /api/embed; falling back to /api/embeddings.",
+                host,
+                response.status_code,
+            )
+            _mark_ollama_embed_unsupported(host)
+            return _request_ollama_legacy_batch(session, chunks, chunk_size=chunk_size)
+
+        if "context length" in body.lower():
+            if len(chunks) > 1:
+                mid = len(chunks) // 2
+                left = _request_ollama_embedding_batch(session, chunks[:mid], chunk_size=chunk_size)
+                if len(left) != mid:
+                    return []
+                right = _request_ollama_embedding_batch(session, chunks[mid:], chunk_size=chunk_size)
+                if len(right) != len(chunks) - mid:
+                    return []
+                return left + right
+
+            single_chunk = chunks[0]
+            sub_chunks = _split_overflow_chunk(single_chunk, chunk_size)
+            if sub_chunks:
+                smaller_chunk = max(1, EMBED_RETRY_MIN_CHUNK, min(chunk_size, len(single_chunk)) // 2)
+                sub_vectors = _request_ollama_embedding_batch(session, sub_chunks, chunk_size=smaller_chunk)
+                if len(sub_vectors) != len(sub_chunks):
+                    return []
+                averaged = average_embeddings(sub_vectors)
+                return [averaged] if averaged else []
+
+        logger.error("Ollama error %s: %s", response.status_code, body)
+        return []
+    except Exception as exc:
+        logger.error("Ollama embedding error: %s", exc)
+        return []
+
+
+def request_embedding_chunks(chunks: List[str], chunk_size: int = EMBED_CHUNK_SIZE) -> List[List[float]]:
+    if not chunks:
+        return []
+    session = _get_embed_session()
+    batch_size = max(1, EMBED_BATCH_SIZE)
+    all_vectors: List[List[float]] = []
+
+    for start in range(0, len(chunks), batch_size):
+        batch = chunks[start : start + batch_size]
+        batch_vectors: Optional[List[List[float]]] = None
+        if VERCEL_API_KEY:
+            batch_vectors = _request_vercel_embedding_batch(session, batch)
+        if batch_vectors is None:
+            batch_vectors = _request_ollama_embedding_batch(session, batch, chunk_size=chunk_size)
+        if len(batch_vectors) != len(batch):
+            return []
+        all_vectors.extend(batch_vectors)
+
+    return all_vectors
+
+
+def request_embedding_chunk(text: str, chunk_size: int = EMBED_CHUNK_SIZE) -> List[float]:
+    vectors = request_embedding_chunks([text], chunk_size=chunk_size)
+    return vectors[0] if vectors else []
+
+
 def get_embedding(text: str) -> List[float]:
     chunks = split_embedding_text(text)
     if not chunks:
         return []
-    vectors = [request_embedding_chunk(chunk) for chunk in chunks]
+    vectors = request_embedding_chunks(chunks)
+    if len(vectors) != len(chunks):
+        return []
     return average_embeddings(vectors)
 
 def get_cached_embedding(text: str) -> List[float]:
@@ -1503,16 +1768,19 @@ def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, ali
 
 NUMERIC_METADATA_REGEX = r"^-?(0|[1-9][0-9]*)([.][0-9]+)?$"
 NUMERIC_METADATA_PATTERN = re.compile(NUMERIC_METADATA_REGEX)
+NUMERIC_METADATA_KEYS = frozenset({"score", "confidence", "importance", "priority", "delta"})
+NUMERIC_RANGE_OPERATORS = frozenset({">", ">=", "<", "<="})
 
-def parse_numeric_filter_value(value: Any, key: str) -> Optional[str]:
+def parse_numeric_filter_value(value: Any, key: str, *, allow_any_key: bool = False) -> Optional[str]:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
         return str(value) if math.isfinite(value) else None
-    # Keep exact matches for numeric-looking string identifiers, e.g. project names.
-    if isinstance(value, str) and key in {"score", "confidence", "importance", "priority", "delta"}:
+    # Keep exact matches for numeric-looking string identifiers, e.g. project names,
+    # while parsing canonical numeric strings for ordered range comparisons on any key.
+    if isinstance(value, str) and (allow_any_key or key in NUMERIC_METADATA_KEYS):
         trimmed = value.strip()
         if trimmed and NUMERIC_METADATA_PATTERN.fullmatch(trimmed):
             return trimmed
@@ -1681,7 +1949,11 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
                 if safe_key not in existing_cols:
                     unsatisfiable = True
                     continue
-                numeric_val = parse_numeric_filter_value(f.value, safe_key)
+                numeric_val = parse_numeric_filter_value(
+                    f.value,
+                    safe_key,
+                    allow_any_key=op in NUMERIC_RANGE_OPERATORS,
+                )
                 if numeric_val is not None:
                     where_clauses.append(_numeric_guarded_predicate(f"{alias}.{safe_key}", op))
                     where_vals.append(numeric_val)
@@ -1731,21 +2003,39 @@ def build_lexical_tsquery(query_text: str) -> str:
             break
     return " | ".join(f"{term}:*" for term in terms)
 
+def _finite_float_or_none(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _finite_float_or_zero(value: Any) -> float:
+    parsed = _finite_float_or_none(value)
+    return parsed if parsed is not None else 0.0
+
+
 def vector_score(distance: Any) -> float:
     try:
         value = float(distance)
     except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value):
         return 0.0
     return max(0.0, min(1.0, 1.0 - (value / 1.5)))
 
 def text_score(rank: Any, max_rank: float) -> float:
     try:
         value = float(rank)
+        max_value = float(max_rank)
     except (TypeError, ValueError):
         return 0.0
-    if max_rank <= 0:
+    if not math.isfinite(value) or not math.isfinite(max_value) or max_value <= 0:
         return 0.0
-    return max(0.0, min(1.0, value / max_rank))
+    return max(0.0, min(1.0, value / max_value))
 
 def combine_candidates(
     category: str,
@@ -1754,27 +2044,31 @@ def combine_candidates(
     recency_decay: Optional[float] = None,
     explain: bool = False,
 ) -> list[Dict[str, Any]]:
-    max_rank = max((float(row.get("lexical_rank") or 0) for row in rows), default=0.0)
     by_id: dict[str, Dict[str, Any]] = {}
+    max_rank = 0.0
     for row in rows:
         row_category = row.get("category") or category
         memory_id = f"{row_category}:{row['id']}"
+        distance = _finite_float_or_none(row.get("distance"))
+        lexical_rank = _finite_float_or_zero(row.get("lexical_rank"))
+        if lexical_rank > max_rank:
+            max_rank = lexical_rank
         current = by_id.get(memory_id)
         if current is None:
             current = {
                 "id": row["id"],
-                "distance": row.get("distance"),
-                "lexical_rank": float(row.get("lexical_rank") or 0),
+                "distance": distance,
+                "lexical_rank": lexical_rank,
                 "category": row_category,
                 "created_at": row.get("created_at"),
             }
             by_id[memory_id] = current
             continue
-        if row.get("distance") is not None and (
-            current.get("distance") is None or float(row["distance"]) < float(current["distance"])
+        if distance is not None and (
+            current["distance"] is None or distance < current["distance"]
         ):
-            current["distance"] = row["distance"]
-        current["lexical_rank"] = max(float(current.get("lexical_rank") or 0), float(row.get("lexical_rank") or 0))
+            current["distance"] = distance
+        current["lexical_rank"] = max(current["lexical_rank"], lexical_rank)
 
     results = []
     now_ts = time.time()
@@ -1803,7 +2097,7 @@ def combine_candidates(
         row["_recency_multiplier"] = recency_multiplier
         if explain:
             has_vector = row.get("distance") is not None
-            has_lexical = float(row.get("lexical_rank") or 0) > 0 or not has_vector
+            has_lexical = _finite_float_or_zero(row.get("lexical_rank")) > 0 or not has_vector
             if has_vector and has_lexical:
                 matched_via = "hybrid"
             elif has_lexical:
@@ -1822,7 +2116,17 @@ def combine_candidates(
             }
         results.append(row)
 
-    results.sort(key=lambda item: (-float(item.get("score") or 0), float(item["distance"]) if item.get("distance") is not None else math.inf, -float(item.get("lexical_rank") or 0)))
+    results.sort(
+        key=lambda item: (
+            -_finite_float_or_zero(item.get("score")),
+            (
+                dist
+                if (dist := _finite_float_or_none(item.get("distance"))) is not None
+                else math.inf
+            ),
+            -_finite_float_or_zero(item.get("lexical_rank")),
+        )
+    )
     return results[:limit]
 
 def _remaining_deadline_ms(deadline: Optional[float]) -> Optional[int]:
@@ -2546,6 +2850,7 @@ _DEFAULT_SEARCH_CATEGORY_PARALLEL = search_category_parallel
 BASE_TABLE_COLUMNS = frozenset({"id", "document", "embedding", "created_at", "updated_at"})
 OUTBOX_CATEGORIES = frozenset({"agent", "emails", "documents", "obsidian", "code"})
 OUTBOX_TRIGGER_NAME = "hub_change_event"
+OUTBOX_UPDATE_TRIGGER_NAME = "hub_change_event_update"
 CONTROL_COLUMNS = {
     "embedding_source_text": "TEXT",
     "embedding_status": "TEXT",
@@ -2573,9 +2878,11 @@ def _ensure_outbox_trigger(cur, category: str, table_name: str) -> bool:
         SELECT n.nspname AS schema_name
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
-        WHERE p.proname = 'hub_notify'
+        WHERE p.proname IN ('hub_notify', 'hub_notify_update')
           AND p.pronargs = 0
           AND n.nspname = current_schema()
+        GROUP BY n.nspname
+        HAVING count(DISTINCT p.proname) = 2
         LIMIT 1
         """
     )
@@ -2592,13 +2899,14 @@ def _ensure_outbox_trigger(cur, category: str, table_name: str) -> bool:
         FROM pg_trigger t
         JOIN pg_class c ON c.oid = t.tgrelid
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE t.tgname = %s
+        WHERE t.tgname IN (%s, %s)
           AND NOT t.tgisinternal
           AND c.relname = %s
           AND n.nspname = %s
+        HAVING count(DISTINCT t.tgname) = 2
         LIMIT 1
         """,
-        (OUTBOX_TRIGGER_NAME, table_name, notify_schema),
+        (OUTBOX_TRIGGER_NAME, OUTBOX_UPDATE_TRIGGER_NAME, table_name, notify_schema),
     )
     trigger_row = cur.fetchone()
     if isinstance(trigger_row, dict) and trigger_row.get("exists"):
@@ -2607,8 +2915,14 @@ def _ensure_outbox_trigger(cur, category: str, table_name: str) -> bool:
     quoted_schema = '"' + notify_schema.replace('"', '""') + '"'
     cur.execute(
         f"CREATE OR REPLACE TRIGGER {OUTBOX_TRIGGER_NAME} "
-        f"AFTER INSERT OR DELETE OR UPDATE ON {quoted_schema}.{table_name} "
+        f"AFTER INSERT OR DELETE ON {quoted_schema}.{table_name} "
         f"FOR EACH ROW EXECUTE FUNCTION {quoted_schema}.hub_notify('{category}')"
+    )
+    cur.execute(
+        f"CREATE OR REPLACE TRIGGER {OUTBOX_UPDATE_TRIGGER_NAME} "
+        f"AFTER UPDATE ON {quoted_schema}.{table_name} "
+        f"REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows "
+        f"FOR EACH STATEMENT EXECUTE FUNCTION {quoted_schema}.hub_notify_update('{category}')"
     )
     return True
 

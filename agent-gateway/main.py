@@ -30,13 +30,14 @@ BACKEND_URL = os.getenv("MEMORY_BACKEND_URL", "http://agentmemory:3111").rstrip(
 BACKEND_TOKEN = os.getenv("MEMORY_BACKEND_TOKEN", "")
 GATEWAY_TOKEN = os.getenv("MEMORY_GATEWAY_TOKEN", "")
 ADMIN_TOKEN = os.getenv("MEMORY_ADMIN_TOKEN", "")
-DEFAULT_CATEGORIES = [
+CONFIGURED_CATEGORIES = [
     value.strip()
     for value in os.getenv(
         "MEMORY_CATEGORIES", "agent,emails,obsidian,documents,code"
     ).split(",")
     if value.strip()
 ]
+DEFAULT_CATEGORIES = list(CONFIGURED_CATEGORIES)
 if "MEMORY_GATEWAY_CATEGORIES" in os.environ:
     allowed = {name.strip() for name in os.environ["MEMORY_GATEWAY_CATEGORIES"].split(",")}
     DEFAULT_CATEGORIES = [name for name in DEFAULT_CATEGORIES if name in allowed]
@@ -312,6 +313,12 @@ PROFILES = {
     "email": ["emails"],
     "all": DEFAULT_CATEGORIES,
 }
+
+
+def canonical_profile_categories(profile: RecallProfile) -> set[str]:
+    if profile == "all":
+        return set(CONFIGURED_CATEGORIES)
+    return set(PROFILES[profile])
 
 
 def is_enrichment_pending(meta: dict[str, Any]) -> bool:
@@ -755,13 +762,16 @@ class MemoryRecall(BaseModel):
             raise ValueError("document_max_chars must be an integer between 1 and 500000")
         return value
 
-    @field_validator("categories")
-    @classmethod
-    def categories_are_valid(cls, value: list[str] | None) -> list[str] | None:
-        if value is not None:
-            for category in value:
-                validate_category(category)
-        return value
+    @model_validator(mode="after")
+    def validate_categories_for_profile(self) -> "MemoryRecall":
+        if self.categories is None:
+            return self
+        if set(self.categories) == canonical_profile_categories(self.profile):
+            self.categories = None
+            return self
+        for category in self.categories:
+            validate_category(category)
+        return self
 
     @field_validator("metadata")
     @classmethod

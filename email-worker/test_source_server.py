@@ -766,5 +766,47 @@ class SourceServerTests(unittest.TestCase):
         self.assertEqual(source_server.PORT, 3120)
 
 
+class FetchMemoryFromBackendTests(unittest.TestCase):
+    def test_fetch_memory_from_backend_passes_include_document_false(self):
+        seen_requests = []
+        payload = json.dumps({"success": True, "memory": {"id": 42, "metadata": make_metadata()}}).encode("utf-8")
+
+        class FakeUrlopenResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _limit=-1):
+                return payload
+
+        def fake_urlopen(request, timeout=None):
+            seen_requests.append((request, timeout))
+            return FakeUrlopenResponse()
+
+        with patch.object(source_server, "AGENTMEMORY_URL", "http://backend.test/"), \
+             patch.object(source_server, "AGENTMEMORY_TOKEN", "secret-token"), \
+             patch.object(source_server, "urlopen", fake_urlopen):
+            memory = source_server.fetch_memory_from_backend("42")
+
+        self.assertEqual(memory, {"id": 42, "metadata": make_metadata()})
+        self.assertEqual(len(seen_requests), 1)
+        req, _timeout = seen_requests[0]
+        self.assertEqual(req.full_url, "http://backend.test/memories/emails/42?include_document=false")
+        self.assertEqual(req.get_method(), "GET")
+        self.assertEqual(req.get_header("Authorization"), "Bearer secret-token")
+        self.assertEqual(req.get_header("Accept"), "application/json")
+
+    def test_fetch_memory_from_backend_returns_none_on_404(self):
+        def fake_urlopen(request, timeout=None):
+            raise source_server.HTTPError(request.full_url, 404, "Not Found", {}, None)
+
+        with patch.object(source_server, "AGENTMEMORY_URL", "http://backend.test"), \
+             patch.object(source_server, "AGENTMEMORY_TOKEN", "secret-token"), \
+             patch.object(source_server, "urlopen", fake_urlopen):
+            self.assertIsNone(source_server.fetch_memory_from_backend("42"))
+
+
 if __name__ == "__main__":
     unittest.main()

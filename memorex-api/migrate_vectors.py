@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -84,13 +85,16 @@ DB_RECONNECT_MAX_ATTEMPTS = _parse_positive_int_env("DB_RECONNECT_MAX_ATTEMPTS",
 
 BATCH_SIZE = int(os.getenv("MIGRATION_BATCH_SIZE", "1000"))
 COMMIT_BATCH_SIZE = _parse_positive_int_env("MIGRATION_COMMIT_BATCH_SIZE", 50, minimum=1)
+RELEASE_BATCH_SIZE = _parse_positive_int_env("MIGRATION_RELEASE_BATCH_SIZE", 1000, minimum=1)
 CONCURRENCY = int(os.getenv("MIGRATION_CONCURRENCY", "1"))
 GEMINI_CONCURRENCY = 1
 STATUS_UPDATE_EVERY = max(1, int(os.getenv("MIGRATION_STATUS_UPDATE_EVERY", "25")))
 EMBED_CHUNK_SIZE = int(os.getenv("EMBED_CHUNK_SIZE", "1500"))
 EMBED_CHUNK_OVERLAP = int(os.getenv("EMBED_CHUNK_OVERLAP", "150"))
 EMBED_RETRY_MIN_CHUNK = int(os.getenv("EMBED_RETRY_MIN_CHUNK", "256"))
+EMBED_BATCH_SIZE = _parse_positive_int_env("EMBED_BATCH_SIZE", 64, minimum=1)
 REQUEST_TIMEOUT_SECONDS = int(os.getenv("REQUEST_TIMEOUT_SECONDS", "120"))
+_ollama_embed_unsupported_hosts: set[str] = set()
 GEMINI_RETRY_SLEEP_SECONDS = 0.0
 DB_RETRY_INITIAL_DELAY_SECONDS = float(os.getenv("DB_RETRY_INITIAL_DELAY_SECONDS", "2"))
 DB_RETRY_MAX_DELAY_SECONDS = float(os.getenv("DB_RETRY_MAX_DELAY_SECONDS", "30"))
@@ -395,27 +399,47 @@ def average_embeddings(vectors: List[List[float]]) -> List[float]:
     usable = [vector for vector in vectors if vector]
     if not usable:
         return []
-    if len(usable) == 1:
-        return usable[0]
 
-    width = len(usable[0])
+    parsed_vectors: List[List[float]] = []
+    for vector in usable:
+        try:
+            parsed = [float(value) for value in vector]
+        except (TypeError, ValueError):
+            return []
+        if not all(math.isfinite(value) for value in parsed):
+            return []
+        parsed_vectors.append(parsed)
+
+    if len(parsed_vectors) == 1:
+        single = parsed_vectors[0]
+        norm = math.sqrt(sum(value * value for value in single))
+        if not math.isfinite(norm) or norm <= 0:
+            return []
+        return single
+
+    width = len(parsed_vectors[0])
     totals = [0.0] * width
     count = 0
-    for vector in usable:
+    for vector in parsed_vectors:
         if len(vector) != width:
             continue
         for index, value in enumerate(vector):
-            totals[index] += float(value)
+            totals[index] += value
         count += 1
 
     if count == 0:
         return []
 
     averaged = [value / count for value in totals]
+    if not all(math.isfinite(value) for value in averaged):
+        return []
     norm = math.sqrt(sum(value * value for value in averaged))
-    if norm > 0:
-        averaged = [value / norm for value in averaged]
-    return averaged
+    if not math.isfinite(norm) or norm <= 0:
+        return []
+    normalized = [value / norm for value in averaged]
+    if not all(math.isfinite(value) for value in normalized):
+        return []
+    return normalized
 
 
 class EmbeddingError(Exception):
@@ -494,11 +518,93 @@ def _compute_retry_delay(attempts: int) -> float:
     return max(1.0, base_delay)
 
 
+def _clear_ollama_embed_capability_cache() -> None:
+    _ollama_embed_unsupported_hosts.clear()
+
+
+def _ollama_base_url() -> str:
+    return OLLAMA_HOST.rstrip("/")
+
+
+def _is_ollama_embed_endpoint_unsupported(status_code: int, body: str) -> bool:
+    if status_code == 405:
+        return True
+    if status_code == 404:
+        lowered = (body or "").lower()
+        if "model" in lowered and "not found" in lowered:
+            return False
+        return True
+    return False
+
+
+def _raise_ollama_http_error(status: int, body: str) -> None:
+    print(f"Ollama error {status}: {body}")
+    snippet = body.strip()[:200]
+    if status in (404, 408, 429) or status >= 500:
+        raise TransientEmbeddingError(
+            f"Ollama transient error {status}: {snippet}",
+            status_code=status,
+        )
+    if 400 <= status < 500:
+        raise ProviderClientEmbeddingError(
+            f"Ollama provider client error {status}: {snippet}",
+            status_code=status,
+        )
+    raise TransientEmbeddingError(
+        f"Ollama unexpected status {status}: {snippet}",
+        status_code=status,
+    )
+
+
+def _split_overflow_chunk_or_raise(chunk: str) -> List[str]:
+    if len(chunk) <= EMBED_RETRY_MIN_CHUNK:
+        raise PermanentEmbeddingError(
+            f"Ollama context length error: unable to shrink chunk of length {len(chunk)}."
+        )
+    smaller_size = max(1, EMBED_RETRY_MIN_CHUNK, len(chunk) // 2)
+    if smaller_size >= len(chunk):
+        raise PermanentEmbeddingError(
+            f"Ollama context length error: unable to shrink chunk of length {len(chunk)}."
+        )
+    sub_overlap = min(max(EMBED_CHUNK_OVERLAP // 2, 50), max(0, smaller_size // 2))
+    sub_chunks = split_embedding_text(chunk, smaller_size, sub_overlap)
+    if not sub_chunks or any(len(sub_chunk) >= len(chunk) for sub_chunk in sub_chunks):
+        raise PermanentEmbeddingError(
+            f"Ollama context length error: unable to split chunk of length {len(chunk)} smaller."
+        )
+    return sub_chunks
+
+
+def _create_http_session():
+    session_cls = aiohttp.ClientSession
+    kwargs = {}
+    try:
+        sig = inspect.signature(session_cls)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        accepts_var_kw = True
+
+    connector_cls = getattr(aiohttp, "TCPConnector", None)
+    if connector_cls is not None and (accepts_var_kw or "connector" in params):
+        kwargs["connector"] = connector_cls(
+            limit=max(16, CONCURRENCY * 4),
+            limit_per_host=max(8, CONCURRENCY * 2),
+            keepalive_timeout=60,
+        )
+    cookie_jar_cls = getattr(aiohttp, "DummyCookieJar", None)
+    if cookie_jar_cls is not None and (accepts_var_kw or "cookie_jar" in params):
+        kwargs["cookie_jar"] = cookie_jar_cls()
+    return session_cls(**kwargs)
+
+
 async def _embed_chunk(session, chunk):
-    # Embed one chunk, splitting smaller on context-length errors. Any
-    # failure raises: callers must not average a partial set of chunks.
+    # Embed one chunk via legacy /api/embeddings, splitting smaller on context-length errors.
+    # Any failure raises: callers must not average a partial set of chunks.
+    host = _ollama_base_url()
     async with session.post(
-        f"{OLLAMA_HOST}/api/embeddings",
+        f"{host}/api/embeddings",
         json={"model": DEFAULT_MODEL, "prompt": chunk},
         timeout=REQUEST_TIMEOUT_SECONDS,
     ) as response:
@@ -511,43 +617,67 @@ async def _embed_chunk(session, chunk):
 
         body = await response.text()
         if "context length" in body.lower():
-            if len(chunk) <= EMBED_RETRY_MIN_CHUNK:
-                raise PermanentEmbeddingError(
-                    f"Ollama context length error: unable to shrink chunk of length {len(chunk)}."
-                )
-            smaller_size = max(1, EMBED_RETRY_MIN_CHUNK, len(chunk) // 2)
-            if smaller_size >= len(chunk):
-                raise PermanentEmbeddingError(
-                    f"Ollama context length error: unable to shrink chunk of length {len(chunk)}."
-                )
-            sub_overlap = min(max(EMBED_CHUNK_OVERLAP // 2, 50), max(0, smaller_size // 2))
-            sub_chunks = split_embedding_text(chunk, smaller_size, sub_overlap)
-            if not sub_chunks or any(len(sub_chunk) >= len(chunk) for sub_chunk in sub_chunks):
-                raise PermanentEmbeddingError(
-                    f"Ollama context length error: unable to split chunk of length {len(chunk)} smaller."
-                )
+            sub_chunks = _split_overflow_chunk_or_raise(chunk)
             nested_vectors = [await _embed_chunk(session, sub_chunk) for sub_chunk in sub_chunks]
             averaged = average_embeddings(nested_vectors)
             if not averaged:
                 raise TransientEmbeddingError("Ollama returned an empty embedding for sub-chunks.")
             return averaged
 
-        print(f"Ollama error {response.status}: {body}")
-        snippet = body.strip()[:200]
-        if response.status in (404, 408, 429) or response.status >= 500:
-            raise TransientEmbeddingError(
-                f"Ollama transient error {response.status}: {snippet}",
-                status_code=response.status,
+        _raise_ollama_http_error(response.status, body)
+
+
+async def _embed_chunks_batch(session, chunks: List[str]) -> List[List[float]]:
+    if not chunks:
+        return []
+
+    host = _ollama_base_url()
+    if host in _ollama_embed_unsupported_hosts:
+        return [await _embed_chunk(session, chunk) for chunk in chunks]
+
+    async with session.post(
+        f"{host}/api/embed",
+        json={"model": DEFAULT_MODEL, "input": chunks},
+        timeout=REQUEST_TIMEOUT_SECONDS,
+    ) as response:
+        if response.status == 200:
+            data = await response.json()
+            embeddings = data.get("embeddings") if isinstance(data, dict) else None
+            if (
+                not isinstance(embeddings, list)
+                or len(embeddings) != len(chunks)
+                or any(not isinstance(vector, list) or not vector for vector in embeddings)
+            ):
+                raise TransientEmbeddingError(
+                    "Ollama returned an empty, partial, or invalid batch embedding payload."
+                )
+            return embeddings
+
+        body = await response.text()
+        if _is_ollama_embed_endpoint_unsupported(response.status, body):
+            logger.info(
+                "Ollama host %s returned HTTP %s on /api/embed; falling back to /api/embeddings.",
+                host,
+                response.status,
             )
-        if 400 <= response.status < 500:
-            raise ProviderClientEmbeddingError(
-                f"Ollama provider client error {response.status}: {snippet}",
-                status_code=response.status,
-            )
-        raise TransientEmbeddingError(
-            f"Ollama unexpected status {response.status}: {snippet}",
-            status_code=response.status,
-        )
+            _ollama_embed_unsupported_hosts.add(host)
+            return [await _embed_chunk(session, chunk) for chunk in chunks]
+
+        if "context length" in body.lower():
+            if len(chunks) > 1:
+                mid = len(chunks) // 2
+                left = await _embed_chunks_batch(session, chunks[:mid])
+                right = await _embed_chunks_batch(session, chunks[mid:])
+                return left + right
+
+            sub_chunks = _split_overflow_chunk_or_raise(chunks[0])
+            nested_vectors = await _embed_chunks_batch(session, sub_chunks)
+            averaged = average_embeddings(nested_vectors)
+            if not averaged:
+                raise TransientEmbeddingError("Ollama returned an empty embedding for sub-chunks.")
+            return [averaged]
+
+        _raise_ollama_http_error(response.status, body)
 
 
 async def get_embedding(session, text):
@@ -556,9 +686,14 @@ async def get_embedding(session, text):
         if not chunks:
             raise PermanentEmbeddingError("Empty text; cannot generate embedding.")
 
+        batch_size = max(1, EMBED_BATCH_SIZE)
         vectors = []
-        for chunk in chunks:
-            vectors.append(await _embed_chunk(session, chunk))
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start : start + batch_size]
+            vectors.extend(await _embed_chunks_batch(session, batch))
+
+        if len(vectors) != len(chunks):
+            raise TransientEmbeddingError("Ollama returned a partial set of chunk embeddings.")
 
         averaged = average_embeddings(vectors)
         if not averaged:
@@ -938,6 +1073,45 @@ def _release_row_for_retry(
         raise
 
 
+def _release_rows_for_retry_batch(conn, table_name, releases):
+    if not releases:
+        return 0
+    try:
+        updated_count = 0
+        with conn.cursor() as cur:
+            for (
+                failure_message,
+                retry_after,
+                now_str,
+                row_id,
+                started,
+                attempts,
+                restored_attempts,
+            ) in releases:
+                cur.execute(
+                    f"""
+                    UPDATE {table_name}
+                    SET embedding_status = 'retry',
+                        embedding_error = %s,
+                        embedding_available_at = %s,
+                        embedding_finished_at = %s,
+                        embedding_attempts = %s
+                    WHERE id = %s
+                      AND embedding_status = 'processing'
+                      AND embedding_started_at = %s
+                      AND embedding_attempts = %s
+                    """,
+                    (failure_message, retry_after, now_str, restored_attempts, row_id, started, attempts),
+                )
+                if cur.rowcount == 1:
+                    updated_count += 1
+        conn.commit()
+        return updated_count
+    except Exception:
+        safe_rollback(conn)
+        raise
+
+
 def _table_exists(conn, table_name: str) -> bool:
     entry = _TABLE_SCHEMA_CACHE.get(table_name)
     if entry and entry.get("exists"):
@@ -965,6 +1139,10 @@ _AVAILABLE_DUE_SQL = (
     "<= EXTRACT(EPOCH FROM NOW()))"
 )
 
+_QUEUE_INDEX_PREDICATE_SQL = (
+    "(embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')"
+)
+
 
 def _claimable_sql() -> str:
     # Rows eligible for claim once due. Excludes fresh processing leases and
@@ -982,17 +1160,44 @@ def _claimable_sql() -> str:
     """
 
 
-def _count_todo(conn, table_name: str, enrichment_filter: str) -> int:
+def _count_table_queue(conn, table_name: str, enrichment_filter: str) -> dict[str, int]:
     with conn.cursor() as cur:
         cur.execute(
             f"""
-            SELECT COUNT(*) as count
+            SELECT COUNT(*) as count,
+                   COUNT(*) FILTER (
+                       WHERE ({_claimable_sql()} OR LOWER(embedding_status) = 'processing')
+                   ) AS total_count,
+                   COUNT(*) FILTER (
+                       WHERE {_claimable_sql()} AND {_AVAILABLE_DUE_SQL}
+                   ) AS due_count,
+                   COUNT(*) FILTER (
+                       WHERE LOWER(embedding_status) = 'failed'
+                   ) AS failed_count
             FROM {table_name}
-            WHERE {_claimable_sql()} AND {_AVAILABLE_DUE_SQL}
+            WHERE {_QUEUE_INDEX_PREDICATE_SQL}
+              AND ({_claimable_sql()} OR LOWER(embedding_status) = 'processing' OR LOWER(embedding_status) = 'failed')
             {enrichment_filter}
             """
         )
-        return cur.fetchone()["count"]
+        row = cur.fetchone() or {}
+    if "due_count" in row:
+        due_count = int(row.get("due_count", 0) or 0)
+        total_count = int(row.get("total_count", due_count) or 0)
+        failed_count = int(row.get("failed_count", 0) or 0)
+    else:
+        due_count = int(row.get("count", 0) or 0)
+        total_count = due_count
+        failed_count = 0
+    return {
+        "total_count": total_count,
+        "due_count": due_count,
+        "failed_count": failed_count,
+    }
+
+
+def _count_todo(conn, table_name: str, enrichment_filter: str) -> int:
+    return _count_table_queue(conn, table_name, enrichment_filter)["due_count"]
 
 
 def _claim_batch(conn, table_name: str, enrichment_filter: str, limit: int, started_at: str):
@@ -1003,7 +1208,8 @@ def _claim_batch(conn, table_name: str, enrichment_filter: str, limit: int, star
                 WITH claimed AS (
                     SELECT id, document, embedding_source_text
                     FROM {table_name}
-                    WHERE {_claimable_sql()} AND {_AVAILABLE_DUE_SQL}
+                    WHERE {_QUEUE_INDEX_PREDICATE_SQL}
+                      AND {_claimable_sql()} AND {_AVAILABLE_DUE_SQL}
                       {enrichment_filter}
                     ORDER BY id DESC
                     FOR UPDATE SKIP LOCKED
@@ -1056,7 +1262,8 @@ def _check_remaining_work(conn, categories: List[str]):
                             WHERE LOWER(embedding_status) = 'failed'
                         ) AS failed_count
                     FROM {table_name}
-                    WHERE ({_claimable_sql()} OR LOWER(embedding_status) = 'processing' OR LOWER(embedding_status) = 'failed')
+                    WHERE {_QUEUE_INDEX_PREDICATE_SQL}
+                      AND ({_claimable_sql()} OR LOWER(embedding_status) = 'processing' OR LOWER(embedding_status) = 'failed')
                     {enrichment_filter}
                     """
                 )
@@ -1142,6 +1349,78 @@ async def _release_unprocessed_row(
         _evict_table_schema_cache(table_name)
         print(f"DB error releasing row {row.get('id')} in {table_name}: {exc}")
         return False
+
+
+async def _release_unprocessed_rows(
+    table_name,
+    rows,
+    conn,
+    db_lock,
+    circuit_breaker: Optional[_BatchCircuitBreaker] = None,
+    *,
+    failure_message: Optional[str] = None,
+    release_delay_seconds: Optional[float] = None,
+    chunk_size: Optional[int] = None,
+) -> int:
+    if not rows:
+        return 0
+    is_holder = isinstance(conn, _ConnectionHolder)
+    if is_holder and conn.aborted:
+        return 0
+
+    now = time.time()
+    now_str = str(now)
+    effective_delay = (
+        EMBEDDING_CIRCUIT_BREAKER_RELEASE_DELAY_SECONDS
+        if release_delay_seconds is None
+        else float(release_delay_seconds)
+    )
+    retry_after = str(now + effective_delay)
+    effective_message = (
+        failure_message
+        if failure_message is not None
+        else (circuit_breaker.trigger_error if circuit_breaker is not None else None)
+    )
+    effective_chunk_size = max(1, int(RELEASE_BATCH_SIZE if chunk_size is None else chunk_size))
+
+    releases = []
+    for row in rows:
+        attempts = row.get("embedding_attempts")
+        restored_attempts = max(0, int(attempts or 0) - 1)
+        releases.append(
+            (
+                effective_message,
+                retry_after,
+                now_str,
+                row["id"],
+                row.get("embedding_started_at"),
+                attempts,
+                restored_attempts,
+            )
+        )
+
+    total_released = 0
+    for start in range(0, len(releases), effective_chunk_size):
+        if is_holder and conn.aborted:
+            break
+        chunk = releases[start : start + effective_chunk_size]
+        try:
+            result = await _run_db_update_with_reconnect(
+                conn,
+                db_lock,
+                _release_rows_for_retry_batch,
+                table_name,
+                chunk,
+            )
+            released = 0 if isinstance(result, bool) else int(result or 0)
+            total_released += released
+            if released and circuit_breaker is not None:
+                circuit_breaker.released_count += released
+        except Exception as exc:
+            _evict_table_schema_cache(table_name)
+            print(f"DB error bulk-releasing {len(chunk)} row(s) in {table_name}: {exc}")
+            break
+    return total_released
 
 
 async def process_row(session, table_name, row, conn, db_lock, circuit_breaker: Optional[_BatchCircuitBreaker] = None):
@@ -1254,9 +1533,17 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
     else:
         conn_holder = _ConnectionHolder(conn)
     caller_conn = conn_holder.conn
+    cycle_queue_states = getattr(conn_holder, "cycle_queue_states", None)
     try:
         await conn_holder.ensure_connected()
         if not await asyncio.to_thread(_table_exists, conn_holder.conn, table_name):
+            if cycle_queue_states is not None:
+                cycle_queue_states[category] = {
+                    "total_count": 0,
+                    "due_count": 0,
+                    "failed_count": 0,
+                    "needs_recheck": False,
+                }
             await save_status_async(
                 {
                     "service": "embedding-worker",
@@ -1273,10 +1560,18 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
         await asyncio.to_thread(ensure_tracking_columns, conn_holder.conn, table_name)
         enrichment_filter = await asyncio.to_thread(_get_enrichment_filter, conn_holder.conn, table_name)
 
-        total_todo = await asyncio.to_thread(_count_todo, conn_holder.conn, table_name, enrichment_filter)
+        queue_counts = await asyncio.to_thread(_count_table_queue, conn_holder.conn, table_name, enrichment_filter)
+        total_todo = queue_counts["due_count"]
         print(f"Found {total_todo} records needing embeddings.")
 
         if total_todo == 0:
+            if cycle_queue_states is not None:
+                cycle_queue_states[category] = {
+                    "total_count": queue_counts["total_count"],
+                    "due_count": 0,
+                    "failed_count": queue_counts["failed_count"],
+                    "needs_recheck": False,
+                }
             await save_status_async(
                 {
                     "service": "embedding-worker",
@@ -1290,6 +1585,9 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
                 }
             )
             return 0
+
+        if cycle_queue_states is not None:
+            cycle_queue_states[category] = {"needs_recheck": True}
 
         started_at = str(time.time())
         rows = await asyncio.to_thread(
@@ -1340,7 +1638,7 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
             }
         )
 
-        async with aiohttp.ClientSession() as session:
+        async with _create_http_session() as session:
             provider_concurrency = CONCURRENCY
             status_update_every = max(1, STATUS_UPDATE_EVERY)
             print(f"Generating embeddings for batch of {len(rows)} with concurrency {max(1, provider_concurrency)}...")
@@ -1357,6 +1655,8 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
             write_buffer = _BatchWriteBuffer(table_name, COMMIT_BATCH_SIZE)
             prev_write_buffer = getattr(conn_holder, "write_buffer", None)
             conn_holder.write_buffer = write_buffer
+            shutdown_unprocessed_rows: list[dict] = []
+            circuit_breaker_unprocessed_rows: list[dict] = []
 
             async def throttled_process(row):
                 nonlocal completed_in_batch, successful_in_batch, last_written_completed
@@ -1364,20 +1664,10 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
                     if conn_holder.aborted:
                         return False
                     if active_shutdown_event is not None and active_shutdown_event.is_set():
-                        await _release_unprocessed_row(
-                            table_name,
-                            row,
-                            conn_holder,
-                            db_lock,
-                            None,
-                            failure_message="Worker shutdown requested",
-                            release_delay_seconds=0.0,
-                        )
+                        shutdown_unprocessed_rows.append(row)
                         return False
                     if circuit_breaker.tripped:
-                        await _release_unprocessed_row(
-                            table_name, row, conn_holder, db_lock, circuit_breaker
-                        )
+                        circuit_breaker_unprocessed_rows.append(row)
                         return False
                     result = await process_row(session, table_name, row, conn_holder, db_lock)
 
@@ -1450,13 +1740,34 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
                     except Exception as exc:
                         print(f"Error invalidating search cache for {table_name}: {exc}")
 
+            async def _flush_and_release_unprocessed():
+                await _flush_buffer_and_invalidate()
+                if shutdown_unprocessed_rows:
+                    await _release_unprocessed_rows(
+                        table_name,
+                        shutdown_unprocessed_rows,
+                        conn_holder,
+                        db_lock,
+                        None,
+                        failure_message="Worker shutdown requested",
+                        release_delay_seconds=0.0,
+                    )
+                if circuit_breaker_unprocessed_rows:
+                    await _release_unprocessed_rows(
+                        table_name,
+                        circuit_breaker_unprocessed_rows,
+                        conn_holder,
+                        db_lock,
+                        circuit_breaker,
+                    )
+
             try:
                 tasks = [throttled_process(row) for row in rows]
                 results = await asyncio.gather(*tasks, return_exceptions=True)
             finally:
                 conn_holder.circuit_breaker = prev_circuit_breaker
                 conn_holder.write_buffer = prev_write_buffer
-                flush_task = asyncio.create_task(_flush_buffer_and_invalidate())
+                flush_task = asyncio.create_task(_flush_and_release_unprocessed())
                 try:
                     await asyncio.wait_for(
                         asyncio.shield(flush_task),
@@ -1564,6 +1875,8 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
             return success_count
 
     except Exception as exc:
+        if cycle_queue_states is not None:
+            cycle_queue_states[category] = {"needs_recheck": True}
         _evict_table_schema_cache(table_name)
         await asyncio.to_thread(safe_rollback, conn_holder.conn)
         print(f"Error in table {table_name}: {exc}")
@@ -1640,6 +1953,8 @@ async def main(shutdown_event: Optional[asyncio.Event] = None):
 
             conn_holder = _ConnectionHolder(await connect_db_with_retry())
             conn_holder.shutdown_event = shutdown_event
+            cycle_queue_states: dict[str, dict[str, object]] = {}
+            conn_holder.cycle_queue_states = cycle_queue_states
             any_left = False
             due_left = False
             failed_count = 0
@@ -1650,15 +1965,31 @@ async def main(shutdown_event: Optional[asyncio.Event] = None):
                     total_processed += await migrate_table(category, conn=conn_holder)
 
                 if not shutdown_event.is_set():
-                    try:
-                        check_conn = await conn_holder.ensure_connected()
-                    except Exception:
-                        conn_holder = _ConnectionHolder(await connect_db_with_retry())
-                        conn_holder.shutdown_event = shutdown_event
-                        check_conn = conn_holder.conn
-                    any_left, due_left, failed_count = await asyncio.to_thread(
-                        _check_remaining_work, check_conn, categories
-                    )
+                    categories_to_recheck = []
+                    for category in categories:
+                        state = cycle_queue_states.get(category)
+                        if state is None or state.get("needs_recheck", True):
+                            categories_to_recheck.append(category)
+                            continue
+                        if int(state.get("total_count", 0) or 0) > 0:
+                            any_left = True
+                        if int(state.get("due_count", 0) or 0) > 0:
+                            due_left = True
+                        failed_count += int(state.get("failed_count", 0) or 0)
+
+                    if categories_to_recheck:
+                        try:
+                            check_conn = await conn_holder.ensure_connected()
+                        except Exception:
+                            conn_holder = _ConnectionHolder(await connect_db_with_retry())
+                            conn_holder.shutdown_event = shutdown_event
+                            check_conn = conn_holder.conn
+                        recheck_any_left, recheck_due_left, recheck_failed_count = await asyncio.to_thread(
+                            _check_remaining_work, check_conn, categories_to_recheck
+                        )
+                        any_left = any_left or recheck_any_left
+                        due_left = due_left or recheck_due_left
+                        failed_count += recheck_failed_count
             finally:
                 if conn_holder.conn is not None:
                     try:
