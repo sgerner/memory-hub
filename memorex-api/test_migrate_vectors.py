@@ -2069,7 +2069,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         conn = _TimelineConn(db_handler)
         fake_redis = _FakeRedis()
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
 
         with (
             patch.object(mv, "BATCH_SIZE", 1000),
@@ -2157,8 +2157,8 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 timeline.append(("cache_invalidate", key))
 
         responses = iter(
-            [FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}) for _ in range(10)]
-            + [FakeHTTPResponse(status=404, text_data="missing") for _ in range(3)]
+            [FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}) for _ in range(10)]
+            + [FakeHTTPResponse(status=404, text_data='{"error":"model not found"}') for _ in range(3)]
         )
         conn = _TimelineConn(db_handler)
         fake_redis = _FakeRedis()
@@ -2266,7 +2266,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_get_embedding_rejects_zero_norm_and_non_finite_provider_vectors(self):
         for bad_embedding in ([0.0, 0.0], [float("nan"), 1.0], [float("inf"), 0.0]):
-            session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": bad_embedding}))
+            session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [bad_embedding]}))
             with self.assertRaises(mv.TransientEmbeddingError):
                 await mv.get_embedding(session, "hello world")
 
