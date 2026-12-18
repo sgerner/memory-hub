@@ -2200,10 +2200,12 @@ def fetch_backend_memories_page(before_id=None, limit=BACKFILL_PAGE_SIZE, docume
     return memories
 
 
-def fetch_backend_memory(memory_id):
+def fetch_backend_memory(memory_id, include_document=False):
     """Fetch one email memory by numeric id, or None when it does not exist."""
+    params = None if include_document else {"include_document": "false"}
     resp = session.get(
         f"{AGENTMEMORY_URL}/memories/emails/{memory_id}",
+        params=params,
         headers=_backend_headers(),
         timeout=35,
     )
@@ -2447,7 +2449,11 @@ def _collect_backfill_candidates(*, limit, account_name, memory_id, page_size, s
     candidates = []
     before_id = None
     while limit is None or len(candidates) < limit:
-        page = fetch_backend_memories_page(before_id=before_id, limit=page_size)
+        page = fetch_backend_memories_page(
+            before_id=before_id,
+            limit=page_size,
+            document_max_chars=1,
+        )
         if not page:
             break
         last_id = None
@@ -2548,7 +2554,11 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
         candidates = []
         before_id = start_before_id
         while limit is None or len(candidates) < limit:
-            page = fetch_backend_memories_page(before_id=before_id, limit=page_size)
+            page = fetch_backend_memories_page(
+                before_id=before_id,
+                limit=page_size,
+                document_max_chars=1,
+            )
             if not page:
                 break
             last_id = None
