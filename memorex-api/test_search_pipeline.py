@@ -1,5 +1,6 @@
 import contextlib
 import importlib.util
+import math
 import os
 import sys
 import time
@@ -1501,6 +1502,114 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertEqual(by_id[3]["explanation"]["matched_via"], "lexical")
         self.assertEqual(by_id[3]["explanation"]["vector_score"], 0.0)
         self.assertEqual(by_id[3]["explanation"]["text_score"], 1.0)
+
+    def test_vector_score_and_text_score_guard_non_finite_values(self):
+        for bad in (float("nan"), float("-inf"), float("inf"), "nan", "-inf", "inf", None, "bad"):
+            self.assertEqual(main.vector_score(bad), 0.0, f"vector_score({bad!r}) should be 0.0")
+
+        self.assertAlmostEqual(main.vector_score(0.0), 1.0)
+        self.assertAlmostEqual(main.vector_score(0.75), 0.5)
+        self.assertAlmostEqual(main.vector_score(2.0), 0.0)
+
+        for bad_rank in (float("nan"), float("-inf"), float("inf"), "nan", None, "bad"):
+            self.assertEqual(main.text_score(bad_rank, 1.0), 0.0, f"text_score({bad_rank!r}, 1.0) should be 0.0")
+
+        for bad_max in (float("nan"), float("-inf"), float("inf"), 0.0, -1.0, None, "bad"):
+            self.assertEqual(main.text_score(0.25, bad_max), 0.0, f"text_score(0.25, {bad_max!r}) should be 0.0")
+
+        self.assertAlmostEqual(main.text_score(0.25, 0.5), 0.5)
+        self.assertAlmostEqual(main.text_score(1.0, 0.5), 1.0)
+
+    def test_combine_candidates_non_finite_distance_does_not_invert_ranking_or_evict(self):
+        rows = [
+            {"id": 1, "category": "agent", "distance": float("nan"), "lexical_rank": 0.0},
+            {"id": 2, "category": "agent", "distance": float("-inf"), "lexical_rank": 0.0},
+            {"id": 3, "category": "agent", "distance": float("inf"), "lexical_rank": 0.0},
+            {"id": 4, "category": "agent", "distance": 0.25, "lexical_rank": 0.0},
+        ]
+        top_one = main.combine_candidates("agent", rows, limit=1, explain=True)
+        self.assertEqual(len(top_one), 1)
+        self.assertEqual(top_one[0]["id"], 4)
+        self.assertAlmostEqual(top_one[0]["score"], main.SEARCH_VECTOR_WEIGHT * main.vector_score(0.25), places=6)
+
+        all_results = main.combine_candidates("agent", rows, limit=10, explain=True)
+        self.assertEqual(all_results[0]["id"], 4)
+        for item in all_results[1:]:
+            self.assertIsNone(item["distance"])
+            self.assertEqual(item["score"], 0.0)
+            self.assertEqual(item["explanation"]["vector_score"], 0.0)
+            self.assertEqual(item["explanation"]["matched_via"], "lexical")
+
+    def test_combine_candidates_non_finite_lexical_rank_does_not_poison_max_rank(self):
+        rows = [
+            {"id": 1, "category": "agent", "distance": None, "lexical_rank": float("nan")},
+            {"id": 2, "category": "agent", "distance": None, "lexical_rank": float("inf")},
+            {"id": 3, "category": "agent", "distance": None, "lexical_rank": float("-inf")},
+            {"id": 4, "category": "agent", "distance": None, "lexical_rank": 0.25},
+            {"id": 5, "category": "agent", "distance": None, "lexical_rank": 0.5},
+        ]
+        results = main.combine_candidates("agent", rows, limit=10, explain=True)
+        by_id = {item["id"]: item for item in results}
+        self.assertEqual([item["id"] for item in results[:2]], [5, 4])
+        self.assertAlmostEqual(by_id[5]["explanation"]["text_score"], 1.0)
+        self.assertAlmostEqual(by_id[4]["explanation"]["text_score"], 0.5)
+        for bad_id in (1, 2, 3):
+            self.assertEqual(by_id[bad_id]["lexical_rank"], 0.0)
+            self.assertEqual(by_id[bad_id]["explanation"]["text_score"], 0.0)
+            self.assertEqual(by_id[bad_id]["score"], 0.0)
+
+    def test_combine_candidates_dedup_prefers_finite_values_regardless_of_order(self):
+        for rows in (
+            [
+                {"id": 10, "category": "agent", "distance": float("nan"), "lexical_rank": float("nan")},
+                {"id": 10, "category": "agent", "distance": 0.3, "lexical_rank": 0.4},
+            ],
+            [
+                {"id": 10, "category": "agent", "distance": 0.3, "lexical_rank": 0.4},
+                {"id": 10, "category": "agent", "distance": float("nan"), "lexical_rank": float("nan")},
+            ],
+            [
+                {"id": 10, "category": "agent", "distance": float("-inf"), "lexical_rank": float("inf")},
+                {"id": 10, "category": "agent", "distance": 0.3, "lexical_rank": 0.4},
+            ],
+        ):
+            results = main.combine_candidates("agent", rows, limit=5, explain=True)
+            self.assertEqual(len(results), 1)
+            item = results[0]
+            self.assertEqual(item["distance"], 0.3)
+            self.assertEqual(item["lexical_rank"], 0.4)
+            self.assertEqual(item["explanation"]["matched_via"], "hybrid")
+            self.assertAlmostEqual(item["explanation"]["vector_score"], main.vector_score(0.3))
+            self.assertAlmostEqual(item["explanation"]["text_score"], 1.0)
+
+    def test_combine_candidates_sort_tie_breaker_handles_non_finite_distances(self):
+        rows = [
+            {"id": 1, "category": "agent", "distance": float("nan"), "lexical_rank": 0.0},
+            {"id": 2, "category": "agent", "distance": 1.5, "lexical_rank": 0.0},
+            {"id": 3, "category": "agent", "distance": 2.0, "lexical_rank": 0.0},
+        ]
+        results = main.combine_candidates("agent", rows, limit=10)
+        # All three have score == 0.0; finite distances sort before sanitized None (math.inf).
+        self.assertEqual([item["id"] for item in results], [2, 3, 1])
+
+    def test_average_embeddings_rejects_zero_norm_and_non_finite(self):
+        self.assertEqual(main.average_embeddings([]), [])
+        self.assertEqual(main.average_embeddings([[]]), [])
+        self.assertEqual(main.average_embeddings([[0.0, 0.0, 0.0]]), [])
+        self.assertEqual(main.average_embeddings([[1.0, 0.0], [-1.0, 0.0]]), [])
+        self.assertEqual(main.average_embeddings([[float("nan"), 1.0]]), [])
+        self.assertEqual(main.average_embeddings([[float("inf"), 1.0]]), [])
+        self.assertEqual(main.average_embeddings([[float("-inf"), 1.0]]), [])
+        self.assertEqual(main.average_embeddings([[1.0, 0.0], [float("nan"), 0.0]]), [])
+        self.assertEqual(main.average_embeddings([[1e200, 1e200]]), [])
+        self.assertEqual(main.average_embeddings([[1e308, 0.0], [1e308, 0.0]]), [])
+
+        # Valid single-chunk and multi-chunk embeddings still work.
+        self.assertEqual(main.average_embeddings([[3.0, 4.0]]), [3.0, 4.0])
+        avg = main.average_embeddings([[1.0, 0.0], [0.0, 1.0]])
+        self.assertEqual(len(avg), 2)
+        self.assertAlmostEqual(avg[0], math.sqrt(0.5), places=6)
+        self.assertAlmostEqual(avg[1], math.sqrt(0.5), places=6)
 
     def test_rerank_candidates_explain_applied_and_fallback(self):
         class FakeReranker:
