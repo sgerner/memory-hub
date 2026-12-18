@@ -177,6 +177,26 @@ test('ARIA labels and toggle attributes comply with WCAG 2.2 SC 2.5.3 and 4.1.2 
 		assert.ok(!mailHtml.includes('Remove flag:'), '/mail flagged button must not use "Remove flag:"');
 		assert.match(
 			mailHtml,
+			/<a[^>]*aria-label="Read message: Quarterly review"[^>]*>\s*read message\s*<\/a>/,
+			'indexed message renders Read message link with contextual aria-label'
+		);
+		assert.match(
+			mailHtml,
+			/<a[^>]*aria-label="Reply: Quarterly review"[^>]*>\s*reply\s*<\/a>/,
+			'indexed message renders Reply link with contextual aria-label'
+		);
+		assert.match(
+			mailHtml,
+			/<a[^>]*aria-label="Read message: Weekly sync"[^>]*>\s*read message\s*<\/a>/,
+			'second indexed message renders Read message link with contextual aria-label'
+		);
+		assert.match(
+			mailHtml,
+			/<a[^>]*aria-label="Reply: Weekly sync"[^>]*>\s*reply\s*<\/a>/,
+			'second indexed message renders Reply link with contextual aria-label'
+		);
+		assert.match(
+			mailHtml,
 			/<button[^>]*aria-label="Mark unseen: Quarterly review"[^>]*>\s*mark unseen\s*<\/button>/,
 			'seen message renders Mark unseen button without aria-pressed'
 		);
