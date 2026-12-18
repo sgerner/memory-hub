@@ -2310,8 +2310,9 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 return {"count": len(claimed_rows)}
             if "WITH claimed AS" in query:
                 return claimed_rows
-            if "SET embedding = %s" in query:
-                staged_embed_ids.append(params[2])
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                staged_embed_ids.extend(row_ids)
             if "SET embedding_status = 'retry'" in query and "embedding_attempts = %s" in query:
                 # params: (failure_message, retry_after, now_str, restored_attempts, row_id, started, attempts)
                 staged_releases.append((params[4], params[3], params[0], params[1], params[2]))
@@ -2405,8 +2406,9 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 return {"count": len(claimed_rows)}
             if "WITH claimed AS" in query:
                 return claimed_rows
-            if "SET embedding = %s" in query:
-                staged_embed_ids.append(params[2])
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                staged_embed_ids.extend(row_ids)
             if "SET embedding_status = 'retry'" in query and "embedding_attempts = %s" in query:
                 staged_releases.append((params[4], params[3], params[0], params[1], params[2]))
             return None
