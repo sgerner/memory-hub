@@ -603,7 +603,7 @@ class EmbeddingLeaseTests(unittest.TestCase):
                 return False
 
             async def json(self):
-                return {"embedding": [0.2, 0.8]}
+                return {"embeddings": [[0.2, 0.8]]}
 
             async def text(self):
                 return "service unavailable"
@@ -683,7 +683,7 @@ class EmbeddingLeaseTests(unittest.TestCase):
                 return False
 
             async def json(self):
-                return {"embedding": [0.6, 0.4]}
+                return {"embeddings": [[0.6, 0.4]]}
 
             async def text(self):
                 return "upstream 503"
@@ -794,7 +794,7 @@ class EmbeddingLeaseTests(unittest.TestCase):
                 return False
 
             async def json(self):
-                return {"embedding": [0.3, 0.7]}
+                return {"embeddings": [[0.3, 0.7]]}
 
             async def text(self):
                 return '{"error":"model \'qwen3-embedding:4b\' not found, try pulling it first"}'
@@ -872,7 +872,7 @@ class EmbeddingLeaseTests(unittest.TestCase):
                 return False
 
             async def json(self):
-                return {"embedding": [0.5, 0.5]}
+                return {"embeddings": [[0.5, 0.5]]}
 
             async def text(self):
                 return '{"error":"model not found"}'
@@ -975,7 +975,7 @@ class EmbeddingLeaseTests(unittest.TestCase):
                         return False
 
                     async def json(self):
-                        return {"embedding": [0.9, 0.1]}
+                        return {"embeddings": [[0.9, 0.1]]}
 
                     async def text(self):
                         return f"http {status_code} proxy auth error"
