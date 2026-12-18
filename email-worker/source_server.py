@@ -131,7 +131,7 @@ def _parse_attachment_index(raw):
 
 def fetch_memory_from_backend(memory_id):
     """Return the backend memory dict, or None when it does not exist."""
-    url = f"{AGENTMEMORY_URL.rstrip('/')}/memories/emails/{quote(str(memory_id), safe='')}"
+    url = f"{AGENTMEMORY_URL.rstrip('/')}/memories/emails/{quote(str(memory_id), safe='')}?include_document=false"
     request = Request(
         url,
         headers={

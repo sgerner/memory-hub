@@ -99,8 +99,10 @@ _ALLOWED_STATUSES = {
 _DONE_STATUSES = ("done", "completed", "complete", "closed")
 _CANCELLED_STATUSES = ("cancelled", "canceled")
 _TERMINAL_STATUSES = _DONE_STATUSES + _CANCELLED_STATUSES + ("archived",)
+_BRIEF_TERMINAL_STATUSES = _TERMINAL_STATUSES + ("accepted", "decided", "rejected")
+_BRIEF_TERMINAL_STATUSES_SQL = ", ".join(f"'{s}'" for s in _BRIEF_TERMINAL_STATUSES)
 
-_SCHEMA = """
+_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS work_items (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -125,6 +127,9 @@ CREATE INDEX IF NOT EXISTS idx_work_items_kind ON work_items(kind);
 CREATE INDEX IF NOT EXISTS idx_work_items_status ON work_items(status);
 CREATE INDEX IF NOT EXISTS idx_work_items_owner ON work_items(owner);
 CREATE INDEX IF NOT EXISTS idx_work_items_due ON work_items(due_date);
+CREATE INDEX IF NOT EXISTS idx_work_items_brief_unresolved
+    ON work_items(owner)
+    WHERE status NOT IN ({_BRIEF_TERMINAL_STATUSES_SQL});
 CREATE TABLE IF NOT EXISTS work_item_history (
     item_id TEXT NOT NULL,
     version INTEGER NOT NULL,
@@ -145,7 +150,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     created_at TEXT NOT NULL
 );
 """
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _SCHEMA_STATEMENTS = tuple(
     stmt.strip() for stmt in _SCHEMA.split(";") if stmt.strip()
 )
@@ -1444,20 +1449,24 @@ def brief(db, args):
         raise ValueError("Expected optional owner and limit 1-20")
     owner = _normalize_owner(args["owner"]) if "owner" in args else None
     today = datetime.now(timezone.utc).date().isoformat()
-    terminal = (*_TERMINAL_STATUSES, "accepted", "decided", "rejected")
-    placeholders = ",".join("?" for _ in terminal)
+    where = f"status NOT IN ({_BRIEF_TERMINAL_STATUSES_SQL})"
+    params = []
+    if owner is not None:
+        where += " AND owner = ?"
+        params.append(owner)
+    params.extend((_next_day(today), limit))
     conn = _connect(db)
     try:
         rows = conn.execute(f"""
             SELECT id, title, kind, version, owner, due_date, status, next_step,
                    count(*) OVER () AS total
             FROM work_items
-            WHERE status NOT IN ({placeholders}) AND (? IS NULL OR owner=?)
+            WHERE {where}
             ORDER BY CASE WHEN due_date < ? THEN 0
                           WHEN status='blocked' THEN 1
                           WHEN due_date IS NOT NULL THEN 2 ELSE 3 END,
                      due_date, updated_at DESC, id
-            LIMIT ?""", (*terminal, owner, owner, _next_day(today), limit)).fetchall()
+            LIMIT ?""", params).fetchall()
         return {"as_of_utc":today, "unresolved": rows[0]["total"] if rows else 0,
                 "items":[{k: row[k] for k in row.keys() if k != "total" and row[k]} for row in rows]}
     finally:

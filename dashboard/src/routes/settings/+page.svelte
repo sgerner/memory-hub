@@ -233,7 +233,7 @@
 								<div class="grid gap-4 sm:grid-cols-2">
 									<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="ename-{account.name}">Account Name</label><input id="ename-{account.name}" class="input" name="name" value={account.name} required /></div>
 									<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="ehost-{account.name}">IMAP Host</label><input id="ehost-{account.name}" class="input" name="host" value={account.host} required /></div>
-									<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="euser-{account.name}">Username</label><input id="euser-{account.name}" class="input" name="user" value={account.user} required /></div>
+									<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="euser-{account.name}">Username</label><input id="euser-{account.name}" class="input" name="user" autocomplete="username" value={account.user} required /></div>
 									<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="eport-{account.name}">IMAP Port</label><input id="eport-{account.name}" class="input" type="number" name="port" min="1" max="65535" value={account.port ?? 993} required /></div>
 									<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="efolder-{account.name}">Folder Filter</label><input id="efolder-{account.name}" class="input" name="folder" value={account.folder ?? ''} placeholder="INBOX" /></div>
 									<div class="flex items-center gap-2.5 self-end pb-2">
@@ -241,7 +241,7 @@
 										<label class="text-sm font-medium text-surface-300" for="essl-{account.name}">Use SSL/TLS</label>
 									</div>
 								</div>
-								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="epw-{account.name}">Password</label><input id="epw-{account.name}" class="input" type="password" name="password" placeholder={account.hasPassword ? 'Leave blank to keep existing…' : 'App password or token…'} /></div>
+								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="epw-{account.name}">Password</label><input id="epw-{account.name}" class="input" type="password" name="password" autocomplete="new-password" placeholder={account.hasPassword ? 'Leave blank to keep existing…' : 'App password or token…'} /></div>
 								<div class="flex flex-wrap justify-end gap-2 pt-1">
 									<button class="btn preset-filled-primary-500" type="submit" disabled={actionBusy(`email-${account.name}`)}>
 										{actionBusy(`email-${account.name}`) ? '…' : 'save account'}
@@ -271,7 +271,7 @@
 							<div class="grid gap-4 sm:grid-cols-2">
 								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-ename">Account Name</label><input id="new-ename" class="input" name="name" placeholder="Work Mailbox" required /></div>
 								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-ehost">IMAP Host</label><input id="new-ehost" class="input" name="host" placeholder="imap.example.com" required /></div>
-								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-euser">Username</label><input id="new-euser" class="input" name="user" placeholder="you@example.com" required /></div>
+								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-euser">Username</label><input id="new-euser" class="input" name="user" autocomplete="username" placeholder="you@example.com" required /></div>
 								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-eport">IMAP Port</label><input id="new-eport" class="input" type="number" name="port" min="1" max="65535" value="993" required /></div>
 								<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-efolder">Folder Filter</label><input id="new-efolder" class="input" name="folder" placeholder="INBOX" /></div>
 								<div class="flex items-center gap-2.5 self-end pb-2">
@@ -279,7 +279,7 @@
 									<label class="text-sm font-medium text-surface-300" for="new-essl">Use SSL/TLS</label>
 								</div>
 							</div>
-							<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-epw">Password</label><input id="new-epw" class="input" type="password" name="password" placeholder="App password or token…" required /></div>
+							<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-epw">Password</label><input id="new-epw" class="input" type="password" name="password" autocomplete="current-password" placeholder="App password or token…" required /></div>
 							<div class="flex justify-end pt-1">
 								<button class="btn preset-filled-primary-500" type="submit" disabled={actionBusy('email-add')}>
 									{actionBusy('email-add') ? '…' : 'add mailbox'}

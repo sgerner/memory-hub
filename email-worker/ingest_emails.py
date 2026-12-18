@@ -2200,10 +2200,12 @@ def fetch_backend_memories_page(before_id=None, limit=BACKFILL_PAGE_SIZE, docume
     return memories
 
 
-def fetch_backend_memory(memory_id):
+def fetch_backend_memory(memory_id, include_document=False):
     """Fetch one email memory by numeric id, or None when it does not exist."""
+    params = None if include_document else {"include_document": "false"}
     resp = session.get(
         f"{AGENTMEMORY_URL}/memories/emails/{memory_id}",
+        params=params,
         headers=_backend_headers(),
         timeout=35,
     )
@@ -2447,7 +2449,11 @@ def _collect_backfill_candidates(*, limit, account_name, memory_id, page_size, s
     candidates = []
     before_id = None
     while limit is None or len(candidates) < limit:
-        page = fetch_backend_memories_page(before_id=before_id, limit=page_size)
+        page = fetch_backend_memories_page(
+            before_id=before_id,
+            limit=page_size,
+            document_max_chars=1,
+        )
         if not page:
             break
         last_id = None
@@ -2548,7 +2554,11 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
         candidates = []
         before_id = start_before_id
         while limit is None or len(candidates) < limit:
-            page = fetch_backend_memories_page(before_id=before_id, limit=page_size)
+            page = fetch_backend_memories_page(
+                before_id=before_id,
+                limit=page_size,
+                document_max_chars=1,
+            )
             if not page:
                 break
             last_id = None
@@ -3113,7 +3123,11 @@ def replay_dead_letters(
 
                             if operation == "delete":
                                 try:
-                                    header_map = fetch_message_headers(client, [uid])
+                                    if fetch_message_headers is _DEFAULT_FETCH_MESSAGE_HEADERS:
+                                        header_map, header_parse_errors = fetch_message_headers_with_errors(client, [uid])
+                                    else:
+                                        header_map = fetch_message_headers(client, [uid])
+                                        header_parse_errors = {}
                                     selected_after = client.select_folder(current_folder, readonly=True)
                                 except Exception as error:
                                     logger.warning(
@@ -3143,7 +3157,18 @@ def replay_dead_letters(
                                     )
                                     folder_abort = True
                                     break
-                                summary = header_map.get(uid) or {}
+                                if uid in header_parse_errors:
+                                    logger.warning(
+                                        "Replay: header parse failed for %s/%s UID %s (%s); "
+                                        "falling back to stored entry metadata for delete",
+                                        acct_name,
+                                        current_folder,
+                                        uid,
+                                        type(header_parse_errors[uid]).__name__,
+                                    )
+                                    summary = {}
+                                else:
+                                    summary = header_map.get(uid) or {}
                                 result = _normalize_push_result(delete_from_memory({
                                     "account_name": acct_name,
                                     "uid": uid,

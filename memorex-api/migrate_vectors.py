@@ -396,27 +396,47 @@ def average_embeddings(vectors: List[List[float]]) -> List[float]:
     usable = [vector for vector in vectors if vector]
     if not usable:
         return []
-    if len(usable) == 1:
-        return usable[0]
 
-    width = len(usable[0])
+    parsed_vectors: List[List[float]] = []
+    for vector in usable:
+        try:
+            parsed = [float(value) for value in vector]
+        except (TypeError, ValueError):
+            return []
+        if not all(math.isfinite(value) for value in parsed):
+            return []
+        parsed_vectors.append(parsed)
+
+    if len(parsed_vectors) == 1:
+        single = parsed_vectors[0]
+        norm = math.sqrt(sum(value * value for value in single))
+        if not math.isfinite(norm) or norm <= 0:
+            return []
+        return single
+
+    width = len(parsed_vectors[0])
     totals = [0.0] * width
     count = 0
-    for vector in usable:
+    for vector in parsed_vectors:
         if len(vector) != width:
             continue
         for index, value in enumerate(vector):
-            totals[index] += float(value)
+            totals[index] += value
         count += 1
 
     if count == 0:
         return []
 
     averaged = [value / count for value in totals]
+    if not all(math.isfinite(value) for value in averaged):
+        return []
     norm = math.sqrt(sum(value * value for value in averaged))
-    if norm > 0:
-        averaged = [value / norm for value in averaged]
-    return averaged
+    if not math.isfinite(norm) or norm <= 0:
+        return []
+    normalized = [value / norm for value in averaged]
+    if not all(math.isfinite(value) for value in normalized):
+        return []
+    return normalized
 
 
 class EmbeddingError(Exception):
