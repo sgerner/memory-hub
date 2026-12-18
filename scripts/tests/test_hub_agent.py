@@ -58,6 +58,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self._record(b"")
+        if getattr(self.server, "drop_next_get", False):
+            self.server.drop_next_get = False
+            self.close_connection = True
+            return
         if self.path == "/capabilities":
             self._send(200, {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]})
         else:
@@ -102,6 +106,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if method == "notifications/initialized":
             self._send(202, raw=b"")
             return
+        if mode == "drop-before":
+            self.close_connection = True
+            return
         if mode == "redirect":
             self._send(302, raw=b"", headers={"Location": "/mcp"})
             return
@@ -137,13 +144,29 @@ class CountingThreadingHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address, handler_cls):
         super().__init__(server_address, handler_cls)
         self._conn_lock = threading.Lock()
+        self._close_cond = threading.Condition(self._conn_lock)
         self.connection_count = 0
+        self.closed_count = 0
 
     def get_request(self):
         sock, addr = super().get_request()
         with self._conn_lock:
             self.connection_count += 1
         return sock, addr
+
+    def shutdown_request(self, request):
+        try:
+            super().shutdown_request(request)
+        finally:
+            with self._close_cond:
+                self.closed_count += 1
+                self._close_cond.notify_all()
+
+    def wait_closed(self, expected: int, timeout: float = 2.0) -> bool:
+        with self._close_cond:
+            return self._close_cond.wait_for(
+                lambda: self.closed_count >= expected, timeout=timeout
+            )
 
 
 @pytest.fixture()
@@ -467,11 +490,95 @@ def test_hub_client_reconnects_on_stale_idle_socket(bridge):
     try:
         assert client.call_tool("drop-after", "ping", {}) == {"ok": True}
         assert server.connection_count == 1
-        # The server closed the socket after the first response; the client must
-        # detect the stale socket and transparently reconnect.
+        assert server.wait_closed(1)
+        # The server closed the idle socket after the first response; _acquire()
+        # must detect the closed socket and open a fresh connection before sending.
         res = client.call_tool("echo", "ping", {"after": "stale"})
         assert res == {"ok": True, "action": "ping", "args": {"after": "stale"}}
         assert server.connection_count == 2
+        assert [r["path"] for r in server.records] == ["/tools/drop-after", "/tools/echo"]
+    finally:
+        client.close()
+
+
+def test_hub_client_retries_safe_get_on_reused_connection_drop(bridge):
+    server, base_url = bridge
+    client = hub.HubClient(base_url, TOKEN)
+    try:
+        caps = client.get_capabilities()
+        assert caps["tools"][0]["name"] == "echo"
+        assert server.connection_count == 1
+        # Simulate the reused connection dropping after acquire, before GET response arrives.
+        server.drop_next_get = True
+        caps_after = client.get_capabilities()
+        assert caps_after["tools"][0]["name"] == "echo"
+        assert server.connection_count == 2
+        assert [r["path"] for r in server.records] == [
+            "/capabilities",
+            "/capabilities",
+            "/capabilities",
+        ]
+    finally:
+        client.close()
+
+
+def test_hub_client_does_not_replay_post_on_reused_connection_drop(bridge):
+    server, base_url = bridge
+    client = hub.HubClient(base_url, TOKEN)
+    try:
+        # Warm up a persistent keep-alive connection in the pool.
+        assert client.call_tool("echo", "warmup", {}) == {
+            "ok": True,
+            "action": "warmup",
+            "args": {},
+        }
+        assert server.connection_count == 1
+        # Server accepts the POST on the reused connection and closes before responding.
+        with pytest.raises(
+            hub.HubError,
+            match="Upstream disconnected during POST before responding; request outcome is unknown",
+        ) as exc_info:
+            client.call_tool("drop-before", "mutate", {"id": 42})
+        assert exc_info.value.status is None
+        # Must NOT retry the POST on a new connection: server sees only one POST.
+        assert server.connection_count == 1
+        assert [r["path"] for r in server.records] == ["/tools/echo", "/tools/drop-before"]
+        # Subsequent requests recover cleanly on a new connection.
+        assert client.call_tool("echo", "after", {})["ok"] is True
+        assert server.connection_count == 2
+    finally:
+        client.close()
+
+
+def test_hub_client_does_not_replay_mcp_post_on_reused_connection_drop(bridge):
+    server, base_url = bridge
+    client = hub.HubClient(base_url, TOKEN)
+    try:
+        warmup = hub.process_mcp_line(
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}), client
+        )
+        assert warmup == [{"jsonrpc": "2.0", "id": 1, "result": {}}]
+        assert server.connection_count == 1
+
+        server.mcp_mode = "drop-before"
+        responses = hub.process_mcp_line(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "write_note", "arguments": {"id": 1}},
+                }
+            ),
+            client,
+        )
+        assert len(responses) == 1
+        assert responses[0]["id"] == 2
+        assert responses[0]["error"]["code"] == -32603
+        assert "Upstream disconnected during POST before responding" in responses[0]["error"]["message"]
+        # Server must see only the single tools/call POST (plus initial ping).
+        assert server.connection_count == 1
+        assert [r["json"]["method"] for r in server.records] == ["ping", "tools/call"]
     finally:
         client.close()
 
@@ -480,7 +587,10 @@ def test_hub_client_does_not_retry_fresh_connection_drop(bridge):
     server, base_url = bridge
     client = hub.HubClient(base_url, TOKEN)
     try:
-        with pytest.raises(hub.HubError, match="Upstream unavailable"):
+        with pytest.raises(
+            hub.HubError,
+            match="Upstream disconnected during POST before responding; request outcome is unknown",
+        ):
             client.call_tool("drop-before", "mutate", {"id": 1})
         # Fresh connection failure must not be retried blindly.
         assert server.connection_count == 1

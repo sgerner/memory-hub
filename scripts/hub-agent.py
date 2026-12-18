@@ -40,6 +40,7 @@ import json
 import os
 import queue
 import re
+import select
 import ssl
 import sys
 import urllib.error
@@ -191,6 +192,8 @@ def _urllib_transport(
 
 _DEFAULT_URLLIB_TRANSPORT = _urllib_transport
 
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
+
 _STALE_CONN_ERRORS = (
     http.client.RemoteDisconnected,
     http.client.BadStatusLine,
@@ -202,6 +205,27 @@ _STALE_CONN_ERRORS = (
 )
 
 
+def _is_connection_stale(conn: http.client.HTTPConnection) -> bool:
+    """Return True if an idle pooled socket is closed, errored, or has unread data."""
+    sock = conn.sock
+    if sock is None:
+        return True
+    try:
+        if hasattr(sock, "pending") and sock.pending() > 0:
+            return True
+        fd = sock.fileno()
+        if fd < 0:
+            return True
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+            return bool(poller.poll(0))
+        readable, _, errored = select.select([sock], [], [sock], 0.0)
+        return bool(readable or errored)
+    except Exception:
+        return True
+
+
 class _HTTPConnectionPool:
     """Thread-safe pool of stdlib http.client keep-alive connections for one origin.
 
@@ -211,8 +235,10 @@ class _HTTPConnectionPool:
     - Uses default verified TLS context (ssl.create_default_context()) for HTTPS.
     - Never stores or replays Set-Cookie headers.
     - Enforces MAX_RESPONSE_BYTES and discards any oversized or unclosed socket.
-    - Only retries once on a stale pooled socket closed before response status
-      arrives; never retries timeouts or fresh connections.
+    - Proactively discards closed/stale idle sockets before sending any request.
+    - Only retries once on a stale pooled socket for safe HTTP methods
+      (GET/HEAD/OPTIONS/TRACE); never replays non-safe methods (e.g. POST)
+      on disconnect, and never retries timeouts or fresh connections.
     """
 
     def __init__(self, max_size: int = DEFAULT_POOL_SIZE) -> None:
@@ -245,7 +271,7 @@ class _HTTPConnectionPool:
                 pooled_origin, conn = self._pool.get_nowait()
             except queue.Empty:
                 return self._new_connection(scheme, host, port, timeout), False
-            if pooled_origin != origin or conn.sock is None:
+            if pooled_origin != origin or _is_connection_stale(conn):
                 try:
                     conn.close()
                 except Exception:
@@ -303,20 +329,27 @@ class _HTTPConnectionPool:
         if parsed.query:
             target = f"{target}?{parsed.query}"
 
+        method_upper = method.upper()
+        is_safe = method_upper in _SAFE_METHODS
         conn, reused = self._acquire(origin, timeout)
         while True:
             try:
-                conn.request(method, target, body=body, headers=headers)
+                conn.request(method_upper, target, body=body, headers=headers)
                 response = conn.getresponse()
             except _STALE_CONN_ERRORS:
                 try:
                     conn.close()
                 except Exception:
                     pass
-                if reused:
+                if reused and is_safe:
                     conn = self._new_connection(scheme, host, port, timeout)
                     reused = False
                     continue
+                if not is_safe:
+                    raise HubError(
+                        f"Upstream disconnected during {method_upper} before responding; "
+                        "request outcome is unknown"
+                    ) from None
                 raise HubError("Upstream unavailable") from None
             except Exception:
                 try:
