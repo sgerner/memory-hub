@@ -917,6 +917,10 @@ _AVAILABLE_DUE_SQL = (
     "<= EXTRACT(EPOCH FROM NOW()))"
 )
 
+_QUEUE_INDEX_PREDICATE_SQL = (
+    "(embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')"
+)
+
 
 def _claimable_sql() -> str:
     # Rows eligible for claim once due. Excludes fresh processing leases and
@@ -934,17 +938,44 @@ def _claimable_sql() -> str:
     """
 
 
-def _count_todo(conn, table_name: str, enrichment_filter: str) -> int:
+def _count_table_queue(conn, table_name: str, enrichment_filter: str) -> dict[str, int]:
     with conn.cursor() as cur:
         cur.execute(
             f"""
-            SELECT COUNT(*) as count
+            SELECT COUNT(*) as count,
+                   COUNT(*) FILTER (
+                       WHERE ({_claimable_sql()} OR LOWER(embedding_status) = 'processing')
+                   ) AS total_count,
+                   COUNT(*) FILTER (
+                       WHERE {_claimable_sql()} AND {_AVAILABLE_DUE_SQL}
+                   ) AS due_count,
+                   COUNT(*) FILTER (
+                       WHERE LOWER(embedding_status) = 'failed'
+                   ) AS failed_count
             FROM {table_name}
-            WHERE {_claimable_sql()} AND {_AVAILABLE_DUE_SQL}
+            WHERE {_QUEUE_INDEX_PREDICATE_SQL}
+              AND ({_claimable_sql()} OR LOWER(embedding_status) = 'processing' OR LOWER(embedding_status) = 'failed')
             {enrichment_filter}
             """
         )
-        return cur.fetchone()["count"]
+        row = cur.fetchone() or {}
+    if "due_count" in row:
+        due_count = int(row.get("due_count", 0) or 0)
+        total_count = int(row.get("total_count", due_count) or 0)
+        failed_count = int(row.get("failed_count", 0) or 0)
+    else:
+        due_count = int(row.get("count", 0) or 0)
+        total_count = due_count
+        failed_count = 0
+    return {
+        "total_count": total_count,
+        "due_count": due_count,
+        "failed_count": failed_count,
+    }
+
+
+def _count_todo(conn, table_name: str, enrichment_filter: str) -> int:
+    return _count_table_queue(conn, table_name, enrichment_filter)["due_count"]
 
 
 def _claim_batch(conn, table_name: str, enrichment_filter: str, limit: int, started_at: str):
@@ -955,7 +986,8 @@ def _claim_batch(conn, table_name: str, enrichment_filter: str, limit: int, star
                 WITH claimed AS (
                     SELECT id, document, embedding_source_text
                     FROM {table_name}
-                    WHERE {_claimable_sql()} AND {_AVAILABLE_DUE_SQL}
+                    WHERE {_QUEUE_INDEX_PREDICATE_SQL}
+                      AND {_claimable_sql()} AND {_AVAILABLE_DUE_SQL}
                       {enrichment_filter}
                     ORDER BY id DESC
                     FOR UPDATE SKIP LOCKED
@@ -1008,7 +1040,8 @@ def _check_remaining_work(conn, categories: List[str]):
                             WHERE LOWER(embedding_status) = 'failed'
                         ) AS failed_count
                     FROM {table_name}
-                    WHERE ({_claimable_sql()} OR LOWER(embedding_status) = 'processing' OR LOWER(embedding_status) = 'failed')
+                    WHERE {_QUEUE_INDEX_PREDICATE_SQL}
+                      AND ({_claimable_sql()} OR LOWER(embedding_status) = 'processing' OR LOWER(embedding_status) = 'failed')
                     {enrichment_filter}
                     """
                 )
@@ -1206,9 +1239,17 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
     else:
         conn_holder = _ConnectionHolder(conn)
     caller_conn = conn_holder.conn
+    cycle_queue_states = getattr(conn_holder, "cycle_queue_states", None)
     try:
         await conn_holder.ensure_connected()
         if not await asyncio.to_thread(_table_exists, conn_holder.conn, table_name):
+            if cycle_queue_states is not None:
+                cycle_queue_states[category] = {
+                    "total_count": 0,
+                    "due_count": 0,
+                    "failed_count": 0,
+                    "needs_recheck": False,
+                }
             await save_status_async(
                 {
                     "service": "embedding-worker",
@@ -1225,10 +1266,18 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
         await asyncio.to_thread(ensure_tracking_columns, conn_holder.conn, table_name)
         enrichment_filter = await asyncio.to_thread(_get_enrichment_filter, conn_holder.conn, table_name)
 
-        total_todo = await asyncio.to_thread(_count_todo, conn_holder.conn, table_name, enrichment_filter)
+        queue_counts = await asyncio.to_thread(_count_table_queue, conn_holder.conn, table_name, enrichment_filter)
+        total_todo = queue_counts["due_count"]
         print(f"Found {total_todo} records needing embeddings.")
 
         if total_todo == 0:
+            if cycle_queue_states is not None:
+                cycle_queue_states[category] = {
+                    "total_count": queue_counts["total_count"],
+                    "due_count": 0,
+                    "failed_count": queue_counts["failed_count"],
+                    "needs_recheck": False,
+                }
             await save_status_async(
                 {
                     "service": "embedding-worker",
@@ -1242,6 +1291,9 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
                 }
             )
             return 0
+
+        if cycle_queue_states is not None:
+            cycle_queue_states[category] = {"needs_recheck": True}
 
         started_at = str(time.time())
         rows = await asyncio.to_thread(
@@ -1516,6 +1568,8 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
             return success_count
 
     except Exception as exc:
+        if cycle_queue_states is not None:
+            cycle_queue_states[category] = {"needs_recheck": True}
         _evict_table_schema_cache(table_name)
         await asyncio.to_thread(safe_rollback, conn_holder.conn)
         print(f"Error in table {table_name}: {exc}")
@@ -1592,6 +1646,8 @@ async def main(shutdown_event: Optional[asyncio.Event] = None):
 
             conn_holder = _ConnectionHolder(await connect_db_with_retry())
             conn_holder.shutdown_event = shutdown_event
+            cycle_queue_states: dict[str, dict[str, object]] = {}
+            conn_holder.cycle_queue_states = cycle_queue_states
             any_left = False
             due_left = False
             failed_count = 0
@@ -1602,15 +1658,31 @@ async def main(shutdown_event: Optional[asyncio.Event] = None):
                     total_processed += await migrate_table(category, conn=conn_holder)
 
                 if not shutdown_event.is_set():
-                    try:
-                        check_conn = await conn_holder.ensure_connected()
-                    except Exception:
-                        conn_holder = _ConnectionHolder(await connect_db_with_retry())
-                        conn_holder.shutdown_event = shutdown_event
-                        check_conn = conn_holder.conn
-                    any_left, due_left, failed_count = await asyncio.to_thread(
-                        _check_remaining_work, check_conn, categories
-                    )
+                    categories_to_recheck = []
+                    for category in categories:
+                        state = cycle_queue_states.get(category)
+                        if state is None or state.get("needs_recheck", True):
+                            categories_to_recheck.append(category)
+                            continue
+                        if int(state.get("total_count", 0) or 0) > 0:
+                            any_left = True
+                        if int(state.get("due_count", 0) or 0) > 0:
+                            due_left = True
+                        failed_count += int(state.get("failed_count", 0) or 0)
+
+                    if categories_to_recheck:
+                        try:
+                            check_conn = await conn_holder.ensure_connected()
+                        except Exception:
+                            conn_holder = _ConnectionHolder(await connect_db_with_retry())
+                            conn_holder.shutdown_event = shutdown_event
+                            check_conn = conn_holder.conn
+                        recheck_any_left, recheck_due_left, recheck_failed_count = await asyncio.to_thread(
+                            _check_remaining_work, check_conn, categories_to_recheck
+                        )
+                        any_left = any_left or recheck_any_left
+                        due_left = due_left or recheck_due_left
+                        failed_count += recheck_failed_count
             finally:
                 if conn_holder.conn is not None:
                     try:
