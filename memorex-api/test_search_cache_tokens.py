@@ -1352,6 +1352,10 @@ class SearchCacheGenerationTokenTests(unittest.TestCase):
                 elif "WITH claimed AS" in query:
                     self._result = list(claimed_rows)
                     self.rowcount = len(claimed_rows)
+                elif "FROM unnest(" in query and "SET embedding = v.embedding" in query:
+                    self._result = None
+                    batch_len = len(params[2]) if params and isinstance(params[2], (list, tuple)) else 1
+                    self.rowcount = batch_len * self._update_rowcount
                 elif "SET embedding = %s" in query:
                     self._result = None
                     self.rowcount = self._update_rowcount

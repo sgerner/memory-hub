@@ -68,10 +68,10 @@ class _FakeClientSession:
 
 
 class _FakeCursor:
-    rowcount = 1
     def __init__(self, conn):
         self.conn = conn
         self._last = None
+        self.rowcount = 0
 
     def __enter__(self):
         return self
@@ -84,20 +84,39 @@ class _FakeCursor:
         try:
             normalized = " ".join(sql.split())
             self.conn.executed.append((normalized, params))
+            self.rowcount = 0
+            if normalized.startswith("SAVEPOINT "):
+                self.conn._savepoint(normalized.split()[1])
+                self._last = None
+                return
+            if normalized.startswith("ROLLBACK TO SAVEPOINT "):
+                self.conn._rollback_to_savepoint(normalized.split()[3])
+                self._last = None
+                return
+            if normalized.startswith("RELEASE SAVEPOINT "):
+                self.conn._release_savepoint(normalized.split()[2])
+                self._last = None
+                return
             if self.conn.fail_on_update and normalized.startswith("UPDATE"):
                 raise RuntimeError("simulated database write failure")
             if "to_regclass" in normalized:
                 self._last = {"to_regclass": "memory_agent"}
+                self.rowcount = 1
             elif "information_schema.columns" in normalized and "needs_enrichment" in normalized:
                 self._last = None
+                self.rowcount = 0
             elif "information_schema.columns" in normalized:
                 self._last = [{"column_name": c} for c in self.conn.control_columns]
+                self.rowcount = len(self._last)
             elif "SELECT COUNT(*) as count" in normalized:
                 self._last = {"count": len(self.conn.rows)}
+                self.rowcount = 1
             elif "WITH claimed AS" in normalized:
                 self._last = list(self.conn.rows)
+                self.rowcount = len(self._last)
             elif normalized.startswith("UPDATE"):
                 self._last = None
+                self.rowcount = self.conn._apply_update(normalized, params)
         finally:
             self.conn._exit_db_op()
 
@@ -109,11 +128,12 @@ class _FakeCursor:
 
 
 class _FakeConn:
-    def __init__(self, rows, control_columns, commit_delay=0.0, fail_on_update=False):
+    def __init__(self, rows, control_columns, commit_delay=0.0, fail_on_update=False, fail_row_ids=None):
         self.rows = rows
         self.control_columns = control_columns
         self.commit_delay = commit_delay
         self.fail_on_update = fail_on_update
+        self.fail_row_ids = set(fail_row_ids or ())
         self.executed = []
         self.commits = 0
         self.rollbacks = 0
@@ -122,6 +142,20 @@ class _FakeConn:
         self._active_lock = threading.Lock()
         self._active_ops = 0
         self.max_concurrent_ops = 0
+        self._row_state = {
+            row["id"]: {
+                "embedding_status": row.get("embedding_status", "processing"),
+                "embedding_started_at": row.get("embedding_started_at"),
+                "embedding_attempts": row.get("embedding_attempts"),
+                "embedding": row.get("embedding"),
+                "embedding_error": row.get("embedding_error"),
+            }
+            for row in rows
+        }
+        self._tx_state = None
+        self._tx_updated_ids = []
+        self._savepoints = {}
+        self.updated_ids = []
 
     def _enter_db_op(self):
         with self._active_lock:
@@ -133,6 +167,82 @@ class _FakeConn:
         with self._active_lock:
             self._active_ops -= 1
 
+    def _ensure_tx_state(self):
+        if self._tx_state is None:
+            self._tx_state = {row_id: dict(state) for row_id, state in self._row_state.items()}
+        return self._tx_state
+
+    def _savepoint(self, name):
+        tx_state = self._ensure_tx_state()
+        self._savepoints[name] = (
+            {row_id: dict(state) for row_id, state in tx_state.items()},
+            list(self._tx_updated_ids),
+        )
+
+    def _rollback_to_savepoint(self, name):
+        snapshot_state, snapshot_ids = self._savepoints[name]
+        self._tx_state = {row_id: dict(state) for row_id, state in snapshot_state.items()}
+        self._tx_updated_ids = list(snapshot_ids)
+
+    def _release_savepoint(self, name):
+        self._savepoints.pop(name, None)
+
+    def _lease_matches(self, state, started, attempts):
+        return (
+            state is not None
+            and state["embedding_status"] == "processing"
+            and state["embedding_started_at"] == started
+            and state["embedding_attempts"] == attempts
+        )
+
+    def _apply_update(self, normalized, params):
+        tx_state = self._ensure_tx_state()
+        if "FROM unnest(" in normalized and "SET embedding = v.embedding" in normalized:
+            embeddings, finished_ats, row_ids, started_ats, attempts_list = params
+            for row_id in row_ids:
+                if row_id in self.fail_row_ids:
+                    raise RuntimeError(f"simulated invalid vector data error for row {row_id}")
+            affected_ids = []
+            for emb, _finished_at, row_id, started, attempts in zip(
+                embeddings, finished_ats, row_ids, started_ats, attempts_list
+            ):
+                state = tx_state.get(row_id)
+                if self._lease_matches(state, started, attempts):
+                    state["embedding"] = emb
+                    state["embedding_status"] = "done"
+                    state["embedding_error"] = None
+                    affected_ids.append(row_id)
+            self._tx_updated_ids.extend(affected_ids)
+            return len(affected_ids)
+
+        if "SET embedding = %s" in normalized:
+            emb, _finished_at, row_id, started, attempts = params
+            if row_id in self.fail_row_ids:
+                raise RuntimeError(f"simulated invalid vector data error for row {row_id}")
+            state = tx_state.get(row_id)
+            if self._lease_matches(state, started, attempts):
+                state["embedding"] = emb
+                state["embedding_status"] = "done"
+                state["embedding_error"] = None
+                self._tx_updated_ids.append(row_id)
+                return 1
+            return 0
+
+        if params and len(params) >= 7:
+            row_id, started, attempts = params[4], params[5], params[6]
+            state = tx_state.get(row_id)
+            if self._lease_matches(state, started, attempts):
+                if "SET embedding_status = %s" in normalized:
+                    state["embedding_status"] = params[0]
+                    state["embedding_error"] = params[1]
+                elif "SET embedding_status = 'retry'" in normalized:
+                    state["embedding_status"] = "retry"
+                    state["embedding_error"] = params[0]
+                return 1
+            return 0
+
+        return 1
+
     def cursor(self):
         return _FakeCursor(self)
 
@@ -140,6 +250,13 @@ class _FakeConn:
         self._enter_db_op()
         try:
             self.commit_threads.add(threading.get_ident())
+            if self._tx_state is not None:
+                self._row_state = self._tx_state
+                self._tx_state = None
+            if self._tx_updated_ids:
+                self.updated_ids.extend(self._tx_updated_ids)
+                self._tx_updated_ids = []
+            self._savepoints.clear()
             self.commits += 1
             if self.commit_delay > 0:
                 time.sleep(self.commit_delay)
@@ -147,6 +264,9 @@ class _FakeConn:
             self._exit_db_op()
 
     def rollback(self):
+        self._tx_state = None
+        self._tx_updated_ids = []
+        self._savepoints.clear()
         self.rollbacks += 1
 
     def close(self):
@@ -337,6 +457,8 @@ class MigrateVectorsAsyncTests(unittest.IsolatedAsyncioTestCase):
             leftover_tmp = [name for name in os.listdir(tmpdir) if name.endswith(".tmp")]
 
         self.assertEqual(processed, 100)
+        self.assertEqual(len(conn.updated_ids), 100)
+        self.assertEqual(set(conn.updated_ids), set(range(1, 101)))
         self.assertEqual(leftover_tmp, [])
 
         in_batch_progress = [
@@ -523,6 +645,112 @@ class MigrateVectorsAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metrics["max_concurrent_db_ops"], 1)
         self.assertTrue(metrics["closed"])
         self.assertLess(metrics["p95_stall_ms"], 15.0)
+
+    async def test_bulk_update_per_row_fallback_isolates_failing_row_and_preserves_progress(self):
+        mv = _load_migrate_vectors(
+            env_overrides={"MIGRATION_CONCURRENCY": "2", "MIGRATION_STATUS_UPDATE_EVERY": "5"},
+            module_name="migrate_vectors_fallback_progress_test",
+        )
+        rows = [
+            {"id": i, "document": f"doc {i}", "embedding_source_text": None, "embedding_attempts": 1}
+            for i in range(1, 11)
+        ]
+        conn = _FakeConn(rows, mv.INTERNAL_CONTROL_COLUMNS, fail_row_ids={5})
+        recorded_statuses = []
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mv.STATUS_PATH = os.path.join(tmpdir, "embedding-worker.json")
+            orig_save = mv.save_status
+
+            def record_save(status):
+                recorded_statuses.append(json.loads(json.dumps(status)))
+                return orig_save(status)
+
+            async def fake_connect():
+                return conn
+
+            async def fake_embed(session, text):
+                return [0.1, 0.2, 0.3]
+
+            with (
+                mock.patch.object(mv, "save_status", side_effect=record_save),
+                mock.patch.object(mv, "connect_db_with_retry", side_effect=fake_connect),
+                mock.patch.object(mv, "get_embedding", side_effect=fake_embed),
+                mock.patch.object(mv.aiohttp, "ClientSession", _FakeClientSession),
+            ):
+                processed = await mv.migrate_table("agent")
+
+        self.assertEqual(processed, 9)
+        self.assertEqual(set(conn.updated_ids), {1, 2, 3, 4, 6, 7, 8, 9, 10})
+        self.assertNotIn(5, conn.updated_ids)
+        self.assertEqual(conn._row_state[5]["embedding_status"], "retry")
+        self.assertIn("simulated invalid vector data error", conn._row_state[5]["embedding_error"])
+        self.assertGreaterEqual(conn.rollbacks, 1)
+
+        bulk_updates = [
+            sql for sql, _ in conn.executed
+            if sql.startswith("UPDATE") and "FROM unnest(" in sql
+        ]
+        savepoints = [sql for sql, _ in conn.executed if sql.startswith("SAVEPOINT ")]
+        rollbacks_to_sp = [sql for sql, _ in conn.executed if sql.startswith("ROLLBACK TO SAVEPOINT ")]
+        self.assertEqual(len(bulk_updates), 1)
+        self.assertEqual(len(savepoints), 10)
+        self.assertEqual(len(rollbacks_to_sp), 1)
+
+        in_batch = [s for s in recorded_statuses if s.get("details", {}).get("completed_in_batch", 0) > 0]
+        self.assertEqual([s["details"]["completed_in_batch"] for s in in_batch], [5, 10])
+        self.assertEqual(in_batch[-1]["details"]["successful_in_batch"], 9)
+        self.assertEqual(in_batch[-1]["items_processed"], 9)
+        self.assertEqual(in_batch[-1]["items_remaining"], 1)
+
+    async def test_bulk_update_stale_lease_excludes_mismatched_id_without_fallback(self):
+        mv = _load_migrate_vectors(
+            env_overrides={"MIGRATION_CONCURRENCY": "2", "MIGRATION_STATUS_UPDATE_EVERY": "5"},
+            module_name="migrate_vectors_stale_lease_test",
+        )
+        rows = [
+            {"id": i, "document": f"doc {i}", "embedding_source_text": None, "embedding_attempts": 1}
+            for i in range(1, 6)
+        ]
+        conn = _FakeConn(rows, mv.INTERNAL_CONTROL_COLUMNS)
+        # Simulate another worker reclaiming row 3 before flush.
+        conn._row_state[3]["embedding_attempts"] = 2
+        recorded_statuses = []
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mv.STATUS_PATH = os.path.join(tmpdir, "embedding-worker.json")
+            orig_save = mv.save_status
+
+            def record_save(status):
+                recorded_statuses.append(json.loads(json.dumps(status)))
+                return orig_save(status)
+
+            async def fake_connect():
+                return conn
+
+            async def fake_embed(session, text):
+                return [0.4, 0.6]
+
+            with (
+                mock.patch.object(mv, "save_status", side_effect=record_save),
+                mock.patch.object(mv, "connect_db_with_retry", side_effect=fake_connect),
+                mock.patch.object(mv, "get_embedding", side_effect=fake_embed),
+                mock.patch.object(mv.aiohttp, "ClientSession", _FakeClientSession),
+            ):
+                processed = await mv.migrate_table("agent")
+
+        self.assertEqual(processed, 4)
+        self.assertEqual(set(conn.updated_ids), {1, 2, 4, 5})
+        self.assertNotIn(3, conn.updated_ids)
+        self.assertEqual(conn.rollbacks, 0)
+        savepoints = [sql for sql, _ in conn.executed if sql.startswith("SAVEPOINT ")]
+        self.assertEqual(savepoints, [])
+        in_batch = [s for s in recorded_statuses if s.get("details", {}).get("completed_in_batch", 0) > 0]
+        self.assertEqual(len(in_batch), 1)
+        self.assertEqual(in_batch[0]["details"]["completed_in_batch"], 5)
+        self.assertEqual(in_batch[0]["details"]["successful_in_batch"], 4)
+        self.assertEqual(in_batch[0]["items_processed"], 4)
+        self.assertEqual(in_batch[0]["items_remaining"], 1)
 
 
 if __name__ == "__main__":

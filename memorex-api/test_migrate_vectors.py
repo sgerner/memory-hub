@@ -78,6 +78,23 @@ sys.modules[_SPEC.name] = mv
 _SPEC.loader.exec_module(mv)
 
 
+def _is_bulk_embedding_update(query) -> bool:
+    q = str(query)
+    return "SET embedding = v.embedding" in q and "FROM unnest(" in q
+
+
+def _is_single_embedding_update(query) -> bool:
+    return "SET embedding = %s" in str(query)
+
+
+def _embedding_update_row_ids(query, params):
+    if _is_bulk_embedding_update(query):
+        return list(params[2])
+    if _is_single_embedding_update(query):
+        return [params[2]]
+    return None
+
+
 class FakeCursor:
     rowcount = 1
     def __init__(self, handler, conn=None):
@@ -129,6 +146,10 @@ class FakeCursor:
             savepoint_events.append(("release", name))
             return
         self._result = self.handler(query, params)
+        if _is_bulk_embedding_update(query) and params and isinstance(params[2], (list, tuple)):
+            self.rowcount = len(params[2])
+        else:
+            self.rowcount = 1
 
     def fetchone(self):
         if isinstance(self._result, list):
@@ -958,8 +979,9 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 return {"count": 5}
             if "WITH claimed AS" in query:
                 return claimed_rows
-            if "SET embedding = %s" in query:
-                row_id = params[2]
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                row_id = row_ids[0]
                 if row_id == 1:
                     persisted_ids.append(row_id)
                     # Connection drops immediately after row 1 is persisted
@@ -969,8 +991,9 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             return None
 
         def conn2_handler(query, params):
-            if "SET embedding = %s" in query:
-                persisted_ids.append(params[2])
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                persisted_ids.extend(row_ids)
                 return None
             return None
 
@@ -1013,8 +1036,9 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 return {"count": 2}
             if "WITH claimed AS" in query:
                 return claimed_rows
-            if "SET embedding = %s" in query:
-                row_id = params[2]
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                row_id = row_ids[0]
                 if row_id == 1:
                     persisted_ids.append(row_id)
                     return None
@@ -1024,8 +1048,9 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             return None
 
         def conn2_handler(query, params):
-            if "SET embedding = %s" in query:
-                persisted_ids.append(params[2])
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                persisted_ids.extend(row_ids)
                 return None
             return None
 
@@ -1068,9 +1093,9 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 return {"count": 5}
             if "WITH claimed AS" in query:
                 return claimed_rows
-            if "SET embedding = %s" in query:
-                row_id = params[2]
-                persisted_ids.append(row_id)
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                persisted_ids.extend(row_ids)
                 # Drop connection after row 1 finishes
                 conn1.closed = 2
                 return None
@@ -1315,7 +1340,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         class _ZeroRowcountCursor(FakeCursor):
             def execute(self, query, params=None):
                 super().execute(query, params)
-                self.rowcount = 0 if "SET embedding = %s" in query else 1
+                self.rowcount = 0 if _embedding_update_row_ids(query, params) is not None else 1
 
         class _ZeroRowcountConnection(FakeConnection):
             def cursor(self):
@@ -1381,8 +1406,9 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         class _SelectiveRowcountCursor(FakeCursor):
             def execute(self, query, params=None):
                 super().execute(query, params)
-                if "SET embedding = %s" in query:
-                    self.rowcount = 0 if params[2] in stale_ids else 1
+                row_ids = _embedding_update_row_ids(query, params)
+                if row_ids is not None:
+                    self.rowcount = sum(1 for rid in row_ids if rid not in stale_ids)
                 else:
                     self.rowcount = 1
 
@@ -1461,18 +1487,19 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 return {"count": len(claimed_rows)}
             if "WITH claimed AS" in query:
                 return claimed_rows
-            if "SET embedding = %s" in query:
-                row_id = params[2]
-                conn1_attempted.append(row_id)
-                if row_id == 3:
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                conn1_attempted.extend(row_ids)
+                if 3 in row_ids:
                     conn1.closed = 2
                     raise RuntimeError("server closed the connection unexpectedly")
                 return None
             return None
 
         def conn2_handler(query, params):
-            if "SET embedding = %s" in query:
-                conn2_committed.append(params[2])
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                conn2_committed.extend(row_ids)
                 return None
             return None
 
@@ -1500,7 +1527,8 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             success_count = await mv.migrate_table("agent")
 
         self.assertEqual(success_count, 6)
-        self.assertEqual(conn1_attempted, [1, 2, 3])
+        self.assertEqual(conn1_attempted, [1, 2, 3, 4])
+        self.assertEqual(conn1.savepoint_events, [])
         self.assertEqual(conn2_committed, [1, 2, 3, 4, 5, 6])
         self.assertEqual(conn2.commit_count, 2)  # chunk 1 (4 rows) + chunk 2 (2 rows)
         self.assertEqual(connect_mock.await_count, 2)
@@ -1607,7 +1635,13 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 return {"count": len(claimed_rows)}
             if "WITH claimed AS" in query:
                 return claimed_rows
-            if "SET embedding = %s" in query:
+            if _is_bulk_embedding_update(query):
+                if 25 in params[2]:
+                    raise mv.psycopg2.DataError("invalid input syntax for type vector")
+                for rid in params[2]:
+                    staged_updates[rid] = "done"
+                return None
+            if _is_single_embedding_update(query):
                 row_id = params[2]
                 update_attempts_per_row[row_id] = update_attempts_per_row.get(row_id, 0) + 1
                 if row_id == 25:
@@ -1657,7 +1691,8 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(success_count, 49)
         self.assertEqual(batch_commits, 1)
-        self.assertEqual(conn.rollback_count, 0)
+        # Bulk UPDATE failed and rolled back once before per-row savepoint fallback.
+        self.assertEqual(conn.rollback_count, 1)
         # Rows 1..24 were executed exactly once (never rolled back or re-executed).
         self.assertEqual(update_attempts_per_row, {i: 1 for i in range(1, 51)})
         # Only row 25's savepoint (index 24) was rolled back.
@@ -1680,7 +1715,8 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         retry_transitions = []
 
         def db_handler(query, params):
-            if "SET embedding = %s" in query and params[2] == 2:
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None and 2 in row_ids:
                 raise mv.psycopg2.DataError("vector dimension mismatch")
             if "SET embedding_status = %s" in query:
                 retry_transitions.append(params)
@@ -1733,15 +1769,17 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 return {"count": len(claimed_rows)}
             if "WITH claimed AS" in query:
                 return claimed_rows
-            if "SET embedding = %s" in query:
-                conn1_attempted.append(params[2])
-                if params[2] == 3:
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                conn1_attempted.extend(row_ids)
+                if 3 in row_ids:
                     raise mv.psycopg2.OperationalError("SSL connection has been closed unexpectedly")
             return None
 
         def conn2_handler(query, params):
-            if "SET embedding = %s" in query:
-                conn2_committed.append(params[2])
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                conn2_committed.extend(row_ids)
             return None
 
         conn1 = FakeConnection(conn1_handler)
@@ -1759,20 +1797,17 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             success_count = await mv.migrate_table("agent")
 
         self.assertEqual(success_count, 4)
-        self.assertEqual(conn1_attempted, [1, 2, 3])
+        self.assertEqual(conn1_attempted, [1, 2, 3, 4])
         self.assertEqual(conn1.rollback_count, 1)
-        # OperationalError aborted the chunk instead of rolling back only the savepoint.
-        self.assertEqual(
-            [name for action, name in conn1.savepoint_events if action == "rollback_to"],
-            [],
-        )
+        # OperationalError aborted the chunk immediately without entering per-row savepoint fallback.
+        self.assertEqual(conn1.savepoint_events, [])
         self.assertEqual(conn2_committed, [1, 2, 3, 4])
         self.assertEqual(conn2.commit_count, 1)
         self.assertEqual(connect_mock.await_count, 2)
 
     def test_write_row_embeddings_batch_rollback_to_savepoint_error_aborts_transaction(self):
         def handler(query, params):
-            if "SET embedding = %s" in query:
+            if _embedding_update_row_ids(query, params) is not None:
                 raise mv.psycopg2.DataError("bad data")
             if "ROLLBACK TO SAVEPOINT" in query:
                 raise RuntimeError("savepoint rollback failed")
@@ -1784,7 +1819,83 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             mv._write_row_embeddings_batch(conn, "memory_agent", updates)
 
         self.assertEqual(conn.commit_count, 0)
-        self.assertEqual(conn.rollback_count, 1)
+        # 1 rollback from failed bulk UPDATE + 1 rollback when savepoint rollback fails in fallback.
+        self.assertEqual(conn.rollback_count, 2)
+
+    async def test_write_row_embeddings_batch_happy_path_single_bulk_update_zero_savepoints(self):
+        conn = FakeConnection(lambda query, params: None)
+        updates = [
+            (f"[0.{i},0.1]", "200.0", i, "100.0", 1)
+            for i in range(1, 51)
+        ]
+
+        updated_count, failed_rows = mv._write_row_embeddings_batch(conn, "memory_agent", updates)
+
+        self.assertEqual(updated_count, 50)
+        self.assertEqual(failed_rows, [])
+        # Regression check: happy-path 50-row flush must issue exactly 1 UPDATE, 0 savepoints, 1 commit.
+        self.assertEqual(len(conn.executed), 1)
+        self.assertEqual(conn.savepoint_events, [])
+        self.assertEqual(conn.commit_count, 1)
+        self.assertEqual(conn.rollback_count, 0)
+
+        query, params = conn.executed[0]
+        self.assertTrue(_is_bulk_embedding_update(query))
+        self.assertIn("%s::vector[]", query)
+        self.assertIn("%s::text[]", query)
+        self.assertIn("%s::integer[]", query)
+        self.assertIn("t.id = v.id", query)
+        self.assertIn("t.embedding_status = 'processing'", query)
+        self.assertIn("t.embedding_started_at = v.embedding_started_at", query)
+        self.assertIn("t.embedding_attempts = v.embedding_attempts", query)
+        self.assertEqual(len(params), 5)
+        self.assertEqual(params[2], list(range(1, 51)))
+
+        # Full 1,000-row claim buffered in 50-row chunks issues exactly 20 UPDATE statements and 0 savepoints.
+        conn_1k = FakeConnection(lambda query, params: None)
+        db_lock = asyncio.Lock()
+        buf = mv._BatchWriteBuffer("memory_agent", 50)
+        for i in range(1, 1001):
+            await buf.enqueue(conn_1k, db_lock, (f"[0.{i}]", "200.0", i, "100.0", 1))
+        await buf.flush(conn_1k, db_lock)
+        self.assertEqual(buf.committed_count, 1000)
+        self.assertEqual(len(conn_1k.executed), 20)
+        self.assertEqual(conn_1k.savepoint_events, [])
+        self.assertEqual(conn_1k.commit_count, 20)
+
+    def test_write_row_embeddings_batch_empty_and_over_64_rows(self):
+        empty_conn = FakeConnection(lambda query, params: None)
+        self.assertEqual(mv._write_row_embeddings_batch(empty_conn, "memory_agent", []), (0, []))
+        self.assertEqual(empty_conn.executed, [])
+        self.assertEqual(empty_conn.commit_count, 0)
+        self.assertEqual(empty_conn.rollback_count, 0)
+
+        large_conn = FakeConnection(lambda query, params: None)
+        updates = [(f"[0.{i}]", "200.0", i, "100.0", 1) for i in range(1, 81)]
+        updated_count, failed_rows = mv._write_row_embeddings_batch(large_conn, "memory_agent", updates)
+        self.assertEqual(updated_count, 80)
+        self.assertEqual(failed_rows, [])
+        self.assertEqual(len(large_conn.executed), 1)
+        self.assertEqual(large_conn.savepoint_events, [])
+        self.assertEqual(large_conn.commit_count, 1)
+
+    def test_write_row_embeddings_batch_connection_error_skips_per_row_fallback(self):
+        for err_cls in (mv.psycopg2.OperationalError, mv.psycopg2.InterfaceError):
+            with self.subTest(err_cls=err_cls.__name__):
+                def handler(query, params, cls=err_cls):
+                    if _is_bulk_embedding_update(query):
+                        raise cls("connection lost")
+                    return None
+
+                conn = FakeConnection(handler)
+                updates = [("[0.1]", "200.0", 1, "100.0", 1), ("[0.2]", "200.0", 2, "100.0", 1)]
+                with self.assertRaises(err_cls):
+                    mv._write_row_embeddings_batch(conn, "memory_agent", updates)
+
+                self.assertEqual(len(conn.executed), 1)
+                self.assertEqual(conn.savepoint_events, [])
+                self.assertEqual(conn.commit_count, 0)
+                self.assertEqual(conn.rollback_count, 1)
 
     async def test_migrate_table_cancelled_error_flushes_buffered_embeddings_and_invalidates_cache(self):
         mv._reset_redis_cooldown()
@@ -1814,8 +1925,9 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 return {"count": len(claimed_rows)}
             if "WITH claimed AS" in query:
                 return claimed_rows
-            if "SET embedding = %s" in query:
-                staged_ids.append(params[2])
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                staged_ids.extend(row_ids)
             return None
 
         class _TrackingConn(FakeConnection):
@@ -1957,8 +2069,9 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                         return {"count": len(rows)}
                     if "WITH claimed AS" in query:
                         return rows
-                    if "SET embedding = %s" in query:
-                        staged_ids.append(params[2])
+                    row_ids = _embedding_update_row_ids(query, params)
+                    if row_ids is not None:
+                        staged_ids.extend(row_ids)
                     if "SET embedding_status = 'retry'" in query and "embedding_attempts = %s" in query:
                         released_rows.append((params[4], params[3]))  # (row_id, restored_attempts)
                     return None
@@ -2197,8 +2310,9 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 return {"count": len(claimed_rows)}
             if "WITH claimed AS" in query:
                 return claimed_rows
-            if "SET embedding = %s" in query:
-                staged_embed_ids.append(params[2])
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                staged_embed_ids.extend(row_ids)
             if "SET embedding_status = 'retry'" in query and "embedding_attempts = %s" in query:
                 # params: (failure_message, retry_after, now_str, restored_attempts, row_id, started, attempts)
                 staged_releases.append((params[4], params[3], params[0], params[1], params[2]))
@@ -2292,8 +2406,9 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 return {"count": len(claimed_rows)}
             if "WITH claimed AS" in query:
                 return claimed_rows
-            if "SET embedding = %s" in query:
-                staged_embed_ids.append(params[2])
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                staged_embed_ids.extend(row_ids)
             if "SET embedding_status = 'retry'" in query and "embedding_attempts = %s" in query:
                 staged_releases.append((params[4], params[3], params[0], params[1], params[2]))
             return None

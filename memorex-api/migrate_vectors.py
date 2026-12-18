@@ -834,48 +834,96 @@ def _write_row_embedding(conn, table_name, emb_str, now_str, row_id, started, at
     return updated
 
 
+def _write_row_embeddings_batch_per_row(conn, table_name, updates):
+    updated_count = 0
+    failed_rows = []
+    with conn.cursor() as cur:
+        for idx, update_tuple in enumerate(updates):
+            emb_str, now_str, row_id, started, attempts = update_tuple
+            savepoint = f"embed_row_{idx}"
+            cur.execute(f"SAVEPOINT {savepoint}")
+            try:
+                cur.execute(
+                    f"""
+                    UPDATE {table_name}
+                    SET embedding = %s,
+                        embedding_status = 'done',
+                        embedding_finished_at = %s,
+                        embedding_error = NULL,
+                        embedding_available_at = NULL
+                    WHERE id = %s
+                      AND embedding_status = 'processing'
+                      AND embedding_started_at = %s
+                      AND embedding_attempts = %s
+                    """,
+                    (emb_str, now_str, row_id, started, attempts),
+                )
+                row_updated = cur.rowcount == 1
+                cur.execute(f"RELEASE SAVEPOINT {savepoint}")
+                if row_updated:
+                    updated_count += 1
+            except Exception as exc:
+                if _is_connection_error(conn, exc):
+                    raise
+                cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                cur.execute(f"RELEASE SAVEPOINT {savepoint}")
+                failed_rows.append((update_tuple, str(exc)))
+    conn.commit()
+    return updated_count, failed_rows
+
+
 def _write_row_embeddings_batch(conn, table_name, updates):
     if not updates:
         return 0, []
+    embeddings = []
+    finished_ats = []
+    row_ids = []
+    started_ats = []
+    attempts_list = []
+    for emb_str, now_str, row_id, started, attempts in updates:
+        embeddings.append(emb_str)
+        finished_ats.append(now_str)
+        row_ids.append(row_id)
+        started_ats.append(started)
+        attempts_list.append(attempts)
+
     try:
-        updated_count = 0
-        failed_rows = []
         with conn.cursor() as cur:
-            for idx, update_tuple in enumerate(updates):
-                emb_str, now_str, row_id, started, attempts = update_tuple
-                savepoint = f"embed_row_{idx}"
-                cur.execute(f"SAVEPOINT {savepoint}")
-                try:
-                    cur.execute(
-                        f"""
-                        UPDATE {table_name}
-                        SET embedding = %s,
-                            embedding_status = 'done',
-                            embedding_finished_at = %s,
-                            embedding_error = NULL,
-                            embedding_available_at = NULL
-                        WHERE id = %s
-                          AND embedding_status = 'processing'
-                          AND embedding_started_at = %s
-                          AND embedding_attempts = %s
-                        """,
-                        (emb_str, now_str, row_id, started, attempts),
-                    )
-                    row_updated = cur.rowcount == 1
-                    cur.execute(f"RELEASE SAVEPOINT {savepoint}")
-                    if row_updated:
-                        updated_count += 1
-                except Exception as exc:
-                    if _is_connection_error(conn, exc):
-                        raise
-                    cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-                    cur.execute(f"RELEASE SAVEPOINT {savepoint}")
-                    failed_rows.append((update_tuple, str(exc)))
+            cur.execute(
+                f"""
+                UPDATE {table_name} AS t
+                SET embedding = v.embedding,
+                    embedding_status = 'done',
+                    embedding_finished_at = v.embedding_finished_at,
+                    embedding_error = NULL,
+                    embedding_available_at = NULL
+                FROM unnest(
+                    %s::vector[],
+                    %s::text[],
+                    %s::integer[],
+                    %s::text[],
+                    %s::integer[]
+                ) AS v(embedding, embedding_finished_at, id, embedding_started_at, embedding_attempts)
+                WHERE t.id = v.id
+                  AND t.embedding_status = 'processing'
+                  AND t.embedding_started_at = v.embedding_started_at
+                  AND t.embedding_attempts = v.embedding_attempts
+                """,
+                (embeddings, finished_ats, row_ids, started_ats, attempts_list),
+            )
+            updated_count = max(0, int(cur.rowcount or 0))
         conn.commit()
+        return updated_count, []
+    except Exception as exc:
+        safe_rollback(conn)
+        if _is_connection_error(conn, exc):
+            raise
+
+    try:
+        return _write_row_embeddings_batch_per_row(conn, table_name, updates)
     except Exception:
         safe_rollback(conn)
         raise
-    return updated_count, failed_rows
 
 
 class _BatchWriteBuffer:
