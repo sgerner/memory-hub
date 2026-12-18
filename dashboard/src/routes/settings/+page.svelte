@@ -1,17 +1,29 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { afterNavigate, pushState } from '$app/navigation';
+	import { page } from '$app/state';
 	import { flattenBackupManifest } from '$lib/backup-ui';
 	import { toDomIdSlug } from '$lib/dom-id';
+	import {
+		buildSettingsBrowseHref,
+		hasAnyBrowserQueryParam,
+		normalizeBrowserPath,
+		resolveBrowserPathFromUrl,
+		shouldInterceptBrowseClick,
+		type BrowserRoot
+	} from '$lib/settings-browser-navigation';
 	import type { DirectoryBrowser } from '$lib/server/filesystem-browser';
 	import { Accordion } from '@skeletonlabs/skeleton-svelte';
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade } from 'svelte/transition';
 
-	type BrowserRoot = 'documents' | 'obsidian';
-
 	let { data, form } = $props();
 	let pendingAction = $state<string | null>(null);
+	let currentUrl = $state(untrack(() => new URL(page.url.href)));
+	let openSections = $state<string[]>(
+		untrack(() => (data.documentBrowser.loaded || data.obsidianBrowser.loaded ? ['sources'] : []))
+	);
 	let loadedBrowsers = $state<{
 		documents: DirectoryBrowser | null;
 		obsidian: DirectoryBrowser | null;
@@ -27,6 +39,18 @@
 
 	const documentBrowser = $derived(loadedBrowsers.documents ?? data.documentBrowser);
 	const obsidianBrowser = $derived(loadedBrowsers.obsidian ?? data.obsidianBrowser);
+	const defaultDocumentPath = $derived(
+		normalizeBrowserPath(data.documentSettings.source_paths[0] || '')
+	);
+	const defaultObsidianPath = $derived(
+		normalizeBrowserPath(data.obsidianSettings.vault_path || '')
+	);
+
+	const defaultPathForRoot = (root: BrowserRoot) =>
+		root === 'documents' ? defaultDocumentPath : defaultObsidianPath;
+
+	const browserHref = (root: BrowserRoot, targetPath: string) =>
+		buildSettingsBrowseHref(currentUrl, root, targetPath, defaultPathForRoot(root));
 
 	const makeEnhancer = (action: string) => {
 		return () => {
@@ -83,30 +107,84 @@
 	}
 
 	function ensureBrowsersLoaded() {
+		const docsDesired = resolveBrowserPathFromUrl(currentUrl, 'documents', defaultDocumentPath);
+		const obsidianDesired = resolveBrowserPathFromUrl(currentUrl, 'obsidian', defaultObsidianPath);
 		const tasks: Promise<void>[] = [];
-		if (!documentBrowser.loaded && !loadingBrowsers.documents) {
-			tasks.push(fetchBrowser('documents', documentBrowser.currentPath, 0, documentBrowser.limit));
+		if (
+			(!documentBrowser.loaded || documentBrowser.currentPath !== docsDesired) &&
+			!loadingBrowsers.documents
+		) {
+			tasks.push(fetchBrowser('documents', docsDesired, 0, documentBrowser.limit));
 		}
-		if (!obsidianBrowser.loaded && !loadingBrowsers.obsidian) {
-			tasks.push(fetchBrowser('obsidian', obsidianBrowser.currentPath, 0, obsidianBrowser.limit));
+		if (
+			(!obsidianBrowser.loaded || obsidianBrowser.currentPath !== obsidianDesired) &&
+			!loadingBrowsers.obsidian
+		) {
+			tasks.push(fetchBrowser('obsidian', obsidianDesired, 0, obsidianBrowser.limit));
 		}
 		if (tasks.length > 0) {
 			void Promise.all(tasks);
 		}
 	}
 
+	function syncBrowserToPath(root: BrowserRoot, desiredPath: string) {
+		const current = root === 'documents' ? documentBrowser : obsidianBrowser;
+		const serverBrowser = root === 'documents' ? data.documentBrowser : data.obsidianBrowser;
+		if (!openSections.includes('sources') && !current.loaded) {
+			return;
+		}
+		if (current.loaded && current.currentPath === desiredPath && current.error === null) {
+			return;
+		}
+		if (
+			serverBrowser.loaded &&
+			serverBrowser.currentPath === desiredPath &&
+			serverBrowser.error === null
+		) {
+			browserRequestIds[root] += 1;
+			loadingBrowsers[root] = false;
+			loadedBrowsers[root] = null;
+			return;
+		}
+		void fetchBrowser(root, desiredPath, 0, current.limit);
+	}
+
+	function syncBrowsersToUrl(nextUrl: URL) {
+		currentUrl = nextUrl;
+		if (hasAnyBrowserQueryParam(nextUrl) && !openSections.includes('sources')) {
+			openSections = [...openSections, 'sources'];
+		}
+		if (openSections.includes('sources')) {
+			syncBrowserToPath(
+				'documents',
+				resolveBrowserPathFromUrl(nextUrl, 'documents', defaultDocumentPath)
+			);
+			syncBrowserToPath(
+				'obsidian',
+				resolveBrowserPathFromUrl(nextUrl, 'obsidian', defaultObsidianPath)
+			);
+		}
+	}
+
 	function handleAccordionChange(details: { value: string[] }) {
+		openSections = details.value;
 		if (details.value.includes('sources')) {
 			ensureBrowsersLoaded();
 		}
 	}
 
 	function handleBrowseClick(event: MouseEvent, root: BrowserRoot, targetPath: string) {
-		if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+		if (!shouldInterceptBrowseClick(event)) {
 			return;
 		}
 		event.preventDefault();
 		const current = root === 'documents' ? documentBrowser : obsidianBrowser;
+		const nextHref = browserHref(root, targetPath);
+		const nextUrl = new URL(nextHref, currentUrl.origin);
+		if (nextUrl.href !== window.location.href) {
+			pushState(nextHref, page.state);
+		}
+		currentUrl = nextUrl;
 		void fetchBrowser(root, targetPath, 0, current.limit);
 	}
 
@@ -121,10 +199,23 @@
 		return `Showing ${start}–${end} of ${browser.totalCount}`;
 	}
 
+	afterNavigate(({ type }) => {
+		if (type !== 'enter') {
+			syncBrowsersToUrl(new URL(page.url.href));
+		}
+	});
+
 	onMount(() => {
 		if (data.documentBrowser.loaded || data.obsidianBrowser.loaded) {
 			ensureBrowsersLoaded();
 		}
+		const handlePopState = () => {
+			syncBrowsersToUrl(new URL(window.location.href));
+		};
+		window.addEventListener('popstate', handlePopState);
+		return () => {
+			window.removeEventListener('popstate', handlePopState);
+		};
 	});
 </script>
 
@@ -154,7 +245,7 @@
 	<Accordion
 		multiple
 		collapsible
-		defaultValue={data.documentBrowser.loaded || data.obsidianBrowser.loaded ? ['sources'] : []}
+		value={openSections}
 		onValueChange={handleAccordionChange}
 		class="divide-y divide-surface-800 border-y border-surface-800"
 	>
@@ -535,7 +626,7 @@
 								</div>
 								<a
 									class="btn btn-sm preset-tonal-surface shrink-0"
-									href={documentBrowser.rootHref}
+									href={browserHref('documents', '')}
 									onclick={(event) => handleBrowseClick(event, 'documents', '')}
 								>root</a>
 							</div>
@@ -553,7 +644,7 @@
 									{#if idx > 0}<span class="text-surface-600" aria-hidden="true">/</span>{/if}
 									<a
 										class="text-surface-300 transition-colors hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-primary-400"
-										href={crumb.href}
+										href={browserHref('documents', crumb.path)}
 										onclick={(event) => handleBrowseClick(event, 'documents', crumb.path)}
 									>{crumb.label}</a>
 								{/each}
@@ -569,7 +660,7 @@
 										<span class="flex shrink-0 gap-2">
 											<a
 												class="btn btn-sm preset-tonal-surface"
-												href={entry.href}
+												href={browserHref('documents', entry.path)}
 												aria-label="Browse {entry.name}"
 												onclick={(event) => handleBrowseClick(event, 'documents', entry.path)}
 											>browse</a>
@@ -643,7 +734,7 @@
 								</div>
 								<a
 									class="btn btn-sm preset-tonal-surface shrink-0"
-									href={obsidianBrowser.rootHref}
+									href={browserHref('obsidian', '')}
 									onclick={(event) => handleBrowseClick(event, 'obsidian', '')}
 								>root</a>
 							</div>
@@ -661,7 +752,7 @@
 									{#if idx > 0}<span class="text-surface-600" aria-hidden="true">/</span>{/if}
 									<a
 										class="text-surface-300 transition-colors hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-primary-400"
-										href={crumb.href}
+										href={browserHref('obsidian', crumb.path)}
 										onclick={(event) => handleBrowseClick(event, 'obsidian', crumb.path)}
 									>{crumb.label}</a>
 								{/each}
@@ -677,7 +768,7 @@
 										<span class="flex shrink-0 gap-2">
 											<a
 												class="btn btn-sm preset-tonal-surface"
-												href={entry.href}
+												href={browserHref('obsidian', entry.path)}
 												aria-label="Browse {entry.name}"
 												onclick={(event) => handleBrowseClick(event, 'obsidian', entry.path)}
 											>browse</a>
