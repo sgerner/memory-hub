@@ -34,10 +34,13 @@ go to stderr and per-message failures become JSON-RPC errors, not crashes.
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import os
+import queue
 import re
+import ssl
 import sys
 import urllib.error
 import urllib.parse
@@ -47,6 +50,7 @@ from typing import Any, Callable
 
 DEFAULT_URL = "http://127.0.0.1:3122"
 DEFAULT_TIMEOUT = 80.0
+DEFAULT_POOL_SIZE = 8
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
 MCP_COMMANDS = frozenset(
@@ -185,6 +189,169 @@ def _urllib_transport(
         raise HubError("Upstream unavailable") from None
 
 
+_DEFAULT_URLLIB_TRANSPORT = _urllib_transport
+
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
+
+
+class _HTTPConnectionPool:
+    """Thread-safe pool of stdlib http.client keep-alive connections for one origin.
+
+    Security invariants:
+    - Connects directly to (host, port), ignoring HTTP(S)_PROXY env vars.
+    - Never follows HTTP redirects (3xx responses are returned directly).
+    - Uses default verified TLS context (ssl.create_default_context()) for HTTPS.
+    - Never stores or replays Set-Cookie headers.
+    - Enforces MAX_RESPONSE_BYTES and discards any oversized or unclosed socket.
+    - Only retries once on a stale pooled socket closed before response status
+      arrives; never retries timeouts or fresh connections.
+    """
+
+    def __init__(self, max_size: int = DEFAULT_POOL_SIZE) -> None:
+        self._max_size = max(1, int(max_size))
+        self._pool: queue.LifoQueue[tuple[tuple[str, str, int], http.client.HTTPConnection]] = (
+            queue.LifoQueue(maxsize=self._max_size)
+        )
+        self._ssl_context: ssl.SSLContext | None = None
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        if self._ssl_context is None:
+            self._ssl_context = ssl.create_default_context()
+        return self._ssl_context
+
+    def _new_connection(
+        self, scheme: str, host: str, port: int, timeout: float
+    ) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(
+                host, port, timeout=timeout, context=self._get_ssl_context()
+            )
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _acquire(
+        self, origin: tuple[str, str, int], timeout: float
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        scheme, host, port = origin
+        while True:
+            try:
+                pooled_origin, conn = self._pool.get_nowait()
+            except queue.Empty:
+                return self._new_connection(scheme, host, port, timeout), False
+            if pooled_origin != origin or conn.sock is None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            conn.timeout = timeout
+            try:
+                conn.sock.settimeout(timeout)
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            return conn, True
+
+    def _release(
+        self, origin: tuple[str, str, int], conn: http.client.HTTPConnection
+    ) -> None:
+        try:
+            self._pool.put_nowait((origin, conn))
+        except queue.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        while True:
+            try:
+                _origin, conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> tuple[int, str, bytes]:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if scheme not in ("http", "https") or not host:
+            raise HubError("Upstream unavailable")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        origin = (scheme, host, port)
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+
+        conn, reused = self._acquire(origin, timeout)
+        while True:
+            try:
+                conn.request(method, target, body=body, headers=headers)
+                response = conn.getresponse()
+            except _STALE_CONN_ERRORS:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused:
+                    conn = self._new_connection(scheme, host, port, timeout)
+                    reused = False
+                    continue
+                raise HubError("Upstream unavailable") from None
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise HubError("Upstream unavailable") from None
+
+            try:
+                data = response.read(MAX_RESPONSE_BYTES + 1)
+                status = response.status
+                content_type = response.getheader("Content-Type", "") or ""
+                reusable = (
+                    len(data) <= MAX_RESPONSE_BYTES
+                    and not response.will_close
+                    and response.isclosed()
+                    and conn.sock is not None
+                )
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise HubError("Upstream unavailable") from None
+
+            if reusable:
+                self._release(origin, conn)
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            return status, content_type, data
+
+
 def _upstream_detail(body: bytes, token: str | None) -> str:
     """Extract a short, scrubbed detail string from an error body."""
     if not body:
@@ -217,11 +384,24 @@ class HubClient:
         *,
         timeout: float = DEFAULT_TIMEOUT,
         transport: Transport | None = None,
+        pool_size: int = DEFAULT_POOL_SIZE,
     ) -> None:
         self.base_url = validate_base_url(base_url)
         self.token = token
         self.timeout = timeout
-        self._transport: Transport = transport or _urllib_transport
+        self._pool: _HTTPConnectionPool | None = None
+        if transport is not None:
+            self._transport: Transport = transport
+        elif _urllib_transport is not _DEFAULT_URLLIB_TRANSPORT:
+            self._transport = _urllib_transport
+        else:
+            self._pool = _HTTPConnectionPool(max_size=pool_size)
+            self._transport = self._pool.request
+
+    def close(self) -> None:
+        """Close all idle keep-alive connections held by this client."""
+        if self._pool is not None:
+            self._pool.close()
 
     # -- low level -----------------------------------------------------
     def request_raw(

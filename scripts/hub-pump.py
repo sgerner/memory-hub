@@ -2,6 +2,7 @@
 """Deliver coalesced Postgres changes to the local personal bridge."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import importlib.util
 import json
@@ -17,6 +18,17 @@ from pathlib import Path
 
 CATEGORIES = ("agent", "emails", "documents", "obsidian", "code")
 ROOT = Path(__file__).resolve().parent
+MAX_WORKERS = 6
+MAX_RADAR_SCAN_ITEMS = 100
+MAX_RADAR_SCAN_BYTES = 400 * 1024
+_RADAR_SCAN_ENVELOPE_BYTES = len(b'{"action": "scan", "args": {"items": []}}')
+_DELIVERY_ERRORS = (
+    ValueError,
+    TypeError,
+    KeyError,
+    subprocess.SubprocessError,
+    OSError,
+)
 
 
 def sql(statement):
@@ -193,7 +205,18 @@ def columns(cat):
     )
 
 
-def deliver(event, row=_UNSET):
+def _should_radar_scan(event, row, cat):
+    if event.get("historical"):
+        return False
+    if cat == "emails":
+        received = mail_date(row["meta"].get("date"))
+        if not received or received < datetime.now(timezone.utc) - timedelta(days=14):
+            return False
+    return True
+
+
+def _deliver_primary(event, row=_UNSET):
+    """Run atlas ingest (or radar+atlas forget) and return radar scan item if eligible."""
     cat, mid = event["category"], int(event["source_id"])
     if cat not in CATEGORIES:
         raise ValueError
@@ -207,15 +230,46 @@ def deliver(event, row=_UNSET):
     if not row or row["meta"]["lifecycle_status"] not in (None, "active"):
         for tool in ("radar", "atlas"):
             call(tool, "forget", **ref)
-        return
+        return None
     source, item = normalize(row, ref)
     call("atlas", "ingest", **source)
-    if cat == "emails":
-        received = mail_date(row["meta"].get("date"))
-        if not received or received < datetime.now(timezone.utc) - timedelta(days=14):
-            return
-    if not event.get("historical"):
+    if _should_radar_scan(event, row, cat):
+        return item
+    return None
+
+
+def deliver(event, row=_UNSET):
+    item = _deliver_primary(event, row=row)
+    if item is not None:
         call("radar", "scan", items=[item])
+
+
+def _chunk_radar_items(
+    pending_items,
+    *,
+    max_items=MAX_RADAR_SCAN_ITEMS,
+    max_bytes=MAX_RADAR_SCAN_BYTES,
+):
+    """Pack (index, revision, item) tuples into count- and byte-bounded radar scan chunks."""
+    chunks = []
+    current = []
+    current_bytes = _RADAR_SCAN_ENVELOPE_BYTES
+    for entry in pending_items:
+        item = entry[2]
+        item_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+        sep_bytes = 2 if current else 0
+        if current and (
+            len(current) >= max_items or current_bytes + sep_bytes + item_bytes > max_bytes
+        ):
+            chunks.append(current)
+            current = [entry]
+            current_bytes = _RADAR_SCAN_ENVELOPE_BYTES + item_bytes
+        else:
+            current.append(entry)
+            current_bytes += sep_bytes + item_bytes
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def mail_date(value):
@@ -383,9 +437,11 @@ def process(limit):
         except (ValueError, KeyError, TypeError, subprocess.SubprocessError, OSError):
             pass
 
-    succeeded, failed_revs = [], []
-    for event in events:
-        revision = int(event["revision"])
+    delivery_errors = _DELIVERY_ERRORS + (HubError,)
+    outcomes = [None] * len(events)
+    pending_radar = []
+
+    def _run_primary(idx, event):
         cat = event.get("category")
         prefetched_row = _UNSET
         if cat in prefetched:
@@ -396,18 +452,57 @@ def process(limit):
             else:
                 prefetched_row = prefetched[cat].get(mid)
         try:
-            deliver(event, row=prefetched_row)
-        except (
-            ValueError,
-            TypeError,
-            KeyError,
-            HubError,
-            subprocess.SubprocessError,
-            OSError,
-        ):
-            failed_revs.append(str(revision))
-        else:
-            succeeded.append(str(revision))
+            item = _deliver_primary(event, row=prefetched_row)
+        except delivery_errors:
+            return idx, "failed", None
+        if item is not None:
+            return idx, "radar", item
+        return idx, "succeeded", None
+
+    if events:
+        workers = min(MAX_WORKERS, len(events))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(_run_primary, idx, event)
+                for idx, event in enumerate(events)
+            ]
+            for fut in futures:
+                idx, status, item = fut.result()
+                if status == "radar":
+                    pending_radar.append((idx, int(events[idx]["revision"]), item))
+                else:
+                    outcomes[idx] = status
+
+    if pending_radar:
+        chunks = _chunk_radar_items(pending_radar)
+        for chunk in chunks:
+            try:
+                call("radar", "scan", items=[item for _, _, item in chunk])
+            except delivery_errors:
+                if len(chunk) == 1:
+                    outcomes[chunk[0][0]] = "failed"
+                    continue
+                for idx, _rev, item in chunk:
+                    try:
+                        call("radar", "scan", items=[item])
+                    except delivery_errors:
+                        outcomes[idx] = "failed"
+                    else:
+                        outcomes[idx] = "succeeded"
+            else:
+                for idx, _rev, _item in chunk:
+                    outcomes[idx] = "succeeded"
+
+    succeeded = [
+        str(int(events[idx]["revision"]))
+        for idx, status in enumerate(outcomes)
+        if status == "succeeded"
+    ]
+    failed_revs = [
+        str(int(events[idx]["revision"]))
+        for idx, status in enumerate(outcomes)
+        if status == "failed"
+    ]
 
     if succeeded:
         sql(
@@ -427,12 +522,15 @@ def process(limit):
 
 
 def research():
-    count = 0
-    for monitor in call("radar", "research")["due"][:10]:
+    due = call("radar", "research")["due"][:10]
+    if not due:
+        return 0
+
+    def _run_monitor(monitor):
         try:
             response = call("knowledge", "search", query=monitor["query"], limit=10)
             if response.get("partial"):
-                continue
+                return 0
             items = [
                 dict(
                     category=r["category"],
@@ -444,10 +542,14 @@ def research():
                 for r in response["results"]
             ]
             call("radar", "scan", items=items, subscription_id=monitor["id"])
-            count += 1
+            return 1
         except (ValueError, KeyError, HubError, subprocess.SubprocessError, OSError):
             print("Research monitor deferred", file=sys.stderr)
-    return count
+            return 0
+
+    workers = min(MAX_WORKERS, len(due))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return sum(pool.map(_run_monitor, due))
 
 
 def main():
