@@ -2006,6 +2006,245 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(fake_redis.set_calls[0][0], "memorex:search:gen:agent")
                 self.assertEqual(conn.close_count, 1)
 
+    async def test_migrate_table_1000_row_shutdown_flushes_before_bulk_release(self):
+        mv._clear_table_schema_cache()
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"row {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1 + (i % 3),
+            }
+            for i in range(1, 1001)
+        ]
+        shutdown_event = asyncio.Event()
+        staged_embed_ids = []
+        staged_releases = []
+        committed_embed_ids = []
+        committed_releases = []
+        timeline = []
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            if "SET embedding = %s" in query:
+                staged_embed_ids.append(params[2])
+            if "SET embedding_status = 'retry'" in query and "embedding_attempts = %s" in query:
+                # params: (failure_message, retry_after, now_str, restored_attempts, row_id, started, attempts)
+                staged_releases.append((params[4], params[3], params[0], params[1], params[2]))
+            return None
+
+        class _TimelineConn(FakeConnection):
+            def commit(self):
+                if staged_embed_ids:
+                    committed_embed_ids.extend(staged_embed_ids)
+                    timeline.append(("embed_commit", len(staged_embed_ids)))
+                    staged_embed_ids.clear()
+                if staged_releases:
+                    committed_releases.extend(staged_releases)
+                    timeline.append(("release_commit", len(staged_releases)))
+                    staged_releases.clear()
+                super().commit()
+
+        class _FakeRedis:
+            def set(self, key, value):
+                timeline.append(("cache_invalidate", key))
+
+        async def embed_until_row_49(session, text):
+            if text == "row 49":
+                shutdown_event.set()
+            return [0.1, 0.2]
+
+        conn = _TimelineConn(db_handler)
+        fake_redis = _FakeRedis()
+        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}))
+
+        with (
+            patch.object(mv, "BATCH_SIZE", 1000),
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "COMMIT_BATCH_SIZE", 50),
+            patch.object(mv, "RELEASE_BATCH_SIZE", 1000),
+            patch.object(mv, "redis_client", fake_redis),
+            patch.object(mv, "get_embedding", side_effect=embed_until_row_49),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent", shutdown_event=shutdown_event)
+
+        self.assertEqual(success_count, 49)
+        self.assertEqual(committed_embed_ids, list(range(1, 50)))
+        self.assertEqual(len(committed_releases), 951)
+        expected_released = [(i, (1 + (i % 3)) - 1) for i in range(50, 1001)]
+        self.assertEqual([(r[0], r[1]) for r in committed_releases], expected_released)
+        for _, _, msg, retry_after, finished_at in committed_releases:
+            self.assertEqual(msg, "Worker shutdown requested")
+            self.assertAlmostEqual(float(retry_after) - float(finished_at), 0.0, places=6)
+
+        # Flush + cache invalidation must occur strictly before bulk release, and release must be O(1) commits.
+        self.assertEqual(
+            timeline,
+            [
+                ("embed_commit", 49),
+                ("cache_invalidate", "memorex:search:gen:agent"),
+                ("release_commit", 951),
+            ],
+        )
+
+    async def test_migrate_table_1000_row_circuit_breaker_flushes_before_bulk_release(self):
+        mv._clear_table_schema_cache()
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"row {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1 + (i % 4),
+            }
+            for i in range(1, 1001)
+        ]
+        staged_embed_ids = []
+        staged_releases = []
+        committed_embed_ids = []
+        committed_releases = []
+        timeline = []
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            if "SET embedding = %s" in query:
+                staged_embed_ids.append(params[2])
+            if "SET embedding_status = 'retry'" in query and "embedding_attempts = %s" in query:
+                staged_releases.append((params[4], params[3], params[0], params[1], params[2]))
+            return None
+
+        class _TimelineConn(FakeConnection):
+            def commit(self):
+                if staged_embed_ids:
+                    committed_embed_ids.extend(staged_embed_ids)
+                    timeline.append(("embed_commit", len(staged_embed_ids)))
+                    staged_embed_ids.clear()
+                if staged_releases:
+                    committed_releases.extend(staged_releases)
+                    timeline.append(("release_commit", len(staged_releases)))
+                    staged_releases.clear()
+                super().commit()
+
+        class _FakeRedis:
+            def set(self, key, value):
+                timeline.append(("cache_invalidate", key))
+
+        responses = iter(
+            [FakeHTTPResponse(status=200, json_data={"embedding": [0.1, 0.2]}) for _ in range(10)]
+            + [FakeHTTPResponse(status=404, text_data="missing") for _ in range(3)]
+        )
+        conn = _TimelineConn(db_handler)
+        fake_redis = _FakeRedis()
+        saved_statuses = []
+        session = FakeHTTPSession(lambda url, payload, timeout: next(responses))
+
+        with (
+            patch.object(mv, "BATCH_SIZE", 1000),
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "COMMIT_BATCH_SIZE", 50),
+            patch.object(mv, "RELEASE_BATCH_SIZE", 1000),
+            patch.object(mv, "EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD", 3),
+            patch.object(mv, "EMBEDDING_CIRCUIT_BREAKER_RELEASE_DELAY_SECONDS", 30.0),
+            patch.object(mv, "redis_client", fake_redis),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=saved_statuses.append),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent")
+
+        self.assertEqual(success_count, 10)
+        self.assertEqual(len(session.calls), 13)
+        self.assertEqual(committed_embed_ids, list(range(1, 11)))
+        self.assertEqual(len(committed_releases), 987)
+        expected_released = [(i, (1 + (i % 4)) - 1) for i in range(14, 1001)]
+        self.assertEqual([(r[0], r[1]) for r in committed_releases], expected_released)
+        for _, _, msg, retry_after, finished_at in committed_releases:
+            self.assertIn("404", msg)
+            self.assertAlmostEqual(float(retry_after) - float(finished_at), 30.0, places=6)
+
+        self.assertEqual(
+            timeline,
+            [
+                ("embed_commit", 10),
+                ("cache_invalidate", "memorex:search:gen:agent"),
+                ("release_commit", 987),
+            ],
+        )
+        self.assertEqual(saved_statuses[-1]["status"], "degraded")
+        self.assertTrue(saved_statuses[-1]["details"]["circuit_breaker_tripped"])
+        self.assertEqual(saved_statuses[-1]["details"]["released_in_batch"], 987)
+
+    async def test_release_unprocessed_rows_respects_chunk_size_and_lease_guard(self):
+        rows = [
+            {"id": 1, "embedding_started_at": "100.0", "embedding_attempts": 1},
+            {"id": 2, "embedding_started_at": "100.0", "embedding_attempts": 3},
+            {"id": 3, "embedding_started_at": "100.0", "embedding_attempts": 2},  # stale lease -> rowcount 0
+            {"id": 4, "embedding_started_at": "100.0", "embedding_attempts": 0},
+            {"id": 5, "embedding_started_at": "100.0", "embedding_attempts": 5},
+        ]
+        seen_params = []
+
+        class _LeaseAwareCursor(FakeCursor):
+            def execute(self, query, params=None):
+                super().execute(query, params)
+                if "SET embedding_status = 'retry'" in query:
+                    seen_params.append(params)
+                    self.rowcount = 0 if params[4] == 3 else 1
+
+        class _LeaseAwareConn(FakeConnection):
+            def cursor(self):
+                def _wrapped(query, params):
+                    self.executed.append((query, params))
+                    return self.handler(query, params)
+
+                return _LeaseAwareCursor(_wrapped, conn=self)
+
+        conn = _LeaseAwareConn(lambda query, params: None)
+        holder = mv._ConnectionHolder(conn)
+        breaker = mv._BatchCircuitBreaker(3)
+        breaker.tripped = True
+        breaker.trigger_error = "provider 404"
+
+        released = await mv._release_unprocessed_rows(
+            "memory_agent",
+            rows,
+            holder,
+            asyncio.Lock(),
+            breaker,
+            chunk_size=2,
+        )
+
+        self.assertEqual(released, 4)
+        self.assertEqual(breaker.released_count, 4)
+        self.assertEqual(conn.commit_count, 3)  # chunks of 2, 2, 1
+        self.assertEqual([(p[4], p[3], p[6]) for p in seen_params], [(1, 0, 1), (2, 2, 3), (3, 1, 2), (4, 0, 0), (5, 4, 5)])
+
     def test_average_embeddings_rejects_zero_norm_and_non_finite(self):
         self.assertEqual(mv.average_embeddings([]), [])
         self.assertEqual(mv.average_embeddings([[]]), [])
