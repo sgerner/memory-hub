@@ -236,6 +236,152 @@ class LexicalFallbackEndpointTests(unittest.TestCase):
             self.assertEqual(main.search_cache, {})
         self.assertFalse(any("<=>" in sql for sql in self.executed))
 
+    def test_search_multi_fallback_fans_out_five_categories_within_budget(self):
+        categories = ["agent", "emails", "obsidian", "documents", "code"]
+        delay_seconds = 0.25
+
+        class _DelayedFakeCursor(_FakeCursor):
+            def execute(self, sql, params=None):
+                if "ts_rank_cd" in sql:
+                    time.sleep(delay_seconds)
+                super().execute(sql, params)
+
+        @contextlib.contextmanager
+        def delayed_conn():
+            yield _FakeConn(_DelayedFakeCursor(LEXICAL_ROWS[:1], self.executed))
+
+        with (
+            mock.patch.object(main, "get_db_connection", side_effect=delayed_conn),
+            mock.patch.object(main, "table_search_metadata", return_value=(TABLE_COLS, True)),
+            mock.patch.object(main, "get_cached_embedding", return_value=[]),
+            mock.patch.object(main, "SEARCH_TOTAL_BUDGET_MS", 1100),
+            mock.patch.object(main, "put_cached_search") as put_cached,
+        ):
+            started = time.monotonic()
+            resp = self.client.post(
+                "/search-multi",
+                headers=self.headers,
+                json={
+                    "query": "alpha beta",
+                    "categories": categories,
+                    "limit": 10,
+                    "explain": True,
+                },
+            )
+            elapsed = time.monotonic() - started
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["success"])
+        self.assertTrue(body["degraded"])
+        self.assertTrue(body["embedding_fallback"])
+        self.assertTrue(body["partial"])
+        self.assertEqual(body["timed_out_categories"], [])
+        self.assertEqual(body["failed_categories"], [])
+        self.assertEqual({row["category"] for row in body["results"]}, set(categories))
+        # Sequential execution of 5 * 250ms would take >= 1.25s and exceed the 1100ms budget.
+        self.assertLess(elapsed, 0.9)
+        put_cached.assert_not_called()
+        with main.search_cache_lock:
+            self.assertEqual(main.search_cache, {})
+        self.assertFalse(any("<=>" in sql for sql in self.executed))
+
+    def test_search_multi_fallback_preserves_input_category_order_on_tie(self):
+        categories = ["agent", "emails", "obsidian", "documents", "code"]
+        # Later categories finish faster than earlier ones; tie-breaking must follow input order.
+        delays = {
+            "agent": 0.12,
+            "emails": 0.09,
+            "obsidian": 0.06,
+            "documents": 0.03,
+            "code": 0.0,
+        }
+
+        def fake_lex_task(plan, deadline=None, release_slot=None):
+            time.sleep(delays[plan.category])
+            return [dict(LEXICAL_ROWS[0])], {"lexical_timed_out": False}
+
+        with (
+            mock.patch.object(
+                main, "get_db_connection", side_effect=_make_fake_conn(LEXICAL_ROWS[:1], self.executed)
+            ),
+            mock.patch.object(main, "table_search_metadata", return_value=(TABLE_COLS, True)),
+            mock.patch.object(main, "get_cached_embedding", return_value=[]),
+            mock.patch.object(main, "_execute_lexical_query_task", side_effect=fake_lex_task),
+        ):
+            resp = self.client.post(
+                "/search-multi",
+                headers=self.headers,
+                json={"query": "alpha beta", "categories": categories, "limit": 10},
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual([row["category"] for row in body["results"]], categories)
+
+    def test_search_multi_fallback_handles_worker_failure_and_timeout(self):
+        categories = ["agent", "code", "emails"]
+
+        def fake_lex_task(plan, deadline=None, release_slot=None):
+            if plan.category == "code":
+                raise RuntimeError("db error")
+            if plan.category == "emails":
+                time.sleep(0.4)
+            return [dict(LEXICAL_ROWS[0])], {"lexical_timed_out": False}
+
+        with (
+            mock.patch.object(
+                main, "get_db_connection", side_effect=_make_fake_conn(LEXICAL_ROWS[:1], self.executed)
+            ),
+            mock.patch.object(main, "table_search_metadata", return_value=(TABLE_COLS, True)),
+            mock.patch.object(main, "get_cached_embedding", return_value=[]),
+            mock.patch.object(main, "SEARCH_TOTAL_BUDGET_MS", 120),
+            mock.patch.object(main, "_execute_lexical_query_task", side_effect=fake_lex_task),
+        ):
+            resp = self.client.post(
+                "/search-multi",
+                headers=self.headers,
+                json={"query": "alpha beta", "categories": categories, "limit": 10},
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["partial"])
+        self.assertTrue(body["embedding_fallback"])
+        self.assertEqual(body["failed_categories"], ["code"])
+        self.assertEqual(body["timed_out_categories"], ["emails"])
+        self.assertEqual([row["category"] for row in body["results"]], ["agent"])
+
+    def test_lexical_fallback_multi_cancels_pending_futures_on_http_exception(self):
+        pending = mock.MagicMock()
+        pending.done.return_value = False
+        fake_executor = mock.MagicMock()
+        fake_executor.submit.return_value = pending
+
+        call_count = 0
+
+        def fake_prepare(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise main.HTTPException(status_code=400, detail="invalid filter")
+            return mock.MagicMock(category=kwargs["category"], empty=False, run_lexical=True)
+
+        data = main.MultiSearchQuery(query="alpha beta", categories=["agent", "code"], limit=10)
+        with mock.patch.object(main, "_prepare_category_search_plan", side_effect=fake_prepare):
+            with self.assertRaises(main.HTTPException) as ctx:
+                main._lexical_fallback_multi(
+                    data,
+                    ["agent", "code"],
+                    result_limit=10,
+                    per_category_limit=20,
+                    deadline=time.monotonic() + 5.0,
+                    executor=fake_executor,
+                )
+
+        self.assertEqual(ctx.exception.status_code, 400)
+        pending.cancel.assert_called_once()
+
     def test_search_normal_path_has_no_degraded_flags(self):
         def fake_search_category(cur, category, query_text, emb_str, limit, metadata, filters, recency_decay, include_inactive=True, project=None, base_limit=None, **kwargs):
             return [{"id": 7, "category": category, "distance": 0.1, "score": 0.9, "created_at": "2026-01-01"}]

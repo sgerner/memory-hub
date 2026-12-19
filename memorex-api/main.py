@@ -3609,6 +3609,7 @@ def _lexical_fallback_multi(
     result_limit: int,
     per_category_limit: int,
     deadline: float,
+    executor: Optional[ThreadPoolExecutor] = None,
 ) -> tuple[list[Dict[str, Any]], set[str], set[str], bool, bool]:
     """Lexical-only multi-category search used when embedding is unavailable.
 
@@ -3620,7 +3621,12 @@ def _lexical_fallback_multi(
     completed: set[str] = set()
     lexical_timed_out = False
     budget_timed_out = False
+    if executor is None:
+        executor = get_search_executor()
     shared_tsquery = build_lexical_tsquery(data.query)
+    task_futures: dict[Any, str] = {}
+    category_rows: dict[str, list[Dict[str, Any]]] = {}
+
     for category in categories:
         if _remaining_deadline_ms(deadline) <= 0:
             budget_timed_out = True
@@ -3641,6 +3647,9 @@ def _lexical_fallback_multi(
                 deadline=deadline,
             )
         except HTTPException:
+            for pending_future in task_futures:
+                if not pending_future.done():
+                    pending_future.cancel()
             raise
         except (_SearchBudgetExpired, psycopg2.errors.QueryCanceled):
             budget_timed_out = True
@@ -3655,19 +3664,48 @@ def _lexical_fallback_multi(
             completed.add(category)
             continue
 
-        lex_rows, lex_diag = _execute_lexical_query_task(plan, deadline, None)
-        if lex_diag.get("lexical_timed_out"):
-            lexical_timed_out = True
-        if lex_diag.get("budget_timed_out"):
+        future = executor.submit(_execute_lexical_query_task, plan, deadline, None)
+        task_futures[future] = category
+
+    if task_futures:
+        remaining_wait_s = max(0.0, deadline - time.monotonic())
+        try:
+            for future in as_completed(task_futures, timeout=remaining_wait_s):
+                category = task_futures[future]
+                try:
+                    lex_rows, lex_diag = future.result()
+                    if lex_diag.get("lexical_timed_out"):
+                        lexical_timed_out = True
+                    if lex_diag.get("budget_timed_out"):
+                        budget_timed_out = True
+                        continue
+                    if lex_rows:
+                        category_rows[category] = lex_rows
+                    completed.add(category)
+                except HTTPException:
+                    raise
+                except psycopg2.errors.QueryCanceled:
+                    budget_timed_out = True
+                    logger.warning("Search category %s timed out after budget expired", category)
+                except Exception as exc:
+                    failed_set.add(category)
+                    logger.warning("Search failed for category=%s: %s", category, type(exc).__name__)
+        except FuturesTimeoutError:
             budget_timed_out = True
-            continue
+            logger.warning("Search budget exhausted after %d ms", SEARCH_TOTAL_BUDGET_MS)
+        finally:
+            for pending_future in task_futures:
+                if not pending_future.done():
+                    pending_future.cancel()
+
+    for category in categories:
+        lex_rows = category_rows.get(category)
         if lex_rows:
             combined.extend(
                 combine_candidates(
                     category, lex_rows, per_category_limit, data.recency_decay, explain=False
                 )
             )
-        completed.add(category)
     return combined, failed_set, completed, lexical_timed_out, budget_timed_out
 
 
@@ -3882,7 +3920,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                 lexical_timed_out,
                 budget_timed_out,
             ) = _lexical_fallback_multi(
-                data, categories, result_limit, per_category_limit, deadline
+                data, categories, result_limit, per_category_limit, deadline, executor=executor
             )
         elif (
             search_category_parallel is not _DEFAULT_SEARCH_CATEGORY_PARALLEL
