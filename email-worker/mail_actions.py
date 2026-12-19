@@ -129,7 +129,7 @@ def _validate_memory_id(memory_id):
     return memory_id
 
 
-def identity(account, memory_id):
+def identity(account, memory_id, *, complete=False):
     _validate_memory_id(memory_id)
     row = worker.fetch_backend_memory(memory_id)
     if not row or str(row.get("id")) != memory_id:
@@ -138,6 +138,8 @@ def identity(account, memory_id):
     result = worker._email_identity_from_metadata(meta)
     if not result or result["account"] != account or not worker.is_active_memory_metadata(meta):
         raise Error(409, "Email unavailable or missing mailbox identity")
+    if complete and meta.get("body_truncated") != "False":
+        raise Error(409, "Complete email required")
     return result
 
 
@@ -758,6 +760,24 @@ def dispatch(action, data, actor, grants, policy):
     if action not in grants.get(account, ()) or (action == "send" and actor != "dashboard"):
         raise Error(403, "Access denied")
     config = policy["accounts"][account]
+    if action == "list" and "reply_to_id" in data:
+        from reply_checks import gmail_reply, imap_reply
+        if "draft" not in grants[account]:
+            raise Error(403, "Access denied")
+        mid = _validate_memory_id(data["reply_to_id"])
+        try:
+            current = identity(account, mid, complete=True)
+        except Error as exc:
+            if exc.status in (404, 409):
+                return {"reply": {"blocked": "identity"}}
+            raise
+        if not re.fullmatch(r"[A-Za-z0-9._%+=@-]{1,255}", current["message_id"]):
+            return {"reply": {"blocked": "identity"}}
+        aliases = config.get("reply_aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
+            raise Error(409, "Invalid aliases")
+        check = gmail_reply if config.get("provider") == "gmail" else imap_reply
+        return {"reply": check(provider(account, config, False), current, [account, *aliases])}
     if action == "list":
         return inbox(provider(account, config, False), account, data, limit, config.get("provider") == "gmail")
     if action == "preview":
