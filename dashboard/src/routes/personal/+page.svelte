@@ -1,4 +1,6 @@
 <script lang="ts">
+	import Outcomes from './Outcomes.svelte';
+	import { findingUrl } from './outcomes';
 	import { goto } from '$app/navigation';
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
@@ -125,6 +127,13 @@
 		</section>
 	{/if}
 
+	{#if data.workId}
+		<a class="mt-6 inline-block text-sm font-medium text-primary-300 hover:underline" href="/personal?view=Today">← Back to all tracked work</a>
+	{/if}
+	{#if data.outcomes}
+		<Outcomes data={data.outcomes} />
+	{/if}
+
 	{#if data.error}
 		<p role="alert" class="mt-8 border-l-2 border-error-500 pl-4 text-sm leading-6 text-surface-200">This view is unavailable. Check the personal bridge and dashboard connection.</p>
 	{:else if data.view==='Agents'}
@@ -162,7 +171,7 @@
 				{/each}
 			</div>
 		</section>
-	{:else}
+	{:else if data.view !== 'Outcomes'}
 		{#if data.view==='Timeline'}
 			<form method="GET" aria-label="Timeline filters" class="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-surface-800 bg-surface-900/60 px-4 py-3" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
 				<input type="hidden" name="view" value="Timeline"/>
@@ -333,9 +342,20 @@
 				{/if}
 			</div>
 		{/if}
-		{#if data.view==='Today' && typeof data.result.unresolved === 'number'}
-			<p class="pb-4 text-sm text-surface-300" data-testid="today-unresolved">{data.result.unresolved} unresolved tracked work {data.result.unresolved === 1 ? 'item' : 'items'}</p>
+		{#if data.view === 'Today'}
+			<details id="tracked-work" open={Boolean(data.workId || inspectedWork || !data.outcomes?.page)} class="border-t border-surface-800">
+				<summary class="cursor-pointer py-5 font-semibold text-surface-100 focus-visible:outline-2 focus-visible:outline-primary-400">
+					Tracked work
+					{#if typeof data.result.unresolved === 'number'}
+						<span class="ml-2 text-sm font-normal text-surface-300" data-testid="today-unresolved">{data.result.unresolved} unresolved tracked work {data.result.unresolved === 1 ? 'item' : 'items'}</span>
+					{/if}
+				</summary>
+				{@render items()}
+			</details>
+		{:else}
+			{@render items()}
 		{/if}
+		{#snippet items()}
 		<div class="divide-y divide-surface-800 border-t border-surface-800">
 			{#each (data.view==='Ask'?form?.answer?.results:data.result.items) || [] as item, i}
 				{@const href=link(item.category,item.id)}
@@ -373,6 +393,11 @@
 					{#if item.projects?.length || item.people?.length}
 						<p class="mt-3 text-sm text-surface-300">{[...(item.projects || []), ...(item.people || [])].join(' · ')}</p>
 					{/if}
+					{#if data.view === 'Today'}
+						{#each data.outcomes?.page?.items.filter(update => update.work_id === item.id) ?? [] as update}
+							<a href={findingUrl(update.id)} class="mt-2 block border-l-2 border-primary-400 pl-3 text-sm text-primary-300 hover:underline focus-visible:outline-2 focus-visible:outline-primary-400">Update · {update.title}</a>
+						{/each}
+					{/if}
 					{#if data.view==='Today' && (item.version || item.id)}
 						<form method="POST" class="my-3 flex flex-wrap gap-2">
 							<input type="hidden" name="id" value={item.id}/>
@@ -380,7 +405,9 @@
 								<input type="hidden" name="version" value={item.version}/>
 								<button type="button" class="btn preset-tonal" aria-label={contextualActionLabel('Draft follow-up', itemLabel)}
 									onclick={() => goto('/mail#compose', {state:{followUp:followUpMessage(item)}})}>Draft follow-up</button>
-								<button name="intent" value="finish" class="btn preset-tonal-success" aria-label={contextualActionLabel('Mark complete', itemLabel)}>Mark complete</button>
+								{#if !['done','completed','complete','closed','cancelled','canceled','archived'].includes(item.status ?? '')}
+									<button name="intent" value="finish" class="btn preset-tonal-success" aria-label={contextualActionLabel('Mark complete', itemLabel)}>Mark complete</button>
+								{/if}
 							{/if}
 							{#if item.id}
 								<button name="intent" value="inspect" class="btn {isInspected ? 'preset-tonal-primary' : 'preset-tonal'}" aria-expanded={isInspected} aria-label={contextualActionLabel('Inspect evidence', itemLabel)}>Inspect evidence</button>
@@ -502,12 +529,30 @@
 												<dd class="text-sm text-surface-100">{itemDraft.title}</dd>
 											</div>
 										</dl>
+										{#if item.revision}<input name="revision" type="hidden" value={item.revision} />{/if}
+										<div class="mt-4 grid gap-3 border-t border-surface-800 pt-4 text-sm sm:grid-cols-3">
+											<label>Direction
+												<select class="select mt-1.5" name="direction" value={item.direction === 'waiting' ? 'waiting' : 'mine'}>
+													<option value="mine">My action</option>
+													<option value="waiting">Waiting on others</option>
+												</select>
+											</label>
+											<label>Owner
+												<input class="input mt-1.5" name="owner" maxlength="120" value={item.owner ?? ''} placeholder="Use direction default" />
+											</label>
+											<label>Due date
+												<input class="input mt-1.5" name="due_date" type="date" value={item.due_date?.slice(0,10) ?? ''} />
+											</label>
+											<label class="sm:col-span-3">Next step
+												<textarea class="textarea mt-1.5" name="next_step" maxlength="1000" rows="2" value={item.next_step || itemDraft.title.slice(0,500)}></textarea>
+											</label>
+										</div>
 										{#if itemDraft.evidencePointers.length > 0}
 											<p class="mt-3 text-xs text-surface-400">Evidence: {itemDraft.evidencePointers.join(' · ')}</p>
 										{/if}
 									</div>
 								{/if}
-								<button name="decision" value="accept" aria-label="Accept as tracked work for {itemLabel}" class="btn preset-filled-primary-500 text-sm">Accept as tracked work</button><button name="decision" value="dismiss" aria-label="Dismiss {itemLabel}" class="btn preset-tonal text-sm">Dismiss</button>
+								<button name="decision" value="accept" aria-label="Accept as tracked work for {itemLabel}" class="btn preset-filled-primary-500 text-sm">Accept as tracked work</button><button name="decision" value="dismiss" formnovalidate aria-label="Dismiss {itemLabel}" class="btn preset-tonal text-sm">Dismiss</button>
 							{/if}
 						</form>
 					{/if}
@@ -523,6 +568,7 @@
 				{/if}
 			{/each}
 		</div>
+		{/snippet}
 		{#if data.view==='Ask' && form?.answer}
 			<form method="POST" class="border-t border-surface-800 py-8">
 				<input type="hidden" name="intent" value="rate"/><input type="hidden" name="id" value={form.answer.id}/>

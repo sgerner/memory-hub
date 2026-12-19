@@ -49,6 +49,7 @@ const fetchStubSource = `
 const origFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
 	const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+	if (url === 'http://personal-hub:3122/tools/outcomes') return new Response(null,{status:404});
 	if (url === 'http://personal-hub:3122/tools/radar') {
 		const body = init?.body ? JSON.parse(String(init.body)) : {};
 		if (body.action === 'review') {
@@ -195,6 +196,7 @@ test('Radar inbox drafts tracked work, accept confirms it, and Today shows follo
 	const todayRes = await fetch(`${baseUrl}/personal?view=Today`, { headers: { authorization: authHeader } });
 	assert.equal(todayRes.status, 200, serverLog());
 	const todayHtml = await todayRes.text();
+	assert.match(todayHtml, /Updates are unavailable/);
 	assert.match(todayHtml, /2 unresolved tracked work items/);
 	assert.match(todayHtml, /Next step: Draft the summary/);
 	assert.match(todayHtml, /Overdue/);
@@ -352,4 +354,134 @@ test('Radar inbox displays expired count, forwards include_expired=true, and lab
 	assert.match(expandedHtml, /Revisit the old vendor quote/);
 	const expiredBadges = expandedHtml.match(/data-testid="radar-expired-badge"/g) || [];
 	assert.equal(expiredBadges.length, 1, 'only the expired card gets the Expired badge');
+});
+
+const outcomesStub = `
+globalThis.fetch = async (input, init) => {
+	const {action, args} = JSON.parse(init.body);
+	const reject = (status = 400) => new Response(null, {status});
+	if (input.endsWith('/work')) {
+		const item = {id:'work-1', title:'Renew the agreement', version:2};
+		return Response.json(action === 'get' ? item : {items:[item], unresolved:1});
+	}
+	if (input.endsWith('/radar')) {
+		if (action === 'review') {
+			if (args.owner !== 'Sam' || args.direction !== 'waiting' || args.due_date !== null ||
+				args.next_step !== 'Check terms' || args.revision !== 'original') return reject();
+			return Response.json({accept_result:{id:'work-1',title:'Renew the agreement'}});
+		}
+		return Response.json({items:[{id:'radar-1',title:'Review terms',direction:'waiting',
+			revision:'original',owner:'Sam',due_date:'2026-06-30',next_step:'Read terms'}]});
+	}
+	if (!input.endsWith('/outcomes')) return reject();
+	const sample = {id:'first', feed:'replies', revision:'r1', title:'Review renewal terms', state:'ready',
+		reason:'The renewal date changed.', priority:5, next_step:'Check the new date',
+		work_id:'work-1', evidence:['emails:712'], prepared:'<b>Do not execute</b>', coverage:'ok'};
+	switch (action) {
+		case 'summary': return Response.json({events:{helpful:2},days:30,coverage:[
+			{feed:'replies',checked:Math.floor(Date.now()/1000),state:'ok',metrics:{observed:2}},
+			{feed:'calendar',state:'stale',reason:'Waiting for sync',metrics:{}}
+		]});
+		case 'list': {
+			if (args.work_id === 'work-1') return Response.json({items:[],total:0});
+			const items = [sample, {...sample,id:'second',feed:'radar',title:'Confirm next steps'},
+				{...sample,id:'third',title:'Check agreement'}, {...sample,id:'fourth',title:'Outside Today'}];
+			if (args.all === true) items.push({...sample,id:'old',state:'waiting',coverage:'offline',title:'Awaiting response'});
+			if (![3,100].includes(args.limit)) return reject();
+			return Response.json({items,total:items.length});
+		}
+		case 'get': return Response.json(sample);
+		case 'history': return Response.json({items:[{actor:'Reviewer',event:'helpful',at:1234567890}]});
+		case 'mark': return args.revision === 'r1' && args.id === 'first' &&
+			(args.event !== 'snooze' || args.hours === 168) ? Response.json({recorded:true}) : reject();
+		case 'watches': return Response.json({items:[
+			{id:'w1',version:4,kind:'routine',title:'Review handoff',query:'PRIVATE_ROUTE',state:'proposed',evidence:['emails:42']},
+			{id:'w2',version:3,kind:'deadline',title:'Review terms',state:'active',due_date:'2026-04-01'},
+			{id:'w3',version:1,kind:'decision',title:'Next review',state:'paused',query:'renew contract',scope:'code'}
+		]});
+		case 'decide':
+			if (args.id === 'denied') return reject(403);
+			return args.version === 4 && args.state === 'active' ? Response.json({}) : reject();
+		case 'propose':
+			if (args.request_id && (args.kind === 'deadline' && args.due_date === '2026-04-30' ||
+				args.kind === 'change' && args.query === 'renew' && args.scope === 'code' && args.project === 'pilot'))
+				return Response.json({state:'proposed'});
+			return reject();
+	}
+	return reject();
+};
+`;
+
+test('Today limits exceptions and Outcomes reviews sources, coverage and versioned owner decisions', async (t) => {
+	const port = await getFreePort();
+	const baseUrl = 'http://127.0.0.1:' + port;
+	const proc = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(outcomesStub), serverEntry], {
+		cwd: dashboardDir, env: {HOST:'127.0.0.1', PORT:String(port), ORIGIN:baseUrl,
+			MEMORY_DASHBOARD_PASSWORD:PASSWORD, HUB_DASHBOARD_TOKEN:HUB_TOKEN}
+	});
+	t.after(() => { if (proc.exitCode === null) proc.kill('SIGTERM'); });
+	await waitForServer(baseUrl, proc, {authorization:authHeader});
+	async function view(query, fields, expected = 200) {
+		const response = await fetch(baseUrl + '/personal?view=' + query, {
+			headers:{authorization:authHeader, origin:baseUrl, accept:'text/html'},
+			...(fields ? {method:'POST',body:new URLSearchParams(fields)} : {})
+		});
+		assert.equal(response.status, expected, JSON.stringify(fields ?? query));
+		return response.text();
+	}
+
+	const today = await view('Today');
+	assert.ok(today.indexOf('Needs attention') < today.indexOf('Tracked work'));
+	assert.match(today, /Showing 3 of 4 updates/);
+	assert.doesNotMatch(today, /Outside Today/);
+	assert.match(today, /href="\/mail"/);
+	assert.match(today, /Review in Inbox/);
+	assert.match(today, /href="\/memories\/emails\/712"/);
+	assert.match(today, /Update · Review renewal terms/);
+	assert.match(today, /&lt;b(?:>|&gt;)Do not execute&lt;\/b(?:>|&gt;)/);
+	assert.match(today, /1 watch awaiting approval/);
+	assert.doesNotMatch(today, /<b>Do not execute<\/b>/);
+	const quiet = await view('Today&work=work-1');
+	assert.match(quiet, /Back to all tracked work/);
+	assert.match(quiet, /No open updates/);
+	assert.match(quiet, /1 watch awaiting approval/);
+
+	const all = await view('Outcomes&section=all');
+	assert.match(all, /Awaiting response/);
+	assert.match(all, /Coverage · offline/);
+	assert.match(await view('Outcomes&section=coverage'), /Waiting for sync/);
+	assert.match(await view('Outcomes&item=first'), /Reviewer/);
+	const mark = {intent:'outcomeMark',revision:'r1',id:'first'};
+	for (const event of ['done','dismiss','irrelevant','helpful','snooze']) {
+		await view('Today',{...mark,event,hours:'168'});
+	}
+	await view('Today',{...mark,event:'delivered'},400);
+	await view('Today',{...mark,event:'snooze',hours:'0'},400);
+	await view('Today',{...mark,event:'dismiss',revision:''},400);
+
+	const watches = 'Outcomes&section=watches';
+	const proposals = await view(watches);
+	assert.match(proposals, /Approve watch/);
+	assert.match(proposals, /Pause/);
+	assert.match(proposals, /Resume/);
+	assert.match(proposals, /href="\/memories\/emails\/42"/);
+	assert.doesNotMatch(proposals, /PRIVATE_ROUTE/);
+	const decide = {intent:'outcomeDecide',id:'w1',version:'4',state:'active'};
+	assert.match(await view(watches,decide), /Watch activated/);
+	assert.match(await view(watches,{...decide,id:'denied'},403), /Only the owner/);
+	await view(watches,{...decide,version:'0'},400);
+	const propose = {intent:'outcomePropose',title:'Test watch',request_id:'req-1'};
+	await view(watches,{...propose,kind:'change',query:'renew',scope:'code',project:'pilot'});
+	await view(watches,{...propose,kind:'deadline',due_date:'2026-04-30'});
+	await view(watches,{...propose,kind:'renewal',due_date:'2026-04-31'},400);
+	await view(watches,{...propose,kind:'routine',query:'manual'},400);
+
+	const inbox = await view('Inbox');
+	assert.match(inbox, /name="revision"[^>]*value="original"/);
+	assert.match(inbox, /name="direction"/);
+	assert.match(inbox, /Read terms/);
+	const review = {intent:'review',decision:'accept',id:'radar-1',owner:'Sam',
+		direction:'waiting',due_date:'',next_step:'Check terms',revision:'original'};
+	assert.match(await view('Inbox',review), /Accepted as tracked work/);
+	await view('Inbox',{...review,direction:'unsupported'},400);
 });
