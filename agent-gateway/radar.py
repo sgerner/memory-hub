@@ -5,6 +5,7 @@ always require review; scanning never silently creates trusted commitments.
 """
 
 import hashlib
+import math
 import re
 import sqlite3
 import time
@@ -185,20 +186,95 @@ def _near_duplicate(left, right):
     return len(left & right) / len(union) >= NEAR_DUPLICATE_SIMILARITY
 
 
+class _NearDuplicateIndex:
+    """Exact prefix-filtered in-memory index for _near_duplicate matching."""
+
+    def __init__(self, initial_token_sets=()):
+        df = {}
+        for tokens in initial_token_sets:
+            for token in tokens:
+                df[token] = df.get(token, 0) + 1
+        # Keep document frequencies frozen for the lifetime of this index so
+        # initial entries, dynamically added entries, and queries share a
+        # single global token order.
+        self._df = df
+        self._entries = []
+        self._postings = {}
+        self._empty = {}
+
+    def _prefix(self, tokens):
+        ordered = sorted(tokens, key=lambda tok: (self._df.get(tok, 0), tok))
+        length = len(ordered)
+        prefix_len = max(
+            1, length - math.ceil(NEAR_DUPLICATE_SIMILARITY * length) + 1
+        )
+        return ordered[:prefix_len]
+
+    def add(self, kind, tokens, payload):
+        if not tokens:
+            self._empty.setdefault(kind, []).append(payload)
+            return
+        entry_id = len(self._entries)
+        self._entries.append((payload, tokens, len(tokens)))
+        digit_sig = frozenset(tok for tok in tokens if tok.isdigit())
+        bucket = self._postings.setdefault((kind, digit_sig), {})
+        for tok in self._prefix(tokens):
+            bucket.setdefault(tok, []).append(entry_id)
+
+    def matches(self, kind, tokens):
+        if not tokens:
+            return list(self._empty.get(kind, ()))
+        digit_sig = frozenset(tok for tok in tokens if tok.isdigit())
+        bucket = self._postings.get((kind, digit_sig))
+        if not bucket:
+            return []
+        q_len = len(tokens)
+        min_len = q_len * NEAR_DUPLICATE_SIMILARITY
+        max_len = q_len / NEAR_DUPLICATE_SIMILARITY
+        seen = set()
+        matched = []
+        for tok in self._prefix(tokens):
+            postings = bucket.get(tok)
+            if not postings:
+                continue
+            for entry_id in postings:
+                if entry_id in seen:
+                    continue
+                seen.add(entry_id)
+                payload, cand_tokens, cand_len = self._entries[entry_id]
+                if cand_len < min_len or cand_len > max_len:
+                    continue
+                if _near_duplicate(cand_tokens, tokens):
+                    matched.append(payload)
+        return matched
+
+
 def _expired(created_at, status, reference_now):
     if status == "expired":
         return True
     return reference_now is not None and reference_now - created_at > STALE_PENDING_SECONDS
 
 
-def _score(kind, title, source_count, category_count, evidence_count, created_at, reference_now):
+def _score(
+    kind,
+    title,
+    source_count,
+    category_count,
+    evidence_count,
+    created_at,
+    reference_now,
+    *,
+    token_count=None,
+):
     score = 6.0 * source_count + 2.0 * category_count + float(evidence_count)
     score += 5.0 if kind == "commitment" else 2.0
     if _TIME_SIGNAL.search(title):
         score += 4.0
     if _URGENCY_SIGNAL.search(title):
         score += 3.0
-    score += 0.25 * min(len(_tokens(title)), 12)
+    if token_count is None:
+        token_count = len(_tokens(title))
+    score += 0.25 * min(token_count, 12)
     if reference_now is not None:
         age_days = (reference_now - created_at) / 86400
         if age_days <= 1:
@@ -323,6 +399,25 @@ def _evidence_by_items(db, item_ids):
     return grouped
 
 
+def _evidence_counts_by_items(db, item_ids):
+    if not item_ids:
+        return {}
+    counts = {item_id: 0 for item_id in item_ids}
+    for start in range(0, len(item_ids), _EVIDENCE_CHUNK_SIZE):
+        chunk = item_ids[start : start + _EVIDENCE_CHUNK_SIZE]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = db.execute(
+            f"""SELECT item_id,count(*)
+                FROM radar_evidence
+                WHERE item_id IN ({placeholders})
+                GROUP BY item_id""",
+            chunk,
+        ).fetchall()
+        for item_id, count in rows:
+            counts[item_id] = count
+    return counts
+
+
 def _evidence_stats(evidence):
     sources = {(row["category"], row["id"]) for row in evidence}
     categories = {row["category"] for row in evidence}
@@ -356,12 +451,29 @@ def _item(db, row, reference_now=None):
     return _public_item(row, _evidence(db, row[0]), reference_now)
 
 
-def _consolidate_rows(rows, evidence_by_item, reference_now, *, consolidate=True):
+def _consolidate_rows(rows, evidence_by_item, reference_now, *, consolidate=True, token_counts=None):
+    if token_counts is None:
+        token_counts = {}
+    token_sets = {}
+    for row in rows:
+        toks = _tokens(row[2])
+        token_counts[row[0]] = len(toks)
+        token_sets[row[0]] = frozenset(toks)
+
     def individual_score(row):
         sources, categories, count = _evidence_stats(
             evidence_by_item.get(row[0], [])
         )
-        return _score(row[1], row[2], sources, categories, count, row[4], reference_now)
+        return _score(
+            row[1],
+            row[2],
+            sources,
+            categories,
+            count,
+            row[4],
+            reference_now,
+            token_count=token_counts[row[0]],
+        )
 
     ranked = sorted(
         rows,
@@ -375,21 +487,20 @@ def _consolidate_rows(rows, evidence_by_item, reference_now, *, consolidate=True
     # Consolidate near duplicates under the highest-ranked member. Every
     # member stays in the database and is named in duplicate_ids, so human
     # review by id still reaches each original suggestion.
-    groups = []
-    for row in ranked:
-        tokens = set(_tokens(row[2]))
-        placed = False
-        if consolidate:
-            for group in groups:
-                canonical = group[0]
-                if canonical[1] == row[1] and _near_duplicate(
-                    set(_tokens(canonical[2])), tokens
-                ):
-                    group.append(row)
-                    placed = True
-                    break
-        if not placed:
-            groups.append([row])
+    if consolidate:
+        matcher = _NearDuplicateIndex(token_sets.values())
+        groups = []
+        for row in ranked:
+            tokens = token_sets[row[0]]
+            matched_groups = matcher.matches(row[1], tokens)
+            if matched_groups:
+                groups[min(matched_groups)].append(row)
+            else:
+                group_idx = len(groups)
+                groups.append([row])
+                matcher.add(row[1], tokens, group_idx)
+    else:
+        groups = [[row] for row in ranked]
     return groups
 
 
@@ -433,8 +544,9 @@ def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolid
     if not visible:
         return [], active_total, expired_total
     evidence_by_item = _evidence_by_items(db, [row[0] for row in visible])
+    token_counts = {}
     groups = _consolidate_rows(
-        visible, evidence_by_item, reference_now, consolidate=consolidate
+        visible, evidence_by_item, reference_now, consolidate=consolidate, token_counts=token_counts
     )
 
     merged = []
@@ -450,6 +562,7 @@ def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolid
             count,
             canonical[4],
             reference_now,
+            token_count=token_counts[canonical[0]],
         )
         merged.append(
             (
@@ -600,6 +713,34 @@ def _dispatch(db, actor, action, args, now, on_accept):
             (now - STALE_PENDING_SECONDS,),
         ).rowcount
         extracted = added = evidence_added = consolidated = 0
+        scan_matcher = None
+        scan_created_at = None
+        scan_evidence_counts = None
+
+        def _ensure_scan_index():
+            nonlocal scan_matcher, scan_created_at, scan_evidence_counts
+            if scan_matcher is not None:
+                return
+            pending_rows = db.execute(
+                """SELECT id,kind,title,created_at
+                   FROM radar_items
+                   WHERE status='needs_review'"""
+            ).fetchall()
+            scan_evidence_counts = _evidence_counts_by_items(
+                db, [pending[0] for pending in pending_rows]
+            )
+            scan_created_at = {}
+            precomputed = []
+            for cand_id, cand_kind, cand_title, cand_created in pending_rows:
+                cand_tokens = frozenset(_tokens(cand_title))
+                scan_created_at[cand_id] = cand_created
+                precomputed.append((cand_id, cand_kind, cand_tokens))
+            scan_matcher = _NearDuplicateIndex(
+                cand_tokens for _id, _kind, cand_tokens in precomputed
+            )
+            for cand_id, cand_kind, cand_tokens in precomputed:
+                scan_matcher.add(cand_kind, cand_tokens, cand_id)
+
         for raw in sources:
             category, source_id, source_title, text, url = _source(raw)
             if subscription:
@@ -632,19 +773,17 @@ def _dispatch(db, actor, action, args, now, on_accept):
                     # Consolidate near duplicates into the best pending
                     # match instead of raising a second review card. The
                     # new wording is kept as evidence on the canonical row.
-                    tokens = set(_tokens(sentence))
+                    _ensure_scan_index()
+                    tokens = frozenset(_tokens(sentence))
                     best = None
-                    for cand_id, cand_title, cand_created, cand_evidence in db.execute(
-                        """SELECT i.id,i.title,i.created_at,
-                           (SELECT count(*) FROM radar_evidence e WHERE e.item_id=i.id)
-                           FROM radar_items i
-                           WHERE i.kind=? AND i.status='needs_review'""",
-                        (kind,),
-                    ).fetchall():
-                        if _near_duplicate(set(_tokens(cand_title)), tokens):
-                            rank = (-cand_evidence, cand_created, cand_id)
-                            if best is None or rank < best[0]:
-                                best = (rank, cand_id)
+                    for cand_id in scan_matcher.matches(kind, tokens):
+                        rank = (
+                            -scan_evidence_counts[cand_id],
+                            scan_created_at[cand_id],
+                            cand_id,
+                        )
+                        if best is None or rank < best[0]:
+                            best = (rank, cand_id)
                     if best is not None:
                         item_id = best[1]
                         consolidated += 1
@@ -657,6 +796,9 @@ def _dispatch(db, actor, action, args, now, on_accept):
                             (item_id, kind, sentence, key, actor, now),
                         )
                         added += 1
+                        scan_created_at[item_id] = now
+                        scan_evidence_counts[item_id] = 0
+                        scan_matcher.add(kind, tokens, item_id)
                 if db.execute(
                     """INSERT OR IGNORE INTO radar_evidence
                        (item_id,category,source_id,source_title,url,excerpt,subscription_id)
@@ -672,6 +814,11 @@ def _dispatch(db, actor, action, args, now, on_accept):
                     ),
                 ).rowcount:
                     evidence_added += 1
+                    if (
+                        scan_evidence_counts is not None
+                        and item_id in scan_evidence_counts
+                    ):
+                        scan_evidence_counts[item_id] += 1
         if subscription and subscription[2] <= now:
             seconds = subscription[1] * 86400
             next_due = (
