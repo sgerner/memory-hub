@@ -897,6 +897,193 @@ class SearchPipelineTests(unittest.TestCase):
                 self.assertEqual(sql, "WHERE t.rating = ANY(%s)")
                 self.assertEqual(vals, [expected_vals])
 
+    def test_build_metadata_where_scientific_notation_filters(self):
+        from decimal import Decimal
+
+        existing = {"id", "document", "embedding", "delta", "score", "code", "metric"}
+        regex = main.NUMERIC_METADATA_REGEX
+
+        # Verify normalize_metadata_value produces scientific notation for small/large floats
+        self.assertEqual(main.normalize_metadata_value(0.00001), "1e-05")
+        self.assertEqual(main.normalize_metadata_value(1e16), "1e+16")
+        self.assertIsNotNone(main.NUMERIC_METADATA_PATTERN.fullmatch("1e-05"))
+        self.assertIsNotNone(main.NUMERIC_METADATA_PATTERN.fullmatch("1e+16"))
+        self.assertIsNotNone(main.NUMERIC_METADATA_PATTERN.fullmatch("-2.5E-04"))
+        self.assertIsNotNone(main.NUMERIC_METADATA_PATTERN.fullmatch("1e5"))
+
+        # Oversized exponents and malformed scientific strings fail the regex guard
+        for bad_sci in ("1e99999", "1e999999", "1e-10000", "1e+99999", "01e-05", "1e", "1e+", "1e-"):
+            with self.subTest(bad_sci=bad_sci):
+                self.assertIsNone(main.NUMERIC_METADATA_PATTERN.fullmatch(bad_sci))
+                self.assertEqual(
+                    main.build_metadata_where({"delta": bad_sci}, None, existing),
+                    ("WHERE t.delta = %s", [bad_sci]),
+                )
+                self.assertEqual(
+                    main.build_metadata_where(
+                        None,
+                        [main.FilterCriteria(key="delta", op=">=", value=bad_sci)],
+                        existing,
+                    ),
+                    ("WHERE t.delta >= %s", [bad_sci]),
+                )
+
+        # Allowlisted keys: '=', '!=', 'in', and range operators with float and scientific strings
+        for raw, expected in [
+            (0.00001, "1e-05"),
+            (1e16, "1e+16"),
+            ("1e-05", "1e-05"),
+            (" 1e+16 ", "1e+16"),
+            ("-2.5E-04", "-2.5E-04"),
+            ("1e5", "1e5"),
+        ]:
+            with self.subTest(eq_raw=raw):
+                where_sql, where_vals = main.build_metadata_where({"delta": raw}, None, existing)
+                self.assertEqual(
+                    where_sql,
+                    f"WHERE (CASE WHEN btrim(t.delta) ~ '{regex}' "
+                    "THEN btrim(t.delta)::numeric = %s::numeric ELSE FALSE END)",
+                )
+                self.assertEqual(where_vals, [expected])
+
+                neq_sql, neq_vals = main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="delta", op="!=", value=raw)],
+                    existing,
+                )
+                self.assertEqual(
+                    neq_sql,
+                    f"WHERE (CASE WHEN btrim(t.delta) ~ '{regex}' "
+                    "THEN btrim(t.delta)::numeric IS DISTINCT FROM %s::numeric ELSE TRUE END)",
+                )
+                self.assertEqual(neq_vals, [expected])
+
+                for op in (">", ">=", "<", "<="):
+                    range_sql, range_vals = main.build_metadata_where(
+                        None,
+                        [main.FilterCriteria(key="delta", op=op, value=raw)],
+                        existing,
+                    )
+                    self.assertEqual(
+                        range_sql,
+                        f"WHERE (CASE WHEN btrim(t.delta) ~ '{regex}' "
+                        f"THEN btrim(t.delta)::numeric {op} %s::numeric ELSE FALSE END)",
+                    )
+                    self.assertEqual(range_vals, [expected])
+
+        # 'in' operator with floats and scientific-notation strings on allowlisted key
+        for raw, expected in [
+            ([0.00001, 0.5], ["1e-05", "0.5"]),
+            ([0.00001, 1e16], ["1e-05", "1e+16"]),
+            (["1e-05", "1e+16"], ["1e-05", "1e+16"]),
+            ("1e-05, 1e+16", ["1e-05", "1e+16"]),
+        ]:
+            with self.subTest(in_raw=raw):
+                where_sql, where_vals = main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="delta", op="in", value=raw)],
+                    existing,
+                )
+                self.assertEqual(
+                    where_sql,
+                    f"WHERE (CASE WHEN btrim(t.delta) ~ '{regex}' "
+                    "THEN btrim(t.delta)::numeric = ANY(%s::numeric[]) ELSE FALSE END)",
+                )
+                self.assertEqual(where_vals, [expected])
+
+        # Custom keys: signed scientific-notation strings parse numerically for range operators,
+        # while unsigned exponent codes like '1e5' and '1E5' stay text predicates
+        for raw, expected in [("1e-05", "1e-05"), ("1e+16", "1e+16"), (" -2.5E-04 ", "-2.5E-04")]:
+            for op in (">", ">=", "<", "<="):
+                with self.subTest(custom_signed=raw, op=op):
+                    where_sql, where_vals = main.build_metadata_where(
+                        None,
+                        [main.FilterCriteria(key="metric", op=op, value=raw)],
+                        existing,
+                    )
+                    self.assertEqual(
+                        where_sql,
+                        f"WHERE (CASE WHEN btrim(t.metric) ~ '{regex}' "
+                        f"THEN btrim(t.metric)::numeric {op} %s::numeric ELSE FALSE END)",
+                    )
+                    self.assertEqual(where_vals, [expected])
+
+        for unsigned_code in ("1e5", "1E5", "2e10"):
+            for op in (">", ">=", "<", "<="):
+                with self.subTest(custom_unsigned=unsigned_code, op=op):
+                    where_sql, where_vals = main.build_metadata_where(
+                        None,
+                        [main.FilterCriteria(key="code", op=op, value=unsigned_code)],
+                        existing,
+                    )
+                    self.assertEqual(where_sql, f"WHERE t.code {op} %s")
+                    self.assertEqual(where_vals, [unsigned_code])
+
+        # Custom keys with equality stay text for signed scientific strings, numeric for floats
+        self.assertEqual(
+            main.build_metadata_where({"metric": "1e-05"}, None, existing),
+            ("WHERE t.metric = %s", ["1e-05"]),
+        )
+        float_eq_sql, float_eq_vals = main.build_metadata_where({"metric": 0.00001}, None, existing)
+        self.assertEqual(
+            float_eq_sql,
+            f"WHERE (CASE WHEN btrim(t.metric) ~ '{regex}' "
+            "THEN btrim(t.metric)::numeric = %s::numeric ELSE FALSE END)",
+        )
+        self.assertEqual(float_eq_vals, ["1e-05"])
+
+        # Synthetic evaluation mirroring SQL guard semantics on stored scientific-notation rows
+        rows = [
+            (1, main.normalize_metadata_value(0.00001)),  # '1e-05'
+            (2, main.normalize_metadata_value(0.5)),      # '0.5'
+            (3, main.normalize_metadata_value(1e16)),     # '1e+16'
+            (4, "1e999999"),                              # oversized exponent -> non-numeric
+            (5, "n/a"),
+            (6, None),
+        ]
+
+        def eval_rows(op, filter_val):
+            where_sql, where_vals = main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="delta", op=op, value=filter_val)],
+                {"delta"},
+            )
+            self.assertIn("::numeric", where_sql)
+            matched = []
+            for row_id, raw_val in rows:
+                if raw_val is None or not main.NUMERIC_METADATA_PATTERN.fullmatch(raw_val.strip()):
+                    if op == "!=":
+                        matched.append(row_id)
+                    continue
+                lhs = Decimal(raw_val.strip())
+                if op == "in":
+                    rhs_set = {Decimal(v) for v in where_vals[0]}
+                    ok = lhs in rhs_set
+                else:
+                    rhs = Decimal(where_vals[0])
+                    ok = {
+                        "=": lhs == rhs,
+                        "!=": lhs != rhs,
+                        ">": lhs > rhs,
+                        ">=": lhs >= rhs,
+                        "<": lhs < rhs,
+                        "<=": lhs <= rhs,
+                    }[op]
+                if ok:
+                    matched.append(row_id)
+            return matched
+
+        self.assertEqual(eval_rows("=", 0.00001), [1])
+        self.assertEqual(eval_rows("=", "0.00001"), [1])
+        self.assertEqual(eval_rows("=", 1e16), [3])
+        self.assertEqual(eval_rows("!=", 0.00001), [2, 3, 4, 5, 6])
+        self.assertEqual(eval_rows("in", [0.00001, 0.5]), [1, 2])
+        self.assertEqual(eval_rows(">=", 0), [1, 2, 3])
+        self.assertEqual(eval_rows(">=", "1e-05"), [1, 2, 3])
+        self.assertEqual(eval_rows(">", "1e-05"), [2, 3])
+        self.assertEqual(eval_rows("<=", 0.5), [1, 2])
+        self.assertEqual(eval_rows(">=", 1e16), [3])
+
     def test_build_metadata_where_contains_escapes_like_wildcards(self):
         existing = {"id", "document", "embedding", "tag", "score"}
         cases = [
