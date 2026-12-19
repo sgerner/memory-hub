@@ -13,6 +13,29 @@ stable session ID. Use knowledge search if exact wording differs, then read
 or thread for primary evidence. Use atlas timeline for people and decisions,
 radar subscribe for recurring local research and changes propose for notes.
 
+## Receipt-aware briefings
+
+After deploying the personal outcomes service and host collector, copy
+`personal_receipts.py` alongside `personal_watch.py` and create the private
+`.outcome-brief` marker in Hermes home. The existing morning, afternoon and
+weekly jobs now use `outcomes.brief` and `outcomes.reserve` with their watch
+credential. They select up to three items total, prioritizing fresh changes
+over new unread headers. No message bodies, prepared text or source pointers
+go into the preflight. Urgent alerts retain their own header-only budget.
+Removing the marker restores the previous work and Radar briefing.
+
+The preflight identifies a single recent running execution from the local
+Hermes cron ledger. A hash of that execution ID reserves one batch. An
+ambiguous or manual run reads the brief without a reservation. The host
+records delivery only for a matching completed job and transport result.
+Errors become retryable, uncertain reservations expire after 30 minutes and
+a silent model response pauses that revision for a day. A delivered brief
+quietens the same revision across clients, while the dashboard keeps it
+available until owner review or a change in evidence. Delivery is a batch
+outcome. It cannot prove which items the assistant mentioned or the owner
+read. New unread header candidates have a separate local eight-day hash
+cache and never count toward confirmed delivery metrics.
+
 ## Optional reply drafts
 
 Use a dedicated `.reply-token` in Hermes home, readable only by Hermes.

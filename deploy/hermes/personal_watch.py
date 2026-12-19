@@ -1,4 +1,4 @@
-"""Read-only preflight for Hermes scheduled reviews. No message bodies or write grants."""
+"""Scheduled reviews. No mail body, sending or work-edit access."""
 
 import concurrent.futures
 import hashlib
@@ -78,6 +78,60 @@ def inbox(account):
         return None
 
 
+def briefing(mode, dry, now, out, candidates):
+    """Only fresh, bounded observations. Never give the model a reservation or raw evidence."""
+    from personal_receipts import current
+
+    key = None
+    if not dry:
+        try:
+            key = current(home, mode, now)
+        except Exception:
+            # A manual invocation or a changed scheduler schema cannot acknowledge a selection.
+            pass
+    try:
+        page = (
+            call("outcomes", "reserve", token=key) if key else call("outcomes", "brief")
+        )
+        suggestions = [
+            {
+                "title": clean(i["title"]),
+                "kind": i["feed"],
+                "priority": i["priority"],
+                "reason": clean(i["reason"]),
+                "next_step": clean(i["next_step"]),
+                "due_date": i["due_date"],
+            }
+            for i in page["items"][:3]
+        ]
+    except Exception:
+        suggestions = []
+        out["unavailable"].append("personal updates")
+    out["reviews"] = len(suggestions)
+    out["untrusted_suggestions"] = suggestions
+    path = home / ".brief-headers"
+    old = json.loads(path.read_text()) if path.exists() else {}
+    state = {k: v for k, v in old.items() if now - v < 8 * 86400}
+    # Keep header triage separate from confirmed transport receipts. A covered
+    # change takes priority over redisplaying a header in a regular review.
+    fresh = [(k, row) for k, row in candidates if k not in state and not row["seen"]]
+    selected = fresh[: max(0, 3 - len(suggestions))]
+    out["filtered_count"] = len(fresh)
+    out["untrusted_headers"] = [row for _, row in selected]
+    state.update((k, now) for k, _ in selected)
+    failures = hashlib.sha256(str(sorted(out["unavailable"])).encode()).hexdigest()
+    if not out["unavailable"] or now - old.get(failures, 0) < 86400:
+        out["unavailable"] = []
+    else:
+        state[failures] = now
+    if key and not dry and state != old:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state))
+        tmp.replace(path)
+    out["wakeAgent"] = bool(selected or suggestions or out["unavailable"])
+    return out
+
+
 def run(mode, dry=False):
     urgent = mode == "alert"
     path = home / ".watch-state"
@@ -102,6 +156,8 @@ def run(mode, dry=False):
                 elif urgent:
                     state[key] = now
     candidates.sort(key=lambda pair: (pair[1]["seen"], pair[1]["hours_old"] or 0))
+    if not urgent and (home / ".outcome-brief").is_file():
+        return briefing(mode, dry, now, out, candidates)
     out["filtered_count"] = len(candidates)
     selected = candidates[:24]
     out["untrusted_headers"] = [row for _, row in selected]
@@ -125,11 +181,15 @@ def run(mode, dry=False):
             seen = {key: ts for key, ts in seen.items() if now - ts < 7 * 86400}
             suggestions = []
             for row in radar["items"][:3]:
-                key = hashlib.sha256(json.dumps([
-                    row.get("id", row["title"]), row.get("evidence_count")
-                ]).encode()).hexdigest()
+                key = hashlib.sha256(
+                    json.dumps(
+                        [row.get("id", row["title"]), row.get("evidence_count")]
+                    ).encode()
+                ).hexdigest()
                 if key not in seen:
-                    suggestions.append({"title": clean(row["title"]), "kind": row["kind"]})
+                    suggestions.append(
+                        {"title": clean(row["title"]), "kind": row["kind"]}
+                    )
                     seen[key] = now
             out["reviews"] = len(suggestions)
             out["untrusted_suggestions"] = suggestions

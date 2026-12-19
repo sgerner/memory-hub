@@ -401,12 +401,14 @@ def _list(db, args, now, *, brief=False, compact=False):
             [
                 """NOT EXISTS (SELECT 1 FROM signals s WHERE s.id=f.id AND s.revision=f.revision
                            AND s.event='delivered' AND (f.quiet_until=0 OR s.at>=f.quiet_until))""",
+                """NOT EXISTS (SELECT 1 FROM signals s WHERE s.id=f.id AND s.revision=f.revision
+                           AND s.event='suppressed' AND s.at>? AND (f.quiet_until=0 OR s.at>=f.quiet_until))""",
                 """NOT EXISTS (SELECT 1 FROM reservations r, json_each(r.items) i
                            WHERE r.outcome IS NULL AND r.created>? AND json_extract(i.value,'$.id')=f.id
                            AND json_extract(i.value,'$.revision')=f.revision)""",
             ]
         )
-        bind.append(now - 1800)
+        bind.extend([now - 86400, now - 1800])
     if args.get("feed"):
         where.append("f.feed=?")
         bind.append(_choice(args["feed"], FEEDS))
