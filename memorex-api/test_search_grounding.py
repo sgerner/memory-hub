@@ -279,3 +279,13 @@ class SearchEndpointGroundingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_reranker_sees_code_even_when_agent_keyword_hits_dominate():
+    rows = [{"category": "agent", "id": i, "distance": .3, "lexical_rank": .5} for i in range(20)]
+    rows.extend({"category": "code", "id": i, "distance": .25, "lexical_rank": 0} for i in range(12))
+    with mock.patch.object(main, "reranker_model", object()):
+        candidates = main.combine_candidates("multi", rows, limit=12)
+        assert len(candidates) == 24
+        assert sum(row["category"] == "code" for row in candidates) == 12
+        assert len(main.combine_candidates("agent", rows[:20], limit=12)) == 12

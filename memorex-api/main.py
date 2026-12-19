@@ -2271,6 +2271,22 @@ def combine_candidates(
             if _finite_float_or_zero(row.get("lexical_rank")) > 0:
                 selected[-1] = row
                 break
+    if category == "multi" and reranker_model is not None and len(results) > limit:
+        # A category with many weak keyword hits can crowd out an entire
+        # source before the cross-encoder sees it. Give underrepresented
+        # sources a bounded second chance without dropping the top hits.
+        sources = {row["category"] for row in results}
+        extra = min(limit, 16)
+        quota = max(1, (limit + extra) // len(sources))
+        seen = {(row["category"], row["id"]) for row in selected}
+        counts = {source: sum(cat == source for cat, _ in seen) for source in sources}
+        for row in results:
+            source = row["category"]
+            if len(selected) >= limit + extra:
+                break
+            if counts[source] < quota and (source, row["id"]) not in seen:
+                selected.append(row)
+                counts[source] += 1
     return selected
 
 def _remaining_deadline_ms(deadline: Optional[float]) -> Optional[int]:
