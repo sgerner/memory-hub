@@ -54,6 +54,8 @@ globalThis.fetch = async (input, init) => {
 		const body = init?.body ? JSON.parse(String(init.body)) : {};
 		if (body.action === 'review') {
 			const accepted = body.args?.decision === 'accept';
+			const expectedRevision = body.args?.id === 'radar-1' ? 'revision-1' : 'revision-2';
+			if (body.args?.revision !== expectedRevision) return new Response(null, { status: 409 });
 			return new Response(JSON.stringify({
 				item: { id: body.args?.id, status: accepted ? 'accepted' : 'dismissed' },
 				...(accepted ? { accept_result: { id: 'work-1', kind: 'commitment', title: 'Send the renewal summary', status: 'open', version: 1 } } : {})
@@ -61,8 +63,8 @@ globalThis.fetch = async (input, init) => {
 		}
 		return new Response(JSON.stringify({
 			items: [
-				{ id: 'radar-1', kind: 'commitment', title: 'Send the renewal summary', status: 'needs_review', evidence: [{ category: 'emails', id: 'msg-1', title: 'Renewal', excerpt: 'We will send the renewal summary.' }] },
-				{ id: 'radar-2', kind: 'follow_up', title: 'Circle back with the design team', status: 'needs_review', evidence: [{ category: 'documents', id: 'doc-9', title: 'Design notes', excerpt: 'Circle back next week.' }] }
+				{ id: 'radar-1', revision: 'revision-1', kind: 'commitment', title: 'Send the renewal summary', status: 'needs_review', evidence: [{ category: 'emails', id: 'msg-1', title: 'Renewal', excerpt: 'We will send the renewal summary.' }] },
+				{ id: 'radar-2', revision: 'revision-2', kind: 'follow_up', title: 'Circle back with the design team', status: 'needs_review', evidence: [{ category: 'documents', id: 'doc-9', title: 'Design notes', excerpt: 'Circle back next week.' }] }
 			],
 			total: 2, review_required: true
 		}), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -119,8 +121,8 @@ globalThis.fetch = async (input, init) => {
 
 const fetchStubImport = `data:text/javascript,${encodeURIComponent(fetchStubSource)}`;
 
-async function postReview(baseUrl, id, decision) {
-	const body = new URLSearchParams({ intent: 'review', id, decision });
+async function postReview(baseUrl, id, decision, revision) {
+	const body = new URLSearchParams({ intent: 'review', id, decision, revision });
 	return fetch(`${baseUrl}/personal?view=Inbox`, {
 		method: 'POST',
 		headers: {
@@ -171,12 +173,14 @@ test('Radar inbox drafts tracked work, accept confirms it, and Today shows follo
 	assert.match(inboxHtml, /Evidence: emails:msg-1/);
 	assert.match(inboxHtml, /aria-label="Accept as tracked work for Send the renewal summary"/);
 	assert.match(inboxHtml, /aria-label="Dismiss Send the renewal summary"/);
+	assert.match(inboxHtml, /name="revision" type="hidden" value="revision-1"/);
+	assert.match(inboxHtml, /name="revision" type="hidden" value="revision-2"/);
 	assert.doesNotMatch(inboxHtml, /data-testid="tracked-work-created"/, 'no tracked work panel before the user acts');
 	assert.doesNotMatch(inboxHtml, /data-testid="radar-expired-controls"/, 'no expired toggle when expired count is zero');
 	assert.doesNotMatch(inboxHtml, /Show expired/);
 
 	// Accept: backend creates the work item; the confirmation links to Today.
-	const acceptRes = await postReview(baseUrl, 'radar-1', 'accept');
+	const acceptRes = await postReview(baseUrl, 'radar-1', 'accept', 'revision-1');
 	assert.equal(acceptRes.status, 200, serverLog());
 	const acceptHtml = await acceptRes.text();
 	assert.match(acceptHtml, /Accepted as tracked work\./);
@@ -186,7 +190,7 @@ test('Radar inbox drafts tracked work, accept confirms it, and Today shows follo
 	assert.match(acceptHtml, /href="\/personal\?view=Today"/);
 
 	// Dismiss: explicit that nothing was created.
-	const dismissRes = await postReview(baseUrl, 'radar-2', 'dismiss');
+	const dismissRes = await postReview(baseUrl, 'radar-2', 'dismiss', 'revision-2');
 	assert.equal(dismissRes.status, 200, serverLog());
 	const dismissHtml = await dismissRes.text();
 	assert.match(dismissHtml, /Dismissed\. No tracked work was created\./);

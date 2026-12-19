@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { findingUrl, scopes, type OutcomePage, type Finding, type Summary, type Signal, type Watch } from './outcomes';
 import { env } from '$env/dynamic/private';
-import { fail, isRedirect, redirect } from '@sveltejs/kit';
+import { fail, isRedirect, redirect, type ActionFailure } from '@sveltejs/kit';
 import type { ChronicleState, ChronicleVersion, TimelineFilters } from '$lib/chronicle-lineage';
 import type { HitExplanation, RecallExplanation } from '$lib/recall-explain';
-import { parseEvidencePointers, summarizeTrackedWork, type EvidenceLink } from '$lib/radar-work';
+import { isWorkEditable, type WorkDraft, parseEvidencePointers, summarizeTrackedWork, type EvidenceLink } from '$lib/radar-work';
 import type { Actions, PageServerLoad } from './$types';
 
 type WorkItemDetail = {
@@ -66,8 +66,69 @@ const views: Record<string,string[]> = {
 };
 
 const validId = (id:string) => /^[a-zA-Z0-9_.-]{1,128}$/.test(id);
-const validDate = (value:string) => /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+const validDate = (value:string) => !value.startsWith('0000-') && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
 	Number.isFinite(Date.parse(value)) && new Date(value).toISOString().startsWith(value);
+
+const workIdPattern = /^[a-zA-Z0-9_-]{1,128}$/;
+const isLine = (text:string, max:number) => text.length <= max && !/[\x00-\x1f\x7f]/.test(text);
+
+type WorkResult = {message:string; savedWorkId?:string; workDraft?:WorkDraft; editWorkId?:string};
+
+async function saveWork(form:FormData, get:(field:string) => string):Promise<WorkResult | ActionFailure<WorkResult>> {
+	const edit = get('intent') === 'editWork';
+	const id = edit ? get('id') : '', version = edit ? Number(get('version')) : 0;
+	const request_id = edit ? '' : get('request_id');
+	if (edit ? !workIdPattern.test(id) || !Number.isSafeInteger(version) || version < 1 || version > 1_000_000_000
+		: !validId(request_id)) {
+		return fail(400,{message:'Refresh Today to get the latest form.'});
+	}
+
+	const owner = get('owner'), next_step = get('next_step'), due_date = get('due_date');
+	const title = edit ? '' : get('title'), project = edit ? '' : get('project');
+	const status = edit ? get('status') : '';
+	const draft = {id,version,request_id,owner,next_step,due_date,title,project,status};
+	const invalid = (message:string) => fail(400,{message,workDraft:draft});
+	if (!owner || !isLine(owner,120)) return invalid('Enter an owner of up to 120 characters.');
+	if (!isLine(next_step,1000) || (!edit && !next_step)) return invalid('Enter a next step of up to 1,000 characters.');
+	if (due_date && !validDate(due_date)) return invalid('Choose a valid due date.');
+	if (!edit && (!title || !isLine(title,500) || !isLine(project,150)))
+		return invalid('Enter a goal title of up to 500 characters and a project of up to 150.');
+	if (edit && (!form.has('next_step') || !form.has('due_date') || !['','blocked','open'].includes(status)))
+		return invalid('Check the next step, date and status before saving.');
+
+	try {
+		if (!edit) {
+			const created = await call<Row>('work','create',{
+				kind:'objective',title,owner,next_step,...(due_date ? {due_date} : {}),
+				...(project ? {metadata:{project}} : {}),idempotency_key:'goal-' + request_id
+			});
+			if (!created?.id || !workIdPattern.test(created.id)) throw new Error('Unconfirmed creation');
+			return {message:'Goal created.',savedWorkId:created.id};
+		}
+
+		// Use the trusted version for time precision and status. Never echo metadata into a write.
+		const current = await call<Row>('work','get',{id});
+		if (current.id !== id || current.version !== version || !isWorkEditable(current.status))
+			return fail(409,{message:'This item changed. Review the latest tracked work before editing again.',editWorkId:id});
+		if (status && status !== (current.status === 'blocked' ? 'open' : 'blocked'))
+			return invalid('Choose whether to keep the current status or change the blocker.');
+		const changes:Record<string,string | null> = {};
+		if (owner !== current.owner) changes.owner = owner;
+		if (next_step !== (current.next_step ?? '')) changes.next_step = next_step || null;
+		if (due_date !== (current.due_date?.slice(0,10) ?? ''))
+			changes.due_date = due_date ? due_date + (current.due_date?.slice(10) ?? '') : null;
+		if (status) changes.status = status;
+		if (!Object.keys(changes).length) return {message:'No changes to save.',savedWorkId:id};
+		await call('work','update',{id,expected_version:version,idempotency_key:`edit-${id}-${version}`,...changes});
+		return {message:'Tracked work updated.',savedWorkId:id};
+	} catch (error) {
+		if (error instanceof BridgeError && error.status === 403)
+			return fail(403,{message:'The dashboard does not have permission to save this work.',workDraft:draft});
+		if (edit && error instanceof BridgeError && [400,409,422].includes(error.status ?? 0))
+			return fail(409,{message:'Review the latest tracked work before trying again.',editWorkId:id});
+		return fail(502,{message:'Could not confirm the save. Check tracked work before retrying.',workDraft:draft});
+	}
+}
 
 async function loadOutcomes(params:URLSearchParams, today:boolean, workId:string):Promise<OutcomePage> {
 	const id = params.get('item') || '';
@@ -280,6 +341,9 @@ export const actions:Actions = {
 				case 'stop':
 					await call('radar','unsubscribe',{id});
 					return {message:'Monitor stopped.'};
+				case 'createGoal':
+				case 'editWork':
+					return saveWork(form,get);
 				case 'finish': {
 					const version = Number(get('version'));
 					if (!id || !Number.isSafeInteger(version) || version < 1) return fail(400,{message:'Refresh Today and try again.'});
@@ -319,8 +383,9 @@ export const actions:Actions = {
 				}
 				case 'review': {
 					const edits:Record<string,string | null> = {};
+					if (get('revision')) edits.revision = get('revision');
 					if (decision === 'accept') {
-						for (const field of ['owner','next_step','revision','direction']) {
+						for (const field of ['owner','next_step','direction']) {
 							if (get(field)) edits[field] = get(field);
 						}
 						if (form.has('due_date')) edits.due_date = get('due_date') || null;
