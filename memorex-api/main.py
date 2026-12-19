@@ -11,6 +11,7 @@ import threading
 import hashlib
 import hmac
 import secrets
+from collections import deque
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Optional, List, Dict, Any, Iterable, Union
@@ -2280,13 +2281,24 @@ def combine_candidates(
         quota = max(1, (limit + extra) // len(sources))
         seen = {(row["category"], row["id"]) for row in selected}
         counts = {source: sum(cat == source for cat, _ in seen) for source in sources}
+        unseen_by_source: dict[str, deque[Dict[str, Any]]] = {}
         for row in results:
             source = row["category"]
-            if len(selected) >= limit + extra:
+            if (source, row["id"]) in seen:
+                continue
+            unseen_by_source.setdefault(source, deque()).append(row)
+        max_selected = limit + extra
+        for target_count in range(1, quota + 1):
+            if len(selected) >= max_selected:
                 break
-            if counts[source] < quota and (source, row["id"]) not in seen:
-                selected.append(row)
-                counts[source] += 1
+            for source, queue in unseen_by_source.items():
+                if len(selected) >= max_selected:
+                    break
+                if counts[source] < target_count and queue:
+                    row = queue.popleft()
+                    selected.append(row)
+                    seen.add((source, row["id"]))
+                    counts[source] += 1
     return selected
 
 def _remaining_deadline_ms(deadline: Optional[float]) -> Optional[int]:
