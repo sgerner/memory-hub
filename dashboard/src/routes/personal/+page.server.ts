@@ -2,8 +2,29 @@ import { env } from '$env/dynamic/private';
 import { fail } from '@sveltejs/kit';
 import type { ChronicleState, ChronicleVersion, TimelineFilters } from '$lib/chronicle-lineage';
 import type { HitExplanation, RecallExplanation } from '$lib/recall-explain';
-import { summarizeTrackedWork } from '$lib/radar-work';
+import { parseEvidencePointers, summarizeTrackedWork, type EvidenceLink } from '$lib/radar-work';
 import type { Actions, PageServerLoad } from './$types';
+
+type WorkItemDetail = {
+	id?: string;
+	description?: unknown;
+	evidence_pointers?: unknown;
+};
+
+export type InspectedWorkEvidence = {
+	id: string;
+	evidencePointers: EvidenceLink[];
+	description: string | null;
+	error: string | null;
+};
+
+class BridgeError extends Error {
+	status?: number;
+	constructor(message: string, status?: number) {
+		super(message);
+		this.status = status;
+	}
+}
 
 type Row = {
     calls?:number; p95_ms?:number; errors?:number; bytes?:number; helpful?:number;
@@ -30,7 +51,7 @@ async function call<T = Result>(tool:string, action:string, args:Record<string,u
 		headers:{Authorization:'Bearer '+env.HUB_DASHBOARD_TOKEN,'Content-Type':'application/json'},
 		body: JSON.stringify({action,args})
 	});
-	if (!response.ok) throw new Error('Unavailable');
+	if (!response.ok) throw new BridgeError('Unavailable', response.status);
 	return response.json();
 }
 
@@ -143,6 +164,37 @@ export const actions:Actions = {
 					if (!id || !Number.isSafeInteger(version) || version < 1) return fail(400,{message:'Refresh Today and try again.'});
 					await call('work','update',{id,expected_version:version,status:'done',idempotency_key:`finish-${id}-${version}`});
 					return {message:'Work completed.'};
+				}
+				case 'inspect': {
+					if (!id || id.length > 200) return fail(400, { message: 'Select a work item to inspect.' });
+					try {
+						const detail = await call<WorkItemDetail>('work', 'get', { id });
+						const evidencePointers = parseEvidencePointers(detail.evidence_pointers);
+						const description =
+							typeof detail.description === 'string' && detail.description.trim()
+								? detail.description.trim()
+								: null;
+						const inspectedWork: InspectedWorkEvidence = {
+							id,
+							evidencePointers,
+							description,
+							error: null
+						};
+						return { inspectedWork };
+					} catch (err) {
+						const status = err instanceof BridgeError ? err.status : undefined;
+						const message =
+							status === 403
+								? 'Supporting evidence is unavailable because this dashboard token does not have work.get permission.'
+								: 'Could not load supporting evidence right now. Check the personal bridge and try again.';
+						const inspectedWork: InspectedWorkEvidence = {
+							id,
+							evidencePointers: [],
+							description: null,
+							error: message
+						};
+						return fail(status === 403 ? 403 : 502, { message, inspectedWork });
+					}
 				}
 				case 'review': {
 					const result = await call<ReviewResult>('radar','review',{id,decision});
