@@ -35,3 +35,16 @@ if [[ ! -d $dest/$name ]]; then
 fi
 python3 "$verify" restore "$dest/$name" "$stage/restore"
 echo "Restored and verified $name"
+if [[ ${PERSONAL_BACKUP_REPORT:-0} == 1 ]]; then
+    # A receipt means this exact manifest passed an isolated off-host restore.
+    # Do not acknowledge an older local copy if the server changed under it.
+    digest=$(sha256sum < "$dest/$name/manifest.json")
+    digest=${digest%% *}
+    [[ $digest =~ ^[0-9a-f]{64}$ ]] || exit 1
+    ssh -o BatchMode=yes "$host" "cd -- '$remote_dir' &&
+        printf '%s  %s\n' '$digest' '$name/manifest.json' | sha256sum --check --status &&
+        umask 077 && tmp=\$(mktemp .offsite-XXXXXXXX) &&
+        trap 'rm -f -- \"\$tmp\"' EXIT &&
+        printf '%s %s\n' '$name' '$digest' > \"\$tmp\" &&
+        mv -- \"\$tmp\" .offsite-verified"
+fi
