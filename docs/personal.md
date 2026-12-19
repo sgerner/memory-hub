@@ -192,5 +192,39 @@ Dismissal measures a review decision, not whether a notification was read.
 
 In Inbox, review the evidence before accepting a suggestion. Today supports
 opening a follow-up in Mail and marking work complete. The dashboard needs
-`work.update` for completion. A mail draft starts with a subject only.
-Choose the account and recipient, then review and save it explicitly.
+`work.update` for completion. A follow-up opens with an editable subject and
+message. Choose the account and recipient, then review and save it explicitly.
+
+## Proactive context for a trusted client
+
+The personal service shares one owner's cross-source findings. Use the
+`personal-brief` grant only for clients trusted to see the whole briefing,
+including personal evidence pointers, work and prepared text. It has no
+source-reading, mail or write actions. It is separate from `assistant`.
+Rerun `scripts/pilot-setup.py` after updating the personal service for the
+dashboard, operator and Hermes grants. Existing client keys stay in place.
+
+* `outcomes brief` returns at most three fresh changes. Use `list` for the
+  ready queue even after delivery and `get` with the ID for the prepared note.
+  Use `summary` to check coverage. Partial, offline and older-than-two-hour
+  snapshots stay visible under `list` with `all: true`, outside the ready queue.
+* `focus check` takes an exact project name. It returns at most one relevant
+  change without fetching a transcript. `work resume` takes an item ID and
+  optional `since_version`. It includes the current owner, next step, up to
+  five permitted changes, related findings and permitted source references.
+* `outcomes propose` records a passive watch with a stable `request_id`,
+  `title`, `kind`, optional `project`, `scope`, `next_step` and `evidence`.
+  Use a literal `query` for change, decision and opportunity watches or a
+  `due_date` for deadline and renewal. Only the owner's `decide` action with
+  the displayed ID and version can activate, pause or dismiss it.
+* Use `mark` with the current ID, revision and explicit feedback event.
+  Snoozes default to 24 hours. A materially different observation needs a
+  new review. Silence does not train a preference. Acknowledge completion
+  separately on the actual work item. Dismissing a finding only quiets it.
+
+The operator publishes per-source snapshots. A complete check can withdraw
+findings, an incomplete check cannot. Scheduled clients reserve one batch
+for 30 minutes, and the operator records the actual transport outcome.
+Only a delivered revision is withheld from later briefs. The portable
+backup includes watches, findings and their attention history in
+`outcomes.sqlite`. Keep the backup as private as the sources.

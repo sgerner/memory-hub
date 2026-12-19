@@ -28,7 +28,11 @@ def test_pilot_rerun(tmp_path):
     assert "changes.review" in data["dashboard"]["allow"]
     assert "work.get" in data["dashboard"]["allow"]
     assert "mail.list" not in data["dashboard"]["allow"]
-    assert data["hermes-watch"]["allow"] == ["mail.list", "radar.digest"]
+    assert "work.update" in data["dashboard"]["allow"]
+    assert "outcomes.decide" in data["dashboard"]["allow"]
+    assert "outcomes.publish" not in data["dashboard"]["allow"]
+    assert "outcomes.decide" not in data["hermes"]["allow"]
+    assert data["hermes-watch"]["allow"] == ["mail.list", "outcomes.brief", "outcomes.reserve", "radar.digest"]
 
 
 def test_pilot_creates_missing_clients_dir(tmp_path):

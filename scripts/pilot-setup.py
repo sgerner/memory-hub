@@ -14,9 +14,10 @@ install = runpy.run_path(str(Path(__file__).with_name("hub-grant.py")))["install
 
 READ = """chronicle.asof chronicle.history focus.context focus.rate focus.metrics focus.preferences
 atlas.sources atlas.people atlas.projects atlas.timeline atlas.facts atlas.opportunities
-radar.digest radar.inbox radar.subscriptions radar.subscribe radar.unsubscribe"""
+radar.digest radar.inbox radar.subscriptions radar.subscribe radar.unsubscribe
+outcomes.brief outcomes.get outcomes.list outcomes.history outcomes.watches outcomes.summary work.resume focus.check"""
 PROPOSE = "chronicle.assert changes.read changes.list changes.propose atlas.record"
-REVIEW = "changes.pending changes.history changes.review radar.review work.create"
+REVIEW = "changes.pending changes.history changes.review radar.review work.create work.update outcomes.mark outcomes.decide outcomes.propose"
 PUMP = "knowledge.search atlas.merge atlas.ingest atlas.forget radar.scan radar.forget radar.research"
 
 
@@ -26,9 +27,9 @@ def configure(home, env):
         path = home / "private/agents.json"
         policy = json.loads(path.read_text())
         for actor, actions in (
-            ("operator", [READ, PROPOSE, REVIEW, PUMP]),
-            ("hermes", [READ, PROPOSE]),
-            ("hermes-watch", ["radar.digest"]),
+            ("operator", [READ, PROPOSE, REVIEW, PUMP, "outcomes.publish outcomes.receipt"]),
+            ("hermes", [READ, PROPOSE, "outcomes.propose"]),
+            ("hermes-watch", ["radar.digest outcomes.brief outcomes.reserve"]),
         ):
             if actor in policy:
                 grant = policy[actor]

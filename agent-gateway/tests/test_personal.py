@@ -125,9 +125,15 @@ def test_accept_once(client):
         return client.post("/tools/radar", json={"action":action,"args":args})
     assert call("scan",items=[dict(category="emails",id="23",title="Meeting",text="I'll send the plan.")]).is_success
     ref = call("inbox").json()["items"][0]["id"]
-    assert call("review",id=ref,decision="accept").is_success
+    assert call("review",id=ref,decision="accept",direction="invalid").status_code == 422
+    assert call("review",id=ref,decision="accept",revision="changed").status_code == 422
+    assert call("review",id=ref,decision="accept",direction="waiting",owner="Lee",
+                next_step="Verify",due_date="2027-01-01").is_success
     assert call("review",id=ref,decision="accept").status_code == 422
-    assert client.post("/tools/work",json={"action":"list"}).json()["total"] == 1
+    tasks = client.post("/tools/work",json={"action":"list"}).json()
+    assert tasks["total"] == 1
+    assert tasks["items"][0]["owner"] == "Lee"
+    assert tasks["items"][0]["due_date"] == "2027-01-01"
 
 
 def test_optional_oauth(client, monkeypatch):
@@ -772,3 +778,33 @@ def test_upstream_pooled_client_does_not_replay_cookies_across_callers(tmp_path,
 
 
 
+
+
+def test_outcomes_and_cold_resume(client):
+    p.POLICY.write_text(json.dumps({"one": dict(GRANT, allow=[
+        "outcomes.list", "outcomes.brief", "outcomes.publish", "focus.check", "knowledge.read",
+        "work.resume", "work.get", "work.history", "work.create", "work.update"])}))
+
+    def call(tool, action, **args):
+        return client.post("/tools/" + tool, json={"action": action, "args": args})
+
+    assert call("outcomes", "decide", id="test").status_code == 403
+    item = call("work", "create", kind="task", title="Deploy", idempotency_key="item",
+                evidence_pointers=["emails:1","agent:22"], next_step="Test the backup").json()
+    for n in range(1, 8):
+        call("work", "update", id=item["id"], expected_version=n, next_step=f"Review {n}",
+             idempotency_key=f"each-{n}").raise_for_status()
+    finding = dict(key=item["id"], title="Deploy", reason="A test failed",
+                   work_id=item["id"], project="hub")
+    call("outcomes", "publish", feed="work", state="ok", items=[finding]).raise_for_status()
+    assert call("focus", "check", project="hub").json()["total"] == 1
+    resume = call("work", "resume", id=item["id"], since_version=2).json()
+    assert resume["updates"][0]["title"] == "Deploy"
+    assert resume["evidence"] == ["agent:22"]
+    assert resume["changes"][-1]["version"] == 8 and resume["more_history"]
+    assert resume["next_step"] == "Review 7"
+    call("work", "update", id=item["id"], expected_version=8, status="done",
+         idempotency_key="complete").raise_for_status()
+    assert call("outcomes", "brief").json()["total"] == 0
+    assert call("work", "resume", id=item["id"], since_version=10).status_code == 422
+    assert "outcomes" in [t["name"] for t in rpc(client, "tools/list")["tools"]]
