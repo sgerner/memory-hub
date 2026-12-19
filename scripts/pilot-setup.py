@@ -71,7 +71,7 @@ def configure(home, env):
             sha256=digest,
             categories=policy["operator"]["categories"],
             allow=(
-                READ + " " + REVIEW + " work.brief knowledge.search operations.summary"
+                READ + " " + REVIEW + " work.brief work.get knowledge.search operations.summary"
             ).split(),
         )
         line = "HUB_DASHBOARD_TOKEN=" + token
