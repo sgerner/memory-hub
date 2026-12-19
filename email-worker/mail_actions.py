@@ -138,8 +138,8 @@ def identity(account, memory_id, *, complete=False):
     result = worker._email_identity_from_metadata(meta)
     if not result or result["account"] != account or not worker.is_active_memory_metadata(meta):
         raise Error(409, "Email unavailable or missing mailbox identity")
-    if complete and meta.get("body_truncated") != "False":
-        raise Error(409, "Complete email required")
+    if complete and (meta.get("body_truncated") != "False" or meta.get("calendar_invite")):
+        raise Error(409, "Complete non-calendar email required")
     return result
 
 
