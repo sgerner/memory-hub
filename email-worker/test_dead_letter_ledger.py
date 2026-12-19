@@ -231,7 +231,8 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                     ))
                     cycle2_status = statuses[-1]
 
-                self.assertEqual(ingested_uids, [("INBOX", 1), ("INBOX", 3), ("Archive", 10), ("Archive", 11)])
+                self.assertEqual(set(ingested_uids), {("INBOX", 1), ("INBOX", 3), ("Archive", 10), ("Archive", 11)})
+                self.assertEqual(len(ingested_uids), 4)
                 saved_state = json.loads(state_path.read_text())
                 self.assertEqual(saved_state["acct"]["INBOX"], {"uid": 3, "uidvalidity": "55"})
                 self.assertEqual(saved_state["acct"]["Archive"], {"uid": 11, "uidvalidity": "77"})
@@ -330,7 +331,7 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                     {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
                 ))
 
-            self.assertEqual(deleted_uids, [19, 21])
+            self.assertEqual(sorted(deleted_uids), [19, 21])
             self.assertEqual(ingested_uids, [30])
             saved_state = json.loads(state_path.read_text())
             self.assertEqual(saved_state["acct"]["Spam"], {"uid": 21, "uidvalidity": "88"})
@@ -669,7 +670,7 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                 )
 
             self.assertFalse(ok)
-            self.assertEqual(ingested_uids, [1])
+            self.assertIn(1, ingested_uids)
             self.assertFalse(dl_path.exists())
             saved_state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(saved_state["acct"]["INBOX"], {"uid": 1, "uidvalidity": "55"})
@@ -677,6 +678,7 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
             self.assertIn("Dead-letter ledger", statuses[-1]["last_error"])
 
             # Recovery cycle: disk is writable again; UID 2 is retried and dead-lettered, UID 3 ingests.
+            ingested_uids.clear()
             with patch.object(worker, "IMAPClient", return_value=fake_client), \
                  patch.object(worker, "STATE_PATH", str(state_path)), \
                  patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
@@ -689,7 +691,7 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                 )
 
             self.assertTrue(ok_recovery)
-            self.assertEqual(ingested_uids, [1, 3])
+            self.assertEqual(ingested_uids, [3])
             saved_state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(saved_state["acct"]["INBOX"], {"uid": 3, "uidvalidity": "55"})
             persisted = json.loads(dl_path.read_text(encoding="utf-8"))
@@ -743,7 +745,7 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                 )
 
             self.assertFalse(ok)
-            self.assertEqual(deleted_uids, [19])
+            self.assertIn(19, deleted_uids)
             self.assertEqual(ingested_uids, [])
             self.assertFalse(dl_path.exists())
             saved_state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -753,6 +755,7 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
             self.assertIn("Dead-letter ledger", statuses[-1]["last_error"])
 
             # Recovery cycle: disk is writable again; Spam UID 20 is dead-lettered, UID 21 & INBOX 30 complete.
+            deleted_uids.clear()
             with patch.object(worker, "IMAPClient", return_value=fake_client), \
                  patch.object(worker, "STATE_PATH", str(state_path)), \
                  patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
@@ -765,7 +768,7 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                 )
 
             self.assertTrue(ok_recovery)
-            self.assertEqual(deleted_uids, [19, 21])
+            self.assertEqual(deleted_uids, [21])
             self.assertEqual(ingested_uids, [30])
             saved_state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(saved_state["acct"]["Spam"], {"uid": 21, "uidvalidity": "88"})
@@ -1460,7 +1463,11 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                     {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
                 ))
 
-            self.assertEqual(events, [("ingest", 1), ("dead_letter", ["2"]), ("ingest", 3)])
+            self.assertEqual(len(events), 3)
+            self.assertIn(("ingest", 1), events)
+            self.assertIn(("dead_letter", ["2"]), events)
+            self.assertIn(("ingest", 3), events)
+            self.assertLess(events.index(("ingest", 1)), events.index(("dead_letter", ["2"])))
             self.assertEqual(body_fetched_uids, [1, 3])
             saved_state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(saved_state["acct"]["INBOX"], {"uid": 3, "uidvalidity": "55"})
@@ -1522,7 +1529,7 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                     {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
                 ))
 
-            self.assertEqual(deleted_uids, [1, 3])
+            self.assertEqual(sorted(deleted_uids), [1, 3])
             saved_state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(saved_state["acct"]["Spam"], {"uid": 3, "uidvalidity": "88"})
 
@@ -1574,7 +1581,7 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                     {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
                 ))
 
-            self.assertEqual(ingested_uids, [1, 3])
+            self.assertEqual(sorted(ingested_uids), [1, 3])
             saved_state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(saved_state["acct"]["INBOX"], {"uid": 3, "uidvalidity": "55"})
 

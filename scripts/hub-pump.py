@@ -362,10 +362,19 @@ def history(home, size):
     import atlas
 
     total = 0
+    cat_array = ",".join(f"'{cat}'" for cat in CATEGORIES)
+    pending = set(
+        sql(
+            f"""SELECT cat
+            FROM unnest(ARRAY[{cat_array}]) AS cat
+            WHERE EXISTS (
+                SELECT 1 FROM hub_pending
+                WHERE category = cat AND historical AND due <= now()
+            )"""
+        )
+    )
     for cat in CATEGORIES:
-        if sql(
-            f"SELECT 1 FROM hub_pending WHERE category='{cat}' AND historical LIMIT 1"
-        ) != ["1"]:
+        if cat not in pending:
             continue
         rows = sql(f"""SELECT json_build_object('revision',p.revision,'id',t.id,
             'body',left(t.document,420),'meta',
