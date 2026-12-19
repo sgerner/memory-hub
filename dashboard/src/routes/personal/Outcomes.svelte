@@ -5,7 +5,8 @@
 	import Icon from '$lib/Icon.svelte';
 	import Watches from './Watches.svelte';
 	import OutcomeSources from './OutcomeSources.svelte';
-	import { findingUrl, outcomeUrl, timestamp, type Coverage, type OutcomePage } from './outcomes';
+	import CoverageMetrics from './CoverageMetrics.svelte';
+	import { outcomeUrl, timestamp, type Coverage, type OutcomePage } from './outcomes';
 
 	let { data }: { data: OutcomePage } = $props();
 	const duration = $derived(prefersReducedMotion.current ? 0 : 180);
@@ -46,7 +47,7 @@
 					{#each feeds as feed}
 						<article class="py-4 text-sm text-surface-300">
 							<div class="flex flex-wrap items-center justify-between gap-2">
-								<h3 class="text-base font-semibold text-surface-100 capitalize">{feed.feed}</h3>
+								<h3 class="text-base font-semibold text-surface-100 capitalize">{feed.feed === 'accounting' ? 'Farin accounting' : feed.feed}</h3>
 								<span class="badge capitalize {status(feed) === 'Current' ? 'preset-tonal-success' : 'preset-tonal-warning'}">{status(feed)}</span>
 							</div>
 							<div class="mt-2 flex flex-wrap gap-x-6 gap-y-1 tabular-nums">
@@ -54,16 +55,7 @@
 								<span>Last full check · {timestamp(feed.verified)}</span>
 							</div>
 							{#if feed.reason}<p class="mt-2">{feed.reason}</p>{/if}
-							{#if Object.keys(feed.metrics ?? {}).length}
-								<details class="mt-1">
-									<summary class="cursor-pointer py-2 text-primary-300 focus-visible:outline-2 focus-visible:outline-primary-400">Metrics for {feed.feed}</summary>
-									<dl class="grid grid-cols-2 gap-3 py-2 sm:grid-cols-3">
-										{#each Object.entries(feed.metrics) as [name,count]}
-											<div><dt>{name.replaceAll('_',' ')}</dt><dd class="text-base font-medium text-surface-100 tabular-nums">{count}</dd></div>
-										{/each}
-									</dl>
-								</details>
-							{/if}
+							<CoverageMetrics {feed} />
 						</article>
 					{:else}
 						<p class="py-5 text-sm text-surface-300">No source checks reported yet.</p>
@@ -108,7 +100,7 @@
 				{#if data.page.total > data.page.items.length}
 					<p class="mt-1 text-sm text-surface-300">Showing {data.page.items.length} of {data.page.total} updates.</p>
 				{/if}
-				{#if !feeds.length || feeds.some(feed => status(feed) !== 'Current')}
+				{#if !detail && (!feeds.length || feeds.some(feed => status(feed) !== 'Current'))}
 					<a class={link} href={outcomeUrl + '&section=coverage'}>
 						<Icon name="activity" size={16} />
 						{feeds.length ? 'Some sources have limited coverage' : 'Source coverage is unknown'}
@@ -142,20 +134,18 @@
 									<blockquote class="pb-4 leading-6 whitespace-pre-wrap text-surface-100">{item.prepared}</blockquote>
 								</details>
 							{/if}
-							<OutcomeSources title={item.title} evidence={item.evidence} />
 							<div class="flex flex-wrap items-center gap-x-5 gap-y-1">
-								{#if item.feed === 'replies'}
-									<a href="/mail" class={link} aria-label={contextualActionLabel('Review in Mail',item.title)}>Review in Mail <Icon name="mail" size={16}/></a>
-								{:else if item.feed === 'radar'}
-									<a href="/personal?view=Inbox" class={link} aria-label={contextualActionLabel('Review in Inbox',item.title)}>Review in Inbox <Icon name="arrow" size={16}/></a>
-								{/if}
-								{#if item.work_id}
-									<a href={'/personal?view=Today&work=' + encodeURIComponent(item.work_id) + '#tracked-work'} class={link} aria-label={contextualActionLabel('View tracked work',item.title)}>View tracked work</a>
-								{/if}
+								<OutcomeSources title={item.title} evidence={item.evidence} feed={item.feed} workId={item.work_id} />
 								{#if !detail}
-									<a class={link} href={findingUrl(item.id)} aria-label={contextualActionLabel('Details and history',item.title)}>Details and history</a>
+									<form method="POST">
+										<input type="hidden" name="intent" value="outcomeMark" />
+										<input type="hidden" name="id" value={item.id} />
+										<input type="hidden" name="revision" value={item.revision} />
+										<button class={link} name="event" value="opened" aria-label={contextualActionLabel('Details and history',item.title)}>Details and history</button>
+									</form>
 								{:else}
-									<span class="text-sm text-surface-300">Updated · {timestamp(item.changed)}</span>
+									{#if coverage !== 'Current'}<a class={link} href={outcomeUrl + '&section=coverage'}>Check coverage</a>{/if}
+									{#if item.changed}<span class="text-sm text-surface-300">Updated · {timestamp(item.changed)}</span>{/if}
 								{/if}
 							</div>
 							{#if !item.disposition}
@@ -190,8 +180,17 @@
 			{/if}
 		</section>
 		{#if detail && data.page}
+			{@const item = data.page.items[0]}
 			<section aria-labelledby="signals-heading">
-				<h2 id="signals-heading" class="text-lg font-semibold">Update history</h2>
+				<div class="flex flex-wrap items-center justify-between gap-x-4">
+					<h2 id="signals-heading" class="text-lg font-semibold">Update history</h2>
+					<form method="POST">
+						<input type="hidden" name="intent" value="outcomeMark" />
+						<input type="hidden" name="id" value={item.id} />
+						<input type="hidden" name="revision" value={item.revision} />
+						<button class={link} name="event" value="missed" aria-label={contextualActionLabel('Report as missed',item.title)}>Report as missed</button>
+					</form>
+				</div>
 				<ol class="mt-3 divide-y divide-surface-800 text-sm text-surface-300">
 					{#each data.history ?? [] as signal}
 						<li class="flex flex-wrap items-center justify-between gap-2 py-3">

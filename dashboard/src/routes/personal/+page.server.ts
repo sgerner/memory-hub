@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { scopes, type OutcomePage, type Finding, type Summary, type Signal, type Watch } from './outcomes';
+import { findingUrl, scopes, type OutcomePage, type Finding, type Summary, type Signal, type Watch } from './outcomes';
 import { env } from '$env/dynamic/private';
-import { fail } from '@sveltejs/kit';
+import { fail, isRedirect, redirect } from '@sveltejs/kit';
 import type { ChronicleState, ChronicleVersion, TimelineFilters } from '$lib/chronicle-lineage';
 import type { HitExplanation, RecallExplanation } from '$lib/recall-explain';
 import { parseEvidencePointers, summarizeTrackedWork, type EvidenceLink } from '$lib/radar-work';
@@ -90,7 +90,7 @@ async function loadOutcomes(params:URLSearchParams, today:boolean, workId:string
 
 	// Missing coverage or history must not make work or individual updates unavailable.
 	const proposals = today ? call<{items:Watch[]}>('outcomes','watches').catch(() => null) : null;
-	const summary = call<Summary>('outcomes','summary').catch(() => null);
+	const summary = section === 'detail' ? null : call<Summary>('outcomes','summary').catch(() => null);
 	if (section === 'detail' && validId(id)) {
 		const [item, history] = await Promise.all([
 			call<Finding>('outcomes','get',{id}).catch(() => null),
@@ -115,7 +115,9 @@ export const load:PageServerLoad = async ({url})=>{
 	const requested = url.searchParams.get('view') || 'Today';
 	const view = Object.hasOwn(views,requested) ? requested : 'Today';
 	const [tool,action] = views[view];
-	const base = {view,views:Object.keys(views),outcomes:null as OutcomePage | null,workId:''};
+	const selectedRadar = url.searchParams.get('radar') || '';
+	const radarId = view === 'Inbox' && validId(selectedRadar) ? selectedRadar : '';
+	const base = {view,radarId,views:Object.keys(views),outcomes:null as OutcomePage | null,workId:''};
 	if (view === 'Today' || view === 'Outcomes') {
 		const selected = url.searchParams.get('work') || '';
 		const workId = view === 'Today' && validId(selected) ? selected : '';
@@ -188,7 +190,8 @@ export const load:PageServerLoad = async ({url})=>{
 	}
 	const includeExpired = view === 'Inbox' && url.searchParams.get('include_expired') === 'true';
 	try {
-		const filters:Record<string,string | boolean>={};
+		const filters:Record<string,string | boolean | number>={};
+		if (radarId) filters.limit = 100;
         if (view==='Library') {
             for(const key of ['person','project','query','category']) {
                 const value=url.searchParams.get(key);
@@ -216,7 +219,7 @@ export const actions:Actions = {
 					const revision = get('revision'), event = get('event');
 					const hours = Number(get('hours') || 24);
 					if (!validId(id) || !validId(revision) ||
-						!['done','snooze','dismiss','helpful','irrelevant'].includes(event) ||
+						!['done','snooze','dismiss','helpful','irrelevant','opened','missed'].includes(event) ||
 						(event === 'snooze' && ![1,24,168].includes(hours))) {
 						return fail(400,{message:'Choose an update and a valid action.'});
 					}
@@ -224,6 +227,8 @@ export const actions:Actions = {
 						id,revision,event,...(event === 'snooze' ? {hours} : {})
 					});
 					if (!response.recorded) return fail(409,{message:'Refresh the update before trying again.'});
+					if (event === 'opened') redirect(303, findingUrl(id));
+					if (event === 'missed') return {message:'Reported as missed. The update stays in its current state.'};
 					return {message:event === 'done' ? 'Update marked done. Tracked work is unchanged.'
 						: event === 'snooze' ? 'Update snoozed.'
 						: event === 'dismiss' ? 'Update dismissed.' : 'Feedback recorded.'};
@@ -341,6 +346,7 @@ export const actions:Actions = {
 			}
 			return fail(400,{message:'Unknown request.'});
 		} catch (error) {
+			if (isRedirect(error)) throw error;
 			if (error instanceof BridgeError && [400,409,422].includes(error.status ?? 0) &&
 				['outcomeDecide','outcomeMark','review'].includes(get('intent'))) {
 				return fail(409,{message:'The item may have changed. Review its latest details before trying again.'});
