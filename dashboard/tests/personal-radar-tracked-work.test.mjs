@@ -1,0 +1,180 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import net from 'node:net';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const dashboardDir = path.resolve(__dirname, '..');
+const serverEntry = path.join(dashboardDir, 'build', 'index.js');
+
+const PASSWORD = 'test-password-123';
+const HUB_TOKEN = 'test-hub-token';
+const authHeader = 'Basic ' + Buffer.from(`memory:${PASSWORD}`).toString('base64');
+
+function getFreePort() {
+	return new Promise((resolve, reject) => {
+		const srv = net.createServer();
+		srv.unref();
+		srv.on('error', reject);
+		srv.listen(0, '127.0.0.1', () => {
+			const addr = srv.address();
+			if (!addr || typeof addr === 'string') {
+				srv.close(() => reject(new Error('Failed to allocate port')));
+				return;
+			}
+			const { port } = addr;
+			srv.close(() => resolve(port));
+		});
+	});
+}
+
+async function waitForServer(baseUrl, proc, headers = {}) {
+	const deadline = Date.now() + 15000;
+	while (Date.now() < deadline) {
+		if (proc.exitCode !== null) throw new Error(`Dashboard exited early with code ${proc.exitCode}`);
+		try {
+			const res = await fetch(`${baseUrl}/`, { headers });
+			if (res.ok || res.status === 401) return;
+		} catch {
+			// still starting
+		}
+		await new Promise((r) => setTimeout(r, 150));
+	}
+	throw new Error('Timed out waiting for dashboard server');
+}
+
+const fetchStubSource = `
+const origFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+	const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+	if (url === 'http://personal-hub:3122/tools/radar') {
+		const body = init?.body ? JSON.parse(String(init.body)) : {};
+		if (body.action === 'review') {
+			const accepted = body.args?.decision === 'accept';
+			return new Response(JSON.stringify({
+				item: { id: body.args?.id, status: accepted ? 'accepted' : 'dismissed' },
+				...(accepted ? { accept_result: { id: 'work-1', kind: 'commitment', title: 'Send the renewal summary', status: 'open', version: 1 } } : {})
+			}), { status: 200, headers: { 'content-type': 'application/json' } });
+		}
+		return new Response(JSON.stringify({
+			items: [
+				{ id: 'radar-1', kind: 'commitment', title: 'Send the renewal summary', status: 'needs_review', evidence: [{ category: 'emails', id: 'msg-1', title: 'Renewal', excerpt: 'We will send the renewal summary.' }] },
+				{ id: 'radar-2', kind: 'follow_up', title: 'Circle back with the design team', status: 'needs_review', evidence: [{ category: 'documents', id: 'doc-9', title: 'Design notes', excerpt: 'Circle back next week.' }] }
+			],
+			total: 2, review_required: true
+		}), { status: 200, headers: { 'content-type': 'application/json' } });
+	}
+	if (url === 'http://personal-hub:3122/tools/work') {
+		const body = JSON.parse(init.body);
+		if (body.action === 'update') {
+			const args = body.args;
+			if (args.id !== 'work-1' || args.expected_version !== 2 || args.status !== 'done' || !args.idempotency_key)
+				return new Response(null, { status: 422 });
+			return Response.json({status:'done'});
+		}
+		return new Response(JSON.stringify({
+			as_of_utc: '2026-12-18', unresolved: 2,
+			items: [
+				{ id: 'work-1', version: 2, title: 'Send the renewal summary', kind: 'commitment', status: 'open', next_step: 'Draft the summary', due_date: '2020-01-01', owner: 'steven' },
+				{ id: 'work-2', title: 'Circle back with the design team', kind: 'task', status: 'open', next_step: 'Book thirty minutes', due_date: '2999-01-01' }
+			]
+		}), { status: 200, headers: { 'content-type': 'application/json' } });
+	}
+	return origFetch(input, init);
+};
+`;
+
+const fetchStubImport = `data:text/javascript,${encodeURIComponent(fetchStubSource)}`;
+
+async function postReview(baseUrl, id, decision) {
+	const body = new URLSearchParams({ intent: 'review', id, decision });
+	return fetch(`${baseUrl}/personal?view=Inbox`, {
+		method: 'POST',
+		headers: {
+			authorization: authHeader,
+			origin: baseUrl,
+			accept: 'text/html',
+			'content-type': 'application/x-www-form-urlencoded'
+		},
+		body: body.toString()
+	});
+}
+
+test('Radar inbox drafts tracked work, accept confirms it, and Today shows follow-through', async (t) => {
+	const port = await getFreePort();
+	const baseUrl = `http://127.0.0.1:${port}`;
+	const stderrChunks = [];
+
+	const proc = spawn(process.execPath, ['--import', fetchStubImport, serverEntry], {
+		cwd: dashboardDir,
+		env: {
+			...process.env,
+			HOST: '127.0.0.1',
+			PORT: String(port),
+			ORIGIN: baseUrl,
+			MEMORY_DASHBOARD_PASSWORD: PASSWORD,
+			HUB_DASHBOARD_TOKEN: HUB_TOKEN
+		},
+		stdio: ['ignore', 'pipe', 'pipe']
+	});
+	proc.stderr.on('data', (chunk) => stderrChunks.push(chunk));
+	t.after(() => {
+		if (proc.exitCode === null) proc.kill('SIGTERM');
+	});
+
+	await waitForServer(baseUrl, proc, { authorization: authHeader });
+	const serverLog = () => Buffer.concat(stderrChunks).toString();
+
+	// Inbox: draft preview makes the tracked-work outcome clear before any action.
+	const inboxRes = await fetch(`${baseUrl}/personal?view=Inbox`, { headers: { authorization: authHeader } });
+	assert.equal(inboxRes.status, 200, serverLog());
+	const inboxHtml = await inboxRes.text();
+	assert.match(inboxHtml, /Radar suggestions need your review\. Accepting creates tracked work in Today; dismissing creates nothing\./);
+	assert.match(inboxHtml, /data-testid="radar-draft-work"/);
+	assert.match(inboxHtml, /Draft tracked work/);
+	assert.match(inboxHtml, /Nothing is created until you accept\./);
+	assert.match(inboxHtml, /Commitment/);
+	assert.match(inboxHtml, /Task/);
+	assert.match(inboxHtml, /Evidence: emails:msg-1/);
+	assert.match(inboxHtml, /aria-label="Accept as tracked work for Send the renewal summary"/);
+	assert.match(inboxHtml, /aria-label="Dismiss Send the renewal summary"/);
+	assert.doesNotMatch(inboxHtml, /data-testid="tracked-work-created"/, 'no tracked work panel before the user acts');
+
+	// Accept: backend creates the work item; the confirmation links to Today.
+	const acceptRes = await postReview(baseUrl, 'radar-1', 'accept');
+	assert.equal(acceptRes.status, 200, serverLog());
+	const acceptHtml = await acceptRes.text();
+	assert.match(acceptHtml, /Accepted as tracked work\./);
+	assert.match(acceptHtml, /data-testid="tracked-work-created"/);
+	assert.match(acceptHtml, /Tracked work created/);
+	assert.match(acceptHtml, /Send the renewal summary/);
+	assert.match(acceptHtml, /href="\/personal\?view=Today"/);
+
+	// Dismiss: explicit that nothing was created.
+	const dismissRes = await postReview(baseUrl, 'radar-2', 'dismiss');
+	assert.equal(dismissRes.status, 200, serverLog());
+	const dismissHtml = await dismissRes.text();
+	assert.match(dismissHtml, /Dismissed\. No tracked work was created\./);
+	assert.doesNotMatch(dismissHtml, /data-testid="tracked-work-created"/);
+
+	// Today: tracked work follow-through with next step, due label, and owner.
+	const todayRes = await fetch(`${baseUrl}/personal?view=Today`, { headers: { authorization: authHeader } });
+	assert.equal(todayRes.status, 200, serverLog());
+	const todayHtml = await todayRes.text();
+	assert.match(todayHtml, /2 unresolved tracked work items/);
+	assert.match(todayHtml, /Next step: Draft the summary/);
+	assert.match(todayHtml, /Overdue/);
+	assert.match(todayHtml, /Draft follow-up/);
+	assert.match(todayHtml, /Mark complete/);
+	const finish = await fetch(baseUrl + '/personal?view=Today', {
+		method: 'POST', headers: {authorization: authHeader, origin: baseUrl, accept: 'text/html'},
+		body: new URLSearchParams({intent:'finish', id:'work-1', version:'2'})
+	});
+	assert.equal(finish.status, 200);
+	assert.match(await finish.text(), /Work completed/);
+	assert.match(todayHtml, /Owner: steven/);
+	assert.match(todayHtml, /Next step: Book thirty minutes/);
+	assert.match(todayHtml, /Due 2999-01-01/);
+});

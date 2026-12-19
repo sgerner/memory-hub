@@ -236,8 +236,8 @@ test('GET /personal assigns deterministic heading IDs, form aria-labelledby, and
 		assert.ok(formMatch, `Inbox form must reference ${item.headingId} via aria-labelledby`);
 		assert.match(
 			formMatch[1],
-			new RegExp(`<button\\b[^>]*\\baria-label="Accept ${escapeRegExp(item.label)}"[^>]*>\\s*Accept\\s*</button>`),
-			`Inbox Accept button must have SC 2.5.3 aria-label for "${item.label}"`
+			new RegExp(`<button\\b[^>]*\\baria-label="Accept as tracked work for ${escapeRegExp(item.label)}"[^>]*>\\s*Accept as tracked work\\s*</button>`),
+			`Inbox Accept as tracked work button must have SC 2.5.3 aria-label for "${item.label}"`
 		);
 		assert.match(
 			formMatch[1],

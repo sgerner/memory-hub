@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { page } from '$app/state';
 	import { enhance } from '$app/forms';
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
@@ -73,7 +74,7 @@
 	// Compose values: freshly submitted (failed) values win, then a loaded
 	// preview, then URL/load prefill (reply links and pasted draft IDs).
 	const composeTo = $derived(result?.values?.to ?? preview?.to ?? data.compose.to);
-	const composeSubject = $derived(result?.values?.subject ?? preview?.subject ?? data.compose.subject);
+	const composeSubject = $derived(result?.values?.subject ?? preview?.subject ?? page.state.followUp ?? data.compose.subject);
 	const composeBody = $derived(result?.values?.body ?? preview?.body ?? data.compose.body);
 	const composeReplyToId = $derived(result?.values?.reply_to_id ?? data.compose.reply_to_id);
 	const composeDraftId = $derived(

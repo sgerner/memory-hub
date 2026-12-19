@@ -2,6 +2,7 @@ import { env } from '$env/dynamic/private';
 import { fail } from '@sveltejs/kit';
 import type { ChronicleState, ChronicleVersion, TimelineFilters } from '$lib/chronicle-lineage';
 import type { HitExplanation, RecallExplanation } from '$lib/recall-explain';
+import { summarizeTrackedWork } from '$lib/radar-work';
 import type { Actions, PageServerLoad } from './$types';
 
 type Row = {
@@ -12,10 +13,12 @@ type Row = {
 	id: string; title?: string; name?: string; text?: string; summary?: string; category?: string;
 	provenance?: string; recorded_at?: string; explanation?: HitExplanation | null;
 	kind?: string; occurred_at?: string; status?: string; actor?: string; query?: string;
+	next_step?: string; due_date?: string; owner?: string; version?: number;
 	results?: {category:string; id:string; excerpt:string; title:string}[]; evidence?: {category:string; id:string; excerpt:string}[] | {signals:string[]; plan_age_days?:number};
 	body?: {name:string; root:string; operation:string; content:string; expectedSha256?:string};
 };
-type Result = {subscriptions?: Row[]; items?: Row[]; results?: Row[]; id?: string; partial?: boolean; status?: string;
+type ReviewResult = {item?: Row; accept_result?: unknown};
+type Result = {outcomes?: Record<string,number>; subscriptions?: Row[]; items?: Row[]; results?: Row[]; id?: string; partial?: boolean; status?: string; unresolved?: number; as_of_utc?: string;
 	explanation?: RecallExplanation | null;
 	calls?: number; abstained?: number; p95_ms?: number; bytes?: number; ratings?: Record<string,number>};
 type ChronicleResult = { items?: ChronicleVersion[] };
@@ -135,9 +138,23 @@ export const actions:Actions = {
 				case 'stop':
 					await call('radar','unsubscribe',{id});
 					return {message:'Monitor stopped.'};
-				case 'review':
-					await call('radar','review',{id,decision});
-					return {message:decision==='accept'?'Accepted.':'Dismissed.'};
+				case 'finish': {
+					const version = Number(get('version'));
+					if (!id || !Number.isSafeInteger(version) || version < 1) return fail(400,{message:'Refresh Today and try again.'});
+					await call('work','update',{id,expected_version:version,status:'done',idempotency_key:`finish-${id}-${version}`});
+					return {message:'Work completed.'};
+				}
+				case 'review': {
+					const result = await call<ReviewResult>('radar','review',{id,decision});
+					if (decision !== 'accept') return {message:'Dismissed. No tracked work was created.'};
+					const trackedWork = summarizeTrackedWork(result.accept_result);
+					return {
+						message: trackedWork
+							? 'Accepted as tracked work.'
+							: 'Accepted. Could not confirm the tracked work details — check Today before retrying.',
+						trackedWork
+					};
+				}
 				case 'change': {
 					const result=await call('changes','review',{id,decision});
 					return {message:'Change status — '+result.status};
