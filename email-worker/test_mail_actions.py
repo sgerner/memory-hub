@@ -1,6 +1,7 @@
 import base64
 import concurrent.futures
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -61,6 +62,166 @@ def test_list_headers_only(client, monkeypatch):
     row = call("list")["messages"][0]
     assert row["memory_id"] == "4" and "message_id" not in row
     assert lookup.call_args.kwargs["messages"][0]["message_id"] == "a@b"
+
+
+def _secret_http_error(status_code, retry_after=None):
+    import requests
+    response = requests.Response()
+    response.status_code = status_code
+    if retry_after is not None:
+        response.headers["Retry-After"] = retry_after
+    return requests.HTTPError("upstream secret-token-xyz", response=response)
+
+
+def _record_list_sleep(client, monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(mail.time, "sleep", sleeps.append)
+    return sleeps
+
+
+def test_list_retries_transient_mailbox_timeout_then_succeeds(client, monkeypatch, caplog):
+    from imap_actions import ProviderError
+    sleeps = _record_list_sleep(client, monkeypatch)
+    wrapped = ProviderError("IMAP operation failed for account: one.")
+    wrapped.__cause__ = TimeoutError("secret-token-xyz")
+    client.list.side_effect = [wrapped, dict(messages=[dict(ID, subject="test")],
+                                              next_before_uid=None)]
+    monkeypatch.setattr(mail, "backend", Mock(return_value={"ids": ["4"]}))
+    with caplog.at_level(logging.WARNING, logger="mail_actions"):
+        row = call("list")["messages"][0]
+    assert row["memory_id"] == "4"
+    assert client.list.call_count == 2
+    assert sleeps == [mail.LIST_RETRY_DELAYS[0]]
+    assert "stage=mailbox" in caplog.text and "outcome=retry" in caplog.text
+    assert "error_type=ProviderError" in caplog.text
+    assert "cause_type=TimeoutError" in caplog.text
+    assert "secret-token-xyz" not in caplog.text, "logs must not leak upstream messages"
+
+
+def test_list_retries_lookup_503_honoring_retry_after(client, monkeypatch, caplog):
+    sleeps = _record_list_sleep(client, monkeypatch)
+    client.list.return_value = dict(messages=[dict(ID, subject="test")], next_before_uid=None)
+    backend = Mock(side_effect=[_secret_http_error(503, retry_after="2"), {"ids": ["4"]}])
+    monkeypatch.setattr(mail, "backend", backend)
+    with caplog.at_level(logging.WARNING, logger="mail_actions"):
+        row = call("list")["messages"][0]
+    assert row["memory_id"] == "4"
+    assert client.list.call_count == 1, "lookup retry must not re-list the mailbox"
+    assert backend.call_count == 2
+    assert sleeps == [2.0]
+    assert "stage=lookup" in caplog.text and "upstream_status=503" in caplog.text
+    assert "secret-token-xyz" not in caplog.text
+
+
+def test_list_retry_after_capped_and_exhaustion_is_safe_503(client, monkeypatch, caplog):
+    sleeps = _record_list_sleep(client, monkeypatch)
+    client.list.return_value = dict(messages=[dict(ID, subject="test")], next_before_uid=None)
+    backend = Mock(side_effect=_secret_http_error(503, retry_after="3600"))
+    monkeypatch.setattr(mail, "backend", backend)
+    with caplog.at_level(logging.WARNING, logger="mail_actions"):
+        with pytest.raises(mail.Error) as exc:
+            call("list")
+    assert exc.value.status == 503
+    assert str(exc.value) == mail.LIST_UNAVAILABLE_MESSAGE
+    assert "secret-token-xyz" not in str(exc.value)
+    assert backend.call_count == mail.LIST_MAX_ATTEMPTS
+    assert sleeps == [mail.LIST_RETRY_AFTER_MAX_SECONDS] * (mail.LIST_MAX_ATTEMPTS - 1)
+    assert "outcome=exhausted" in caplog.text
+    assert "secret-token-xyz" not in caplog.text
+
+
+def test_list_permanent_folder_error_not_retried(client, monkeypatch, caplog):
+    from imap_actions import FolderNotFoundError, ProviderError
+    sleeps = _record_list_sleep(client, monkeypatch)
+    client.list.side_effect = FolderNotFoundError("missing folder secret-token-xyz")
+    with caplog.at_level(logging.WARNING, logger="mail_actions"):
+        with pytest.raises(FolderNotFoundError):
+            call("list")
+    assert client.list.call_count == 1
+    assert sleeps == []
+    assert "outcome=permanent" in caplog.text
+    assert "error_type=FolderNotFoundError" in caplog.text
+    assert "secret-token-xyz" not in caplog.text
+
+    # A wrapped authentication failure is permanent too, even though the
+    # outer provider error alone would classify as transient.
+    from imapclient.exceptions import LoginError
+    wrapped = ProviderError("Invalid password for account: one.")
+    wrapped.__cause__ = LoginError("AUTHENTICATIONFAILED secret-token-xyz")
+    client.list.side_effect = wrapped
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="mail_actions"):
+        with pytest.raises(ProviderError):
+            call("list")
+    assert client.list.call_count == 2
+    assert sleeps == []
+    assert "outcome=permanent" in caplog.text
+    assert "cause_type=LoginError" in caplog.text
+    assert "secret-token-xyz" not in caplog.text
+
+
+def test_list_gmail_upstream_503_retried_validation_not(client, monkeypatch, caplog):
+    from gmail_actions import GmailUpstreamError, GmailValidationError
+    sleeps = _record_list_sleep(client, monkeypatch)
+    client.list.side_effect = [GmailUpstreamError("Gmail API request failed (503)"),
+                               dict(messages=[dict(ID, subject="test")], next_before_uid=None)]
+    monkeypatch.setattr(mail, "backend", Mock(return_value={"ids": ["4"]}))
+    with caplog.at_level(logging.WARNING, logger="mail_actions"):
+        assert call("list")["messages"][0]["memory_id"] == "4"
+    assert client.list.call_count == 2
+    assert "upstream_status=503" in caplog.text
+
+    caplog.clear()
+    client.list.side_effect = GmailValidationError("folder not found: secret-token-xyz")
+    with caplog.at_level(logging.WARNING, logger="mail_actions"):
+        with pytest.raises(GmailValidationError):
+            call("list")
+    assert client.list.call_count == 3, "validation failures must fail fast"
+    assert sleeps == [mail.LIST_RETRY_DELAYS[0]]
+    assert "outcome=permanent" in caplog.text
+    assert "secret-token-xyz" not in caplog.text
+
+
+def test_write_timeout_is_not_retried(client, monkeypatch):
+    sleeps = _record_list_sleep(client, monkeypatch)
+    client.archive.side_effect = TimeoutError("secret-token-xyz")
+    with pytest.raises(mail.Error) as exc:
+        call("archive", request_id="write-timeout-1", memory_id="4")
+    assert exc.value.status == 409
+    assert "secret-token-xyz" not in str(exc.value)
+    assert client.archive.call_count == 1
+    assert sleeps == [], "writes must never enter the read-only retry path"
+
+
+def test_list_handler_returns_safe_503_after_bounded_retries(client, monkeypatch, tmp_path):
+    sleeps = _record_list_sleep(client, monkeypatch)
+    policy_path = tmp_path / "mail-actions.json"
+    policy_path.write_text(json.dumps(POLICY))
+    monkeypatch.setattr(mail, "POLICY", str(policy_path))
+    client.list.side_effect = TimeoutError("secret-token-xyz")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), mail.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/list"
+    request = urllib.request.Request(
+        url, data=json.dumps({"account": "one"}).encode(),
+        headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"},
+        method="POST")
+    try:
+        with pytest.raises(urllib.error.HTTPError) as http_exc:
+            urllib.request.urlopen(request)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert http_exc.value.code == 503
+    body = http_exc.value.read().decode()
+    assert json.loads(body) == {"detail": mail.LIST_UNAVAILABLE_MESSAGE}
+    assert "secret-token-xyz" not in body
+    assert client.list.call_count == mail.LIST_MAX_ATTEMPTS
+    assert sleeps == list(mail.LIST_RETRY_DELAYS)
 
 
 def test_replay_and_undo(client):

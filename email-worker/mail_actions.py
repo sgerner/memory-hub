@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -58,6 +59,14 @@ WRITES = {"archive", "move", "flag", "draft", "undo", "send"}
 PERMANENT_RELOCATE_STATUSES = {400, 404, 409, 422}
 RECONCILE_BATCH_SIZE = 20
 RECONCILE_INTERVAL = 30.0
+logger = logging.getLogger(__name__)
+# Read-only mailbox listing gets bounded transient retries (mailbox
+# listing plus backend lookup). Writes never retry: see _read_list_with_retry.
+LIST_MAX_ATTEMPTS = 3
+LIST_RETRY_DELAYS = (0.25, 1.0)
+LIST_RETRY_AFTER_MAX_SECONDS = 5.0
+TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+LIST_UNAVAILABLE_MESSAGE = "Mailbox temporarily unavailable. Please try again shortly."
 
 
 class Error(Exception):
@@ -171,6 +180,156 @@ def provider(account, config, drafts):
     return Provider(settings)
 
 
+def _exception_chain(exc):
+    chain, seen, current = [], set(), exc
+    while current is not None and id(current) not in seen and len(chain) < 10:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ if current.__cause__ is not None else current.__context__
+    return chain
+
+
+def _http_status(exc):
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status if type(status) is int else None
+
+
+def _classify_list_error(exc):
+    """Return (transient, upstream_status) for a read-only list failure.
+
+    Classification inspects types, causes and numeric statuses only.
+    Exception messages/bodies are never returned or logged: they can
+    embed hosts, accounts or credentials. The single exception is the
+    numeric code in gmail_actions' own fixed upstream message format,
+    read internally and not exposed.
+    """
+    if isinstance(exc, Error):
+        return False, None
+    permanent = transient_types = gmail_upstream = ()
+    try:
+        from gmail_actions import (GmailConfigError, GmailConflictError,
+                                   GmailIdentityMismatchError, GmailNotFoundError,
+                                   GmailUpstreamError, GmailValidationError)
+        from imap_actions import (FolderNotFoundError, IdentityMismatchError,
+                                  InvalidIdentityError, ProviderError)
+        permanent = (GmailConfigError, GmailConflictError, GmailIdentityMismatchError,
+                     GmailNotFoundError, GmailValidationError, FolderNotFoundError,
+                     IdentityMismatchError, InvalidIdentityError)
+        transient_types = (GmailUpstreamError, ProviderError)
+        gmail_upstream = (GmailUpstreamError,)
+    except Exception:
+        pass
+    # Definitive configuration failures can arrive wrapped by a plain
+    # provider error, so they are matched anywhere in the cause chain.
+    extra = tuple(cls for cls in (getattr(worker, "DisallowedIMAPHostError", None),)
+                  if isinstance(cls, type))
+    try:
+        from imapclient.exceptions import LoginError
+        extra += (LoginError,)
+    except Exception:
+        pass
+    permanent += extra
+    if isinstance(exc, permanent):
+        return False, _http_status(exc)
+    chain = _exception_chain(exc)
+    # First pass: definitive signals anywhere in the chain win over the
+    # generic provider wrappers in the outer exceptions.
+    for err in chain:
+        if isinstance(err, permanent):
+            return False, _http_status(err)
+        status = _http_status(err)
+        if status is not None:
+            return status in TRANSIENT_HTTP_STATUSES, status
+        if gmail_upstream and isinstance(err, gmail_upstream):
+            match = re.search(r"\((\d{3})\)", str(err))
+            status = int(match.group(1)) if match else getattr(err, "status", None)
+            status = status if type(status) is int else None
+            return status is None or status in TRANSIENT_HTTP_STATUSES, status
+        if isinstance(err, requests.exceptions.RequestException):
+            return True, None
+        if isinstance(err, OSError):
+            # socket timeouts, connection resets, DNS and TLS failures
+            # all surface as OSError subclasses inside the providers.
+            return True, None
+    # Second pass: a bare provider wrapper (for example a mid-list
+    # UIDVALIDITY change or a dropped IMAP connection) is transient.
+    for err in chain:
+        if transient_types and isinstance(err, transient_types):
+            status = getattr(err, "status", None)
+            return True, status if type(status) is int else None
+    return False, None
+
+
+def _retry_after_seconds(exc):
+    for err in _exception_chain(exc):
+        headers = getattr(getattr(err, "response", None), "headers", None)
+        if headers is None:
+            continue
+        try:
+            value = headers.get("Retry-After")
+        except Exception:
+            return None
+        if value is None:
+            return None
+        try:
+            return max(0.0, float(value))
+        except (TypeError, ValueError):
+            return None  # HTTP-date form: fall back to the bounded backoff.
+    return None
+
+
+def _list_retry_delay(attempt, exc):
+    delay = LIST_RETRY_DELAYS[min(attempt - 1, len(LIST_RETRY_DELAYS) - 1)] \
+        if LIST_RETRY_DELAYS else 0.0
+    retry_after = _retry_after_seconds(exc)
+    if retry_after is not None:
+        delay = max(delay, retry_after)
+    return min(delay, LIST_RETRY_AFTER_MAX_SECONDS)
+
+
+def _log_list_failure(stage, attempt, exc, outcome, upstream_status):
+    chain = _exception_chain(exc)
+    cause_type = type(chain[1]).__name__ if len(chain) > 1 else "-"
+    message = ("mail list stage=%s attempt=%d/%d outcome=%s error_type=%s "
+               "cause_type=%s upstream_status=%s")
+    args = (stage, attempt, LIST_MAX_ATTEMPTS, outcome, type(exc).__name__,
+            cause_type, upstream_status if upstream_status is not None else "-")
+    if outcome == "exhausted":
+        logger.error(message, *args)
+    else:
+        logger.warning(message, *args)
+
+
+def _read_list_with_retry(stage, operation):
+    """Run one read-only mailbox-list stage with bounded transient retries.
+
+    Only inbox()'s provider listing and backend lookup (both idempotent
+    reads) may route through here. Write actions never retry: an
+    ambiguous write outcome stays with the existing journal handling.
+    Exhausted transient failures become a safe 503; permanent failures
+    propagate unchanged after a safe log line.
+    """
+    deadline = time.monotonic() + 12
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return operation()
+        except Error:
+            raise
+        except Exception as exc:
+            transient, status = _classify_list_error(exc)
+            if not transient:
+                _log_list_failure(stage, attempt, exc, "permanent", status)
+                raise
+            delay = _list_retry_delay(attempt, exc)
+            if attempt >= LIST_MAX_ATTEMPTS or time.monotonic() + delay >= deadline:
+                _log_list_failure(stage, attempt, exc, "exhausted", status)
+                raise Error(503, LIST_UNAVAILABLE_MESSAGE) from None
+            _log_list_failure(stage, attempt, exc, "retry", status)
+            time.sleep(delay)
+
+
 def inbox(client, account, data, limit, gmail=False):
     cursor = data.get("before_uid")
     if cursor is not None:
@@ -179,7 +338,7 @@ def inbox(client, account, data, limit, gmail=False):
         elif gmail or type(cursor) is not int or cursor <= 0:
             raise Error(400, "Invalid cursor")
     folder = field(data, "folder") if "folder" in data else "INBOX"
-    page = client.list(folder, limit, cursor)
+    page = _read_list_with_retry("mailbox", lambda: client.list(folder, limit, cursor))
     if isinstance(page, list):
         page = {"messages": page, "next_before_uid": page[-1]["uid"] if len(page) == limit else None}
     if gmail and page.get("next_before_uid"):
@@ -188,7 +347,8 @@ def inbox(client, account, data, limit, gmail=False):
     keys = [dict(folder=folder, uid=m["uid"], uidvalidity=str(m["uidvalidity"]),
                  message_id=worker.normalize_message_id(m.get("message_id"))) for m in messages]
     if messages:
-        ids = backend("lookup", account=account, messages=keys)["ids"]
+        ids = _read_list_with_retry(
+            "lookup", lambda: backend("lookup", account=account, messages=keys)["ids"])
         for message, mid in zip(messages, ids, strict=True):
             message["memory_id"] = str(mid) if mid is not None else None
             message.pop("message_id", None)
@@ -659,7 +819,11 @@ class Handler(BaseHTTPRequestHandler):
             status, body = exc.status, json.dumps({"detail": str(exc)}).encode()
         except json.JSONDecodeError:
             status, body = 400, b'{"detail":"Invalid JSON"}'
-        except Exception:
+        except Exception as exc:
+            # Safe diagnostics only: the action name and the exception
+            # type. Messages can embed hosts, accounts or credentials.
+            logger.warning("mail action failed action=%.32s error_type=%s",
+                           self.path[1:].split("?", 1)[0], type(exc).__name__)
             status, body = 503, b'{"detail":"Mailbox unavailable. Check configuration and history."}'
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
