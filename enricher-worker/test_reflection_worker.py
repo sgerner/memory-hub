@@ -10,6 +10,13 @@ import requests
 import reflection_worker as worker
 
 
+def test_update_uses_string_id_for_numeric_search_result():
+    session = MagicMock()
+    session.post.return_value.status_code = 200
+    assert worker.mark_memory_reflected(3192, session=session)
+    assert session.post.call_args.kwargs["json"]["id"] == "3192"
+
+
 def _mock_response(status_code=200, payload=None):
     resp = MagicMock()
     resp.status_code = status_code
@@ -145,7 +152,7 @@ def test_reconciles_related_to_after_503_update_failures_without_duplicate_synth
             next_id += 1
             return _mock_response(200, {"success": True})
         if url.endswith("/update"):
-            row_id = json["id"]
+            row_id = int(json["id"])
             update_attempts.append(row_id)
             if fail_update_on_pass_1 and row_id in {1, 2, 3}:
                 return _mock_response(503, {"detail": "transient error"})
@@ -193,7 +200,7 @@ def test_http_404_on_update_continues_remaining_rows_and_other_projects():
             remembered_projects.append(json["metadata"]["project"])
             return _mock_response(200, {"success": True})
         if url.endswith("/update"):
-            row_id = json["id"]
+            row_id = int(json["id"])
             updated_ids.append(row_id)
             if row_id == 9:
                 return _mock_response(404, {"detail": "Memory not found"})
@@ -229,7 +236,7 @@ def test_reflection_pass_chunks_large_groups_and_respects_minimum():
             remember_batches.append((json["metadata"]["project"], json["related_to"]))
             return _mock_response(200, {"success": True})
         if url.endswith("/update"):
-            updated_ids.append(json["id"])
+            updated_ids.append(int(json["id"]))
             return _mock_response(200, {"success": True})
         raise AssertionError(f"Unexpected URL {url}")
 
@@ -278,7 +285,7 @@ def test_reflection_pass_drains_older_unreflected_rows_across_pages():
             remember_calls.append(json)
             return _mock_response(200, {"success": True})
         if url.endswith("/update"):
-            updated_ids.append(json["id"])
+            updated_ids.append(int(json["id"]))
             return _mock_response(200, {"success": True})
         raise AssertionError(f"Unexpected URL {url}")
 
@@ -403,7 +410,7 @@ def test_reconciles_related_to_after_503_with_filter_aware_backend():
             next_id += 1
             return _mock_response(200, {"success": True})
         if url.endswith("/update"):
-            row_id = json["id"]
+            row_id = int(json["id"])
             update_attempts.append(row_id)
             if fail_update_on_pass_1 and row_id in {1, 2, 3}:
                 return _mock_response(503, {"detail": "transient error"})
@@ -477,7 +484,7 @@ def test_reflection_pass_requests_single_candidate_page_on_500_reflected_and_5_u
             remember_calls.append(json)
             return _mock_response(200, {"success": True})
         if url.endswith("/update"):
-            updated_ids.append(json["id"])
+            updated_ids.append(int(json["id"]))
             return _mock_response(200, {"success": True})
         raise AssertionError(f"Unexpected URL {url}")
 
@@ -696,7 +703,7 @@ def test_mark_memories_reflected_enforces_concurrency_cap():
         time.sleep(0.03)
         with lock:
             in_flight -= 1
-            completed.append(json["id"])
+            completed.append(int(json["id"]))
         return _mock_response(200, {"success": True})
 
     with patch.object(worker.http_session, "post", side_effect=fake_post):
@@ -743,7 +750,7 @@ def test_reflection_pass_backfill_respects_configured_concurrency_cap(monkeypatc
         time.sleep(0.025)
         with lock:
             in_flight -= 1
-            updated_ids.append(json["id"])
+            updated_ids.append(int(json["id"]))
         return _mock_response(200, {"success": True})
 
     with (
@@ -761,7 +768,7 @@ def test_concurrent_updates_isolate_404_503_and_connection_errors():
     lock = threading.Lock()
 
     def fake_post(url, json=None, headers=None, timeout=30):
-        row_id = json["id"]
+        row_id = int(json["id"])
         with lock:
             attempted.append(row_id)
         if row_id == 2:

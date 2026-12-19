@@ -724,6 +724,11 @@ def delete_from_memory(file_path, memory_id=None):
         return False
 
 
+# Keep failed reads out of durable ingestion state. A replacement or edit
+# bypasses the delay, and transient failures are retried within an hour.
+_extraction_retries = {}
+
+
 def scan_directory(settings):
     logger.info("Scanning Documents folder...")
     cycle_started_at = utc_now()
@@ -867,13 +872,23 @@ def scan_directory(settings):
                             previous = state.get(file_path)
                             if previous is not None and not state_is_pending(previous) and state_mtime(previous) >= mtime:
                                 continue
+                            signature = (file_stat.st_ino, file_stat.st_size, file_stat.st_mtime_ns)
+                            failed_signature, retry_at = _extraction_retries.get(file_path, (None, 0))
+                            if signature == failed_signature and time.monotonic() < retry_at:
+                                failed_files.append({"path": file_path, "error": "Extraction retry pending"})
+                                continue
                             content = (
                                 f"Spreadsheet Document: {filename}"
                                 if ext in {".xls", ".xlsx"}
                                 else extract_text(file_path, content_limit=settings["content_limit"])
                             )
                             if content is None:
+                                # Retry a transient read on the very next scan.
+                                retry_at = time.monotonic() + 3600 if signature == failed_signature else 0
+                                _extraction_retries[file_path] = (signature, retry_at)
+                                failed_files.append({"path": file_path, "error": "Text extraction failed"})
                                 continue
+                            _extraction_retries.pop(file_path, None)
                             if not content.strip():
                                 state[file_path] = {"mtime": mtime, "id": state_id(previous)}
                                 checkpointer.mark_dirty()
@@ -953,6 +968,8 @@ def scan_directory(settings):
 
         deleted_count = 0
         protected_count = 0
+        for path in _extraction_retries.keys() - current_files:
+            del _extraction_retries[path]
         missing = set(state) - current_files
         if len(missing) > 20 and len(missing) > len(state) * 0.1:
             logger.warning("Protecting %d documents after unusually large disappearance", len(missing))
