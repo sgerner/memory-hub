@@ -441,6 +441,68 @@ class MigrateVectorsBatchingPoolingTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(session.connector.limit_per_host, 8)
             self.assertIsInstance(session.cookie_jar, aiohttp.DummyCookieJar)
 
+    def test_pack_rows_for_embedding_respects_batch_bound_and_never_splits_normal_rows(self):
+        rows = [
+            {"id": 1, "document": "a"},
+            {"id": 2, "document": "b"},
+            {"id": 3, "document": "c"},
+            {"id": 4, "document": "oversized"},
+            {"id": 5, "document": "d"},
+        ]
+        chunk_map = {
+            "a": ["a0", "a1"],
+            "b": ["b0", "b1", "b2"],
+            "c": ["c0"],
+            "oversized": ["o0", "o1", "o2", "o3", "o4"],
+            "d": ["d0", "d1"],
+        }
+        with mock.patch.object(mv, "split_embedding_text", side_effect=lambda t, *a, **kw: list(chunk_map[t])):
+            groups = mv._pack_rows_for_embedding(rows, embed_batch_size=4)
+
+        self.assertEqual([g["chunks"] for g in groups], [
+            ["a0", "a1"],
+            ["b0", "b1", "b2", "c0"],
+            ["o0", "o1", "o2", "o3", "o4"],
+            ["d0", "d1"],
+        ])
+        self.assertEqual(
+            [[(r["id"], s, e) for r, s, e in g["row_slices"]] for g in groups],
+            [
+                [(1, 0, 2)],
+                [(2, 0, 3), (3, 3, 4)],
+                [(4, 0, 5)],
+                [(5, 0, 2)],
+            ],
+        )
+
+    async def test_embed_row_slices_bisects_permanent_error_without_stranding_siblings(self):
+        rows = [{"id": i, "document": f"doc-{i}"} for i in range(1, 5)]
+        all_chunks = ["c1", "bad-c2", "c3", "c4"]
+        row_slices = [(rows[i], i, i + 1) for i in range(4)]
+
+        def handler(url, payload, timeout):
+            inputs = payload["input"]
+            if "bad-c2" in inputs:
+                return _FakeAsyncResponse(status=400, text_data="context length exceeded")
+            return _FakeAsyncResponse(
+                status=200,
+                json_data={"embeddings": [[1.0, 0.0] for _ in inputs]},
+            )
+
+        session = _FakeAsyncSession(handler)
+        breaker = mv._BatchCircuitBreaker(3)
+        with mock.patch.object(mv, "EMBED_RETRY_MIN_CHUNK", 256):
+            outcomes = await mv._embed_row_slices(session, row_slices, all_chunks, 64, breaker)
+
+        self.assertEqual([(r["id"], emb, type(err) if err else None) for r, emb, err in outcomes], [
+            (1, [1.0, 0.0], None),
+            (2, None, mv.PermanentEmbeddingError),
+            (3, [1.0, 0.0], None),
+            (4, [1.0, 0.0], None),
+        ])
+        self.assertFalse(breaker.tripped)
+        self.assertEqual(breaker.consecutive_failures, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

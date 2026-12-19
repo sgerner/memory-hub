@@ -1006,6 +1006,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(mv, "CONCURRENCY", 1),
             patch.object(mv, "COMMIT_BATCH_SIZE", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 1),
             patch.object(mv, "connect_db_with_retry", connect_mock),
             patch.object(mv, "save_status", side_effect=saved_statuses.append),
             patch.object(mv.aiohttp, "ClientSession", return_value=session),
@@ -1062,6 +1063,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(mv, "CONCURRENCY", 1),
             patch.object(mv, "COMMIT_BATCH_SIZE", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 1),
             patch.object(mv, "connect_db_with_retry", connect_mock),
             patch.object(mv, "save_status", side_effect=lambda s: None),
             patch.object(mv.aiohttp, "ClientSession", return_value=session),
@@ -1117,6 +1119,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(mv, "CONCURRENCY", 1),
             patch.object(mv, "COMMIT_BATCH_SIZE", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 1),
             patch.object(mv, "DB_RECONNECT_MAX_ATTEMPTS", 2),
             patch.object(mv, "connect_db_with_retry", side_effect=connect_then_fail),
             patch.object(mv, "save_status", side_effect=saved_statuses.append),
@@ -1200,6 +1203,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 1),
             patch.object(mv, "EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD", 3),
             patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
             patch.object(mv, "save_status", side_effect=saved_statuses.append),
@@ -1255,6 +1259,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 1),
             patch.object(mv, "EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD", 3),
             patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
             patch.object(mv, "save_status", side_effect=saved_statuses.append),
@@ -1305,7 +1310,12 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
                 conn = FakeConnection(db_handler)
                 fake_redis = _FakeRedis()
-                session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
+                session = FakeHTTPSession(
+                    lambda url, payload, timeout: FakeHTTPResponse(
+                        status=200,
+                        json_data={"embeddings": [[0.1, 0.2] for _ in payload["input"]]},
+                    )
+                )
 
                 with (
                     patch.object(mv, "CONCURRENCY", 4),
@@ -1372,7 +1382,12 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         conn = _ZeroRowcountConnection(db_handler)
         fake_redis = _FakeRedis()
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
+        session = FakeHTTPSession(
+            lambda url, payload, timeout: FakeHTTPResponse(
+                status=200,
+                json_data={"embeddings": [[0.1, 0.2] for _ in payload["input"]]},
+            )
+        )
 
         with (
             patch.object(mv, "CONCURRENCY", 2),
@@ -1443,7 +1458,12 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         conn = _SelectiveConnection(db_handler)
         fake_redis = _FakeRedis()
         saved_statuses = []
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
+        session = FakeHTTPSession(
+            lambda url, payload, timeout: FakeHTTPResponse(
+                status=200,
+                json_data={"embeddings": [[0.1, 0.2] for _ in payload["input"]]},
+            )
+        )
 
         with (
             patch.object(mv, "CONCURRENCY", 2),
@@ -1519,6 +1539,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(mv, "CONCURRENCY", 1),
             patch.object(mv, "COMMIT_BATCH_SIZE", 4),
+            patch.object(mv, "EMBED_BATCH_SIZE", 1),
             patch.object(mv, "redis_client", fake_redis),
             patch.object(mv, "connect_db_with_retry", connect_mock),
             patch.object(mv, "save_status", side_effect=lambda s: None),
@@ -1588,6 +1609,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(mv, "CONCURRENCY", 1),
             patch.object(mv, "COMMIT_BATCH_SIZE", 50),
+            patch.object(mv, "EMBED_BATCH_SIZE", 1),
             patch.object(mv, "EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD", 3),
             patch.object(mv, "redis_client", fake_redis),
             patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
@@ -1676,7 +1698,12 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
         conn = _TrackingConnection(db_handler)
         fake_redis = _FakeRedis()
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
+        session = FakeHTTPSession(
+            lambda url, payload, timeout: FakeHTTPResponse(
+                status=200,
+                json_data={"embeddings": [[0.1, 0.2] for _ in payload["input"]]},
+            )
+        )
 
         with (
             patch.object(mv, "CONCURRENCY", 1),
@@ -1785,7 +1812,12 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         conn1 = FakeConnection(conn1_handler)
         conn2 = FakeConnection(conn2_handler)
         connect_mock = AsyncMock(side_effect=[conn1, conn2])
-        session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2]]}))
+        session = FakeHTTPSession(
+            lambda url, payload, timeout: FakeHTTPResponse(
+                status=200,
+                json_data={"embeddings": [[0.1, 0.2] for _ in payload["input"]]},
+            )
+        )
 
         with (
             patch.object(mv, "CONCURRENCY", 1),
@@ -2443,6 +2475,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             patch.object(mv, "CONCURRENCY", 1),
             patch.object(mv, "COMMIT_BATCH_SIZE", 50),
             patch.object(mv, "RELEASE_BATCH_SIZE", 1000),
+            patch.object(mv, "EMBED_BATCH_SIZE", 1),
             patch.object(mv, "EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD", 3),
             patch.object(mv, "EMBEDDING_CIRCUIT_BREAKER_RELEASE_DELAY_SECONDS", 30.0),
             patch.object(mv, "redis_client", fake_redis),
@@ -2542,6 +2575,450 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             session = FakeHTTPSession(FakeHTTPResponse(status=200, json_data={"embeddings": [bad_embedding]}))
             with self.assertRaises(mv.TransientEmbeddingError):
                 await mv.get_embedding(session, "hello world")
+
+    async def test_migrate_table_packs_100_single_chunk_rows_into_bounded_embed_requests(self):
+        for embed_batch_size in (64, 16):
+            with self.subTest(embed_batch_size=embed_batch_size):
+                mv._clear_table_schema_cache()
+                mv._clear_ollama_embed_capability_cache()
+                claimed_rows = [
+                    {
+                        "id": i,
+                        "document": f"short doc {i}",
+                        "embedding_source_text": None,
+                        "embedding_started_at": "100.0",
+                        "embedding_attempts": 1,
+                    }
+                    for i in range(1, 101)
+                ]
+                persisted_embeddings = {}
+
+                def db_handler(query, params, rows=claimed_rows, persisted=persisted_embeddings):
+                    if "to_regclass" in query:
+                        return {"to_regclass": "memory_agent"}
+                    if "information_schema.columns" in query and "column_name=%s" in query:
+                        return None
+                    if "information_schema.columns" in query:
+                        return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+                    if "SELECT COUNT(*) as count" in query:
+                        return {"count": len(rows)}
+                    if "WITH claimed AS" in query:
+                        return rows
+                    if _is_bulk_embedding_update(query):
+                        for emb_str, row_id in zip(params[0], params[2]):
+                            persisted[row_id] = emb_str
+                    elif _is_single_embedding_update(query):
+                        persisted[params[2]] = params[0]
+                    return None
+
+                def embed_handler(url, payload, timeout):
+                    self.assertTrue(url.endswith("/api/embed"))
+                    inputs = payload["input"]
+                    self.assertLessEqual(len(inputs), embed_batch_size)
+                    embeddings = []
+                    for text in inputs:
+                        idx = int(text.rsplit(" ", 1)[1])
+                        embeddings.append([float(idx), 1.0])
+                    return FakeHTTPResponse(status=200, json_data={"embeddings": embeddings})
+
+                conn = FakeConnection(db_handler)
+                session = FakeHTTPSession(embed_handler)
+                saved_statuses = []
+
+                with (
+                    patch.object(mv, "BATCH_SIZE", 1000),
+                    patch.object(mv, "CONCURRENCY", 1),
+                    patch.object(mv, "EMBED_BATCH_SIZE", embed_batch_size),
+                    patch.object(mv, "COMMIT_BATCH_SIZE", 50),
+                    patch.object(mv, "STATUS_UPDATE_EVERY", 25),
+                    patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+                    patch.object(mv, "save_status", side_effect=saved_statuses.append),
+                    patch.object(mv.aiohttp, "ClientSession", return_value=session),
+                ):
+                    success_count = await mv.migrate_table("agent")
+
+                expected_requests = math.ceil(100 / embed_batch_size)
+                self.assertEqual(success_count, 100)
+                # Regression assertion: must pack into ceil(100 / EMBED_BATCH_SIZE) requests, not 100.
+                self.assertEqual(len(session.calls), expected_requests)
+                self.assertEqual(len(persisted_embeddings), 100)
+                for i in range(1, 101):
+                    self.assertEqual(persisted_embeddings[i], f"[{float(i)},1.0]")
+
+                progress_completed = [
+                    s["details"]["completed_in_batch"]
+                    for s in saved_statuses
+                    if isinstance(s.get("details"), dict) and "completed_in_batch" in s["details"]
+                ]
+                self.assertIn(100, progress_completed)
+                self.assertTrue(any(0 < c < 100 for c in progress_completed))
+
+    async def test_migrate_table_mixed_single_multi_chunk_oversized_and_empty_rows(self):
+        claimed_rows = [
+            {"id": 1, "document": "single-1", "embedding_source_text": None, "embedding_started_at": "100.0", "embedding_attempts": 1},
+            {"id": 2, "document": "multi-2", "embedding_source_text": None, "embedding_started_at": "100.0", "embedding_attempts": 1},
+            {"id": 3, "document": "   ", "embedding_source_text": None, "embedding_started_at": "100.0", "embedding_attempts": 1},
+            {"id": 4, "document": "single-4", "embedding_source_text": None, "embedding_started_at": "100.0", "embedding_attempts": 1},
+            {"id": 5, "document": "oversized-5", "embedding_source_text": None, "embedding_started_at": "100.0", "embedding_attempts": 1},
+            {"id": 6, "document": "multi-6", "embedding_source_text": None, "embedding_started_at": "100.0", "embedding_attempts": 1},
+            {"id": 7, "document": "single-7", "embedding_source_text": None, "embedding_started_at": "100.0", "embedding_attempts": 1},
+        ]
+        chunk_map = {
+            "single-1": ["r1c0"],
+            "multi-2": ["r2c0", "r2c1", "r2c2"],
+            "   ": [],
+            "single-4": ["r4c0"],
+            "oversized-5": ["r5c0", "r5c1", "r5c2", "r5c3", "r5c4", "r5c5"],
+            "multi-6": ["r6c0", "r6c1"],
+            "single-7": ["r7c0"],
+        }
+        vec_map = {
+            "r1c0": [1.0, 0.0],
+            "r2c0": [1.0, 0.0],
+            "r2c1": [0.0, 1.0],
+            "r2c2": [0.6, 0.8],
+            "r4c0": [0.0, 1.0],
+            "r5c0": [1.0, 0.0],
+            "r5c1": [0.8, 0.6],
+            "r5c2": [0.6, 0.8],
+            "r5c3": [0.0, 1.0],
+            "r5c4": [0.5, 0.5],
+            "r5c5": [0.2, 0.8],
+            "r6c0": [0.3, 0.4],
+            "r6c1": [0.4, 0.3],
+            "r7c0": [0.9, 0.1],
+        }
+        persisted_embeddings = {}
+        failed_rows = []
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            if _is_bulk_embedding_update(query):
+                for emb_str, row_id in zip(params[0], params[2]):
+                    persisted_embeddings[row_id] = emb_str
+            elif "SET embedding_status = %s" in query:
+                failed_rows.append((params[4], params[0], params[1], params[2]))
+            return None
+
+        def embed_handler(url, payload, timeout):
+            inputs = payload["input"]
+            self.assertLessEqual(len(inputs), 4)
+            return FakeHTTPResponse(status=200, json_data={"embeddings": [vec_map[c] for c in inputs]})
+
+        conn = FakeConnection(db_handler)
+        session = FakeHTTPSession(embed_handler)
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 4),
+            patch.object(mv, "split_embedding_text", side_effect=lambda text, *a, **kw: list(chunk_map[text])),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent")
+
+        self.assertEqual(success_count, 6)
+        # Expected request packing with EMBED_BATCH_SIZE=4:
+        # 1) [r1c0, r2c0, r2c1, r2c2] (rows 1+2 = 4 chunks, empty row 3 takes 0 chunks)
+        # 2) [r4c0] (flushed before oversized row 5)
+        # 3) [r5c0, r5c1, r5c2, r5c3] (oversized row 5 slice 1)
+        # 4) [r5c4, r5c5] (oversized row 5 slice 2)
+        # 5) [r6c0, r6c1, r7c0] (rows 6+7 = 3 chunks)
+        self.assertEqual(
+            [payload["input"] for _, payload, _ in session.calls],
+            [
+                ["r1c0", "r2c0", "r2c1", "r2c2"],
+                ["r4c0"],
+                ["r5c0", "r5c1", "r5c2", "r5c3"],
+                ["r5c4", "r5c5"],
+                ["r6c0", "r6c1", "r7c0"],
+            ],
+        )
+        # Verify exact average_embeddings match for every row.
+        for row_id, doc in ((1, "single-1"), (2, "multi-2"), (4, "single-4"), (5, "oversized-5"), (6, "multi-6"), (7, "single-7")):
+            expected = mv.average_embeddings([vec_map[c] for c in chunk_map[doc]])
+            self.assertEqual(persisted_embeddings[row_id], f"[{','.join(map(str, expected))}]")
+        # Empty row 3 marked permanently failed with retry_after=None.
+        self.assertEqual(len(failed_rows), 1)
+        self.assertEqual(failed_rows[0][0], 3)
+        self.assertEqual(failed_rows[0][1], "failed")
+        self.assertIsNone(failed_rows[0][3])
+
+    async def test_migrate_table_isolates_single_permanent_error_row_in_shared_micro_batch(self):
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"bad-unshrinkable-row-{i}" if i == 3 else f"healthy row {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1,
+            }
+            for i in range(1, 7)
+        ]
+        persisted_ids = []
+        failed_rows = []
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                persisted_ids.extend(row_ids)
+            if "SET embedding_status = %s" in query:
+                failed_rows.append((params[4], params[0], params[1], params[2]))
+            return None
+
+        def embed_handler(url, payload, timeout):
+            inputs = payload["input"]
+            if any("bad-unshrinkable" in item for item in inputs):
+                return FakeHTTPResponse(status=400, text_data="input exceeds context length")
+            return FakeHTTPResponse(status=200, json_data={"embeddings": [[0.4, 0.6] for _ in inputs]})
+
+        conn = FakeConnection(db_handler)
+        session = FakeHTTPSession(embed_handler)
+        saved_statuses = []
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 64),
+            patch.object(mv, "EMBED_RETRY_MIN_CHUNK", 256),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=saved_statuses.append),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent")
+
+        self.assertEqual(success_count, 5)
+        self.assertEqual(sorted(persisted_ids), [1, 2, 4, 5, 6])
+        self.assertEqual(len(failed_rows), 1)
+        row_id, next_status, err_msg, retry_after = failed_rows[0]
+        self.assertEqual(row_id, 3)
+        self.assertEqual(next_status, "failed")
+        self.assertIn("context length", err_msg.lower())
+        self.assertIsNone(retry_after)
+        self.assertEqual(saved_statuses[-1]["status"], "running")
+
+    async def test_migrate_table_cross_row_legacy_api_embeddings_fallback(self):
+        mv._clear_ollama_embed_capability_cache()
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"legacy row {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1,
+            }
+            for i in range(1, 6)
+        ]
+        persisted_ids = []
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                persisted_ids.extend(row_ids)
+            return None
+
+        def embed_handler(url, payload, timeout):
+            if url.endswith("/api/embed"):
+                return FakeHTTPResponse(status=404, text_data="404 page not found")
+            if url.endswith("/api/embeddings"):
+                return FakeHTTPResponse(status=200, json_data={"embedding": [0.25, 0.75]})
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        conn = FakeConnection(db_handler)
+        session = FakeHTTPSession(embed_handler)
+
+        with (
+            patch.object(mv, "OLLAMA_HOST", "http://legacy-ollama-host:11434"),
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 64),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent")
+
+        self.assertEqual(success_count, 5)
+        self.assertEqual(persisted_ids, [1, 2, 3, 4, 5])
+        self.assertIn("http://legacy-ollama-host:11434", mv._ollama_embed_unsupported_hosts)
+        paths = [url.split(":11434", 1)[1] for url, _, _ in session.calls]
+        self.assertEqual(paths, ["/api/embed"] + ["/api/embeddings"] * 5)
+
+    async def test_migrate_table_cross_row_graceful_shutdown_flushes_before_releasing_remaining_groups(self):
+        mv._clear_table_schema_cache()
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"row {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 2,
+            }
+            for i in range(1, 21)
+        ]
+        shutdown_event = asyncio.Event()
+        staged_embed_ids = []
+        staged_releases = []
+        committed_embed_ids = []
+        committed_releases = []
+        timeline = []
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                staged_embed_ids.extend(row_ids)
+            if "SET embedding_status = 'retry'" in query and "embedding_attempts = %s" in query:
+                staged_releases.append((params[4], params[3], params[0]))
+            return None
+
+        class _TimelineConn(FakeConnection):
+            def commit(self):
+                if staged_embed_ids:
+                    committed_embed_ids.extend(staged_embed_ids)
+                    timeline.append(("embed_commit", len(staged_embed_ids)))
+                    staged_embed_ids.clear()
+                if staged_releases:
+                    committed_releases.extend(staged_releases)
+                    timeline.append(("release_commit", len(staged_releases)))
+                    staged_releases.clear()
+                super().commit()
+
+        class _FakeRedis:
+            def set(self, key, value):
+                timeline.append(("cache_invalidate", key))
+
+        def embed_handler(url, payload, timeout):
+            # Trigger shutdown during the first micro-batch (rows 1..8)
+            shutdown_event.set()
+            return FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.9] for _ in payload["input"]]})
+
+        conn = _TimelineConn(db_handler)
+        fake_redis = _FakeRedis()
+        session = FakeHTTPSession(embed_handler)
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 8),
+            patch.object(mv, "COMMIT_BATCH_SIZE", 50),
+            patch.object(mv, "redis_client", fake_redis),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent", shutdown_event=shutdown_event)
+
+        self.assertEqual(success_count, 8)
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(committed_embed_ids, list(range(1, 9)))
+        self.assertEqual(
+            committed_releases,
+            [(i, 1, "Worker shutdown requested") for i in range(9, 21)],
+        )
+        self.assertEqual(
+            timeline,
+            [
+                ("embed_commit", 8),
+                ("cache_invalidate", "memorex:search:gen:agent"),
+                ("release_commit", 12),
+            ],
+        )
+
+    async def test_migrate_table_cross_row_circuit_breaker_counts_once_per_group_and_releases_remaining(self):
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"row {i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1,
+            }
+            for i in range(1, 21)
+        ]
+        retried_rows = []
+        released_rows = []
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            if "SET embedding_status = 'retry'" in query and "embedding_attempts = %s" in query:
+                released_rows.append((params[4], params[3]))
+            elif "SET embedding_status = %s" in query:
+                retried_rows.append((params[4], params[0]))
+            return None
+
+        conn = FakeConnection(db_handler)
+        session = FakeHTTPSession(FakeHTTPResponse(status=404, text_data='{"error":"model not found"}'))
+        saved_statuses = []
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 4),
+            patch.object(mv, "EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD", 3),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=saved_statuses.append),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent")
+
+        # 20 rows packed into 5 groups of 4.
+        # Groups 1, 2, 3 fail with 404 (1 provider failure recorded per group -> trips breaker at 3).
+        # Groups 4, 5 (rows 13..20) are skipped and released with attempts restored to 0.
+        self.assertEqual(success_count, 0)
+        self.assertEqual(len(session.calls), 3)
+        self.assertEqual(retried_rows, [(i, "retry") for i in range(1, 13)])
+        self.assertEqual(released_rows, [(i, 0) for i in range(13, 21)])
+        self.assertEqual(saved_statuses[-1]["status"], "degraded")
+        self.assertTrue(saved_statuses[-1]["details"]["circuit_breaker_tripped"])
+        self.assertEqual(saved_statuses[-1]["details"]["consecutive_provider_4xx_failures"], 3)
+        self.assertEqual(saved_statuses[-1]["details"]["released_in_batch"], 8)
 
 if __name__ == "__main__":
     unittest.main()
