@@ -105,7 +105,7 @@ globalThis.fetch = async (input, init) => {
 		}
 
 		if (body.action === 'asof') {
-			if (args.at !== '2026-04-01' || args.person !== 'Riley') {
+			if (args.at !== '2026-04-01' || args.person !== 'Riley' || args.limit !== undefined) {
 				return new Response(JSON.stringify({ error: 'unexpected asof args', args }), { status: 400 });
 			}
 			return new Response(JSON.stringify({
@@ -140,6 +140,9 @@ globalThis.fetch = async (input, init) => {
 		}
 
 		if (body.action === 'history') {
+			if (args.limit !== 50) {
+				return new Response(JSON.stringify({ error: 'expected limit: 50 on history', args }), { status: 400 });
+			}
 			if (args.project === 'Atlas') {
 				return new Response(JSON.stringify({
 					items: [

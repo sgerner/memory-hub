@@ -1,7 +1,9 @@
 import os
 import re
 import copy
+import concurrent.futures
 import contextlib
+from collections import deque
 import fcntl
 import signal
 import ssl
@@ -69,7 +71,16 @@ def _parse_non_negative_float_env(name, default):
 
 STATE_FLUSH_INTERVAL = _parse_positive_int_env("STATE_FLUSH_INTERVAL", 50)
 STATE_FLUSH_MAX_SECONDS = _parse_non_negative_float_env("STATE_FLUSH_MAX_SECONDS", 5.0)
+EMAIL_MEMORY_CONCURRENCY = _parse_positive_int_env("EMAIL_MEMORY_CONCURRENCY", 8)
 _shutdown_requested = False
+
+
+def _resolve_memory_concurrency(concurrency=None):
+    raw = EMAIL_MEMORY_CONCURRENCY if concurrency is None else concurrency
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 8
 
 
 def _handle_shutdown_signal(signum, _frame):
@@ -113,7 +124,21 @@ BACKFILL_PAGE_SIZE = 250
 BACKFILL_FETCH_CHUNK_SIZE = 50
 _MAX_REFERENCES = 200
 
+def _configure_session_pool(target_session, pool_size):
+    try:
+        from requests.adapters import HTTPAdapter
+    except Exception:
+        return
+    if not hasattr(target_session, "mount"):
+        return
+    effective_pool_size = max(10, int(pool_size))
+    adapter = HTTPAdapter(pool_connections=effective_pool_size, pool_maxsize=effective_pool_size)
+    target_session.mount("http://", adapter)
+    target_session.mount("https://", adapter)
+
+
 session = requests.Session()
+_configure_session_pool(session, EMAIL_MEMORY_CONCURRENCY)
 session.headers.update({"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"})
 
 
@@ -1854,152 +1879,603 @@ def process_account(account, settings):
                     candidates,
                     key=lambda candidate: candidate["kind"] != "quarantine",
                 )
-                for candidate_index, candidate in enumerate(ordered_candidates):
-                    if _shutdown_requested:
-                        break
+                quarantine_candidates = [
+                    candidate for candidate in ordered_candidates
+                    if candidate["kind"] == "quarantine"
+                ]
+                normal_candidates = [
+                    candidate for candidate in ordered_candidates
+                    if candidate["kind"] != "quarantine"
+                ]
+                memory_concurrency = _resolve_memory_concurrency()
+
+                def commit_header_parse_error(candidate):
                     folder_name = candidate["folder"]
                     folder_kind = candidate["kind"]
+                    uid = candidate["summary"]["uid"]
+                    uidvalidity = candidate["uidvalidity"]
+                    header_parse_error = candidate["header_parse_error"]
+                    operation = "delete" if folder_kind == "quarantine" else "ingest"
+                    error_detail = sanitize_str(
+                        f"Header parse error ({type(header_parse_error).__name__}): {header_parse_error}"
+                    )
+                    persist_permanent_failure(
+                        folder_name=folder_name,
+                        uidvalidity=uidvalidity,
+                        uid=uid,
+                        operation=operation,
+                        error=error_detail,
+                        subject="",
+                        message_id="",
+                    )
+                    failed_messages.append({
+                        "folder": folder_name,
+                        "uid": uid,
+                        "uidvalidity": uidvalidity,
+                        "operation": operation,
+                        "error": error_detail,
+                    })
+                    save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                    logger.error(
+                        "Dead-lettered email UID %s in %s after header parse error: %s",
+                        uid,
+                        folder_name,
+                        type(header_parse_error).__name__,
+                    )
+
+                def commit_body_parse_error(candidate, parse_error):
+                    folder_name = candidate["folder"]
                     summary = candidate["summary"]
                     uid = summary["uid"]
                     uidvalidity = candidate["uidvalidity"]
-                    if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
-                        continue
-                    header_parse_error = candidate.get("header_parse_error")
-                    if header_parse_error is not None:
-                        operation = "delete" if folder_kind == "quarantine" else "ingest"
-                        error_detail = sanitize_str(
-                            f"Header parse error ({type(header_parse_error).__name__}): {header_parse_error}"
-                        )
+                    error_detail = sanitize_str(
+                        f"Parse error ({type(parse_error).__name__}): {parse_error}"
+                    )
+                    persist_permanent_failure(
+                        folder_name=folder_name,
+                        uidvalidity=uidvalidity,
+                        uid=uid,
+                        operation="ingest",
+                        error=error_detail,
+                        subject=summary["subject"],
+                        message_id=summary["message_id"],
+                    )
+                    failed_messages.append({
+                        "folder": folder_name,
+                        "uid": uid,
+                        "uidvalidity": uidvalidity,
+                        "operation": "ingest",
+                        "error": error_detail,
+                    })
+                    save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                    logger.error(
+                        "Dead-lettered email UID %s in %s after parse error: %s",
+                        uid,
+                        folder_name,
+                        type(parse_error).__name__,
+                    )
+
+                def commit_delete_outcome(candidate, key, delete_result):
+                    nonlocal messages_processed
+                    folder_name = candidate["folder"]
+                    summary = candidate["summary"]
+                    uid = summary["uid"]
+                    uidvalidity = candidate["uidvalidity"]
+                    if delete_result.status == PUSH_OK:
+                        save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                        if key:
+                            purged_message_ids.add(key)
+                        messages_processed += 1
+                        return None
+                    if delete_result.status == PERMANENT_FAILURE:
                         persist_permanent_failure(
                             folder_name=folder_name,
                             uidvalidity=uidvalidity,
                             uid=uid,
-                            operation=operation,
-                            error=error_detail,
-                            subject="",
-                            message_id="",
+                            operation="delete",
+                            error=delete_result.error,
+                            subject=summary["subject"],
+                            message_id=summary["message_id"],
                         )
                         failed_messages.append({
                             "folder": folder_name,
                             "uid": uid,
                             "uidvalidity": uidvalidity,
-                            "operation": operation,
-                            "error": error_detail,
+                            "operation": "delete",
+                            "error": delete_result.error,
                         })
                         save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
                         logger.error(
-                            "Dead-lettered email UID %s in %s after header parse error: %s",
+                            "Dead-lettered quarantine email UID %s in %s after permanent backend error: %s",
                             uid,
                             folder_name,
-                            type(header_parse_error).__name__,
+                            delete_result.error,
                         )
-                        continue
-                    key = message_dedupe_key(summary)
+                        return None
+                    return delete_result
 
-                    if folder_kind == "quarantine":
-                        if key and key in purged_message_ids:
-                            save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
-                            deduplicated += 1
-                            continue
-                        delete_result = _normalize_push_result(delete_from_memory({
-                            "account_name": name,
+                def commit_push_outcome(candidate, key, parsed_email, push_result):
+                    nonlocal messages_processed
+                    folder_name = candidate["folder"]
+                    uid = candidate["summary"]["uid"]
+                    uidvalidity = candidate["uidvalidity"]
+                    message_id = parsed_email["message_id"]
+                    if push_result.status == PUSH_OK:
+                        save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                        if key or message_id:
+                            seen_message_ids.add(key or message_id)
+                        messages_processed += 1
+                        return None
+                    if push_result.status == PERMANENT_FAILURE:
+                        persist_permanent_failure(
+                            folder_name=folder_name,
+                            uidvalidity=uidvalidity,
+                            uid=uid,
+                            operation="ingest",
+                            error=push_result.error,
+                            subject=parsed_email["subject"],
+                            message_id=message_id,
+                        )
+                        failed_messages.append({
+                            "folder": folder_name,
                             "uid": uid,
                             "uidvalidity": uidvalidity,
-                            "subject": summary["subject"],
-                            "from": summary["from"],
-                            "to": summary["to"],
-                            "date": summary["date"],
-                            "folder": folder_name,
-                            "message_id": summary["message_id"],
-                            "reason": "quarantine folder",
-                        }))
-                        if delete_result.status == PUSH_OK:
-                            save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                            "operation": "ingest",
+                            "error": push_result.error,
+                        })
+                        save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                        logger.error(
+                            "Dead-lettered email UID %s in %s after permanent backend error: %s",
+                            uid,
+                            folder_name,
+                            push_result.error,
+                        )
+                        return None
+                    return push_result
+
+                def build_delete_payload(candidate):
+                    summary = candidate["summary"]
+                    return {
+                        "account_name": name,
+                        "uid": summary["uid"],
+                        "uidvalidity": candidate["uidvalidity"],
+                        "subject": summary["subject"],
+                        "from": summary["from"],
+                        "to": summary["to"],
+                        "date": summary["date"],
+                        "folder": candidate["folder"],
+                        "message_id": summary["message_id"],
+                        "reason": "quarantine folder",
+                    }
+
+                def build_push_payload(candidate, parsed_email):
+                    return {
+                        "account_name": name,
+                        "uid": candidate["summary"]["uid"],
+                        "uidvalidity": candidate["uidvalidity"],
+                        "folder": candidate["folder"],
+                        "content_limit": content_limit,
+                        **parsed_email,
+                    }
+
+                def run_bounded_delete_phase(executor):
+                    nonlocal deduplicated
+                    if not quarantine_candidates:
+                        return None
+                    if executor is None:
+                        for candidate in quarantine_candidates:
+                            if _shutdown_requested:
+                                break
+                            folder_name = candidate["folder"]
+                            uid = candidate["summary"]["uid"]
+                            uidvalidity = candidate["uidvalidity"]
+                            if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
+                                continue
+                            if candidate.get("header_parse_error") is not None:
+                                commit_header_parse_error(candidate)
+                                continue
+                            key = message_dedupe_key(candidate["summary"])
+                            if key and key in purged_message_ids:
+                                save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                                deduplicated += 1
+                                continue
+                            delete_result = _normalize_push_result(delete_from_memory(build_delete_payload(candidate)))
+                            deferred_result = commit_delete_outcome(candidate, key, delete_result)
+                            if deferred_result is not None:
+                                return deferred_result
+                        return None
+
+                    planned_purge_keys = set(purged_message_ids)
+                    stop_submitting = threading.Event()
+                    pending_items = deque()
+                    active_futures = set()
+                    next_idx = 0
+                    transient_failure = None
+
+                    def _delete_task(payload):
+                        result = _normalize_push_result(delete_from_memory(payload))
+                        if result.status not in (PUSH_OK, PERMANENT_FAILURE):
+                            stop_submitting.set()
+                        return result
+
+                    def _commit_ready_head():
+                        nonlocal deduplicated, transient_failure
+                        while pending_items:
+                            item = pending_items[0]
+                            item_kind = item[0]
+                            if item_kind == "delete":
+                                _, candidate, key, fut = item
+                                if not fut.done():
+                                    break
+                                pending_items.popleft()
+                                delete_result = fut.result()
+                                deferred_result = commit_delete_outcome(candidate, key, delete_result)
+                                if deferred_result is not None:
+                                    transient_failure = deferred_result
+                                    stop_submitting.set()
+                                    return True
+                            elif item_kind == "header_parse_error":
+                                pending_items.popleft()
+                                commit_header_parse_error(item[1])
+                            elif item_kind == "duplicate":
+                                _, candidate, key = item
+                                pending_items.popleft()
+                                folder_name = candidate["folder"]
+                                uid = candidate["summary"]["uid"]
+                                uidvalidity = candidate["uidvalidity"]
+                                if key and key in purged_message_ids:
+                                    save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                                    deduplicated += 1
+                                elif not stop_submitting.is_set() and not _shutdown_requested:
+                                    delete_result = _normalize_push_result(delete_from_memory(build_delete_payload(candidate)))
+                                    deferred_result = commit_delete_outcome(candidate, key, delete_result)
+                                    if deferred_result is not None:
+                                        transient_failure = deferred_result
+                                        stop_submitting.set()
+                                        return True
+                        return False
+
+                    while True:
+                        if _shutdown_requested:
+                            stop_submitting.set()
+
+                        while (
+                            next_idx < len(quarantine_candidates)
+                            and not stop_submitting.is_set()
+                            and not _shutdown_requested
+                            and len(active_futures) < memory_concurrency
+                        ):
+                            candidate = quarantine_candidates[next_idx]
+                            next_idx += 1
+                            folder_name = candidate["folder"]
+                            uid = candidate["summary"]["uid"]
+                            if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
+                                continue
+                            if candidate.get("header_parse_error") is not None:
+                                pending_items.append(("header_parse_error", candidate))
+                                continue
+                            key = message_dedupe_key(candidate["summary"])
+                            if key and key in planned_purge_keys:
+                                pending_items.append(("duplicate", candidate, key))
+                                continue
                             if key:
-                                purged_message_ids.add(key)
-                            messages_processed += 1
-                            continue
-                        if delete_result.status == PERMANENT_FAILURE:
-                            persist_permanent_failure(
-                                folder_name=folder_name,
-                                uidvalidity=uidvalidity,
-                                uid=uid,
-                                operation="delete",
-                                error=delete_result.error,
-                                subject=summary["subject"],
-                                message_id=summary["message_id"],
-                            )
-                            failed_messages.append({
-                                "folder": folder_name,
-                                "uid": uid,
-                                "uidvalidity": uidvalidity,
-                                "operation": "delete",
-                                "error": delete_result.error,
-                            })
-                            save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
-                            logger.error(
-                                "Dead-lettered quarantine email UID %s in %s after permanent backend error: %s",
-                                uid,
-                                folder_name,
-                                delete_result.error,
-                            )
+                                planned_purge_keys.add(key)
+                            fut = executor.submit(_delete_task, build_delete_payload(candidate))
+                            active_futures.add(fut)
+                            pending_items.append(("delete", candidate, key, fut))
+
+                        if _commit_ready_head():
+                            break
+
+                        if not active_futures:
+                            if next_idx >= len(quarantine_candidates) or stop_submitting.is_set() or _shutdown_requested:
+                                break
                             continue
 
+                        done, _ = concurrent.futures.wait(
+                            active_futures,
+                            return_when=concurrent.futures.FIRST_COMPLETED,
+                        )
+                        for fut in done:
+                            active_futures.discard(fut)
+                            try:
+                                res = fut.result()
+                            except Exception:
+                                stop_submitting.set()
+                            else:
+                                if res.status not in (PUSH_OK, PERMANENT_FAILURE):
+                                    stop_submitting.set()
+
+                        if _commit_ready_head():
+                            break
+
+                    if active_futures:
+                        concurrent.futures.wait(active_futures)
+                    return transient_failure
+
+                def run_bounded_normal_chunk(executor, prepared_items):
+                    nonlocal deduplicated
+                    if not prepared_items:
+                        return None
+                    if executor is None:
+                        for item in prepared_items:
+                            if _shutdown_requested:
+                                break
+                            item_kind = item[0]
+                            if item_kind == "header_parse_error":
+                                commit_header_parse_error(item[1])
+                            elif item_kind == "parse_error":
+                                commit_body_parse_error(item[1], item[2])
+                            elif item_kind == "duplicate":
+                                _, candidate, key = item
+                                folder_name = candidate["folder"]
+                                uid = candidate["summary"]["uid"]
+                                uidvalidity = candidate["uidvalidity"]
+                                if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
+                                    continue
+                                if key and (key in seen_message_ids or key in quarantine_keys):
+                                    save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                                    deduplicated += 1
+                            elif item_kind == "push":
+                                _, candidate, key, parsed_email = item
+                                folder_name = candidate["folder"]
+                                uid = candidate["summary"]["uid"]
+                                if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
+                                    continue
+                                try:
+                                    push_result = _normalize_push_result(
+                                        push_to_memory(build_push_payload(candidate, parsed_email))
+                                    )
+                                    deferred_result = commit_push_outcome(candidate, key, parsed_email, push_result)
+                                    if deferred_result is not None:
+                                        return deferred_result
+                                except DeadLetterLedgerError:
+                                    raise
+                                except Exception as error:
+                                    logger.error("Error processing email UID %s in %s: %s", uid, folder_name, type(error).__name__)
+                                    blocked_folders[folder_name] = f"UID {uid}: {sanitize_worker_error(name, error)}"
+                                    blocked_from_uid[folder_name] = uid
+                                    break
+                        return None
+
+                    stop_submitting = threading.Event()
+                    pending_items = deque()
+                    active_futures = set()
+                    next_idx = 0
+                    transient_failure = None
+
+                    def _push_task(payload):
+                        result = _normalize_push_result(push_to_memory(payload))
+                        if result.status not in (PUSH_OK, PERMANENT_FAILURE):
+                            stop_submitting.set()
+                        return result
+
+                    def _commit_ready_head():
+                        nonlocal deduplicated, transient_failure
+                        while pending_items:
+                            item = pending_items[0]
+                            item_kind = item[0]
+                            if item_kind == "push":
+                                _, candidate, key, parsed_email, fut = item
+                                if not fut.done():
+                                    break
+                                pending_items.popleft()
+                                folder_name = candidate["folder"]
+                                uid = candidate["summary"]["uid"]
+                                if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
+                                    continue
+                                try:
+                                    push_result = fut.result()
+                                except DeadLetterLedgerError:
+                                    raise
+                                except Exception as error:
+                                    logger.error("Error processing email UID %s in %s: %s", uid, folder_name, type(error).__name__)
+                                    blocked_folders[folder_name] = f"UID {uid}: {sanitize_worker_error(name, error)}"
+                                    blocked_from_uid[folder_name] = uid
+                                    stop_submitting.set()
+                                    return True
+                                deferred_result = commit_push_outcome(candidate, key, parsed_email, push_result)
+                                if deferred_result is not None:
+                                    transient_failure = deferred_result
+                                    stop_submitting.set()
+                                    return True
+                            elif item_kind == "header_parse_error":
+                                candidate = item[1]
+                                pending_items.popleft()
+                                folder_name = candidate["folder"]
+                                uid = candidate["summary"]["uid"]
+                                if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
+                                    continue
+                                commit_header_parse_error(candidate)
+                            elif item_kind == "parse_error":
+                                _, candidate, parse_error = item
+                                pending_items.popleft()
+                                folder_name = candidate["folder"]
+                                uid = candidate["summary"]["uid"]
+                                if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
+                                    continue
+                                commit_body_parse_error(candidate, parse_error)
+                            elif item_kind == "duplicate":
+                                _, candidate, key = item
+                                pending_items.popleft()
+                                folder_name = candidate["folder"]
+                                uid = candidate["summary"]["uid"]
+                                uidvalidity = candidate["uidvalidity"]
+                                if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
+                                    continue
+                                if key and (key in seen_message_ids or key in quarantine_keys):
+                                    save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                                    deduplicated += 1
+                                elif not stop_submitting.is_set() and not _shutdown_requested:
+                                    # Earlier duplicate permanently failed; fetch and push this copy synchronously.
+                                    try:
+                                        msg_data = body_cache.pop(uid, None)
+                                        if msg_data is None:
+                                            msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
+                                        parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
+                                        push_result = _normalize_push_result(
+                                            push_to_memory(build_push_payload(candidate, parsed_email))
+                                        )
+                                        deferred_result = commit_push_outcome(candidate, key, parsed_email, push_result)
+                                        if deferred_result is not None:
+                                            transient_failure = deferred_result
+                                            stop_submitting.set()
+                                            return True
+                                    except DeadLetterLedgerError:
+                                        raise
+                                    except Exception as error:
+                                        logger.error("Error processing email UID %s in %s: %s", uid, folder_name, type(error).__name__)
+                                        blocked_folders[folder_name] = f"UID {uid}: {sanitize_worker_error(name, error)}"
+                                        blocked_from_uid[folder_name] = uid
+                                        stop_submitting.set()
+                                        return True
+                        return False
+
+                    while True:
+                        if _shutdown_requested:
+                            stop_submitting.set()
+
+                        while (
+                            next_idx < len(prepared_items)
+                            and not stop_submitting.is_set()
+                            and not _shutdown_requested
+                            and len(active_futures) < memory_concurrency
+                        ):
+                            item = prepared_items[next_idx]
+                            next_idx += 1
+                            if item[0] == "push":
+                                _, candidate, key, parsed_email = item
+                                fut = executor.submit(_push_task, build_push_payload(candidate, parsed_email))
+                                active_futures.add(fut)
+                                pending_items.append(("push", candidate, key, parsed_email, fut))
+                            else:
+                                pending_items.append(item)
+
+                        if _commit_ready_head():
+                            break
+
+                        if not active_futures:
+                            if next_idx >= len(prepared_items) or stop_submitting.is_set() or _shutdown_requested:
+                                break
+                            continue
+
+                        done, _ = concurrent.futures.wait(
+                            active_futures,
+                            return_when=concurrent.futures.FIRST_COMPLETED,
+                        )
+                        for fut in done:
+                            active_futures.discard(fut)
+                            try:
+                                res = fut.result()
+                            except Exception:
+                                stop_submitting.set()
+                            else:
+                                if res.status not in (PUSH_OK, PERMANENT_FAILURE):
+                                    stop_submitting.set()
+
+                        if _commit_ready_head():
+                            break
+
+                    if active_futures:
+                        concurrent.futures.wait(active_futures)
+                    return transient_failure
+
+                executor_cm = (
+                    concurrent.futures.ThreadPoolExecutor(max_workers=memory_concurrency)
+                    if memory_concurrency > 1
+                    else contextlib.nullcontext(None)
+                )
+                with executor_cm as memory_executor:
+                    # Phase 1: complete all quarantine deletes before any normal pushes begin.
+                    quarantine_deferred = run_bounded_delete_phase(memory_executor)
+                    if quarantine_deferred is not None:
                         checkpointer.flush()
                         deferred_status(
                             name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
-                            reason=delete_result.error,
+                            reason=quarantine_deferred.error,
                             failed_messages=failed_messages,
                             dead_letter_count=current_dead_letter_count(),
                         )
                         return True
 
-                    if key and (key in seen_message_ids or key in quarantine_keys):
-                        save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
-                        deduplicated += 1
-                        continue
+                    # Phase 2: fetch normal bodies in IMAP chunks on the main thread,
+                    # parse them on the main thread, and overlap memory pushes.
+                    normal_idx = 0
+                    while normal_idx < len(normal_candidates):
+                        if _shutdown_requested:
+                            break
+                        candidate = normal_candidates[normal_idx]
+                        folder_name = candidate["folder"]
+                        summary = candidate["summary"]
+                        uid = summary["uid"]
+                        uidvalidity = candidate["uidvalidity"]
+                        if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
+                            normal_idx += 1
+                            continue
+                        if candidate.get("header_parse_error") is not None:
+                            commit_header_parse_error(candidate)
+                            normal_idx += 1
+                            continue
+                        key = message_dedupe_key(summary)
+                        if key and (key in seen_message_ids or key in quarantine_keys):
+                            save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
+                            deduplicated += 1
+                            normal_idx += 1
+                            continue
 
-                    if selected_folder != folder_name:
-                        selected = client.select_folder(folder_name, readonly=True)
-                        if str(selected[b'UIDVALIDITY']) != uidvalidity:
-                            logger.warning("UIDVALIDITY changed during scan of %s; deferring account", folder_name)
-                            checkpointer.flush()
-                            deferred_status(
-                                name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
-                                "UIDVALIDITY changed during scan; remaining email messages were deferred.",
-                                failed_messages=failed_messages,
-                                dead_letter_count=current_dead_letter_count(),
-                            )
-                            return True
-                        selected_folder = folder_name
-                        body_cache.clear()
+                        if selected_folder != folder_name:
+                            selected = client.select_folder(folder_name, readonly=True)
+                            if str(selected[b'UIDVALIDITY']) != uidvalidity:
+                                logger.warning("UIDVALIDITY changed during scan of %s; deferring account", folder_name)
+                                checkpointer.flush()
+                                deferred_status(
+                                    name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
+                                    "UIDVALIDITY changed during scan; remaining email messages were deferred.",
+                                    failed_messages=failed_messages,
+                                    dead_letter_count=current_dead_letter_count(),
+                                )
+                                return True
+                            selected_folder = folder_name
+                            body_cache.clear()
 
-                    if uid not in body_cache and folder_name not in batch_disabled:
+                        # Collect a contiguous chunk of candidates for this folder up to
+                        # DEFAULT_BODY_FETCH_CHUNK_SIZE unique body fetches.
+                        chunk_candidates = []
                         chunk_uids = []
                         planned_keys = set()
-                        for upcoming in ordered_candidates[candidate_index:]:
-                            if upcoming["kind"] != "normal" or upcoming["folder"] != folder_name:
+                        scan_idx = normal_idx
+                        while scan_idx < len(normal_candidates):
+                            upcoming = normal_candidates[scan_idx]
+                            if upcoming["folder"] != folder_name:
+                                break
+                            upcoming_uid = upcoming["summary"]["uid"]
+                            if folder_name in blocked_from_uid and upcoming_uid >= blocked_from_uid[folder_name]:
                                 break
                             if upcoming.get("header_parse_error") is not None:
+                                chunk_candidates.append(upcoming)
+                                scan_idx += 1
                                 continue
-                            upcoming_summary = upcoming["summary"]
-                            upcoming_uid = upcoming_summary["uid"]
-                            upcoming_key = message_dedupe_key(upcoming_summary)
+                            upcoming_key = message_dedupe_key(upcoming["summary"])
                             if upcoming_key and (
                                 upcoming_key in seen_message_ids
                                 or upcoming_key in quarantine_keys
                                 or upcoming_key in planned_keys
                             ):
+                                chunk_candidates.append(upcoming)
+                                scan_idx += 1
                                 continue
-                            if upcoming_uid in body_cache:
-                                continue
-                            chunk_uids.append(upcoming_uid)
-                            if upcoming_key:
-                                planned_keys.add(upcoming_key)
                             if len(chunk_uids) >= DEFAULT_BODY_FETCH_CHUNK_SIZE:
                                 break
+                            if upcoming_uid not in body_cache:
+                                chunk_uids.append(upcoming_uid)
+                            if upcoming_key:
+                                planned_keys.add(upcoming_key)
+                            chunk_candidates.append(upcoming)
+                            scan_idx += 1
+                            if folder_name in batch_disabled:
+                                break
 
-                        if len(chunk_uids) > 1:
+                        if len(chunk_uids) > 1 and folder_name not in batch_disabled:
                             try:
                                 fetched_bodies = fetch_message_bodies(client, chunk_uids)
                                 if isinstance(fetched_bodies, dict):
@@ -2013,94 +2489,66 @@ def process_account(account, settings):
                                     type(error).__name__,
                                 )
 
-                    try:
-                        msg_data = body_cache.pop(uid, None)
-                        if msg_data is None:
-                            msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
-                        try:
-                            parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
-                        except Exception as parse_error:
-                            error_detail = sanitize_str(
-                                f"Parse error ({type(parse_error).__name__}): {parse_error}"
-                            )
-                            persist_permanent_failure(
-                                folder_name=folder_name,
-                                uidvalidity=uidvalidity,
-                                uid=uid,
-                                operation="ingest",
-                                error=error_detail,
-                                subject=summary["subject"],
-                                message_id=summary["message_id"],
-                            )
-                            failed_messages.append({
-                                "folder": folder_name,
-                                "uid": uid,
-                                "uidvalidity": uidvalidity,
-                                "operation": "ingest",
-                                "error": error_detail,
-                            })
-                            save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
-                            logger.error(
-                                "Dead-lettered email UID %s in %s after parse error: %s",
-                                uid,
-                                folder_name,
-                                type(parse_error).__name__,
-                            )
-                            continue
-                        message_id = parsed_email["message_id"]
+                        # Prepare parsed payloads on the main thread (IMAPClient is not thread-safe).
+                        prepared_items = []
+                        chunk_planned_keys = set()
+                        for chunk_candidate in chunk_candidates:
+                            if _shutdown_requested:
+                                break
+                            c_uid = chunk_candidate["summary"]["uid"]
+                            if folder_name in blocked_from_uid and c_uid >= blocked_from_uid[folder_name]:
+                                break
+                            if chunk_candidate.get("header_parse_error") is not None:
+                                prepared_items.append(("header_parse_error", chunk_candidate))
+                                continue
+                            c_key = message_dedupe_key(chunk_candidate["summary"])
+                            if c_key and (
+                                c_key in seen_message_ids
+                                or c_key in quarantine_keys
+                                or c_key in chunk_planned_keys
+                            ):
+                                prepared_items.append(("duplicate", chunk_candidate, c_key))
+                                continue
+                            try:
+                                msg_data = body_cache.pop(c_uid, None)
+                                if msg_data is None:
+                                    msg_data = client.fetch([c_uid], BODY_FETCH_ITEMS)[c_uid]
+                                try:
+                                    parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
+                                except Exception as parse_error:
+                                    prepared_items.append(("parse_error", chunk_candidate, parse_error))
+                                    continue
+                                effective_key = c_key or parsed_email["message_id"]
+                                if effective_key and (
+                                    effective_key in seen_message_ids
+                                    or effective_key in quarantine_keys
+                                    or effective_key in chunk_planned_keys
+                                ):
+                                    prepared_items.append(("duplicate", chunk_candidate, effective_key))
+                                    continue
+                                if effective_key:
+                                    chunk_planned_keys.add(effective_key)
+                                prepared_items.append(("push", chunk_candidate, c_key, parsed_email))
+                            except DeadLetterLedgerError:
+                                raise
+                            except Exception as error:
+                                logger.error("Error processing email UID %s in %s: %s", c_uid, folder_name, type(error).__name__)
+                                blocked_folders[folder_name] = f"UID {c_uid}: {sanitize_worker_error(name, error)}"
+                                blocked_from_uid[folder_name] = c_uid
+                                break
 
-                        push_result = _normalize_push_result(push_to_memory({
-                            "account_name": name,
-                            "uid": uid,
-                            "uidvalidity": uidvalidity,
-                            "folder": folder_name,
-                            "content_limit": content_limit,
-                            **parsed_email,
-                        }))
-                        if push_result.status == PUSH_OK:
-                            save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
-                            if key or message_id:
-                                seen_message_ids.add(key or message_id)
-                            messages_processed += 1
-                        elif push_result.status == PERMANENT_FAILURE:
-                            persist_permanent_failure(
-                                folder_name=folder_name,
-                                uidvalidity=uidvalidity,
-                                uid=uid,
-                                operation="ingest",
-                                error=push_result.error,
-                                subject=parsed_email["subject"],
-                                message_id=message_id,
-                            )
-                            failed_messages.append({
-                                "folder": folder_name,
-                                "uid": uid,
-                                "uidvalidity": uidvalidity,
-                                "operation": "ingest",
-                                "error": push_result.error,
-                            })
-                            save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
-                            logger.error(
-                                "Dead-lettered email UID %s in %s after permanent backend error: %s",
-                                uid,
-                                folder_name,
-                                push_result.error,
-                            )
-                        else:
+                        chunk_deferred = run_bounded_normal_chunk(memory_executor, prepared_items)
+                        if chunk_deferred is not None:
                             checkpointer.flush()
                             deferred_status(
                                 name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
-                                reason=push_result.error,
+                                reason=chunk_deferred.error,
                                 failed_messages=failed_messages,
                                 dead_letter_count=current_dead_letter_count(),
                             )
                             return True
-                    except DeadLetterLedgerError:
-                        raise
-                    except Exception as error:
-                        logger.error("Error processing email UID %s in %s: %s", uid, folder_name, type(error).__name__)
-                        blocked_folders[folder_name] = f"UID {uid}: {sanitize_worker_error(name, error)}"
-                        blocked_from_uid[folder_name] = uid
+
+                        normal_idx = scan_idx
 
         except Exception as error:
             checkpointer.flush()

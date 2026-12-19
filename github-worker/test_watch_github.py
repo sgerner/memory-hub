@@ -2080,5 +2080,494 @@ class GitHubWorkerTests(unittest.TestCase):
             persisted = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(persisted["repo_issues_since_101"], "2026-05-01T12:00:00Z")
 
+    def test_issues_etag_304_not_modified_skips_json_parsing_and_preserves_state(self):
+        watermark = "2026-05-01T12:00:00Z"
+        expected_url = (
+            "https://api.github.com/repos/octo/demo/issues"
+            f"?state=all&sort=updated&direction=desc&per_page=100&since={watermark}"
+        )
+        stored_etag = 'W/"issues-etag-101"'
+
+        for case_name, response_headers in [
+            ("with_etag_header", {"ETag": stored_etag}),
+            ("without_etag_header", {}),
+        ]:
+            with self.subTest(case=case_name):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    state_path = Path(tmpdir) / "config" / "state.json"
+                    repo = self._sample_repo()
+                    state = {
+                        "repo_issues_since_101": watermark,
+                        "repo_issues_etag_101": {"url": expected_url, "etag": stored_etag},
+                    }
+                    seen_headers = []
+
+                    class _NotModifiedResponse(_FakeResponse):
+                        def json(self):
+                            raise AssertionError("response.json() must not be called on HTTP 304")
+
+                    def fake_github_get(url, headers=None, timeout=20):
+                        self.assertEqual(url, expected_url)
+                        seen_headers.append(dict(headers or {}))
+                        return _NotModifiedResponse(304, payload=None, headers=response_headers)
+
+                    with (
+                        patch.object(worker, "STATE_PATH", str(state_path)),
+                        patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                        patch.object(worker.memory_session, "post") as post_mock,
+                        patch.object(worker, "save_state", wraps=worker.save_state) as save_mock,
+                    ):
+                        indexed = worker.index_issues_and_prs(
+                            repo,
+                            state,
+                            {"content_limit": 100000, "issues_per_repo": 50},
+                            "tok",
+                        )
+
+                    self.assertEqual(indexed, 0)
+                    self.assertEqual(len(seen_headers), 1)
+                    self.assertEqual(seen_headers[0].get("If-None-Match"), stored_etag)
+                    post_mock.assert_not_called()
+                    save_mock.assert_not_called()
+                    self.assertEqual(state["repo_issues_since_101"], watermark)
+                    self.assertEqual(
+                        state["repo_issues_etag_101"],
+                        {"url": expected_url, "etag": stored_etag},
+                    )
+
+    def test_zero_issue_repo_persists_etag_and_receives_304_on_next_cycle(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            repo = self._sample_repo()
+            state = {}
+            url_50 = "https://api.github.com/repos/octo/demo/issues?state=all&sort=updated&direction=desc&per_page=50"
+            url_25 = "https://api.github.com/repos/octo/demo/issues?state=all&sort=updated&direction=desc&per_page=25"
+            calls = []
+
+            class _NotModifiedResponse(_FakeResponse):
+                def json(self):
+                    raise AssertionError("response.json() must not be called on HTTP 304")
+
+            def fake_github_get(url, headers=None, timeout=20):
+                headers = dict(headers or {})
+                calls.append((url, headers.get("If-None-Match")))
+                if url == url_50:
+                    if headers.get("If-None-Match") == 'W/"empty-50"':
+                        return _NotModifiedResponse(304, payload=None, headers={"ETag": 'W/"empty-50"'})
+                    return _FakeResponse(200, [], headers={"ETag": 'W/"empty-50"'})
+                if url == url_25:
+                    return _FakeResponse(200, [], headers={"ETag": 'W/"empty-25"'})
+                raise AssertionError(f"Unexpected GitHub URL: {url}")
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                patch.object(worker.memory_session, "post") as post_mock,
+            ):
+                # Cycle 1: initial empty scan stores ETag.
+                indexed_1 = worker.index_issues_and_prs(
+                    repo, state, {"content_limit": 100000, "issues_per_repo": 50}, "tok"
+                )
+                persisted_1 = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(indexed_1, 0)
+                self.assertNotIn("repo_issues_since_101", persisted_1)
+                self.assertEqual(
+                    persisted_1["repo_issues_etag_101"],
+                    {"url": url_50, "etag": 'W/"empty-50"'},
+                )
+
+                # Cycle 2: unchanged URL sends If-None-Match and receives 304.
+                indexed_2 = worker.index_issues_and_prs(
+                    repo, state, {"content_limit": 100000, "issues_per_repo": 50}, "tok"
+                )
+                self.assertEqual(indexed_2, 0)
+
+                # Cycle 3: issues_per_repo change alters URL -> omits stale If-None-Match and stores new ETag.
+                indexed_3 = worker.index_issues_and_prs(
+                    repo, state, {"content_limit": 100000, "issues_per_repo": 25}, "tok"
+                )
+                persisted_3 = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(indexed_3, 0)
+                self.assertEqual(
+                    persisted_3["repo_issues_etag_101"],
+                    {"url": url_25, "etag": 'W/"empty-25"'},
+                )
+
+            post_mock.assert_not_called()
+            self.assertEqual(
+                calls,
+                [
+                    (url_50, None),
+                    (url_50, 'W/"empty-50"'),
+                    (url_25, None),
+                ],
+            )
+
+    def test_watermark_advance_omits_stale_if_none_match_and_updates_etag(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            repo = self._sample_repo()
+            settings = {"content_limit": 100000, "issues_per_repo": 50}
+            t1 = "2026-05-01T12:00:00Z"
+            t2 = "2026-05-02T15:30:00Z"
+            url_t1 = (
+                "https://api.github.com/repos/octo/demo/issues"
+                f"?state=all&sort=updated&direction=desc&per_page=100&since={t1}"
+            )
+            url_t2 = (
+                "https://api.github.com/repos/octo/demo/issues"
+                f"?state=all&sort=updated&direction=desc&per_page=100&since={t2}"
+            )
+            state = {
+                "repo_issues_since_101": t1,
+                "repo_issues_etag_101": {"url": url_t1, "etag": '"etag-t1"'},
+                "issue_10": {"updated_at": t1, "memory_id": "mem-10"},
+            }
+            calls = []
+
+            class _NotModifiedResponse(_FakeResponse):
+                def json(self):
+                    raise AssertionError("response.json() must not be called on HTTP 304")
+
+            def fake_github_get(url, headers=None, timeout=20):
+                inm = (headers or {}).get("If-None-Match")
+                calls.append((url, inm))
+                if url == url_t1:
+                    return _FakeResponse(
+                        200,
+                        [
+                            self._make_issue(11, 11, t2, title="New issue"),
+                            self._make_issue(10, 10, t1, title="Boundary"),
+                        ],
+                        headers={"ETag": '"etag-t1-v2"'},
+                    )
+                if url == url_t2:
+                    if inm == '"etag-t2"':
+                        return _NotModifiedResponse(304, payload=None, headers={"ETag": '"etag-t2"'})
+                    return _FakeResponse(
+                        200,
+                        [self._make_issue(11, 11, t2, title="New issue")],
+                        headers={"ETag": '"etag-t2"'},
+                    )
+                raise AssertionError(f"Unexpected GitHub URL: {url}")
+
+            post_calls = []
+
+            def fake_memory_post(url, json=None, timeout=35):
+                post_calls.append((url, dict(json)))
+                return _FakeResponse(201, {"memory": {"id": "mem-11"}})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
+            ):
+                # Cycle 1: activity occurs -> 200 OK, indexes issue 11, watermark advances to t2.
+                indexed_1 = worker.index_issues_and_prs(repo, state, settings, "tok")
+                self.assertEqual(indexed_1, 1)
+                self.assertEqual(state["repo_issues_since_101"], t2)
+
+                # Cycle 2: URL changed to since=t2 -> omits stale If-None-Match, skips boundary, stores etag-t2.
+                indexed_2 = worker.index_issues_and_prs(repo, state, settings, "tok")
+                self.assertEqual(indexed_2, 0)
+                persisted_2 = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(persisted_2["repo_issues_since_101"], t2)
+                self.assertEqual(
+                    persisted_2["repo_issues_etag_101"],
+                    {"url": url_t2, "etag": '"etag-t2"'},
+                )
+
+                # Cycle 3: quiet cycle -> sends If-None-Match: "etag-t2", receives 304.
+                indexed_3 = worker.index_issues_and_prs(repo, state, settings, "tok")
+                self.assertEqual(indexed_3, 0)
+
+            self.assertEqual(len(post_calls), 1)
+            self.assertEqual(
+                calls,
+                [
+                    (url_t1, '"etag-t1"'),
+                    (url_t2, None),
+                    (url_t2, '"etag-t2"'),
+                ],
+            )
+
+    def test_multipage_issue_scan_sends_if_none_match_only_on_first_page_and_stores_first_page_etag(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            repo = self._sample_repo()
+            watermark = "2026-05-01T12:00:00Z"
+            page_1_url = (
+                "https://api.github.com/repos/octo/demo/issues"
+                f"?state=all&sort=updated&direction=desc&per_page=100&since={watermark}"
+            )
+            page_2_url = f"{page_1_url}&page=2"
+            state = {
+                "repo_issues_since_101": watermark,
+                "repo_issues_etag_101": {"url": page_1_url, "etag": '"old-page-1-etag"'},
+            }
+            calls = []
+
+            def fake_github_get(url, headers=None, timeout=20):
+                calls.append((url, (headers or {}).get("If-None-Match")))
+                if url == page_1_url:
+                    return _FakeResponse(
+                        200,
+                        [self._make_issue(201, 1, "2026-05-02T12:00:00Z")],
+                        headers={
+                            "Link": f'<{page_2_url}>; rel="next"',
+                            "ETag": '"new-page-1-etag"',
+                        },
+                    )
+                if url == page_2_url:
+                    return _FakeResponse(
+                        200,
+                        [self._make_issue(202, 2, "2026-05-02T11:00:00Z")],
+                        headers={"ETag": '"page-2-etag-must-not-be-saved"'},
+                    )
+                raise AssertionError(f"Unexpected GitHub URL: {url}")
+
+            counter = {"n": 0}
+
+            def fake_memory_post(url, json=None, timeout=35):
+                counter["n"] += 1
+                return _FakeResponse(201, {"memory": {"id": f"mem-{counter['n']}"}})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
+            ):
+                indexed = worker.index_issues_and_prs(
+                    repo, state, {"content_limit": 100000, "issues_per_repo": 50}, "tok"
+                )
+
+            self.assertEqual(indexed, 2)
+            self.assertEqual(
+                calls,
+                [
+                    (page_1_url, '"old-page-1-etag"'),
+                    (page_2_url, None),
+                ],
+            )
+            persisted = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                persisted["repo_issues_etag_101"],
+                {"url": page_1_url, "etag": '"new-page-1-etag"'},
+            )
+
+    def test_incomplete_issue_scans_do_not_update_stored_etag(self):
+        initial_watermark = "2026-05-01T00:00:00Z"
+        first_url = (
+            "https://api.github.com/repos/octo/demo/issues"
+            f"?state=all&sort=updated&direction=desc&per_page=100&since={initial_watermark}"
+        )
+        page_2_url = f"{first_url}&page=2"
+        original_etag_entry = {"url": first_url, "etag": '"original-etag"'}
+
+        with self.subTest(reason="permanent_422"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state_path = Path(tmpdir) / "config" / "state.json"
+                repo = self._sample_repo()
+                state = {
+                    "repo_issues_since_101": initial_watermark,
+                    "repo_issues_etag_101": dict(original_etag_entry),
+                }
+                issues_payload = [self._make_issue(701, 1, "2026-05-03T00:00:00Z")]
+
+                with (
+                    patch.object(worker, "STATE_PATH", str(state_path)),
+                    patch.object(
+                        worker.github_session,
+                        "get",
+                        return_value=_FakeResponse(200, issues_payload, headers={"ETag": '"should-not-save"'}),
+                    ),
+                    patch.object(
+                        worker.memory_session,
+                        "post",
+                        return_value=_FakeResponse(422, {"detail": "invalid"}),
+                    ),
+                ):
+                    worker.index_issues_and_prs(
+                        repo, state, {"content_limit": 100000, "issues_per_repo": 50}, "tok", failed_items=[]
+                    )
+
+                self.assertEqual(state["repo_issues_since_101"], initial_watermark)
+                self.assertEqual(state["repo_issues_etag_101"], original_etag_entry)
+
+        with self.subTest(reason="shutdown_mid_pagination"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state_path = Path(tmpdir) / "config" / "state.json"
+                repo = self._sample_repo()
+                state = {
+                    "repo_issues_since_101": initial_watermark,
+                    "repo_issues_etag_101": dict(original_etag_entry),
+                }
+
+                def fake_memory_post(url, json=None, timeout=35):
+                    worker._shutdown_requested = True
+                    return _FakeResponse(201, {"memory": {"id": "mem-801"}})
+
+                try:
+                    with (
+                        patch.object(worker, "STATE_PATH", str(state_path)),
+                        patch.object(
+                            worker.github_session,
+                            "get",
+                            return_value=_FakeResponse(
+                                200,
+                                [self._make_issue(801, 1, "2026-05-04T00:00:00Z")],
+                                headers={"Link": f'<{page_2_url}>; rel="next"', "ETag": '"should-not-save"'},
+                            ),
+                        ),
+                        patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
+                    ):
+                        worker.index_issues_and_prs(
+                            repo, state, {"content_limit": 100000, "issues_per_repo": 50}, "tok"
+                        )
+                finally:
+                    worker._shutdown_requested = False
+
+                self.assertEqual(state["repo_issues_since_101"], initial_watermark)
+                self.assertEqual(state["repo_issues_etag_101"], original_etag_entry)
+
+        with self.subTest(reason="transient_error_on_page_2"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state_path = Path(tmpdir) / "config" / "state.json"
+                repo = self._sample_repo()
+                state = {
+                    "repo_issues_since_101": initial_watermark,
+                    "repo_issues_etag_101": dict(original_etag_entry),
+                }
+
+                def fake_github_get(url, headers=None, timeout=20):
+                    if url == page_2_url:
+                        return _FakeResponse(503, {"message": "Service Unavailable"}, text="Service Unavailable")
+                    return _FakeResponse(
+                        200,
+                        [self._make_issue(802, 2, "2026-05-04T00:00:00Z")],
+                        headers={"Link": f'<{page_2_url}>; rel="next"', "ETag": '"should-not-save"'},
+                    )
+
+                with (
+                    patch.object(worker, "STATE_PATH", str(state_path)),
+                    patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                    patch.object(
+                        worker.memory_session,
+                        "post",
+                        return_value=_FakeResponse(201, {"memory": {"id": "mem-802"}}),
+                    ),
+                ):
+                    with self.assertRaises(worker.TransientWorkerError):
+                        worker.index_issues_and_prs(
+                            repo, state, {"content_limit": 100000, "issues_per_repo": 50}, "tok"
+                        )
+
+                self.assertEqual(state["repo_issues_since_101"], initial_watermark)
+                self.assertEqual(state["repo_issues_etag_101"], original_etag_entry)
+
+        with self.subTest(reason="invalid_link_header"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state_path = Path(tmpdir) / "config" / "state.json"
+                repo = self._sample_repo()
+                state = {
+                    "repo_issues_since_101": initial_watermark,
+                    "repo_issues_etag_101": dict(original_etag_entry),
+                }
+
+                with (
+                    patch.object(worker, "STATE_PATH", str(state_path)),
+                    patch.object(
+                        worker.github_session,
+                        "get",
+                        return_value=_FakeResponse(
+                            200,
+                            [self._make_issue(803, 3, "2026-05-04T00:00:00Z")],
+                            headers={
+                                "Link": '<https://evil.example.com/repos/octo/demo/issues?page=2>; rel="next"',
+                                "ETag": '"should-not-save"',
+                            },
+                        ),
+                    ),
+                    patch.object(
+                        worker.memory_session,
+                        "post",
+                        return_value=_FakeResponse(201, {"memory": {"id": "mem-803"}}),
+                    ),
+                ):
+                    worker.index_issues_and_prs(
+                        repo, state, {"content_limit": 100000, "issues_per_repo": 50}, "tok"
+                    )
+
+                self.assertEqual(state["repo_issues_since_101"], initial_watermark)
+                self.assertEqual(state["repo_issues_etag_101"], original_etag_entry)
+
+    def test_missing_or_rebuilt_etag_falls_back_to_200_and_repopulates_validator(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            repo = self._sample_repo()
+            expected_url = (
+                "https://api.github.com/repos/octo/demo/issues"
+                "?state=all&sort=updated&direction=desc&per_page=50"
+            )
+
+            # Verify reconcile_pending_entries ignores repo_issues_etag entries and preserves them.
+            reconcile_state = {
+                "repo_issues_etag_101": {"url": expected_url, "etag": '"existing-etag"'},
+                "issue_501": {"updated_at": None, "memory_id": None, "pending": True},
+            }
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(
+                    worker,
+                    "fetch_memories_from_api",
+                    return_value={"issue_501": {"updated_at": "2026-05-01T12:00:00Z", "memory_id": "mem-501"}},
+                ),
+            ):
+                reconciled = worker.reconcile_pending_entries(reconcile_state)
+            self.assertEqual(
+                reconciled["repo_issues_etag_101"],
+                {"url": expected_url, "etag": '"existing-etag"'},
+            )
+            self.assertEqual(
+                reconciled["issue_501"],
+                {"updated_at": "2026-05-01T12:00:00Z", "memory_id": "mem-501"},
+            )
+
+            # Rebuilt state missing repo_issues_etag_101 (or malformed) falls back to HTTP 200 and repopulates ETag.
+            for case_name, initial_etag in [("absent", None), ("malformed", "not-a-dict")]:
+                with self.subTest(case=case_name):
+                    state = {
+                        "issue_501": {"updated_at": "2026-05-01T12:00:00Z", "memory_id": "mem-501"},
+                    }
+                    if initial_etag is not None:
+                        state["repo_issues_etag_101"] = initial_etag
+                    seen_headers = []
+
+                    def fake_github_get(url, headers=None, timeout=20):
+                        seen_headers.append(dict(headers or {}))
+                        return _FakeResponse(
+                            200,
+                            [self._make_issue(501, 1, "2026-05-01T12:00:00Z")],
+                            headers={"ETag": '"repopulated-etag"'},
+                        )
+
+                    with (
+                        patch.object(worker, "STATE_PATH", str(state_path)),
+                        patch.object(worker.github_session, "get", side_effect=fake_github_get),
+                        patch.object(worker.memory_session, "post") as post_mock,
+                    ):
+                        indexed = worker.index_issues_and_prs(
+                            repo, state, {"content_limit": 100000, "issues_per_repo": 50}, "tok"
+                        )
+
+                    self.assertEqual(indexed, 0)
+                    post_mock.assert_not_called()
+                    self.assertNotIn("If-None-Match", seen_headers[0])
+                    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        persisted["repo_issues_etag_101"],
+                        {"url": expected_url, "etag": '"repopulated-etag"'},
+                    )
+
 if __name__ == "__main__":
     unittest.main()

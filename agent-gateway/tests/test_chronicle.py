@@ -859,15 +859,242 @@ def test_schema_migration_runs_initial_orphan_scan(tmp_path):
     assert result["items"][0]["current"] is True
 
 
+def _seed_single_slot_chain(path, count, subject="Beacon", predicate="status"):
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "category": "emails",
+            "id": "e1",
+            "title": "Chain plan",
+            "text": "Seed chain source.",
+            "occurred_at": "2026-01-01",
+            "people": ["Riley"],
+            "projects": [subject],
+        },
+    )
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        chronicle._schema(db)
+        ev = json.dumps(
+            {
+                "source": {"category": "emails", "id": "e1"},
+                "text": None,
+                "references": [{"category": "emails", "id": "e1"}],
+            }
+        )
+        subj_norm = chronicle._norm(subject)
+        pred_norm = chronicle._norm(predicate)
+        fid = f"fact-{subj_norm}-{pred_norm}"
+        fkey = f"{subj_norm}|{pred_norm}"
+        for i in range(count):
+            aid = f"chain-{i:04d}"
+            prev_id = f"chain-{i - 1:04d}" if i > 0 else None
+            vf = f"2026-01-01T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}+00:00"
+            vt = (
+                f"2026-01-01T{(i + 1) // 3600:02d}:{((i + 1) // 60) % 60:02d}:{(i + 1) % 60:02d}+00:00"
+                if i + 1 < count
+                else None
+            )
+            val = f"v{i:04d}"
+            db.execute(
+                "INSERT INTO records(id,kind,title,text,occurred_at,created_by,source_category,source_id) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (aid, "fact", predicate, val, vf, "one", "emails", "e1"),
+            )
+            db.execute(
+                "INSERT INTO chronicle_assertions("
+                "assertion_id,fact_id,fact_key,subject,subject_norm,subject_type,"
+                "predicate,predicate_norm,kind,value_json,text,valid_from,valid_to,"
+                "explicit_valid_to,recorded_at,recorded_by,supersedes,conflict,evidence_json"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    aid, fid, fkey, subject, subj_norm, "project",
+                    predicate, pred_norm, "fact", json.dumps(val), val, vf, vt,
+                    None, vf, "one", prev_id, int(i > 0), ev,
+                ),
+            )
+    return fid, fkey
+
+
 def test_chunked_in_clauses_handle_over_900_slots(tmp_path):
     path = tmp_path / "many.sqlite"
     _seed_slots(path, 950)
+    # Add a slot in the second _SQL_CHUNK (>900) whose predicate sorts before metric_0000
+    # to verify cross-chunk merge-slicing preserves global ordering.
+    early = chronicle.run(
+        path,
+        "one",
+        "assert",
+        {
+            "subject": "Atlas",
+            "predicate": "aaa_first",
+            "value": "top",
+            "valid_from": "2026-01-01T00:00:00+00:00",
+            "source": {"category": "emails", "id": "e1"},
+        },
+    )
 
     history = chronicle.run(path, "one", "history", {"subject": "Atlas"})
-    assert history["count"] == 1900
+    assert history["count"] == 50
+    assert len(history["items"]) == 50
+    assert history["items"][0]["id"] == early["id"]
+    assert history["items"][0]["predicate"] == "aaa_first"
+    assert history["current"] is None
+
+    history_max = chronicle.run(path, "one", "history", {"subject": "Atlas", "limit": 100})
+    assert history_max["count"] == 100
+    assert len(history_max["items"]) == 100
+    assert history_max["items"][0]["id"] == early["id"]
 
     asof = chronicle.run(path, "one", "asof", {"subject": "Atlas", "limit": 100})
     assert len(asof["items"]) == 100
+    assert asof["items"][0]["id"] == early["id"]
+
+
+def test_filtered_history_caps_multi_slot_and_preserves_single_slot_full_chain(tmp_path):
+    multi_path = tmp_path / "multi.sqlite"
+    _seed_slots(multi_path, 60)
+
+    default_capped = chronicle.run(multi_path, "one", "history", {"subject": "Atlas"})
+    assert default_capped["count"] == 50
+    assert len(default_capped["items"]) == 50
+    assert default_capped["current"] is None
+    assert default_capped["fact_id"] is None
+
+    explicit_max = chronicle.run(
+        multi_path, "one", "history", {"subject": "Atlas", "limit": 150}
+    )
+    assert explicit_max["count"] == 100
+    assert len(explicit_max["items"]) == 100
+
+    empty = chronicle.run(multi_path, "one", "history", {"subject": "Nonexistent"})
+    assert empty == {
+        "items": [],
+        "count": 0,
+        "fact_id": None,
+        "fact_key": None,
+        "current": None,
+        "item": None,
+    }
+
+    single_path = tmp_path / "single.sqlite"
+    fid, fkey = _seed_single_slot_chain(single_path, 120)
+
+    full = chronicle.run(
+        single_path, "one", "history", {"subject": "Beacon", "predicate": "status"}
+    )
+    assert full["count"] == 120
+    assert len(full["items"]) == 120
+    assert full["fact_id"] == fid
+    assert full["fact_key"] == fkey
+    assert full["items"][0]["id"] == "chain-0000"
+    assert full["items"][0]["superseded_by"] == "chain-0001"
+    assert full["items"][0]["current"] is False
+    assert full["items"][-1]["id"] == "chain-0119"
+    assert full["items"][-1]["superseded_by"] is None
+    assert full["items"][-1]["current"] is True
+    assert full["current"] == full["items"][-1]
+
+    null_limit = chronicle.run(
+        single_path,
+        "one",
+        "history",
+        {"subject": "Beacon", "predicate": "status", "limit": None},
+    )
+    assert null_limit["count"] == 120
+
+    bounded = chronicle.run(
+        single_path,
+        "one",
+        "history",
+        {"subject": "Beacon", "predicate": "status", "limit": 5},
+    )
+    assert bounded["count"] == 5
+    assert [item["id"] for item in bounded["items"]] == [f"chain-{i:04d}" for i in range(5)]
+    assert [item["superseded_by"] for item in bounded["items"]] == [
+        f"chain-{i + 1:04d}" for i in range(5)
+    ]
+    assert all(item["current"] is False for item in bounded["items"])
+    assert bounded["current"]["id"] == "chain-0119"
+    assert bounded["current"]["value"] == "v0119"
+    assert bounded["current"]["current"] is True
+    assert bounded["current"]["superseded_by"] is None
+    assert bounded["fact_id"] == fid
+    assert bounded["fact_key"] == fkey
+
+
+def test_filtered_history_select_counts_and_linear_hydration(tmp_path, monkeypatch):
+    small_multi = tmp_path / "small_multi.sqlite"
+    large_multi = tmp_path / "large_multi.sqlite"
+    _seed_slots(small_multi, 30)
+    _seed_slots(large_multi, 120)
+
+    res_sm, cnt_sm = _count_selects(
+        monkeypatch, lambda: chronicle.run(small_multi, "one", "history", {"subject": "Atlas"})
+    )
+    res_lg, cnt_lg = _count_selects(
+        monkeypatch, lambda: chronicle.run(large_multi, "one", "history", {"subject": "Atlas"})
+    )
+    assert res_sm["count"] == 50
+    assert res_lg["count"] == 50
+    assert cnt_sm == cnt_lg
+    assert cnt_lg <= 6
+
+    small_chain = tmp_path / "small_chain.sqlite"
+    large_chain = tmp_path / "large_chain.sqlite"
+    _seed_single_slot_chain(small_chain, 20)
+    _seed_single_slot_chain(large_chain, 120)
+
+    res_sc, cnt_sc = _count_selects(
+        monkeypatch,
+        lambda: chronicle.run(
+            small_chain, "one", "history", {"subject": "Beacon", "predicate": "status", "limit": 10}
+        ),
+    )
+    res_lc, cnt_lc = _count_selects(
+        monkeypatch,
+        lambda: chronicle.run(
+            large_chain, "one", "history", {"subject": "Beacon", "predicate": "status", "limit": 10}
+        ),
+    )
+    assert res_sc["count"] == 10
+    assert res_lc["count"] == 10
+    assert res_lc["current"]["id"] == "chain-0119"
+    assert cnt_sc == cnt_lc
+    assert cnt_lc <= 6
+
+    # Verify _history and _versions always pass explicit superseded_by (O(V) hydration,
+    # never hitting the O(V^2) _UNSET chain-index rebuild per row).
+    orig_version = chronicle._version
+    unset_calls = 0
+
+    def spy_version(row, chain, names_map, superseded_by=chronicle._UNSET):
+        nonlocal unset_calls
+        if superseded_by is chronicle._UNSET:
+            unset_calls += 1
+        return orig_version(row, chain, names_map, superseded_by=superseded_by)
+
+    monkeypatch.setattr(chronicle, "_version", spy_version)
+    full = chronicle.run(
+        large_chain, "one", "history", {"subject": "Beacon", "predicate": "status"}
+    )
+    assert full["count"] == 120
+    assert unset_calls == 0
+
+    with chronicle._connect(large_chain) as db:
+        chain = chronicle._rows(db, full["fact_id"])
+        hydrated = chronicle._versions(db, chain, chain)
+    assert len(hydrated) == 120
+    assert hydrated[0]["superseded_by"] == "chain-0001"
+    assert hydrated[-1]["superseded_by"] is None
+    assert unset_calls == 0
+
+    # Direct _version call without superseded_by still works via _UNSET fallback.
+    fallback = orig_version(chain[0], chain, {})
+    assert fallback["superseded_by"] == "chain-0001"
+    assert fallback["current"] is False
 
 
 def test_chronicle_bootstraps_fresh_database_without_prior_atlas_call(tmp_path):
@@ -876,4 +1103,73 @@ def test_chronicle_bootstraps_fresh_database_without_prior_atlas_call(tmp_path):
     assert asof["items"] == []
     history = chronicle.run(path, "one", "history", {})
     assert history["items"] == []
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == atlas._SCHEMA_VERSION
+        indexes = {
+            row[0]
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        }
+    assert {
+        "records_kind_time",
+        "sources_category_time",
+        "entities_active_name",
+    }.issubset(indexes)
+
+
+def test_atlas_user_version_bump_does_not_bypass_chronicle_schema(tmp_path):
+    path = _path_with_source(tmp_path)
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == atlas._SCHEMA_VERSION
+        tables_before = {
+            row[0]
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+    assert "chronicle_assertions" not in tables_before
+
+    created = _assert_owner(path, "Riley", "2026-03-01")
+    assert created["created"] is True
+
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == atlas._SCHEMA_VERSION
+        objects = {
+            (row[0], row[1])
+            for row in db.execute(
+                "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')"
+            )
+        }
+    assert chronicle._REQUIRED_SCHEMA_OBJECTS.issubset(objects)
+
+
+def test_chronicle_upgrades_legacy_v0_shared_atlas_database(tmp_path, monkeypatch):
+    path = _path_with_source(tmp_path)
+    _assert_owner(path, "Riley", "2026-03-01")
+
+    # Simulate a legacy version 0 shared database with Chronicle tables intact
+    # but missing the three new Atlas composite/partial indexes.
+    with sqlite3.connect(path) as db:
+        db.execute("DROP INDEX records_kind_time")
+        db.execute("DROP INDEX sources_category_time")
+        db.execute("DROP INDEX entities_active_name")
+        db.execute("PRAGMA user_version = 0")
+        db.commit()
+
+    def fail_orphan_repair(_db):
+        raise AssertionError("_full_orphan_repair should not run")
+
+    monkeypatch.setattr(chronicle, "_full_orphan_repair", fail_orphan_repair)
+    res = chronicle.run(path, "one", "asof", {"subject": "Atlas", "predicate": "owner"})
+    assert res["value"] == "Riley"
+
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == atlas._SCHEMA_VERSION
+        indexes = {
+            row[0]
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        }
+    assert {
+        "records_kind_time",
+        "sources_category_time",
+        "entities_active_name",
+    }.issubset(indexes)
+
 

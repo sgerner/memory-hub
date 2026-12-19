@@ -1795,6 +1795,7 @@ def test_canonical_profile_categories_respect_custom_configured_categories_and_c
         assert email_response.status_code == 422
         assert email_response.json()["detail"] == "No enabled categories for this profile"
 
+        module.service.backend.calls.clear()
         default_five_response = client.post(
             "/v1/recall",
             json={
@@ -1803,8 +1804,115 @@ def test_canonical_profile_categories_respect_custom_configured_categories_and_c
                 "categories": ["agent", "emails", "obsidian", "documents", "code"],
             },
         )
-        assert default_five_response.status_code == 422
+        assert default_five_response.status_code == 200
+        assert default_five_response.json()["searched_categories"] == ["agent", "custom"]
+        assert module.service.backend.calls == [
+            (
+                "/search-multi",
+                {
+                    **module.service.backend.calls[0][1],
+                    "categories": ["agent", "custom"],
+                },
+            )
+        ]
+
+        module.service.backend.calls.clear()
+        for rejected in (
+            {"profile": "all", "categories": ["code"]},
+            {"profile": "all", "categories": ["agent", "obsidian"]},
+            {"profile": "all", "categories": ["agent", "emails", "obsidian", "documents", "code", "extra"]},
+            {"profile": "personal", "categories": ["agent", "emails", "obsidian", "documents", "code"]},
+        ):
+            response = client.post("/v1/recall", json={"query": "notes", **rejected})
+            assert response.status_code == 422
         assert not module.service.backend.calls
+
+
+def test_profile_all_subset_and_superset_memory_categories_with_legacy_compatibility(monkeypatch):
+    # Subset deployment: MEMORY_CATEGORIES omits obsidian and documents
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails,code")
+    monkeypatch.delenv("MEMORY_GATEWAY_CATEGORIES", raising=False)
+    subset_module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(subset_module.app, headers=headers) as client:
+        omitted = client.post("/v1/recall", json={"query": "deploy checklist", "profile": "all"})
+        assert omitted.status_code == 200
+        assert omitted.json()["searched_categories"] == ["agent", "emails", "code"]
+
+        subset_module.service.backend.calls.clear()
+        legacy = client.post(
+            "/v1/recall",
+            json={
+                "query": "deploy checklist",
+                "profile": "all",
+                "categories": ["agent", "emails", "obsidian", "documents", "code"],
+            },
+        )
+        assert legacy.status_code == 200
+        assert legacy.json()["searched_categories"] == ["agent", "emails", "code"]
+        assert len(subset_module.service.backend.calls) == 1
+        assert subset_module.service.backend.calls[0][1]["categories"] == ["agent", "emails", "code"]
+
+        subset_module.service.backend.calls.clear()
+        for rejected in (
+            {"profile": "all", "categories": ["obsidian"]},
+            {"profile": "all", "categories": ["agent", "obsidian"]},
+            {"profile": "coding", "categories": ["agent", "obsidian"]},
+        ):
+            assert client.post("/v1/recall", json={"query": "deploy checklist", **rejected}).status_code == 422
+        assert not subset_module.service.backend.calls
+
+    # Superset deployment: MEMORY_CATEGORIES adds custom category `notes`
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails,obsidian,documents,code,notes")
+    monkeypatch.delenv("MEMORY_GATEWAY_CATEGORIES", raising=False)
+    superset_module = app(monkeypatch)
+
+    class SupersetBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                results = [
+                    {
+                        "id": f"hit-{category}",
+                        "category": category,
+                        "document": f"deploy checklist from {category}",
+                        "metadata": {},
+                        "distance": 0.2,
+                    }
+                    for category in payload["categories"]
+                ]
+                return {"results": results}
+            return {"success": True}
+
+    superset_module.service.backend = SupersetBackend()
+    with TestClient(superset_module.app, headers=headers) as client:
+        for payload in (
+            {"query": "deploy checklist", "profile": "all", "limit": 10},
+            {
+                "query": "deploy checklist",
+                "profile": "all",
+                "categories": ["agent", "emails", "obsidian", "documents", "code"],
+                "limit": 10,
+            },
+        ):
+            superset_module.service.backend.calls.clear()
+            response = client.post("/v1/recall", json=payload)
+            assert response.status_code == 200
+            body = response.json()
+            assert body["searched_categories"] == ["agent", "emails", "obsidian", "documents", "code", "notes"]
+            assert len(superset_module.service.backend.calls) == 1
+            assert superset_module.service.backend.calls[0][1]["categories"] == [
+                "agent", "emails", "obsidian", "documents", "code", "notes"
+            ]
+            assert any(row["category"] == "notes" for row in body["results"])
+
+        superset_module.service.backend.calls.clear()
+        for rejected in (
+            {"profile": "all", "categories": ["unknown_cat"]},
+            {"profile": "all", "categories": ["agent", "unknown_cat"]},
+        ):
+            assert client.post("/v1/recall", json={"query": "deploy checklist", **rejected}).status_code == 422
+        assert not superset_module.service.backend.calls
 
 
 def test_compact_dedup_uses_visible_summary_and_project(monkeypatch):
