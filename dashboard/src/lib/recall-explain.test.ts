@@ -517,3 +517,115 @@ test('resolveRowScore accepts compact focus.context hits without document', () =
 	assert.equal(compactNoExplanation.label, '');
 	assert.equal(compactNoExplanation.barWidth, null);
 });
+
+test('formatRecallDiagnostics labels un-reranked embedding fallback runs and adds Lexical fallback warning', () => {
+	const unrerankedFallback = formatRecallDiagnostics({
+		reranker_applied: false,
+		embedding_fallback: true,
+		cache_hit: false,
+		latency_ms: 48,
+		scope: {
+			categories: ['agent', 'emails', 'obsidian', 'documents', 'code'],
+			include_inactive: false
+		}
+	});
+	assert.deepEqual(unrerankedFallback, {
+		summary: 'Lexical fallback · Cache miss · 48 ms',
+		warnings: ['Lexical fallback'],
+		scope: 'All categories · Active only'
+	});
+
+	const rerankedFallback = formatRecallDiagnostics({
+		reranker_applied: true,
+		embedding_fallback: true,
+		lexical_timed_out: true,
+		cache_hit: false,
+		latency_ms: 112
+	});
+	assert.deepEqual(rerankedFallback, {
+		summary: 'Reranked · Cache miss · 112 ms',
+		warnings: ['Lexical fallback', 'Lexical timeout']
+	});
+
+	const fallbackOnly = formatRecallDiagnostics({
+		embedding_fallback: true
+	});
+	assert.deepEqual(fallbackOnly, {
+		summary: '',
+		warnings: ['Lexical fallback']
+	});
+
+	const explicitFalse = formatRecallDiagnostics({
+		reranker_applied: false,
+		embedding_fallback: false,
+		cache_hit: true,
+		latency_ms: 12
+	});
+	assert.deepEqual(explicitFalse, {
+		summary: 'Hybrid only · Cache hit · 12 ms',
+		warnings: []
+	});
+});
+
+test('formatScoreBreakdown appends Grounding metric when grounded or grounding_coverage is present and omits when absent', () => {
+	const groundedHit = formatScoreBreakdown({
+		matched_via: 'lexical',
+		vector_score: 0,
+		text_score: 0.64,
+		recency_multiplier: 1,
+		hybrid_score: 0.64,
+		cross_encoder_score: null,
+		grounded: true,
+		grounding_coverage: 2 / 3
+	});
+	assert.deepEqual(groundedHit, [
+		{ label: 'Vector', value: '0.000', highlight: false },
+		{ label: 'Lexical', value: '0.640', highlight: false },
+		{ label: 'Recency', value: '1.00', highlight: false },
+		{ label: 'Hybrid', value: '0.640', highlight: false },
+		{ label: 'Cross-encoder', value: '—', highlight: false },
+		{ label: 'Grounding', value: 'Grounded (67%)', highlight: true }
+	]);
+
+	const ungroundedHit = formatScoreBreakdown({
+		matched_via: 'lexical',
+		vector_score: 0,
+		text_score: 0.412,
+		recency_multiplier: 0.94,
+		hybrid_score: 0.387,
+		cross_encoder_score: null,
+		grounded: false,
+		grounding_coverage: 0
+	});
+	assert.deepEqual(ungroundedHit, [
+		{ label: 'Vector', value: '0.000', highlight: false },
+		{ label: 'Lexical', value: '0.412', highlight: false },
+		{ label: 'Recency', value: '0.94', highlight: false },
+		{ label: 'Hybrid', value: '0.387', highlight: false },
+		{ label: 'Cross-encoder', value: '—', highlight: false },
+		{ label: 'Grounding', value: 'Ungrounded (0%)', highlight: false, tone: 'warning' }
+	]);
+
+	const groundedOnly = formatScoreBreakdown({
+		vector_score: 0.5,
+		grounded: true,
+		grounding_coverage: null
+	});
+	assert.equal(groundedOnly.length, 6);
+	assert.deepEqual(groundedOnly[5], { label: 'Grounding', value: 'Grounded', highlight: true });
+
+	const coverageOnly = formatScoreBreakdown({
+		vector_score: 0.5,
+		grounded: null,
+		grounding_coverage: 0.5
+	});
+	assert.equal(coverageOnly.length, 6);
+	assert.deepEqual(coverageOnly[5], { label: 'Grounding', value: '50%', highlight: false });
+
+	const singleWordOmitted = formatScoreBreakdown({
+		vector_score: 0.8,
+		grounded: null,
+		grounding_coverage: null
+	});
+	assert.equal(singleWordOmitted.length, 5);
+});

@@ -424,17 +424,18 @@
 					{#if item.text}<p class="mt-4 max-w-3xl text-sm leading-7 text-surface-300">{item.text.slice(0,360)}</p>{/if}
 					{#if href}<p class="mt-5"><a href={href} aria-label={contextualActionLabel('Open source', itemHeading)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Open source <span aria-hidden="true">↗</span></a></p>{/if}
 					{#if data.view==='Ask' && item.explanation}
+						{@const breakdownMetrics = formatScoreBreakdown(item.explanation)}
 						<details class="group mt-3">
 							<summary class="btn preset-tonal min-h-11 w-fit cursor-pointer list-none px-3 text-sm [&::-webkit-details-marker]:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">
 								<span aria-hidden="true" class="group-open:hidden">▸</span>
 								<span aria-hidden="true" class="hidden group-open:inline">▾</span>
 								Score breakdown
 							</summary>
-							<dl class="card preset-tonal-surface mt-3 grid grid-cols-2 gap-3 p-4 sm:grid-cols-5">
-								{#each formatScoreBreakdown(item.explanation) as metric}
+							<dl class="card preset-tonal-surface mt-3 grid grid-cols-2 gap-3 p-4 {breakdownMetrics.length > 5 ? 'sm:grid-cols-3 lg:grid-cols-[repeat(5,minmax(0,1fr))_auto]' : 'sm:grid-cols-5'}">
+								{#each breakdownMetrics as metric}
 									<div>
 										<dt class="text-xs tracking-wide text-surface-400 uppercase">{metric.label}</dt>
-										<dd class="text-sm tabular-nums {metric.highlight ? 'font-semibold text-primary-300' : 'text-surface-100'}">{metric.value}</dd>
+										<dd class="text-sm tabular-nums {metric.tone === 'warning' ? 'font-semibold text-warning-300' : metric.highlight ? 'font-semibold text-primary-300' : 'text-surface-100'}">{metric.value}</dd>
 									</div>
 								{/each}
 							</dl>

@@ -53,6 +53,64 @@ globalThis.fetch = async (input, init) => {
 		const body = JSON.parse(String(init?.body || '{}'));
 		const args = body.args || {};
 		const hasExplain = Object.hasOwn(args, 'explain');
+		if (args.query === 'fallback-grounding-case') {
+			return new Response(JSON.stringify({
+				id: 'imp-fallback',
+				results: [
+					{
+						category: 'code',
+						id: 'traefik1',
+						summary: 'Traefik forwardAuth middleware timeout handling',
+						provenance: 'repo: acme/infra:traefik/middleware.yml',
+						recorded_at: '2026-12-01',
+						explanation: {
+							matched_via: 'lexical',
+							vector_score: 0,
+							text_score: 0.64,
+							recency_multiplier: 1,
+							hybrid_score: 0.64,
+							cross_encoder_score: null,
+							ranked_by: 'hybrid',
+							grounded: true,
+							grounding_coverage: 0.6667
+						}
+					},
+					{
+						category: 'agent',
+						id: 'retry2',
+						summary: 'Gateway retry policy notes',
+						provenance: 'agent: ops-review',
+						recorded_at: '2026-11-28',
+						explanation: {
+							matched_via: 'lexical',
+							vector_score: 0,
+							text_score: 0.412,
+							recency_multiplier: 0.94,
+							hybrid_score: 0.387,
+							cross_encoder_score: null,
+							ranked_by: 'hybrid',
+							grounded: false,
+							grounding_coverage: 0
+						}
+					}
+				],
+				bytes: 512,
+				depth: 2,
+				explanation: {
+					reranker_applied: false,
+					embedding_fallback: true,
+					cache_hit: false,
+					latency_ms: 48,
+					scope: {
+						categories: ['agent', 'emails', 'obsidian', 'documents', 'code'],
+						include_inactive: false
+					}
+				}
+			}), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
 		if (args.query === 'abstain-case') {
 			return new Response(JSON.stringify({
 				id: 'imp-abstain',
@@ -273,7 +331,36 @@ test('Personal Hub Ask renders provenance by default, forwards opt-in explain, a
 	assert.match(explainHtml, /0\.842/, 'renders vector score inside breakdown');
 	assert.match(explainHtml, /0\.914/, 'renders cross-encoder score inside breakdown');
 
-	// 3. Zero-hit abstention with explain=true lists active recall and focus drop gates in empty state
+	// 3. Embedding fallback + multiword grounding surfaces Lexical fallback warning and 6-column Grounding breakdown
+	const fallbackRes = await fetch(`${baseUrl}/personal?view=Ask`, {
+		method: 'POST',
+		headers: {
+			authorization: authHeader,
+			origin: baseUrl,
+			accept: 'text/html',
+			'content-type': 'application/x-www-form-urlencoded'
+		},
+		body: new URLSearchParams({ intent: 'ask', query: 'fallback-grounding-case', explain: 'true' })
+	});
+	assert.equal(fallbackRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const fallbackHtml = await fallbackRes.text();
+	assert.match(
+		fallbackHtml,
+		/Lexical fallback · Cache miss · 48 ms · All categories · Active only/,
+		'renders Lexical fallback summary instead of Hybrid only'
+	);
+	assert.doesNotMatch(fallbackHtml, /Hybrid only/, 'omits Hybrid only when embedding_fallback is true');
+	assert.match(
+		fallbackHtml,
+		/<span[^>]*class="badge preset-tonal-warning"[^>]*>Lexical fallback<\/span>/,
+		'renders Lexical fallback warning badge'
+	);
+	assert.match(fallbackHtml, /Grounding/, 'renders Grounding label in score breakdown');
+	assert.match(fallbackHtml, /Grounded \(67%\)/, 'renders grounded status and percentage');
+	assert.match(fallbackHtml, /Ungrounded \(0%\)/, 'renders ungrounded status and percentage');
+	assert.match(fallbackHtml, /lg:grid-cols-\[repeat\(5,minmax\(0,1fr\)\)_auto\]/, 'uses 6-column desktop grid when Grounding metric is present');
+
+	// 4. Zero-hit abstention with explain=true lists active recall and focus drop gates in empty state
 	const abstainRes = await fetch(`${baseUrl}/personal?view=Ask`, {
 		method: 'POST',
 		headers: {
