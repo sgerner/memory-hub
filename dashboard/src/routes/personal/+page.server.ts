@@ -35,11 +35,12 @@ type Row = {
 	provenance?: string; recorded_at?: string; explanation?: HitExplanation | null;
 	kind?: string; occurred_at?: string; status?: string; actor?: string; query?: string;
 	next_step?: string; due_date?: string; owner?: string; version?: number;
+	expired?: boolean; expires_at?: string; duplicate_ids?: string[];
 	results?: {category:string; id:string; excerpt:string; title:string}[]; evidence?: {category:string; id:string; excerpt:string}[] | {signals:string[]; plan_age_days?:number};
 	body?: {name:string; root:string; operation:string; content:string; expectedSha256?:string};
 };
 type ReviewResult = {item?: Row; accept_result?: unknown};
-type Result = {outcomes?: Record<string,number>; subscriptions?: Row[]; items?: Row[]; results?: Row[]; id?: string; partial?: boolean; status?: string; unresolved?: number; as_of_utc?: string;
+type Result = {outcomes?: Record<string,number>; subscriptions?: Row[]; items?: Row[]; results?: Row[]; id?: string; partial?: boolean; status?: string; unresolved?: number; as_of_utc?: string; total?: number; expired?: number;
 	explanation?: RecallExplanation | null;
 	calls?: number; abstained?: number; p95_ms?: number; bytes?: number; ratings?: Record<string,number>};
 type ChronicleResult = { items?: ChronicleVersion[] };
@@ -112,29 +113,34 @@ export const load:PageServerLoad = async ({url})=>{
 					};
 
 		if (atlasOutcome.status === 'rejected') {
-			return {...base,result:{} as Result,chronicle,timelineFilters,error:true};
+			return {...base,result:{} as Result,includeExpired:false,chronicle,timelineFilters,error:true};
 		}
 		const result = atlasOutcome.value;
 		return {
 			...base,
 			result:{...result,items:result.items ?? result.subscriptions},
+			includeExpired:false,
 			chronicle,
 			timelineFilters,
 			error:false
 		};
 	}
+	const includeExpired = view === 'Inbox' && url.searchParams.get('include_expired') === 'true';
 	try {
-		const filters:Record<string,string>={};
+		const filters:Record<string,string | boolean>={};
         if (view==='Library') {
             for(const key of ['person','project','query','category']) {
                 const value=url.searchParams.get(key);
                 if(value) filters[key]=value.slice(0,256);
             }
         }
+        if (includeExpired) {
+            filters.include_expired = true;
+        }
         const result = tool ? await call(tool,action,filters) : {};
-		return {...base,result:{...result,items:result.items ?? result.subscriptions},chronicle:null as ChronicleState | null,timelineFilters:null as TimelineFilters | null,error:false};
+		return {...base,result:{...result,items:result.items ?? result.subscriptions},includeExpired,chronicle:null as ChronicleState | null,timelineFilters:null as TimelineFilters | null,error:false};
 	} catch {
-		return {...base,result:{} as Result,chronicle:null as ChronicleState | null,timelineFilters:null as TimelineFilters | null,error:true};
+		return {...base,result:{} as Result,includeExpired,chronicle:null as ChronicleState | null,timelineFilters:null as TimelineFilters | null,error:true};
 	}
 };
 

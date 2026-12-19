@@ -1426,4 +1426,223 @@ def test_linear_tokenization_and_single_candidate_query_for_scan_inbox_digest(
         conn.close()
 
 
+def _seed_near_duplicate_group(db, *, include_expired_dup=False):
+    radar.run(db, "a", "inbox", {})  # create schema
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at) "
+            "VALUES ('a1','commitment','I will send the revised plan on Friday.','ka','needs_review','alice',1700000000)"
+        )
+        conn.execute(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at) "
+            "VALUES ('a2','commitment','I will send revised plan on Friday.','kb','needs_review','alice',1700000000)"
+        )
+        conn.execute(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+            "VALUES ('a1','emails','1','T1','https://example.test/1','I will send the revised plan on Friday.')"
+        )
+        conn.execute(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+            "VALUES ('a1','code','10','T10','https://example.test/10','I will send the revised plan on Friday.')"
+        )
+        conn.execute(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+            "VALUES ('a2','emails','1','T1','https://example.test/1','I will send the revised plan on Friday.')"
+        )
+        conn.execute(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+            "VALUES ('a2','documents','2','T2','https://example.test/2','I will send revised plan on Friday.')"
+        )
+        if include_expired_dup:
+            conn.execute(
+                "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at) "
+                "VALUES ('a3','commitment','I will send the revised plan on Friday please.','kc','expired','alice',1690000000)"
+            )
+            conn.execute(
+                "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+                "VALUES ('a3','obsidian','3','T3','https://example.test/3','I will send the revised plan on Friday please.')"
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_review_dismiss_resolves_consolidated_duplicates(db):
+    _seed_near_duplicate_group(db)
+
+    reviewed = radar.run(
+        db,
+        "bob",
+        "review",
+        {"id": "a1", "decision": "dismiss", "now": 1700086400},
+    )
+    assert reviewed["item"]["id"] == "a1"
+    assert reviewed["item"]["status"] == "dismissed"
+    assert reviewed["duplicate_ids"] == ["a2"]
+    assert reviewed["item"]["duplicate_ids"] == ["a2"]
+    assert {(ev["category"], ev["id"]) for ev in reviewed["item"]["evidence"]} == {
+        ("emails", "1"),
+        ("code", "10"),
+        ("documents", "2"),
+    }
+
+    conn = sqlite3.connect(db)
+    try:
+        rows = conn.execute(
+            "SELECT id,status,reviewed_by,reviewed_at FROM radar_items ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [
+        ("a1", "dismissed", "bob", 1700086400),
+        ("a2", "dismissed", "bob", 1700086400),
+    ]
+
+    inbox = radar.run(db, "bob", "inbox", {"now": 1700086400})
+    assert inbox["items"] == []
+    assert inbox["total"] == 0
+    digest = radar.run(db, "bob", "digest", {"now": 1700086400})
+    assert digest["items"] == []
+    assert digest["counts"]["review"] == 0
+
+
+def test_review_accept_merges_deduplicated_evidence_for_on_accept(db):
+    _seed_near_duplicate_group(db)
+    seen = []
+
+    reviewed = radar.run(
+        db,
+        "bob",
+        "review",
+        {"id": "a1", "decision": "accept", "now": 1700086400},
+        on_accept=lambda item: seen.append(item) or {"id": "work-1"},
+    )
+    assert len(seen) == 1
+    assert seen[0]["id"] == "a1"
+    assert seen[0]["status"] == "accepted"
+    assert seen[0]["duplicate_ids"] == ["a2"]
+    assert [(ev["category"], ev["id"]) for ev in seen[0]["evidence"]] == [
+        ("emails", "1"),
+        ("code", "10"),
+        ("documents", "2"),
+    ]
+    assert reviewed["accept_result"] == {"id": "work-1"}
+    assert reviewed["duplicate_ids"] == ["a2"]
+    assert reviewed["item"]["evidence_count"] == 3
+    assert reviewed["item"]["source_count"] == 3
+    assert reviewed["item"]["category_count"] == 3
+
+    conn = sqlite3.connect(db)
+    try:
+        rows = conn.execute(
+            "SELECT id,status,reviewed_by,reviewed_at FROM radar_items ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [
+        ("a1", "accepted", "bob", 1700086400),
+        ("a2", "accepted", "bob", 1700086400),
+    ]
+
+
+def test_review_resolve_duplicates_false_reviews_only_target_row(db):
+    _seed_near_duplicate_group(db)
+
+    with pytest.raises(ValueError):
+        radar.run(
+            db,
+            "bob",
+            "review",
+            {"id": "a1", "decision": "dismiss", "resolve_duplicates": "no"},
+        )
+
+    reviewed = radar.run(
+        db,
+        "bob",
+        "review",
+        {
+            "id": "a1",
+            "decision": "dismiss",
+            "resolve_duplicates": False,
+            "now": 1700086400,
+        },
+    )
+    assert reviewed["item"]["id"] == "a1"
+    assert reviewed["item"]["status"] == "dismissed"
+    assert reviewed["duplicate_ids"] == []
+    assert reviewed["item"]["duplicate_ids"] == []
+    assert [(ev["category"], ev["id"]) for ev in reviewed["item"]["evidence"]] == [
+        ("emails", "1"),
+        ("code", "10"),
+    ]
+
+    inbox = radar.run(db, "bob", "inbox", {"now": 1700086400})
+    assert inbox["total"] == 1
+    assert [item["id"] for item in inbox["items"]] == ["a2"]
+
+
+def test_review_resolves_expired_near_duplicate_and_rolls_back_on_accept_failure(db):
+    _seed_near_duplicate_group(db, include_expired_dup=True)
+
+    with pytest.raises(RuntimeError, match="work creation failed"):
+        radar.run(
+            db,
+            "bob",
+            "review",
+            {"id": "a1", "decision": "accept", "now": 1700086400},
+            on_accept=lambda _item: (_ for _ in ()).throw(
+                RuntimeError("work creation failed")
+            ),
+        )
+
+    conn = sqlite3.connect(db)
+    try:
+        before = conn.execute(
+            "SELECT id,status,reviewed_by,reviewed_at FROM radar_items ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert before == [
+        ("a1", "needs_review", None, None),
+        ("a2", "needs_review", None, None),
+        ("a3", "expired", None, None),
+    ]
+
+    seen = []
+    reviewed = radar.run(
+        db,
+        "bob",
+        "review",
+        {"id": "a1", "decision": "accept", "now": 1700086400},
+        on_accept=lambda item: seen.append(item) or {"id": "work-2"},
+    )
+    assert reviewed["duplicate_ids"] == ["a2", "a3"]
+    assert [(ev["category"], ev["id"]) for ev in seen[0]["evidence"]] == [
+        ("emails", "1"),
+        ("code", "10"),
+        ("documents", "2"),
+        ("obsidian", "3"),
+    ]
+
+    conn = sqlite3.connect(db)
+    try:
+        after = conn.execute(
+            "SELECT id,status,reviewed_by,reviewed_at FROM radar_items ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert after == [
+        ("a1", "accepted", "bob", 1700086400),
+        ("a2", "accepted", "bob", 1700086400),
+        ("a3", "accepted", "bob", 1700086400),
+    ]
+    assert (
+        radar.run(
+            db, "bob", "inbox", {"now": 1700086400, "include_expired": True}
+        )["total"]
+        == 0
+    )
+
+
 

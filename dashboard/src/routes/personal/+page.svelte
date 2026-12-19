@@ -60,6 +60,12 @@
 			? formatChronicleSubtitle(chronicleItems.length, data.timelineFilters ?? {}, data.chronicle?.asOf)
 			: ''
 	);
+	const expiredCount = $derived(
+		data.view === 'Inbox' && typeof data.result.expired === 'number' ? data.result.expired : 0
+	);
+	const showExpiredToggle = $derived(
+		data.view === 'Inbox' && (expiredCount > 0 || Boolean(data.includeExpired))
+	);
 
 	function handleWindowKeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape' && moreOpen) {
@@ -313,7 +319,19 @@
 			</div>
 		{/if}
 		{#if data.view==='Inbox'}
-			<p class="pb-4 text-sm leading-6 text-surface-300" data-testid="radar-inbox-intro">Radar suggestions need your review. Accepting creates tracked work in Today; dismissing creates nothing.</p>
+			<div class="flex flex-wrap items-center justify-between gap-3 pb-4">
+				<p class="text-sm leading-6 text-surface-300" data-testid="radar-inbox-intro">Radar suggestions need your review. Accepting creates tracked work in Today; dismissing creates nothing.</p>
+				{#if showExpiredToggle}
+					<div class="flex flex-wrap items-center gap-3 text-sm" data-testid="radar-expired-controls">
+						<span class="text-surface-400 tabular-nums">{expiredCount} expired {expiredCount === 1 ? 'suggestion' : 'suggestions'}</span>
+						{#if data.includeExpired}
+							<a href="/personal?view=Inbox" class="font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Hide expired</a>
+						{:else}
+							<a href="/personal?view=Inbox&include_expired=true" class="font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Show expired</a>
+						{/if}
+					</div>
+				{/if}
+			</div>
 		{/if}
 		{#if data.view==='Today' && typeof data.result.unresolved === 'number'}
 			<p class="pb-4 text-sm text-surface-300" data-testid="today-unresolved">{data.result.unresolved} unresolved tracked work {data.result.unresolved === 1 ? 'item' : 'items'}</p>
@@ -331,10 +349,11 @@
 				{@const itemDraft=data.view==='Inbox' ? draftTrackedWork({kind:item.kind, title:itemHeading, evidence:item.evidence}) : null}
 				{@const isInspected=Boolean(data.view==='Today' && inspectedWork && item.id && inspectedWork.id === item.id)}
 				<article class="py-10" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
-					{#if meta || item.provenance || scoreSummary?.label}
+					{#if meta || item.provenance || scoreSummary?.label || (data.view === 'Inbox' && item.expired)}
 						<div class="flex flex-wrap items-center justify-between gap-2">
 							<div class="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
 								{#if meta}<span class="badge preset-tonal-primary max-w-full text-left text-sm leading-6 tabular-nums">{meta}</span>{/if}
+								{#if data.view === 'Inbox' && item.expired}<span class="badge preset-tonal-warning text-xs" data-testid="radar-expired-badge">Expired</span>{/if}
 								{#if item.provenance}<span class="max-w-full truncate text-sm text-surface-300" title={item.provenance}>{item.provenance}</span>{/if}
 							</div>
 							{#if scoreSummary?.label}

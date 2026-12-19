@@ -171,6 +171,8 @@ test('Radar inbox drafts tracked work, accept confirms it, and Today shows follo
 	assert.match(inboxHtml, /aria-label="Accept as tracked work for Send the renewal summary"/);
 	assert.match(inboxHtml, /aria-label="Dismiss Send the renewal summary"/);
 	assert.doesNotMatch(inboxHtml, /data-testid="tracked-work-created"/, 'no tracked work panel before the user acts');
+	assert.doesNotMatch(inboxHtml, /data-testid="radar-expired-controls"/, 'no expired toggle when expired count is zero');
+	assert.doesNotMatch(inboxHtml, /Show expired/);
 
 	// Accept: backend creates the work item; the confirmation links to Today.
 	const acceptRes = await postReview(baseUrl, 'radar-1', 'accept');
@@ -259,4 +261,95 @@ test('Radar inbox drafts tracked work, accept confirms it, and Today shows follo
 	const errorHtml = await errorRes.text();
 	assert.match(errorHtml, /Send the renewal summary/);
 	assert.match(errorHtml, /Could not load supporting evidence right now/);
+});
+
+const expiredStubSource = `
+const origFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+	const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+	if (url === 'http://personal-hub:3122/tools/radar') {
+		const body = init?.body ? JSON.parse(String(init.body)) : {};
+		if (body.action === 'inbox') {
+			const includeExpired = body.args?.include_expired === true;
+			const activeItem = {
+				id: 'radar-active',
+				kind: 'commitment',
+				title: 'Send the Q1 forecast',
+				status: 'needs_review',
+				expired: false,
+				evidence: [{ category: 'emails', id: 'msg-10', title: 'Forecast', excerpt: 'I will send the Q1 forecast.' }]
+			};
+			const expiredItem = {
+				id: 'radar-old',
+				kind: 'follow_up',
+				title: 'Revisit the old vendor quote',
+				status: 'expired',
+				expired: true,
+				evidence: [{ category: 'documents', id: 'doc-42', title: 'Vendor quote', excerpt: 'Revisit the old vendor quote.' }]
+			};
+			return new Response(JSON.stringify({
+				items: includeExpired ? [activeItem, expiredItem] : [activeItem],
+				total: includeExpired ? 2 : 1,
+				expired: 1,
+				review_required: true
+			}), { status: 200, headers: { 'content-type': 'application/json' } });
+		}
+	}
+	return origFetch(input, init);
+};
+`;
+
+const expiredStubImport = `data:text/javascript,${encodeURIComponent(expiredStubSource)}`;
+
+test('Radar inbox displays expired count, forwards include_expired=true, and labels expired cards', async (t) => {
+	const port = await getFreePort();
+	const baseUrl = `http://127.0.0.1:${port}`;
+	const stderrChunks = [];
+
+	const proc = spawn(process.execPath, ['--import', expiredStubImport, serverEntry], {
+		cwd: dashboardDir,
+		env: {
+			...process.env,
+			HOST: '127.0.0.1',
+			PORT: String(port),
+			ORIGIN: baseUrl,
+			MEMORY_DASHBOARD_PASSWORD: PASSWORD,
+			HUB_DASHBOARD_TOKEN: HUB_TOKEN
+		},
+		stdio: ['ignore', 'pipe', 'pipe']
+	});
+	proc.stderr.on('data', (chunk) => stderrChunks.push(chunk));
+	t.after(() => {
+		if (proc.exitCode === null) proc.kill('SIGTERM');
+	});
+
+	await waitForServer(baseUrl, proc, { authorization: authHeader });
+	const serverLog = () => Buffer.concat(stderrChunks).toString();
+
+	// Default Inbox: shows expired count and Show expired link, hides expired cards.
+	const defaultRes = await fetch(`${baseUrl}/personal?view=Inbox`, { headers: { authorization: authHeader } });
+	assert.equal(defaultRes.status, 200, serverLog());
+	const defaultHtml = await defaultRes.text();
+	assert.match(defaultHtml, /data-testid="radar-expired-controls"/);
+	assert.match(defaultHtml, /1 expired suggestion/);
+	assert.match(defaultHtml, /href="\/personal\?view=Inbox&amp;include_expired=true"/);
+	assert.match(defaultHtml, /Show expired/);
+	assert.match(defaultHtml, /Send the Q1 forecast/);
+	assert.doesNotMatch(defaultHtml, /Revisit the old vendor quote/);
+	assert.doesNotMatch(defaultHtml, /data-testid="radar-expired-badge"/);
+
+	// Opt-in Inbox: forwards include_expired=true, shows Hide expired link, and labels expired card.
+	const expandedRes = await fetch(`${baseUrl}/personal?view=Inbox&include_expired=true`, {
+		headers: { authorization: authHeader }
+	});
+	assert.equal(expandedRes.status, 200, serverLog());
+	const expandedHtml = await expandedRes.text();
+	assert.match(expandedHtml, /data-testid="radar-expired-controls"/);
+	assert.match(expandedHtml, /1 expired suggestion/);
+	assert.match(expandedHtml, /href="\/personal\?view=Inbox"/);
+	assert.match(expandedHtml, /Hide expired/);
+	assert.match(expandedHtml, /Send the Q1 forecast/);
+	assert.match(expandedHtml, /Revisit the old vendor quote/);
+	const expiredBadges = expandedHtml.match(/data-testid="radar-expired-badge"/g) || [];
+	assert.equal(expiredBadges.length, 1, 'only the expired card gets the Expired badge');
 });
