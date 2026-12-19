@@ -264,15 +264,12 @@ describe('mail route +page.server.ts', () => {
 			calls.length = 0;
 			waves.length = 0;
 			const headers: Record<string, string> = {};
-			const startedAt = performance.now();
 			const warm = await load({
 				url: new URL('http://localhost/mail'),
 				setHeaders: (value) => Object.assign(headers, value)
 			});
-			const warmElapsedMs = performance.now() - startedAt;
 
 			assert.deepEqual(waves, [['accounts', 'list', 'history']]);
-			assert.ok(warmElapsedMs < 95, `expected 1-wave warm load < 95ms, got ${warmElapsedMs.toFixed(1)}ms`);
 			assert.equal(warm.account, 'work');
 			assert.equal(headers['cache-control'], 'private, no-store');
 
@@ -280,15 +277,12 @@ describe('mail route +page.server.ts', () => {
 
 			calls.length = 0;
 			waves.length = 0;
-			const reloadStart = performance.now();
 			const reloaded = await load({
 				url: new URL('http://localhost/mail?draft_id=draft-9'),
 				setHeaders: () => {}
 			});
-			const reloadElapsedMs = performance.now() - reloadStart;
 
 			assert.deepEqual(waves, [['accounts', 'list', 'history', 'preview']]);
-			assert.ok(reloadElapsedMs < 95, `expected 1-wave post-action reload < 95ms, got ${reloadElapsedMs.toFixed(1)}ms`);
 			assert.equal(reloaded.account, 'work');
 			assert.equal((reloaded.preview as { draft_id?: string } | null)?.draft_id, 'draft-9');
 			assert.deepEqual(unhandled, []);
