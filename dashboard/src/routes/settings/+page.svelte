@@ -14,7 +14,7 @@
 	} from '$lib/settings-browser-navigation';
 	import type { DirectoryBrowser } from '$lib/server/filesystem-browser';
 	import { Accordion } from '@skeletonlabs/skeleton-svelte';
-	import { onMount, untrack } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade } from 'svelte/transition';
 
@@ -35,6 +35,8 @@
 		documents: false,
 		obsidian: false
 	});
+	let documentsHeadingEl = $state<HTMLParagraphElement | undefined>();
+	let obsidianHeadingEl = $state<HTMLParagraphElement | undefined>();
 	const browserRequestIds: Record<BrowserRoot, number> = { documents: 0, obsidian: 0 };
 
 	const documentBrowser = $derived(loadedBrowsers.documents ?? data.documentBrowser);
@@ -66,7 +68,13 @@
 	const configuredSecrets = () =>
 		data.enrichmentSecretDefinitions.filter((s: { configured: boolean }) => s.configured).length;
 
-	async function fetchBrowser(root: BrowserRoot, targetPath: string, offset = 0, limit?: number) {
+	async function fetchBrowser(
+		root: BrowserRoot,
+		targetPath: string,
+		offset = 0,
+		limit?: number,
+		focusHeading = false
+	) {
 		const requestId = ++browserRequestIds[root];
 		loadingBrowsers[root] = true;
 		const params = new URLSearchParams({
@@ -102,6 +110,13 @@
 		} finally {
 			if (requestId === browserRequestIds[root]) {
 				loadingBrowsers[root] = false;
+			}
+		}
+
+		if (focusHeading && requestId === browserRequestIds[root]) {
+			await tick();
+			if (requestId === browserRequestIds[root]) {
+				(root === 'documents' ? documentsHeadingEl : obsidianHeadingEl)?.focus();
 			}
 		}
 	}
@@ -185,12 +200,23 @@
 			pushState(nextHref, page.state);
 		}
 		currentUrl = nextUrl;
-		void fetchBrowser(root, targetPath, 0, current.limit);
+		void fetchBrowser(root, targetPath, 0, current.limit, true);
 	}
 
 	function handlePageChange(root: BrowserRoot, nextOffset: number) {
+		if (loadingBrowsers[root]) {
+			return;
+		}
 		const current = root === 'documents' ? documentBrowser : obsidianBrowser;
-		void fetchBrowser(root, current.currentPath, Math.max(0, nextOffset), current.limit);
+		const clampedOffset = Math.max(0, nextOffset);
+		if (
+			clampedOffset === current.offset ||
+			(clampedOffset > current.offset && !current.hasMore) ||
+			clampedOffset >= current.totalCount
+		) {
+			return;
+		}
+		void fetchBrowser(root, current.currentPath, clampedOffset, current.limit);
 	}
 
 	function pageRangeLabel(browser: DirectoryBrowser): string {
@@ -621,7 +647,11 @@
 						<div class="mt-8">
 							<div class="flex flex-wrap items-start justify-between gap-3">
 								<div class="min-w-0">
-									<p class="text-sm font-medium uppercase tracking-wider text-surface-300">File Explorer</p>
+									<p
+										bind:this={documentsHeadingEl}
+										tabindex="-1"
+										class="text-sm font-medium uppercase tracking-wider text-surface-300 focus-visible:outline-2 focus-visible:outline-primary-400"
+									>File Explorer</p>
 									<p class="mt-1 truncate font-mono text-sm text-surface-300">{documentBrowser.rootPath}</p>
 								</div>
 								<a
@@ -679,18 +709,18 @@
 									<div class="flex gap-2">
 										<button
 											type="button"
-											class="btn btn-sm preset-tonal-surface"
+											class="btn btn-sm preset-tonal-surface aria-disabled:opacity-50 aria-disabled:cursor-not-allowed"
 											aria-label="Previous Documents page"
-											disabled={documentBrowser.offset <= 0 || loadingBrowsers.documents}
+											aria-disabled={documentBrowser.offset <= 0 || loadingBrowsers.documents}
 											onclick={() => handlePageChange('documents', documentBrowser.offset - documentBrowser.limit)}
 										>
 											Previous
 										</button>
 										<button
 											type="button"
-											class="btn btn-sm preset-tonal-surface"
+											class="btn btn-sm preset-tonal-surface aria-disabled:opacity-50 aria-disabled:cursor-not-allowed"
 											aria-label="Next Documents page"
-											disabled={!documentBrowser.hasMore || loadingBrowsers.documents}
+											aria-disabled={!documentBrowser.hasMore || loadingBrowsers.documents}
 											onclick={() => handlePageChange('documents', documentBrowser.offset + documentBrowser.limit)}
 										>
 											Next
@@ -729,7 +759,11 @@
 						<div class="mt-8">
 							<div class="flex flex-wrap items-start justify-between gap-3">
 								<div class="min-w-0">
-									<p class="text-sm font-medium uppercase tracking-wider text-surface-300">Vault Explorer</p>
+									<p
+										bind:this={obsidianHeadingEl}
+										tabindex="-1"
+										class="text-sm font-medium uppercase tracking-wider text-surface-300 focus-visible:outline-2 focus-visible:outline-primary-400"
+									>Vault Explorer</p>
 									<p class="mt-1 truncate font-mono text-sm text-surface-300">{obsidianBrowser.rootPath}</p>
 								</div>
 								<a
@@ -787,18 +821,18 @@
 									<div class="flex gap-2">
 										<button
 											type="button"
-											class="btn btn-sm preset-tonal-surface"
+											class="btn btn-sm preset-tonal-surface aria-disabled:opacity-50 aria-disabled:cursor-not-allowed"
 											aria-label="Previous Obsidian page"
-											disabled={obsidianBrowser.offset <= 0 || loadingBrowsers.obsidian}
+											aria-disabled={obsidianBrowser.offset <= 0 || loadingBrowsers.obsidian}
 											onclick={() => handlePageChange('obsidian', obsidianBrowser.offset - obsidianBrowser.limit)}
 										>
 											Previous
 										</button>
 										<button
 											type="button"
-											class="btn btn-sm preset-tonal-surface"
+											class="btn btn-sm preset-tonal-surface aria-disabled:opacity-50 aria-disabled:cursor-not-allowed"
 											aria-label="Next Obsidian page"
-											disabled={!obsidianBrowser.hasMore || loadingBrowsers.obsidian}
+											aria-disabled={!obsidianBrowser.hasMore || loadingBrowsers.obsidian}
 											onclick={() => handlePageChange('obsidian', obsidianBrowser.offset + obsidianBrowser.limit)}
 										>
 											Next
