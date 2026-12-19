@@ -196,6 +196,15 @@ def columns(cat):
         "title",
         "subject",
         "sender",
+        "receiver",
+        "account",
+        "folder",
+        "message_id",
+        "references_ids",
+        "in_reply_to",
+        "thread_id",
+        "type",
+        "github_updated_at",
         "project",
         "enrichment_people",
         "enrichment_project",
@@ -213,6 +222,8 @@ def columns(cat):
 def _should_radar_scan(event, row, cat):
     if event.get("historical"):
         return False
+    if cat == "code":
+        return row["meta"].get("type") == "github_discussion"
     if cat == "emails":
         received = mail_date(row["meta"].get("date"))
         if not received or received < datetime.now(timezone.utc) - timedelta(days=14):
@@ -239,6 +250,8 @@ def _deliver_primary(event, row=_UNSET):
     source, item = normalize(row, ref)
     call("atlas", "ingest", **source)
     if _should_radar_scan(event, row, cat):
+        if "revision" in event:
+            item["source_revision"] = int(event["revision"])
         return item
     return None
 
@@ -351,8 +364,18 @@ def normalize(row, ref):
     )
     if meta["created_at"]:
         source["occurred_at"] = meta["created_at"]
-    if cat == "emails" and (dt := mail_date(meta.get("date"))):
-        source["occurred_at"] = dt.isoformat()
+    # Keep transport and provenance fields out of the Atlas payload.
+    if cat == "emails":
+        for key in ("sender", "receiver", "account", "folder", "thread_id", "references_ids",
+                    "in_reply_to", "message_id"):
+            if meta.get(key):
+                item[key] = clean(str(meta[key])).strip()[:500]
+        if dt := mail_date(meta.get("date")):
+            source["occurred_at"] = item["occurred_at"] = dt.isoformat()
+    elif cat == "code":
+        item["source_type"] = meta.get("type")
+        if dt := mail_date(meta.get("github_updated_at")):
+            item["occurred_at"] = dt.isoformat()
     return source, item
 
 
@@ -369,7 +392,7 @@ def history(home, size):
             FROM unnest(ARRAY[{cat_array}]) AS cat
             WHERE EXISTS (
                 SELECT 1 FROM hub_pending
-                WHERE category = cat AND historical AND due <= now()
+                WHERE category = cat AND historical AND attempts=0 AND due <= now()
             )"""
         )
     )
@@ -380,7 +403,7 @@ def history(home, size):
             'body',left(t.document,420),'meta',
             (SELECT row_to_json(m) FROM (SELECT {columns(cat)}) m))
             FROM hub_pending p LEFT JOIN memory_{cat} t ON t.id=p.source_id
-            WHERE p.category='{cat}' AND p.historical AND p.due<=now()
+            WHERE p.category='{cat}' AND p.historical AND p.attempts=0 AND p.due<=now()
             ORDER BY p.revision LIMIT {size}""")
         items, revisions, inactive = [], [], []
         for line in rows:
@@ -396,7 +419,7 @@ def history(home, size):
             revisions.append(str(int(row["revision"])))
         if inactive:
             sql(
-                "UPDATE hub_pending SET historical=false WHERE revision IN ("
+                "UPDATE hub_pending SET attempts=1 WHERE historical AND revision IN ("
                 + ",".join(inactive)
                 + ")"
             )
@@ -404,9 +427,9 @@ def history(home, size):
             try:
                 atlas.ingest_batch(home / "state/atlas.sqlite", "operator", items)
             except (ValueError, OverflowError, sqlite3.Error, OSError):
-                # Fall back to per-row delivery with independent backoff.
+                # Skip the batch path on retries, preserving history-only delivery.
                 sql(
-                    "UPDATE hub_pending SET historical=false WHERE historical AND revision IN ("
+                    "UPDATE hub_pending SET attempts=1 WHERE historical AND revision IN ("
                     + ",".join(revisions)
                     + ")"
                 )
@@ -551,6 +574,7 @@ def research():
                     id=str(r["id"]),
                     title=clean(r["summary"]).strip()[:120] or r["category"],
                     text=clean(r["summary"]),
+                    historical=True,
                     url=f"/memories/{r['category']}/{r['id']}",
                 )
                 for r in response["results"]

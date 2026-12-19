@@ -634,7 +634,7 @@ def test_legacy_user_version_zero_db_upgrades_idempotently_on_first_read(db):
 
     conn = sqlite3.connect(db)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == radar._SCHEMA_VERSION
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         indexes = {
             row[0]
@@ -1646,3 +1646,144 @@ def test_review_resolves_expired_near_duplicate_and_rolls_back_on_accept_failure
 
 
 
+
+
+def mail(mid, text, **overrides):
+    item = dict(source(mid, text), account="work", sender="alex@example.test", folder="INBOX",
+                message_id=f"{mid}@example.test", thread_id="budget", occurred_at="2026-12-16T10:00Z")
+    return {**item, **overrides}
+
+
+def test_scoped_requests_and_promises_ignore_quoted_mail_and_examples(db):
+    text = (
+        "Subject: Please send old slides.\nFrom: Alex\nDate: today\n\nBody:\n"
+        "Could you please review the budget by Friday?\n"
+        "I'll send the invoice tomorrow.\n"
+        "> Please approve the old invoice.\n"
+        "Example: I'll send something.\n"
+        "TODO: [insert task]\n"
+        "```python\nI will check this test.\n```\n"
+        "-- \nPlease review my profile."
+    )
+    items = [
+        mail("a", text),
+        mail("b", "Please confirm receipt today.", folder="[Gmail]/Sent Mail",
+             receiver="alex@example.test", sender="me@example.test"),
+        mail("c", "Thanks!\nI will share a link."),
+        mail("d", "On Monday, Sam wrote:\nPlease send an update."),
+        mail("e", "---------- Forwarded message ---------\nPlease send the plan."),
+        mail("f", "Please sign up now.", sender="no-reply@example.test"),
+        mail("g", "I'll send another report.", historical=True),
+    ]
+    assert radar.run(db, "a", "scan", {"items": items})["added"] == 3
+    cards = {card["title"]: card for card in radar.run(db, "a", "inbox", {})["items"]}
+    request = cards["Could you please review the budget by Friday?"]
+    assert request["direction"] == "mine" and request["due_date"] == "2026-12-18"
+    assert request["next_step"] == "Review the budget by Friday"
+    assert (request["account"], request["thread_id"]) == ("work", "budget")
+    promise = cards["I'll send the invoice tomorrow."]
+    assert promise["direction"] == "waiting" and promise["owner"] == "alex@example.test"
+    assert promise["due_date"] == "2026-12-17"
+    sent = cards["Please confirm receipt today."]
+    assert sent["direction"] == "waiting" and sent["due_date"] == "2026-12-16"
+
+
+def test_scope_separates_accounts_threads_and_different_deliverables(db):
+    text = "Please send the revised quarterly budget report to Alex by Friday."
+    items = [mail("1", text), mail("2", text, thread_id="legal"), mail("3", text, account="home"),
+             mail("4", text.replace("Alex", "Sam"))]
+    radar.run(db, "a", "scan", {"items": items})
+    inbox = radar.run(db, "a", "inbox", {})["items"]
+    assert len(inbox) == 4 and all(not card["duplicate_ids"] for card in inbox)
+    radar.run(db, "a", "scan", {"items": [mail("5", "Done.")]})
+    assert radar.run(db, "a", "inbox", {})["total"] == 4
+    radar.run(db, "a", "scan", {"items": [mail("6", "Cancel the report to Sam.")]})
+    assert radar.run(db, "a", "inbox", {})["total"] == 3
+
+
+@pytest.mark.parametrize("closing,expected", [("Never mind.", "cancelled"), ("Done.", "completed")])
+def test_accepted_edits_and_retries_preserve_review(db, closing, expected):
+    original = mail("1", "Please send the plan by Friday.", source_revision=5)
+    radar.run(db, "a", "scan", {"items": [original]})
+    card = radar.run(db, "a", "inbox", {})["items"][0]
+    seen = []
+    ref = card["id"]
+    radar.run(db, "reviewer", "review", {"id": ref, "decision": "accept", "now": 100}, seen.append)
+    assert seen[0]["revision"] == card["revision"] and seen[0]["amendment"] is None
+    correction = dict(original, text="Please send the plan by 2026-12-22.", source_revision=6)
+    radar.run(db, "a", "scan", {"items": [correction, original, correction]})
+    edited = radar.accepted_updates(db, [ref, "missing"])[ref]
+    assert edited["revision"] != card["revision"]
+    assert edited["amendment"] == "updated" and edited["due_date"] == "2026-12-22"
+    assert edited["evidence_count"] == 2
+    radar.run(db, "a", "scan", {"items": [mail("2", "Correction: Monday instead.")]})
+    assert radar.accepted_updates(db, [ref])[ref]["due_date"] == "2026-12-21"
+    radar.run(db, "a", "scan", {"items": [mail("3", closing)]})
+    assert radar.accepted_updates(db, [ref])[ref]["amendment"] == expected
+    assert not radar.run(db, "a", "inbox", {})["items"]
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT status,reviewed_by,reviewed_at FROM radar_items").fetchall() == [
+            ("accepted", "reviewer", 100)
+        ]
+    radar.run(db, "a", "forget", {"category": "emails", "id": "3"})
+    assert radar.accepted_updates(db, [ref])[ref]["amendment"] == "updated"
+
+
+def test_digest_excludes_unchanged_before_limit(db):
+    items = [mail(str(i), f"Please review document {i}.", thread_id=str(i)) for i in range(5)]
+    radar.run(db, "a", "scan", {"items": items})
+    cards = radar.run(db, "a", "digest", {})["items"]
+    exclude = {card["id"]: card["revision"] for card in cards}
+    remaining = radar.run(db, "a", "digest", {"exclude": exclude})
+    assert len(remaining["items"]) == 2 and remaining["counts"]["review"] == 5
+    first = cards[0]
+    correction = mail("new", "Correction: Friday instead.", thread_id=first["thread_id"])
+    radar.run(db, "a", "scan", {"items": [correction]})
+    next_page = radar.run(db, "a", "digest", {"exclude": exclude})["items"]
+    assert len(next_page) == 3
+    assert any(c["id"] == first["id"] and c["revision"] != first["revision"] for c in next_page)
+
+
+def test_quarantine_legacy_code_only_and_preserve_reviews_and_discussions(db):
+    with sqlite3.connect(db) as conn:
+        conn.executescript(radar._SCHEMA + "PRAGMA user_version=1;")
+        for mid, title, status in [
+            ("file", "tests/test_radar.py", "needs_review"),
+            ("issue", "Title: Issue #14 in repo", "needs_review"),
+            ("reviewed", "example.py", "accepted"),
+        ]:
+            conn.execute("INSERT INTO radar_items VALUES(?, 'commitment', 'Send it', ?, ?, 'a', 1, 'b', 1)",
+                         (mid, mid, status))
+            conn.execute("INSERT INTO radar_evidence(item_id,category,source_id,source_title,excerpt) "
+                         "VALUES(?,'code',?,?,'Send it')", (mid, mid, title))
+    assert [c["id"] for c in radar.run(db, "a", "inbox", {"now": 10})["items"]] == ["issue"]
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT status FROM radar_items WHERE id='file'").fetchone()[0] == "quarantined"
+        assert conn.execute("SELECT count(*) FROM radar_evidence").fetchone()[0] == 3
+    assert radar.accepted_updates(db, ["reviewed"])["reviewed"]["status"] == "accepted"
+    raw = dict(category="code", id="99", title="sample.py", text="TODO: send a sample")
+    discussion = dict(raw, id="100", source_type="github_discussion", title="Issue #99",
+                      text="Issue #99: release\nStatus: open\nDescription:\nPlease review the release.")
+    assert radar.run(db, "a", "scan", {"items": [raw, discussion], "now": 11})["added"] == 1
+
+
+def test_versioned_edits_withdraw_only_uncorroborated_pending_actions(db):
+    first = mail("1", "Please send slides. Please send the plan.", source_revision=1)
+    second = mail("2", "Please send the plan.", source_revision=2)
+    radar.run(db, "a", "scan", {"items": [first, second]})
+    radar.run(db, "a", "scan", {"items": [dict(first, text="Meeting recap.", source_revision=3), first]})
+    cards = radar.run(db, "a", "inbox", {})["items"]
+    assert [c["title"] for c in cards] == ["Please send the plan."]
+
+
+def test_reply_headers_separate_people_and_reject_stale_cancellation(db):
+    first = mail("1", "Please approve the plan.", thread_id=None)
+    other = mail("2", "Please approve the plan.", thread_id=None, references_ids="1@example.test",
+                 sender="Jordan <jordan@example.test>")
+    reply = mail("3", "Done.", thread_id=None, in_reply_to="1@example.test")
+    stale = dict(reply, occurred_at="2026-12-15")
+    radar.run(db, "a", "scan", {"items": [first, other, stale]})
+    assert radar.run(db, "a", "inbox", {})["total"] == 2
+    radar.run(db, "a", "scan", {"items": [reply]})
+    remaining = radar.run(db, "a", "inbox", {})["items"]
+    assert [r["evidence"][0]["id"] for r in remaining] == ["2"]

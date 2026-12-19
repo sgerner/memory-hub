@@ -362,12 +362,12 @@ def test_history_batches_inactive_updates(tmp_path, monkeypatch):
     monkeypatch.setitem(env, "sql", sql)
     assert pump["history"](tmp_path, 100) == 2
     assert written == [
-        "UPDATE hub_pending SET historical=false WHERE revision IN (1,2)",
+        "UPDATE hub_pending SET attempts=1 WHERE historical AND revision IN (1,2)",
         "DELETE FROM hub_pending WHERE historical AND revision IN (3,4)",
     ]
 
 
-def test_history_demotes_failed_batch_and_process_isolates_poison_row(
+def test_history_defers_failed_batch_and_process_isolates_poison_row(
     tmp_path, monkeypatch, capsys
 ):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "agent-gateway"))
@@ -418,7 +418,7 @@ def test_history_demotes_failed_batch_and_process_isolates_poison_row(
         if "LEFT JOIN memory_agent" in statement:
             limit = int(statement.rsplit("LIMIT ", 1)[1])
             window = sorted(
-                (r for r in pending if r["category"] == "agent" and r["historical"]),
+                (r for r in pending if r["category"] == "agent" and r["historical"] and not r["attempts"]),
                 key=lambda r: r["revision"],
             )[:limit]
             return [
@@ -429,18 +429,18 @@ def test_history_demotes_failed_batch_and_process_isolates_poison_row(
             return [
                 json.dumps(r)
                 for r in sorted(pending, key=lambda r: r["revision"])
-                if r["attempts"] == 0
+                if r["attempts"] <= 1
             ]
         if "FROM memory_agent t WHERE id IN (" in statement:
             mids = parse_revs(statement)
             return [json.dumps(memory_rows[mid]) for mid in sorted(mids)]
 
         written.append(statement)
-        if statement.startswith("UPDATE hub_pending SET historical=false WHERE historical AND revision IN ("):
+        if statement.startswith("UPDATE hub_pending SET attempts=1 WHERE historical AND revision IN ("):
             revs = parse_revs(statement)
             for row in pending:
                 if row["historical"] and row["revision"] in revs:
-                    row["historical"] = False
+                    row["attempts"] = 1
             return []
         if statement.startswith("DELETE FROM hub_pending WHERE historical AND revision IN ("):
             revs = parse_revs(statement)
@@ -465,18 +465,18 @@ def test_history_demotes_failed_batch_and_process_isolates_poison_row(
     monkeypatch.setitem(env, "sql", sql)
 
     # First history() window (revisions 1 and 2) fails due to poison created_at on rev 2
-    # and must demote both revisions to historical=false.
+    # and must retain the historical flag during individual retries.
     assert pump["history"](tmp_path, 2) == 0
     assert "Batch deferred for individual delivery" in capsys.readouterr().err
     assert written == [
-        "UPDATE hub_pending SET historical=false WHERE historical AND revision IN (1,2)",
+        "UPDATE hub_pending SET attempts=1 WHERE historical AND revision IN (1,2)",
     ]
 
-    # Second history() call skips the demoted window and indexes revision 3.
+    # Second history() call skips the deferred window and indexes revision 3.
     assert pump["history"](tmp_path, 2) == 1
     assert written[-1] == "DELETE FROM hub_pending WHERE historical AND revision IN (3)"
 
-    # process() delivers the demoted rows individually, deleting healthy rev 1
+    # process() delivers the deferred rows individually, deleting healthy rev 1
     # and backing off only poison rev 2.
     radar_scans = []
 
@@ -494,15 +494,15 @@ def test_history_demotes_failed_batch_and_process_isolates_poison_row(
         "DELETE FROM hub_pending WHERE revision IN (1)",
         "UPDATE hub_pending SET attempts=attempts+1, due=now()+interval '1 minute' * (1 << least(attempts,10)) WHERE revision IN (2)",
     ]
-    assert len(radar_scans) == 1 and radar_scans[0][0]["id"] == "10"
+    assert radar_scans == []
 
-    # Atlas contains both the later historical row (30) and the healthy demoted row (10).
+    # Atlas contains both the later historical row (30) and the healthy deferred row (10).
     indexed_ids = {
         s["id"] for s in atlas.run(state / "atlas.sqlite", "operator", "sources", {})["items"]
     }
     assert indexed_ids == {"10", "30"}
     assert pending == [
-        dict(category="agent", source_id=20, revision=2, historical=False, attempts=1)
+        dict(category="agent", source_id=20, revision=2, historical=True, attempts=2)
     ]
 
 
@@ -1339,3 +1339,25 @@ def test_process_and_research_reuse_pooled_connections_over_loopback(monkeypatch
 
 
 
+
+
+def test_radar_receives_live_provenance_while_atlas_keeps_code(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    calls = []
+    monkeypatch.setitem(pump["deliver"].__globals__, "call",
+                        lambda tool, action, **args: calls.append((tool, args)))
+    event = dict(category="code", source_id=1, revision=10)
+    row = dict(body="TODO: example", meta=dict(lifecycle_status=None, created_at=None, type="source_code"))
+    pump["deliver"](event, row)
+    assert [tool for tool, _ in calls] == ["atlas"]
+    row["meta"]["type"] = "github_discussion"
+    pump["deliver"](event, row)
+    assert calls[-1][1]["items"][0]["source_type"] == "github_discussion"
+    row["meta"].update(account="work", folder="INBOX", references_ids="root@test child@test",
+                       sender="alex@test", date=pump["datetime"].now(pump["timezone"].utc).isoformat())
+    pump["deliver"](dict(event, category="emails"), row)
+    item = calls[-1][1]["items"][0]
+    assert (item["account"], item["references_ids"], item["source_revision"]) == (
+        "work", "root@test child@test", 10)
+    assert item["occurred_at"] == row["meta"]["date"]
+    assert "account" not in calls[-2][1]
