@@ -593,8 +593,9 @@ class EmbeddingLeaseTests(unittest.TestCase):
         ollama_healthy = False
 
         class _OutageResponse:
-            def __init__(self, healthy):
+            def __init__(self, healthy, count=1):
                 self.status = 200 if healthy else 503
+                self._count = count
 
             async def __aenter__(self):
                 return self
@@ -603,14 +604,15 @@ class EmbeddingLeaseTests(unittest.TestCase):
                 return False
 
             async def json(self):
-                return {"embeddings": [[0.2, 0.8]]}
+                return {"embeddings": [[0.2, 0.8] for _ in range(self._count)]}
 
             async def text(self):
                 return "service unavailable"
 
         class _OutageSession:
             def post(self, url, json=None, timeout=None):
-                return _OutageResponse(ollama_healthy)
+                count = len(json["input"]) if isinstance(json, dict) and isinstance(json.get("input"), list) else 1
+                return _OutageResponse(ollama_healthy, count=count)
 
             async def __aenter__(self):
                 return self
@@ -784,8 +786,9 @@ class EmbeddingLeaseTests(unittest.TestCase):
         ollama_ready = False
 
         class _ColdStartResponse:
-            def __init__(self, ready):
+            def __init__(self, ready, count=1):
                 self.status = 200 if ready else 404
+                self._count = count
 
             async def __aenter__(self):
                 return self
@@ -794,7 +797,7 @@ class EmbeddingLeaseTests(unittest.TestCase):
                 return False
 
             async def json(self):
-                return {"embeddings": [[0.3, 0.7]]}
+                return {"embeddings": [[0.3, 0.7] for _ in range(self._count)]}
 
             async def text(self):
                 return '{"error":"model \'qwen3-embedding:4b\' not found, try pulling it first"}'
@@ -805,7 +808,8 @@ class EmbeddingLeaseTests(unittest.TestCase):
 
             def post(self, url, json=None, timeout=None):
                 self.calls += 1
-                return _ColdStartResponse(ollama_ready)
+                count = len(json["input"]) if isinstance(json, dict) and isinstance(json.get("input"), list) else 1
+                return _ColdStartResponse(ollama_ready, count=count)
 
             async def __aenter__(self):
                 return self
@@ -897,6 +901,7 @@ class EmbeddingLeaseTests(unittest.TestCase):
         session = _BreakerSession()
         saved_statuses = []
         with self._patch_env(), \
+             patch.object(migrate_vectors, "EMBED_BATCH_SIZE", 1), \
              patch.object(migrate_vectors, "EMBEDDING_BACKOFF_JITTER_RATIO", 0.0), \
              patch.object(migrate_vectors, "EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD", 3), \
              patch.object(migrate_vectors, "EMBEDDING_CIRCUIT_BREAKER_RELEASE_DELAY_SECONDS", 30.0), \
@@ -1000,6 +1005,7 @@ class EmbeddingLeaseTests(unittest.TestCase):
                 session = _AuthSession()
                 saved_statuses = []
                 with self._patch_env(), \
+                     patch.object(migrate_vectors, "EMBED_BATCH_SIZE", 1), \
                      patch.object(migrate_vectors, "EMBEDDING_FAILED_COOLDOWN_SECONDS", 1800.0), \
                      patch.object(migrate_vectors, "EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD", 3), \
                      patch.object(migrate_vectors, "EMBEDDING_CIRCUIT_BREAKER_RELEASE_DELAY_SECONDS", 30.0), \
