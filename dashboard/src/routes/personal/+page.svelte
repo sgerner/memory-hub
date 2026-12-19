@@ -15,7 +15,7 @@
 		resolveRowScore
 	} from '$lib/recall-explain';
 	import { contextualActionLabel } from '$lib/a11y-links';
-	import { draftTrackedWork, dueDateLabel } from '$lib/radar-work';
+	import { draftTrackedWork, dueDateLabel, followUpMessage } from '$lib/radar-work';
 
 	let {data, form} = $props();
 	const reducedMotion = $derived(prefersReducedMotion.current);
@@ -352,7 +352,7 @@
 							<input type="hidden" name="id" value={item.id}/>
 							<input type="hidden" name="version" value={item.version}/>
 							<button type="button" class="btn preset-tonal" aria-label={contextualActionLabel('Draft follow-up', itemLabel)}
-								onclick={() => goto('/mail#compose', {state:{followUp:item.title}})}>Draft follow-up</button>
+								onclick={() => goto('/mail#compose', {state:{followUp:followUpMessage(item)}})}>Draft follow-up</button>
 							<button class="btn preset-tonal-success" aria-label={contextualActionLabel('Mark complete', itemLabel)}>Mark complete</button>
 						</form>
 					{/if}

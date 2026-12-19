@@ -96,3 +96,20 @@ export function dueDateLabel(dueDate: unknown, today: string): string | null {
 	if (date === today) return 'Due today';
 	return `Due ${date}`;
 }
+
+/** Build an editable check-in without asserting that the recipient owes us work. */
+export function followUpMessage(item: { title?: string; next_step?: string; due_date?: string }) {
+	const clean = (value?: string) => value?.replace(/\s+/g, ' ').trim() || '';
+	const title = clean(item.title).replace(/^(?:todo|action item|follow[ -]?up)\s*:\s*/i, '');
+	const next = clean(item.next_step);
+	const topic = title.replace(/^(?:i|we)(?:['’]ll| will| should| need to)\s+/i, '')
+		.replace(/[.!?]+$/, '').trim();
+	const subject = topic ? 'Follow-up: ' + topic.slice(0, 180) : 'Following up';
+	const context = topic ? 'I wanted to follow up on “' + topic + '”.' : 'I wanted to check in.';
+	const question = next && next.toLowerCase() !== title.toLowerCase()
+		? 'Does this still make sense as the next step?\n\n' + next
+		: 'Could you let me know where things stand and whether you need anything from me?';
+	const date = clean(item.due_date).match(DATE_PREFIX)?.[0];
+	const timing = date ? '\n\nIs ' + date + ' still the right target date?' : '';
+	return { subject, body: 'Hi,\n\n' + context + ' ' + question + timing + '\n\nThanks,\nSteven' };
+}
