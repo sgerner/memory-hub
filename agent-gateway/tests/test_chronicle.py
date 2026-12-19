@@ -876,4 +876,73 @@ def test_chronicle_bootstraps_fresh_database_without_prior_atlas_call(tmp_path):
     assert asof["items"] == []
     history = chronicle.run(path, "one", "history", {})
     assert history["items"] == []
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == atlas._SCHEMA_VERSION
+        indexes = {
+            row[0]
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        }
+    assert {
+        "records_kind_time",
+        "sources_category_time",
+        "entities_active_name",
+    }.issubset(indexes)
+
+
+def test_atlas_user_version_bump_does_not_bypass_chronicle_schema(tmp_path):
+    path = _path_with_source(tmp_path)
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == atlas._SCHEMA_VERSION
+        tables_before = {
+            row[0]
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+    assert "chronicle_assertions" not in tables_before
+
+    created = _assert_owner(path, "Riley", "2026-03-01")
+    assert created["created"] is True
+
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == atlas._SCHEMA_VERSION
+        objects = {
+            (row[0], row[1])
+            for row in db.execute(
+                "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')"
+            )
+        }
+    assert chronicle._REQUIRED_SCHEMA_OBJECTS.issubset(objects)
+
+
+def test_chronicle_upgrades_legacy_v0_shared_atlas_database(tmp_path, monkeypatch):
+    path = _path_with_source(tmp_path)
+    _assert_owner(path, "Riley", "2026-03-01")
+
+    # Simulate a legacy version 0 shared database with Chronicle tables intact
+    # but missing the three new Atlas composite/partial indexes.
+    with sqlite3.connect(path) as db:
+        db.execute("DROP INDEX records_kind_time")
+        db.execute("DROP INDEX sources_category_time")
+        db.execute("DROP INDEX entities_active_name")
+        db.execute("PRAGMA user_version = 0")
+        db.commit()
+
+    def fail_orphan_repair(_db):
+        raise AssertionError("_full_orphan_repair should not run")
+
+    monkeypatch.setattr(chronicle, "_full_orphan_repair", fail_orphan_repair)
+    res = chronicle.run(path, "one", "asof", {"subject": "Atlas", "predicate": "owner"})
+    assert res["value"] == "Riley"
+
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == atlas._SCHEMA_VERSION
+        indexes = {
+            row[0]
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        }
+    assert {
+        "records_kind_time",
+        "sources_category_time",
+        "entities_active_name",
+    }.issubset(indexes)
+
 
