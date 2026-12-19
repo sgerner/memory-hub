@@ -1284,6 +1284,8 @@ def _dispatch(db, actor, action, args, now, on_accept):
         candidate = _public_item(
             row, merged_evidence, reference_now, duplicate_ids=duplicate_ids
         )
+        if "revision" in args and args["revision"] != candidate["revision"]:
+            _fail("stale review revision")
         accept_result = None
         if decision == "accept" and on_accept is not None:
             candidate["status"] = status

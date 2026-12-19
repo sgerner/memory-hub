@@ -241,8 +241,15 @@ def resume(actor, grant, args):
     item = work_items.for_agent(path, actor, "get", {"id": args["id"]})
     result = {k: item[k] for k in ("id", "version", "kind", "title", "status", "owner",
                                    "next_step", "due_date", "updated_at") if k in item}
-    categories = set(grant.get("categories", []))
-    if "read" in allowed(grant, "knowledge"):
+    metadata = item.get("metadata", {})
+    if metadata.get("direction") in ("mine", "waiting"):
+        result["direction"] = metadata["direction"]
+    project = metadata.get("project")
+    if isinstance(project, str) and project.strip():
+        result["project"] = project.strip()[:150]
+    can_read = "read" in allowed(grant, "knowledge")
+    categories = set(grant.get("categories", [])) if can_read else set()
+    if can_read:
         result["evidence"] = [p for p in item.get("evidence_pointers", []) if isinstance(p, str)
                               and outcomes.REF.fullmatch(p) and p.split(":")[0] in categories][:6]
     since = args.get("since_version", 0)
@@ -257,6 +264,14 @@ def resume(actor, grant, args):
     if "list" in allowed(grant, "outcomes"):
         result["updates"] = outcomes.run(STATE/"outcomes.sqlite", actor, "list",
             {"work_id": item["id"], "limit": 3, "compact": True})["items"]
+        visible_evidence_scopes = categories | {"work", "radar"}
+        for update in result["updates"]:
+            # Keep internal links, but scope source references just like the work evidence.
+            update["evidence"] = [
+                p for p in update.get("evidence", [])
+                if isinstance(p, str) and outcomes.REF.fullmatch(p)
+                and p.partition(":")[0] in visible_evidence_scopes
+            ]
     return result
 
 
@@ -286,8 +301,6 @@ async def execute(actor, grant, tool, action, args):
         def accept(item):
             if "create" not in allowed(grant, "work"):
                 raise HTTPException(403)
-            if args.get("revision") and args["revision"] != item.get("revision"):
-                raise ValueError
             direction = args.get("direction", item.get("direction") or "mine")
             if direction not in ("mine", "waiting"):
                 raise ValueError
@@ -302,7 +315,8 @@ async def execute(actor, grant, tool, action, args):
                 "evidence_pointers": [f"{e['category']}:{e['id']}" for e in item["evidence"][:20]],
                 "idempotency_key": "radar-" + item["id"],
             })
-        review_args = {k: v for k,v in args.items() if k not in {"due_date","next_step","owner","revision","direction"}} if action == "review" else args
+        overrides = {"due_date", "next_step", "owner", "direction"}
+        review_args = {k: v for k, v in args.items() if k not in overrides} if action == "review" else args
         result = await asyncio.to_thread(radar.run, STATE / "radar.sqlite", actor, action, review_args,
                                          on_accept=accept)
         if action == "review":
