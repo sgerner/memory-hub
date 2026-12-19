@@ -179,3 +179,18 @@ The pilot shares Atlas, Chronicle, Radar and work data among enabled clients.
 Agent-specific isolation for those datasets is outside this pilot. Existing
 mail controls and dashboard authentication still apply. The scheduler and
 backup jobs run separately from the application containers.
+
+## Measuring the pilot
+
+Personal → Agents shows 30 days of shared outcomes alongside tool activity.
+In Ask, choose “Saved me repeating myself” when recall removed the need to
+explain something again. Clients can report the same outcome with focus
+`rate` using the impression ID and `rating: "saved_repeat"`. It counts as a
+helpful rating. Missing feedback stays unknown. The view counts distinct
+work items entering a completed state and Radar accepts and dismissals.
+Dismissal measures a review decision, not whether a notification was read.
+
+In Inbox, review the evidence before accepting a suggestion. Today supports
+opening a follow-up in Mail and marking work complete. The dashboard needs
+`work.update` for completion. A mail draft starts with a subject only.
+Choose the account and recipient, then review and save it explicitly.

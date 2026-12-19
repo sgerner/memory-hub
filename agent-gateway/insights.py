@@ -51,6 +51,7 @@ def summary(state: Path):
     """
     state = Path(state)
     cutoff = int(time.time()) - WINDOW_SECONDS
+    outcomes = {}
     actors = {}
     latencies = defaultdict(list)
     actions = defaultdict(Counter)
@@ -86,13 +87,16 @@ def summary(state: Path):
     if focus_path.is_file():
         with closing(_connect_readonly(focus_path)) as db:
             if _has_table(db, "impressions"):
+                outcomes["saved_repeat"] = db.execute(
+                    "SELECT count(*) FROM impressions WHERE ts>=? AND rating='saved_repeat'", (cutoff,)
+                ).fetchone()[0]
                 rows = db.execute(
                     """SELECT actor,
                               COUNT(*),
                               COALESCE(SUM(CASE WHEN CAST(count AS INTEGER) > 0 THEN CAST(count AS INTEGER) ELSE 0 END), 0),
                               COALESCE(SUM(CASE WHEN CAST(bytes AS INTEGER) > 0 THEN CAST(bytes AS INTEGER) ELSE 0 END), 0),
                               COALESCE(SUM(CASE WHEN count = 0 THEN 1 ELSE 0 END), 0),
-                              COALESCE(SUM(CASE WHEN rating = 'helpful' THEN 1 ELSE 0 END), 0),
+                              COALESCE(SUM(CASE WHEN rating IN ('helpful','saved_repeat') THEN 1 ELSE 0 END), 0),
                               COALESCE(SUM(CASE WHEN rating = 'missed' THEN 1 ELSE 0 END), 0),
                               COALESCE(SUM(CASE WHEN rating = 'irrelevant' THEN 1 ELSE 0 END), 0),
                               COALESCE(SUM(CASE WHEN rating = 'stale' THEN 1 ELSE 0 END), 0)
@@ -140,4 +144,28 @@ def summary(state: Path):
             key=lambda row: (-row["calls"], row["tool"], row["action"])
         )
         items.append(item)
-    return {"items": items}
+    radar = state / "radar.sqlite"
+    if radar.is_file():
+        with closing(_connect_readonly(radar)) as db:
+            if _has_table(db, "radar_items"):
+                for decision in ("accepted", "dismissed"):
+                    outcomes[decision] = db.execute(
+                        "SELECT count(*) FROM radar_items WHERE reviewed_at>=? AND status=?",
+                        (cutoff, decision),
+                    ).fetchone()[0]
+    work = state / "work.sqlite"
+    if work.is_file():
+        with closing(_connect_readonly(work)) as db:
+            if _has_table(db, "work_item_history"):
+                # Count distinct obligations crossing into completion, excluding
+                # later edits to an already completed record.
+                outcomes["completed"] = db.execute("""
+                    SELECT count(DISTINCT h.item_id)
+                    FROM work_item_history h LEFT JOIN work_item_history prev
+                      ON prev.item_id=h.item_id AND prev.version=h.version-1
+                    WHERE unixepoch(h.created_at)>=?
+                      AND json_extract(h.snapshot_json,'$.status') IN ('done','completed','complete','closed')
+                      AND coalesce(json_extract(prev.snapshot_json,'$.status'),'')
+                          NOT IN ('done','completed','complete','closed')
+                """, (cutoff,)).fetchone()[0]
+    return {"items": items, **({"outcomes": outcomes} if outcomes else {})}

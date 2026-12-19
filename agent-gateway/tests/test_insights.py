@@ -322,3 +322,21 @@ def test_summary_activity_query_uses_ts_index_without_analyze(tmp_path, monkeypa
         personal._close_audit()
 
 
+
+
+def test_review_and_work_outcomes_are_distinct_and_recent(tmp_path):
+    with sqlite3.connect(tmp_path / "work.sqlite") as db:
+        db.execute("CREATE TABLE work_item_history(item_id,version,created_at,snapshot_json)")
+        for version, status in enumerate(["open", "done", "done", "open", "done"]):
+            db.execute("INSERT INTO work_item_history VALUES(1,?,datetime('now'),?)",
+                       (version, json.dumps({"status": status, "title": "private"})))
+    with sqlite3.connect(tmp_path / "radar.sqlite") as db:
+        db.execute("CREATE TABLE radar_items(status,reviewed_at)")
+        db.execute("INSERT INTO radar_items VALUES ('accepted',unixepoch()),('dismissed',0),('dismissed',unixepoch())")
+    with sqlite3.connect(tmp_path / "focus.sqlite") as db:
+        db.execute("CREATE TABLE impressions(actor,ts,count,bytes,rating)")
+        db.execute("INSERT INTO impressions VALUES('a',unixepoch(),1,42,'saved_repeat')")
+    result = summary(tmp_path)
+    assert result["outcomes"] == {"accepted": 1, "dismissed": 1, "completed": 1, "saved_repeat": 1}
+    assert result["items"][0]["helpful"] == 1
+    assert "private" not in json.dumps(result)
