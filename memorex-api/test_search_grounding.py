@@ -289,3 +289,100 @@ def test_reranker_sees_code_even_when_agent_keyword_hits_dominate():
         assert len(candidates) == 24
         assert sum(row["category"] == "code" for row in candidates) == 12
         assert len(main.combine_candidates("agent", rows[:20], limit=12)) == 12
+
+
+def test_round_robin_backfill_five_categories_limit_10():
+    # agent dominates the top 10 via lexical_rank; four underrepresented sources
+    # have descending vector scores so linear backfill would starve later sources.
+    rows = [{"category": "agent", "id": i, "distance": 0.2, "lexical_rank": 0.9} for i in range(15)]
+    source_distances = [
+        ("emails", 0.21),
+        ("obsidian", 0.22),
+        ("documents", 0.23),
+        ("code", 0.24),
+    ]
+    for source, base_dist in source_distances:
+        for i in range(10):
+            rows.append({"category": source, "id": i, "distance": base_dist + i * 0.0001, "lexical_rank": 0.0})
+
+    with mock.patch.object(main, "reranker_model", object()):
+        candidates = main.combine_candidates("multi", rows, limit=10)
+
+    # limit=10 -> extra=10, max_selected=20, quota=4
+    assert len(candidates) == 20
+    keys = [(row["category"], row["id"]) for row in candidates]
+    assert len(keys) == len(set(keys))
+
+    counts = {cat: sum(row["category"] == cat for row in candidates) for cat in ("agent", "emails", "obsidian", "documents", "code")}
+    assert counts == {
+        "agent": 10,
+        "emails": 3,
+        "obsidian": 3,
+        "documents": 2,
+        "code": 2,
+    }
+
+
+def test_round_robin_backfill_default_allowed_categories_limit_20():
+    categories = sorted(main.ALLOWED_CATEGORIES)
+    assert len(categories) == 5
+    dominant = categories[0]
+    underrepresented = categories[1:]
+
+    rows = [{"category": dominant, "id": i, "distance": 0.2, "lexical_rank": 0.9} for i in range(25)]
+    for idx, source in enumerate(underrepresented):
+        base_dist = 0.25 + idx * 0.01
+        for i in range(10):
+            rows.append({"category": source, "id": i, "distance": base_dist + i * 0.0001, "lexical_rank": 0.0})
+
+    with mock.patch.object(main, "reranker_model", object()):
+        candidates = main.combine_candidates("multi", rows, limit=20)
+
+    # limit=20 -> extra=16, max_selected=36, quota=7 -> 16 backfill slots split 4 each across 4 underrepresented categories
+    assert len(candidates) == 36
+    keys = [(row["category"], row["id"]) for row in candidates]
+    assert len(keys) == len(set(keys))
+
+    counts = {cat: sum(row["category"] == cat for row in candidates) for cat in categories}
+    assert counts[dominant] == 20
+    for source in underrepresented:
+        assert counts[source] == 4
+
+
+def test_round_robin_backfill_drains_short_source_and_caps_when_extra_smaller_than_sources():
+    # Case 1: One underrepresented source has fewer unseen rows than quota; remaining slots flow to others.
+    rows = [{"category": "agent", "id": i, "distance": 0.2, "lexical_rank": 0.9} for i in range(12)]
+    rows.append({"category": "emails", "id": 0, "distance": 0.21, "lexical_rank": 0.0})
+    for source, base_dist in [("obsidian", 0.22), ("documents", 0.23), ("code", 0.24)]:
+        for i in range(6):
+            rows.append({"category": source, "id": i, "distance": base_dist + i * 0.0001, "lexical_rank": 0.0})
+
+    with mock.patch.object(main, "reranker_model", object()):
+        candidates = main.combine_candidates("multi", rows, limit=10)
+
+    assert len(candidates) == 20
+    keys = [(row["category"], row["id"]) for row in candidates]
+    assert len(keys) == len(set(keys))
+    counts = {cat: sum(row["category"] == cat for row in candidates) for cat in ("agent", "emails", "obsidian", "documents", "code")}
+    assert counts == {
+        "agent": 10,
+        "emails": 1,
+        "obsidian": 3,
+        "documents": 3,
+        "code": 3,
+    }
+
+    # Case 2: extra < number of zero-representation categories -> top-scoring underrepresented sources get 1 each.
+    small_rows = [{"category": "agent", "id": i, "distance": 0.1, "lexical_rank": 0.9} for i in range(4)]
+    for source, dist in [("emails", 0.21), ("obsidian", 0.22), ("documents", 0.23), ("code", 0.24)]:
+        small_rows.append({"category": source, "id": 0, "distance": dist, "lexical_rank": 0.0})
+
+    with mock.patch.object(main, "reranker_model", object()):
+        small_candidates = main.combine_candidates("multi", small_rows, limit=2)
+
+    # limit=2 -> extra=2, max_selected=4
+    assert len(small_candidates) == 4
+    small_keys = [(row["category"], row["id"]) for row in small_candidates]
+    assert len(small_keys) == len(set(small_keys))
+    assert [row["category"] for row in small_candidates] == ["agent", "agent", "emails", "obsidian"]
+
