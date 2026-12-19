@@ -17,6 +17,11 @@ PROFILES = {
     "monitor": "operations.ready operations.queue operations.usage operations.feedback",
 }
 PROFILES["assistant"] = " ".join(PROFILES.values())
+# Shared single-owner context is a separate, explicit opt-in. Ordinary reader
+# and assistant grants must not gain cross-source briefings through an upgrade.
+PROFILES["personal-brief"] = ("work.brief work.get work.history work.resume focus.check "
+                              "outcomes.brief outcomes.get outcomes.list outcomes.summary "
+                              "outcomes.history outcomes.watches")
 
 
 def install(path, text):

@@ -12,7 +12,7 @@ import sqlite3
 import sys
 import tempfile
 
-DATABASES = {"activity.sqlite", "changes.sqlite", "atlas.sqlite", "radar.sqlite", "focus.sqlite", "work.sqlite", "mail/actions.sqlite"}
+DATABASES = {"activity.sqlite", "changes.sqlite", "atlas.sqlite", "radar.sqlite", "focus.sqlite", "work.sqlite", "outcomes.sqlite", "mail/actions.sqlite"}
 MAIL_JOURNAL_HINT = (
     'Stage a readable SQLite snapshot in "$MEMORY_DATA_DIR/backups/mail-journal" '
     '(see docs/mail.md) and pass --mail-journal "$MEMORY_DATA_DIR/backups/mail-journal".'
@@ -110,7 +110,7 @@ def snapshot(root, stage, mail):
             (stage / "mail").mkdir()
         else:
             src = root / name
-            if name in {"work.sqlite", "changes.sqlite", "atlas.sqlite", "radar.sqlite", "focus.sqlite"} and not src.exists() and not src.is_symlink():
+            if name in {"work.sqlite", "changes.sqlite", "atlas.sqlite", "radar.sqlite", "focus.sqlite", "outcomes.sqlite"} and not src.exists() and not src.is_symlink():
                 continue
             src = regular(src)
         with database(src) as source, contextlib.closing(sqlite3.connect(stage / name)) as dest:
