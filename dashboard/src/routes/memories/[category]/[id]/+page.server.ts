@@ -10,12 +10,17 @@ import { gateway, isValidMemoryCategory, isValidMemoryId } from '$lib/server/gat
 import { loadMemoryReader } from '$lib/server/memory-reader';
 import type { Actions, PageServerLoad } from './$types';
 
-export const load: PageServerLoad = async ({ params, url }) => {
+export const load: PageServerLoad = async ({ params, url, request }) => {
 	const get = async <T>(path: string): Promise<T> => gateway<T>(path);
 	try {
 		const originals = (env.MEMORY_ORIGINAL_CATEGORIES ?? '').split(',').includes(params.category);
 		const reader = await loadMemoryReader(get, params.category, params.id, url.searchParams, originals);
-		return { ...reader, originals };
+		const method = request?.method ?? 'GET';
+		const historyStream =
+			method !== 'GET' && method !== 'HEAD' && reader.historyStream
+				? await reader.historyStream
+				: reader.historyStream;
+		return { ...reader, historyStream, originals };
 	} catch (cause) {
 		// Gateway errors (e.g. 404 for an unknown memory) keep their status.
 		if (isHttpError(cause)) throw cause;

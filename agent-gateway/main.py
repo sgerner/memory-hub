@@ -1164,6 +1164,11 @@ class MemoryService:
         category: str,
         memory_id: str,
         max_hops: int = 20,
+        include_start: bool = True,
+        supersedes_category: str | None = None,
+        supersedes_id: str | None = None,
+        superseded_by_category: str | None = None,
+        superseded_by_id: str | None = None,
     ) -> dict[str, Any]:
         category = require_category(category)
         memory_id = require_memory_id(memory_id)
@@ -1173,21 +1178,65 @@ class MemoryService:
                 detail="max_hops must be between 1 and 50",
             )
 
+        resolved_supersedes_category: str | None = None
+        resolved_supersedes_id: str | None = None
+        if supersedes_category is not None or supersedes_id is not None:
+            if supersedes_id is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="supersedes_id is required when supersedes_category is provided",
+                )
+            resolved_supersedes_id = require_memory_id(supersedes_id)
+            resolved_supersedes_category = (
+                require_category(supersedes_category) if supersedes_category is not None else category
+            )
+
+        resolved_superseded_by_category: str | None = None
+        resolved_superseded_by_id: str | None = None
+        if superseded_by_category is not None or superseded_by_id is not None:
+            if superseded_by_id is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="superseded_by_id is required when superseded_by_category is provided",
+                )
+            resolved_superseded_by_id = require_memory_id(superseded_by_id)
+            resolved_superseded_by_category = (
+                require_category(superseded_by_category)
+                if superseded_by_category is not None
+                else category
+            )
+
         hop_document_limit = 512
-        start = await self.get_memory(
-            category,
-            memory_id,
-            document_offset=0,
-            document_limit=hop_document_limit,
-        )
-        start_id = str(start.get("id") if start.get("id") is not None else memory_id)
-        start = {**start, "category": category, "id": start_id}
+        if include_start:
+            start = await self.get_memory(
+                category,
+                memory_id,
+                document_offset=0,
+                document_limit=hop_document_limit,
+            )
+            start_id = str(start.get("id") if start.get("id") is not None else memory_id)
+            start = {**start, "category": category, "id": start_id}
+        else:
+            start_id = memory_id
+            start_meta: dict[str, Any] = {}
+            if resolved_supersedes_id is not None:
+                start_meta["supersedes_category"] = resolved_supersedes_category
+                start_meta["supersedes_id"] = resolved_supersedes_id
+            if resolved_superseded_by_id is not None:
+                start_meta["superseded_by_category"] = resolved_superseded_by_category
+                start_meta["superseded_by_id"] = resolved_superseded_by_id
+            start = {"category": category, "id": start_id, "metadata": start_meta}
+
+        forward_count = 0
 
         async def walk(
             origin: dict[str, Any],
             category_key: str,
             id_key: str,
+            *,
+            is_forward: bool,
         ) -> tuple[list[dict[str, Any]], bool, bool]:
+            nonlocal forward_count
             visited: set[tuple[str, str]] = {(category, start_id)}
             collected: list[dict[str, Any]] = []
             walk_truncated = False
@@ -1206,7 +1255,8 @@ class MemoryService:
                 if next_key in visited:
                     walk_truncated = True
                     break
-                if len(collected) >= max_hops:
+                budget = max_hops if is_forward else max(0, max_hops - forward_count)
+                if len(collected) >= budget:
                     walk_truncated = True
                     break
                 try:
@@ -1230,6 +1280,8 @@ class MemoryService:
                     break
                 visited.add(resolved_key)
                 collected.append(nxt)
+                if is_forward:
+                    forward_count += 1
                 current = nxt
             return collected, walk_truncated, walk_broken_link
 
@@ -1241,8 +1293,8 @@ class MemoryService:
             backward_truncated,
             backward_broken_link,
         ) = await asyncio.gather(
-            walk(start, "superseded_by_category", "superseded_by_id"),
-            walk(start, "supersedes_category", "supersedes_id"),
+            walk(start, "superseded_by_category", "superseded_by_id", is_forward=True),
+            walk(start, "supersedes_category", "supersedes_id", is_forward=False),
         )
 
         forward_visited: set[tuple[str, str]] = {(category, start_id)}
@@ -1275,19 +1327,27 @@ class MemoryService:
                 else:
                     truncated = True
 
-        ordered = list(reversed(kept_backward)) + [start] + forward
+        ordered = (
+            list(reversed(kept_backward)) + [start] + forward
+            if include_start
+            else list(reversed(kept_backward)) + forward
+        )
         items = [_compact_history_item(row) for row in ordered]
         requested_index = len(kept_backward)
-        head_item = items[-1]
+        if include_start or forward:
+            head_item = items[-1]
+            head: dict[str, Any] | None = {
+                "category": head_item["category"],
+                "id": head_item["id"],
+                "lifecycle_status": head_item["lifecycle_status"],
+            }
+        else:
+            head = None
         return {
             "items": items,
             "requested": {"category": category, "id": start_id},
             "requested_index": requested_index,
-            "head": {
-                "category": head_item["category"],
-                "id": head_item["id"],
-                "lifecycle_status": head_item["lifecycle_status"],
-            },
+            "head": head,
             "count": len(items),
             "max_hops": max_hops,
             "truncated": truncated,
@@ -1889,8 +1949,26 @@ async def open_source(category: str, memory_id: str, include_inactive: bool = Fa
 
 
 @app.get("/v1/memories/{category}/{memory_id}/history", dependencies=[Depends(require_gateway_token)])
-async def read_history(category: str, memory_id: str, max_hops: int = 20) -> dict[str, Any]:
-    return await memory_history(category, memory_id, max_hops=max_hops)
+async def read_history(
+    category: str,
+    memory_id: str,
+    max_hops: int = 20,
+    include_start: bool = True,
+    supersedes_category: str | None = None,
+    supersedes_id: str | None = None,
+    superseded_by_category: str | None = None,
+    superseded_by_id: str | None = None,
+) -> dict[str, Any]:
+    return await service.history(
+        category,
+        memory_id,
+        max_hops=max_hops,
+        include_start=include_start,
+        supersedes_category=supersedes_category,
+        supersedes_id=supersedes_id,
+        superseded_by_category=superseded_by_category,
+        superseded_by_id=superseded_by_id,
+    )
 
 
 @app.get("/v1/memories/emails/{memory_id}/thread", dependencies=[Depends(require_gateway_token)])

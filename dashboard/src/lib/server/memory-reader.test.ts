@@ -316,24 +316,22 @@ test('parallel reads use the same validated email ID across all gateway paths', 
 	]);
 	assert.equal(data.originalPath, '/memories/emails/msg_1-2/original');
 	assert.equal(data.attachments[0].href, '/memories/emails/msg_1-2/attachments/0');
-	assert.equal(data.history, null);
-	assert.equal(data.historyUnavailable, false);
+	assert.equal(data.historyStream, null);
 });
 
-test('superseded memory loads /history and normalizes chain metadata', async () => {
+test('superseded memory returns non-blocking historyStream with link hints and splices start node', async () => {
 	const requested: string[] = [];
+	let releaseHistory!: () => void;
+	const historyGate = new Promise<void>((resolve) => {
+		releaseHistory = resolve;
+	});
+
 	const get: GatewayGet = async <T>(path: string): Promise<T> => {
 		requested.push(path);
-		if (path === '/v1/memories/agent/mem_v1/history') {
+		if (path.startsWith('/v1/memories/agent/mem_v1/history')) {
+			await historyGate;
 			return {
 				items: [
-					{
-						category: 'agent',
-						id: 'mem_v1',
-						lifecycle_status: 'archived',
-						recorded_at: '2026-10-12',
-						summary: 'Initial policy'
-					},
 					{
 						category: 'agent',
 						id: 'mem_v2',
@@ -354,28 +352,92 @@ test('superseded memory loads /history and normalizes chain metadata', async () 
 			document: 'Initial policy',
 			metadata: {
 				lifecycle_status: 'archived',
+				recorded_at: '2026-10-12T00:00:00Z',
 				superseded_by_id: 'mem_v2',
 				superseded_by_category: 'agent'
 			}
 		} as T;
 	};
 
+	// loadMemoryReader resolves immediately after the primary fetch, before /history settles.
 	const data = await loadMemoryReader(get, 'agent', 'mem_v1', params());
-	assert.deepEqual(requested, ['/v1/memories/agent/mem_v1', '/v1/memories/agent/mem_v1/history']);
-	assert.equal(data.historyUnavailable, false);
-	assert.equal(data.history?.count, 2);
-	assert.equal(data.history?.head?.id, 'mem_v2');
-	assert.equal(data.history?.head?.isCurrent, false);
-	assert.equal(data.history?.items[0].isCurrent, true);
-	assert.equal(data.history?.items[1].isHead, true);
+	assert.equal(data.memory.document, 'Initial policy');
+	assert.ok(data.historyStream instanceof Promise, 'linked memory should return a streamed history promise');
+	assert.deepEqual(requested, [
+		'/v1/memories/agent/mem_v1',
+		'/v1/memories/agent/mem_v1/history?include_start=false&superseded_by_category=agent&superseded_by_id=mem_v2'
+	]);
+
+	let settled = false;
+	const tracked = data.historyStream.then((res) => {
+		settled = true;
+		return res;
+	});
+	await Promise.resolve();
+	assert.equal(settled, false, 'historyStream must not block loadMemoryReader before /history settles');
+
+	releaseHistory();
+	const result = await tracked;
+	assert.equal(result.historyUnavailable, false);
+	assert.equal(result.history?.count, 2);
+	assert.equal(result.history?.head?.id, 'mem_v2');
+	assert.equal(result.history?.head?.isCurrent, false);
+	assert.equal(result.history?.items[0].id, 'mem_v1');
+	assert.equal(result.history?.items[0].isCurrent, true);
+	assert.equal(result.history?.items[0].summary, 'Initial policy');
+	assert.equal(result.history?.items[1].id, 'mem_v2');
+	assert.equal(result.history?.items[1].isHead, true);
 });
 
-test('history request failure degrades gracefully without failing memory load', async () => {
+test('history request failure degrades cleanly inside historyStream without unhandled rejections', async () => {
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => {
+		unhandled.push(reason);
+	};
+	process.on('unhandledRejection', onUnhandled);
+
+	try {
+		const requested: string[] = [];
+		const get: GatewayGet = async <T>(path: string): Promise<T> => {
+			requested.push(path);
+			if (path.includes('/history')) {
+				throw new Error('gateway 503');
+			}
+			return {
+				category: 'agent',
+				id: 'mem_v2',
+				document: 'Current body',
+				metadata: {
+					lifecycle_status: 'active',
+					supersedes_id: 'mem_v1'
+				}
+			} as T;
+		};
+
+		const data = await loadMemoryReader(get, 'agent', 'mem_v2', params());
+		assert.deepEqual(requested, [
+			'/v1/memories/agent/mem_v2',
+			'/v1/memories/agent/mem_v2/history?include_start=false&supersedes_category=agent&supersedes_id=mem_v1'
+		]);
+		assert.equal(data.memory.document, 'Current body');
+		assert.ok(data.historyStream instanceof Promise);
+		const result = await data.historyStream;
+		assert.equal(result.history, null);
+		assert.equal(result.historyUnavailable, true);
+		assert.ok(data.provenanceDetails.some((d) => d.label === 'Supersedes' && d.href === '/memories/agent/mem_v1'));
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.deepEqual(unhandled, []);
+	} finally {
+		process.off('unhandledRejection', onUnhandled);
+	}
+});
+
+test('malformed raw supersession metadata falls back to plain /history without link hints', async () => {
 	const requested: string[] = [];
 	const get: GatewayGet = async <T>(path: string): Promise<T> => {
 		requested.push(path);
-		if (path.endsWith('/history')) {
-			throw new Error('gateway 503');
+		if (path.includes('/history')) {
+			return { items: [], requested_index: 0, head: null, truncated: false, broken_link: true } as T;
 		}
 		return {
 			category: 'agent',
@@ -383,15 +445,13 @@ test('history request failure degrades gracefully without failing memory load', 
 			document: 'Current body',
 			metadata: {
 				lifecycle_status: 'active',
-				supersedes_id: 'mem_v1'
+				supersedes_id: '../bad'
 			}
 		} as T;
 	};
 
 	const data = await loadMemoryReader(get, 'agent', 'mem_v2', params());
 	assert.deepEqual(requested, ['/v1/memories/agent/mem_v2', '/v1/memories/agent/mem_v2/history']);
-	assert.equal(data.memory.document, 'Current body');
-	assert.equal(data.history, null);
-	assert.equal(data.historyUnavailable, true);
-	assert.ok(data.provenanceDetails.some((d) => d.label === 'Supersedes' && d.href === '/memories/agent/mem_v1'));
+	const result = await data.historyStream;
+	assert.equal(result?.history?.brokenLink, true);
 });

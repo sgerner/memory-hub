@@ -385,3 +385,92 @@ test('normalizeHistory normalizes ordered revisions, head, diagnostics, and drop
 		brokenLink: false
 	});
 });
+
+test('normalizeHistory splices startMemory when omitted by gateway and stays idempotent when already included', () => {
+	const startMemory = {
+		category: 'agent',
+		id: 'mem_v2',
+		document: 'Middle revision body',
+		metadata: {
+			title: 'Policy v2',
+			lifecycle_status: 'archived',
+			recorded_at: '2026-11-04T12:00:00Z'
+		}
+	};
+
+	// Spliced into middle (requested_index=1)
+	const middle = normalizeHistory(
+		{
+			items: [
+				{ category: 'agent', id: 'mem_v1', lifecycle_status: 'archived', recorded_at: '2026-10-12', summary: 'v1' },
+				{ category: 'agent', id: 'mem_v3', lifecycle_status: 'active', recorded_at: '2026-12-02', summary: 'v3' }
+			],
+			requested_index: 1,
+			head: { category: 'agent', id: 'mem_v3', lifecycle_status: 'active' },
+			truncated: false,
+			broken_link: false
+		},
+		'agent',
+		'mem_v2',
+		startMemory
+	);
+	assert.deepEqual(
+		middle.items.map((item) => item.id),
+		['mem_v1', 'mem_v2', 'mem_v3']
+	);
+	assert.equal(middle.count, 3);
+	assert.equal(middle.requestedIndex, 1);
+	assert.equal(middle.items[1].isCurrent, true);
+	assert.equal(middle.items[1].dateLabel, 'Nov 4, 2026');
+	assert.equal(middle.items[1].summary, 'Policy v2: Middle revision body');
+	assert.equal(middle.head?.id, 'mem_v3');
+	assert.equal(middle.items[2].isHead, true);
+
+	// Spliced at head when gateway omits start and returns head: null
+	const headMemory = {
+		category: 'agent',
+		id: 'mem_v3',
+		document: 'Latest policy',
+		metadata: { lifecycle_status: 'active', recorded_at: '2026-12-02T00:00:00Z' }
+	};
+	const atHead = normalizeHistory(
+		{
+			items: [{ category: 'agent', id: 'mem_v2', lifecycle_status: 'archived', recorded_at: '2026-11-04', summary: 'v2' }],
+			requested_index: 1,
+			head: null,
+			truncated: false,
+			broken_link: false
+		},
+		'agent',
+		'mem_v3',
+		headMemory
+	);
+	assert.deepEqual(
+		atHead.items.map((item) => item.id),
+		['mem_v2', 'mem_v3']
+	);
+	assert.equal(atHead.requestedIndex, 1);
+	assert.equal(atHead.head?.id, 'mem_v3');
+	assert.equal(atHead.head?.isCurrent, true);
+	assert.equal(atHead.items[1].isHead, true);
+
+	// Idempotent when gateway already included the start item
+	const alreadyIncluded = normalizeHistory(
+		{
+			items: [
+				{ category: 'agent', id: 'mem_v1', lifecycle_status: 'archived', summary: 'v1' },
+				{ category: 'agent', id: 'mem_v2', lifecycle_status: 'archived', summary: 'server v2' }
+			],
+			requested_index: 1,
+			head: { category: 'agent', id: 'mem_v2', lifecycle_status: 'archived' }
+		},
+		'agent',
+		'mem_v2',
+		startMemory
+	);
+	assert.deepEqual(
+		alreadyIncluded.items.map((item) => item.id),
+		['mem_v1', 'mem_v2']
+	);
+	assert.equal(alreadyIncluded.items[1].summary, 'server v2');
+});
