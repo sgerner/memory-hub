@@ -228,3 +228,26 @@ for 30 minutes, and the operator records the actual transport outcome.
 Only a delivered revision is withheld from later briefs. The portable
 backup includes watches, findings and their attention history in
 `outcomes.sqlite`. Keep the backup as private as the sources.
+
+## Checking recovery and measuring interruptions
+
+On a trusted second machine, set `PERSONAL_BACKUP_REPORT=1` for
+`scripts/pull-personal-backup.sh` to acknowledge an isolated restore. The
+server compares the snapshot's manifest digest before accepting the receipt.
+Enable `$HUB_HOME/offsite.enabled` on the server to flag a missing first
+receipt. A receipt older than 48 hours is overdue. A new snapshot may exist
+before the second machine has verified that copy. Check both timestamps.
+
+The operations feed tests checksums and SQLite integrity on the newest
+personal snapshot. It separately checks age of database dump staging and
+source worker successes from `HUB_STATUS_DIR` (default
+`~/opt/appdata/memory-hub/status`), dead letters and the live event queue.
+The database dump status only confirms staging. It cannot prove a PostgreSQL
+restore or an offsite copy of that dump. The off-host receipt covers personal
+state, workspace and the included mail journal only.
+
+The learning feed reports explicit ratings, distinct finding revisions,
+recall context bytes and saved explanations. A cluster of misses or irrelevant
+results prompts a review. It does not rewrite preferences or activate watches.
+Batch receipts cover seven days. A delivered batch does not establish which
+items a model mentioned, whether the owner read them, or what the owner did.

@@ -131,6 +131,18 @@ def test_pull_personal_backup_default_path(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "Restored and verified 20261213-120000" in result.stdout
     assert (dest / "20261213-120000/files/notes.md").read_text() == "test"
+    receipt = snapshot_dir.parent / ".offsite-verified"
+    assert not receipt.exists()
+    env["PERSONAL_BACKUP_REPORT"] = "1"
+    cmd = ["bash", str(PULL_SCRIPT), "backup@example", str(dest)]
+    assert subprocess.run(cmd, env=env, capture_output=True).returncode == 0
+    name, digest = receipt.read_text().split()
+    assert name == snapshot_dir.name and len(digest) == 64
+    assert receipt.stat().st_mode & 0o777 == 0o600
+    receipt.unlink()
+    (snapshot_dir / "manifest.json").write_text("{}")
+    assert subprocess.run(cmd, env=env, capture_output=True).returncode != 0
+    assert not receipt.exists()
 
 
 def test_pull_personal_backup_custom_remote_paths(tmp_path):
