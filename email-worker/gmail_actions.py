@@ -579,10 +579,10 @@ class Gmail:
             return [str(label) for label in labels if isinstance(label, str)]
         return []
 
-    def _get_message(self, gmail_id, fmt="metadata"):
+    def _get_message(self, gmail_id, fmt="metadata", reply_headers=None):
         params = {"format": fmt}
         if fmt == "metadata":
-            params["metadataHeaders"] = [
+            params["metadataHeaders"] = list(reply_headers) if reply_headers else [
                 "Message-ID", "Subject", "From", "Date",
                 "References", "In-Reply-To",
             ]
@@ -590,7 +590,7 @@ class Gmail:
             "GET", f"/users/me/messages/{urllib.parse.quote(str(gmail_id), safe='')}",
             params=params)
 
-    def _locate(self, normalized):
+    def _locate(self, normalized, *, reply_headers=None):
         """Find the unique Gmail message for an identity by exact RFC id."""
         message_id = normalized["message_id"]
         payload = self._api_request(
@@ -600,6 +600,8 @@ class Gmail:
                 "maxResults": 100,
                 "includeSpamTrash": False,
             })
+        if reply_headers and payload.get("nextPageToken"):
+            raise GmailConflictError("Incomplete identity lookup")
         candidates = []
         for entry in payload.get("messages") or []:
             if isinstance(entry, dict) and entry.get("id"):
@@ -616,7 +618,9 @@ class Gmail:
                 (e for e in payload.get("messages") or []
                  if isinstance(e, dict) and str(e.get("id")) == gid), {})
             try:
-                if isinstance(stub, dict) and ("payload" in stub or "labelIds" in stub):
+                if reply_headers:
+                    resource = self._get_message(gid, reply_headers=reply_headers)
+                elif isinstance(stub, dict) and ("payload" in stub or "labelIds" in stub):
                     resource = stub
                 else:
                     resource = self._get_message(gid, fmt="metadata")

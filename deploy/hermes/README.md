@@ -15,24 +15,51 @@ radar subscribe for recurring local research and changes propose for notes.
 
 ## Optional reply drafts
 
-Run `personal_replies.py` as a separate Hermes script job with `--no-agent`
-and local delivery. The script calls the installed Hermes auxiliary client
-with GPT-6 Luna on OpenAI Codex. It sends the selected message (up to 6,000
-characters) and up to two short thread previews to that model. No tools are
-passed to the model. Its only output used in a draft is plain body text.
-
 Use a dedicated `.reply-token` in Hermes home, readable only by Hermes.
 Grant mail.accounts, mail.list, mail.draft, knowledge.read and knowledge.thread
 with only the emails category. Use a separate mail policy entry allowing
-accounts, list and draft on the intended accounts. Do not reuse the dashboard
-token or modify the read-only watch. Run with `--dry-run` to check account,
-candidate and failure counts without model calls or draft creation.
+accounts, list and draft on the intended accounts. Keep the dashboard token
+and read-only watch separate. Rebuild both email-worker and mail-actions
+before enabling this job. Messages indexed without the new body completeness
+marker are skipped.
 
-The script looks at the newest 20 messages per inbox, starting at token
-creation, with a 24-hour lookback. It considers up to six new unread,
-indexed candidates per run. It skips incomplete text and superseded replies,
-then rechecks the live message before saving a new draft. The mailbox and
-recipient come from the source. Review in the native Drafts folder or Mail
-history. Nothing sends automatically. The local SQLite ledger stores hashes,
-timestamps and outcomes. An uncertain attempt stays blocked. Check mailbox
-history before taking any further action.
+Run `personal_replies.py --events` on newly indexed email. Supply up to
+50 events in a single JSON object on stdin, at most 64 KiB.
+
+```json
+{"events":[{"account":"personal","id":"42"}]}
+```
+
+On success the last stdout line contains counts and ordered `results` with
+the memory ID, status and a fixed reason code. Only retry `retryable` items.
+Retry the batch on process failure, including lock contention. A repeated
+`created` result returns the saved draft and action IDs when available.
+Counts describe input events, so a replay can report a previous creation.
+Run `--status` to see ledger counts and the most recent timestamp without
+calling a provider. Run `--dry-run` to count inbox candidates and errors
+without model calls or draft creation.
+
+Keep a separate Hermes `--no-agent` job with local delivery every 30 minutes
+as a fallback. With no arguments the script checks the newest 20 messages
+per inbox and considers up to six indexed candidates. Both paths accept read
+or unread requests received within 24 hours and since the token's modification
+time. The job checks the complete indexed thread and live inbox before and
+after composition. Scoped `mail.list` with `account` and `reply_to_id` requires
+both list and draft grants. It checks the live sender, Reply-To, sole recipient,
+and related sent messages and drafts. Configure `reply_aliases` on the mail
+account for other direct addresses. For nonstandard IMAP folders configure
+`sent_folder` and `drafts_folder`. A missing folder or ambiguous recipient
+blocks drafting. A differing Reply-To also blocks drafting.
+
+The Hermes auxiliary client calls GPT-6 Luna on OpenAI Codex with only the
+subject and current request from a source up to 6,000 characters. It strips
+common quoted tails and filters likely automated and sensitive content.
+These checks are heuristic. The model has no tools and supplies plain body
+text only. Review new drafts in the native Drafts folder. The job never edits
+existing drafts or sends mail. A person can still act between the final
+provider check and draft creation.
+
+The shared `.reply-state.sqlite` ledger stores hashes, timestamps, outcomes,
+reason codes and draft/action IDs. A write is marked uncertain before the
+mail call. If completion cannot be confirmed, it stays blocked across retries.
+Check Mail history and Drafts before taking further action.
