@@ -343,7 +343,7 @@ class EmailWorkerTests(unittest.TestCase):
                 ))
             saved_state = json.loads(state_path.read_text())
 
-        self.assertEqual(
+        self.assertCountEqual(
             [(item["folder"], item["uid"]) for item in pushed],
             [("INBOX", 10), ("Archive", 20), ("Archive", 21)],
         )

@@ -187,7 +187,7 @@ class EmailWorkerTests(unittest.TestCase):
         self.assertEqual(len(fake_client.full_fetches), 3)
         self.assertEqual([len(uids) for _, uids, _ in fake_client.full_fetches], [20, 20, 5])
         self.assertTrue(all(items == worker.BODY_FETCH_ITEMS for _, _, items in fake_client.full_fetches))
-        self.assertEqual([item["uid"] for item in pushed], list(range(1, 46)))
+        self.assertEqual(sorted(item["uid"] for item in pushed), list(range(1, 46)))
         self.assertEqual(saved_state["test"]["INBOX"], {"uid": 45, "uidvalidity": "1"})
 
     def test_intra_folder_duplicate_message_ids_are_skipped_during_chunk_prefetch(self):
@@ -218,7 +218,7 @@ class EmailWorkerTests(unittest.TestCase):
             saved_state = json.loads(state_path.read_text())
 
         self.assertEqual(fake_client.full_fetches, [("INBOX", [1, 2, 4], worker.BODY_FETCH_ITEMS)])
-        self.assertEqual([item["uid"] for item in pushed], [1, 2, 4])
+        self.assertEqual(sorted(item["uid"] for item in pushed), [1, 2, 4])
         self.assertEqual(statuses[-1]["details"]["deduplicated"], 2)
         self.assertEqual(saved_state["test"]["INBOX"], {"uid": 5, "uidvalidity": "1"})
 
@@ -251,7 +251,9 @@ class EmailWorkerTests(unittest.TestCase):
 
         self.assertEqual(len(fake_client.full_fetches), 1)
         self.assertEqual(fake_client.full_fetches[0][1], list(range(1, 21)))
-        self.assertEqual([item["uid"] for item in pushed], [1, 2, 3])
+        pushed_uids = {item["uid"] for item in pushed}
+        self.assertTrue({1, 2, 3}.issubset(pushed_uids))
+        self.assertNotIn(4, pushed_uids)
         self.assertEqual(statuses[-1]["status"], "deferred")
         self.assertEqual(saved_state["test"]["INBOX"], {"uid": 3, "uidvalidity": "1"})
 

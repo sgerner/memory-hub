@@ -40,69 +40,77 @@ def _norm(value: str) -> str:
 
 _SQL_CHUNK = 400
 
-_REQUIRED_SCHEMA_OBJECTS = frozenset(
-    {
-        ("table", "sources"),
-        ("table", "entities"),
-        ("table", "aliases"),
-        ("table", "source_entities"),
-        ("table", "records"),
-        ("table", "record_entities"),
-        ("index", "alias_entity"),
-        ("index", "linked_entity"),
-        ("index", "sources_time"),
-        ("index", "records_time"),
-        ("index", "record_linked_entity"),
-        ("index", "records_source"),
-        ("index", "entities_created_from"),
-    }
-)
+_SCHEMA_VERSION = 1
 
-
-def _schema(db):
-    existing = {
-        (row[0], row[1])
-        for row in db.execute(
-            "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')"
-        )
-    }
-    if _REQUIRED_SCHEMA_OBJECTS.issubset(existing):
-        return
-    db.executescript("""
-      CREATE TABLE IF NOT EXISTS sources(
+_SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS sources(
         category TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
         url TEXT, occurred_at TEXT NOT NULL, ingested_by TEXT NOT NULL, ingested_at TEXT NOT NULL,
-        PRIMARY KEY(category,id));
-      CREATE TABLE IF NOT EXISTS entities(
+        PRIMARY KEY(category,id))""",
+    """CREATE TABLE IF NOT EXISTS entities(
         id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, name TEXT NOT NULL,
         normalized TEXT NOT NULL, merged_into INTEGER REFERENCES entities(id),
         created_from_category TEXT, created_from_id TEXT,
-        UNIQUE(type,normalized));
-      CREATE TABLE IF NOT EXISTS aliases(
+        UNIQUE(type,normalized))""",
+    """CREATE TABLE IF NOT EXISTS aliases(
         type TEXT NOT NULL, normalized TEXT NOT NULL, alias TEXT NOT NULL,
-        entity_id INTEGER NOT NULL REFERENCES entities(id), PRIMARY KEY(type,normalized));
-      CREATE TABLE IF NOT EXISTS source_entities(
+        entity_id INTEGER NOT NULL REFERENCES entities(id), PRIMARY KEY(type,normalized))""",
+    """CREATE TABLE IF NOT EXISTS source_entities(
         category TEXT NOT NULL, source_id TEXT NOT NULL, type TEXT NOT NULL,
         entity_id INTEGER NOT NULL REFERENCES entities(id),
         PRIMARY KEY(category,source_id,type,entity_id),
-        FOREIGN KEY(category,source_id) REFERENCES sources(category,id) ON DELETE CASCADE);
-      CREATE TABLE IF NOT EXISTS records(
+        FOREIGN KEY(category,source_id) REFERENCES sources(category,id) ON DELETE CASCADE)""",
+    """CREATE TABLE IF NOT EXISTS records(
         id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
         occurred_at TEXT NOT NULL, created_by TEXT NOT NULL,
         source_category TEXT, source_id TEXT,
-        FOREIGN KEY(source_category,source_id) REFERENCES sources(category,id) ON DELETE SET NULL);
-      CREATE TABLE IF NOT EXISTS record_entities(
+        FOREIGN KEY(source_category,source_id) REFERENCES sources(category,id) ON DELETE SET NULL)""",
+    """CREATE TABLE IF NOT EXISTS record_entities(
         record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
         type TEXT NOT NULL, entity_id INTEGER NOT NULL REFERENCES entities(id),
-        PRIMARY KEY(record_id,type,entity_id));
-      CREATE INDEX IF NOT EXISTS alias_entity ON aliases(entity_id);
-      CREATE INDEX IF NOT EXISTS linked_entity ON source_entities(entity_id,type);
-      CREATE INDEX IF NOT EXISTS sources_time ON sources(occurred_at);
-      CREATE INDEX IF NOT EXISTS records_time ON records(occurred_at);
-      CREATE INDEX IF NOT EXISTS record_linked_entity ON record_entities(entity_id,type);
-      CREATE INDEX IF NOT EXISTS records_source ON records(source_category,source_id);
-      CREATE INDEX IF NOT EXISTS entities_created_from ON entities(created_from_category,created_from_id);
-    """)
+        PRIMARY KEY(record_id,type,entity_id))""",
+    "CREATE INDEX IF NOT EXISTS alias_entity ON aliases(entity_id)",
+    "CREATE INDEX IF NOT EXISTS linked_entity ON source_entities(entity_id,type)",
+    "CREATE INDEX IF NOT EXISTS sources_time ON sources(occurred_at)",
+    "CREATE INDEX IF NOT EXISTS records_time ON records(occurred_at)",
+    "CREATE INDEX IF NOT EXISTS record_linked_entity ON record_entities(entity_id,type)",
+    "CREATE INDEX IF NOT EXISTS records_source ON records(source_category,source_id)",
+    "CREATE INDEX IF NOT EXISTS entities_created_from ON entities(created_from_category,created_from_id)",
+    "CREATE INDEX IF NOT EXISTS records_kind_time ON records(kind, occurred_at DESC, id)",
+    "CREATE INDEX IF NOT EXISTS sources_category_time ON sources(category, occurred_at DESC, id)",
+    "CREATE INDEX IF NOT EXISTS entities_active_name ON entities(type, name COLLATE NOCASE) WHERE merged_into IS NULL",
+)
+
+
+def _rollback_quietly(db):
+    try:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+    except sqlite3.Error:
+        pass
+
+
+def _ensure_schema(db):
+    if db.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
+        return
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
+            for stmt in _SCHEMA_STATEMENTS:
+                db.execute(stmt)
+            db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+        db.execute("COMMIT")
+    except BaseException:
+        _rollback_quietly(db)
+        raise
+
+
+def _schema(db):
+    _ensure_schema(db)
 
 
 def _root(db, entity_id):
@@ -675,7 +683,7 @@ def ingest_batch(path, actor, items):
     """Apply a bounded local snapshot as one transaction without returning bodies."""
     with closing(sqlite3.connect(path, timeout=15)) as db, db:
         db.execute("PRAGMA foreign_keys=ON")
-        _schema(db)
+        _ensure_schema(db)
         for item in items:
             _ingest(db, actor, item)
 
@@ -686,7 +694,7 @@ def run(path, actor, action, args):
         raise ValueError("args must be an object")
     with closing(sqlite3.connect(path, timeout=15)) as db, db:
         db.execute("PRAGMA foreign_keys=ON")
-        _schema(db)
+        _ensure_schema(db)
         if action == "ingest":
             category, sid, existing = _ingest(db, actor, args)
             return {

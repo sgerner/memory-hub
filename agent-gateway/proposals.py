@@ -9,6 +9,44 @@ import sqlite3
 import workspace_files
 
 
+_SCHEMA_VERSION = 1
+
+_SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS proposals(
+      id TEXT PRIMARY KEY, actor TEXT, requested INTEGER, body TEXT,
+      status TEXT DEFAULT 'pending', reviewer TEXT, result TEXT)""",
+    "CREATE INDEX IF NOT EXISTS proposals_status_requested ON proposals(status, requested DESC)",
+    "CREATE INDEX IF NOT EXISTS proposals_history_requested ON proposals(requested DESC) WHERE status != 'pending'",
+)
+
+
+def _rollback_quietly(db):
+    try:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+    except sqlite3.Error:
+        pass
+
+
+def _ensure_schema(db):
+    if db.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
+        return
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
+            for stmt in _SCHEMA_STATEMENTS:
+                db.execute(stmt)
+            db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+        db.execute("COMMIT")
+    except BaseException:
+        _rollback_quietly(db)
+        raise
+
+
 def run(path, actor, action, args, roots):
     if action in {"read", "list"}:
         root = roots[args["root"]]
@@ -17,9 +55,7 @@ def run(path, actor, action, args, roots):
         )
     with closing(sqlite3.connect(path, timeout=10)) as db, db:
         db.row_factory = sqlite3.Row
-        db.execute("""CREATE TABLE IF NOT EXISTS proposals(
-          id TEXT PRIMARY KEY, actor TEXT, requested INTEGER, body TEXT,
-          status TEXT DEFAULT 'pending', reviewer TEXT, result TEXT)""")
+        _ensure_schema(db)
         if action == "propose":
             root, op = args["root"], args["operation"]
             name, content = args["name"], args["content"]

@@ -131,6 +131,7 @@ def _full_orphan_repair(db):
 
 
 def _schema(db):
+    atlas._schema(db)
     existing = {
         (row[0], row[1])
         for row in db.execute(
@@ -144,7 +145,6 @@ def _schema(db):
         ("table", "chronicle_assertions") in existing
         and ("table", "chronicle_dirty_slots") not in existing
     )
-    atlas._schema(db)
     db.executescript(
         """
       CREATE TABLE IF NOT EXISTS chronicle_assertions(
@@ -327,7 +327,21 @@ def _version(row, chain, names_map, superseded_by=_UNSET):
 
 def _versions(db, rows, chain):
     names_map = _entity_names(db, [r["assertion_id"] for r in rows])
-    return [_version(r, chain, names_map) for r in rows]
+    superseded_by_map = {
+        chain[i]["assertion_id"]: (
+            chain[i + 1]["assertion_id"] if i + 1 < len(chain) else None
+        )
+        for i in range(len(chain))
+    }
+    return [
+        _version(
+            r,
+            chain,
+            names_map,
+            superseded_by=superseded_by_map[r["assertion_id"]],
+        )
+        for r in rows
+    ]
 
 
 def _canonical_value(raw):
@@ -1003,33 +1017,83 @@ def _history(path, actor, args):
             ]
             return {"items": items, "count": len(items), "fact_id": None,
                     "fact_key": None, "current": None, "item": None}
-        chains = _rows_for_slots(db, slots)
-        picked = []
-        for fact_id in slots:
-            chain = chains.get(fact_id, [])
-            picked.extend((row, chain) for row in chain)
-        picked.sort(key=lambda pair: (
-            pair[0]["subject_norm"], pair[0]["predicate_norm"],
-            _dt(pair[0]["valid_from"]), _dt(pair[0]["recorded_at"]), pair[0]["seq"],
-        ))
-        if "limit" in args:
-            picked = picked[:_limit(args.get("limit"), default=100)]
-        single_chain = chains.get(slots[0], []) if len(slots) == 1 else []
-        current_row = single_chain[-1] if single_chain else None
-        entity_ids = [row["assertion_id"] for row, _ in picked]
+        if not slots:
+            if args.get("limit") is not None:
+                _limit(args.get("limit"))
+            return {"items": [], "count": 0, "fact_id": None,
+                    "fact_key": None, "current": None, "item": None}
+        unique_slots = list(dict.fromkeys(slots))
+        is_single_slot = len(unique_slots) == 1
+        has_limit = args.get("limit") is not None
+        limit = _limit(args.get("limit")) if (not is_single_slot or has_limit) else None
+        if is_single_slot:
+            sql = (
+                "SELECT a.*, nxt.assertion_id AS superseded_by "
+                "FROM chronicle_assertions a "
+                "LEFT JOIN chronicle_assertions nxt ON nxt.supersedes = a.assertion_id "
+                "WHERE a.fact_id = ? "
+                "ORDER BY a.valid_from, a.recorded_at, a.seq"
+            )
+            params = (unique_slots[0],)
+            if limit is not None:
+                sql += " LIMIT ?"
+                params = (unique_slots[0], limit)
+            rows = [dict(r) for r in db.execute(sql, params)]
+            if not rows:
+                current_row = None
+            elif limit is None or rows[-1]["superseded_by"] is None:
+                current_row = rows[-1]
+            else:
+                head_row = db.execute(
+                    "SELECT a.*, NULL AS superseded_by "
+                    "FROM chronicle_assertions a "
+                    "WHERE a.fact_id = ? "
+                    "ORDER BY a.valid_from DESC, a.recorded_at DESC, a.seq DESC "
+                    "LIMIT 1",
+                    (unique_slots[0],),
+                ).fetchone()
+                current_row = dict(head_row) if head_row is not None else None
+        else:
+            rows = []
+            for i in range(0, len(unique_slots), _SQL_CHUNK):
+                chunk = unique_slots[i : i + _SQL_CHUNK]
+                marks = ",".join("?" * len(chunk))
+                rows.extend(
+                    dict(r)
+                    for r in db.execute(
+                        "SELECT a.*, nxt.assertion_id AS superseded_by "
+                        "FROM chronicle_assertions a "
+                        "LEFT JOIN chronicle_assertions nxt ON nxt.supersedes = a.assertion_id "
+                        f"WHERE a.fact_id IN ({marks}) "
+                        "ORDER BY a.subject_norm, a.predicate_norm, a.valid_from, a.recorded_at, a.seq "
+                        "LIMIT ?",
+                        (*chunk, limit),
+                    )
+                )
+            if len(unique_slots) > _SQL_CHUNK:
+                rows.sort(key=lambda r: (
+                    r["subject_norm"], r["predicate_norm"],
+                    _dt(r["valid_from"]), _dt(r["recorded_at"]), r["seq"],
+                ))
+                rows = rows[:limit]
+            current_row = None
+        entity_ids = [row["assertion_id"] for row in rows]
         if current_row is not None:
             entity_ids.append(current_row["assertion_id"])
         names_map = _entity_names(db, entity_ids)
-        items = [_version(row, chain, names_map) for row, chain in picked]
+        items = [
+            _version(row, None, names_map, superseded_by=row["superseded_by"])
+            for row in rows
+        ]
         current = (
-            _version(current_row, single_chain, names_map)
+            _version(current_row, None, names_map, superseded_by=current_row["superseded_by"])
             if current_row is not None
             else None
         )
         return {
             "items": items,
             "count": len(items),
-            "fact_id": current["fact_id"] if current else (slots[0] if len(slots) == 1 else None),
+            "fact_id": current["fact_id"] if current else (unique_slots[0] if is_single_slot else None),
             "fact_key": current["fact_key"] if current else None,
             "current": current,
             "item": current,

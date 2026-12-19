@@ -9,7 +9,7 @@ const PROFILE_CATEGORIES = {
   coding: ["agent", "code"],
   personal: ["agent", "emails", "documents", "obsidian"],
   email: ["emails"],
-  all: ["agent", "emails", "obsidian", "documents", "code"],
+  all: null,
 };
 const DEFAULT_PROFILE = process.env.MEMORY_HUB_PROFILE || "coding";
 const CATEGORY_PATTERN = /^[a-z][a-z0-9_]{0,62}$/;
@@ -284,13 +284,17 @@ function validateRecallScope(response, allowedCategories) {
   if (!Array.isArray(rows) || response?.success === false) {
     throw new Error("gateway returned an unsupported recall response");
   }
+  const isAllowedCategory = (category) =>
+    typeof category === "string" &&
+    CATEGORY_PATTERN.test(category) &&
+    (allowedCategories == null || allowedCategories.includes(category));
   if (response.searched_categories !== undefined &&
       (!Array.isArray(response.searched_categories) ||
-       response.searched_categories.some(category => !allowedCategories.includes(category)))) {
+       response.searched_categories.some(category => !isAllowedCategory(category)))) {
     throw new Error("gateway searched unexpected categories");
   }
   for (const row of rows) {
-    if (!allowedCategories.includes(row?.category)) throw new Error("gateway returned an unexpected category");
+    if (!isAllowedCategory(row?.category)) throw new Error("gateway returned an unexpected category");
     if ((row.id ?? row.memory_id) == null) throw new Error("gateway returned a hit without an ID");
   }
   return rows;
@@ -441,7 +445,8 @@ server.registerTool(
   },
   async ({ query, profile, project, categories, limit, full, includeInactive, explain, minScore, metadata, filters }) => {
     const selectedProfile = profile || DEFAULT_PROFILE;
-    const requestedCategories = validateCategories(categories ?? PROFILE_CATEGORIES[selectedProfile]);
+    const rawCategories = categories ?? PROFILE_CATEGORIES[selectedProfile];
+    const requestedCategories = rawCategories ? validateCategories(rawCategories) : null;
     const selectedProject = project !== undefined
       ? validateProject(project)
       : configuredProject();
@@ -453,7 +458,7 @@ server.registerTool(
         profile: selectedProfile,
         project: selectedProject,
         compact: !full,
-        categories: requestedCategories,
+        ...(requestedCategories ? { categories: requestedCategories } : {}),
         limit: limit ?? 3,
         include_inactive: includeInactive ?? false,
         ...(explain ? { explain: true } : {}),

@@ -11,6 +11,7 @@ import threading
 import hashlib
 import hmac
 import secrets
+from collections import deque
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Optional, List, Dict, Any, Iterable, Union
@@ -264,6 +265,16 @@ def _lexical_query_terms(query_text: str) -> list[str]:
         if len(terms) >= 12:
             break
     return terms
+
+
+def _grounding_applies_for_query(query_text: str) -> bool:
+    return len(_lexical_query_terms(query_text)) >= _GROUNDING_MIN_QUERY_TERMS
+
+
+def _stage1_reranker_document_max_chars(grounding_applies: bool) -> int:
+    if grounding_applies:
+        return SEARCH_DOCUMENT_MAX_CHARS
+    return _effective_reranker_document_max_chars()
 
 
 def _document_token_matches_term(term: str, token: str) -> bool:
@@ -1912,8 +1923,11 @@ def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, ali
         return None
     return f"({alias}.lifecycle_status IS NULL OR {alias}.lifecycle_status = 'active')"
 
-NUMERIC_METADATA_REGEX = r"^-?(0|[1-9][0-9]*)([.][0-9]+)?$"
+NUMERIC_METADATA_REGEX = r"^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]{1,4})?$"
 NUMERIC_METADATA_PATTERN = re.compile(NUMERIC_METADATA_REGEX)
+CUSTOM_KEY_NUMERIC_METADATA_PATTERN = re.compile(
+    r"^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-][0-9]{1,4})?$"
+)
 NUMERIC_METADATA_KEYS = frozenset({"score", "confidence", "importance", "priority", "delta"})
 NUMERIC_RANGE_OPERATORS = frozenset({">", ">=", "<", "<="})
 
@@ -1926,10 +1940,16 @@ def parse_numeric_filter_value(value: Any, key: str, *, allow_any_key: bool = Fa
         return str(value) if math.isfinite(value) else None
     # Keep exact matches for numeric-looking string identifiers, e.g. project names,
     # while parsing canonical numeric strings for ordered range comparisons on any key.
-    if isinstance(value, str) and (allow_any_key or key in NUMERIC_METADATA_KEYS):
+    if isinstance(value, str):
         trimmed = value.strip()
-        if trimmed and NUMERIC_METADATA_PATTERN.fullmatch(trimmed):
-            return trimmed
+        if not trimmed:
+            return None
+        if key in NUMERIC_METADATA_KEYS:
+            if NUMERIC_METADATA_PATTERN.fullmatch(trimmed):
+                return trimmed
+        elif allow_any_key:
+            if CUSTOM_KEY_NUMERIC_METADATA_PATTERN.fullmatch(trimmed):
+                return trimmed
     return None
 
 def _numeric_guarded_predicate(col_expr: str, op: str) -> str:
@@ -2280,13 +2300,24 @@ def combine_candidates(
         quota = max(1, (limit + extra) // len(sources))
         seen = {(row["category"], row["id"]) for row in selected}
         counts = {source: sum(cat == source for cat, _ in seen) for source in sources}
+        unseen_by_source: dict[str, deque[Dict[str, Any]]] = {}
         for row in results:
             source = row["category"]
-            if len(selected) >= limit + extra:
+            if (source, row["id"]) in seen:
+                continue
+            unseen_by_source.setdefault(source, deque()).append(row)
+        max_selected = limit + extra
+        for target_count in range(1, quota + 1):
+            if len(selected) >= max_selected:
                 break
-            if counts[source] < quota and (source, row["id"]) not in seen:
-                selected.append(row)
-                counts[source] += 1
+            for source, queue in unseen_by_source.items():
+                if len(selected) >= max_selected:
+                    break
+                if counts[source] < target_count and queue:
+                    row = queue.popleft()
+                    selected.append(row)
+                    seen.add((source, row["id"]))
+                    counts[source] += 1
     return selected
 
 def _remaining_deadline_ms(deadline: Optional[float]) -> Optional[int]:
@@ -2902,8 +2933,17 @@ def _hydrate_search_stage1(
     document_max_chars: Optional[int],
     *,
     cur=None,
+    grounding_applies: bool = False,
 ) -> list[Dict[str, Any]]:
     if reranker_model is None:
+        if grounding_applies:
+            return _hydrate_candidates_stage(
+                candidates,
+                cur=cur,
+                document_max_chars=SEARCH_DOCUMENT_MAX_CHARS,
+                include_document=True,
+                include_metadata=True,
+            )
         if cur is not None:
             if document_max_chars is not None:
                 return hydrate_candidates(candidates, cur=cur, document_max_chars=document_max_chars)
@@ -2911,11 +2951,11 @@ def _hydrate_search_stage1(
         if document_max_chars is not None:
             return hydrate_candidates(candidates, document_max_chars=document_max_chars)
         return hydrate_candidates(candidates)
-    reranker_max_chars = _effective_reranker_document_max_chars()
+    stage1_max_chars = _stage1_reranker_document_max_chars(grounding_applies)
     return _hydrate_candidates_stage(
         candidates,
         cur=cur,
-        document_max_chars=reranker_max_chars,
+        document_max_chars=stage1_max_chars,
         include_document=True,
         include_metadata=False,
     )
@@ -3532,8 +3572,12 @@ def _lexical_fallback_single(
     result_limit: int,
     fetch_limit: int,
     search_diag: Dict[str, Any],
+    *,
+    grounding_applies: Optional[bool] = None,
 ) -> list[Dict[str, Any]]:
     """Lexical-only search used when the query embedding is unavailable."""
+    if grounding_applies is None:
+        grounding_applies = _grounding_applies_for_query(data.query)
     plan = _prepare_category_search_plan(
         category=data.category,
         query_text=data.query,
@@ -3552,7 +3596,11 @@ def _lexical_fallback_single(
     results = combine_candidates(
         data.category, lex_rows, fetch_limit, data.recency_decay, explain=data.explain
     )
-    return _hydrate_search_stage1(results, data.document_max_chars)
+    return _hydrate_search_stage1(
+        results,
+        data.document_max_chars,
+        grounding_applies=grounding_applies,
+    )
 
 
 def _lexical_fallback_multi(
@@ -3561,6 +3609,7 @@ def _lexical_fallback_multi(
     result_limit: int,
     per_category_limit: int,
     deadline: float,
+    executor: Optional[ThreadPoolExecutor] = None,
 ) -> tuple[list[Dict[str, Any]], set[str], set[str], bool, bool]:
     """Lexical-only multi-category search used when embedding is unavailable.
 
@@ -3572,7 +3621,12 @@ def _lexical_fallback_multi(
     completed: set[str] = set()
     lexical_timed_out = False
     budget_timed_out = False
+    if executor is None:
+        executor = get_search_executor()
     shared_tsquery = build_lexical_tsquery(data.query)
+    task_futures: dict[Any, str] = {}
+    category_rows: dict[str, list[Dict[str, Any]]] = {}
+
     for category in categories:
         if _remaining_deadline_ms(deadline) <= 0:
             budget_timed_out = True
@@ -3593,6 +3647,9 @@ def _lexical_fallback_multi(
                 deadline=deadline,
             )
         except HTTPException:
+            for pending_future in task_futures:
+                if not pending_future.done():
+                    pending_future.cancel()
             raise
         except (_SearchBudgetExpired, psycopg2.errors.QueryCanceled):
             budget_timed_out = True
@@ -3607,19 +3664,48 @@ def _lexical_fallback_multi(
             completed.add(category)
             continue
 
-        lex_rows, lex_diag = _execute_lexical_query_task(plan, deadline, None)
-        if lex_diag.get("lexical_timed_out"):
-            lexical_timed_out = True
-        if lex_diag.get("budget_timed_out"):
+        future = executor.submit(_execute_lexical_query_task, plan, deadline, None)
+        task_futures[future] = category
+
+    if task_futures:
+        remaining_wait_s = max(0.0, deadline - time.monotonic())
+        try:
+            for future in as_completed(task_futures, timeout=remaining_wait_s):
+                category = task_futures[future]
+                try:
+                    lex_rows, lex_diag = future.result()
+                    if lex_diag.get("lexical_timed_out"):
+                        lexical_timed_out = True
+                    if lex_diag.get("budget_timed_out"):
+                        budget_timed_out = True
+                        continue
+                    if lex_rows:
+                        category_rows[category] = lex_rows
+                    completed.add(category)
+                except HTTPException:
+                    raise
+                except psycopg2.errors.QueryCanceled:
+                    budget_timed_out = True
+                    logger.warning("Search category %s timed out after budget expired", category)
+                except Exception as exc:
+                    failed_set.add(category)
+                    logger.warning("Search failed for category=%s: %s", category, type(exc).__name__)
+        except FuturesTimeoutError:
             budget_timed_out = True
-            continue
+            logger.warning("Search budget exhausted after %d ms", SEARCH_TOTAL_BUDGET_MS)
+        finally:
+            for pending_future in task_futures:
+                if not pending_future.done():
+                    pending_future.cancel()
+
+    for category in categories:
+        lex_rows = category_rows.get(category)
         if lex_rows:
             combined.extend(
                 combine_candidates(
                     category, lex_rows, per_category_limit, data.recency_decay, explain=False
                 )
             )
-        completed.add(category)
     return combined, failed_set, completed, lexical_timed_out, budget_timed_out
 
 
@@ -3637,9 +3723,16 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
 
         search_diag: Dict[str, Any] = {}
         rerank_diag: Dict[str, Any] = {}
+        grounding_applies = _grounding_applies_for_query(data.query)
         if embedding_fallback:
             logger.warning("Embedding unavailable for /search; using lexical-only fallback")
-            results = _lexical_fallback_single(data, result_limit, fetch_limit, search_diag)
+            results = _lexical_fallback_single(
+                data,
+                result_limit,
+                fetch_limit,
+                search_diag,
+                grounding_applies=grounding_applies,
+            )
         elif search_category is not _DEFAULT_SEARCH_CATEGORY:
             with get_db_connection() as conn:
                 with conn.cursor() as cur:
@@ -3663,7 +3756,12 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                         base_limit=result_limit,
                         **search_kwargs,
                     )
-                    results = _hydrate_search_stage1(results, data.document_max_chars, cur=cur)
+                    results = _hydrate_search_stage1(
+                        results,
+                        data.document_max_chars,
+                        cur=cur,
+                        grounding_applies=grounding_applies,
+                    )
         else:
             plan = _prepare_category_search_plan(
                 category=data.category,
@@ -3704,7 +3802,11 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                     data.recency_decay,
                     explain=data.explain,
                 )
-                results = _hydrate_search_stage1(results, data.document_max_chars)
+                results = _hydrate_search_stage1(
+                    results,
+                    data.document_max_chars,
+                    grounding_applies=grounding_applies,
+                )
             else:
                 with get_db_connection() as conn:
                     with conn.cursor() as cur:
@@ -3717,7 +3819,12 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                             explain=data.explain,
                             diagnostics=search_diag if data.explain else None,
                         )
-                        results = _hydrate_search_stage1(results, data.document_max_chars, cur=cur)
+                        results = _hydrate_search_stage1(
+                            results,
+                            data.document_max_chars,
+                            cur=cur,
+                            grounding_applies=grounding_applies,
+                        )
         results = rerank_candidates(
             data.query,
             results,
@@ -3727,13 +3834,13 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
             recency_decay=data.recency_decay,
         )
         if reranker_model is not None and results:
-            reranker_max_chars = _effective_reranker_document_max_chars()
+            stage1_max_chars = _stage1_reranker_document_max_chars(grounding_applies)
             effective_target_max_chars = (
                 min(SEARCH_DOCUMENT_MAX_CHARS, data.document_max_chars)
                 if data.document_max_chars is not None
                 else SEARCH_DOCUMENT_MAX_CHARS
             )
-            need_stage2_document = effective_target_max_chars > reranker_max_chars
+            need_stage2_document = effective_target_max_chars > stage1_max_chars
             results = _hydrate_candidates_stage(
                 results,
                 document_max_chars=data.document_max_chars if need_stage2_document else None,
@@ -3813,7 +3920,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                 lexical_timed_out,
                 budget_timed_out,
             ) = _lexical_fallback_multi(
-                data, categories, result_limit, per_category_limit, deadline
+                data, categories, result_limit, per_category_limit, deadline, executor=executor
             )
         elif (
             search_category_parallel is not _DEFAULT_SEARCH_CATEGORY_PARALLEL
@@ -4030,8 +4137,13 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             embedding_fallback or failed_categories or timed_out_categories or lexical_timed_out
         )
 
+        grounding_applies = _grounding_applies_for_query(data.query)
         combined = combine_candidates("multi", combined, fetch_limit, data.recency_decay, explain=data.explain)
-        combined = _hydrate_search_stage1(combined, data.document_max_chars)
+        combined = _hydrate_search_stage1(
+            combined,
+            data.document_max_chars,
+            grounding_applies=grounding_applies,
+        )
         rerank_diag: Dict[str, Any] = {}
         final_results = rerank_candidates(
             data.query,
@@ -4042,13 +4154,13 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             recency_decay=data.recency_decay,
         )
         if reranker_model is not None and final_results:
-            reranker_max_chars = _effective_reranker_document_max_chars()
+            stage1_max_chars = _stage1_reranker_document_max_chars(grounding_applies)
             effective_target_max_chars = (
                 min(SEARCH_DOCUMENT_MAX_CHARS, data.document_max_chars)
                 if data.document_max_chars is not None
                 else SEARCH_DOCUMENT_MAX_CHARS
             )
-            need_stage2_document = effective_target_max_chars > reranker_max_chars
+            need_stage2_document = effective_target_max_chars > stage1_max_chars
             final_results = _hydrate_candidates_stage(
                 final_results,
                 document_max_chars=data.document_max_chars if need_stage2_document else None,
