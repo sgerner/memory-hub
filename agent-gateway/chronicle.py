@@ -131,6 +131,7 @@ def _full_orphan_repair(db):
 
 
 def _schema(db):
+    atlas._schema(db)
     existing = {
         (row[0], row[1])
         for row in db.execute(
@@ -144,7 +145,6 @@ def _schema(db):
         ("table", "chronicle_assertions") in existing
         and ("table", "chronicle_dirty_slots") not in existing
     )
-    atlas._schema(db)
     db.executescript(
         """
       CREATE TABLE IF NOT EXISTS chronicle_assertions(

@@ -779,3 +779,198 @@ def test_sources_entity_filters_preserve_merged_and_combined_results(tmp_path):
     )
 
 
+def test_legacy_user_version_zero_atlas_db_upgrades_atomically_and_skips_ddl(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+
+    path = tmp_path / "legacy_atlas.sqlite"
+    legacy_schema = """
+      CREATE TABLE sources(
+        category TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
+        url TEXT, occurred_at TEXT NOT NULL, ingested_by TEXT NOT NULL, ingested_at TEXT NOT NULL,
+        PRIMARY KEY(category,id));
+      CREATE TABLE entities(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, name TEXT NOT NULL,
+        normalized TEXT NOT NULL, merged_into INTEGER REFERENCES entities(id),
+        created_from_category TEXT, created_from_id TEXT,
+        UNIQUE(type,normalized));
+      CREATE TABLE aliases(
+        type TEXT NOT NULL, normalized TEXT NOT NULL, alias TEXT NOT NULL,
+        entity_id INTEGER NOT NULL REFERENCES entities(id), PRIMARY KEY(type,normalized));
+      CREATE TABLE source_entities(
+        category TEXT NOT NULL, source_id TEXT NOT NULL, type TEXT NOT NULL,
+        entity_id INTEGER NOT NULL REFERENCES entities(id),
+        PRIMARY KEY(category,source_id,type,entity_id),
+        FOREIGN KEY(category,source_id) REFERENCES sources(category,id) ON DELETE CASCADE);
+      CREATE TABLE records(
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
+        occurred_at TEXT NOT NULL, created_by TEXT NOT NULL,
+        source_category TEXT, source_id TEXT,
+        FOREIGN KEY(source_category,source_id) REFERENCES sources(category,id) ON DELETE SET NULL);
+      CREATE TABLE record_entities(
+        record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+        type TEXT NOT NULL, entity_id INTEGER NOT NULL REFERENCES entities(id),
+        PRIMARY KEY(record_id,type,entity_id));
+      CREATE INDEX alias_entity ON aliases(entity_id);
+      CREATE INDEX linked_entity ON source_entities(entity_id,type);
+      CREATE INDEX sources_time ON sources(occurred_at);
+      CREATE INDEX records_time ON records(occurred_at);
+      CREATE INDEX record_linked_entity ON record_entities(entity_id,type);
+      CREATE INDEX records_source ON records(source_category,source_id);
+      CREATE INDEX entities_created_from ON entities(created_from_category,created_from_id);
+    """
+    with sqlite3.connect(path) as db:
+        db.executescript(legacy_schema)
+        db.execute(
+            "INSERT INTO sources VALUES('emails','e1','Subject','Body',NULL,'2026-03-01T00:00:00+00:00','alice','2026-03-01T00:00:00+00:00')"
+        )
+        db.execute(
+            "INSERT INTO entities(type,name,normalized) VALUES('person','Riley','riley')"
+        )
+        db.execute(
+            "INSERT INTO records VALUES('r1','fact','Owner','Riley','2026-03-01T00:00:00+00:00','alice','emails','e1')"
+        )
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 0
+
+    facts = atlas.run(path, "bob", "facts", {"kind": "fact"})["items"]
+    assert [item["id"] for item in facts] == ["r1"]
+
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == atlas._SCHEMA_VERSION
+        indexes = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            )
+        }
+    assert {
+        "records_kind_time",
+        "sources_category_time",
+        "entities_active_name",
+        "records_time",
+        "sources_time",
+    }.issubset(indexes)
+
+    # Subsequent calls skip DDL and sqlite_master scans.
+    orig_connect = atlas.sqlite3.connect
+    statements = []
+
+    def traced_connect(*cargs, **ckwargs):
+        conn = orig_connect(*cargs, **ckwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(atlas.sqlite3, "connect", traced_connect)
+    assert atlas.run(path, "bob", "sources", {"category": "emails"})["items"][0]["id"] == "e1"
+    assert not any("CREATE " in sql.upper() for sql in statements)
+    assert not any("sqlite_master" in sql.lower() for sql in statements)
+    assert any("PRAGMA user_version" in sql for sql in statements)
+
+
+def test_atlas_migration_rolls_back_cleanly_on_failure(tmp_path, monkeypatch):
+    import sqlite3
+
+    path = tmp_path / "broken_atlas.sqlite"
+    broken_statements = atlas._SCHEMA_STATEMENTS[:3] + ("INVALID SQL STATEMENT",)
+    monkeypatch.setattr(atlas, "_SCHEMA_STATEMENTS", broken_statements)
+
+    with pytest.raises(sqlite3.OperationalError):
+        atlas.run(path, "alice", "facts", {})
+
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 0
+        objects = db.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')"
+        ).fetchall()
+    assert objects == []
+
+
+def test_atlas_list_queries_use_composite_and_partial_indexes_without_temp_btree(
+    tmp_path,
+):
+    import sqlite3
+
+    path = tmp_path / "atlas_plans.sqlite"
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "category": "emails",
+            "id": "e1",
+            "title": "Plan",
+            "text": "Need automation",
+            "occurred_at": "2026-03-01",
+            "people": ["Riley"],
+            "projects": ["Atlas"],
+        },
+    )
+    atlas.run(
+        path,
+        "one",
+        "record",
+        {
+            "kind": "opportunity",
+            "title": "Automation opportunity",
+            "text": "Automate weekly digest",
+            "occurred_at": "2026-03-02",
+        },
+    )
+
+    queries = [
+        (
+            "facts_by_kind",
+            "SELECT id,kind,title,text,occurred_at,created_by,source_category,source_id "
+            "FROM records WHERE kind=? ORDER BY occurred_at DESC,id LIMIT ?",
+            ("fact", 50),
+            "records_kind_time",
+            "records",
+        ),
+        (
+            "opportunities_by_kind",
+            "SELECT id,kind,title,text,occurred_at,source_category,source_id "
+            "FROM records WHERE kind='opportunity' ORDER BY occurred_at DESC,id LIMIT 1000",
+            (),
+            "records_kind_time",
+            "records",
+        ),
+        (
+            "sources_by_category",
+            "SELECT category,id,title,text,url,occurred_at,ingested_by "
+            "FROM sources WHERE category=? ORDER BY occurred_at DESC,category,id LIMIT ?",
+            ("emails", 50),
+            "sources_category_time",
+            "sources",
+        ),
+        (
+            "people_active",
+            "SELECT id,name FROM entities WHERE type=? AND merged_into IS NULL "
+            "ORDER BY name COLLATE NOCASE LIMIT ?",
+            ("person", 50),
+            "entities_active_name",
+            "entities",
+        ),
+        (
+            "projects_active",
+            "SELECT id,name FROM entities WHERE type=? AND merged_into IS NULL "
+            "ORDER BY name COLLATE NOCASE LIMIT ?",
+            ("project", 50),
+            "entities_active_name",
+            "entities",
+        ),
+    ]
+
+    with sqlite3.connect(path) as db:
+        for label, sql, params, expected_index, table in queries:
+            plan = [
+                row[3]
+                for row in db.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+            ]
+            joined = " | ".join(plan)
+            assert expected_index in joined, f"{label}: {joined}"
+            assert "USE TEMP B-TREE" not in joined.upper(), f"{label}: {joined}"
+            assert f"SCAN {table}" not in joined, f"{label}: {joined}"
+
+
+
