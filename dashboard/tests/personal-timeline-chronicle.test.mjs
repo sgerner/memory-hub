@@ -273,7 +273,25 @@ test('Personal Hub Timeline renders inline Chronicle lineage, supports as_of, an
 	assert.match(historyHtml, /href="#chronicle-assert-v2"/, 'renders superseded_by anchor link');
 	assert.match(historyHtml, /href="\/memories\/emails\/msg-409"/, 'renders Chronicle evidence link');
 	assert.match(historyHtml, /Moved revised document deadline to March 20\./, 'renders evidence text');
-	assert.match(historyHtml, /Re: Revised architecture document timing/, 'renders Atlas timeline item');
+	assert.match(historyHtml, /<h2\b[^>]*>Atlas timeline<\/h2>/, 'renders Atlas timeline section h2 heading');
+	assert.match(
+		historyHtml,
+		/<h3\b[^>]*id="personal-item-msg-409-0-title"[^>]*>Re: Revised architecture document timing(?:<!---->)?<\/h3>/,
+		'renders first Atlas timeline item heading as h3'
+	);
+	assert.match(
+		historyHtml,
+		/<h3\b[^>]*id="personal-item-doc-101-1-title"[^>]*>Atlas milestone kickoff notes(?:<!---->)?<\/h3>/,
+		'renders second Atlas timeline item heading as h3'
+	);
+	const atlasHeadingIdx = historyHtml.indexOf('Atlas timeline</h2>');
+	const firstAtlasItemIdx = historyHtml.indexOf('id="personal-item-msg-409-0-title"');
+	assert.ok(atlasHeadingIdx > 0 && firstAtlasItemIdx > atlasHeadingIdx, 'Atlas h3 items follow Atlas timeline h2');
+	assert.doesNotMatch(
+		historyHtml.slice(atlasHeadingIdx),
+		/<h2\b/,
+		'Atlas timeline items do not render as sibling h2 headings'
+	);
 
 	const chronicleIdx = historyHtml.indexOf('data-testid="chronicle-lineage"');
 	const atlasIdx = historyHtml.indexOf('Re: Revised architecture document timing');
@@ -291,6 +309,11 @@ test('Personal Hub Timeline renders inline Chronicle lineage, supports as_of, an
 	const asOfHtml = await asOfRes.text();
 	assert.match(asOfHtml, /1 fact version for Riley as of 2026-04-01/, 'renders as_of subtitle');
 	assert.match(asOfHtml, /value="2026-04-01"/, 'preserves as_of value in date input');
+	assert.match(
+		asOfHtml,
+		/<a\b[^>]*aria-label="Clear As of date filter"[^>]*>Clear<\/a>/,
+		'renders accessible aria-label on As of Clear link'
+	);
 	assert.match(asOfHtml, /Atlas · delivery_date — 2026-03-20/, 'renders as_of matching version');
 	assert.doesNotMatch(asOfHtml, /Atlas · delivery_date — 2026-03-15/, 'omits versions outside as_of point');
 	assert.match(asOfHtml, /Re: Revised architecture document timing/, 'keeps Atlas timeline intact');
@@ -312,7 +335,12 @@ test('Personal Hub Timeline renders inline Chronicle lineage, supports as_of, an
 	assert.equal(failRes.status, 200, Buffer.concat(stderrChunks).toString());
 	const failHtml = await failRes.text();
 	assert.match(failHtml, /data-testid="chronicle-unavailable"/, 'renders non-blocking Chronicle failure notice');
-	assert.match(failHtml, /Re: Revised architecture document timing/, 'keeps Atlas timeline visible on Chronicle error');
+	assert.match(failHtml, /<h2\b[^>]*>Atlas timeline<\/h2>/, 'renders Atlas timeline h2 on Chronicle error');
+	assert.match(
+		failHtml,
+		/<h3\b[^>]*id="personal-item-msg-409-0-title"[^>]*>Re: Revised architecture document timing(?:<!---->)?<\/h3>/,
+		'keeps Atlas timeline items as h3 on Chronicle error'
+	);
 	assert.doesNotMatch(failHtml, /This view is unavailable\./, 'does not replace page with full view error');
 
 	// 5. Empty Chronicle (no error) omits failure notice and renders Atlas timeline cleanly
@@ -323,5 +351,10 @@ test('Personal Hub Timeline renders inline Chronicle lineage, supports as_of, an
 	const emptyHtml = await emptyRes.text();
 	assert.doesNotMatch(emptyHtml, /data-testid="chronicle-unavailable"/, 'omits failure notice when Chronicle is empty');
 	assert.doesNotMatch(emptyHtml, /data-testid="chronicle-lineage"/, 'omits empty Chronicle panel when no as_of filter');
-	assert.match(emptyHtml, /Re: Revised architecture document timing/, 'renders Atlas timeline when Chronicle is empty');
+	assert.match(emptyHtml, /<h2\b[^>]*>Atlas timeline<\/h2>/, 'renders Atlas timeline h2 when Chronicle is empty');
+	assert.match(
+		emptyHtml,
+		/<h3\b[^>]*id="personal-item-msg-409-0-title"[^>]*>Re: Revised architecture document timing(?:<!---->)?<\/h3>/,
+		'renders Atlas timeline items as h3 when Chronicle is empty'
+	);
 });

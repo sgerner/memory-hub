@@ -174,7 +174,7 @@
 						<label class="text-xs font-medium text-surface-300" for="timeline-as-of">As of</label>
 						<input id="timeline-as-of" name="as_of" type="date" value={data.timelineFilters?.as_of || ''} class="input w-auto px-2.5 py-1 text-sm tabular-nums"/>
 						{#if data.timelineFilters?.as_of}
-							<a href={buildTimelineHref(data.timelineFilters, 'as_of')} class="text-xs font-medium text-surface-300 underline-offset-4 hover:text-surface-100 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Clear</a>
+							<a href={buildTimelineHref(data.timelineFilters, 'as_of')} aria-label="Clear As of date filter" class="text-xs font-medium text-surface-300 underline-offset-4 hover:text-surface-100 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Clear</a>
 						{/if}
 					</div>
 				</div>
@@ -339,7 +339,7 @@
 							{/if}
 						</div>
 					{/if}
-					<h2 id={itemHeadingId} class="mt-4 text-lg font-semibold leading-snug tracking-tight text-surface-100">{itemHeading}</h2>
+					<svelte:element this={data.view === 'Timeline' ? 'h3' : 'h2'} id={itemHeadingId} class="mt-4 text-lg font-semibold leading-snug tracking-tight text-surface-100">{itemHeading}</svelte:element>
 					{#if item.name && (data.view==='People' || data.view==='Projects')}
 						<p class="mt-3"><a href={'/personal?view=Timeline&'+(data.view==='People'?'person':'project')+'='+encodeURIComponent(item.name)} aria-label={contextualActionLabel(`View timeline · ${item.source_count ?? ''} sources`, item.name)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View timeline · {item.source_count} sources</a></p>
 					{/if}
@@ -448,9 +448,14 @@
 			{/each}
 		</div>
 		{#if data.view==='Ask' && form?.answer}
-			<form method="POST" class="flex flex-wrap gap-2 border-t border-surface-800 py-8">
+			<form method="POST" class="border-t border-surface-800 py-8">
 				<input type="hidden" name="intent" value="rate"/><input type="hidden" name="id" value={form.answer.id}/>
-				{#each ['helpful','saved_repeat','missed','irrelevant','stale'] as rating}<button name="rating" value={rating} class="btn preset-tonal text-sm">{rating==='saved_repeat' ? 'Saved me repeating myself' : rating}</button>{/each}
+				<fieldset class="border-0 p-0">
+					<legend class="mb-2 text-sm font-medium text-surface-300">Rate this answer</legend>
+					<div class="flex flex-wrap gap-2">
+						{#each ['helpful','saved_repeat','missed','irrelevant','stale'] as rating}<button name="rating" value={rating} class="btn preset-tonal text-sm">{rating==='saved_repeat' ? 'Saved me repeating myself' : rating}</button>{/each}
+					</div>
+				</fieldset>
 			</form>
 		{/if}
 	{/if}

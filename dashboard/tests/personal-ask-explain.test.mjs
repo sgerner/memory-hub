@@ -220,6 +220,29 @@ test('Personal Hub Ask renders provenance by default, forwards opt-in explain, a
 	assert.doesNotMatch(defaultHtml, /Score breakdown/, 'default Ask hides score breakdown');
 	assert.match(defaultHtml, /name="explain" value="true"/, 'Ask form renders Explain ranking checkbox');
 
+	const ratingFieldsetMatch = defaultHtml.match(
+		/<form\b[^>]*method="POST"[^>]*>[\s\S]*?<input[^>]*name="intent"[^>]*value="rate"[^>]*>[\s\S]*?<fieldset\b[^>]*>([\s\S]*?)<\/fieldset>[\s\S]*?<\/form>/
+	);
+	assert.ok(ratingFieldsetMatch, 'Ask rating form wraps rating buttons in a <fieldset>');
+	assert.match(
+		ratingFieldsetMatch[1],
+		/<legend\b[^>]*>Rate this answer<\/legend>/,
+		'Ask rating <fieldset> renders <legend>Rate this answer</legend>'
+	);
+	for (const [value, label] of [
+		['helpful', 'helpful'],
+		['saved_repeat', 'Saved me repeating myself'],
+		['missed', 'missed'],
+		['irrelevant', 'irrelevant'],
+		['stale', 'stale']
+	]) {
+		assert.match(
+			ratingFieldsetMatch[1],
+			new RegExp(`<button\\b[^>]*name="rating"[^>]*value="${value}"[^>]*>${label}</button>`),
+			`Ask rating <fieldset> encloses "${value}" button`
+		);
+	}
+
 	// 2. Opt-in Ask search (explain=true) forwards explain: true, preserves checkbox, renders diagnostics + score breakdown
 	const explainRes = await fetch(`${baseUrl}/personal?view=Ask`, {
 		method: 'POST',
