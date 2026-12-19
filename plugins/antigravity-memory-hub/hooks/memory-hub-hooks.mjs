@@ -12,7 +12,7 @@ const PROFILE_CATEGORIES = {
   coding: ['agent', 'code'],
   personal: ['agent', 'emails', 'documents', 'obsidian'],
   email: ['emails'],
-  all: ['agent', 'emails', 'obsidian', 'documents', 'code'],
+  all: null,
 };
 const MAX_RECALL_RESULTS = 3;
 const MAX_RECALL_QUERY_CODEPOINTS = 1000;
@@ -388,6 +388,9 @@ function projectFor(profile, cwd) {
 
 function filterRecallResults(results, categories) {
   if (!Array.isArray(results)) return [];
+  if (categories == null) {
+    return results.slice(0, MAX_RECALL_RESULTS);
+  }
   return results
     .filter((result) => categories.includes(recallCategory(result)))
     .slice(0, MAX_RECALL_RESULTS);
@@ -539,7 +542,7 @@ async function recallForPrompt(prompt, cwd) {
   const project = projectFor(profile, cwd);
   const body = {
     profile,
-    categories,
+    ...(categories ? { categories } : {}),
     ...(project ? { project } : {}),
     compact: true,
     limit: MAX_RECALL_RESULTS,

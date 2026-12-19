@@ -404,3 +404,80 @@ test("OpenCode tools accept plain-object and JSON-string metadata, avoid mutatio
   assert.equal(requests.length, sentBeforeErrors);
 });
 
+test("OpenCode memory_recall omits categories for profile=all, accepts custom categories, and validates unconstrained responses", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  delete process.env.MEMORY_HUB_PROFILE;
+  delete process.env.MEMORY_HUB_PROJECT;
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    const body = JSON.parse(init.body);
+    requests.push(body);
+    if (body.query === "bad-category") {
+      return Response.json({
+        results: [{ category: "Invalid!", id: "1", summary: "bad" }],
+        searched_categories: ["notes"],
+      });
+    }
+    if (body.query === "bad-searched") {
+      return Response.json({
+        results: [{ category: "notes", id: "1", summary: "ok" }],
+        searched_categories: ["notes", "BadCat"],
+      });
+    }
+    if (body.query === "missing-id") {
+      return Response.json({
+        results: [{ category: "notes", summary: "no id" }],
+        searched_categories: ["notes"],
+      });
+    }
+    if (body.query === "missing-summary") {
+      return Response.json({
+        results: [{ category: "notes", id: "1" }],
+        searched_categories: ["notes"],
+      });
+    }
+    if (body.query === "failed-payload") {
+      return Response.json({
+        success: false,
+        results: [],
+      });
+    }
+    if (body.query === "out-of-scope") {
+      return Response.json({
+        results: [{ category: "emails", id: "2", summary: "wrong scope" }],
+        searched_categories: ["emails"],
+      });
+    }
+    return Response.json({
+      results: [
+        { category: "agent", id: "1", summary: "agent hit" },
+        { category: "notes", id: "2", summary: "custom notes hit" },
+      ],
+      searched_categories: ["agent", "emails", "code", "notes"],
+    });
+  });
+
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+
+  const out = JSON.parse(await tool.memory_recall.execute({ query: "deploy checklist", profile: "all" }));
+  assert.equal("categories" in requests.at(-1), false);
+  assert.equal(requests.at(-1).profile, "all");
+  assert.deepEqual(out.searched_categories, ["agent", "emails", "code", "notes"]);
+  assert.deepEqual(out.results.map((r) => r.category), ["agent", "notes"]);
+
+  // Explicit categories with profile="all" still send categories and enforce allowlist
+  await assert.rejects(
+    tool.memory_recall.execute({ query: "out-of-scope", profile: "all", categories: "notes" }),
+    /Unexpected recall response/
+  );
+  assert.deepEqual(requests.at(-1).categories, ["notes"]);
+
+  // Malformed categories, searched_categories, missing IDs, missing compact summary, and success: false are rejected
+  for (const badQuery of ["bad-category", "bad-searched", "missing-id", "missing-summary", "failed-payload"]) {
+    await assert.rejects(
+      tool.memory_recall.execute({ query: badQuery, profile: "all" }),
+      /Unexpected recall response/
+    );
+  }
+});
+

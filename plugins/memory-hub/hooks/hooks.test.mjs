@@ -907,4 +907,66 @@ test('Antigravity pre-invocation and stop hooks handle CRLF, malformed JSON, and
   assert.equal(storeReq.body.metadata.prompt_excerpt, prompt);
 });
 
+test('both hooks omit categories for MEMORY_HUB_PROFILE=all and retain custom-category hits up to MAX_RECALL_RESULTS', async (t) => {
+  const harness = await makeHarness(t, () => ({
+    results: [
+      { category: 'notes', id: 101, summary: 'Custom notes deployment checklist.' },
+      { category: 'agent', id: 102, summary: 'Agent memory context.' },
+      { category: 'runbooks', id: 103, summary: 'Custom runbook entry.' },
+      { category: 'notes', id: 104, summary: 'Fourth hit should be capped by MAX_RECALL_RESULTS.' },
+    ],
+    searched_categories: ['agent', 'emails', 'code', 'notes', 'runbooks'],
+  }));
+
+  const codexOut = await runHook(
+    harness,
+    codexHook,
+    'UserPromptSubmit',
+    {
+      hook_event_name: 'UserPromptSubmit',
+      prompt: 'Check the deploy checklist before release.',
+      cwd: harness.root,
+      turn_id: 'all-profile-codex',
+    },
+    { MEMORY_HUB_PROFILE: 'all', MEMORY_HUB_PROJECT: '' }
+  );
+  assert.equal(harness.requests.length, 1);
+  assert.equal(harness.requests[0].body.profile, 'all');
+  assert.equal(Object.hasOwn(harness.requests[0].body, 'categories'), false);
+  const codexContext = codexOut.output.hookSpecificOutput.additionalContext;
+  assert.match(codexContext, /\[notes#101\] Custom notes deployment checklist/);
+  assert.match(codexContext, /\[agent#102\] Agent memory context/);
+  assert.match(codexContext, /\[runbooks#103\] Custom runbook entry/);
+  assert.doesNotMatch(codexContext, /Fourth hit should be capped/);
+
+  const transcriptPath = path.join(harness.root, 'all-profile.jsonl');
+  await writeTranscript(transcriptPath, [
+    {
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      content: '<USER_REQUEST>Check the deploy checklist before release.</USER_REQUEST>',
+    },
+  ]);
+  const antigravityOut = await runHook(
+    harness,
+    antigravityHook,
+    'pre-invocation',
+    {
+      conversationId: 'all-profile-antigravity',
+      transcriptPath,
+      cwd: harness.root,
+    },
+    { MEMORY_HUB_PROFILE: 'all', MEMORY_HUB_PROJECT: '' }
+  );
+  assert.equal(harness.requests.length, 2);
+  assert.equal(harness.requests[1].body.profile, 'all');
+  assert.equal(Object.hasOwn(harness.requests[1].body, 'categories'), false);
+  assert.equal(antigravityOut.output.injectSteps.length, 1);
+  const antigravityContext = antigravityOut.output.injectSteps[0].ephemeralMessage;
+  assert.match(antigravityContext, /\[notes#101\] Custom notes deployment checklist/);
+  assert.match(antigravityContext, /\[agent#102\] Agent memory context/);
+  assert.match(antigravityContext, /\[runbooks#103\] Custom runbook entry/);
+  assert.doesNotMatch(antigravityContext, /Fourth hit should be capped/);
+});
+
 
