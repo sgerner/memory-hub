@@ -829,6 +829,57 @@ class EmailWorkerTests(unittest.TestCase):
         self.assertNotIn("last_success_at", statuses[-1])
         self.assertIn("INBOX", statuses[-1]["last_error"])
 
+    def test_all_mail_prefilters_draft_and_redundant_normal_folders_before_select_and_search(self):
+        selected_folders = []
+        searched_folders = []
+
+        class TrackingIMAPClient(FakeIMAPClient):
+            def select_folder(self, name, readonly=True):
+                selected_folders.append(name)
+                return super().select_folder(name, readonly=readonly)
+
+            def search(self, criteria):
+                searched_folders.append(self.current_folder)
+                return super().search(criteria)
+
+        fake_client = TrackingIMAPClient(
+            [
+                ("[Gmail]/All Mail", [b"\\All"]),
+                ("[Gmail]/Spam", [b"\\Junk"]),
+                ("[Gmail]/Trash", [b"\\Trash"]),
+                ("[Gmail]/Drafts", [b"\\Drafts"]),
+                ("INBOX", [b"\\Inbox"]),
+                ("[Gmail]/Sent Mail", [b"\\Sent"]),
+                ("Work/Projects", []),
+            ],
+            folder_uids={
+                "[Gmail]/All Mail": [],
+                "[Gmail]/Spam": [],
+                "[Gmail]/Trash": [],
+                "[Gmail]/Drafts": [1],
+                "INBOX": [1],
+                "[Gmail]/Sent Mail": [1],
+                "Work/Projects": [1],
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "save_status"):
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000},
+                ))
+
+        self.assertEqual(selected_folders, ["[Gmail]/All Mail", "[Gmail]/Spam", "[Gmail]/Trash"])
+        self.assertEqual(searched_folders, ["[Gmail]/All Mail", "[Gmail]/Spam", "[Gmail]/Trash"])
+        self.assertNotIn("[Gmail]/Drafts", selected_folders)
+        self.assertNotIn("INBOX", selected_folders)
+        self.assertNotIn("[Gmail]/Sent Mail", selected_folders)
+        self.assertNotIn("Work/Projects", selected_folders)
+
 
 if __name__ == "__main__":
     unittest.main()
