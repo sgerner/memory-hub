@@ -45,7 +45,7 @@ Replaying an assertion is idempotent: the same slot, value, and `valid_from` (or
 
 ## Trace history
 
-`history` returns the full chain for one slot in valid-time order, each version with its `valid_to`, `supersedes`, and `superseded_by` links, plus `current` for the head version. Identify the slot as for `asof`; with no identity it returns all assertions, capped by `limit` (default 50, maximum 100, as in Atlas). A single-slot chain is returned in full unless `limit` is given.
+`history` returns the full chain for one slot in valid-time order, each version with its `valid_to`, `supersedes`, and `superseded_by` links, plus `current` for the head version. Identify the slot as for `asof`; unfiltered and multi-slot filtered queries are capped by `limit` (default 50, maximum 100, as in Atlas). A single-slot chain is returned in full unless `limit` is given.
 
 ```json
 {"action":"history","args":{"subject":"Atlas","predicate":"owner"}}

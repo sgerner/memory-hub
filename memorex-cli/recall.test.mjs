@@ -770,3 +770,120 @@ for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
     assert.equal(calls.length, sentBeforeErrors);
   });
 }
+
+test("CLI and both MCP adapters omit categories for profile=all and validate unconstrained responses", async t => {
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    calls.push(body);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (body.query === "bad-category") {
+      res.end(JSON.stringify({
+        results: [{ category: "BAD CAT!", id: 1, summary: "bad" }],
+        searched_categories: ["notes"],
+      }));
+      return;
+    }
+    if (body.query === "bad-searched") {
+      res.end(JSON.stringify({
+        results: [{ category: "notes", id: 1, summary: "ok" }],
+        searched_categories: ["notes", "BAD!"],
+      }));
+      return;
+    }
+    if (body.query === "missing-id") {
+      res.end(JSON.stringify({
+        results: [{ category: "notes", summary: "no id" }],
+        searched_categories: ["notes"],
+      }));
+      return;
+    }
+    if (body.query === "failed-payload") {
+      res.end(JSON.stringify({
+        success: false,
+        results: [],
+      }));
+      return;
+    }
+    if (body.query === "out-of-scope") {
+      res.end(JSON.stringify({
+        results: [{ category: "emails", id: 2, summary: "wrong scope" }],
+        searched_categories: ["emails"],
+      }));
+      return;
+    }
+    res.end(JSON.stringify({
+      results: [
+        { category: "agent", id: 1, summary: "agent hit" },
+        { category: "notes", id: 2, summary: "custom notes hit" },
+      ],
+      searched_categories: ["agent", "emails", "code", "notes"],
+    }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const url = "http://127.0.0.1:" + server.address().port;
+  const env = {
+    PATH: process.env.PATH,
+    MEMORY_GATEWAY_URL: url,
+    MEMORY_GATEWAY_TOKEN: "test",
+    MEMOREX_URL: url,
+    MEMOREX_TOKEN: "test",
+  };
+
+  // CLI: --profile all --json omits categories and accepts custom `notes` hits
+  const { stdout } = await run(process.execPath, [cli, "recall", "deploy checklist", "--profile", "all", "--json"], { env });
+  assert.equal("categories" in calls.at(-1), false);
+  assert.equal(calls.at(-1).profile, "all");
+  const cliOut = JSON.parse(stdout);
+  assert.deepEqual(cliOut.searched_categories, ["agent", "emails", "code", "notes"]);
+  assert.deepEqual(cliOut.results.map(r => r.category), ["agent", "notes"]);
+
+  // CLI: explicit --category with --profile all still sends categories and enforces allowlist
+  await assert.rejects(
+    run(process.execPath, [cli, "recall", "out-of-scope", "--profile", "all", "--category", "notes"], { env }),
+    /unexpected/
+  );
+  assert.deepEqual(calls.at(-1).categories, ["notes"]);
+
+  // CLI: unconstrained --profile all still rejects malformed categories, invalid searched_categories, missing IDs, and success: false
+  await assert.rejects(run(process.execPath, [cli, "recall", "bad-category", "--profile", "all"], { env }), /unexpected category/);
+  await assert.rejects(run(process.execPath, [cli, "recall", "bad-searched", "--profile", "all"], { env }), /unexpected categories/);
+  await assert.rejects(run(process.execPath, [cli, "recall", "missing-id", "--profile", "all"], { env }), /without an ID/);
+  await assert.rejects(run(process.execPath, [cli, "recall", "failed-payload", "--profile", "all"], { env }), /unsupported recall response/);
+
+  // Both MCP servers
+  for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    try {
+      const call = (args) => client.callTool({ name: "memory_recall", arguments: args });
+      const res = await call({ query: "deploy checklist", profile: "all" });
+      assert.ok(!res.isError, `${plugin}: ${res.content[0].text}`);
+      assert.equal("categories" in calls.at(-1), false);
+      assert.equal(calls.at(-1).profile, "all");
+      const parsed = JSON.parse(res.content[0].text);
+      assert.deepEqual(parsed.searched_categories, ["agent", "emails", "code", "notes"]);
+      assert.deepEqual(parsed.results.map(r => r.category), ["agent", "notes"]);
+
+      // Explicit categories with profile="all" still send categories and reject out-of-scope rows
+      const explicitOutOfScope = await call({ query: "out-of-scope", profile: "all", categories: ["notes"] });
+      assert.ok(explicitOutOfScope.isError, `${plugin} should reject out-of-scope row for explicit categories`);
+      assert.deepEqual(calls.at(-1).categories, ["notes"]);
+
+      // Malformed / invalid responses are rejected in unconstrained mode
+      for (const badQuery of ["bad-category", "bad-searched", "missing-id", "failed-payload"]) {
+        const badRes = await call({ query: badQuery, profile: "all" });
+        assert.ok(badRes.isError, `${plugin} should reject ${badQuery}`);
+      }
+    } finally {
+      await client.close();
+    }
+  }
+});

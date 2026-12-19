@@ -7,8 +7,9 @@ const PROFILES = {
   coding: ["agent", "code"],
   email: ["emails"],
   personal: ["agent", "emails", "documents", "obsidian"],
-  all: ["agent", "emails", "obsidian", "documents", "code"],
+  all: null,
 };
+const CATEGORY_PATTERN = /^[a-z][a-z0-9_]{0,62}$/;
 
 function gatewayConfig() {
   return {
@@ -347,7 +348,10 @@ function memoryTools(worktree) {
         const result = await gatewayRequest("/v1/recall", {
           method: "POST",
           body: {
-            query, profile, categories, project: scope || undefined,
+            query,
+            profile,
+            ...(categories ? { categories } : {}),
+            project: scope || undefined,
             compact: !args.full, limit: args.limit ?? 3,
             include_inactive: args.includeInactive ?? false,
             ...(args.explain ? { explain: true } : {}),
@@ -356,9 +360,22 @@ function memoryTools(worktree) {
             ...(parsedFilters ? { filters: parsedFilters } : {}),
           },
         });
-        if (!Array.isArray(result.results) || result.results.some(row =>
-          !categories.includes(row.category) || (!args.full && typeof row.summary !== "string")
-        )) throw new Error("Unexpected recall response. Verify the gateway supports scoped compact recall.");
+        const isAllowedCategory = (category) =>
+          typeof category === "string" &&
+          CATEGORY_PATTERN.test(category) &&
+          (categories == null || categories.includes(category));
+        if (
+          result?.success === false ||
+          !Array.isArray(result?.results) ||
+          (result.searched_categories !== undefined &&
+            (!Array.isArray(result.searched_categories) ||
+              result.searched_categories.some((category) => !isAllowedCategory(category)))) ||
+          result.results.some((row) =>
+            !isAllowedCategory(row?.category) ||
+            (row?.id ?? row?.memory_id) == null ||
+            (!args.full && typeof row?.summary !== "string")
+          )
+        ) throw new Error("Unexpected recall response. Verify the gateway supports scoped compact recall.");
         return memoryOutput(result);
       },
     }),
