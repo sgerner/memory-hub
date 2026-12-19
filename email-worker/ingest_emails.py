@@ -1414,7 +1414,8 @@ def push_to_memory(email_data, content_limit=None):
         if effective_limit < 0:
             effective_limit = DEFAULT_CONTENT_LIMIT
 
-        body_clean = sanitize_str(email_data['body'])[:effective_limit]
+        full_body = sanitize_str(email_data['body'])
+        body_clean = full_body[:effective_limit]
         content += f"Body:\n{body_clean}"
 
         payload = {
@@ -1429,6 +1430,7 @@ def push_to_memory(email_data, content_limit=None):
                 "uid": sanitize_str(email_data['uid']),
                 "uidvalidity": sanitize_str(email_data['uidvalidity']),
                 "message_id": normalize_message_id(email_data.get('message_id')),
+                "body_truncated": str(len(full_body) > effective_limit),
                 "needs_enrichment": "True", # Store as string for metadata filter reliability
                 "source": "email",
                 "folder": sanitize_str(email_data.get('folder', 'unknown')),
