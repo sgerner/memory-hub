@@ -357,6 +357,7 @@ test('Radar inbox displays expired count, forwards include_expired=true, and lab
 });
 
 const outcomesStub = `
+let opens = 0;
 globalThis.fetch = async (input, init) => {
 	const {action, args} = JSON.parse(init.body);
 	const reject = (status = 400) => new Response(null, {status});
@@ -380,19 +381,28 @@ globalThis.fetch = async (input, init) => {
 	switch (action) {
 		case 'summary': return Response.json({events:{helpful:2},days:30,coverage:[
 			{feed:'replies',checked:Math.floor(Date.now()/1000),state:'ok',metrics:{observed:2}},
-			{feed:'calendar',state:'stale',reason:'Waiting for sync',metrics:{}}
+			{feed:'calendar',state:'stale',reason:'Waiting for sync',metrics:{}},
+			{feed:'accounting',state:'partial',metrics:{as_of:1700000000,linked:8,confirmed:5,observed:2,failed:1}},
+			{feed:'routines',state:'ok',metrics:{
+				days2_originals:43,days2_predicted:11,days2_hits:6,days2_forwarded:9,days2_misses:3,days2_unknowns:2,
+				days2_unconfirmed:1,days2_grace:2,days1_hits:0,days1_misses:0,days1_predicted:0,days1_forwarded:0}},
+			{feed:'operations',state:'ok',metrics:{offsite_age_minutes:1450}},
+			{feed:'learning',state:'ok',metrics:{batches_delivered:2,batches_failed:1,batches_suppressed:4}}
 		]});
 		case 'list': {
 			if (args.work_id === 'work-1') return Response.json({items:[],total:0});
-			const items = [sample, {...sample,id:'second',feed:'radar',title:'Confirm next steps'},
-				{...sample,id:'third',title:'Check agreement'}, {...sample,id:'fourth',title:'Outside Today'}];
+			const items = [sample, {...sample,id:'second',feed:'radar',title:'Confirm next steps',evidence:['radar:radar-1','emails:812']},
+				{...sample,id:'third',title:'Check agreement'}, {...sample,id:'fourth',title:'Outside Today',work_id:null,evidence:['work:work-1','draft:opaque','radar:../bad']}];
 			if (args.all === true) items.push({...sample,id:'old',state:'waiting',coverage:'offline',title:'Awaiting response'});
 			if (![3,100].includes(args.limit)) return reject();
 			return Response.json({items,total:items.length});
 		}
 		case 'get': return Response.json(sample);
-		case 'history': return Response.json({items:[{actor:'Reviewer',event:'helpful',at:1234567890}]});
-		case 'mark': return args.revision === 'r1' && args.id === 'first' &&
+		case 'history': return Response.json({items:[{actor:'Reviewer',event:'helpful',at:1234567890},
+			{actor:'Open count ' + opens, event:'opened', at:1234567890}]});
+		case 'mark':
+			if (args.event === 'opened') opens++;
+			return args.revision === 'r1' && args.id === 'first' &&
 			(args.event !== 'snooze' || args.hours === 168) ? Response.json({recorded:true}) : reject();
 		case 'watches': return Response.json({items:[
 			{id:'w1',version:4,kind:'routine',title:'Review handoff',query:'PRIVATE_ROUTE',state:'proposed',evidence:['emails:42']},
@@ -436,6 +446,10 @@ test('Today limits exceptions and Outcomes reviews sources, coverage and version
 	assert.doesNotMatch(today, /Outside Today/);
 	assert.match(today, /href="\/mail"/);
 	assert.match(today, /Review in Inbox/);
+	assert.match(today, /href="\/personal\?view=Inbox&amp;radar=radar-1#radar-radar-1"/);
+	assert.match(await view('Inbox&radar=radar-1'), /<article id="radar-radar-1"/);
+	assert.match(await view('Inbox&radar=not-here'), /outside this Inbox view/);
+	assert.match(today, /name="event" value="opened"/);
 	assert.match(today, /href="\/memories\/emails\/712"/);
 	assert.match(today, /Update · Review renewal terms/);
 	assert.match(today, /&lt;b(?:>|&gt;)Do not execute&lt;\/b(?:>|&gt;)/);
@@ -449,9 +463,33 @@ test('Today limits exceptions and Outcomes reviews sources, coverage and version
 	const all = await view('Outcomes&section=all');
 	assert.match(all, /Awaiting response/);
 	assert.match(all, /Coverage · offline/);
-	assert.match(await view('Outcomes&section=coverage'), /Waiting for sync/);
-	assert.match(await view('Outcomes&item=first'), /Reviewer/);
+	const visible = html => html.split('</main>')[0].replaceAll(/<!--[\s\S]*?-->/g,'');
+	assert.match(all, /href="\/mail#history-heading"/);
+	assert.match(all, /href="\/personal\?view=Today&amp;work=work-1#tracked-work"/);
+	assert.doesNotMatch(visible(all), /draft:opaque|radar:\.\.|draft_id=/);
+	const coverage = visible(await view('Outcomes&section=coverage'));
+	assert.match(coverage, /Waiting for sync/);
+	assert.match(coverage, /Intake confirmed for 5 of 8 linked forwards/);
+	assert.match(coverage, /Sent copy only · 2/);
+	assert.match(coverage, /2023-11-14 22:13 UTC/);
+	assert.doesNotMatch(coverage, /1700000000|days2_/);
+	assert.match(coverage, /43 originals/);
+	assert.match(coverage, /6 of 11 predictions matched/);
+	assert.match(coverage, /Missed 3 of 9 observed forwards/);
+	assert.match(coverage, /Unknown · 2/);
+	assert.match(coverage, /Unconfirmed · 1/);
+	assert.match(coverage, /No predictions/);
+	assert.match(coverage, /1 d 0 h/);
+	assert.match(coverage, /2 delivered · 1 failed · 4 suppressed/);
+	const details = await view('Outcomes&item=first');
+	assert.match(details, /Reviewer/);
+	assert.match(details, /Open count 0/);
+	assert.match(details, /Report as missed/);
 	const mark = {intent:'outcomeMark',revision:'r1',id:'first'};
+	const opened = await view('Today',{...mark,event:'opened'});
+	assert.match(opened, /Open count 1/);
+	assert.match(await view('Outcomes&item=first'), /Open count 1/);
+	assert.match(await view('Outcomes&item=first',{...mark,event:'missed'}), /Reported as missed/);
 	for (const event of ['done','dismiss','irrelevant','helpful','snooze']) {
 		await view('Today',{...mark,event,hours:'168'});
 	}

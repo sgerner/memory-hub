@@ -62,6 +62,9 @@
 			? formatChronicleSubtitle(chronicleItems.length, data.timelineFilters ?? {}, data.chronicle?.asOf)
 			: ''
 	);
+	const radarTarget = $derived(data.radarId
+		? data.result.items?.find(item => item.id === data.radarId || item.duplicate_ids?.includes(data.radarId))
+		: undefined);
 	const expiredCount = $derived(
 		data.view === 'Inbox' && typeof data.result.expired === 'number' ? data.result.expired : 0
 	);
@@ -328,6 +331,11 @@
 			</div>
 		{/if}
 		{#if data.view==='Inbox'}
+			{#if data.radarId && !radarTarget}
+				<p class="my-4 border-l-2 border-warning-400 pl-3 text-sm text-surface-300" role="status">
+					The linked suggestion is outside this Inbox view. It may already have been reviewed or expired.
+				</p>
+			{/if}
 			<div class="flex flex-wrap items-center justify-between gap-3 pb-4">
 				<p class="text-sm leading-6 text-surface-300" data-testid="radar-inbox-intro">Radar suggestions need your review. Accepting creates tracked work in Today; dismissing creates nothing.</p>
 				{#if showExpiredToggle}
@@ -368,7 +376,8 @@
 				{@const itemDueLabel=data.view==='Today' ? dueDateLabel(item.due_date, todayIso) : null}
 				{@const itemDraft=data.view==='Inbox' ? draftTrackedWork({kind:item.kind, title:itemHeading, evidence:item.evidence}) : null}
 				{@const isInspected=Boolean(data.view==='Today' && inspectedWork && item.id && inspectedWork.id === item.id)}
-				<article class="py-10" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
+				<article id={item === radarTarget ? 'radar-' + data.radarId : undefined}
+					class="scroll-mt-4 py-10 target:border-l-2 target:border-primary-400 target:pl-4" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
 					{#if meta || item.provenance || scoreSummary?.label || (data.view === 'Inbox' && item.expired)}
 						<div class="flex flex-wrap items-center justify-between gap-2">
 							<div class="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
