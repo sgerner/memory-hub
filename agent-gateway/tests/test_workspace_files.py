@@ -580,8 +580,8 @@ def test_list_single_pass_and_warm_cache_reads(root, monkeypatch):
     decode_calls = 0
     warm = run(str(root), "list", {"offset": 0, "limit": 10})
     assert warm == cold
-    assert read_calls == 10
-    assert decode_calls == 10
+    assert read_calls == 0
+    assert decode_calls == 0
 
 
 def test_list_excludes_off_page_invalid_utf8_from_total(root):
@@ -703,15 +703,93 @@ def test_utf8_validation_cache_lru_eviction(monkeypatch):
     with workspace_files._UTF8_CACHE_LOCK:
         workspace_files._UTF8_VALIDATION_CACHE.clear()
 
-    workspace_files._cache_set(("k1",), True)
-    workspace_files._cache_set(("k2",), True)
-    workspace_files._cache_set(("k3",), False)
+    e1 = workspace_files._CacheEntry(valid=True, size=10, sha256=sha("entry-1"))
+    e2 = workspace_files._CacheEntry(valid=True, size=20, sha256=sha("entry-2"))
+    e3 = workspace_files._CacheEntry(valid=False)
+    e4 = workspace_files._CacheEntry(valid=True, size=40, sha256=sha("entry-4"))
+
+    workspace_files._cache_set(("k1",), e1)
+    workspace_files._cache_set(("k2",), e2)
+    workspace_files._cache_set(("k3",), e3)
     # Touch k1 so k2 becomes least recently used
-    assert workspace_files._cache_get(("k1",)) is True
-    workspace_files._cache_set(("k4",), True)
+    assert workspace_files._cache_get(("k1",)) == e1
+    workspace_files._cache_set(("k4",), e4)
 
     assert workspace_files._cache_get(("k2",)) is None
-    assert workspace_files._cache_get(("k1",)) is True
-    assert workspace_files._cache_get(("k3",)) is False
-    assert workspace_files._cache_get(("k4",)) is True
+    assert workspace_files._cache_get(("k1",)) == e1
+    assert workspace_files._cache_get(("k3",)) == e3
+    assert workspace_files._cache_get(("k4",)) == e4
+
+
+def test_list_pagination_reuses_cached_digests_and_refreshes_on_modification(
+    root, monkeypatch
+):
+    for index in range(25):
+        create(root, f"file_{index:02d}.txt", f"body-{index}")
+
+    with workspace_files._UTF8_CACHE_LOCK:
+        workspace_files._UTF8_VALIDATION_CACHE.clear()
+
+    read_calls = 0
+    decode_calls = 0
+    orig_read = workspace_files._read_existing
+    orig_decode = workspace_files._decode
+
+    def counting_read(root_fd, name):
+        nonlocal read_calls
+        read_calls += 1
+        return orig_read(root_fd, name)
+
+    def counting_decode(data):
+        nonlocal decode_calls
+        decode_calls += 1
+        return orig_decode(data)
+
+    monkeypatch.setattr(workspace_files, "_read_existing", counting_read)
+    monkeypatch.setattr(workspace_files, "_decode", counting_decode)
+
+    # First page warms the cache for all files in the directory.
+    page1 = run(str(root), "list", {"offset": 0, "limit": 10})
+    assert page1["total"] == 25
+    assert [f["name"] for f in page1["files"]] == [f"file_{i:02d}.txt" for i in range(10)]
+    assert read_calls == 25
+    assert decode_calls == 25
+
+    # Paginating to the second page must hit the cache with zero reads/decodes.
+    read_calls = 0
+    decode_calls = 0
+    page2 = run(str(root), "list", {"offset": 10, "limit": 10})
+    assert page2["total"] == 25
+    assert page2["next_offset"] == 20
+    assert [f["name"] for f in page2["files"]] == [
+        f"file_{i:02d}.txt" for i in range(10, 20)
+    ]
+    assert [f["sha256"] for f in page2["files"]] == [
+        sha(f"body-{i}") for i in range(10, 20)
+    ]
+    assert [f["size"] for f in page2["files"]] == [
+        len(f"body-{i}") for i in range(10, 20)
+    ]
+    assert read_calls == 0
+    assert decode_calls == 0
+
+    # Modifying an on-page file (via external overwrite) must refresh only that file.
+    (root / "file_12.txt").write_text("modified-body-12-updated", encoding="utf-8")
+    read_calls = 0
+    decode_calls = 0
+    page2_refreshed = run(str(root), "list", {"offset": 10, "limit": 10})
+    assert read_calls == 1
+    assert decode_calls == 1
+    by_name = {entry["name"]: entry for entry in page2_refreshed["files"]}
+    assert by_name["file_12.txt"]["sha256"] == sha("modified-body-12-updated")
+    assert by_name["file_12.txt"]["size"] == len("modified-body-12-updated")
+    assert by_name["file_12.txt"]["size_bytes"] == len("modified-body-12-updated")
+
+    # Subsequent call on the refreshed second page hits cache again.
+    read_calls = 0
+    decode_calls = 0
+    page2_warm = run(str(root), "list", {"offset": 10, "limit": 10})
+    assert page2_warm == page2_refreshed
+    assert read_calls == 0
+    assert decode_calls == 0
 
