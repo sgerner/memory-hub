@@ -26,6 +26,7 @@ def test_pilot_rerun(tmp_path):
     assert "mail.list" in data["hermes"]["allow"]
     assert "changes.review" not in data["hermes"]["allow"]
     assert "changes.review" in data["dashboard"]["allow"]
+    assert "work.get" in data["dashboard"]["allow"]
     assert "mail.list" not in data["dashboard"]["allow"]
     assert data["hermes-watch"]["allow"] == ["mail.list", "radar.digest"]
 
