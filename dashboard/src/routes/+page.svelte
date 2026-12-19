@@ -274,11 +274,12 @@
 							<span aria-hidden="true">{breakdownOpen ? '▾' : '▸'}</span> Score breakdown
 						</button>
 						{#if breakdownOpen}
-							<dl id={breakdownId} class="card preset-tonal-surface mt-3 grid grid-cols-2 gap-3 p-4 sm:grid-cols-5">
-								{#each formatScoreBreakdown(memory.explanation) as metric}
+							{@const breakdownMetrics = formatScoreBreakdown(memory.explanation)}
+							<dl id={breakdownId} class="card preset-tonal-surface mt-3 grid grid-cols-2 gap-3 p-4 {breakdownMetrics.length > 5 ? 'sm:grid-cols-3 lg:grid-cols-[repeat(5,minmax(0,1fr))_auto]' : 'sm:grid-cols-5'}">
+								{#each breakdownMetrics as metric}
 									<div>
 										<dt class="text-xs tracking-wide text-surface-400 uppercase">{metric.label}</dt>
-										<dd class="text-sm tabular-nums {metric.highlight ? 'font-semibold text-primary-300' : 'text-surface-100'}">{metric.value}</dd>
+										<dd class="text-sm tabular-nums {metric.tone === 'warning' ? 'font-semibold text-warning-300' : metric.highlight ? 'font-semibold text-primary-300' : 'text-surface-100'}">{metric.value}</dd>
 									</div>
 								{/each}
 							</dl>

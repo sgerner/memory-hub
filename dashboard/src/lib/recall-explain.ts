@@ -7,6 +7,8 @@ export type HitExplanation = {
 	cross_encoder_score?: number | null;
 	rerank_score?: number | null;
 	ranked_by?: string;
+	grounded?: boolean | null;
+	grounding_coverage?: number | null;
 };
 
 export type RecallScope = {
@@ -53,6 +55,7 @@ export type FocusExplanation = {
 
 export type RecallExplanation = {
 	reranker_applied?: boolean;
+	embedding_fallback?: boolean;
 	lexical_timed_out?: boolean;
 	budget_timed_out?: boolean;
 	cache_hit?: boolean;
@@ -150,6 +153,7 @@ export type BreakdownMetric = {
 	label: string;
 	value: string;
 	highlight: boolean;
+	tone?: 'warning';
 };
 
 function isFiniteNumber(value: unknown): value is number {
@@ -235,7 +239,13 @@ export function formatRecallDiagnostics(
 
 	const parts: string[] = [];
 	if (typeof explanation.reranker_applied === 'boolean') {
-		parts.push(explanation.reranker_applied ? 'Reranked' : 'Hybrid only');
+		parts.push(
+			explanation.reranker_applied
+				? 'Reranked'
+				: explanation.embedding_fallback
+					? 'Lexical fallback'
+					: 'Hybrid only'
+		);
 	}
 	if (typeof explanation.cache_hit === 'boolean') {
 		parts.push(explanation.cache_hit ? 'Cache hit' : 'Cache miss');
@@ -250,6 +260,7 @@ export function formatRecallDiagnostics(
 	}
 
 	const warnings: string[] = [];
+	if (explanation.embedding_fallback) warnings.push('Lexical fallback');
 	if (explanation.lexical_timed_out) warnings.push('Lexical timeout');
 	if (explanation.budget_timed_out) warnings.push('Budget timeout');
 
@@ -423,7 +434,7 @@ export function resolveRowScore(memory: RecallMemory): RowScoreSummary {
 }
 
 export function formatScoreBreakdown(explanation: HitExplanation): BreakdownMetric[] {
-	return [
+	const metrics: BreakdownMetric[] = [
 		{
 			label: 'Vector',
 			value: isFiniteNumber(explanation.vector_score) ? explanation.vector_score.toFixed(3) : '—',
@@ -454,4 +465,31 @@ export function formatScoreBreakdown(explanation: HitExplanation): BreakdownMetr
 			highlight: isFiniteNumber(explanation.cross_encoder_score)
 		}
 	];
+
+	const hasGrounded = typeof explanation.grounded === 'boolean';
+	const hasCoverage = isFiniteNumber(explanation.grounding_coverage);
+	if (hasGrounded || hasCoverage) {
+		const coveragePct = hasCoverage
+			? `${Math.round(Math.max(0, Math.min(1, explanation.grounding_coverage as number)) * 100)}%`
+			: null;
+		let value: string;
+		if (hasGrounded && coveragePct !== null) {
+			value = `${explanation.grounded ? 'Grounded' : 'Ungrounded'} (${coveragePct})`;
+		} else if (hasGrounded) {
+			value = explanation.grounded ? 'Grounded' : 'Ungrounded';
+		} else {
+			value = coveragePct as string;
+		}
+		const groundingMetric: BreakdownMetric = {
+			label: 'Grounding',
+			value,
+			highlight: explanation.grounded === true
+		};
+		if (explanation.grounded === false) {
+			groundingMetric.tone = 'warning';
+		}
+		metrics.push(groundingMetric);
+	}
+
+	return metrics;
 }
