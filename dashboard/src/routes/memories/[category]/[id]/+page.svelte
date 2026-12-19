@@ -8,7 +8,8 @@
 		isValidMemoryKind,
 		isValidRetentionTier,
 		type MemoryKind,
-		type RetentionTier
+		type RetentionTier,
+		type RevisionHistory
 	} from '$lib/memory-reader';
 	import { formatProvenance } from '$lib/provenance';
 	import { tick } from 'svelte';
@@ -28,28 +29,27 @@
 				? 'badge preset-tonal-error'
 				: 'badge preset-tonal-warning';
 	const badgeClass = $derived(badgeClassForStatus(lifecycle));
-	const activeHeadNotice = $derived(
-		data.history?.head && !data.history.head.isCurrent && data.history.head.href
+	function activeHeadNoticeFor(history: RevisionHistory | null) {
+		return history?.head && !history.head.isCurrent && history.head.href
 			? {
-					head: data.history.head,
-					count: data.history.count
+					head: history.head,
+					count: history.count
 				}
-			: null
-	);
-	const historyDiagnosticNotice = $derived.by(() => {
-		if (!data.history) return null;
-		if (data.history.truncated && data.history.brokenLink) {
+			: null;
+	}
+	function historyDiagnosticNoticeFor(history: RevisionHistory | null): string | null {
+		if (!history) return null;
+		if (history.truncated && history.brokenLink) {
 			return 'Chain is incomplete: history reached the hop limit and encountered a missing linked revision.';
 		}
-		if (data.history.truncated) {
+		if (history.truncated) {
 			return 'Chain is incomplete: history reached the maximum hop limit and some revisions are not shown.';
 		}
-		if (data.history.brokenLink) {
+		if (history.brokenLink) {
 			return 'Chain is incomplete: a linked revision could not be loaded (missing or inaccessible).';
 		}
 		return null;
-	});
-	const showRevisionHistory = $derived(data.history !== null || data.historyUnavailable);
+	}
 	const backHref = $derived(`/?category=${encodeURIComponent(data.memory.category)}#records`);
 	const threadOffsetParam = (offset: number) => `?thread_offset=${offset}`;
 	const memoryKey = $derived(`${data.memory.category}:${data.memory.id}`);
@@ -279,21 +279,26 @@
 			<p role="status" class="card mt-6 p-4 text-sm {form.error ? 'preset-tonal-error' : 'preset-tonal-primary'}" transition:fade={{ duration: reduceMotion ? 0 : 180 }}>{form.message}</p>
 		{/if}
 
-		{#if activeHeadNotice}
-			<div
-				role="status"
-				class="mt-6 flex flex-col gap-2 rounded-r-md border border-warning-700/40 border-l-2 border-l-warning-400 bg-warning-950/35 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between"
-			>
-				<p class="text-sm text-warning-200">
-					Superseded revision: a newer {activeHeadNotice.head.lifecycleStatus === 'active' ? 'active version' : 'revision'} exists ({activeHeadNotice.count} {activeHeadNotice.count === 1 ? 'revision' : 'revisions'} in chain).
-				</p>
-				<a
-					class="whitespace-nowrap text-sm font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
-					href={activeHeadNotice.head.href}
-				>
-					{activeHeadNotice.head.lifecycleStatus === 'active' ? 'Open active head' : 'Open latest revision'} <span aria-hidden="true">→</span>
-				</a>
-			</div>
+		{#if data.historyStream}
+			{#await data.historyStream then historyResult}
+				{@const activeHeadNotice = activeHeadNoticeFor(historyResult.history)}
+				{#if activeHeadNotice}
+					<div
+						role="status"
+						class="mt-6 flex flex-col gap-2 rounded-r-md border border-warning-700/40 border-l-2 border-l-warning-400 bg-warning-950/35 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+					>
+						<p class="text-sm text-warning-200">
+							Superseded revision: a newer {activeHeadNotice.head.lifecycleStatus === 'active' ? 'active version' : 'revision'} exists ({activeHeadNotice.count} {activeHeadNotice.count === 1 ? 'revision' : 'revisions'} in chain).
+						</p>
+						<a
+							class="whitespace-nowrap text-sm font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+							href={activeHeadNotice.head.href}
+						>
+							{activeHeadNotice.head.lifecycleStatus === 'active' ? 'Open active head' : 'Open latest revision'} <span aria-hidden="true">→</span>
+						</a>
+					</div>
+				{/if}
+			{/await}
 		{/if}
 
 		<div class="grid gap-12 pt-8 lg:grid-cols-3">
@@ -482,67 +487,80 @@
 			</div>
 
 			<aside class="min-w-0 space-y-8" aria-label="Memory details">
-				{#if showRevisionHistory}
-					<section class="border-b border-surface-800 pb-6" aria-labelledby="revision-history-heading">
-						<div class="mb-3 flex items-baseline justify-between gap-2">
-							<h2 id="revision-history-heading" class="text-base font-semibold text-surface-100">Revision history</h2>
-							{#if data.history}
-								<span class="text-xs text-surface-400">
-									{data.history.count} {data.history.count === 1 ? 'revision' : 'revisions'}
-								</span>
-							{/if}
-						</div>
+				{#if data.historyStream}
+					{#await data.historyStream}
+						<section class="border-b border-surface-800 pb-6" aria-labelledby="revision-history-heading" aria-busy="true">
+							<div class="mb-3 flex items-baseline justify-between gap-2">
+								<h2 id="revision-history-heading" class="text-base font-semibold text-surface-100">Revision history</h2>
+							</div>
+							<p class="text-sm text-surface-400">Loading revision history…</p>
+						</section>
+					{:then historyResult}
+						{#if historyResult.history !== null || historyResult.historyUnavailable}
+							{@const history = historyResult.history}
+							{@const historyDiagnosticNotice = historyDiagnosticNoticeFor(history)}
+							<section class="border-b border-surface-800 pb-6" aria-labelledby="revision-history-heading">
+								<div class="mb-3 flex items-baseline justify-between gap-2">
+									<h2 id="revision-history-heading" class="text-base font-semibold text-surface-100">Revision history</h2>
+									{#if history}
+										<span class="text-xs text-surface-400">
+											{history.count} {history.count === 1 ? 'revision' : 'revisions'}
+										</span>
+									{/if}
+								</div>
 
-						{#if data.historyUnavailable}
-							<p class="border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">
-								Revision history is unavailable right now. Single-hop links remain available in Source provenance below.
-							</p>
-						{:else if data.history}
-							{#if historyDiagnosticNotice}
-								<p class="mb-3 border-l-2 border-warning-500 pl-3 text-xs leading-relaxed text-warning-300" role="note">
-									{historyDiagnosticNotice}
-								</p>
-							{/if}
+								{#if historyResult.historyUnavailable}
+									<p class="border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">
+										Revision history is unavailable right now. Single-hop links remain available in Source provenance below.
+									</p>
+								{:else if history}
+									{#if historyDiagnosticNotice}
+										<p class="mb-3 border-l-2 border-warning-500 pl-3 text-xs leading-relaxed text-warning-300" role="note">
+											{historyDiagnosticNotice}
+										</p>
+									{/if}
 
-							{#if data.history.items.length === 0}
-								<p class="text-sm text-surface-400">No linked revisions were returned.</p>
-							{:else}
-								<ol class="divide-y divide-surface-800 border-t border-surface-800">
-									{#each data.history.items as item (`${item.category}:${item.id}`)}
-										<li class="py-3 last:pb-0" aria-current={item.isCurrent ? 'page' : undefined}>
-											<div class="mb-1 flex flex-wrap items-center gap-1.5">
-												{#if item.dateLabel}
-													<span class="text-xs font-medium text-surface-200">{item.dateLabel}</span>
-												{/if}
-												<span class="{badgeClassForStatus(item.lifecycleStatus)} px-1.5 py-0.5 text-[11px]">{item.lifecycleStatus}</span>
-												{#if item.isCurrent}
-													<span class="badge preset-tonal-primary px-1.5 py-0.5 text-[11px]">viewing</span>
-												{/if}
-												{#if item.isHead}
-													<span class="badge preset-tonal-success px-1.5 py-0.5 text-[11px]">latest</span>
-												{/if}
-											</div>
-											{#if item.isCurrent || !item.href}
-												<div class="mb-1 font-mono text-xs text-surface-300 wrap-anywhere">
-													{item.category !== data.memory.category ? `${item.category} / #${item.id}` : `#${item.id}`}
-												</div>
-											{:else}
-												<a
-													class="mb-1 inline-block font-mono text-xs text-primary-400 transition-colors hover:text-primary-300 wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
-													href={item.href}
-												>
-													{item.category !== data.memory.category ? `${item.category} / #${item.id}` : `#${item.id}`}
-												</a>
-											{/if}
-											{#if item.summary}
-												<p class="truncate text-xs text-surface-400" title={item.summary}>{item.summary}</p>
-											{/if}
-										</li>
-									{/each}
-								</ol>
-							{/if}
+									{#if history.items.length === 0}
+										<p class="text-sm text-surface-400">No linked revisions were returned.</p>
+									{:else}
+										<ol class="divide-y divide-surface-800 border-t border-surface-800">
+											{#each history.items as item (`${item.category}:${item.id}`)}
+												<li class="py-3 last:pb-0" aria-current={item.isCurrent ? 'page' : undefined}>
+													<div class="mb-1 flex flex-wrap items-center gap-1.5">
+														{#if item.dateLabel}
+															<span class="text-xs font-medium text-surface-200">{item.dateLabel}</span>
+														{/if}
+														<span class="{badgeClassForStatus(item.lifecycleStatus)} px-1.5 py-0.5 text-[11px]">{item.lifecycleStatus}</span>
+														{#if item.isCurrent}
+															<span class="badge preset-tonal-primary px-1.5 py-0.5 text-[11px]">viewing</span>
+														{/if}
+														{#if item.isHead}
+															<span class="badge preset-tonal-success px-1.5 py-0.5 text-[11px]">latest</span>
+														{/if}
+													</div>
+													{#if item.isCurrent || !item.href}
+														<div class="mb-1 font-mono text-xs text-surface-300 wrap-anywhere">
+															{item.category !== data.memory.category ? `${item.category} / #${item.id}` : `#${item.id}`}
+														</div>
+													{:else}
+														<a
+															class="mb-1 inline-block font-mono text-xs text-primary-400 transition-colors hover:text-primary-300 wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+															href={item.href}
+														>
+															{item.category !== data.memory.category ? `${item.category} / #${item.id}` : `#${item.id}`}
+														</a>
+													{/if}
+													{#if item.summary}
+														<p class="truncate text-xs text-surface-400" title={item.summary}>{item.summary}</p>
+													{/if}
+												</li>
+											{/each}
+										</ol>
+									{/if}
+								{/if}
+							</section>
 						{/if}
-					</section>
+					{/await}
 				{/if}
 
 				<section aria-labelledby="provenance-heading">

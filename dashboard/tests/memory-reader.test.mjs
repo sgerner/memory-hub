@@ -104,9 +104,10 @@ const historyChainMemory = {
 	}
 };
 
-function startFakeGateway(port) {
+function startFakeGateway(port, options = {}) {
 	const supersededMemories = new Map();
 	const supersedePayloads = [];
+	const historyRequests = [];
 	const server = createServer((req, res) => {
 		const url = new URL(req.url ?? '/', 'http://gateway.test');
 		const send = (status, body) => {
@@ -114,6 +115,9 @@ function startFakeGateway(port) {
 			res.end(JSON.stringify(body));
 		};
 		const pathname = url.pathname;
+		if (pathname.endsWith('/history')) {
+			historyRequests.push(req.url ?? pathname);
+		}
 		if (pathname === '/v1/queue-status') {
 			return send(200, {
 				totals: { embedding_pending: 0, enrichment_pending: 0 },
@@ -190,15 +194,9 @@ function startFakeGateway(port) {
 		if (pathname === '/v1/memories/code/test-doc') return send(200, deepQuoteMemory);
 		if (pathname === '/v1/memories/agent/mem_auth_v1') return send(200, historyChainMemory);
 		if (pathname === '/v1/memories/agent/mem_auth_v1/history') {
-			return send(200, {
-				items: [
-					{
-						category: 'agent',
-						id: 'mem_auth_v1',
-						lifecycle_status: 'archived',
-						recorded_at: '2026-10-12',
-						summary: 'Rotate API gateway tokens every 90 days.'
-					},
+			const sendHistory = () => {
+				const includeStart = url.searchParams.get('include_start') !== 'false';
+				const items = [
 					{
 						category: 'agent',
 						id: 'mem_auth_v2',
@@ -213,17 +211,35 @@ function startFakeGateway(port) {
 						recorded_at: '2026-12-02',
 						summary: 'Automated 30-day rotation with dual keys.'
 					}
-				],
-				requested_index: 0,
-				head: { category: 'agent', id: 'mem_auth_v3', lifecycle_status: 'active' },
-				count: 3,
-				max_hops: 20,
-				truncated: true,
-				broken_link: false
-			});
+				];
+				if (includeStart) {
+					items.unshift({
+						category: 'agent',
+						id: 'mem_auth_v1',
+						lifecycle_status: 'archived',
+						recorded_at: '2026-10-12',
+						summary: 'Rotate API gateway tokens every 90 days.'
+					});
+				}
+				return send(200, {
+					items,
+					requested_index: 0,
+					head: { category: 'agent', id: 'mem_auth_v3', lifecycle_status: 'active' },
+					count: items.length,
+					max_hops: 20,
+					truncated: true,
+					broken_link: false
+				});
+			};
+			if (options.gateHistory) {
+				options.gateHistory(sendHistory);
+				return;
+			}
+			return sendHistory();
 		}
 		return send(404, { detail: `Unexpected: ${pathname}` });
 	});
+	server.historyRequests = historyRequests;
 	return new Promise((resolve, reject) => {
 		server.on('error', reject);
 		server.listen(port, '127.0.0.1', () => resolve(server));
@@ -425,25 +441,108 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 
 
 		// Deeply nested blockquotes must not overflow the SSR call stack, and non-superseded memory omits revision history.
+		const historyCountBeforeUnlinked = gateway.historyRequests.length;
 		const deepQuoteRes = await fetch(`${baseUrl}/memories/code/test-doc`);
 		assert.equal(deepQuoteRes.status, 200, stderr);
 		const deepQuote = await deepQuoteRes.text();
 		assert.ok(deepQuote.includes('marker'), 'deeply nested blockquote preserves content');
 		assert.ok(!deepQuote.includes('id="revision-history-heading"'), 'non-superseded memory omits revision history');
+		assert.equal(gateway.historyRequests.length, historyCountBeforeUnlinked, 'unlinked memory must not call /history');
 
-		// Superseded memory renders active-head banner, chronological revision history, and incomplete-chain notice.
+		// Superseded memory streams revision history without blocking initial SSR HTML and passes link hints.
 		const historyRes = await fetch(`${baseUrl}/memories/agent/mem_auth_v1`);
 		assert.equal(historyRes.status, 200, stderr);
 		const historyHtml = await historyRes.text();
-		assert.ok(historyHtml.includes('Open active head'), 'superseded memory renders active-head banner link');
-		assert.ok(historyHtml.includes('href="/memories/agent/mem_auth_v3"'), 'banner and sidebar link to active head');
+		assert.ok(historyHtml.includes('Rotate API gateway tokens every 90 days.'), 'primary document renders synchronously in SSR');
 		assert.ok(historyHtml.includes('id="revision-history-heading"'), 'sidebar renders Revision history section');
-		assert.ok(historyHtml.includes('3 revisions'), 'sidebar shows revision count');
-		assert.ok(historyHtml.includes('viewing'), 'sidebar marks current revision');
-		assert.ok(historyHtml.includes('latest'), 'sidebar marks latest revision');
-		assert.ok(historyHtml.includes('Chain is incomplete'), 'sidebar warns when chain is truncated');
-		assert.ok(reader.includes('Revision history is unavailable'), 'failed /history degrades gracefully with note');
+		assert.ok(historyHtml.includes('mem_auth_v3'), 'streamed SSR payload resolves active head');
+		assert.ok(historyHtml.includes('truncated:true'), 'streamed SSR payload includes truncated flag');
+		assert.ok(
+			gateway.historyRequests.some((reqUrl) =>
+				reqUrl.includes('/v1/memories/agent/mem_auth_v1/history?include_start=false&superseded_by_category=agent&superseded_by_id=mem_auth_v2')
+			),
+			`expected history request with include_start=false and link hints, got ${JSON.stringify(gateway.historyRequests)}`
+		);
+		assert.ok(reader.includes('historyUnavailable:true'), 'failed /history degrades cleanly in streamed payload');
 	} finally {
+		proc.kill('SIGTERM');
+		await new Promise((resolve) => proc.once('exit', resolve));
+		await new Promise((resolve) => gateway.close(resolve));
+		await rm(dataDir, { recursive: true, force: true });
+	}
+});
+
+test('primary SSR HTML flushes before /history settles', async () => {
+	const dataDir = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-reader-stream-test-'));
+	const gatewayPort = await getFreePort();
+	const dashboardPort = await getFreePort();
+	let releaseHistory = () => {};
+	let historySent = false;
+	const historyGate = new Promise((resolve) => {
+		releaseHistory = resolve;
+	});
+	const gateway = await startFakeGateway(gatewayPort, {
+		gateHistory: (sendHistory) => {
+			historyGate.then(() => {
+				historySent = true;
+				sendHistory();
+			});
+		}
+	});
+	const baseUrl = `http://127.0.0.1:${dashboardPort}`;
+	const proc = spawn(process.execPath, [serverEntry], {
+		cwd: dashboardDir,
+		env: {
+			...process.env,
+			HOST: '127.0.0.1',
+			PORT: String(dashboardPort),
+			ORIGIN: baseUrl,
+			MEMORY_HUB_DATA_DIR: dataDir,
+			MEMORY_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}`,
+			MEMORY_GATEWAY_TOKEN: 'test-gateway-token',
+			MEMORY_READER_TRUST_PROXY: 'true'
+		},
+		stdio: ['ignore', 'pipe', 'pipe']
+	});
+	let stderr = '';
+	proc.stderr.on('data', (chunk) => {
+		stderr += String(chunk);
+	});
+
+	try {
+		await waitForServer(baseUrl, proc);
+
+		const res = await fetch(`${baseUrl}/memories/agent/mem_auth_v1`);
+		assert.equal(res.status, 200, stderr);
+		const readerStream = res.body.getReader();
+		const decoder = new TextDecoder();
+		let initialHtml = '';
+
+		// Read streamed chunks until primary document and provenance appear, while /history is still gated.
+		while (!initialHtml.includes('Rotate API gateway tokens every 90 days.') || !initialHtml.includes('href="/memories/agent/mem_auth_v2"')) {
+			const { value, done } = await readerStream.read();
+			assert.equal(done, false, 'response stream ended before primary HTML flushed');
+			initialHtml += decoder.decode(value, { stream: true });
+		}
+
+		assert.equal(historySent, false, '/history must still be pending when primary SSR HTML flushes');
+		assert.ok(initialHtml.includes('Authentication token rotation policy'), 'primary title flushed before /history');
+		assert.ok(initialHtml.includes('Loading revision history'), 'pending revision history placeholder rendered');
+		assert.ok(!initialHtml.includes('mem_auth_v3'), 'resolved history must not be present before /history settles');
+
+		// Release /history and verify the remaining streamed payload delivers the resolved chain.
+		releaseHistory();
+		let tail = '';
+		while (true) {
+			const { value, done } = await readerStream.read();
+			if (done) break;
+			tail += decoder.decode(value, { stream: true });
+		}
+		tail += decoder.decode();
+		assert.equal(historySent, true, '/history should have settled after releasing gate');
+		assert.ok(tail.includes('mem_auth_v3'), 'streamed tail should deliver resolved revision history');
+	} finally {
+		releaseHistory();
 		proc.kill('SIGTERM');
 		await new Promise((resolve) => proc.once('exit', resolve));
 		await new Promise((resolve) => gateway.close(resolve));
@@ -497,8 +596,7 @@ test('reader SSR skips parseMarkdown for emails and documents while parsing mark
 		threadUnavailable: false,
 		attachments: [],
 		attachmentsUnavailable: false,
-		history: null,
-		historyUnavailable: false
+		historyStream: null
 	});
 
 	const countParseMarkdownCalls = (coverageResult) => {

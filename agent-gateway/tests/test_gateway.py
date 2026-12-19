@@ -4590,6 +4590,221 @@ def test_memory_history_concurrent_reconciliation_forward_first_cycles_and_broke
         assert body_imm_broken["broken_link"] is True
 
 
+def test_memory_history_include_start_false_skips_start_fetch_and_validates_link_hints(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    records = {
+        ("agent", "1"): {
+            "id": "1",
+            "document": "initial policy",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "superseded_by_category": "code",
+                "superseded_by_id": "2",
+            },
+        },
+        ("code", "2"): {
+            "id": "2",
+            "document": "middle policy",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "supersedes_category": "agent",
+                "supersedes_id": "1",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "3",
+            },
+        },
+        ("agent", "3"): {
+            "id": "3",
+            "document": "latest policy",
+            "metadata": {
+                "lifecycle_status": "active",
+                "supersedes_category": "code",
+                "supersedes_id": "2",
+            },
+        },
+    }
+
+    class TrackingBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            self.calls.append((path, params or {}))
+            parts = path.split("/")
+            if len(parts) == 4 and parts[1] == "memories":
+                key = (parts[2], parts[3])
+                if key in records:
+                    return {"memory": records[key]}
+                raise HTTPException(status_code=404, detail="Memory not found")
+            return await super().get(path, params)
+
+    backend = TrackingBackend()
+    module.service.backend = backend
+
+    with TestClient(module.app) as client:
+        resp = client.get("/v1/memories/code/2/history?include_start=false", headers=headers)
+        assert resp.status_code == 200
+        assert [row["id"] for row in resp.json()["items"]] == ["1", "3"]
+        missing = client.get("/v1/memories/code/missing/history?include_start=false", headers=headers)
+        assert missing.status_code == 404
+
+        # Middle node with include_start=false and both hints: never fetches code/2
+        backend.calls.clear()
+        resp = client.get(
+            "/v1/memories/code/2/history?include_start=false&supersedes_category=agent&supersedes_id=1&superseded_by_category=agent&superseded_by_id=3",
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [item["id"] for item in body["items"]] == ["1", "3"]
+        assert body["requested"] == {"category": "code", "id": "2"}
+        assert body["requested_index"] == 1
+        assert body["head"] == {"category": "agent", "id": "3", "lifecycle_status": "active"}
+        assert body["count"] == 2
+        assert body["truncated"] is False
+        assert body["broken_link"] is False
+        fetched_paths = [call[0] for call in backend.calls]
+        assert "/memories/code/2" not in fetched_paths
+        assert set(fetched_paths) == {"/memories/agent/1", "/memories/agent/3"}
+
+        # Head node with include_start=false and supersedes hint only: head is None, requested_index is 2
+        backend.calls.clear()
+        resp_head = client.get(
+            "/v1/memories/agent/3/history?include_start=false&supersedes_category=code&supersedes_id=2",
+            headers=headers,
+        )
+        assert resp_head.status_code == 200
+        body_head = resp_head.json()
+        assert [item["id"] for item in body_head["items"]] == ["1", "2"]
+        assert body_head["requested_index"] == 2
+        assert body_head["head"] is None
+        assert body_head["truncated"] is False
+        assert body_head["broken_link"] is False
+        assert "/memories/agent/3" not in [call[0] for call in backend.calls]
+
+        # Broken link hint with include_start=false returns empty items and broken_link=True
+        backend.calls.clear()
+        resp_broken = client.get(
+            "/v1/memories/agent/3/history?include_start=false&supersedes_category=agent&supersedes_id=missing",
+            headers=headers,
+        )
+        assert resp_broken.status_code == 200
+        body_broken = resp_broken.json()
+        assert body_broken["items"] == []
+        assert body_broken["requested_index"] == 0
+        assert body_broken["head"] is None
+        assert body_broken["broken_link"] is True
+        assert body_broken["truncated"] is False
+        assert [call[0] for call in backend.calls] == ["/memories/agent/missing"]
+
+        # Malformed link-hint parameters are rejected with 422
+        assert (
+            client.get(
+                "/v1/memories/agent/3/history?include_start=false&supersedes_category=invalid_cat&supersedes_id=1",
+                headers=headers,
+            ).status_code
+            == 422
+        )
+        assert (
+            client.get(
+                "/v1/memories/agent/3/history?include_start=false&supersedes_id=../bad",
+                headers=headers,
+            ).status_code
+            == 422
+        )
+        assert (
+            client.get(
+                "/v1/memories/agent/3/history?include_start=false&superseded_by_category=agent",
+                headers=headers,
+            ).status_code
+            == 422
+        )
+        assert (
+            client.get(
+                "/v1/memories/agent/3/history?include_start=false&supersedes_category=agent",
+                headers=headers,
+            ).status_code
+            == 422
+        )
+        assert (
+            client.get(
+                "/v1/memories/agent/3/history?include_start=false&superseded_by_id=bad.id",
+                headers=headers,
+            ).status_code
+            == 422
+        )
+
+        # Default REST and MCP callers remain unchanged (include_start=True by default)
+        backend.calls.clear()
+        default_resp = client.get("/v1/memories/code/2/history", headers=headers)
+        assert default_resp.status_code == 200
+        default_body = default_resp.json()
+        assert [item["id"] for item in default_body["items"]] == ["1", "2", "3"]
+        assert default_body["requested_index"] == 1
+        assert default_body["head"]["id"] == "3"
+        assert "/memories/code/2" in [call[0] for call in backend.calls]
+
+        mcp_result = asyncio.run(module.memory_history("code", "2"))
+        assert [item["id"] for item in mcp_result["items"]] == ["1", "2", "3"]
+        assert mcp_result["requested_index"] == 1
+
+
+def test_memory_history_backward_walk_stops_when_shared_budget_exhausted(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    # Build a 17-node bidirectional chain: n0 <-> n1 <-> ... <-> n16, starting from n8
+    # Forward has 8 hops (n9..n16), backward has 8 hops (n7..n0).
+    records: dict[tuple[str, str], dict] = {}
+    for i in range(17):
+        meta: dict[str, str] = {"lifecycle_status": "active" if i == 16 else "archived"}
+        if i > 0:
+            meta["supersedes_category"] = "agent"
+            meta["supersedes_id"] = f"n{i - 1}"
+        if i < 16:
+            meta["superseded_by_category"] = "agent"
+            meta["superseded_by_id"] = f"n{i + 1}"
+        records[("agent", f"n{i}")] = {"id": f"n{i}", "document": f"doc {i}", "metadata": meta}
+
+    class TimedBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            self.calls.append((path, params or {}))
+            parts = path.split("/")
+            if len(parts) == 4 and parts[1] == "memories":
+                key = (parts[2], parts[3])
+                # Slight delay on backward hops so forward advances first and shares its live count
+                node_num = int(key[1][1:])
+                if node_num < 8:
+                    await asyncio.sleep(0.005)
+                else:
+                    await asyncio.sleep(0.001)
+                if key in records:
+                    return {"memory": records[key]}
+                raise HTTPException(status_code=404, detail="Memory not found")
+            return await super().get(path, params)
+
+    backend = TimedBackend()
+    module.service.backend = backend
+
+    with TestClient(module.app) as client:
+        # With max_hops=6 and 8 forward hops, forward uses all 6 hops; backward should stop far below 6 hops.
+        backend.calls.clear()
+        resp = client.get(
+            "/v1/memories/agent/n8/history?max_hops=6&include_start=false&supersedes_category=agent&supersedes_id=n7&superseded_by_category=agent&superseded_by_id=n9",
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [item["id"] for item in body["items"]] == ["n9", "n10", "n11", "n12", "n13", "n14"]
+        assert body["requested_index"] == 0
+        assert body["truncated"] is True
+        assert body["broken_link"] is False
+        # Without shared budget, backward would fetch all 6 hops (12 total calls).
+        # With shared budget, backward stops early once forward_count grows.
+        backward_calls = [c[0] for c in backend.calls if int(c[0].rsplit("/n", 1)[1]) < 8]
+        assert len(backward_calls) < 6, f"expected backward walk to stop early, got {backward_calls}"
+        assert "/memories/agent/n8" not in [c[0] for c in backend.calls]
+
+
 def test_recall_min_score_validation_filtering_explain_and_cache_invariance(monkeypatch):
     module = app(monkeypatch)
     headers = {"Authorization": "Bearer gateway-test"}

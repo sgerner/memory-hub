@@ -10,6 +10,7 @@ import {
 	normalizeThread,
 	originalHref,
 	parseThreadOffset,
+	supersessionTarget,
 	type Attachment,
 	type ReaderMemory,
 	type RevisionHistory,
@@ -19,6 +20,11 @@ import { formatMemoryDate, parseMemoryDate } from '../provenance.ts';
 import { validateMemoryReference } from './memory-reference.ts';
 
 export type GatewayGet = <T>(path: string) => Promise<T>;
+
+export type HistoryLoadResult = {
+	history: RevisionHistory | null;
+	historyUnavailable: boolean;
+};
 
 export type MemoryReaderData = {
 	memory: ReaderMemory;
@@ -35,12 +41,47 @@ export type MemoryReaderData = {
 	/** Present only for emails; empty when unavailable or none exist. */
 	attachments: Attachment[];
 	attachmentsUnavailable: boolean;
-	/** Present only when the memory has supersession links and history loaded. */
-	history: RevisionHistory | null;
-	historyUnavailable: boolean;
+	/**
+	 * Streamed revision history promise when the memory has supersession links;
+	 * null for unlinked memories so no /history request is issued.
+	 */
+	historyStream: Promise<HistoryLoadResult> | null;
 };
 
 const enc = (value: string): string => encodeURIComponent(String(value));
+
+function hasNonEmptyLinkValue(value: unknown): boolean {
+	if (typeof value === 'string') return value.trim().length > 0;
+	if (typeof value === 'number' && Number.isFinite(value)) return true;
+	return false;
+}
+
+function buildHistoryPath(memory: ReaderMemory): string {
+	const base = `/v1/memories/${enc(memory.category)}/${enc(memory.id)}/history`;
+	const metadata = memory.metadata;
+	const hasRawSupersedes = hasNonEmptyLinkValue(metadata.supersedes_id);
+	const hasRawSupersededBy = hasNonEmptyLinkValue(metadata.superseded_by_id);
+	const supersedes = supersessionTarget(memory, 'supersedes');
+	const supersededBy = supersessionTarget(memory, 'superseded_by');
+
+	if ((hasRawSupersedes && !supersedes) || (hasRawSupersededBy && !supersededBy)) {
+		return base;
+	}
+	if (!supersedes && !supersededBy) {
+		return base;
+	}
+
+	const query = new URLSearchParams({ include_start: 'false' });
+	if (supersedes) {
+		query.set('supersedes_category', supersedes.category);
+		query.set('supersedes_id', supersedes.id);
+	}
+	if (supersededBy) {
+		query.set('superseded_by_category', supersededBy.category);
+		query.set('superseded_by_id', supersededBy.id);
+	}
+	return `${base}?${query.toString()}`;
+}
 
 function dateTimeOf(memory: ReaderMemory): string | null {
 	const metadata = memory.metadata;
@@ -108,17 +149,23 @@ export async function loadMemoryReader(
 		}
 	}
 
-	let history: RevisionHistory | null = null;
-	let historyUnavailable = false;
+	let historyStream: Promise<HistoryLoadResult> | null = null;
 	if (hasSupersessionLink(memory)) {
-		try {
-			const rawHistory = await get<unknown>(
-				`/v1/memories/${enc(memory.category)}/${enc(memory.id)}/history`
-			);
-			history = normalizeHistory(rawHistory, memory.category, memory.id);
-		} catch {
-			historyUnavailable = true;
-		}
+		const historyPath = buildHistoryPath(memory);
+		historyStream = (async (): Promise<HistoryLoadResult> => {
+			try {
+				const rawHistory = await get<unknown>(historyPath);
+				return {
+					history: normalizeHistory(rawHistory, memory.category, memory.id, memory),
+					historyUnavailable: false
+				};
+			} catch {
+				return {
+					history: null,
+					historyUnavailable: true
+				};
+			}
+		})();
 	}
 
 	return {
@@ -133,7 +180,6 @@ export async function loadMemoryReader(
 		threadUnavailable,
 		attachments,
 		attachmentsUnavailable,
-		history,
-		historyUnavailable
+		historyStream
 	};
 }

@@ -443,10 +443,28 @@ function safeMemoryHref(category: string, id: string): string | null {
 	return isValidMemoryCategory(category) && isValidMemoryId(id) ? memoryHref(category, id) : null;
 }
 
+function buildStartHistoryItem(memory: ReaderMemory): Omit<RevisionHistoryItem, 'isHead'> {
+	const metadata = asRecord(memory.metadata);
+	const lifecycleStatus = scalarText(metadata.lifecycle_status ?? metadata.status)?.toLowerCase() ?? 'active';
+	const title = metaText(metadata, 'subject', 'title');
+	const body = scalarText(metadata.summary) ?? memory.document;
+	const rawSummary = title && title !== body ? `${title.slice(0, 90)}: ${body}` : body;
+	return {
+		category: memory.category,
+		id: memory.id,
+		lifecycleStatus,
+		dateLabel: formatMemoryDate(memory),
+		summary: clip(rawSummary, 160),
+		href: safeMemoryHref(memory.category, memory.id),
+		isCurrent: true
+	};
+}
+
 export function normalizeHistory(
 	raw: unknown,
 	currentCategory: string,
-	currentId: string
+	currentId: string,
+	startMemory?: ReaderMemory
 ): RevisionHistory {
 	const record = asRecord(raw);
 	const rawItems = Array.isArray(record.items) ? record.items : [];
@@ -470,6 +488,20 @@ export function normalizeHistory(
 			};
 		})
 		.filter((item): item is Omit<RevisionHistoryItem, 'isHead'> => item !== null);
+
+	const rawRequestedIndex = Number(record.requested_index);
+	if (
+		startMemory &&
+		startMemory.category === currentCategory &&
+		startMemory.id === currentId &&
+		!parsedItems.some((item) => item.isCurrent)
+	) {
+		const insertAt =
+			Number.isInteger(rawRequestedIndex) && rawRequestedIndex >= 0
+				? Math.min(rawRequestedIndex, parsedItems.length)
+				: parsedItems.length;
+		parsedItems.splice(insertAt, 0, buildStartHistoryItem(startMemory));
+	}
 
 	const rawHead = asRecord(record.head);
 	const headCategory = asString(rawHead.category).trim();
@@ -497,7 +529,6 @@ export function normalizeHistory(
 		isHead: Boolean(head && item.category === head.category && item.id === head.id)
 	}));
 
-	const rawRequestedIndex = Number(record.requested_index);
 	const requestedIndex =
 		Number.isInteger(rawRequestedIndex) && rawRequestedIndex >= 0 && rawRequestedIndex < items.length
 			? rawRequestedIndex
