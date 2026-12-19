@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { toDomIdSlug } from '$lib/dom-id';
@@ -14,6 +15,7 @@
 		resolveRowScore
 	} from '$lib/recall-explain';
 	import { contextualActionLabel } from '$lib/a11y-links';
+	import { draftTrackedWork, dueDateLabel } from '$lib/radar-work';
 
 	let {data, form} = $props();
 	const reducedMotion = $derived(prefersReducedMotion.current);
@@ -66,6 +68,8 @@
 		}
 	}
 
+	const todayIso = new Date().toISOString().slice(0, 10);
+
 	const link = (category?:string,id?:string) => category && id &&
 		/^(agent|emails|documents|obsidian|code)$/.test(category) && /^[a-zA-Z0-9_-]+$/.test(id)
 		? '/memories/'+category+'/'+id : null;
@@ -100,11 +104,27 @@
 
 	{#if form?.message}<p role="status" class="mt-8 border-l-2 border-primary-500 pl-4 text-sm text-surface-200" in:fade={{ duration: reducedMotion ? 0 : 200 }}>{form.message}</p>{/if}
 
+	{#if form?.trackedWork}
+		<section aria-labelledby="tracked-work-created-heading" data-testid="tracked-work-created" class="mt-6 rounded-xl border border-surface-800 bg-surface-900/50 p-5" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300 }}>
+			<h2 id="tracked-work-created-heading" class="text-lg font-semibold tracking-tight text-surface-100">Tracked work created</h2>
+			<p class="mt-2 text-sm text-surface-300">{form.trackedWork.title} · {form.trackedWork.kindLabel} · {form.trackedWork.status}</p>
+			<p class="mt-3"><a href="/personal?view=Today" aria-label={contextualActionLabel('View tracked work in Today', form.trackedWork.title)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View in Today <span aria-hidden="true">↗</span></a></p>
+		</section>
+	{/if}
+
 	{#if data.error}
 		<p role="alert" class="mt-8 border-l-2 border-error-500 pl-4 text-sm leading-6 text-surface-200">This view is unavailable. Check the personal bridge and dashboard connection.</p>
 	{:else if data.view==='Agents'}
 		<section class="py-6" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300 }}>
 			<h2 class="mt-4 text-xl font-semibold tracking-tight text-surface-100">Personal bridge · past 30 days</h2>
+			{#if data.result.outcomes}
+				<dl class="mt-6 grid grid-cols-2 gap-5 sm:grid-cols-4">
+					{#each [['saved_repeat','Explanations saved'],['accepted','Suggestions accepted'],['dismissed','Suggestions dismissed'],['completed','Work items completed']] as [key,label]}
+						<div><dt class="text-sm text-surface-300">{label}</dt><dd class="text-2xl font-semibold">{data.result.outcomes[key] ?? '—'}</dd></div>
+					{/each}
+				</dl>
+				<p class="mt-3 text-sm text-surface-300">Explanations saved are reported in Ask and included in helpful ratings.</p>
+			{/if}
 			<div class="mt-4 divide-y divide-surface-800 border-t border-surface-800">
 				{#each data.result.items || [] as agent, i}
 					<article class="py-10" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
@@ -285,6 +305,12 @@
 				{/if}
 			</div>
 		{/if}
+		{#if data.view==='Inbox'}
+			<p class="pb-4 text-sm leading-6 text-surface-300" data-testid="radar-inbox-intro">Radar suggestions need your review. Accepting creates tracked work in Today; dismissing creates nothing.</p>
+		{/if}
+		{#if data.view==='Today' && typeof data.result.unresolved === 'number'}
+			<p class="pb-4 text-sm text-surface-300" data-testid="today-unresolved">{data.result.unresolved} unresolved tracked work {data.result.unresolved === 1 ? 'item' : 'items'}</p>
+		{/if}
 		<div class="divide-y divide-surface-800 border-t border-surface-800">
 			{#each (data.view==='Ask'?form?.answer?.results:data.result.items) || [] as item, i}
 				{@const href=link(item.category,item.id)}
@@ -294,6 +320,8 @@
 				{@const itemHeading=item.name || item.title || item.query || item.summary || item.body?.name}
 				{@const itemLabel=item.name?.trim() || item.title?.trim() || item.query?.trim() || item.summary?.trim() || item.body?.name?.trim() || item.id?.trim() || `item ${i + 1}`}
 				{@const itemHeadingId=`personal-item-${toDomIdSlug(item.id || itemLabel, i)}-title`}
+				{@const itemDueLabel=data.view==='Today' ? dueDateLabel(item.due_date, todayIso) : null}
+				{@const itemDraft=data.view==='Inbox' ? draftTrackedWork({kind:item.kind, title:itemHeading, evidence:item.evidence}) : null}
 				<article class="py-10" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
 					{#if meta || item.provenance || scoreSummary?.label}
 						<div class="flex flex-wrap items-center justify-between gap-2">
@@ -317,6 +345,25 @@
 					{/if}
 					{#if item.projects?.length || item.people?.length}
 						<p class="mt-3 text-sm text-surface-300">{[...(item.projects || []), ...(item.people || [])].join(' · ')}</p>
+					{/if}
+					{#if data.view==='Today' && item.version}
+						<form method="POST" class="my-3 flex flex-wrap gap-2">
+							<input type="hidden" name="intent" value="finish"/>
+							<input type="hidden" name="id" value={item.id}/>
+							<input type="hidden" name="version" value={item.version}/>
+							<button type="button" class="btn preset-tonal" aria-label={contextualActionLabel('Draft follow-up', itemLabel)}
+								onclick={() => goto('/mail#compose', {state:{followUp:item.title}})}>Draft follow-up</button>
+							<button class="btn preset-tonal-success" aria-label={contextualActionLabel('Mark complete', itemLabel)}>Mark complete</button>
+						</form>
+					{/if}
+					{#if data.view==='Today' && (item.next_step || itemDueLabel || item.owner)}
+						<p class="mt-3 text-sm text-surface-300" data-testid="today-follow-through">
+							{#if item.next_step}<span>Next step: {item.next_step}</span>{/if}
+							{#if item.next_step && (itemDueLabel || item.owner)}<span aria-hidden="true"> · </span>{/if}
+							{#if itemDueLabel}<span>{itemDueLabel}{item.due_date ? ` (${item.due_date.slice(0, 10)})` : ''}</span>{/if}
+							{#if itemDueLabel && item.owner}<span aria-hidden="true"> · </span>{/if}
+							{#if item.owner}<span>Owner: {item.owner}</span>{/if}
+						</p>
 					{/if}
 					{#if item.text}<p class="mt-4 max-w-3xl text-sm leading-7 text-surface-300">{item.text.slice(0,360)}</p>{/if}
 					{#if href}<p class="mt-5"><a href={href} aria-label={contextualActionLabel('Open source', itemHeading)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Open source <span aria-hidden="true">↗</span></a></p>{/if}
@@ -361,7 +408,30 @@
 								<button name="decision" value="approve" aria-label="Apply change for {itemLabel}" class="btn preset-filled-primary-500 text-sm">Apply change</button><button name="decision" value="reject" aria-label="Reject {itemLabel}" class="btn preset-tonal text-sm">Reject</button>
 							{:else}
 								<input type="hidden" name="intent" value="review"/>
-								<button name="decision" value="accept" aria-label="Accept {itemLabel}" class="btn preset-filled-primary-500 text-sm">Accept</button><button name="decision" value="dismiss" aria-label="Dismiss {itemLabel}" class="btn preset-tonal text-sm">Dismiss</button>
+								{#if itemDraft}
+									<div class="basis-full rounded-lg border border-surface-800 bg-surface-900/50 p-4" data-testid="radar-draft-work">
+										<p class="text-sm font-medium text-surface-100">Draft tracked work</p>
+										<p class="mt-1 text-sm text-surface-400">Nothing is created until you accept.</p>
+										<dl class="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+											<div>
+												<dt class="text-xs tracking-wide text-surface-400 uppercase">Kind</dt>
+												<dd class="text-sm text-surface-100">{itemDraft.kindLabel}</dd>
+											</div>
+											<div>
+												<dt class="text-xs tracking-wide text-surface-400 uppercase">Status</dt>
+												<dd class="text-sm text-surface-100">{itemDraft.statusLabel}</dd>
+											</div>
+											<div class="col-span-2">
+												<dt class="text-xs tracking-wide text-surface-400 uppercase">Title</dt>
+												<dd class="text-sm text-surface-100">{itemDraft.title}</dd>
+											</div>
+										</dl>
+										{#if itemDraft.evidencePointers.length > 0}
+											<p class="mt-3 text-xs text-surface-400">Evidence: {itemDraft.evidencePointers.join(' · ')}</p>
+										{/if}
+									</div>
+								{/if}
+								<button name="decision" value="accept" aria-label="Accept as tracked work for {itemLabel}" class="btn preset-filled-primary-500 text-sm">Accept as tracked work</button><button name="decision" value="dismiss" aria-label="Dismiss {itemLabel}" class="btn preset-tonal text-sm">Dismiss</button>
 							{/if}
 						</form>
 					{/if}
@@ -380,7 +450,7 @@
 		{#if data.view==='Ask' && form?.answer}
 			<form method="POST" class="flex flex-wrap gap-2 border-t border-surface-800 py-8">
 				<input type="hidden" name="intent" value="rate"/><input type="hidden" name="id" value={form.answer.id}/>
-				{#each ['helpful','missed','irrelevant','stale'] as rating}<button name="rating" value={rating} class="btn preset-tonal text-sm">{rating}</button>{/each}
+				{#each ['helpful','saved_repeat','missed','irrelevant','stale'] as rating}<button name="rating" value={rating} class="btn preset-tonal text-sm">{rating==='saved_repeat' ? 'Saved me repeating myself' : rating}</button>{/each}
 			</form>
 		{/if}
 	{/if}

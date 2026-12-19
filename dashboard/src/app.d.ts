@@ -1,5 +1,5 @@
 declare global {
-	namespace App {}
+	namespace App { interface PageState { followUp?: string } }
 }
 
 export {};
