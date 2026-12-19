@@ -29,7 +29,13 @@ def records(content, source):
         if component.name not in ("VCALENDAR", "VCARD"):
             raise ValueError("Expected a calendar or contact export")
         calendar = component.name == "VCALENDAR"
-        for obj in component.contents.get("vevent", []) if calendar else [component]:
+        objects = component.contents.get("vevent", []) if calendar else [component]
+        exceptions = {}
+        for event in objects:
+            if calendar and "recurrence-id" in event.contents and "uid" in event.contents:
+                occurrence = event.contents["recurrence-id"][0].value
+                exceptions.setdefault(str(event.uid.value), []).append(occurrence.isoformat())
+        for obj in objects:
             def values(key):
                 return [str(field.value).removeprefix("mailto:").removeprefix("MAILTO:")
                         for field in obj.contents.get(key, [])]
@@ -45,9 +51,31 @@ def records(content, source):
             if first("status").upper() == "CANCELLED":
                 yield ref, None
                 continue
-            fields = ("dtstart", "dtend", "location", "description", "rrule", "organizer",
-                      "attendee") if calendar else ("email", "tel", "org", "title", "note")
-            text = "\n".join(f"{k}: {v}" for k in fields for v in values(k))
+            fields = ("location", "description", "organizer", "attendee") if calendar else (
+                "email", "tel", "org", "title", "note")
+            lines = []
+            if calendar:
+                # Keep timing fields ahead of untrusted free text, even when
+                # Atlas truncates a long event description.
+                keys = ("dtstart", "dtend", "rrule", "sequence", "transp", "status")
+                lines = [f"{k}: {v}" for k in keys for v in values(k)]
+                if "dtstart" in obj.contents:
+                    params = obj.dtstart.params
+                    zones = params.get("X-VOBJ-ORIGINAL-TZID") or params.get("TZID")
+                    if zones:
+                        lines.append(f"tzid: {zones[0]}")
+                if "duration" in obj.contents:
+                    lines.append(f"duration: {int(obj.duration.value.total_seconds())}")
+                excluded = [dt.isoformat() for line in obj.contents.get("exdate", [])
+                            for dt in line.value]
+                if not first("recurrence-id"):
+                    excluded.extend(exceptions.get(str(obj.uid.value), []))
+                if excluded:
+                    lines.append("exdate: " + ",".join(sorted(set(excluded))))
+                if "rdate" in obj.contents or "exrule" in obj.contents or sum(map(len, lines)) > 5000:
+                    lines.insert(0, "unsupported: recurrence")
+            lines.extend(f"{k}: {v}" for k in fields for v in values(k))
+            text = "\n".join(lines)
             people = values("attendee") + values("organizer") if calendar else [title]
             item = dict(**ref, title=title[:160], text=(text or title)[:6000], people=people[:12])
             if calendar and first("dtstart"):

@@ -1438,6 +1438,8 @@ def push_to_memory(email_data, content_limit=None):
             }
         }
 
+        if email_data.get("calendar_invite"):
+            payload["metadata"]["calendar_invite"] = email_data["calendar_invite"]
         resp = session.post(f"{AGENTMEMORY_URL}/remember", json=payload, timeout=35)
         status_code = getattr(resp, "status_code", 200)
         if status_code not in (200, 201):
@@ -1530,6 +1532,64 @@ def _extract_pdf_text(stream, max_chars=None):
     return text
 
 
+def _calendar_invite(msg):
+    """Index one small text/calendar request or cancellation, never a free-text guess."""
+    import hashlib
+
+    for part in msg.walk():
+        if part.get_content_type() != "text/calendar":
+            continue
+        try:
+            raw = part.get_payload(decode=True)
+            if not raw or len(raw) > 65536:
+                return None
+            text = re.sub(r"\r?\n[ \t]", "", raw.decode("utf-8-sig"))
+            if text.upper().count("BEGIN:VEVENT") != 1:
+                return None
+            method = str(part.get_param("method") or "").upper()
+            fields = {}
+            inside = False
+            for line in text.splitlines():
+                key, _, value = line.partition(":")
+                name = key.partition(";")[0].lower()
+                if name == "method":
+                    method = value.upper()
+                elif line.upper() == "BEGIN:VEVENT":
+                    inside = True
+                elif line.upper() == "END:VEVENT":
+                    inside = False
+                    break
+                elif inside:
+                    if name in ("recurrence-id", "exdate", "rdate", "exrule", "duration", "begin"):
+                        return None
+                    if name not in {"uid", "summary", "dtstart", "dtend", "sequence",
+                                    "status", "transp", "rrule"}:
+                        continue
+                    if name in fields or not value or len(value) > 512:
+                        return None
+                    if name in ("dtstart", "dtend"):
+                        if not re.fullmatch(r"\d{8}(?:T\d{6}Z?)?", value):
+                            return None
+                        for param in key.split(";")[1:]:
+                            if param.lower().startswith("tzid="):
+                                zone = param[5:].strip('"')
+                                if fields.setdefault("tzid", zone) != zone:
+                                    return None
+                    if name == "uid":
+                        value = hashlib.sha256(value.encode()).hexdigest()
+                    fields[name] = value[:160] if name == "summary" else value
+            if inside or "uid" not in fields or method not in ("REQUEST", "CANCEL"):
+                return None
+            if method == "CANCEL":
+                fields["status"] = "CANCELLED"
+            elif "dtstart" not in fields:
+                return None
+            encoded = json.dumps(fields, sort_keys=True)
+            return encoded if len(encoded) <= 2048 else None
+        except (ValueError, TypeError, AttributeError):
+            return None
+
+
 def _parse_rfc822_email(msg_data, attachment_text_limit):
     raw_email = msg_data[b'RFC822']
     msg = email.message_from_bytes(raw_email)
@@ -1539,6 +1599,7 @@ def _parse_rfc822_email(msg_data, attachment_text_limit):
     date_ = str(msg_data[b'INTERNALDATE'])
     message_id = normalize_message_id(msg.get("Message-ID"))
     thread_headers = extract_thread_headers(msg)
+    invite = _calendar_invite(msg)
 
     body = ""
     attachments = []
@@ -1600,6 +1661,7 @@ def _parse_rfc822_email(msg_data, attachment_text_limit):
         "date": date_,
         "body": body,
         "message_id": message_id,
+        **({"calendar_invite": invite} if invite else {}),
         **thread_headers,
     }
 
