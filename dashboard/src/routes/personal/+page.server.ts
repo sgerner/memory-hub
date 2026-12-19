@@ -60,10 +60,14 @@ export const load:PageServerLoad = async ({url})=>{
 			category: filters.category || '',
 			as_of: asOf
 		};
-		const chronicleArgs: Record<string,string> = {};
+		const chronicleArgs: Record<string,string|number> = {};
 		if (filters.person) chronicleArgs.person = filters.person;
 		if (filters.project) chronicleArgs.project = filters.project;
-		if (asOf) chronicleArgs.at = asOf;
+		if (asOf) {
+			chronicleArgs.at = asOf;
+		} else {
+			chronicleArgs.limit = 50;
+		}
 		const chronicleMode: ChronicleState['mode'] = asOf ? 'asof' : 'history';
 
 		const [atlasOutcome, chronicleOutcome] = await Promise.allSettled([
