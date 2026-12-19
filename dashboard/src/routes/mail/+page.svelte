@@ -8,7 +8,8 @@
 		mailHref,
 		nextPageHref,
 		replyHrefForMessage,
-		type MailPageParams
+		type MailPageParams,
+		type MailPreview
 	} from '$lib/mail';
 	import { contextualActionLabel } from '$lib/a11y-links';
 
@@ -21,7 +22,7 @@
 		status?: string | null;
 		action_id?: string | null;
 		draft?: { draft_id: string | null; version: string | null; account: string } | null;
-		preview?: { to: string; subject: string; body: string; version: string; draft_id: string } | null;
+		preview?: MailPreview | null;
 		previewAccount?: string;
 		values?: {
 			account: string;
@@ -45,7 +46,7 @@
 				update: (options?: { reset?: boolean; invalidateAll?: boolean }) => Promise<void>;
 			}) => {
 				try {
-					await update({ invalidateAll: options?.invalidateAll ?? true });
+					await update({ reset: action !== 'draft', invalidateAll: options?.invalidateAll ?? true });
 				} finally {
 					pendingAction = null;
 				}
@@ -67,7 +68,7 @@
 
 	const olderHref = $derived(nextPageHref(pageParams, data.next_before_uid));
 	const newestHref = $derived(data.before_uid ? firstPageHref(pageParams) : null);
-	const preview = $derived(result?.preview ?? data.preview ?? null);
+	const preview = $derived(result?.operation === 'draft' ? null : result?.preview ?? data.preview ?? null);
 	const previewAccount = $derived(result?.previewAccount ?? data.account ?? '');
 	const savedDraft = $derived(result?.operation === 'draft' && !result.error ? result.draft : null);
 
@@ -76,13 +77,15 @@
 	const composeTo = $derived(result?.values?.to ?? preview?.to ?? data.compose.to);
 	const composeSubject = $derived(result?.values?.subject ?? preview?.subject ?? page.state.followUp?.subject ?? data.compose.subject);
 	const composeBody = $derived(result?.values?.body ?? preview?.body ?? page.state.followUp?.body ?? data.compose.body);
-	const composeReplyToId = $derived(result?.values?.reply_to_id ?? data.compose.reply_to_id);
-	const composeDraftId = $derived(
-		result?.values?.draft_id ?? savedDraft?.draft_id ?? preview?.draft_id ?? data.compose.draft_id
+	const composeReplyToId = $derived(
+		result?.values?.reply_to_id ?? (preview ? preview.reply_to_id ?? '' : data.compose.reply_to_id)
 	);
-	const composeAccount = $derived(result?.values?.account ?? data.account ?? '');
+	const composeDraftId = $derived(
+		savedDraft?.draft_id ?? result?.values?.draft_id ?? preview?.draft_id ?? data.compose.draft_id
+	);
+	const composeAccount = $derived(result?.values?.account ?? previewAccount);
 	const previewDraftId = $derived(savedDraft?.draft_id ?? preview?.draft_id ?? data.compose.draft_id ?? '');
-	const previewFormAccount = $derived(result?.values?.account ?? data.account ?? '');
+	const unavailableReply = $derived(preview?.reply_unavailable === true);
 
 	const hasSeen = (flags: string[]) => flags.includes('seen');
 	const hasFlagged = (flags: string[]) => flags.includes('flagged');
@@ -437,7 +440,12 @@
 				</div>
 			</div>
 
-			<button class="btn preset-filled-primary-500 justify-self-start" type="submit" disabled={busy('draft') || data.accounts.length === 0}>
+			{#if unavailableReply}
+				<p class="text-sm text-warning-300" role="alert">
+					The original message could not be identified. Editing this draft here would lose its thread.
+				</p>
+			{/if}
+			<button class="btn preset-filled-primary-500 justify-self-start" type="submit" disabled={busy('draft') || unavailableReply || data.accounts.length === 0}>
 				{busy('draft') ? 'saving…' : 'save draft'}
 			</button>
 		</form>
@@ -459,7 +467,7 @@
 						<option value="">No accounts available</option>
 					{:else}
 						{#each data.accounts as account}
-							<option value={account} selected={account === previewFormAccount}>{account}</option>
+							<option value={account} selected={account === composeAccount}>{account}</option>
 						{/each}
 					{/if}
 				</select>
@@ -484,6 +492,9 @@
 				transition:fade={{ duration: prefersReducedMotion.current ? 0 : 200 }}
 			>
 				<h3 id="preview-card-heading" class="text-lg font-semibold tracking-tight text-surface-100">Draft preview</h3>
+				{#if preview.reply_to_id}
+					<a class="text-sm text-primary-300 underline" href={'/memories/emails/' + encodeURIComponent(preview.reply_to_id)}>View original message</a>
+				{/if}
 				<dl class="mt-6 grid gap-5 sm:grid-cols-2">
 					<div>
 						<dt class="text-sm font-medium text-surface-300">To</dt>

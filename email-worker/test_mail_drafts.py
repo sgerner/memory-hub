@@ -418,8 +418,14 @@ class DraftsTests(unittest.TestCase):
         self.assertEqual(str(parsed["References"]), "<parent@example.test>")
         preview = self.drafts.preview(created["draft_id"])
         self.assertEqual(preview["version"], created["version"])
+        self.assertEqual(preview["reply_message_id"], "parent@example.test")
+        updated = self.drafts.draft(BOB, "Re: Hello", "edited reply",
+                                    draft_id=created["draft_id"], reply_identity=identity)
+        self.assertNotEqual(updated["draft_id"], created["draft_id"])
+        preview = self.drafts.preview(updated["draft_id"])
+        self.assertEqual(preview["reply_message_id"], "parent@example.test")
 
-        self.drafts.send(created["draft_id"], preview["version"])
+        self.drafts.send(updated["draft_id"], preview["version"])
         sent = parse_raw(self.smtp_clients[0].sent_message.as_bytes())
         self.assertEqual(str(sent["In-Reply-To"]), "<parent@example.test>")
         self.assertEqual(str(sent["References"]), "<parent@example.test>")

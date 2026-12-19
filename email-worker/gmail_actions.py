@@ -1181,7 +1181,11 @@ class Gmail:
             body = payload_bytes.decode(charset)
         except (UnicodeDecodeError, LookupError):
             body = payload_bytes.decode("utf-8", "replace")
-        return {"to": addresses[0], "subject": subject, "body": body}
+        result = {"to": addresses[0], "subject": subject, "body": body}
+        if "In-Reply-To" in msg or "References" in msg:
+            parents = normalize_message_ids(msg.get_all("In-Reply-To"))
+            result["reply_message_id"] = parents[0] if len(parents) == 1 else ""
+        return result
 
     def preview(self, draft_id):
         """Return the reviewed fields and version of a stored draft."""
@@ -1189,9 +1193,7 @@ class Gmail:
         raw, _thread_id, _mid = self._fetch_draft_raw(draft_id)
         parsed = self._parse_reviewed_raw(raw)
         return {
-            "to": parsed["to"],
-            "subject": parsed["subject"],
-            "body": parsed["body"],
+            **parsed,
             "version": _sha256_hex(raw),
             "draft_id": draft_id,
         }

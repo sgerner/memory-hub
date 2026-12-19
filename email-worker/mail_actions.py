@@ -545,6 +545,8 @@ def history(db, actor, accounts, limit):
         result = json.loads(item.pop("result") or "{}")
         if "draft_id" in result:
             item["draft_id"] = result["draft_id"]
+            if result.get("reply_to_id"):
+                item["memory_id"] = result["reply_to_id"]
         actions.append(item)
     return {"actions": actions}
 
@@ -692,6 +694,8 @@ def write(actor, allowed, account, config, action, data):
                 undo = relocation = None
                 if action == "draft":
                     result.update(draft_id=outcome["draft_id"], version=outcome["version"])
+                    if mid is not None:
+                        result["reply_to_id"] = mid
                 elif action == "send":
                     result["draft_retained"] = outcome.get("draft_deleted") is False
                 else:
@@ -783,7 +787,18 @@ def dispatch(action, data, actor, grants, policy):
     if action == "preview":
         draft = canonical_draft_id(config, field(data, "draft_id", 1024))
         result = provider(account, config, True).preview(draft)
+        # Use the stored draft even if it predates the journal or was edited
+        # outside the dashboard. Never expose RFC Message-IDs to callers.
+        parent = result.pop("reply_message_id", None)
         if actor == "dashboard":
+            if parent is not None:
+                mid = None
+                if parent:
+                    mid, = backend("lookup", account=account, messages=[{"message_id": parent}])["ids"]
+                if mid is None:
+                    result["reply_unavailable"] = True
+                else:
+                    result["reply_to_id"] = _validate_memory_id(str(mid))
             minute = str(int(time.time() // 60))
             version = result["version"]
             result["version"] = ".".join([minute, review(account, draft, version, minute), version])

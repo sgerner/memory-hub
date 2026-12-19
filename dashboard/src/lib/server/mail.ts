@@ -174,7 +174,7 @@ export async function loadMailPage(
 				to: base.preview.to,
 				subject: base.preview.subject,
 				body: base.preview.body,
-				reply_to_id: params.reply_to_id,
+				reply_to_id: base.preview.reply_to_id ?? '',
 				draft_id: base.preview.draft_id
 			};
 		} else {

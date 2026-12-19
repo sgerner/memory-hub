@@ -277,6 +277,41 @@ def test_dashboard_review_and_duplicate_send(client):
     assert call("history")["actions"] == []
 
 
+def test_review_and_edit_reply_from_history(client, monkeypatch):
+    client.draft.side_effect = [dict(draft_id=DRAFT_ID, version="v1"),
+                                dict(draft_id=OTHER_DRAFT_ID, version="v2")]
+    fields = dict(to="a@example.test", subject="Re: Hello", body="private")
+    call("draft", request_id="create", reply_to_id="42", **fields)
+    entry = call("history", ADMIN)["actions"][0]
+    assert entry["draft_id"] == DRAFT_ID and entry["memory_id"] == "42"
+    client.preview.side_effect = lambda draft: dict(version="v1", draft_id=draft, reply_message_id="a@b")
+    lookup = Mock(return_value={"ids": ["42"]})
+    monkeypatch.setattr(mail, "backend", lookup)
+    preview = call("preview", ADMIN, draft_id=entry["draft_id"])
+    lookup.assert_called_once_with("lookup", account="one", messages=[{"message_id": "a@b"}])
+    assert preview["reply_to_id"] == "42" and "reply_message_id" not in preview
+    assert client.draft.call_count == 1
+    call("draft", ADMIN, request_id="edit", draft_id=preview["draft_id"],
+         reply_to_id=preview["reply_to_id"], **fields)
+    assert client.draft.call_args.args[3:] == (ID, DRAFT_ID)
+    updated = call("history", ADMIN)["actions"][0]
+    assert updated["draft_id"] == OTHER_DRAFT_ID and updated["memory_id"] == "42"
+    client.send.assert_not_called()
+
+
+def test_unresolved_reply_header_stays_private(client, monkeypatch):
+    client.preview.side_effect = lambda draft: dict(version="v1", draft_id=draft, reply_message_id="a@b")
+    lookup = Mock(return_value={"ids": [None]})
+    monkeypatch.setattr(mail, "backend", lookup)
+    agent = call("preview", draft_id=DRAFT_ID)
+    assert agent == {"version": "v1", "draft_id": DRAFT_ID}
+    lookup.assert_not_called()
+    preview = call("preview", ADMIN, draft_id=DRAFT_ID)
+    assert preview["reply_unavailable"] and "reply_to_id" not in preview and "reply_message_id" not in preview
+    client.draft.assert_not_called()
+    client.send.assert_not_called()
+
+
 def test_draft_body_not_persisted(client):
     client.draft.return_value = {"draft_id": "draft", "version": "123"}
     call("draft", request_id="first", to="user@example.org", subject="title", body="secret draft")

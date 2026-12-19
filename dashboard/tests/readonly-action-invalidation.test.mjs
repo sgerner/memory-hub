@@ -158,8 +158,8 @@ test('read-only dashboard forms disable invalidateAll while mutating forms keep 
 	);
 	assert.match(
 		mailSource,
-		/await\s+update\(\{\s*invalidateAll:\s*options\?\.invalidateAll\s*\?\?\s*true\s*\}\)/,
-		'mail makeEnhancer should pass invalidateAll option defaulting to true'
+		/await\s+update\(\{\s*reset:\s*action\s*!==\s*'draft',\s*invalidateAll:\s*options\?\.invalidateAll\s*\?\?\s*true\s*\}\)/,
+		'mail makeEnhancer should retain draft values and pass invalidateAll defaulting to true'
 	);
 	assert.match(
 		homeSource,
