@@ -56,7 +56,7 @@ def test_scan_extracts_commitment_and_follow_up_with_evidence_dedup_shared(db):
     )
     assert duplicate["added"] == 0
     assert duplicate["duplicates"] == 1
-    inbox = radar.run(db, "bob", "inbox", {})
+    inbox = radar.run(db, "bob", "inbox", {"now":"2026-01-02"})
     assert inbox["review_required"] is True
     assert inbox["total"] == 3
     assert inbox["review_action"] == {
@@ -106,7 +106,7 @@ def test_rules_and_digest_include_review_and_due_work(db):
     assert rules["review_required"] is True
     assert {rule["kind"] for rule in rules["rules"]} == {"commitment", "follow_up"}
     digest = radar.run(db, "bob", "digest", {"now": "2026-03-01T00:00:00Z"})
-    assert digest["counts"] == {"review": 1, "research": 1}
+    assert digest["counts"] == {"review": 1, "expired": 0, "research": 1}
     assert (
         digest["items"][0]["evidence"][0]["url"]
         == "https://example.test/memories/emails/1"
@@ -371,12 +371,12 @@ def test_constant_select_counts_for_inbox_digest_and_subscriptions(db, monkeypat
 
     seed(0, 2)
     inbox_small, _, inbox_sel_small = _trace_sql(
-        monkeypatch, lambda: radar.run(db, "bob", "inbox", {"limit": 50})
+        monkeypatch, lambda: radar.run(db, "bob", "inbox", {"limit": 50, "now": "2026-05-15"})
     )
     digest_small, _, digest_sel_small = _trace_sql(
         monkeypatch,
         lambda: radar.run(
-            db, "bob", "digest", {"limit": 50, "now": "2026-06-01T00:00:00Z"}
+            db, "bob", "digest", {"limit": 50, "now": "2026-05-15T00:00:00Z"}
         ),
     )
     subs_small, _, subs_sel_small = _trace_sql(
@@ -385,12 +385,12 @@ def test_constant_select_counts_for_inbox_digest_and_subscriptions(db, monkeypat
 
     seed(2, 20)
     inbox_large, _, inbox_sel_large = _trace_sql(
-        monkeypatch, lambda: radar.run(db, "bob", "inbox", {"limit": 50})
+        monkeypatch, lambda: radar.run(db, "bob", "inbox", {"limit": 50, "now": "2026-05-15"})
     )
     digest_large, _, digest_sel_large = _trace_sql(
         monkeypatch,
         lambda: radar.run(
-            db, "bob", "digest", {"limit": 50, "now": "2026-06-01T00:00:00Z"}
+            db, "bob", "digest", {"limit": 50, "now": "2026-05-15T00:00:00Z"}
         ),
     )
     subs_large, _, subs_sel_large = _trace_sql(
@@ -399,11 +399,14 @@ def test_constant_select_counts_for_inbox_digest_and_subscriptions(db, monkeypat
 
     assert len(inbox_small["items"]) == 2
     assert len(inbox_large["items"]) == 22
-    assert len(inbox_sel_small) == len(inbox_sel_large) == 3
+    assert len(inbox_sel_small) == len(inbox_sel_large) == 2
 
+    # Digest is capped at the top 3 ranked suggestions regardless of limit,
+    # while inbox above still exposes every pending item.
     assert len(digest_small["items"]) == 2
-    assert len(digest_large["items"]) == 22
-    assert len(digest_sel_small) == len(digest_sel_large) == 5
+    assert len(digest_large["items"]) == 3
+    assert digest_large["counts"] == {"review": 22, "expired": 0, "research": 22}
+    assert len(digest_sel_small) == len(digest_sel_large) == 4
 
     assert len(subs_small["subscriptions"]) == 2
     assert len(subs_large["subscriptions"]) == 22
@@ -547,7 +550,7 @@ def test_reads_do_not_block_while_writer_holds_begin_immediate(db, monkeypatch):
         assert radar.run(db, "bob", "inbox", {})["total"] == 1
         assert (
             radar.run(db, "bob", "digest", {"now": "2026-01-02T00:00:00Z"})["counts"]
-            == {"review": 1, "research": 1}
+            == {"review": 1, "expired": 0, "research": 1}
         )
         assert len(radar.run(db, "bob", "subscriptions", {})["subscriptions"]) == 1
         assert (
@@ -624,7 +627,7 @@ def test_legacy_user_version_zero_db_upgrades_idempotently_on_first_read(db):
     finally:
         conn.close()
 
-    inbox = radar.run(db, "bob", "inbox", {})
+    inbox = radar.run(db, "bob", "inbox", {"now":"2023-11-15"})
     assert inbox["total"] == 1
     assert inbox["items"][0]["id"] == "item-1"
     assert len(inbox["items"][0]["evidence"]) == 1
@@ -656,6 +659,7 @@ def test_empty_results_and_memory_db_edge_cases(db):
     assert radar.run(db, "alice", "research", {})["due"] == []
     assert radar.run(db, "alice", "digest", {})["counts"] == {
         "review": 0,
+        "expired": 0,
         "research": 0,
     }
     assert radar.run(db, "alice", "forget", {"category": "emails", "id": "missing"}) == {
@@ -822,5 +826,304 @@ def test_subscriptions_preserves_monitor_result_order_with_shuffled_inserts_and_
     assert [
         (r["scanned_at"], r["category"], r["id"]) for r in subs[sub_b]
     ] == expected_b
+
+
+def test_inbox_ranks_by_evidence_and_actionability(db):
+    radar.run(
+        db,
+        "a",
+        "scan",
+        {
+            "items": [
+                source("1", "I will follow up with Sam."),
+                source("2", "We should review the budget."),
+            ],
+            "now": "2026-01-01T00:00:00Z",
+        },
+    )
+    # Corroborate the commitment from two more sources/categories.
+    radar.run(
+        db,
+        "b",
+        "scan",
+        {
+            "items": [
+                source("3", "We should review the budget."),
+                {
+                    "category": "docs",
+                    "id": "9",
+                    "title": "Budget notes",
+                    "text": "We should review the budget.",
+                },
+            ],
+            "now": "2026-01-02T00:00:00Z",
+        },
+    )
+    inbox = radar.run(db, "bob", "inbox", {"now": "2026-01-03T00:00:00Z"})
+    assert [item["kind"] for item in inbox["items"]] == ["commitment", "follow_up"]
+    top, second = inbox["items"]
+    assert top["title"] == "We should review the budget."
+    assert top["source_count"] == 3
+    assert top["category_count"] == 2
+    assert top["evidence_count"] == 3
+    assert top["score"] > second["score"]
+    assert top["expired"] is False
+    assert [item["score"] for item in inbox["items"]] == sorted(
+        (item["score"] for item in inbox["items"]), reverse=True
+    )
+
+
+def test_scan_consolidates_near_duplicates_but_keeps_distinct_wording(db):
+    first = radar.run(
+        db,
+        "a",
+        "scan",
+        {
+            "items": [source("1", "I will send the revised plan on Friday.")],
+            "now": "2026-01-01T00:00:00Z",
+        },
+    )
+    assert first["added"] == 1
+    assert first["consolidated"] == 0
+    near = radar.run(
+        db,
+        "b",
+        "scan",
+        {
+            "items": [
+                source("2", "I will send the revised plan on Friday please.")
+            ],
+            "now": "2026-01-02T00:00:00Z",
+        },
+    )
+    assert near["added"] == 0
+    assert near["consolidated"] == 1
+    assert near["duplicates"] == 1
+    assert near["evidence_added"] == 1
+    # Plan vs draft is a distinct deliverable, not a rewording.
+    distinct = radar.run(
+        db,
+        "b",
+        "scan",
+        {
+            "items": [source("3", "I will send the revised draft on Friday.")],
+            "now": "2026-01-02T00:00:00Z",
+        },
+    )
+    assert distinct["added"] == 1
+    assert distinct["consolidated"] == 0
+
+    inbox = radar.run(db, "c", "inbox", {"now": "2026-01-03T00:00:00Z"})
+    assert inbox["total"] == 2
+    plan = next(
+        item for item in inbox["items"] if "revised plan on Friday." in item["title"]
+    )
+    assert {ev["excerpt"] for ev in plan["evidence"]} == {
+        "I will send the revised plan on Friday.",
+        "I will send the revised plan on Friday please.",
+    }
+    assert {(ev["category"], ev["id"]) for ev in plan["evidence"]} == {
+        ("emails", "1"),
+        ("emails", "2"),
+    }
+
+
+def test_inbox_consolidates_preexisting_near_duplicates(db):
+    conn = sqlite3.connect(db)
+    try:
+        radar.run(db, "a", "inbox", {})  # create schema
+        conn.execute(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at) "
+            "VALUES ('a1','commitment','I will send the revised plan on Friday.','ka','needs_review','alice',1700000000)"
+        )
+        conn.execute(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at) "
+            "VALUES ('a2','commitment','I will send revised plan on Friday.','kb','needs_review','alice',1700000000)"
+        )
+        conn.execute(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+            "VALUES ('a1','emails','1','T','https://example.test/1','I will send the revised plan on Friday.')"
+        )
+        conn.execute(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+            "VALUES ('a2','emails','2','T','https://example.test/2','I will send revised plan on Friday.')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    inbox = radar.run(db, "bob", "inbox", {"now": 1700086400})
+    assert inbox["total"] == 2
+    assert len(inbox["items"]) == 1
+    canonical = inbox["items"][0]
+    assert canonical["id"] == "a1"
+    assert canonical["duplicate_ids"] == ["a2"]
+    assert {(ev["category"], ev["id"]) for ev in canonical["evidence"]} == {
+        ("emails", "1"),
+        ("emails", "2"),
+    }
+
+    # Full individual access remains available without consolidation.
+    plain = radar.run(
+        db, "bob", "inbox", {"now": 1700086400, "consolidate": False}
+    )
+    assert plain["total"] == 2
+    assert {item["id"] for item in plain["items"]} == {"a1", "a2"}
+
+
+def test_stale_pending_expires_non_destructively_and_stays_reviewable(db):
+    radar.run(
+        db,
+        "a",
+        "scan",
+        {"items": [source("1")], "now": "2026-01-01T00:00:00Z"},
+    )
+    fresh = radar.run(db, "b", "inbox", {"now": "2026-01-31T00:00:00Z"})
+    assert fresh["total"] == 1
+    assert fresh["expired"] == 0
+    assert fresh["items"][0]["expired"] is False
+
+    stale = radar.run(db, "b", "inbox", {"now": "2026-02-01T00:00:00Z"})
+    assert stale["items"] == []
+    assert stale["total"] == 0
+    assert stale["expired"] == 1
+
+    digest = radar.run(db, "b", "digest", {"now": "2026-02-01T00:00:00Z"})
+    assert digest["items"] == []
+    assert digest["counts"] == {"review": 0, "expired": 1, "research": 0}
+
+    with_expired = radar.run(
+        db,
+        "b",
+        "inbox",
+        {"now": "2026-02-01T00:00:00Z", "include_expired": True},
+    )
+    assert with_expired["total"] == 1
+    item = with_expired["items"][0]
+    assert item["expired"] is True
+    assert item["status"] == "needs_review"
+    assert item["expires_at"] == "2026-01-31T00:00:00Z"
+    assert len(item["evidence"]) == 1
+
+    reviewed = radar.run(
+        db,
+        "b",
+        "review",
+        {"id": item["id"], "decision": "dismiss", "now": "2026-02-01T00:00:00Z"},
+    )
+    assert reviewed["item"]["status"] == "dismissed"
+    after = radar.run(
+        db,
+        "b",
+        "inbox",
+        {"now": "2026-02-01T00:00:00Z", "include_expired": True},
+    )
+    assert after["total"] == 0
+    assert after["expired"] == 0
+
+
+def test_scan_sweeps_stale_pending_to_expired_without_deleting(db):
+    radar.run(
+        db,
+        "a",
+        "scan",
+        {
+            "items": [source("1", "I will send the revised plan.")],
+            "now": "2026-01-01T00:00:00Z",
+        },
+    )
+    swept = radar.run(
+        db,
+        "a",
+        "scan",
+        {
+            "items": [source("2", "We should review the hiring budget.")],
+            "now": "2026-02-15T00:00:00Z",
+        },
+    )
+    assert swept["expired"] == 1
+    assert swept["added"] == 1
+
+    # A materialized expiry remains visible to subsequent reads.
+    inbox = radar.run(db, "b", "inbox", {"now":"2026-02-15"})
+    assert inbox["total"] == 1
+    assert inbox["expired"] == 1
+    assert inbox["items"][0]["title"] == "We should review the hiring budget."
+
+    digest = radar.run(db, "b", "digest", {"now":"2026-02-15"})
+    assert [item["title"] for item in digest["items"]] == [
+        "We should review the hiring budget."
+    ]
+    assert digest["counts"]["expired"] == 1
+
+    with_expired = radar.run(db, "b", "inbox", {"include_expired": True})
+    assert with_expired["total"] == 2
+    old = next(
+        item
+        for item in with_expired["items"]
+        if item["title"] == "I will send the revised plan."
+    )
+    assert old["status"] == "expired"
+    assert old["expired"] is True
+    assert len(old["evidence"]) == 1
+    assert with_expired["items"][-1]["id"] == old["id"]
+
+    reviewed = radar.run(db, "b", "review", {"id": old["id"], "decision": "dismiss"})
+    assert reviewed["item"]["status"] == "dismissed"
+
+
+def test_digest_returns_only_top_three_ranked(db):
+    texts = [
+        "I will send the alpha report to legal.",
+        "We should review the hiring budget with finance.",
+        "I will prepare the customer onboarding checklist.",
+        "We need to confirm the venue deposit payment.",
+        "I will draft the security incident summary.",
+    ]
+    radar.run(
+        db,
+        "a",
+        "scan",
+        {
+            "items": [source(str(i), text) for i, text in enumerate(texts, 1)],
+            "now": "2026-03-01T00:00:00Z",
+        },
+    )
+    radar.run(
+        db,
+        "b",
+        "scan",
+        {
+            "items": [
+                source("10", texts[0]),
+                source("11", texts[2]),
+                source("12", texts[2]),
+            ],
+            "now": "2026-03-01T01:00:00Z",
+        },
+    )
+    digest = radar.run(
+        db, "c", "digest", {"limit": 100, "now": "2026-03-02T00:00:00Z"}
+    )
+    assert len(digest["items"]) == 3
+    assert digest["items"][0]["title"] == texts[2]
+    assert digest["items"][0]["source_count"] == 3
+    assert digest["items"][1]["title"] == texts[0]
+    assert [item["score"] for item in digest["items"]] == sorted(
+        (item["score"] for item in digest["items"]), reverse=True
+    )
+    assert digest["counts"] == {"review": 5, "expired": 0, "research": 0}
+
+    # Inbox still exposes every pending suggestion for human review.
+    inbox = radar.run(db, "c", "inbox", {"now": "2026-03-02T00:00:00Z"})
+    assert inbox["total"] == 5
+    assert {item["title"] for item in inbox["items"]} == set(texts)
+
+
+def test_inbox_rejects_non_boolean_selectivity_flags(db):
+    with pytest.raises(ValueError):
+        radar.run(db, "a", "inbox", {"include_expired": "yes"})
+    with pytest.raises(ValueError):
+        radar.run(db, "a", "inbox", {"consolidate": 1})
 
 

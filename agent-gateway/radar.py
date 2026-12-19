@@ -16,8 +16,13 @@ from datetime import datetime, timezone
 MAX_SCAN_ITEMS = 100
 MAX_TEXT = 50_000
 MAX_LIMIT = 100
+DIGEST_LIMIT = 3
+STALE_PENDING_DAYS = 30
+STALE_PENDING_SECONDS = STALE_PENDING_DAYS * 86400
+NEAR_DUPLICATE_SIMILARITY = 0.8
 _SCHEMA_VERSION = 1
 _DELETE_CHUNK_SIZE = 500
+_EVIDENCE_CHUNK_SIZE = 500
 _READ_ACTIONS = frozenset({"inbox", "digest", "subscriptions", "research"})
 _BAD_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _SPLIT_SENTENCES = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -34,6 +39,23 @@ _FOLLOWUP = re.compile(
     re.I,
 )
 _ACTION_LABEL = re.compile(r"^\s*(?:todo|to-do|action item)\s*:\s*\S", re.I)
+_CONTRACTIONS = (
+    (re.compile(r"\bi'll\b"), "i will"),
+    (re.compile(r"\bwe'll\b"), "we will"),
+    (re.compile(r"\bi'm\b"), "i am"),
+    (re.compile(r"\bwe're\b"), "we are"),
+    (re.compile(r"\bi've\b"), "i have"),
+    (re.compile(r"\bwe've\b"), "we have"),
+    (re.compile(r"\bi'd\b"), "i would"),
+    (re.compile(r"\bwe'd\b"), "we would"),
+)
+_TIME_SIGNAL = re.compile(
+    r"\b(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|"
+    r"saturday|sunday|weekend|eod|deadline|this week|next week|end of (?:the )?"
+    r"(?:day|week|month)|due (?:by|on|before))\b|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}",
+    re.I,
+)
+_URGENCY_SIGNAL = re.compile(r"\b(?:urgent|asap|immediately|priority|critical)\b", re.I)
 
 _SCHEMA_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS radar_items (
@@ -143,6 +165,51 @@ def _key(kind, title):
     return hashlib.sha256((kind + "\0" + normalized).encode("utf-8")).hexdigest()
 
 
+def _tokens(title):
+    text = title.casefold().replace("’", "'")
+    for pattern, replacement in _CONTRACTIONS:
+        text = pattern.sub(replacement, text)
+    return re.findall(r"[^\W_]+", text, flags=re.UNICODE)
+
+
+def _near_duplicate(left, right):
+    if left == right:
+        return True
+    if min(len(left), len(right)) < 4:
+        return False
+    # A differing number (draft 1 vs draft 2, version, date) usually marks a
+    # distinct item, not a rewording of the same one.
+    if any(token.isdigit() for token in left ^ right):
+        return False
+    union = left | right
+    return len(left & right) / len(union) >= NEAR_DUPLICATE_SIMILARITY
+
+
+def _expired(created_at, status, reference_now):
+    if status == "expired":
+        return True
+    return reference_now is not None and reference_now - created_at > STALE_PENDING_SECONDS
+
+
+def _score(kind, title, source_count, category_count, evidence_count, created_at, reference_now):
+    score = 6.0 * source_count + 2.0 * category_count + float(evidence_count)
+    score += 5.0 if kind == "commitment" else 2.0
+    if _TIME_SIGNAL.search(title):
+        score += 4.0
+    if _URGENCY_SIGNAL.search(title):
+        score += 3.0
+    score += 0.25 * min(len(_tokens(title)), 12)
+    if reference_now is not None:
+        age_days = (reference_now - created_at) / 86400
+        if age_days <= 1:
+            score += 3.0
+        elif age_days <= 7:
+            score += 2.0
+        elif age_days <= STALE_PENDING_DAYS:
+            score += 1.0
+    return round(score, 2)
+
+
 def _extract(text):
     candidates = []
     for raw in _SPLIT_SENTENCES.split(text):
@@ -232,59 +299,164 @@ def _evidence(db, item_id):
 def _evidence_by_items(db, item_ids):
     if not item_ids:
         return {}
-    placeholders = ",".join("?" for _ in item_ids)
-    rows = db.execute(
-        f"""SELECT item_id,category,source_id,source_title,url,excerpt
-            FROM radar_evidence
-            WHERE item_id IN ({placeholders})
-            ORDER BY item_id,id""",
-        item_ids,
-    ).fetchall()
     grouped = {item_id: [] for item_id in item_ids}
-    for row in rows:
-        grouped[row[0]].append(
-            {
-                "category": row[1],
-                "id": row[2],
-                "title": row[3],
-                "url": row[4],
-                "excerpt": row[5],
-            }
-        )
+    for start in range(0, len(item_ids), _EVIDENCE_CHUNK_SIZE):
+        chunk = item_ids[start : start + _EVIDENCE_CHUNK_SIZE]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = db.execute(
+            f"""SELECT item_id,category,source_id,source_title,url,excerpt
+                FROM radar_evidence
+                WHERE item_id IN ({placeholders})
+                ORDER BY item_id,id""",
+            chunk,
+        ).fetchall()
+        for row in rows:
+            grouped[row[0]].append(
+                {
+                    "category": row[1],
+                    "id": row[2],
+                    "title": row[3],
+                    "url": row[4],
+                    "excerpt": row[5],
+                }
+            )
     return grouped
 
 
-def _item(db, row):
+def _evidence_stats(evidence):
+    sources = {(row["category"], row["id"]) for row in evidence}
+    categories = {row["category"] for row in evidence}
+    return len(sources), len(categories), len(evidence)
+
+
+def _public_item(row, evidence, reference_now, score=None, duplicate_ids=()):
+    sources, categories, count = _evidence_stats(evidence)
+    if score is None:
+        score = _score(
+            row[1], row[2], sources, categories, count, row[4], reference_now
+        )
     return {
         "id": row[0],
         "kind": row[1],
         "title": row[2],
         "status": row[3],
         "created_at": _iso(row[4]),
-        "evidence": _evidence(db, row[0]),
+        "evidence": evidence,
+        "score": score,
+        "evidence_count": count,
+        "source_count": sources,
+        "category_count": categories,
+        "expired": _expired(row[4], row[3], reference_now),
+        "expires_at": _iso(row[4] + STALE_PENDING_SECONDS),
+        "duplicate_ids": list(duplicate_ids),
     }
 
 
-def _pending(db, limit):
+def _item(db, row, reference_now=None):
+    return _public_item(row, _evidence(db, row[0]), reference_now)
+
+
+def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolidate=True):
+    """Return (page, active_total, expired_total) for pending suggestions.
+
+    Expiry uses the current clock and also honours the materialized
+    'expired' status written by scan sweeps. Rows are never deleted here.
+    """
     rows = db.execute(
         """SELECT id,kind,title,status,created_at FROM radar_items
-           WHERE status='needs_review' ORDER BY created_at DESC,id LIMIT ?""",
-        (limit,),
+           WHERE status IN ('needs_review','expired')"""
     ).fetchall()
-    if not rows:
-        return []
-    evidence_by_item = _evidence_by_items(db, [row[0] for row in rows])
-    return [
-        {
-            "id": row[0],
-            "kind": row[1],
-            "title": row[2],
-            "status": row[3],
-            "created_at": _iso(row[4]),
-            "evidence": evidence_by_item.get(row[0], []),
-        }
+    expired_total = sum(
+        1 for row in rows if _expired(row[4], row[3], reference_now)
+    )
+    active_total = len(rows) - expired_total
+    visible = [
+        row
         for row in rows
+        if include_expired or not _expired(row[4], row[3], reference_now)
     ]
+    if not visible:
+        return [], active_total, expired_total
+    evidence_by_item = _evidence_by_items(db, [row[0] for row in visible])
+
+    def individual_score(row):
+        sources, categories, count = _evidence_stats(
+            evidence_by_item.get(row[0], [])
+        )
+        return _score(row[1], row[2], sources, categories, count, row[4], reference_now)
+
+    ranked = sorted(
+        visible,
+        key=lambda row: (
+            _expired(row[4], row[3], reference_now),
+            -individual_score(row),
+            -row[4],
+            row[0],
+        ),
+    )
+    # Consolidate near duplicates under the highest-ranked member. Every
+    # member stays in the database and is named in duplicate_ids, so human
+    # review by id still reaches each original suggestion.
+    groups = []
+    for row in ranked:
+        tokens = set(_tokens(row[2]))
+        placed = False
+        if consolidate:
+            for group in groups:
+                canonical = group[0]
+                if canonical[1] == row[1] and _near_duplicate(
+                    set(_tokens(canonical[2])), tokens
+                ):
+                    group.append(row)
+                    placed = True
+                    break
+        if not placed:
+            groups.append([row])
+
+    merged = []
+    for group in groups:
+        canonical = group[0]
+        evidence = []
+        seen = set()
+        for member in group:
+            for entry in evidence_by_item.get(member[0], []):
+                key = (
+                    entry["category"],
+                    entry["id"],
+                    entry["title"],
+                    entry["url"],
+                    entry["excerpt"],
+                )
+                if key not in seen:
+                    seen.add(key)
+                    evidence.append(entry)
+        sources, categories, count = _evidence_stats(evidence)
+        group_score = _score(
+            canonical[1],
+            canonical[2],
+            sources,
+            categories,
+            count,
+            canonical[4],
+            reference_now,
+        )
+        merged.append(
+            (
+                _expired(canonical[4], canonical[3], reference_now),
+                -group_score,
+                -canonical[4],
+                canonical[0],
+                _public_item(
+                    canonical,
+                    evidence,
+                    reference_now,
+                    score=group_score,
+                    duplicate_ids=[member[0] for member in group[1:]],
+                ),
+            )
+        )
+    merged.sort(key=lambda entry: entry[:4])
+    return [entry[4] for entry in merged[:limit]], active_total, expired_total
 
 
 def _due(db, now, limit):
@@ -367,6 +539,8 @@ def run(path, actor, action, args, on_accept=None):
     if action == "rules":
         return {
             "review_required": True,
+            "stale_after_days": STALE_PENDING_DAYS,
+            "digest_limit": DIGEST_LIMIT,
             "rules": [
                 {
                     "kind": "commitment",
@@ -407,7 +581,14 @@ def _dispatch(db, actor, action, args, now, on_accept):
             ).fetchone()
             if not subscription:
                 _fail("unknown subscription_id")
-        extracted = added = evidence_added = 0
+        # Materialize stale pending rows as expired. Nothing is deleted:
+        # evidence stays and review by id still works for expired rows.
+        expired_swept = db.execute(
+            """UPDATE radar_items SET status='expired'
+               WHERE status='needs_review' AND created_at < ?""",
+            (now - STALE_PENDING_SECONDS,),
+        ).rowcount
+        extracted = added = evidence_added = consolidated = 0
         for raw in sources:
             category, source_id, source_title, text, url = _source(raw)
             if subscription:
@@ -437,14 +618,34 @@ def _dispatch(db, actor, action, args, now, on_accept):
                 if row:
                     item_id = row[0]
                 else:
-                    item_id = uuid.uuid4().hex
-                    db.execute(
-                        """INSERT INTO radar_items
-                           (id,kind,title,dedup_key,status,created_by,created_at)
-                           VALUES(?,?,?,?,'needs_review',?,?)""",
-                        (item_id, kind, sentence, key, actor, now),
-                    )
-                    added += 1
+                    # Consolidate near duplicates into the best pending
+                    # match instead of raising a second review card. The
+                    # new wording is kept as evidence on the canonical row.
+                    tokens = set(_tokens(sentence))
+                    best = None
+                    for cand_id, cand_title, cand_created, cand_evidence in db.execute(
+                        """SELECT i.id,i.title,i.created_at,
+                           (SELECT count(*) FROM radar_evidence e WHERE e.item_id=i.id)
+                           FROM radar_items i
+                           WHERE i.kind=? AND i.status='needs_review'""",
+                        (kind,),
+                    ).fetchall():
+                        if _near_duplicate(set(_tokens(cand_title)), tokens):
+                            rank = (-cand_evidence, cand_created, cand_id)
+                            if best is None or rank < best[0]:
+                                best = (rank, cand_id)
+                    if best is not None:
+                        item_id = best[1]
+                        consolidated += 1
+                    else:
+                        item_id = uuid.uuid4().hex
+                        db.execute(
+                            """INSERT INTO radar_items
+                               (id,kind,title,dedup_key,status,created_by,created_at)
+                               VALUES(?,?,?,?,'needs_review',?,?)""",
+                            (item_id, kind, sentence, key, actor, now),
+                        )
+                        added += 1
                 if db.execute(
                     """INSERT OR IGNORE INTO radar_evidence
                        (item_id,category,source_id,source_title,url,excerpt,subscription_id)
@@ -474,18 +675,32 @@ def _dispatch(db, actor, action, args, now, on_accept):
             "extracted": extracted,
             "added": added,
             "duplicates": extracted - added,
+            "consolidated": consolidated,
+            "expired": expired_swept,
             "evidence_added": evidence_added,
             "subscription_id": subscription_id,
         }
 
     if action == "inbox":
-        items = _pending(db, _limit(args))
-        total = db.execute(
-            "SELECT count(*) FROM radar_items WHERE status='needs_review'"
-        ).fetchone()[0]
+        include_expired = args.get("include_expired", False)
+        consolidate = args.get("consolidate", True)
+        if type(include_expired) is not bool or type(consolidate) is not bool:
+            _fail("include_expired and consolidate must be booleans")
+        reference_now = now
+        items, active, expired = _ranked_pending(
+            db,
+            reference_now,
+            _limit(args),
+            include_expired=include_expired,
+            consolidate=consolidate,
+        )
+        # Full human review access is preserved: expired rows stay listed
+        # here on request (and every row stays reviewable by id).
+        total = active + expired if include_expired else active
         return {
             "items": items,
             "total": total,
+            "expired": expired,
             "review_required": bool(total),
             "review_action": {
                 "action": "review",
@@ -499,21 +714,22 @@ def _dispatch(db, actor, action, args, now, on_accept):
         if decision not in ("accept", "dismiss"):
             _fail("decision must be accept or dismiss")
         status = "accepted" if decision == "accept" else "dismissed"
+        reference_now = now
         row = db.execute(
             """SELECT id,kind,title,status,created_at FROM radar_items
-               WHERE id=? AND status='needs_review'""",
+               WHERE id=? AND status IN ('needs_review','expired')""",
             (item_id,),
         ).fetchone()
         if not row:
             _fail("unknown or already reviewed item")
-        candidate = _item(db, row)
+        candidate = _item(db, row, reference_now)
         accept_result = None
         if decision == "accept" and on_accept is not None:
             candidate["status"] = status
             accept_result = on_accept(candidate)
         changed = db.execute(
             """UPDATE radar_items SET status=?,reviewed_by=?,reviewed_at=?
-               WHERE id=? AND status='needs_review'""",
+               WHERE id=? AND status IN ('needs_review','expired')""",
             (status, actor, now, item_id),
         ).rowcount
         if not changed:
@@ -523,7 +739,7 @@ def _dispatch(db, actor, action, args, now, on_accept):
             (item_id,),
         ).fetchone()
         result = {
-            "item": _item(db, row),
+            "item": _item(db, row, reference_now),
             "reviewed_by": actor,
             "reviewed_at": _iso(now),
         }
@@ -602,16 +818,20 @@ def _dispatch(db, actor, action, args, now, on_accept):
 
     if action == "digest":
         limit = _limit(args)
-        items = _pending(db, limit)
+        reference_now = now
+        # Highly selective: only the top DIGEST_LIMIT consolidated,
+        # non-expired suggestions, regardless of the caller's limit.
+        items, active, expired = _ranked_pending(
+            db, reference_now, min(limit, DIGEST_LIMIT)
+        )
         due = _due(db, now, limit)
         return {
             "generated_at": _iso(now),
             "items": items,
             "due": due,
             "counts": {
-                "review": db.execute(
-                    "SELECT count(*) FROM radar_items WHERE status='needs_review'"
-                ).fetchone()[0],
+                "review": active,
+                "expired": expired,
                 "research": db.execute(
                     "SELECT count(*) FROM radar_subscriptions WHERE next_due<=?",
                     (now,),
