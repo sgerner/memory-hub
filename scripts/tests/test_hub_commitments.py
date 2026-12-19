@@ -60,6 +60,19 @@ def accept(home):
     return wid, card
 
 
+def test_project_goal_has_one_quiet_weekly_review_until_progress(home, monkeypatch):
+    monkeypatch.setattr(work_items, "_utc_now", lambda: NOW.isoformat())
+    wid = create(home, kind="objective", metadata={"project":"Atlas"}, next_step="Call supplier")
+    assert not collect(home)["work"]["items"]
+    snapshot = collect(home, NOW+timedelta(days=7))["work"]
+    item, = snapshot["items"]
+    assert item["key"] == wid and item["project"] == "Atlas"
+    assert "week" in item["reason"] and item["next_step"] == "Call supplier"
+    assert item["revision"] == collect(home, NOW+timedelta(days=9))["work"]["items"][0]["revision"]
+    create(home, kind="objective", due_date="2026-12-22")
+    assert "due on" in collect(home)["work"]["items"][0]["reason"]
+
+
 def test_due_and_blocked_only_with_stable_revision_and_source_refs(home):
     waiting = create(home, due_date="2026-12-19T15:00Z", metadata={"direction": "waiting"},
                      next_step="Check the result", evidence_pointers=[

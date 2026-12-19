@@ -58,7 +58,7 @@ def _work_rows(path):
     with _read(path) as db:
         db.row_factory = sqlite3.Row
         rows = db.execute(f"""
-            SELECT id, title, due_date, status, next_step, metadata_json, evidence_json
+            SELECT id, kind, title, due_date, status, next_step, metadata_json, evidence_json, updated_at
             FROM work_items WHERE status NOT IN ({work_items._BRIEF_TERMINAL_STATUSES_SQL})
             ORDER BY due_date IS NULL, due_date, id LIMIT ?
         """, (MAX_ROWS + 1,)).fetchall()
@@ -110,6 +110,16 @@ def _work_item(row, accepted, today):
         priority, event = 3, "blocked"
         reason = "This work is blocked."
         step = step or "Identify who can remove the blocker."
+    elif row["kind"] == "objective" and row["status"] in ("open", "active", "in_progress", "pending"):
+        if due and (date.fromisoformat(due) - date.fromisoformat(today)).days <= 3:
+            priority, event = 3, "approaching"
+            reason = f"This goal is due on {due}."
+        elif (date.fromisoformat(today) - date.fromisoformat(row["updated_at"][:10])).days >= 7:
+            priority, event = 2, "review-" + row["updated_at"][:10]
+            reason = "The goal has no recorded update in a week. Progress outside the Hub is unknown."
+        else:
+            return None
+        step = step or "Choose one next action, update the date or close the goal."
     else:
         return None
 
@@ -119,8 +129,11 @@ def _work_item(row, accepted, today):
     evidence += _refs(*(reversed(card["evidence"]) if card else []), *json.loads(row["evidence_json"]))
     # Do not re-alert on an unrelated work edit, a new copy of the same mail, or another overdue day.
     revision = _revision(event, due, blocked, direction, card.get("due_date") if event == "updated" else None)
-    return dict(key=row["id"], work_id=row["id"], title=title, priority=priority, reason=reason,
+    item = dict(key=row["id"], work_id=row["id"], title=title, priority=priority, reason=reason,
                 next_step=step, due_date=due, revision=revision, evidence=evidence[:20])
+    if isinstance(meta.get("project"), str) and _text(meta["project"], 150):
+        item["project"] = _text(meta["project"], 150)
+    return item
 
 
 def _pending(db, now):

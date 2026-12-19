@@ -12,7 +12,17 @@ case "${1:-}" in
         if [[ -n "${HUB_AGENT_URL:-}" ]]; then
             export HUB_AGENT_URL
         fi
-        exec python3 scripts/hub-pump.py --history-batches 3 --limit 100
+        pump=(python3 -B scripts/hub-pump.py --history-batches 3 --limit 100)
+        if [[ ! -f "$HUB_HOME/proactive.enabled" || -L "$HUB_HOME/proactive.enabled" ]]; then
+            exec "${pump[@]}"
+        fi
+        if "${pump[@]}"; then
+            exec python3 -B scripts/hub-proactive.py
+        else
+            result=$?
+            python3 -B scripts/hub-proactive.py --pump-failed --no-drafts || true
+            exit "$result"
+        fi
         ;;
     headers)
         exec 9>"$HUB_HOME/.repair.lock"
