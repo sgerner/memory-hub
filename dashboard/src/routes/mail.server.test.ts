@@ -18,6 +18,10 @@ describe('mail route +page.server.ts', () => {
 	const originalGatewayToken = process.env.MEMORY_GATEWAY_TOKEN;
 	const originalMailToken = process.env.MEMORY_MAIL_ADMIN_TOKEN;
 	const calls: Call[] = [];
+	const waves: string[][] = [];
+	let waveOpen = false;
+	let fetchDelayMs = 0;
+	let accountsOverride: (() => Response) | null = null;
 
 	const json = (body: unknown, status = 200) =>
 		new Response(JSON.stringify(body), {
@@ -46,7 +50,23 @@ describe('mail route +page.server.ts', () => {
 				auth: String(new Headers(init?.headers).get('authorization')),
 				body
 			});
-			if (urlStr.endsWith('/v1/mail/accounts')) return json({ accounts: ['work'] });
+			const action = urlStr.split('/v1/mail/')[1];
+			if (action) {
+				if (!waveOpen) {
+					waveOpen = true;
+					waves.push([]);
+					queueMicrotask(() => {
+						waveOpen = false;
+					});
+				}
+				waves[waves.length - 1].push(action);
+			}
+			if (fetchDelayMs > 0) {
+				await new Promise((resolve) => setTimeout(resolve, fetchDelayMs));
+			}
+			if (urlStr.endsWith('/v1/mail/accounts')) {
+				return accountsOverride ? accountsOverride() : json({ accounts: ['work'] });
+			}
 			if (urlStr.endsWith('/v1/mail/list')) {
 				return json({
 					messages: [
@@ -233,5 +253,134 @@ describe('mail route +page.server.ts', () => {
 			{ account: 'work', memory_id: 'e1' }
 		);
 		assert.equal(typeof calls[0].body.request_id, 'string');
+	});
+
+	it('reuses remembered default account in 1 wave on subsequent /mail loads and post-action reloads', async () => {
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on('unhandledRejection', onUnhandled);
+		fetchDelayMs = 50;
+		try {
+			calls.length = 0;
+			waves.length = 0;
+			const headers: Record<string, string> = {};
+			const startedAt = performance.now();
+			const warm = await load({
+				url: new URL('http://localhost/mail'),
+				setHeaders: (value) => Object.assign(headers, value)
+			});
+			const warmElapsedMs = performance.now() - startedAt;
+
+			assert.deepEqual(waves, [['accounts', 'list', 'history']]);
+			assert.ok(warmElapsedMs < 95, `expected 1-wave warm load < 95ms, got ${warmElapsedMs.toFixed(1)}ms`);
+			assert.equal(warm.account, 'work');
+			assert.equal(headers['cache-control'], 'private, no-store');
+
+			await actions.archive(formEvent({ account: 'work', memory_id: 'e1' }));
+
+			calls.length = 0;
+			waves.length = 0;
+			const reloadStart = performance.now();
+			const reloaded = await load({
+				url: new URL('http://localhost/mail?draft_id=draft-9'),
+				setHeaders: () => {}
+			});
+			const reloadElapsedMs = performance.now() - reloadStart;
+
+			assert.deepEqual(waves, [['accounts', 'list', 'history', 'preview']]);
+			assert.ok(reloadElapsedMs < 95, `expected 1-wave post-action reload < 95ms, got ${reloadElapsedMs.toFixed(1)}ms`);
+			assert.equal(reloaded.account, 'work');
+			assert.equal((reloaded.preview as { draft_id?: string } | null)?.draft_id, 'draft-9');
+			assert.deepEqual(unhandled, []);
+		} finally {
+			fetchDelayMs = 0;
+			accountsOverride = null;
+			process.off('unhandledRejection', onUnhandled);
+		}
+	});
+
+	it('updates, preserves, and clears the remembered default account across backend changes and errors', async () => {
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on('unhandledRejection', onUnhandled);
+		fetchDelayMs = 50;
+		try {
+			// Default account changes from 'work' to 'personal': 2-wave fallback updates the hint.
+			accountsOverride = () => json({ accounts: ['personal', 'work'] });
+			calls.length = 0;
+			waves.length = 0;
+			const switched = await load({
+				url: new URL('http://localhost/mail'),
+				setHeaders: () => {}
+			});
+			assert.deepEqual(waves, [
+				['accounts', 'list', 'history'],
+				['list', 'history']
+			]);
+			assert.equal(switched.account, 'personal');
+
+			// Subsequent default load uses the refreshed 'personal' hint in 1 wave.
+			calls.length = 0;
+			waves.length = 0;
+			const warmPersonal = await load({
+				url: new URL('http://localhost/mail'),
+				setHeaders: () => {}
+			});
+			assert.deepEqual(waves, [['accounts', 'list', 'history']]);
+			assert.equal(warmPersonal.account, 'personal');
+			assert.equal(calls[1].body.account, 'personal');
+
+			// Transient accounts failure leaves the remembered hint intact without unhandled rejections.
+			accountsOverride = () => json({ detail: 'Accounts temporarily down' }, 503);
+			calls.length = 0;
+			waves.length = 0;
+			const errored = await load({
+				url: new URL('http://localhost/mail'),
+				setHeaders: () => {}
+			});
+			assert.deepEqual(waves, [['accounts', 'list', 'history']]);
+			assert.deepEqual(errored.accounts, []);
+			assert.equal(errored.backendError, 'Accounts temporarily down');
+
+			// Recovery still runs in 1 wave using the preserved 'personal' hint.
+			accountsOverride = () => json({ accounts: ['personal', 'work'] });
+			calls.length = 0;
+			waves.length = 0;
+			const recovered = await load({
+				url: new URL('http://localhost/mail'),
+				setHeaders: () => {}
+			});
+			assert.deepEqual(waves, [['accounts', 'list', 'history']]);
+			assert.equal(recovered.account, 'personal');
+
+			// Authoritative empty accounts clears the hint.
+			accountsOverride = () => json({ accounts: [] });
+			calls.length = 0;
+			waves.length = 0;
+			const empty = await load({
+				url: new URL('http://localhost/mail'),
+				setHeaders: () => {}
+			});
+			assert.deepEqual(waves, [['accounts', 'list', 'history'], ['history']]);
+			assert.deepEqual(empty.accounts, []);
+			assert.equal(empty.account, null);
+			assert.equal(empty.backendError, null);
+
+			// Next load after accounts return runs in 2 waves (cold start) since hint was cleared.
+			accountsOverride = () => json({ accounts: ['work'] });
+			calls.length = 0;
+			waves.length = 0;
+			const cold = await load({
+				url: new URL('http://localhost/mail'),
+				setHeaders: () => {}
+			});
+			assert.deepEqual(waves, [['accounts'], ['list', 'history']]);
+			assert.equal(cold.account, 'work');
+			assert.deepEqual(unhandled, []);
+		} finally {
+			fetchDelayMs = 0;
+			accountsOverride = null;
+			process.off('unhandledRejection', onUnhandled);
+		}
 	});
 });

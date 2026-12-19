@@ -23,6 +23,8 @@ const post: MailPost = async (action, payload) =>
 		body: JSON.stringify(payload)
 	});
 
+let lastDefaultAccount: string | null = null;
+
 export const load: PageServerLoad = async (event) => {
 	// Defense in depth alongside the hook: mail pages/data are never cached.
 	event.setHeaders?.({
@@ -30,7 +32,15 @@ export const load: PageServerLoad = async (event) => {
 		'referrer-policy': 'no-referrer',
 		'x-content-type-options': 'nosniff'
 	});
-	return { ...(await loadMailPage(post, event.url.searchParams)), nonce: newMailRequestId() };
+	const data = await loadMailPage(post, event.url.searchParams, {
+		defaultAccountHint: lastDefaultAccount
+	});
+	if (data.accounts.length > 0) {
+		lastDefaultAccount = data.accounts[0];
+	} else if (!data.backendError) {
+		lastDefaultAccount = null;
+	}
+	return { ...data, nonce: newMailRequestId() };
 };
 
 type DraftValues = {
