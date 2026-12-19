@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import dataclasses
 import errno
 import fcntl
 import hashlib
@@ -62,8 +63,15 @@ DEFAULT_READ_LIMIT = MAX_READ_LIMIT
 _LOCK_TIMEOUT_SECONDS = 5.0
 _UTF8_CACHE_MAX_ENTRIES = 8_192
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _CacheEntry:
+    valid: bool
+    size: int | None = None
+    sha256: str | None = None
+
+
 _UTF8_CACHE_LOCK = threading.Lock()
-_UTF8_VALIDATION_CACHE: collections.OrderedDict[tuple[object, ...], bool] = (
+_UTF8_VALIDATION_CACHE: collections.OrderedDict[tuple[object, ...], _CacheEntry] = (
     collections.OrderedDict()
 )
 
@@ -320,7 +328,7 @@ def _validation_cache_key(info: os.stat_result) -> tuple[object, ...]:
     return (*_snapshot(info), info.st_uid, info.st_gid)
 
 
-def _cache_get(key: tuple[object, ...]) -> bool | None:
+def _cache_get(key: tuple[object, ...]) -> _CacheEntry | None:
     with _UTF8_CACHE_LOCK:
         result = _UTF8_VALIDATION_CACHE.get(key)
         if result is not None:
@@ -328,9 +336,9 @@ def _cache_get(key: tuple[object, ...]) -> bool | None:
         return result
 
 
-def _cache_set(key: tuple[object, ...], valid: bool) -> None:
+def _cache_set(key: tuple[object, ...], entry: _CacheEntry) -> None:
     with _UTF8_CACHE_LOCK:
-        _UTF8_VALIDATION_CACHE[key] = valid
+        _UTF8_VALIDATION_CACHE[key] = entry
         _UTF8_VALIDATION_CACHE.move_to_end(key)
         while len(_UTF8_VALIDATION_CACHE) > _UTF8_CACHE_MAX_ENTRIES:
             _UTF8_VALIDATION_CACHE.popitem(last=False)
@@ -483,43 +491,47 @@ def _do_list(root_fd: int, args: dict[str, object]) -> dict:
     valid_count = 0
     with _locked(root_fd, exclusive=False):
         for name, info in _scan_candidates(root_fd):
+            cached = _cache_get(_validation_cache_key(info))
+            if cached is not None:
+                if not cached.valid:
+                    continue
+                if offset <= valid_count < page_end:
+                    files.append(
+                        {
+                            "name": name,
+                            "size": cached.size,
+                            "size_bytes": cached.size,
+                            "sha256": cached.sha256,
+                        }
+                    )
+                valid_count += 1
+                continue
+
+            try:
+                data, read_info = _read_existing(root_fd, name)
+            except (ValueError, OSError):
+                continue
+            try:
+                _decode(data)
+            except ValueError:
+                _cache_set(_validation_cache_key(read_info), _CacheEntry(valid=False))
+                continue
+            size = len(data)
+            digest = hashlib.sha256(data).hexdigest()
+            _cache_set(
+                _validation_cache_key(read_info),
+                _CacheEntry(valid=True, size=size, sha256=digest),
+            )
             if offset <= valid_count < page_end:
-                try:
-                    data, read_info = _read_existing(root_fd, name)
-                except (ValueError, OSError):
-                    continue
-                try:
-                    _decode(data)
-                except ValueError:
-                    _cache_set(_validation_cache_key(read_info), False)
-                    continue
-                _cache_set(_validation_cache_key(read_info), True)
                 files.append(
                     {
                         "name": name,
-                        "size": len(data),
-                        "size_bytes": len(data),
-                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "size": size,
+                        "size_bytes": size,
+                        "sha256": digest,
                     }
                 )
-                valid_count += 1
-            else:
-                cached = _cache_get(_validation_cache_key(info))
-                if cached is not None:
-                    if cached:
-                        valid_count += 1
-                    continue
-                try:
-                    data, read_info = _read_existing(root_fd, name)
-                except (ValueError, OSError):
-                    continue
-                try:
-                    _decode(data)
-                except ValueError:
-                    _cache_set(_validation_cache_key(read_info), False)
-                    continue
-                _cache_set(_validation_cache_key(read_info), True)
-                valid_count += 1
+            valid_count += 1
     total = valid_count
     end = offset + len(files)
     next_offset = end if end < total else None

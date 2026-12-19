@@ -18,6 +18,10 @@ import {
 
 export type MailPost = (action: string, payload: Record<string, unknown>) => Promise<unknown>;
 
+export type LoadMailPageOptions = {
+	defaultAccountHint?: string | null;
+};
+
 export type MailPageData = {
 	accounts: string[];
 	account: string | null;
@@ -92,7 +96,8 @@ async function fetchAccountData(
  */
 export async function loadMailPage(
 	post: MailPost,
-	searchParams: { get(name: string): string | null }
+	searchParams: { get(name: string): string | null },
+	options?: LoadMailPageOptions
 ): Promise<MailPageData> {
 	const params = parseMailParams(searchParams);
 	const base: MailPageData = {
@@ -110,12 +115,14 @@ export async function loadMailPage(
 		compose: emptyCompose(params)
 	};
 
+	const speculativeAccount = params.account || options?.defaultAccountHint?.trim() || null;
+
 	let accounts: string[];
 	let speculative: Promise<AccountDataResults | null> | null = null;
 	try {
 		const accountsPromise = post('accounts', accountsPayload());
-		if (params.account) {
-			speculative = fetchAccountData(post, params.account, params).catch(() => null);
+		if (speculativeAccount) {
+			speculative = fetchAccountData(post, speculativeAccount, params).catch(() => null);
 		}
 		accounts = normalizeAccounts(await accountsPromise);
 	} catch (cause) {
@@ -141,7 +148,7 @@ export async function loadMailPage(
 	}
 
 	const { listResult, historyResult, previewResult } =
-		speculative && params.account && account === params.account
+		speculative && speculativeAccount && account === speculativeAccount
 			? ((await speculative) ?? (await fetchAccountData(post, account, params)))
 			: await fetchAccountData(post, account, params);
 
