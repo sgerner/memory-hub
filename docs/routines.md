@@ -93,3 +93,39 @@ to 25,000 rows, fetching one extra to detect truncation. Reviews also cap at
 forwards and the number of mailboxes with visible outgoing activity.
 
 Run `python3 -m pytest -q scripts/tests/test_hub_routines.py` offline.
+
+## Verify Farin intake without sharing a tenant key
+
+The optional bridge runs on the workstation already logged in to Farin.
+`python3 scripts/hub_farin.py --check` reads the local tenant CLI configuration
+from `~/.config/wazi/config.json` and issues only a projected GET for the most
+recent 31 days of expense documents, up to 1,000 rows. It refuses redirects,
+other hosts and oversized or incomplete responses. Use
+`python3 scripts/hub_farin.py --push <ssh-host>` for a single refresh after
+installing the scripts at `~/opt/stacks/memory-hub` on the personal host.
+
+The payload contains freshly salted keyed digests of the destination and
+forwarded Message-ID, coarse states, a timestamp, a collision count and
+the matching salt. These pseudonyms can be matched by someone who knows
+the originals. Treat the projection as private. The API key, addresses,
+company IDs, subjects, files, amounts and raw message IDs stay on the
+workstation. The host atomically replaces its private `farin-intake.json`.
+A route mapped to different companies is excluded. Only approved mailboxes
+with matching routes can be checked. Stale projections expire after 36 hours.
+
+The personal collector groups mailboxes by recurring destination and
+proposes one passive watch with example links. The coverage panel reports
+the replay and positive match counts before activation. After approval,
+the watch groups possible gaps for review. A classification confirms
+intake only. Only a posted status confirms posting. An absent reference
+is inconclusive, including when the workstation is offline. No forwarding,
+submission, payment or retry is performed.
+
+To refresh alongside an existing personal backup, add this optional drop-in
+to that host's `personal-backup@` service instance. A failed intake refresh
+does not fail or roll back a backup.
+
+```ini
+[Service]
+ExecStartPost=-/usr/bin/python3 -B %h/code/memory-hub/scripts/hub_farin.py --push %I
+```
