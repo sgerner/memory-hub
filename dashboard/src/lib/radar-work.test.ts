@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { draftTrackedWork, dueDateLabel, followUpMessage, summarizeTrackedWork, trackedWorkKind } from './radar-work.ts';
+import { draftTrackedWork, dueDateLabel, followUpMessage, parseEvidencePointers, summarizeTrackedWork, trackedWorkKind } from './radar-work.ts';
 
 test('trackedWorkKind mirrors the backend accept mapping', () => {
 	assert.equal(trackedWorkKind('commitment'), 'commitment');
@@ -78,4 +78,48 @@ test('follow-up composes both fields with the work context', () => {
 	assert.match(draft.body, /Check the revised terms/);
 	assert.match(draft.body, /2027-01-15/);
 	assert.match(followUpMessage({title:'Deposit'}).body, /where things stand/);
+});
+
+test('parseEvidencePointers normalizes strings and objects into deduplicated safe memory links', () => {
+	const links = parseEvidencePointers([
+		'emails:msg-1',
+		' documents : doc_4 ',
+		{ category: 'obsidian', id: 'renewal-notes' },
+		{ category: 'agent', id: 42 },
+		{ category: 'code', id: 'repo_1' },
+		'emails:msg-1',
+		{ category: 'documents', id: 'doc_4' }
+	]);
+	assert.deepEqual(links, [
+		{ category: 'emails', id: 'msg-1', label: 'emails:msg-1', href: '/memories/emails/msg-1' },
+		{ category: 'documents', id: 'doc_4', label: 'documents:doc_4', href: '/memories/documents/doc_4' },
+		{ category: 'obsidian', id: 'renewal-notes', label: 'obsidian:renewal-notes', href: '/memories/obsidian/renewal-notes' },
+		{ category: 'agent', id: '42', label: 'agent:42', href: '/memories/agent/42' },
+		{ category: 'code', id: 'repo_1', label: 'code:repo_1', href: '/memories/code/repo_1' }
+	]);
+});
+
+test('parseEvidencePointers rejects unsafe IDs, URLs, non-allowlisted categories, and malformed entries', () => {
+	const links = parseEvidencePointers([
+		'https://evil.example/phish',
+		'javascript:alert(1)',
+		'contacts:person-1',
+		'calendar:evt-1',
+		'emails:../secret',
+		'documents:doc/nested',
+		'obsidian:note with spaces',
+		'emails:a:b',
+		':missing-category',
+		'emails:',
+		{ category: 'contacts', id: 'person-1' },
+		{ category: 'emails', id: '../escape' },
+		{ category: 'emails', id: '' },
+		{ category: 'emails', id: Number.NaN },
+		null,
+		undefined,
+		123
+	]);
+	assert.deepEqual(links, []);
+	assert.deepEqual(parseEvidencePointers(null), []);
+	assert.deepEqual(parseEvidencePointers('emails:msg-1'), []);
 });

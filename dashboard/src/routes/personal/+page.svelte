@@ -24,6 +24,13 @@
 	let moreOpen = $state(false);
 	let detailsEl = $state<HTMLDetailsElement | null>(null);
 	let summaryEl = $state<HTMLElement | null>(null);
+	let dismissedInspectedForm = $state.raw<unknown>(null);
+
+	const inspectedWork = $derived(
+		data.view === 'Today' && form?.inspectedWork && dismissedInspectedForm !== form
+			? form.inspectedWork
+			: null
+	);
 
 	const askExplanation = $derived(data.view === 'Ask' ? form?.answer?.explanation : null);
 	const recallDiagnostics = $derived(formatRecallDiagnostics(askExplanation));
@@ -340,6 +347,7 @@
 				{@const itemHeadingId=`personal-item-${toDomIdSlug(item.id || itemLabel, i)}-title`}
 				{@const itemDueLabel=data.view==='Today' ? dueDateLabel(item.due_date, todayIso) : null}
 				{@const itemDraft=data.view==='Inbox' ? draftTrackedWork({kind:item.kind, title:itemHeading, evidence:item.evidence}) : null}
+				{@const isInspected=Boolean(data.view==='Today' && inspectedWork && item.id && inspectedWork.id === item.id)}
 				<article class="py-10" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
 					{#if meta || item.provenance || scoreSummary?.label || (data.view === 'Inbox' && item.expired)}
 						<div class="flex flex-wrap items-center justify-between gap-2">
@@ -365,14 +373,18 @@
 					{#if item.projects?.length || item.people?.length}
 						<p class="mt-3 text-sm text-surface-300">{[...(item.projects || []), ...(item.people || [])].join(' · ')}</p>
 					{/if}
-					{#if data.view==='Today' && item.version}
+					{#if data.view==='Today' && (item.version || item.id)}
 						<form method="POST" class="my-3 flex flex-wrap gap-2">
-							<input type="hidden" name="intent" value="finish"/>
 							<input type="hidden" name="id" value={item.id}/>
-							<input type="hidden" name="version" value={item.version}/>
-							<button type="button" class="btn preset-tonal" aria-label={contextualActionLabel('Draft follow-up', itemLabel)}
-								onclick={() => goto('/mail#compose', {state:{followUp:followUpMessage(item)}})}>Draft follow-up</button>
-							<button class="btn preset-tonal-success" aria-label={contextualActionLabel('Mark complete', itemLabel)}>Mark complete</button>
+							{#if item.version}
+								<input type="hidden" name="version" value={item.version}/>
+								<button type="button" class="btn preset-tonal" aria-label={contextualActionLabel('Draft follow-up', itemLabel)}
+									onclick={() => goto('/mail#compose', {state:{followUp:followUpMessage(item)}})}>Draft follow-up</button>
+								<button name="intent" value="finish" class="btn preset-tonal-success" aria-label={contextualActionLabel('Mark complete', itemLabel)}>Mark complete</button>
+							{/if}
+							{#if item.id}
+								<button name="intent" value="inspect" class="btn {isInspected ? 'preset-tonal-primary' : 'preset-tonal'}" aria-expanded={isInspected} aria-label={contextualActionLabel('Inspect evidence', itemLabel)}>Inspect evidence</button>
+							{/if}
 						</form>
 					{/if}
 					{#if data.view==='Today' && (item.next_step || itemDueLabel || item.owner)}
@@ -383,6 +395,50 @@
 							{#if itemDueLabel && item.owner}<span aria-hidden="true"> · </span>{/if}
 							{#if item.owner}<span>Owner: {item.owner}</span>{/if}
 						</p>
+					{/if}
+					{#if isInspected && inspectedWork}
+						<section
+							aria-label={contextualActionLabel('Supporting evidence', itemLabel)}
+							data-testid="today-evidence-panel"
+							class="mt-4 space-y-2.5 rounded-lg border border-surface-800 bg-surface-900/50 p-4"
+						>
+							<div class="flex items-center justify-between gap-2">
+								<h3 class="text-xs font-medium text-surface-300">Supporting evidence</h3>
+								<button
+									type="button"
+									onclick={() => (dismissedInspectedForm = form)}
+									aria-label={contextualActionLabel('Hide supporting evidence', itemLabel)}
+									class="text-xs font-medium text-surface-400 hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+								>
+									Hide
+								</button>
+							</div>
+							{#if inspectedWork.error}
+								<p class="text-sm text-surface-300" data-testid="today-evidence-error">{inspectedWork.error}</p>
+							{:else}
+								{#if inspectedWork.description}
+									<p class="text-sm leading-6 text-surface-300" data-testid="today-evidence-description">{inspectedWork.description}</p>
+								{/if}
+								{#if inspectedWork.evidencePointers.length > 0}
+									<ul class="space-y-1.5" data-testid="today-evidence-links">
+										{#each inspectedWork.evidencePointers as source}
+											<li>
+												<a
+													href={source.href}
+													aria-label={contextualActionLabel(source.label, itemLabel)}
+													class="inline-flex items-center gap-1 text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+												>
+													<span>{source.label}</span>
+													<span aria-hidden="true">↗</span>
+												</a>
+											</li>
+										{/each}
+									</ul>
+								{:else}
+									<p class="text-sm text-surface-400" data-testid="today-evidence-empty">No supporting sources are attached to this work item.</p>
+								{/if}
+							{/if}
+						</section>
 					{/if}
 					{#if item.text}<p class="mt-4 max-w-3xl text-sm leading-7 text-surface-300">{item.text.slice(0,360)}</p>{/if}
 					{#if href}<p class="mt-5"><a href={href} aria-label={contextualActionLabel('Open source', itemHeading)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Open source <span aria-hidden="true">↗</span></a></p>{/if}

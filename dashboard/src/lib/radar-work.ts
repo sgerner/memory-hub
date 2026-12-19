@@ -10,6 +10,15 @@
 
 const MAX_EVIDENCE_POINTERS = 20;
 const DATE_PREFIX = /^\d{4}-\d{2}-\d{2}/;
+const EVIDENCE_CATEGORY_RE = /^(agent|emails|documents|obsidian|code)$/;
+const SAFE_EVIDENCE_ID_RE = /^[a-zA-Z0-9_-]+$/;
+
+export type EvidenceLink = {
+	category: string;
+	id: string;
+	label: string;
+	href: string;
+};
 
 export type TrackedWorkSummary = {
 	id: string | null;
@@ -112,4 +121,39 @@ export function followUpMessage(item: { title?: string; next_step?: string; due_
 	const date = clean(item.due_date).match(DATE_PREFIX)?.[0];
 	const timing = date ? '\n\nIs ' + date + ' still the right target date?' : '';
 	return { subject, body: 'Hi,\n\n' + context + ' ' + question + timing + '\n\nThanks,\nSteven' };
+}
+
+/**
+ * Parse stored work-item evidence pointers (`category:id` strings or structured objects)
+ * into deduplicated `/memories/{category}/{id}` links restricted to allowlisted reader
+ * categories and safe IDs.
+ */
+export function parseEvidencePointers(pointers: unknown): EvidenceLink[] {
+	if (!Array.isArray(pointers)) return [];
+	const seen = new Set<string>();
+	const links: EvidenceLink[] = [];
+	for (const entry of pointers) {
+		let category = '';
+		let id = '';
+		if (typeof entry === 'string') {
+			const trimmed = entry.trim();
+			const sep = trimmed.indexOf(':');
+			if (sep <= 0) continue;
+			category = trimmed.slice(0, sep).trim();
+			id = trimmed.slice(sep + 1).trim();
+		} else if (entry && typeof entry === 'object') {
+			const { category: rawCategory, id: rawId } = entry as { category?: unknown; id?: unknown };
+			if (typeof rawCategory === 'string') category = rawCategory.trim();
+			if (typeof rawId === 'string') id = rawId.trim();
+			else if (typeof rawId === 'number' && Number.isFinite(rawId)) id = String(rawId);
+		} else {
+			continue;
+		}
+		if (!EVIDENCE_CATEGORY_RE.test(category) || !SAFE_EVIDENCE_ID_RE.test(id)) continue;
+		const label = `${category}:${id}`;
+		if (seen.has(label)) continue;
+		seen.add(label);
+		links.push({ category, id, label, href: `/memories/${category}/${id}` });
+	}
+	return links;
 }

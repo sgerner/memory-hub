@@ -74,6 +74,36 @@ globalThis.fetch = async (input, init) => {
 				return new Response(null, { status: 422 });
 			return Response.json({status:'done'});
 		}
+		if (body.action === 'get') {
+			const id = body.args?.id;
+			if (id === 'work-1') {
+				return Response.json({
+					id: 'work-1',
+					title: 'Send the renewal summary',
+					description: 'Confirm updated terms from the renewal email before sending.',
+					evidence_pointers: [
+						'emails:msg-1',
+						{ category: 'documents', id: 'doc-4' },
+						'obsidian:renewal-notes',
+						'emails:msg-1',
+						'https://evil.example/phish',
+						'contacts:person-1',
+						'emails:../secret'
+					]
+				});
+			}
+			if (id === 'work-2') {
+				return Response.json({
+					id: 'work-2',
+					title: 'Circle back with the design team',
+					evidence_pointers: []
+				});
+			}
+			if (id === 'work-403') {
+				return Response.json({ detail: 'Forbidden' }, { status: 403 });
+			}
+			return Response.json({ detail: 'Upstream failure' }, { status: 502 });
+		}
 		return new Response(JSON.stringify({
 			as_of_utc: '2026-12-18', unresolved: 2,
 			items: [
@@ -179,6 +209,58 @@ test('Radar inbox drafts tracked work, accept confirms it, and Today shows follo
 	assert.match(todayHtml, /Owner: steven/);
 	assert.match(todayHtml, /Next step: Book thirty minutes/);
 	assert.match(todayHtml, /Due 2999-01-01/);
+	assert.match(todayHtml, /aria-label="Inspect evidence: Send the renewal summary"/);
+	assert.match(todayHtml, /aria-label="Inspect evidence: Circle back with the design team"/);
+	assert.doesNotMatch(todayHtml, /data-testid="today-evidence-panel"/, 'evidence panel stays collapsed until inspected');
+
+	const postInspect = (id) =>
+		fetch(`${baseUrl}/personal?view=Today`, {
+			method: 'POST',
+			headers: {
+				authorization: authHeader,
+				origin: baseUrl,
+				accept: 'text/html',
+				'content-type': 'application/x-www-form-urlencoded'
+			},
+			body: new URLSearchParams({ intent: 'inspect', id }).toString()
+		});
+
+	// Inspect item with evidence pointers: renders validated deduplicated links and description, filters unsafe pointers.
+	const inspectRes = await postInspect('work-1');
+	assert.equal(inspectRes.status, 200, serverLog());
+	const inspectHtml = await inspectRes.text();
+	assert.match(inspectHtml, /data-testid="today-evidence-panel"/);
+	assert.match(inspectHtml, /Supporting evidence/);
+	assert.match(inspectHtml, /Confirm updated terms from the renewal email before sending\./);
+	assert.match(inspectHtml, /href="\/memories\/emails\/msg-1"/);
+	assert.match(inspectHtml, /href="\/memories\/documents\/doc-4"/);
+	assert.match(inspectHtml, /href="\/memories\/obsidian\/renewal-notes"/);
+	assert.equal((inspectHtml.match(/href="\/memories\/emails\/msg-1"/g) || []).length, 1, 'duplicate pointers are deduplicated');
+	assert.doesNotMatch(inspectHtml, /evil\.example/);
+	assert.doesNotMatch(inspectHtml, /contacts\/person-1/);
+	assert.doesNotMatch(inspectHtml, /\.\.\/secret/);
+
+	// Inspect item with empty evidence_pointers: renders explicit empty-evidence message.
+	const emptyInspectRes = await postInspect('work-2');
+	assert.equal(emptyInspectRes.status, 200, serverLog());
+	const emptyInspectHtml = await emptyInspectRes.text();
+	assert.match(emptyInspectHtml, /data-testid="today-evidence-empty"/);
+	assert.match(emptyInspectHtml, /No supporting sources are attached to this work item\./);
+
+	// Inspect when work.get returns HTTP 403: preserves Today list and shows clear permission message.
+	const forbiddenRes = await postInspect('work-403');
+	assert.equal(forbiddenRes.status, 403, serverLog());
+	const forbiddenHtml = await forbiddenRes.text();
+	assert.match(forbiddenHtml, /Send the renewal summary/);
+	assert.match(forbiddenHtml, /Circle back with the design team/);
+	assert.match(forbiddenHtml, /work\.get permission/);
+
+	// Inspect when work.get fails with HTTP 502: preserves Today list and shows clear fallback status message.
+	const errorRes = await postInspect('work-502');
+	assert.equal(errorRes.status, 502, serverLog());
+	const errorHtml = await errorRes.text();
+	assert.match(errorHtml, /Send the renewal summary/);
+	assert.match(errorHtml, /Could not load supporting evidence right now/);
 });
 
 const expiredStubSource = `
