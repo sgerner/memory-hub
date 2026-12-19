@@ -1207,7 +1207,8 @@ class MemoryService:
             )
 
         hop_document_limit = 512
-        if include_start:
+        # Without link hints, resolve the origin even when omitting it from the response.
+        if include_start or (resolved_supersedes_id is None and resolved_superseded_by_id is None):
             start = await self.get_memory(
                 category,
                 memory_id,

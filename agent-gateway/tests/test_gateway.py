@@ -4533,6 +4533,12 @@ def test_memory_history_include_start_false_skips_start_fetch_and_validates_link
     module.service.backend = backend
 
     with TestClient(module.app) as client:
+        resp = client.get("/v1/memories/code/2/history?include_start=false", headers=headers)
+        assert resp.status_code == 200
+        assert [row["id"] for row in resp.json()["items"]] == ["1", "3"]
+        missing = client.get("/v1/memories/code/missing/history?include_start=false", headers=headers)
+        assert missing.status_code == 404
+
         # Middle node with include_start=false and both hints: never fetches code/2
         backend.calls.clear()
         resp = client.get(
