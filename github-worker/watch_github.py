@@ -632,18 +632,24 @@ def _parse_next_link(link_header):
     return None, False
 
 
-def _github_api_get_page(url, token):
+def _github_api_get_page(url, token, if_none_match=None):
     try:
         headers = {
             "Accept": "application/vnd.github.v3+json",
             "Authorization": f"token {token}",
         }
+        if isinstance(if_none_match, str) and if_none_match.strip():
+            headers["If-None-Match"] = if_none_match.strip()
         response = github_session.get(url, headers=headers, timeout=20)
         status_code = getattr(response, "status_code", 200)
         response_headers = {
             str(k).lower(): str(v)
             for k, v in (getattr(response, "headers", None) or {}).items()
         }
+        raw_etag = response_headers.get("etag")
+        etag = raw_etag.strip() if isinstance(raw_etag, str) and raw_etag.strip() else None
+        if status_code == 304:
+            return None, None, False, etag, True
         body_text = getattr(response, "text", "") or ""
         if status_code == 429 or (
             status_code == 403
@@ -664,11 +670,11 @@ def _github_api_get_page(url, token):
         if status_code >= 400:
             detail = _response_error_detail(response, status_code)
             logger.error("GitHub API error on %s: %s", url, detail)
-            return None, None, False
+            return None, None, False, None, False
         if hasattr(response, "raise_for_status"):
             response.raise_for_status()
         next_url, invalid_next = _parse_next_link(response_headers.get("link"))
-        return response.json(), next_url, invalid_next
+        return response.json(), next_url, invalid_next, etag, False
     except TransientWorkerError:
         raise
     except Exception as exc:
@@ -677,17 +683,19 @@ def _github_api_get_page(url, token):
 
 
 def github_api_get(url, token):
-    payload, _, _ = _github_api_get_page(url, token)
+    payload, _, _, _, _ = _github_api_get_page(url, token)
     return payload
 
 
 _ORIGINAL_GITHUB_API_GET = github_api_get
 
 
-def github_api_iter_pages(url, token, max_pages=None, status=None):
+def github_api_iter_pages(url, token, max_pages=None, status=None, if_none_match=None):
     """Yield pages from a GitHub REST collection endpoint following RFC 5988 Link rel="next"."""
     if status is not None:
         status["complete"] = False
+        status["not_modified"] = False
+        status["etag"] = None
 
     if github_api_get is not _ORIGINAL_GITHUB_API_GET:
         if _shutdown_requested:
@@ -716,8 +724,18 @@ def github_api_iter_pages(url, token, max_pages=None, status=None):
             return
         visited.add(current_url)
 
-        payload, next_url, invalid_next = _github_api_get_page(current_url, token)
+        page_if_none_match = if_none_match if pages_fetched == 0 else None
+        payload, next_url, invalid_next, page_etag, not_modified = _github_api_get_page(
+            current_url, token, if_none_match=page_if_none_match
+        )
+        if pages_fetched == 0 and status is not None:
+            status["etag"] = page_etag
         pages_fetched += 1
+        if not_modified:
+            if status is not None:
+                status["complete"] = True
+                status["not_modified"] = True
+            return
         if payload is None:
             return
         yield payload
@@ -1147,13 +1165,33 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
         )
         max_pages = 1
 
+    etag_key = f"repo_issues_etag_{repo_id}"
+    raw_etag_entry = state.get(etag_key)
+    if_none_match = None
+    if isinstance(raw_etag_entry, dict):
+        stored_url = raw_etag_entry.get("url")
+        stored_etag = raw_etag_entry.get("etag")
+        if (
+            isinstance(stored_url, str)
+            and stored_url == issues_url
+            and isinstance(stored_etag, str)
+            and stored_etag.strip()
+        ):
+            if_none_match = stored_etag.strip()
+
     active_checkpointer = checkpointer if checkpointer is not None else StateCheckpointer(state, on_flush=_clear_pending_sidecar)
     indexed = 0
     highest_updated_at = since_watermark
     scan_complete = True
-    pagination_status = {"complete": False}
+    pagination_status = {"complete": False, "not_modified": False, "etag": None}
     try:
-        for issues_page in github_api_iter_pages(issues_url, token, max_pages=max_pages, status=pagination_status):
+        for issues_page in github_api_iter_pages(
+            issues_url,
+            token,
+            max_pages=max_pages,
+            status=pagination_status,
+            if_none_match=if_none_match,
+        ):
             if _shutdown_requested:
                 scan_complete = False
                 break
@@ -1250,6 +1288,13 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
         if scan_complete and highest_updated_at and state.get(watermark_key) != highest_updated_at:
             state[watermark_key] = highest_updated_at
             active_checkpointer.mark_dirty()
+
+        response_etag = pagination_status.get("etag")
+        if scan_complete and response_etag:
+            new_etag_entry = {"url": issues_url, "etag": response_etag}
+            if state.get(etag_key) != new_etag_entry:
+                state[etag_key] = new_etag_entry
+                active_checkpointer.mark_dirty()
 
         return indexed
     finally:
