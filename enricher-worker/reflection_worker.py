@@ -211,7 +211,7 @@ def mark_memory_reflected(memory_id, session=None):
     try:
         resp = active_session.post(
             f"{AGENTMEMORY_URL}/update",
-            json={"id": memory_id, "category": "agent", "metadata": {"reflected": True}},
+            json={"id": str(memory_id), "category": "agent", "metadata": {"reflected": True}},
             headers={"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"},
             timeout=30,
         )

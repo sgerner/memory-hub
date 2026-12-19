@@ -90,6 +90,7 @@ def run(mode, dry=False):
     except Exception:
         accounts = []
         out["unavailable"].append("mail service")
+    candidates = []
     with concurrent.futures.ThreadPoolExecutor(5) as pool:
         for account, rows in zip(accounts, pool.map(inbox, accounts)):
             if rows is None:
@@ -97,13 +98,16 @@ def run(mode, dry=False):
                 continue
             for key, row in rows:
                 if not urgent or (key not in old and not row["seen"]):
-                    out["untrusted_headers"].append(row)
-                if urgent:
+                    candidates.append((key, row))
+                elif urgent:
                     state[key] = now
-    out["untrusted_headers"].sort(key=lambda r: (r["seen"], r["hours_old"] or 0))
-    out["filtered_count"] = len(out["untrusted_headers"])
-    out["untrusted_headers"] = out["untrusted_headers"][:24]
+    candidates.sort(key=lambda pair: (pair[1]["seen"], pair[1]["hours_old"] or 0))
+    out["filtered_count"] = len(candidates)
+    selected = candidates[:24]
+    out["untrusted_headers"] = [row for _, row in selected]
     if urgent:
+        # Leave overflow eligible for the next alert.
+        state.update((key, now) for key, _ in selected)
         failures = hashlib.sha256(str(sorted(out["unavailable"])).encode()).hexdigest()
         if not out["unavailable"] or now - old.get(failures, 0) < 86400:
             out["unavailable"] = []

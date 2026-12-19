@@ -59,6 +59,37 @@ class _FakeResponse:
 
 
 class DocsWorkerTests(unittest.TestCase):
+    def test_extraction_retry_tracks_failures_and_retries_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            doc = root / "broken.pdf"
+            doc.touch()
+            state = root / "state.json"
+            state.write_text("{}")
+            status = root / "status.json"
+            settings = {"content_limit": 1000, "source_paths": []}
+            with (
+                patch.object(worker, "DOCS_DIR", tmp),
+                patch.object(worker, "STATE_PATH", str(state)),
+                patch.object(worker, "STATUS_PATH", str(status)),
+                patch.object(worker, "_extraction_retries", {}),
+                patch.object(worker, "extract_text", side_effect=[None, None, None, ""]) as read,
+            ):
+                for _ in range(3):
+                    worker.scan_directory(settings)
+                    failures = json.loads(status.read_text())["details"]["failed_files"]
+                    self.assertEqual(failures[0]["path"], str(doc))
+                self.assertEqual(read.call_count, 2)
+                signature, _ = worker._extraction_retries[str(doc)]
+                worker._extraction_retries[str(doc)] = (signature, 0)
+                worker.scan_directory(settings)
+                self.assertEqual(read.call_count, 3)
+                doc.write_bytes(b"changed")
+                worker.scan_directory(settings)
+                self.assertEqual(read.call_count, 4)
+                self.assertEqual(json.loads(status.read_text())["details"]["failed_files"], [])
+
+
     def test_missing_required_mount_defers_scan_before_state_changes(self):
         with patch.dict(os.environ, {"DOCS_REQUIRED_MOUNTS": "/data/ingest/remote"}), \
              patch.object(worker.os.path, "ismount", return_value=False), \
