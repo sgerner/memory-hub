@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { scopes, type OutcomePage, type Finding, type Summary, type Signal, type Watch } from './outcomes';
 import { env } from '$env/dynamic/private';
 import { fail } from '@sveltejs/kit';
 import type { ChronicleState, ChronicleVersion, TimelineFilters } from '$lib/chronicle-lineage';
@@ -34,7 +36,7 @@ type Row = {
 	id: string; title?: string; name?: string; text?: string; summary?: string; category?: string;
 	provenance?: string; recorded_at?: string; explanation?: HitExplanation | null;
 	kind?: string; occurred_at?: string; status?: string; actor?: string; query?: string;
-	next_step?: string; due_date?: string; owner?: string; version?: number;
+	direction?: string; revision?: string; next_step?: string; due_date?: string; owner?: string; version?: number;
 	expired?: boolean; expires_at?: string; duplicate_ids?: string[];
 	results?: {category:string; id:string; excerpt:string; title:string}[]; evidence?: {category:string; id:string; excerpt:string}[] | {signals:string[]; plan_age_days?:number};
 	body?: {name:string; root:string; operation:string; content:string; expectedSha256?:string};
@@ -57,17 +59,69 @@ async function call<T = Result>(tool:string, action:string, args:Record<string,u
 }
 
 const views: Record<string,string[]> = {
-	Today:['work','brief'], Inbox:['radar','inbox'], Ask:[], People:['atlas','people'],
+	Today:['work','brief'], Inbox:['radar','inbox'], Ask:[], Outcomes:[], People:['atlas','people'],
 	Projects:['atlas','projects'], Library:['atlas','sources'], Timeline:['atlas','timeline'],
 	Opportunities:['atlas','opportunities'], Research:['radar','subscriptions'],
 	Agents:['operations','summary'], Approvals:['changes','pending'], History:['changes','history']
 };
 
+const validId = (id:string) => /^[a-zA-Z0-9_.-]{1,128}$/.test(id);
+const validDate = (value:string) => /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+	Number.isFinite(Date.parse(value)) && new Date(value).toISOString().startsWith(value);
+
+async function loadOutcomes(params:URLSearchParams, today:boolean):Promise<OutcomePage> {
+	const id = params.get('item') || '';
+	const requested = params.get('section') || '';
+	const section = today ? 'today' : id ? 'detail'
+		: ['all','watches','coverage'].includes(requested) ? requested : 'open';
+	const feed = ['open','all'].includes(section) ? params.get('feed') || '' : '';
+	const result:OutcomePage = {
+		section, feed, page:null, watches:null, history:null, summary:null,
+		now:Math.floor(Date.now()/1000), requestId:randomUUID()
+	};
+	if (section === 'watches') {
+		const watches = await call<{items:Watch[]}>('outcomes','watches').catch(() => null);
+		if (Array.isArray(watches?.items)) {
+			// A discovered routine's query is an opaque routing key.
+			result.watches = watches.items.map(w => w.kind === 'routine' ? {...w,query:undefined} : w);
+		}
+		return result;
+	}
+
+	// Missing coverage or history must not make work or individual updates unavailable.
+	const summary = call<Summary>('outcomes','summary').catch(() => null);
+	if (section === 'detail' && validId(id)) {
+		const [item, history] = await Promise.all([
+			call<Finding>('outcomes','get',{id}).catch(() => null),
+			call<{items:Signal[]}>('outcomes','history',{id}).catch(() => null)
+		]);
+		if (item?.id === id) result.page = {items:[item],total:1};
+		if (Array.isArray(history?.items)) result.history = history.items;
+	} else if (section !== 'detail' && section !== 'coverage') {
+		const limit = today ? 3 : 100;
+		const page = await call<{items:Finding[];total:number}>('outcomes','list',{
+			limit, ...(section === 'all' ? {all:true} : {}), ...(feed ? {feed} : {})
+		}).catch(() => null);
+		if (Array.isArray(page?.items)) result.page = {items:page.items.slice(0,limit),total:page.total};
+	}
+	const overview = await summary;
+	if (Array.isArray(overview?.coverage)) result.summary = overview;
+	return result;
+}
+
 export const load:PageServerLoad = async ({url})=>{
 	const requested = url.searchParams.get('view') || 'Today';
 	const view = Object.hasOwn(views,requested) ? requested : 'Today';
 	const [tool,action] = views[view];
-	const base = {view,views:Object.keys(views)};
+	const base = {view,views:Object.keys(views),outcomes:null as OutcomePage | null};
+	if (view === 'Today' || view === 'Outcomes') {
+		const [outcomes, work] = await Promise.all([
+			loadOutcomes(url.searchParams,view === 'Today'),
+			view === 'Today' ? call(tool,action).catch(() => null) : {} as Result
+		]);
+		return {...base,outcomes,result:work ?? {} as Result,includeExpired:false,
+			chronicle:null,timelineFilters:null,error:work === null};
+	}
 	if (view === 'Timeline') {
 		const filters:Record<string,string> = {};
 		for (const key of ['person','project','query','category']) {
@@ -151,6 +205,51 @@ export const actions:Actions = {
 		const id = get('id'), query = get('query'), decision=get('decision');
 		try {
 			switch(get('intent')){
+				case 'outcomeMark': {
+					const revision = get('revision'), event = get('event');
+					const hours = Number(get('hours') || 24);
+					if (!validId(id) || !validId(revision) ||
+						!['done','snooze','dismiss','helpful','irrelevant'].includes(event) ||
+						(event === 'snooze' && ![1,24,168].includes(hours))) {
+						return fail(400,{message:'Choose an update and a valid action.'});
+					}
+					const response = await call<{recorded:boolean}>('outcomes','mark',{
+						id,revision,event,...(event === 'snooze' ? {hours} : {})
+					});
+					if (!response.recorded) return fail(409,{message:'Refresh the update before trying again.'});
+					return {message:event === 'done' ? 'Update marked done. Tracked work is unchanged.'
+						: event === 'snooze' ? 'Update snoozed.'
+						: event === 'dismiss' ? 'Update dismissed.' : 'Feedback recorded.'};
+				}
+				case 'outcomePropose': {
+					const kind = get('kind'), title = get('title'), next_step = get('next_step');
+					const project = get('project'), request_id = get('request_id');
+					const scope = get('scope') || 'all', due_date = get('due_date');
+					const dated = ['renewal','deadline'].includes(kind);
+					if (!validId(request_id) || !title || title.length > 180 || next_step.length > 500 ||
+						(dated ? !validDate(due_date) : !['change','opportunity','decision'].includes(kind) ||
+						!query || query.length > 240 || !scopes.includes(scope) || project.length > 150)) {
+						return fail(400,{message:'Check the watch title, date or phrase, and source.'});
+					}
+					await call('outcomes','propose',{kind,title,next_step,request_id,
+						...(dated ? {due_date} : {query,scope,...(project ? {project} : {})})});
+					return {message:'Watch proposed for owner review.'};
+				}
+				case 'outcomeDecide': {
+					const version = Number(get('version')), state = get('state');
+					if (!validId(id) || !Number.isSafeInteger(version) || version < 1 ||
+						!['active','paused','dismissed'].includes(state)) {
+						return fail(400,{message:'Refresh the watch and choose a valid action.'});
+					}
+					try {
+						await call('outcomes','decide',{id,version,state});
+						return {message:'Watch ' + (state === 'active' ? 'activated' : state) + '.'};
+					} catch (error) {
+						if (error instanceof BridgeError && error.status === 403)
+							return fail(403,{message:'Only the owner can change a watch.'});
+						throw error;
+					}
+				}
 				case 'ask': {
 					const explain = form.get('explain') === 'true' || form.get('explain') === 'on';
 					if(!query || query.length>500) return fail(400,{message:'Enter a shorter search.', query, explain});
@@ -207,7 +306,17 @@ export const actions:Actions = {
 					}
 				}
 				case 'review': {
-					const result = await call<ReviewResult>('radar','review',{id,decision});
+					const edits:Record<string,string | null> = {};
+					if (decision === 'accept') {
+						for (const field of ['owner','next_step','revision']) {
+							if (get(field)) edits[field] = get(field);
+						}
+						if (form.has('due_date')) edits.due_date = get('due_date') || null;
+						if ((edits.owner?.length ?? 0) > 120 || (edits.next_step?.length ?? 0) > 1000 ||
+							(edits.due_date && !validDate(edits.due_date)))
+							return fail(400,{message:'Check the owner, next step and due date.'});
+					}
+					const result = await call<ReviewResult>('radar','review',{id,decision,...edits});
 					if (decision !== 'accept') return {message:'Dismissed. No tracked work was created.'};
 					const trackedWork = summarizeTrackedWork(result.accept_result);
 					return {
