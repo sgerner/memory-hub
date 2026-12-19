@@ -55,6 +55,11 @@ share evidence. A suggestion leaves the active list after 30 days. Use
 `inbox` with `include_expired: true` and `consolidate: false` to inspect
 older and individually stored suggestions. Review by ID remains available.
 
+Hermes preflight remembers a hash of the suggestion ID and evidence count
+for seven days. Additional evidence can surface it earlier. This records
+preflight selection, not confirmed delivery. Unattended checks never accept
+suggestions or create work.
+
 ## Live sources and review cards
 
 The pump keeps raw code searchable in Atlas. Only code with
@@ -79,7 +84,7 @@ ISO dates, US month/day/year, today, tomorrow, EOD and weekdays. A bare
 weekday includes today and “next Friday” means Friday of the next week.
 Unresolved dates stay null.
 
-The account and thread scope matching. The pump passes `account`,
+Matching is scoped by account and thread. The pump passes `account`,
 `thread_id`, `references_ids`, `in_reply_to`, `message_id`, `sender`,
 `receiver` and `folder` when available. The first available thread identifier
 wins in that order, using the first reference as the root. Without a thread,
