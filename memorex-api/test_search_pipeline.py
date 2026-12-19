@@ -174,18 +174,18 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertEqual(pool.checkouts, 1)
         self.assertEqual(pool.active, 0)
 
-    def test_search_embedding_failure_does_not_touch_db_pool(self):
+    def test_search_embedding_failure_uses_lexical_and_releases_pool(self):
         pool = _TrackingPool()
         req = main.SearchQuery(query="empty embedding", category="code", limit=5)
         with (
             patch.object(main, "db_pool", pool),
             patch.object(main, "get_cached_embedding", return_value=[]),
+            patch.object(main, "table_search_metadata", return_value=({"id","document","created_at"}, True)),
         ):
-            with self.assertRaises(main.HTTPException) as ctx:
-                main.search(req, token="test")
-        self.assertEqual(ctx.exception.status_code, 500)
-        self.assertEqual(pool.checkouts, 0)
-        self.assertEqual(pool.peak, 0)
+            result = main.search(req, token="test")
+        self.assertTrue(result["embedding_fallback"])
+        self.assertGreater(pool.checkouts, 0)
+        self.assertEqual(pool.active, 0)
 
     def test_hydrate_candidates_empty_checks_out_zero_connections(self):
         pool = _TrackingPool()

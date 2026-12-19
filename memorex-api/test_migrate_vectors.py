@@ -2545,3 +2545,17 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WarmupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_warm_missing_model(self):
+        session = MagicMock()
+        listing = session.get.return_value.__aenter__.return_value
+        listing.json = AsyncMock(side_effect=[{"models": [{"name": mv.DEFAULT_MODEL}]}, {"models": []}])
+        listing.raise_for_status = MagicMock()
+        session.post.return_value.__aenter__.return_value.raise_for_status = MagicMock()
+        await mv._warm_if_unloaded(session)
+        session.post.assert_not_called()
+        await mv._warm_if_unloaded(session)
+        session.post.assert_called_once()
+        self.assertEqual(session.post.call_args.kwargs["json"]["model"], mv.DEFAULT_MODEL)

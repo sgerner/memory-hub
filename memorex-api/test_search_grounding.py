@@ -1,0 +1,281 @@
+import importlib.util
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+
+os.environ.setdefault("POSTGRES_PASSWORD", "test")
+os.environ.setdefault("AGENTMEMORY_TOKEN", "test")
+os.environ.setdefault("REDIS_URL", "")
+os.environ.setdefault("RERANKER_ENABLED", "false")
+
+spec = importlib.util.spec_from_file_location("memorex_api_main_grounding", Path(__file__).with_name("main.py"))
+main = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = main
+spec.loader.exec_module(main)
+
+
+QUERY = "reflection worker memory"
+RELEVANT_DOC = "The reflection worker writes durable memory after each review cycle."
+PARTIAL_DOC = "Memory care tips for a better night of sleep."
+UNRELATED_DOC = "Fluffy pancake recipes with blueberries and maple syrup for breakfast."
+
+
+def _candidate(doc_id, document, score, distance, lexical_rank=0.0):
+    return {
+        "id": doc_id,
+        "category": "agent",
+        "document": document,
+        "score": score,
+        "distance": distance,
+        "lexical_rank": lexical_rank,
+        "explanation": {
+            "matched_via": "hybrid" if lexical_rank > 0 else "vector",
+            "vector_score": main.vector_score(distance),
+            "text_score": 0.5 if lexical_rank > 0 else 0.0,
+            "recency_multiplier": 1.0,
+            "hybrid_score": score,
+            "cross_encoder_score": None,
+            "rerank_score": None,
+            "ranked_by": "hybrid",
+        },
+    }
+
+
+class CombineGroundingTests(unittest.TestCase):
+    def test_vector_only_hit_cannot_evict_grounded_hit_at_fetch_limit(self):
+        rows = [
+            # Closest vector neighbour, but no lexical evidence at all.
+            {"id": 1, "category": "agent", "distance": 0.05, "lexical_rank": 0.0, "created_at": None},
+            # Lexical-only hit: matched a query term in the full document.
+            {"id": 2, "category": "agent", "distance": None, "lexical_rank": 0.9, "created_at": None},
+            {"id": 3, "category": "agent", "distance": 0.4, "lexical_rank": 0.0, "created_at": None},
+        ]
+        results = main.combine_candidates("agent", rows, limit=2, explain=True)
+
+        self.assertEqual([row["id"] for row in results], [1, 2])
+        # Retain the best semantic result alongside lexical evidence.
+        by_id = {row["id"]: row for row in results}
+        self.assertAlmostEqual(
+            by_id[1]["score"], main.SEARCH_VECTOR_WEIGHT * main.vector_score(0.05), places=6
+        )
+        self.assertEqual(by_id[2]["explanation"]["matched_via"], "lexical")
+        self.assertEqual(by_id[1]["explanation"]["matched_via"], "vector")
+
+    def test_ordering_unchanged_when_no_grounded_rows(self):
+        # Lexical unavailable/timed out: the batch carries no lexical
+        # evidence, so vector ordering must be preserved as before.
+        rows = [
+            {"id": 1, "category": "agent", "distance": 0.4, "lexical_rank": 0.0, "created_at": None},
+            {"id": 2, "category": "agent", "distance": 0.1, "lexical_rank": 0.0, "created_at": None},
+        ]
+        results = main.combine_candidates("agent", rows, limit=10)
+        self.assertEqual([row["id"] for row in results], [2, 1])
+
+
+class RerankGroundingFallbackTests(unittest.TestCase):
+    def test_abstains_on_unrelated_vector_only_hit_when_grounded_exists(self):
+        candidates = [
+            _candidate(1, UNRELATED_DOC, score=0.69, distance=0.05),
+            _candidate(2, PARTIAL_DOC, score=0.30, distance=None, lexical_rank=0.4),
+            _candidate(3, RELEVANT_DOC, score=0.50, distance=0.3, lexical_rank=0.8),
+        ]
+        diag = {}
+        with mock.patch.object(main, "reranker_model", None):
+            ranked = main.rerank_candidates(QUERY, candidates, 10, explain=True, diagnostics=diag)
+
+        self.assertFalse(diag["reranker_applied"])
+        # Unrelated vector-only hit is dropped; grounded hits are ordered
+        # by coverage (full match before the one-term partial match),
+        # not by their weaker hybrid scores.
+        self.assertEqual([cand["id"] for cand in ranked], [3, 2])
+        self.assertTrue(ranked[0]["explanation"]["grounded"])
+        self.assertEqual(ranked[0]["explanation"]["grounding_coverage"], 1.0)
+        self.assertEqual(ranked[1]["explanation"]["grounding_coverage"], 1 / 3)
+
+    def test_keeps_all_hits_when_nothing_is_grounded(self):
+        # Semantic-only results are preserved when no grounded
+        # alternative exists to compare against.
+        candidates = [
+            _candidate(1, UNRELATED_DOC, score=0.69, distance=0.05),
+            _candidate(2, "Synonym heavy paraphrase about thoughtful agents.", score=0.5, distance=0.2),
+        ]
+        with mock.patch.object(main, "reranker_model", None):
+            ranked = main.rerank_candidates(QUERY, candidates, 10, explain=True)
+
+        self.assertEqual([cand["id"] for cand in ranked], [1, 2])
+        for cand in ranked:
+            self.assertFalse(cand["explanation"]["grounded"])
+            self.assertEqual(cand["explanation"]["grounding_coverage"], 0.0)
+
+    def test_short_queries_keep_legacy_behaviour(self):
+        candidates = [
+            _candidate(1, UNRELATED_DOC, score=0.69, distance=0.05),
+            _candidate(2, RELEVANT_DOC, score=0.50, distance=0.3),
+        ]
+        with mock.patch.object(main, "reranker_model", None):
+            ranked = main.rerank_candidates("worker memory", candidates, 10, explain=False)
+
+        self.assertEqual([cand["id"] for cand in ranked], [1, 2])
+
+    def test_lexical_rank_counts_as_grounded_when_text_is_truncated(self):
+        # The term matched beyond the hydrated prefix, so visible text has
+        # no coverage; lexical_rank still proves grounding.
+        candidates = [
+            _candidate(1, UNRELATED_DOC, score=0.69, distance=0.05),
+            _candidate(2, "A" * 500, score=0.40, distance=None, lexical_rank=0.7),
+        ]
+        with mock.patch.object(main, "reranker_model", None):
+            ranked = main.rerank_candidates(QUERY, candidates, 10, explain=True)
+
+        self.assertEqual([cand["id"] for cand in ranked], [2])
+        self.assertTrue(ranked[0]["explanation"]["grounded"])
+        self.assertEqual(ranked[0]["explanation"]["grounding_coverage"], 0.0)
+
+
+class RerankGroundingCrossEncoderTests(unittest.TestCase):
+    def test_grounded_hit_outranks_ungrounded_despite_cross_encoder(self):
+        class VectorOnlyFanReranker:
+            def predict(self, pairs):
+                # Cross-encoder (wrongly) prefers the unrelated document.
+                return [5.0 if "pancake" in doc else 1.0 for _, doc in pairs]
+
+        candidates = [
+            _candidate(1, UNRELATED_DOC, score=0.69, distance=0.05),
+            _candidate(2, RELEVANT_DOC, score=0.50, distance=0.3),
+        ]
+        with mock.patch.object(main, "reranker_model", VectorOnlyFanReranker()):
+            ranked = main.rerank_candidates(QUERY, candidates, 2, explain=True)
+            top_only = main.rerank_candidates(
+                QUERY,
+                [_candidate(1, UNRELATED_DOC, score=0.69, distance=0.05),
+                 _candidate(2, RELEVANT_DOC, score=0.50, distance=0.3)],
+                1,
+                explain=True,
+            )
+
+        self.assertEqual([cand["id"] for cand in ranked], [2, 1])
+        self.assertEqual([cand["id"] for cand in top_only], [2])
+
+    def test_cross_encoder_order_preserved_when_nothing_grounded(self):
+        class RecordingReranker:
+            def predict(self, pairs):
+                return [1.0 if "pancake" in doc else 5.0 for _, doc in pairs]
+
+        candidates = [
+            _candidate(1, UNRELATED_DOC, score=0.69, distance=0.05),
+            _candidate(2, "Completely different prose about gardening tools.", score=0.5, distance=0.2),
+        ]
+        with mock.patch.object(main, "reranker_model", RecordingReranker()):
+            ranked = main.rerank_candidates(QUERY, candidates, 10)
+
+        self.assertEqual([cand["id"] for cand in ranked], [2, 1])
+
+
+class GroundingMatcherTests(unittest.TestCase):
+    def test_terms_strip_stop_words_and_short_tokens(self):
+        self.assertEqual(
+            main._lexical_query_terms("Reflection worker memory"),
+            ["reflection", "worker", "memory"],
+        )
+        self.assertEqual(main._lexical_query_terms("what did our about the"), [])
+
+    def test_coverage_handles_inflection_and_snake_case(self):
+        terms = main._lexical_query_terms(QUERY)
+        self.assertEqual(
+            main._grounding_coverage(terms, "Reflections by workers, storing memories forever."),
+            1.0,
+        )
+        self.assertEqual(
+            main._grounding_coverage(terms, "REFLECTION_WORKER_PLAYBOOK"),
+            2 / 3,
+        )
+        self.assertEqual(main._grounding_coverage(terms, UNRELATED_DOC), 0.0)
+        self.assertEqual(main._grounding_coverage(terms, ""), 0.0)
+        self.assertEqual(main._grounding_coverage(terms, None), 0.0)
+
+    def test_build_lexical_tsquery_unchanged_by_term_refactor(self):
+        self.assertEqual(
+            main.build_lexical_tsquery("API key rotation and token config"),
+            "api:* | key:* | rotation:* | token:* | config:*",
+        )
+
+
+class _NoopCursor:
+    def execute(self, sql, params=None):
+        pass
+
+    def fetchall(self):
+        return []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class _NoopConnection:
+    def cursor(self):
+        return _NoopCursor()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class SearchEndpointGroundingTests(unittest.TestCase):
+    def test_search_abstains_on_unrelated_vector_hit_end_to_end(self):
+        import contextlib
+
+        headers = {"Authorization": "Bearer test"}
+
+        from fastapi.testclient import TestClient
+
+        documents = {1: UNRELATED_DOC, 2: RELEVANT_DOC}
+
+        def fake_search_category(cur, category, query_text, emb_str, limit, metadata, filters, recency_decay=None, **kwargs):
+            rows = [
+                {"id": 1, "created_at": None, "distance": 0.05, "lexical_rank": 0.0},
+                {"id": 2, "created_at": None, "distance": 0.35, "lexical_rank": 0.8},
+            ]
+            return main.combine_candidates(category, rows, limit)
+
+        def fake_hydrate(candidates, cur=None, document_max_chars=None):
+            for cand in candidates:
+                cand.pop("created_at", None)
+                cand["document"] = documents[cand["id"]]
+                cand["metadata"] = {}
+            return candidates
+
+        with (
+            mock.patch.object(main, "search_category", side_effect=fake_search_category),
+            mock.patch.object(
+                main, "get_db_connection", side_effect=lambda: contextlib.nullcontext(_NoopConnection())
+            ),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(
+                main, "get_cached_embedding_with_timeout", return_value=[0.1, 0.2], create=True
+            ),
+            mock.patch.object(main, "hydrate_candidates", side_effect=fake_hydrate),
+            mock.patch.object(main, "reranker_model", None),
+        ):
+            resp = TestClient(main.app).post(
+                "/search",
+                headers=headers,
+                json={"query": QUERY, "category": "agent", "limit": 5, "explain": True},
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        results = resp.json()["results"]
+        self.assertEqual([row["id"] for row in results], [2])
+        self.assertTrue(results[0]["explanation"]["grounded"])
+        self.assertFalse(resp.json()["explanation"]["reranker_applied"])
+
+
+if __name__ == "__main__":
+    unittest.main()
