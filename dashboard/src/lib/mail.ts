@@ -38,6 +38,8 @@ export type MailHistoryAction = {
 };
 
 export type MailPreview = {
+	reply_to_id?: string;
+	reply_unavailable?: boolean;
 	to: string;
 	subject: string;
 	body: string;
@@ -107,7 +109,7 @@ export function parseMailParams(searchParams: { get(name: string): string | null
 		folder,
 		limit: parseMailLimit(searchParams.get('limit') ?? ''),
 		before_uid: cursor(searchParams.get('before_uid')),
-		draft_id: clean(searchParams.get('draft_id'), 500),
+		draft_id: clean(searchParams.get('draft_id'), 1024),
 		reply_to_id: clean(searchParams.get('reply_to_id'), 500),
 		to: clean(searchParams.get('to'), 254),
 		subject: clean(searchParams.get('subject'), 500)
@@ -205,7 +207,9 @@ export function normalizePreview(raw: unknown): MailPreview {
 		subject: asString(record.subject),
 		body: asString(record.body),
 		version: clean(record.version, 1024),
-		draft_id: clean(record.draft_id, 500)
+		draft_id: clean(record.draft_id, 1024),
+		...(record.reply_to_id ? { reply_to_id: clean(record.reply_to_id, 32) } : {}),
+		...(record.reply_unavailable === true ? { reply_unavailable: true } : {})
 	};
 }
 
@@ -214,7 +218,7 @@ export function normalizeWriteResult(raw: unknown): MailWriteResult {
 	return {
 		status: clean(record.status, 100) || null,
 		action_id: clean(record.action_id, 500) || null,
-		draft_id: clean(record.draft_id, 500) || null,
+		draft_id: clean(record.draft_id, 1024) || null,
 		version: clean(record.version, 1024) || null
 	};
 }

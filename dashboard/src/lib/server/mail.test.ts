@@ -77,12 +77,12 @@ test('loadMailPage loads a pasted draft preview and prefills compose for editing
 			accounts: { accounts: ['work'] },
 			list: { messages: [], next_before_uid: null },
 			history: { actions: [] },
-			preview: { to: 'alice@example.com', subject: 'Draft subject', body: 'Draft body', version: 'v3', draft_id: 'draft-9' }
+			preview: { to: 'alice@example.com', subject: 'Draft subject', body: 'Draft body', version: 'v3', draft_id: 'draft-9', reply_to_id: '42' }
 		},
 		calls
 	);
 
-	const data = await loadMailPage(post, params('draft_id=draft-9'));
+	const data = await loadMailPage(post, params('draft_id=draft-9&reply_to_id=999'));
 	assert.deepEqual(calls[calls.length - 1], ['preview', { account: 'work', draft_id: 'draft-9' }]);
 	assert.equal(data.preview?.version, 'v3');
 	assert.equal(data.previewError, null);
@@ -90,7 +90,7 @@ test('loadMailPage loads a pasted draft preview and prefills compose for editing
 		to: 'alice@example.com',
 		subject: 'Draft subject',
 		body: 'Draft body',
-		reply_to_id: '',
+		reply_to_id: '42',
 		draft_id: 'draft-9'
 	});
 });

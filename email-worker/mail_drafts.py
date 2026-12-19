@@ -1123,6 +1123,7 @@ class Drafts:
                 "subject": fetched["subject"],
                 "body": fetched["body"],
                 "version": fetched["version"],
+                **({"reply_message_id": fetched["reply_message_id"]} if fetched["reply_message_id"] else {}),
                 "draft_id": _encode_draft_id(decoded["id"], drafts_folder,
                                              uidvalidity, decoded["uid"]),
             }

@@ -807,6 +807,11 @@ class GmailDraftTests(GmailTestCase):
         result = self.gmail.draft(
             "rcpt@example.test", "Re: thread", "reply body",
             reply_identity=identity_for("nine@example.test"))
+        preview = self.gmail.preview(result["draft_id"])
+        self.assertEqual(preview["reply_message_id"], "nine@example.test")
+        self.gmail.draft(preview["to"], preview["subject"], "edited reply",
+                         reply_identity=identity_for(preview["reply_message_id"]),
+                         draft_id=result["draft_id"])
         draft = self.session.drafts[result["draft_id"]]
         self.assertEqual(draft["message"]["threadId"], "t9")
         import email as _email

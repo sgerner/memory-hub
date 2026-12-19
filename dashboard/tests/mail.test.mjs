@@ -126,6 +126,14 @@ function startFakeGateway(port, calls) {
 				return send(200, {
 					actions: [
 						{
+							action_id: 'act-draft',
+							action: 'draft',
+							account: 'work',
+							draft_id: 'draft-9',
+							memory_id: '42',
+							status: 'completed'
+						},
+						{
 							action_id: 'act-1',
 							action: 'archive',
 							account: body.account ?? 'work',
@@ -150,12 +158,13 @@ function startFakeGateway(port, calls) {
 					subject: 'Re: Indexed hello',
 					body: 'Preview body text',
 					version: 'v3',
-					draft_id: body.draft_id
+					draft_id: body.draft_id,
+					...(body.draft_id === 'missing' ? { reply_unavailable: true } : { reply_to_id: '42' })
 				});
 			}
 			if (action === 'draft') {
 				return send(200, {
-					draft_id: body.draft_id ?? 'draft-new',
+					draft_id: body.draft_id === 'draft-new' ? 'draft-replaced' : body.draft_id ?? 'draft-new',
 					version: 'v1',
 					status: 'saved',
 					action_id: 'act-draft'
@@ -226,11 +235,12 @@ test('mail page: auth, no-store, mail token, paging, actions, draft/preview/conf
 	});
 
 	const mailCalls = () => calls.filter((call) => call.pathname.startsWith('/v1/mail/'));
-	const postAction = async (action, fields) => {
+	const postAction = async (action, fields, accept = '*/*') => {
 		const res = await fetch(`${baseUrl}/mail?/${action}`, {
 			method: 'POST',
 			headers: {
 				'content-type': 'application/x-www-form-urlencoded',
+				accept,
 				origin: baseUrl,
 				authorization: authHeader
 			},
@@ -282,11 +292,18 @@ test('mail page: auth, no-store, mail token, paging, actions, draft/preview/conf
 		assert.ok(!html.includes(GATEWAY_TOKEN), 'gateway token must never reach the client');
 
 		// Draft preview rendered via query uses a named section landmark and focusable body region.
-		const previewPageRes = await fetch(`${baseUrl}/mail?account=work&draft_id=draft-9`, {
+		const reviewHref = html.match(/href="([^"]+)">Review draft<\/a/)?.[1]?.replaceAll('&amp;', '&');
+		assert.equal(reviewHref, '/mail?account=work&draft_id=draft-9');
+		assert.ok(html.includes('href="/memories/emails/42"'));
+		const previewPageRes = await fetch(new URL(reviewHref, baseUrl), {
 			headers: { authorization: authHeader }
 		});
 		assert.equal(previewPageRes.status, 200, stderr());
 		const previewHtml = await previewPageRes.text();
+		assert.match(previewHtml, /id="draft-reply-to"[^>]*value="42"/);
+		assert.match(previewHtml, /id="draft-id"[^>]*value="draft-9"/);
+		assert.ok(previewHtml.includes('View original message'));
+		assert.ok(!mailCalls().some((c) => /\/(draft|send)$/.test(c.pathname)));
 		assert.match(
 			previewHtml,
 			/<section[^>]*class="[^"]*mt-10[^"]*"[^>]*aria-labelledby="preview-card-heading"/,
@@ -336,13 +353,25 @@ test('mail page: auth, no-store, mail token, paging, actions, draft/preview/conf
 			to: 'alice@example.com',
 			subject: 'Re: Indexed hello',
 			body: 'Reply body',
-			reply_to_id: 'e1',
+			reply_to_id: '42',
 			draft_id: ''
-		});
+		}, 'text/html');
 		assert.equal(draft.res.status, 200, `draft action failed: ${draft.text} stderr=${stderr()}`);
 		const draftCall = mailCalls().find((c) => c.pathname.endsWith('/draft'));
 		assert.ok(draftCall, 'draft call recorded');
-		assert.equal(draftCall.body.reply_to_id, 'e1');
+		assert.equal(draftCall.body.reply_to_id, '42');
+		assert.ok(!('draft_id' in draftCall.body));
+		assert.match(draft.text, /id="draft-id"[^>]*value="draft-new"/);
+		assert.match(draft.text, /id="preview-draft-id"[^>]*value="draft-new"/);
+		const replacement = await postAction('draft', {
+			account: 'work', to: 'alice@example.com', subject: 'Re: Indexed hello',
+			body: 'Edited reply', reply_to_id: '42', draft_id: 'draft-new'
+		}, 'text/html');
+		assert.equal(replacement.res.status, 200);
+		assert.match(replacement.text, /id="draft-id"[^>]*value="draft-replaced"/);
+		assert.match(replacement.text, /id="preview-draft-id"[^>]*value="draft-replaced"/);
+		assert.match(replacement.text, /id="draft-reply-to"[^>]*value="42"/);
+		assert.ok(!replacement.text.includes('name="confirm_send"'));
 		assert.equal(typeof draftCall.body.request_id, 'string');
 		assert.ok(!mailCalls().some((c) => c.pathname.endsWith('/send')), 'saving a draft must not send');
 
@@ -353,6 +382,12 @@ test('mail page: auth, no-store, mail token, paging, actions, draft/preview/conf
 			mailCalls().some((c) => c.pathname.endsWith('/preview') && c.body.draft_id === 'draft-9'),
 			'preview call recorded'
 		);
+
+		const unresolved = await postAction('preview', { account: 'personal', draft_id: 'missing' }, 'text/html');
+		assert.match(unresolved.text, /The original message could not be identified/);
+		assert.match(unresolved.text, /<button[^>]*disabled[^>]*>\s*save draft/);
+		assert.match(unresolved.text, /id="draft-account"[^>]*>[\s\S]*?<option value="personal" selected/);
+		assert.equal(mailCalls().filter((c) => c.pathname.endsWith('/draft')).length, 2);
 
 		// Send without explicit confirmation is rejected before the gateway.
 		calls.length = 0;
