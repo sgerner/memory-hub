@@ -2237,6 +2237,317 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
             self.assertTrue(spam_epoch["10"].get("last_replayed_at"))
             self.assertNotIn("last_replayed_at", spam_epoch["11"])
 
+    def test_simultaneous_uidvalidity_reset_across_ten_folders_batches_single_prune(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            statuses = []
+
+            folder_names = [f"Folder-{idx:02d}" for idx in range(10)]
+            ledger = {"version": 1, "accounts": {}}
+            for idx, folder_name in enumerate(folder_names):
+                worker.record_dead_letter(
+                    ledger,
+                    account_name="acct",
+                    folder_name=folder_name,
+                    uidvalidity="10",
+                    uid=idx + 1,
+                    operation="ingest",
+                    error="HTTP 422: stale epoch",
+                )
+            worker.save_dead_letters(ledger, str(dl_path))
+
+            fake_client = MultiFolderFakeIMAPClient(
+                [(folder_name, []) for folder_name in folder_names],
+                {folder_name: {} for folder_name in folder_names},
+                {folder_name: 11 for folder_name in folder_names},
+            )
+
+            real_mutate = worker.mutate_dead_letters
+            real_save = worker.save_dead_letters
+            real_flock = worker.fcntl.flock
+            mutate_calls = 0
+            save_calls = 0
+            exclusive_flocks = 0
+
+            def spy_mutate(*args, **kwargs):
+                nonlocal mutate_calls
+                mutate_calls += 1
+                return real_mutate(*args, **kwargs)
+
+            def spy_save(*args, **kwargs):
+                nonlocal save_calls
+                save_calls += 1
+                return real_save(*args, **kwargs)
+
+            def spy_flock(fd, operation):
+                nonlocal exclusive_flocks
+                if operation & worker.fcntl.LOCK_EX:
+                    exclusive_flocks += 1
+                return real_flock(fd, operation)
+
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "save_status", side_effect=statuses.append), \
+                 patch.object(worker, "mutate_dead_letters", side_effect=spy_mutate), \
+                 patch.object(worker, "save_dead_letters", side_effect=spy_save), \
+                 patch.object(worker.fcntl, "flock", side_effect=spy_flock):
+                self.assertTrue(worker.process_account(
+                    {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+                ))
+
+            self.assertEqual(mutate_calls, 1)
+            self.assertEqual(save_calls, 1)
+            self.assertEqual(exclusive_flocks, 1)
+            persisted = json.loads(dl_path.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["accounts"], {})
+            self.assertEqual(statuses[-1]["details"]["dead_letter_count"], 0)
+
+    def test_steady_state_scan_skips_mutate_dead_letters_and_exclusive_flock(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            statuses = []
+
+            ledger = {"version": 1, "accounts": {}}
+            worker.record_dead_letter(
+                ledger,
+                account_name="acct",
+                folder_name="INBOX",
+                uidvalidity="20",
+                uid=5,
+                operation="ingest",
+                error="HTTP 422: current epoch",
+            )
+            worker.save_dead_letters(ledger, str(dl_path))
+
+            fake_client = MultiFolderFakeIMAPClient(
+                [("INBOX", [b"\\Inbox"]), ("Archive", [])],
+                {"INBOX": {}, "Archive": {}},
+                {"INBOX": 20, "Archive": 30},
+            )
+
+            real_flock = worker.fcntl.flock
+            exclusive_flocks = 0
+
+            def spy_flock(fd, operation):
+                nonlocal exclusive_flocks
+                if operation & worker.fcntl.LOCK_EX:
+                    exclusive_flocks += 1
+                return real_flock(fd, operation)
+
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "save_status", side_effect=statuses.append), \
+                 patch.object(worker, "mutate_dead_letters", wraps=worker.mutate_dead_letters) as mock_mutate, \
+                 patch.object(worker.fcntl, "flock", side_effect=spy_flock):
+                self.assertTrue(worker.process_account(
+                    {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+                ))
+
+            mock_mutate.assert_not_called()
+            self.assertEqual(exclusive_flocks, 0)
+            self.assertEqual(statuses[-1]["details"]["dead_letter_count"], 1)
+
+    def test_concurrent_dead_letter_replacement_during_scan_triggers_batched_prune_and_preserves_additions(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            statuses = []
+
+            # Initial ledger has only valid-epoch entries (no stale epochs in memory).
+            ledger = {"version": 1, "accounts": {}}
+            worker.record_dead_letter(
+                ledger,
+                account_name="acct",
+                folder_name="Archive",
+                uidvalidity="20",
+                uid=5,
+                operation="ingest",
+                error="HTTP 422: existing archive failure",
+            )
+            worker.save_dead_letters(ledger, str(dl_path))
+            initial_stat = worker._dead_letter_stat_signature(str(dl_path))
+            concurrent_stat = None
+
+            replaced_once = False
+
+            class ConcurrentReplacingIMAPClient(MultiFolderFakeIMAPClient):
+                def select_folder(self, name, readonly=True):
+                    nonlocal replaced_once, concurrent_stat
+                    if name == "INBOX" and not replaced_once:
+                        replaced_once = True
+                        # Another process replaces dead-letter.json (new inode via NamedTemporaryFile + os.replace)
+                        # adding both a stale-epoch INBOX entry and a valid-epoch Archive entry.
+                        def _concurrent_update(current):
+                            worker.record_dead_letter(
+                                current,
+                                account_name="acct",
+                                folder_name="INBOX",
+                                uidvalidity="10",
+                                uid=77,
+                                operation="ingest",
+                                error="HTTP 422: concurrent stale inbox entry",
+                            )
+                            worker.record_dead_letter(
+                                current,
+                                account_name="acct",
+                                folder_name="Archive",
+                                uidvalidity="20",
+                                uid=99,
+                                operation="ingest",
+                                error="HTTP 422: concurrent valid archive entry",
+                            )
+                            return True
+
+                        worker.mutate_dead_letters(_concurrent_update, str(dl_path))
+                        concurrent_stat = worker._dead_letter_stat_signature(str(dl_path))
+                    return super().select_folder(name, readonly=readonly)
+
+            fake_client = ConcurrentReplacingIMAPClient(
+                [("INBOX", [b"\\Inbox"]), ("Archive", [])],
+                {"INBOX": {}, "Archive": {}},
+                {"INBOX": 11, "Archive": 20},
+            )
+
+            real_mutate = worker.mutate_dead_letters
+            process_mutate_calls = 0
+
+            def spy_mutate(mutator, path=None, *args, **kwargs):
+                nonlocal process_mutate_calls
+                # Only count calls initiated by process_account (path is None).
+                if path is None:
+                    process_mutate_calls += 1
+                return real_mutate(mutator, path=path, *args, **kwargs)
+
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "save_status", side_effect=statuses.append), \
+                 patch.object(worker, "mutate_dead_letters", side_effect=spy_mutate):
+                self.assertTrue(worker.process_account(
+                    {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+                ))
+
+            self.assertIsNotNone(concurrent_stat)
+            self.assertNotEqual(concurrent_stat, initial_stat)
+            self.assertEqual(process_mutate_calls, 1)
+            persisted = json.loads(dl_path.read_text(encoding="utf-8"))
+            self.assertNotIn("INBOX", persisted["accounts"]["acct"])
+            archive_epoch = persisted["accounts"]["acct"]["Archive"]["20"]
+            self.assertIn("5", archive_epoch)
+            self.assertIn("99", archive_epoch)
+            self.assertEqual(statuses[-1]["details"]["dead_letter_count"], 2)
+
+    def test_mid_scan_uidvalidity_deferral_still_prunes_prior_observed_epochs(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            statuses = []
+
+            ledger = {"version": 1, "accounts": {}}
+            worker.record_dead_letter(
+                ledger,
+                account_name="acct",
+                folder_name="INBOX",
+                uidvalidity="10",
+                uid=1,
+                operation="ingest",
+                error="HTTP 422: stale inbox epoch",
+            )
+            worker.record_dead_letter(
+                ledger,
+                account_name="acct",
+                folder_name="Archive",
+                uidvalidity="20",
+                uid=2,
+                operation="ingest",
+                error="HTTP 422: stale archive epoch",
+            )
+            worker.save_dead_letters(ledger, str(dl_path))
+
+            archive_select_count = 0
+
+            class ChangingArchiveIMAPClient(MultiFolderFakeIMAPClient):
+                def select_folder(self, name, readonly=True):
+                    nonlocal archive_select_count
+                    self.current_folder = name
+                    if name == "Archive":
+                        archive_select_count += 1
+                        return {b"UIDVALIDITY": 20 if archive_select_count == 1 else 21}
+                    return {b"UIDVALIDITY": 11}
+
+            fake_client = ChangingArchiveIMAPClient(
+                [("INBOX", [b"\\Inbox"]), ("Archive", [])],
+                {"INBOX": {}, "Archive": {5: make_email_bytes(5)}},
+                {"INBOX": 11, "Archive": 20},
+            )
+
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "save_status", side_effect=statuses.append):
+                self.assertTrue(worker.process_account(
+                    {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+                ))
+
+            self.assertEqual(statuses[-1]["status"], "deferred")
+            self.assertIn("UIDVALIDITY changed", statuses[-1]["last_error"])
+            self.assertEqual(statuses[-1]["details"]["dead_letter_count"], 0)
+            persisted = json.loads(dl_path.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["accounts"], {})
+
+    def test_stat_oserror_falls_back_conservatively_to_single_batched_prune(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            statuses = []
+
+            ledger = {"version": 1, "accounts": {}}
+            worker.record_dead_letter(
+                ledger,
+                account_name="acct",
+                folder_name="INBOX",
+                uidvalidity="20",
+                uid=1,
+                operation="ingest",
+                error="HTTP 422: current epoch",
+            )
+            worker.save_dead_letters(ledger, str(dl_path))
+
+            fake_client = MultiFolderFakeIMAPClient(
+                [("INBOX", [b"\\Inbox"]), ("Archive", [])],
+                {"INBOX": {}, "Archive": {}},
+                {"INBOX": 20, "Archive": 30},
+            )
+
+            real_stat = os.stat
+
+            def failing_stat(path, *args, **kwargs):
+                if os.path.abspath(os.fspath(path)) == os.path.abspath(str(dl_path)):
+                    raise OSError("synthetic stat failure")
+                return real_stat(path, *args, **kwargs)
+
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "save_status", side_effect=statuses.append), \
+                 patch.object(worker.os, "stat", side_effect=failing_stat), \
+                 patch.object(worker, "mutate_dead_letters", wraps=worker.mutate_dead_letters) as mock_mutate:
+                self.assertTrue(worker.process_account(
+                    {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+                ))
+
+            self.assertEqual(mock_mutate.call_count, 1)
+            self.assertEqual(statuses[-1]["details"]["dead_letter_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

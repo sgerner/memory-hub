@@ -892,6 +892,16 @@ def save_dead_letters(ledger, path=None):
             raise
 
 
+def _dead_letter_stat_signature(path=None):
+    """Return (inode, size, mtime_ns) for the dead-letter ledger, or None on OSError."""
+    target_path = path or DEAD_LETTER_PATH
+    try:
+        st = os.stat(target_path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 def mutate_dead_letters(mutator, path=None, *, save_if_unchanged=False):
     """Acquire the ledger lock, reload from disk, apply ``mutator``, and save atomically.
 
@@ -1024,6 +1034,24 @@ def prune_dead_letters_for_uidvalidity(ledger, account_name, folder_name, curren
     if stale_epochs:
         _cleanup_dead_letter_hierarchy(ledger, account_name, folder_name)
     return pruned
+
+
+def _has_stale_dead_letter_epochs(ledger, account_name, observed_epochs):
+    """Return True if any observed folder has dead-letter entries from a different UIDVALIDITY."""
+    accounts = ledger.get("accounts")
+    if not isinstance(accounts, dict):
+        return False
+    account_bucket = accounts.get(account_name)
+    if not isinstance(account_bucket, dict):
+        return False
+    for folder_name, current_uidvalidity in observed_epochs.items():
+        folder_bucket = account_bucket.get(folder_name)
+        if not isinstance(folder_bucket, dict):
+            continue
+        for stored_validity in folder_bucket.keys():
+            if not _same_uidvalidity(stored_validity, current_uidvalidity):
+                return True
+    return False
 
 
 def record_dead_letter(
@@ -1624,6 +1652,7 @@ def process_account(account, settings):
     content_limit = settings.get("content_limit", DEFAULT_CONTENT_LIMIT)
 
     try:
+        initial_dead_letter_stat = _dead_letter_stat_signature()
         dead_letters = load_dead_letters()
     except DeadLetterLedgerError as error:
         human_error = sanitize_worker_error(name, error)
@@ -1736,131 +1765,159 @@ def process_account(account, settings):
                 )
                 if all_mail_folder:
                     logger.info(
-                        "Using %s as the canonical normal-mail folder; other normal folders will only advance their cursors.",
+                        "Using %s as the canonical normal-mail folder; skipping other normal folders.",
                         all_mail_folder,
                     )
 
                 candidates = []
                 blocked_folders = {}
                 blocked_from_uid = {}
-                for flags, delimiter, folder_name in folders:
-                    if _shutdown_requested:
-                        break
-                    if b'\\Noselect' in flags:
-                        continue
+                observed_epochs = {}
 
-                    folder_kind = classify_folder(flags, folder_name, delimiter, special_use_flags)
-                    folders_seen += 1
-                    try:
-                        selected = client.select_folder(folder_name, readonly=True)
-                        uidvalidity = str(selected[b'UIDVALIDITY'])
-                        dead_letters, pruned = mutate_dead_letters(
-                            lambda current_ledger: prune_dead_letters_for_uidvalidity(
-                                current_ledger, name, folder_name, uidvalidity
-                            )
-                        )
-                        if pruned > 0:
-                            logger.info(
-                                "Pruned %s stale dead-letter entries for %s/%s after UIDVALIDITY change to %s",
-                                pruned,
-                                name,
-                                folder_name,
-                                uidvalidity,
-                            )
-                        cursor = account_state.get(folder_name)
-                        # Legacy bare UIDs have no trusted epoch: rescan once safely.
-                        last_uid = int(cursor.get("uid", 0)) if isinstance(cursor, dict) and str(cursor.get("uidvalidity")) == uidvalidity else 0
-                        if cursor is not None and last_uid == 0:
-                            logger.info("Resetting cursor for %s: UIDVALIDITY changed or was not recorded", folder_name)
-                        uids = new_uids_after(
-                            last_uid,
-                            client.search(['UID', f'{last_uid + 1}:*']),
-                        )
-                    except DeadLetterLedgerError:
-                        raise
-                    except Exception as error:
-                        logger.warning("Could not scan folder %s: %s", folder_name, error)
-                        continue
-
-                    if not uids:
-                        continue
-
-                    # Drafts are intentionally ignored. With a canonical All Mail folder,
-                    # every other normal folder is also redundant for ingestion. Advancing
-                    # those cursors prevents an expensive repeat search on every cycle.
-                    if folder_kind == "draft" or (
-                        folder_kind == "normal" and all_mail_folder and folder_name != all_mail_folder
-                    ):
-                        save_account_cursor(state, name, account_state, folder_name, uids[-1], uidvalidity, checkpointer=checkpointer)
-                        logger.info("Skipped %s pending messages from redundant folder %s", len(uids), folder_name)
-                        continue
-
-                    uids_to_process = uids[:settings["batch_size"]]
-                    logger.info(
-                        "%s %s messages from %s using header-first deduplication",
-                        "Purging" if folder_kind == "quarantine" else "Reviewing",
-                        len(uids_to_process),
-                        folder_name,
+                def reconcile_observed_dead_letters():
+                    nonlocal dead_letters, initial_dead_letter_stat
+                    if not observed_epochs:
+                        return
+                    epochs_to_reconcile = dict(observed_epochs)
+                    observed_epochs.clear()
+                    current_stat = _dead_letter_stat_signature()
+                    needs_prune = (
+                        initial_dead_letter_stat is None
+                        or current_stat is None
+                        or current_stat != initial_dead_letter_stat
+                        or _has_stale_dead_letter_epochs(dead_letters, name, epochs_to_reconcile)
                     )
-                    try:
-                        if fetch_message_headers is _DEFAULT_FETCH_MESSAGE_HEADERS:
-                            header_map, header_parse_errors = fetch_message_headers_with_errors(client, uids_to_process)
-                        else:
-                            header_map = fetch_message_headers(client, uids_to_process)
-                            header_parse_errors = {}
-                    except Exception as error:
-                        logger.warning("Could not fetch headers from folder %s: %s", folder_name, error)
-                        blocked_folders[folder_name] = f"header fetch failed: {sanitize_worker_error(name, error)}"
-                        continue
-                    headers_fetched += len(header_map) + len(header_parse_errors)
+                    if not needs_prune:
+                        return
 
-                    # Header fetches can overlap a mailbox reset. Recheck before using
-                    # the UID/header pairs or advancing any cursor for this epoch.
-                    selected = client.select_folder(folder_name, readonly=True)
-                    if str(selected[b'UIDVALIDITY']) != uidvalidity:
-                        logger.warning("UIDVALIDITY changed while scanning %s; deferring account", folder_name)
-                        checkpointer.flush()
-                        deferred_status(
-                            name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
-                            "UIDVALIDITY changed during scan; remaining email messages were deferred.",
-                            failed_messages=failed_messages,
-                            dead_letter_count=current_dead_letter_count(),
+                    def _prune_observed(current_ledger):
+                        total_pruned = 0
+                        for obs_folder, obs_uidvalidity in epochs_to_reconcile.items():
+                            total_pruned += prune_dead_letters_for_uidvalidity(
+                                current_ledger, name, obs_folder, obs_uidvalidity
+                            )
+                        return total_pruned
+
+                    dead_letters, total_pruned = mutate_dead_letters(_prune_observed)
+                    initial_dead_letter_stat = _dead_letter_stat_signature()
+                    if total_pruned > 0:
+                        logger.info(
+                            "Pruned %s stale dead-letter entries for %s across %s observed folders after UIDVALIDITY change",
+                            total_pruned,
+                            name,
+                            len(epochs_to_reconcile),
                         )
-                        return True
 
-                    for uid in uids_to_process:
-                        if uid in header_parse_errors:
+                try:
+                    for flags, delimiter, folder_name in folders:
+                        if _shutdown_requested:
+                            break
+                        if b'\\Noselect' in flags:
+                            continue
+
+                        folder_kind = classify_folder(flags, folder_name, delimiter, special_use_flags)
+                        folders_seen += 1
+                        # Drafts are intentionally ignored. With a canonical All Mail folder,
+                        # every other normal folder is redundant for ingestion and skipped
+                        # before issuing IMAP SELECT/SEARCH commands.
+                        if folder_kind == "draft" or (
+                            folder_kind == "normal" and all_mail_folder and folder_name != all_mail_folder
+                        ):
+                            continue
+
+                        try:
+                            selected = client.select_folder(folder_name, readonly=True)
+                            uidvalidity = str(selected[b'UIDVALIDITY'])
+                            observed_epochs[folder_name] = uidvalidity
+                            cursor = account_state.get(folder_name)
+                            # Legacy bare UIDs have no trusted epoch: rescan once safely.
+                            last_uid = int(cursor.get("uid", 0)) if isinstance(cursor, dict) and str(cursor.get("uidvalidity")) == uidvalidity else 0
+                            if cursor is not None and last_uid == 0:
+                                logger.info("Resetting cursor for %s: UIDVALIDITY changed or was not recorded", folder_name)
+                            uids = new_uids_after(
+                                last_uid,
+                                client.search(['UID', f'{last_uid + 1}:*']),
+                            )
+                        except DeadLetterLedgerError:
+                            raise
+                        except Exception as error:
+                            logger.warning("Could not scan folder %s: %s", folder_name, error)
+                            continue
+
+                        if not uids:
+                            continue
+
+                        uids_to_process = uids[:settings["batch_size"]]
+                        logger.info(
+                            "%s %s messages from %s using header-first deduplication",
+                            "Purging" if folder_kind == "quarantine" else "Reviewing",
+                            len(uids_to_process),
+                            folder_name,
+                        )
+                        try:
+                            if fetch_message_headers is _DEFAULT_FETCH_MESSAGE_HEADERS:
+                                header_map, header_parse_errors = fetch_message_headers_with_errors(client, uids_to_process)
+                            else:
+                                header_map = fetch_message_headers(client, uids_to_process)
+                                header_parse_errors = {}
+                        except Exception as error:
+                            logger.warning("Could not fetch headers from folder %s: %s", folder_name, error)
+                            blocked_folders[folder_name] = f"header fetch failed: {sanitize_worker_error(name, error)}"
+                            continue
+                        headers_fetched += len(header_map) + len(header_parse_errors)
+
+                        # Header fetches can overlap a mailbox reset. Recheck before using
+                        # the UID/header pairs or advancing any cursor for this epoch.
+                        selected = client.select_folder(folder_name, readonly=True)
+                        rechecked_uidvalidity = str(selected[b'UIDVALIDITY'])
+                        if rechecked_uidvalidity != uidvalidity:
+                            observed_epochs[folder_name] = rechecked_uidvalidity
+                            reconcile_observed_dead_letters()
+                            logger.warning("UIDVALIDITY changed while scanning %s; deferring account", folder_name)
+                            checkpointer.flush()
+                            deferred_status(
+                                name, started_at, folders_seen, messages_processed, headers_fetched, deduplicated,
+                                "UIDVALIDITY changed during scan; remaining email messages were deferred.",
+                                failed_messages=failed_messages,
+                                dead_letter_count=current_dead_letter_count(),
+                            )
+                            return True
+
+                        for uid in uids_to_process:
+                            if uid in header_parse_errors:
+                                candidates.append({
+                                    "folder": folder_name,
+                                    "kind": folder_kind,
+                                    "uidvalidity": uidvalidity,
+                                    "summary": {
+                                        "uid": uid,
+                                        "subject": "",
+                                        "from": "",
+                                        "to": "",
+                                        "date": "",
+                                        "message_id": "",
+                                    },
+                                    "header_parse_error": header_parse_errors[uid],
+                                })
+                                continue
+                            summary = header_map.get(uid)
+                            if summary is None:
+                                logger.warning(
+                                    "Missing header for UID %s in %s; halting folder cursor advancement",
+                                    uid,
+                                    folder_name,
+                                )
+                                blocked_folders[folder_name] = f"missing header for UID {uid}"
+                                blocked_from_uid[folder_name] = uid
+                                break
                             candidates.append({
                                 "folder": folder_name,
                                 "kind": folder_kind,
                                 "uidvalidity": uidvalidity,
-                                "summary": {
-                                    "uid": uid,
-                                    "subject": "",
-                                    "from": "",
-                                    "to": "",
-                                    "date": "",
-                                    "message_id": "",
-                                },
-                                "header_parse_error": header_parse_errors[uid],
+                                "summary": summary,
                             })
-                            continue
-                        summary = header_map.get(uid)
-                        if summary is None:
-                            logger.warning(
-                                "Missing header for UID %s in %s; halting folder cursor advancement",
-                                uid,
-                                folder_name,
-                            )
-                            blocked_folders[folder_name] = f"missing header for UID {uid}"
-                            blocked_from_uid[folder_name] = uid
-                            break
-                        candidates.append({
-                            "folder": folder_name,
-                            "kind": folder_kind,
-                            "uidvalidity": uidvalidity,
-                            "summary": summary,
-                        })
+                finally:
+                    reconcile_observed_dead_letters()
 
                 quarantine_keys = {
                     message_dedupe_key(candidate["summary"])
