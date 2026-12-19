@@ -4,6 +4,7 @@ export type Finding = {
 	feed: string;
 	state: string;
 	priority: number;
+	coverage?: string;
 	title: string;
 	reason: string;
 	evidence: string[];
@@ -57,6 +58,7 @@ export type OutcomePage = {
 	history: Signal[] | null;
 	now: number;
 	requestId: string;
+	proposedCount?: number;
 };
 
 export const scopes = ['all', 'emails', 'documents', 'code', 'obsidian', 'agent', 'calendar', 'contacts'];

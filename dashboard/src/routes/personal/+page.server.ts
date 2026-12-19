@@ -69,7 +69,7 @@ const validId = (id:string) => /^[a-zA-Z0-9_.-]{1,128}$/.test(id);
 const validDate = (value:string) => /^\d{4}-\d{2}-\d{2}$/.test(value) &&
 	Number.isFinite(Date.parse(value)) && new Date(value).toISOString().startsWith(value);
 
-async function loadOutcomes(params:URLSearchParams, today:boolean):Promise<OutcomePage> {
+async function loadOutcomes(params:URLSearchParams, today:boolean, workId:string):Promise<OutcomePage> {
 	const id = params.get('item') || '';
 	const requested = params.get('section') || '';
 	const section = today ? 'today' : id ? 'detail'
@@ -89,6 +89,7 @@ async function loadOutcomes(params:URLSearchParams, today:boolean):Promise<Outco
 	}
 
 	// Missing coverage or history must not make work or individual updates unavailable.
+	const proposals = today ? call<{items:Watch[]}>('outcomes','watches').catch(() => null) : null;
 	const summary = call<Summary>('outcomes','summary').catch(() => null);
 	if (section === 'detail' && validId(id)) {
 		const [item, history] = await Promise.all([
@@ -100,11 +101,12 @@ async function loadOutcomes(params:URLSearchParams, today:boolean):Promise<Outco
 	} else if (section !== 'detail' && section !== 'coverage') {
 		const limit = today ? 3 : 100;
 		const page = await call<{items:Finding[];total:number}>('outcomes','list',{
-			limit, ...(section === 'all' ? {all:true} : {}), ...(feed ? {feed} : {})
+			limit, ...(workId ? {work_id:workId} : {}), ...(section === 'all' ? {all:true} : {}), ...(feed ? {feed} : {})
 		}).catch(() => null);
 		if (Array.isArray(page?.items)) result.page = {items:page.items.slice(0,limit),total:page.total};
 	}
-	const overview = await summary;
+	const [overview, watches] = await Promise.all([summary,proposals]);
+	if (Array.isArray(watches?.items)) result.proposedCount = watches.items.filter(w => w.state === 'proposed').length;
 	if (Array.isArray(overview?.coverage)) result.summary = overview;
 	return result;
 }
@@ -113,13 +115,18 @@ export const load:PageServerLoad = async ({url})=>{
 	const requested = url.searchParams.get('view') || 'Today';
 	const view = Object.hasOwn(views,requested) ? requested : 'Today';
 	const [tool,action] = views[view];
-	const base = {view,views:Object.keys(views),outcomes:null as OutcomePage | null};
+	const base = {view,views:Object.keys(views),outcomes:null as OutcomePage | null,workId:''};
 	if (view === 'Today' || view === 'Outcomes') {
+		const selected = url.searchParams.get('work') || '';
+		const workId = view === 'Today' && validId(selected) ? selected : '';
+		const workRequest: Promise<Result> = workId
+			? call<Row>('work','get',{id:workId}).then(({id,version,title,owner,status,kind,due_date,next_step}) =>
+				({items:[{id,version,title,owner,status,kind,due_date,next_step}]}))
+			: view === 'Today' ? call(tool,action) : Promise.resolve({});
 		const [outcomes, work] = await Promise.all([
-			loadOutcomes(url.searchParams,view === 'Today'),
-			view === 'Today' ? call(tool,action).catch(() => null) : {} as Result
+			loadOutcomes(url.searchParams,view === 'Today',workId), workRequest.catch(() => null)
 		]);
-		return {...base,outcomes,result:work ?? {} as Result,includeExpired:false,
+		return {...base,outcomes,workId,result:work ?? {} as Result,includeExpired:false,
 			chronicle:null,timelineFilters:null,error:work === null};
 	}
 	if (view === 'Timeline') {
@@ -308,11 +315,12 @@ export const actions:Actions = {
 				case 'review': {
 					const edits:Record<string,string | null> = {};
 					if (decision === 'accept') {
-						for (const field of ['owner','next_step','revision']) {
+						for (const field of ['owner','next_step','revision','direction']) {
 							if (get(field)) edits[field] = get(field);
 						}
 						if (form.has('due_date')) edits.due_date = get('due_date') || null;
-						if ((edits.owner?.length ?? 0) > 120 || (edits.next_step?.length ?? 0) > 1000 ||
+						if ((edits.direction && !['mine','waiting'].includes(edits.direction)) ||
+							(edits.owner?.length ?? 0) > 120 || (edits.next_step?.length ?? 0) > 1000 ||
 							(edits.due_date && !validDate(edits.due_date)))
 							return fail(400,{message:'Check the owner, next step and due date.'});
 					}
@@ -332,7 +340,11 @@ export const actions:Actions = {
 				}
 			}
 			return fail(400,{message:'Unknown request.'});
-		} catch {
+		} catch (error) {
+			if (error instanceof BridgeError && [400,409,422].includes(error.status ?? 0) &&
+				['outcomeDecide','outcomeMark','review'].includes(get('intent'))) {
+				return fail(409,{message:'The item may have changed. Review its latest details before trying again.'});
+			}
 			return fail(502,{message:'Could not confirm the result. Check the latest state before retrying.'});
 		}
 	}

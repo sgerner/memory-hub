@@ -82,6 +82,9 @@
 								{#if watch.due_date}<p>Due <time datetime={watch.due_date}>{watch.due_date}</time></p>{/if}
 								{#if watch.project}<p>Project · {watch.project}</p>{/if}
 								{#if watch.next_step}<p>{watch.next_step}</p>{/if}
+								{#if watch.kind === 'routine' && state === 'proposed'}
+									<p>Approval enables monitoring only. It won’t forward mail or change accounting records.</p>
+								{/if}
 								<OutcomeSources title={watch.title} evidence={watch.evidence} />
 							</div>
 							<form method="POST" aria-label={contextualActionLabel('Manage watch', watch.title)} class="flex max-w-64 flex-wrap items-start gap-2">
