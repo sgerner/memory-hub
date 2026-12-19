@@ -11,7 +11,7 @@ import re
 import sqlite3
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
 
@@ -418,7 +418,8 @@ def _context(raw, category, source_id, now):
     scoped = account or thread or sender or folder or category == "code" or "source_revision" in raw or "occurred_at" in raw
     scope = json.dumps([category, account, thread, None if thread else source_id]) if scoped else ""
     return scope, dict(account=account or None, thread_id=thread or None,
-                       _sender=sender, _receiver=receiver, _outgoing=outgoing, _at=timestamp)
+                       _sender=sender, _receiver=receiver, _outgoing=outgoing, _at=timestamp,
+                       _dated=raw.get("occurred_at") is not None)
 
 
 def _counterparty(context):
@@ -575,6 +576,8 @@ def _scan_scoped(db, actor, now, source, scope, context, candidates, subscriptio
                 record = dict(id=item_id)
                 records.append(record)
                 added += 1
+        # Distinguish source time from a scan-time fallback without changing public revisions.
+        intent["_dated"] = context["_dated"]
         extracted += 1
         withdrawn.discard(record["id"])
         record.update(title=title, intent=intent)
@@ -951,13 +954,15 @@ def _monitor_results_by_subscriptions(db, subscription_ids, limit=10):
 
 
 def accepted_updates(path, ids):
-    """Return the current evidence for accepted cards, without another review."""
+    """Read accepted cards from a path or a caller-owned snapshot connection."""
     ids = list(dict.fromkeys(ids))
     if not ids:
         return {}
-    with closing(sqlite3.connect(path, timeout=15, isolation_level=None)) as db:
-        _ensure_schema(db)
-        db.execute("BEGIN")
+    borrowed = isinstance(path, sqlite3.Connection)
+    with (nullcontext(path) if borrowed else closing(sqlite3.connect(path, timeout=15, isolation_level=None))) as db:
+        if not borrowed:
+            _ensure_schema(db)
+            db.execute("BEGIN")
         rows = []
         for start in range(0, len(ids), _EVIDENCE_CHUNK_SIZE):
             chunk = ids[start:start + _EVIDENCE_CHUNK_SIZE]
