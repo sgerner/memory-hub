@@ -706,6 +706,123 @@ async def get_embedding(session, text):
         raise TransientEmbeddingError(f"Ollama connection error: {exc}") from exc
 
 
+_DEFAULT_GET_EMBEDDING = get_embedding
+
+
+def _pack_rows_for_embedding(rows: List[dict], embed_batch_size: int) -> List[dict]:
+    """Pack claimed rows into chunk-bounded groups of at most embed_batch_size chunks.
+
+    Empty-text rows are recorded as zero-length slices ``(row, 0, 0)`` so they are
+    routed directly to permanent failure handling without consuming chunk budget.
+    Any single row whose chunk count exceeds ``embed_batch_size`` flushes the
+    current open group first and runs in its own standalone group (sequential
+    ``embed_batch_size`` slices) so normal rows are never split across groups.
+    """
+    batch_size = max(1, int(embed_batch_size))
+    groups: List[dict] = []
+    current_chunks: List[str] = []
+    current_slices: List[tuple[dict, int, int]] = []
+
+    def _flush_current() -> None:
+        nonlocal current_chunks, current_slices
+        if current_slices:
+            groups.append({"chunks": current_chunks, "row_slices": current_slices})
+            current_chunks = []
+            current_slices = []
+
+    for row in rows:
+        embedding_text = row.get("embedding_source_text") or row.get("document")
+        row_chunks = [] if embedding_text is None else split_embedding_text(embedding_text)
+        if not row_chunks:
+            if len(current_slices) >= batch_size:
+                _flush_current()
+            offset = len(current_chunks)
+            current_slices.append((row, offset, offset))
+            continue
+
+        if len(row_chunks) > batch_size:
+            _flush_current()
+            groups.append({"chunks": row_chunks, "row_slices": [(row, 0, len(row_chunks))]})
+            continue
+
+        if current_chunks and len(current_chunks) + len(row_chunks) > batch_size:
+            _flush_current()
+
+        start = len(current_chunks)
+        current_chunks.extend(row_chunks)
+        end = len(current_chunks)
+        current_slices.append((row, start, end))
+
+    _flush_current()
+    return groups
+
+
+async def _embed_row_slices(
+    session,
+    non_empty_slices: List[tuple[dict, int, int]],
+    all_chunks: List[str],
+    batch_size: int,
+    circuit_breaker: Optional[_BatchCircuitBreaker] = None,
+) -> List[tuple[dict, Optional[List[float]], Optional[EmbeddingError]]]:
+    """Embed contiguous non-empty row slices in bounded _embed_chunks_batch calls.
+
+    If a multi-row group raises PermanentEmbeddingError, bisects the row slices so
+    only the offending row fails permanently while healthy sibling rows succeed.
+    Records provider success/failure once per failed or succeeded batch request on
+    the circuit breaker.
+    """
+    if not non_empty_slices:
+        return []
+
+    base_offset = non_empty_slices[0][1]
+    end_offset = non_empty_slices[-1][2]
+    slice_chunks = all_chunks[base_offset:end_offset]
+    effective_batch_size = max(1, int(batch_size))
+
+    try:
+        vectors: List[List[float]] = []
+        for start in range(0, len(slice_chunks), effective_batch_size):
+            batch = slice_chunks[start : start + effective_batch_size]
+            vectors.extend(await _embed_chunks_batch(session, batch))
+
+        if len(vectors) != len(slice_chunks):
+            raise TransientEmbeddingError("Ollama returned a partial set of chunk embeddings.")
+    except PermanentEmbeddingError as exc:
+        if len(non_empty_slices) > 1:
+            mid = len(non_empty_slices) // 2
+            left = await _embed_row_slices(
+                session, non_empty_slices[:mid], all_chunks, effective_batch_size, circuit_breaker
+            )
+            right = await _embed_row_slices(
+                session, non_empty_slices[mid:], all_chunks, effective_batch_size, circuit_breaker
+            )
+            return left + right
+        return [(non_empty_slices[0][0], None, exc)]
+    except EmbeddingError as exc:
+        if circuit_breaker is not None:
+            circuit_breaker.record_error(exc)
+        return [(row, None, exc) for row, _, _ in non_empty_slices]
+    except Exception as exc:
+        print(f"Ollama connection error: {exc}")
+        transient_err = TransientEmbeddingError(f"Ollama connection error: {exc}")
+        if circuit_breaker is not None:
+            circuit_breaker.record_error(transient_err)
+        return [(row, None, transient_err) for row, _, _ in non_empty_slices]
+
+    if circuit_breaker is not None:
+        circuit_breaker.record_success()
+
+    outcomes: List[tuple[dict, Optional[List[float]], Optional[EmbeddingError]]] = []
+    for row, start, end in non_empty_slices:
+        row_vectors = vectors[start - base_offset : end - base_offset]
+        averaged = average_embeddings(row_vectors)
+        if not averaged:
+            outcomes.append((row, None, TransientEmbeddingError("Ollama returned an empty embedding.")))
+        else:
+            outcomes.append((row, averaged, None))
+    return outcomes
+
+
 def _new_search_generation_token() -> str:
     return f"{time.time_ns()}-{secrets.token_hex(8)}"
 
@@ -1513,6 +1630,146 @@ async def process_row(session, table_name, row, conn, db_lock, circuit_breaker: 
     return False
 
 
+_DEFAULT_PROCESS_ROW = process_row
+
+
+async def _write_row_outcome(
+    table_name,
+    row,
+    conn,
+    db_lock,
+    *,
+    emb: Optional[List[float]],
+    embed_error: Optional[EmbeddingError],
+    is_empty_text: bool,
+) -> bool:
+    is_holder = isinstance(conn, _ConnectionHolder)
+    if is_holder and conn.aborted:
+        return False
+
+    now_str = str(time.time())
+    lease = (row["id"], row.get("embedding_started_at"), row.get("embedding_attempts"))
+    try:
+        if emb:
+            emb_str = f"[{','.join(map(str, emb))}]"
+            write_buffer = getattr(conn, "write_buffer", None) if is_holder else None
+            if write_buffer is not None:
+                return await write_buffer.enqueue(conn, db_lock, (emb_str, now_str, *lease))
+            updated = await _run_db_update_with_reconnect(
+                conn, db_lock, _write_row_embedding, table_name, emb_str, now_str, *lease
+            )
+            if updated:
+                await asyncio.to_thread(
+                    invalidate_search_cache_category, _category_from_table_name(table_name)
+                )
+            return updated
+
+        attempts = int(row.get("embedding_attempts") or 0)
+        if is_empty_text:
+            next_status = "failed"
+            failure_message = "Empty text; cannot generate embedding."
+            retry_after = None
+        elif isinstance(embed_error, PermanentEmbeddingError):
+            next_status = "failed"
+            failure_message = str(embed_error)
+            retry_after = None
+        elif isinstance(embed_error, ProviderClientEmbeddingError) or getattr(embed_error, "cooldown", False):
+            next_status = "failed"
+            failure_message = str(embed_error)
+            retry_after = str(time.time() + EMBEDDING_FAILED_COOLDOWN_SECONDS)
+        elif attempts >= EMBEDDING_MAX_ATTEMPTS:
+            next_status = "failed"
+            failure_message = (
+                str(embed_error)
+                if embed_error is not None
+                else f"Failed to generate embedding after {attempts} attempts."
+            )
+            retry_after = str(time.time() + EMBEDDING_FAILED_COOLDOWN_SECONDS)
+        else:
+            next_status = "retry"
+            failure_message = str(embed_error) if embed_error is not None else "Failed to generate embedding."
+            retry_after = str(time.time() + _compute_retry_delay(attempts))
+
+        await _run_db_update_with_reconnect(
+            conn, db_lock, _update_row_retry, table_name, next_status, failure_message, retry_after, now_str, *lease
+        )
+    except Exception as exc:
+        _evict_table_schema_cache(table_name)
+        print(f"DB error updating row {row.get('id')} in {table_name}: {exc}")
+    return False
+
+
+async def process_row_group(
+    session,
+    table_name,
+    group: dict,
+    conn,
+    db_lock,
+    circuit_breaker: Optional[_BatchCircuitBreaker] = None,
+) -> List[bool]:
+    row_slices = group["row_slices"]
+    all_chunks = group["chunks"]
+    if not row_slices:
+        return []
+
+    is_holder = isinstance(conn, _ConnectionHolder)
+    active_breaker = (
+        circuit_breaker
+        if circuit_breaker is not None
+        else (getattr(conn, "circuit_breaker", None) if is_holder else None)
+    )
+    if is_holder:
+        if conn.aborted:
+            return [False] * len(row_slices)
+        if conn.closed:
+            try:
+                async with db_lock:
+                    if conn.aborted:
+                        return [False] * len(row_slices)
+                    await conn.ensure_connected()
+            except Exception as exc:
+                print(
+                    f"DB reconnect failed before processing row group starting at "
+                    f"{row_slices[0][0].get('id')} in {table_name}: {exc}"
+                )
+                return [False] * len(row_slices)
+
+    non_empty_slices = [(row, start, end) for row, start, end in row_slices if end > start]
+    non_empty_outcomes: dict[int, tuple[Optional[List[float]], Optional[EmbeddingError]]] = {}
+    if non_empty_slices:
+        embedded = await _embed_row_slices(
+            session,
+            non_empty_slices,
+            all_chunks,
+            max(1, EMBED_BATCH_SIZE),
+            active_breaker,
+        )
+        for (row, _, _), (_, emb, err) in zip(non_empty_slices, embedded):
+            non_empty_outcomes[id(row)] = (emb, err)
+
+    results: List[bool] = []
+    for row, start, end in row_slices:
+        if is_holder and conn.aborted:
+            results.append(False)
+            continue
+        is_empty_text = end <= start
+        if is_empty_text:
+            emb, embed_error = None, None
+        else:
+            emb, embed_error = non_empty_outcomes.get(id(row), (None, None))
+        ok = await _write_row_outcome(
+            table_name,
+            row,
+            conn,
+            db_lock,
+            emb=emb,
+            embed_error=embed_error,
+            is_empty_text=is_empty_text,
+        )
+        results.append(bool(ok))
+    return results
+
+
 async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Event] = None):
     table_name = f"memory_{category}"
     active_shutdown_event = (
@@ -1658,19 +1915,8 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
             shutdown_unprocessed_rows: list[dict] = []
             circuit_breaker_unprocessed_rows: list[dict] = []
 
-            async def throttled_process(row):
+            async def _record_progress_and_snapshot(completed_delta: int, successful_delta: int) -> None:
                 nonlocal completed_in_batch, successful_in_batch, last_written_completed
-                async with semaphore:
-                    if conn_holder.aborted:
-                        return False
-                    if active_shutdown_event is not None and active_shutdown_event.is_set():
-                        shutdown_unprocessed_rows.append(row)
-                        return False
-                    if circuit_breaker.tripped:
-                        circuit_breaker_unprocessed_rows.append(row)
-                        return False
-                    result = await process_row(session, table_name, row, conn_holder, db_lock)
-
                 snapshot = None
                 snapshot_completed = 0
                 snapshot_successful = 0
@@ -1678,13 +1924,17 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
                 is_final_row = False
                 shutting_down = active_shutdown_event is not None and active_shutdown_event.is_set()
                 async with status_lock:
-                    completed_in_batch += 1
-                    if result is True:
-                        successful_in_batch += 1
+                    prev_completed = completed_in_batch
+                    completed_in_batch += completed_delta
+                    if successful_delta:
+                        successful_in_batch += successful_delta
+                    crossed_boundary = (
+                        (completed_in_batch // status_update_every) > (prev_completed // status_update_every)
+                    )
                     if (
                         not circuit_breaker.tripped
                         and not shutting_down
-                        and (completed_in_batch % status_update_every == 0 or completed_in_batch == len(rows))
+                        and (crossed_boundary or completed_in_batch == len(rows))
                     ):
                         should_snapshot = True
                         is_final_row = completed_in_batch == len(rows)
@@ -1724,7 +1974,40 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
                         if snapshot_completed > last_written_completed:
                             await save_status_async(snapshot)
                             last_written_completed = snapshot_completed
+
+            async def throttled_process(row):
+                async with semaphore:
+                    if conn_holder.aborted:
+                        return False
+                    if active_shutdown_event is not None and active_shutdown_event.is_set():
+                        shutdown_unprocessed_rows.append(row)
+                        return False
+                    if circuit_breaker.tripped:
+                        circuit_breaker_unprocessed_rows.append(row)
+                        return False
+                    result = await process_row(session, table_name, row, conn_holder, db_lock)
+
+                await _record_progress_and_snapshot(1, 1 if result is True else 0)
                 return result
+
+            async def throttled_process_group(group):
+                group_rows = [row for row, _, _ in group["row_slices"]]
+                async with semaphore:
+                    if conn_holder.aborted:
+                        return [False] * len(group_rows)
+                    if active_shutdown_event is not None and active_shutdown_event.is_set():
+                        shutdown_unprocessed_rows.extend(group_rows)
+                        return [False] * len(group_rows)
+                    if circuit_breaker.tripped:
+                        circuit_breaker_unprocessed_rows.extend(group_rows)
+                        return [False] * len(group_rows)
+                    group_results = await process_row_group(
+                        session, table_name, group, conn_holder, db_lock, circuit_breaker
+                    )
+
+                group_success = sum(1 for item in group_results if item is True)
+                await _record_progress_and_snapshot(len(group_rows), group_success)
+                return group_results
 
             async def _flush_buffer_and_invalidate():
                 try:
@@ -1761,8 +2044,18 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
                         circuit_breaker,
                     )
 
+            use_cross_row_batching = (
+                EMBED_BATCH_SIZE > 1
+                and get_embedding is _DEFAULT_GET_EMBEDDING
+                and process_row is _DEFAULT_PROCESS_ROW
+            )
+
             try:
-                tasks = [throttled_process(row) for row in rows]
+                if use_cross_row_batching:
+                    packed_groups = _pack_rows_for_embedding(rows, EMBED_BATCH_SIZE)
+                    tasks = [throttled_process_group(group) for group in packed_groups]
+                else:
+                    tasks = [throttled_process(row) for row in rows]
                 results = await asyncio.gather(*tasks, return_exceptions=True)
             finally:
                 conn_holder.circuit_breaker = prev_circuit_breaker
@@ -1800,7 +2093,12 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
             success_count = (
                 write_buffer.committed_count
                 if write_buffer.used
-                else sum(1 for result in results if result is True)
+                else sum(
+                    sum(1 for item in result if item is True)
+                    if isinstance(result, list)
+                    else (1 if result is True else 0)
+                    for result in results
+                )
             )
             if conn_holder.aborted:
                 print(
