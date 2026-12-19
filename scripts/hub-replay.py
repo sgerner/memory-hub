@@ -295,10 +295,25 @@ def load_cases(stream: TextIO) -> list[Case]:
 # Response handling
 # --------------------------------------------------------------------------
 
+def _require_complete(payload: dict[str, Any]) -> None:
+    """Never count an incomplete search as evidence for or against retrieval."""
+    if (payload.get("partial", False) is not False
+            or payload.get("complete", True) is not True
+            or payload.get("failed_categories") or payload.get("timed_out_categories")
+            or ("searched_categories" in payload and not payload["searched_categories"])
+            or payload.get("status") in ("partial", "incomplete", "timeout")):
+        raise ReplayError("search coverage is incomplete", kind="partial_search")
+    if (payload.get("ok", True) is not True or payload.get("success", True) is not True
+            or payload.get("error") or payload.get("errors") or payload.get("failed")
+            or payload.get("status") in ("error", "failed")):
+        raise ReplayError("search failed", kind="failed_search")
+
+
 def parse_results(payload: Any) -> tuple[MemoryRef, ...]:
-    """Validate a search response payload; ignore every field but id/category."""
+    """Validate coverage before extracting references from a search response."""
     if not isinstance(payload, dict):
         raise ReplayError("response is not a JSON object", kind="invalid_response")
+    _require_complete(payload)
     results = payload.get("results")
     if not isinstance(results, list):
         raise ReplayError("response results must be a list", kind="invalid_response")
@@ -306,6 +321,7 @@ def parse_results(payload: Any) -> tuple[MemoryRef, ...]:
     for entry in results:
         if not isinstance(entry, dict) or "id" not in entry:
             raise ReplayError("each result needs an id", kind="invalid_response")
+        _require_complete(entry)
         raw_id = entry["id"]
         if isinstance(raw_id, bool) or not isinstance(raw_id, (int, str)) \
                 or not str(raw_id).strip():
@@ -371,6 +387,8 @@ def search_knowledge(endpoint_url: str, token: str | None, query: str, *,
     started = time.perf_counter()
     try:
         with active_opener.open(request, timeout=timeout) as response:
+            if getattr(response, "status", None) == 206:
+                raise ReplayError("search coverage is incomplete", kind="partial_search")
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except ReplayError as exc:
         if exc.latency_ms is None:
@@ -469,14 +487,15 @@ def _score_case(case: Case, fetched: FetchResult) -> dict[str, Any]:
 
 
 def _error_case(case: Case, kind: str, latency_ms: float | None) -> dict[str, Any]:
+    unknown = kind in ("partial_search", "failed_search")
     return {
         "case_id": case.case_id,
-        "status": "error",
+        "status": "unknown" if unknown else "error",
         "expected_ids": [ref.label() for ref in case.expected],
         "retrieved_ids": [],
         "expected_count": len(case.expected),
-        "retrieved_count": 0,
-        "matched_count": 0,
+        "retrieved_count": None if unknown else 0,
+        "matched_count": None if unknown else 0,
         "recall": None,
         "precision": None,
         "reciprocal_rank": None,
@@ -541,6 +560,7 @@ def build_report(per_case: list[dict[str, Any]], *, limit: int = DEFAULT_LIMIT) 
         "limit": limit,
         "cases": len(per_case),
         "errors": sum(row["status"] == "error" for row in per_case),
+        "unknowns": sum(row["status"] == "unknown" for row in per_case),
         "evaluated": len(evaluated),
         "hits": hits,
         "misses": len(evaluated) - hits,
@@ -577,7 +597,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         f"{report['cases']} cases (limit {report['limit']}): "
         f"{report['hits']} hits, {report['misses']} misses, "
-        f"{report['errors']} errors, "
+        f"{report['unknowns']} unknown, {report['errors']} errors, "
         f"{report['abstain_correct']}/{report['abstain_total']} correct abstentions.",
         "",
         "| Metric | Value |",
@@ -598,10 +618,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         "|---|---|---:|---:|---:|---:|---:|",
     ]
     for row in report["per_case"]:
-        status = row["status"] if row["error_kind"] is None else f"error:{row['error_kind']}"
+        status = row["status"]
+        if row["error_kind"] is not None:
+            status += f":{row['error_kind']}"
         lines.append(
-            f"| {row['case_id']} | {status} | {row['matched_count']}/{row['expected_count']} | "
-            f"{row['retrieved_count']} | {_fmt(row['reciprocal_rank'])} | "
+            f"| {row['case_id']} | {status} | {_fmt(row['matched_count'])}/{row['expected_count']} | "
+            f"{_fmt(row['retrieved_count'])} | {_fmt(row['reciprocal_rank'])} | "
             f"{_fmt(row['latency_ms'])} | {_fmt(row['context_bytes'])} |"
         )
     lines.append("")
@@ -687,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
 
-    failed = report["misses"] > 0 or report["errors"] > 0 \
+    failed = report["misses"] > 0 or report["errors"] > 0 or report["unknowns"] > 0 \
         or report["abstain_correct"] < report["abstain_total"]
     if failed and not args.no_fail:
         return 1

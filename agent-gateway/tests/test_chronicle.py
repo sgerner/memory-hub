@@ -1173,3 +1173,86 @@ def test_chronicle_upgrades_legacy_v0_shared_atlas_database(tmp_path, monkeypatc
     }.issubset(indexes)
 
 
+
+
+def test_late_corrections_preserve_the_entire_known_snapshot(tmp_path):
+    path = _path_with_source(tmp_path)
+    first = _assert_owner(path, "Riley", "2026-01-01", recorded_at="2026-01-01")
+    next_owner = _assert_owner(path, "Sam", "2026-05-01", recorded_at="2026-02-01")
+    queries = [
+        {**selector, "known_at": "2026-03-01", **effective}
+        for selector in ({}, {"subject": "Atlas"}, {"predicate": "owner"},
+                         {"fact_id": first["fact_id"]}, {"id": first["id"]},
+                         {"assertion_id": next_owner["id"]})
+        for effective in ({}, {"at": "2026-01-01"}, {"at": "2026-04-15"}, {"at": "2026-05-01"})
+    ]
+    snapshots = [chronicle.run(path, "reader", "asof", args) for args in queries]
+    correction = _assert_owner(path, "Later correction", "2026-01-01", recorded_at="2026-04-01")
+    backdated = _assert_owner(path, "Later insertion", "2026-02-01", recorded_at="2026-04-02")
+    _assert_owner(path, "Later head", "2026-06-01", recorded_at="2026-04-03")
+    full_history = chronicle.run(path, "reader", "history", {"fact_id": first["fact_id"]})
+    for args, expected in zip(queries, snapshots):
+        assert chronicle.run(path, "reader", "asof", args) == expected, args
+    assert chronicle.run(path, "reader", "history", {"fact_id": first["fact_id"]}) == full_history
+    for ref in (correction, backdated):
+        assert not chronicle.run(path, "reader", "asof", {
+            "id": ref["id"], "transaction_at": "2026-03-01"
+        })["items"]
+    exact = chronicle.run(path, "reader", "asof", {
+        "recorded_before": "2026-04-01", "at": "2026-03-01"
+    })["item"]
+    assert exact["id"] == correction["id"]
+    assert exact["superseded_by"] == next_owner["id"]
+    assert exact["valid_to"] == next_owner["item"]["valid_from"]
+    assert exact["supersedes"] == exact["previous_id"] == first["id"]
+
+
+def test_known_gaps_explicit_expiry_and_limit_before_projection(tmp_path):
+    path = _path_with_source(tmp_path)
+    old = _assert_owner(path, "First", "2026-01-01", recorded_at="2026-01-01",
+                        valid_to="2026-04-01")
+    _assert_owner(path, "Second", "2026-02-01", recorded_at="2026-05-01",
+                  valid_to="2026-03-01")
+    fallback = _assert_owner(path, "Other", "2026-01-01", recorded_at="2026-01-01",
+                             subject="Zebra")
+    for selector in ({}, {"fact_id": old["fact_id"]}, {"subject": "Atlas"}, {"id": old["id"]}):
+        item = chronicle.run(path, "reader", "asof", {
+            **selector, "at": "2026-03-15", "known_at": "2026-04-01", "limit": 1
+        })["item"]
+        assert item["id"] == old["id"]
+        assert item["valid_to"] == item["explicit_valid_to"] == "2026-04-01T00:00:00+00:00"
+        assert item["current"] and item["is_current"] and item["superseded_by"] is None
+    # A visible expired successor cannot revive the older assertion. The
+    # first valid slot must still fill the page after the gap is excluded.
+    for at, known in (("2026-04-01", "2026-04-01"), ("2026-03-01", "2026-05-01")):
+        args = {"at": at, "known_at": known, "limit": 1}
+        assert chronicle.run(path, "r", "asof", args)["id"] == fallback["id"]
+        assert not chronicle.run(path, "r", "asof", dict(args, subject="Atlas"))["items"]
+
+
+def test_known_snapshot_hides_conflicts_and_future_aliases(tmp_path):
+    path = _path_with_source(tmp_path)
+    hidden = _assert_owner(path, "Future recording", "2026-01-01", recorded_at="2026-07-01",
+                           subject="Unpublished")
+    public = _assert_owner(path, "Visible", "2026-02-01", recorded_at="2026-02-01",
+                           fact_id=hidden["fact_id"])
+    assert public["conflict"]
+    known = {"known_at": "2026-05-01"}
+    for selector in ({}, {"subject": "Atlas"}, {"assertion_id": public["id"]}):
+        item = chronicle.run(path, "r", "asof", {**known, **selector})["item"]
+        assert item["supersedes"] is item["previous_id"] is None
+        assert item["conflict"] is False
+    for selector in ({"subject": "Unpublished"}, {"fact_key": hidden["item"]["fact_key"]}):
+        assert not chronicle.run(path, "r", "asof", {**known, **selector})["items"]
+
+
+def test_hidden_assertion_id_cannot_shadow_a_known_slot(tmp_path):
+    path = _path_with_source(tmp_path)
+    first = _assert_owner(path, "Original", "2026-01-01", recorded_at="2026-01-01",
+                          fact_id="shared-id")
+    args = {"id": "shared-id", "known_at": "2026-01-15"}
+    before = chronicle.run(path, "reader", "asof", args)
+    assert before["id"] == first["id"]
+    _assert_owner(path, "Other slot", "2026-01-02", recorded_at="2026-02-01",
+                  subject="Other", assertion_id="shared-id")
+    assert chronicle.run(path, "reader", "asof", args) == before

@@ -231,6 +231,9 @@ class StubHandler(BaseHTTPRequestHandler):
             self.end_headers()
         elif mode == "http500":
             self._json(500, {"detail": SECRET_TEXT})
+        elif mode == "incomplete":
+            code, obj = self.server.responses.pop(0)
+            self._json(code, obj)
         elif mode == "malformed":
             self._json(200, {"results": {"nope": True}})
         elif mode == "noid":
@@ -466,3 +469,67 @@ def test_cli_min_score_forwarding_abstention_and_validation(tmp_path, monkeypatc
         server.server_close()
         thread.join(timeout=5)
 
+
+
+@pytest.mark.parametrize(("markers", "kind"), [
+    ({"partial": True}, "partial_search"),
+    ({"partial": "false"}, "partial_search"),
+    ({"failed_categories": [SECRET_TEXT]}, "partial_search"),
+    ({"timed_out_categories": [SECRET_TEXT]}, "partial_search"),
+    ({"searched_categories": []}, "partial_search"),
+    ({"complete": False}, "partial_search"),
+    ({"status": "failed"}, "failed_search"),
+    ({"error": SECRET_TEXT}, "failed_search"),
+    ({"success": False}, "failed_search"),
+    ({"ok": False}, "failed_search"),
+])
+def test_incomplete_response_has_no_scorable_references(markers, kind):
+    for results in ([], [{"category": "agent", "id": 123}]):
+        with pytest.raises(hub.ReplayError) as error:
+            hub.parse_results({"results": results, **markers})
+        assert error.value.kind == kind
+        assert SECRET_TEXT not in str(error.value)
+
+
+def test_incomplete_cli_responses_do_not_score_or_disclose_results(stub_server, tmp_path, capsys):
+    cases = write_cases(tmp_path, [
+        {"case_id": "empty", "query": SECRET_QUERY, "abstain": True},
+        {"case_id": "hit", "query": SECRET_QUERY, "expected_ids": [123]},
+        {"case_id": "failed", "query": SECRET_QUERY, "abstain": True},
+        {"case_id": "range", "query": SECRET_QUERY, "expected_ids": [123]},
+        {"case_id": "complete", "query": SECRET_QUERY, "expected_ids": [9]},
+        {"case_id": "clean", "query": SECRET_QUERY, "abstain": True},
+    ])
+    stub_server.mode = "incomplete"
+    replies = [
+        (200, {"results": [], "partial": True}),
+        (200, {"results": [{"id": 123}, {"id": SECRET_TEXT}], "failed_categories": [SECRET_TEXT]}),
+        (200, {"results": [], "error": SECRET_TEXT}),
+        (206, {"results": [{"id": 123}]}),
+        (200, {"results": [{"id": 9}], "partial": False, "failed_categories": []}),
+        (200, {"results": [], "timed_out_categories": [], "searched_categories": ["agent"]}),
+    ]
+    args = [str(cases), "--url", stub_url(stub_server)]
+    stub_server.responses = list(replies)
+    assert hub.main(args + ["--format", "json"]) == 1
+    output = capsys.readouterr()
+    assert not output.err
+    assert SECRET_TEXT not in output.out and SECRET_QUERY not in output.out
+    report = json.loads(output.out)
+    assert report["unknowns"] == 4 and report["errors"] == 0
+    assert report["hits"] == report["evaluated"] == report["abstain_total"] == 1
+    assert report["abstain_correct"] == 1 and report["misses"] == 0
+    assert report["context_bytes"]["runs"] == 2 and report["latency_ms"]["runs"] == 6
+    for row in report["per_case"][:4]:
+        assert row["status"] == "unknown"
+        assert row["retrieved_ids"] == []
+        assert row["matched_count"] is row["retrieved_count"] is row["recall"] is None
+        assert row["precision"] is row["reciprocal_rank"] is row["context_bytes"] is None
+    subset = hub.build_report(report["per_case"][:4])
+    assert subset["hit_rate"] is subset["mrr"] is subset["abstain_accuracy"] is None
+    stub_server.responses = list(replies)
+    assert hub.main(args + ["--no-fail"]) == 0
+    markdown = capsys.readouterr().out
+    assert "4 unknown" in markdown and "unknown:failed_search" in markdown
+    assert "unknown:partial_search" in markdown
+    assert SECRET_TEXT not in markdown and SECRET_QUERY not in markdown

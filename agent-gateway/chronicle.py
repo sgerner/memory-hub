@@ -225,7 +225,7 @@ def _rows_for_slots(db, slots):
     return chains
 
 
-def _recompute(db, rows):
+def _intervals(rows):
     for i, row in enumerate(rows):
         computed_to = row["explicit_valid_to"]
         if i + 1 < len(rows):
@@ -233,6 +233,11 @@ def _recompute(db, rows):
             if computed_to is None or _dt(nxt_from) < _dt(computed_to):
                 computed_to = nxt_from
         supersedes = rows[i - 1]["assertion_id"] if i else None
+        yield row, computed_to, supersedes
+
+
+def _recompute(db, rows):
+    for row, computed_to, supersedes in _intervals(rows):
         if row["valid_to"] != computed_to or row["supersedes"] != supersedes:
             db.execute(
                 "UPDATE chronicle_assertions SET valid_to=?, supersedes=? WHERE assertion_id=?",
@@ -240,6 +245,35 @@ def _recompute(db, rows):
             )
             row["valid_to"] = computed_to
             row["supersedes"] = supersedes
+
+
+def _conflicts(head, value_json, valid_from):
+    return bool(
+        head is not None
+        and head["value_json"] != value_json
+        and _dt(valid_from) >= _dt(head["valid_from"])
+        and (head["explicit_valid_to"] is None or _dt(valid_from) < _dt(head["explicit_valid_to"]))
+    )
+
+
+def _known_chain(chain, known):
+    """Project a transaction-time snapshot on detached rows, never in storage."""
+    if known is None:
+        return chain
+    visible = [row for row in chain if _dt(row["recorded_at"]) <= known]
+    if len(visible) == len(chain):
+        return visible
+    for row, valid_to, previous in _intervals(visible):
+        row["valid_to"] = valid_to
+        row["supersedes"] = previous
+    # recorded_at may be supplied out of insertion order. A conflict with
+    # an invisible assertion must not reveal that assertion either.
+    head = None
+    for row in sorted(visible, key=lambda row: row["seq"]):
+        row["conflict"] = _conflicts(head, row["value_json"], row["valid_from"])
+        if head is None or (row["valid_from"], row["recorded_at"]) >= (head["valid_from"], head["recorded_at"]):
+            head = row
+    return visible
 
 
 def _repair(db):
@@ -508,7 +542,10 @@ def _ids_and_evidence(args):
     return assertion_id, refs, texts, inline
 
 
-def _slot_ids(db, where, params):
+def _slot_ids(db, where, params, known_iso=None):
+    if known_iso is not None:
+        where = f"({where}) AND recorded_at<=?"
+        params = (*params, known_iso)
     return [
         r[0]
         for r in db.execute(
@@ -519,24 +556,25 @@ def _slot_ids(db, where, params):
     ]
 
 
-def _resolve_query(db, args):
+def _resolve_query(db, args, known_iso=None):
     """Return (fact_ids or None for all slots, single assertion id or None)."""
     present, fact_ref = _present(args, "fact_id", "fact_key", "key", "chain_id")
     if present:
         fact_ref = _id_string(fact_ref, "fact_id")
-        return _slot_ids(db, "fact_id=? OR fact_key=?", (fact_ref, fact_ref)), None
+        return _slot_ids(db, "fact_id=? OR fact_key=?", (fact_ref, fact_ref), known_iso), None
     _, assertion_ref = _present(args, "assertion_id", "assertionId", "id")
     subject, _, subject_supplied = _subject_from(args)
     predicate = _predicate_from(args)
     if assertion_ref is not None:
         assertion_ref = _id_string(assertion_ref, "id")
         row = db.execute(
-            "SELECT fact_id FROM chronicle_assertions WHERE assertion_id=?",
-            (assertion_ref,),
+            "SELECT fact_id FROM chronicle_assertions WHERE assertion_id=? "
+            "AND (? IS NULL OR recorded_at<=?)",
+            (assertion_ref, known_iso, known_iso),
         ).fetchone()
         if row:
             return [row[0]], assertion_ref
-        slots = _slot_ids(db, "fact_id=? OR fact_key=?", (assertion_ref, assertion_ref))
+        slots = _slot_ids(db, "fact_id=? OR fact_key=?", (assertion_ref, assertion_ref), known_iso)
         if slots:
             return slots, None
         if not subject_supplied and predicate is None:
@@ -550,12 +588,10 @@ def _resolve_query(db, args):
     if predicate is not None:
         clauses.append("predicate_norm=?")
         params.append(_norm(predicate))
-    return _slot_ids(db, " AND ".join(clauses), params), None
+    return _slot_ids(db, " AND ".join(clauses), params, known_iso), None
 
 
-def _valid_at(row, query, known):
-    if known is not None and _dt(row["recorded_at"]) > known:
-        return False
+def _valid_at(row, query):
     if query is None:
         return True
     if _dt(row["valid_from"]) > query:
@@ -731,12 +767,7 @@ def _assert(path, actor, args):
         ):
             return _assert_response(db, head, chain, False, False,
                                     chain[-2] if len(chain) > 1 else None)
-        conflict = bool(
-            head is not None
-            and head["value_json"] != value_json
-            and _dt(valid_from) >= _dt(head["valid_from"])
-            and (head["valid_to"] is None or _dt(valid_from) < _dt(head["valid_to"]))
-        )
+        conflict = _conflicts(head, value_json, valid_from)
 
         inline_by_ref = {
             (str(d.get("category")), str(d.get("id", d.get("source_id")))): d
@@ -894,35 +925,27 @@ def _unfiltered_asof_query(query_iso, known_iso, limit):
             f"{order}"
         )
         return sql, (query_iso, query_iso, limit)
-    if query_iso is None:
-        sql = (
-            "SELECT a.*, NULL AS superseded_by "
-            "FROM chronicle_assertions a "
-            "WHERE a.recorded_at <= ? "
-            "AND NOT EXISTS ("
-            "SELECT 1 FROM chronicle_assertions b "
-            "WHERE b.fact_id = a.fact_id "
-            "AND b.recorded_at <= ? "
-            "AND (b.valid_from, b.recorded_at, b.seq) > (a.valid_from, a.recorded_at, a.seq)"
-            ") "
-            f"{order}"
-        )
-        return sql, (known_iso, known_iso, limit)
+    # Select the latest visible version at or before the effective time.
+    # A later version blocks earlier ones even after it explicitly expires.
+    # Full-chain valid_to and supersedes may describe a future correction.
+    conditions = ["a.recorded_at <= ?"]
+    params = [known_iso]
+    if query_iso is not None:
+        conditions.extend(("+a.valid_from <= ?", "(a.explicit_valid_to IS NULL OR a.explicit_valid_to > ?)"))
+        params.extend((query_iso, query_iso))
+    later = ["b.fact_id = a.fact_id", "b.recorded_at <= ?"]
+    params.append(known_iso)
+    if query_iso is not None:
+        later.append("b.valid_from <= ?")
+        params.append(query_iso)
+    later.append("(b.valid_from, b.recorded_at, b.seq) > (a.valid_from, a.recorded_at, a.seq)")
     sql = (
-        "SELECT a.*, ("
-        "SELECT b.assertion_id FROM chronicle_assertions b "
-        "WHERE b.fact_id = a.fact_id "
-        "AND b.recorded_at <= ? "
-        "AND (b.valid_from, b.recorded_at, b.seq) > (a.valid_from, a.recorded_at, a.seq) "
-        "ORDER BY b.valid_from, b.recorded_at, b.seq LIMIT 1"
-        ") AS superseded_by "
-        "FROM chronicle_assertions a "
-        "WHERE a.recorded_at <= ? "
-        "AND +a.valid_from <= ? "
-        "AND (a.valid_to IS NULL OR a.valid_to > ?) "
-        f"{order}"
+        "SELECT a.fact_id FROM chronicle_assertions a "
+        f"WHERE {' AND '.join(conditions)} "
+        "AND NOT EXISTS (SELECT 1 FROM chronicle_assertions b "
+        f"WHERE {' AND '.join(later)}) {order}"
     )
-    return sql, (known_iso, known_iso, query_iso, query_iso, limit)
+    return sql, (*params, limit)
 
 
 def _asof(path, actor, args):
@@ -939,37 +962,33 @@ def _asof(path, actor, args):
     with closing(_connect(path)) as db, db:
         _schema(db)
         _repair(db)
-        slots, single_id = _resolve_query(db, args)
-        if single_id is None and slots is None:
+        slots, single_id = _resolve_query(db, args, known_iso)
+        if slots is None:
             sql, params = _unfiltered_asof_query(query_iso, known_iso, limit)
             rows = [dict(r) for r in db.execute(sql, params)]
-            names_map = _entity_names(db, [row["assertion_id"] for row in rows])
-            items = [
-                _version(row, None, names_map, superseded_by=row["superseded_by"])
-                for row in rows
-            ]
-        else:
-            picked = []
-            if single_id is not None:
-                chain = _rows(db, slots[0])
-                row = next(r for r in chain if r["assertion_id"] == single_id)
-                if _valid_at(row, query, known):
-                    picked.append((row, chain))
+            if known is not None:
+                # Hydrate only the selected page, using the same projection
+                # as subject, slot and individual assertion lookups.
+                slots = [row["fact_id"] for row in rows]
             else:
-                chains = _rows_for_slots(db, slots)
-                for chain in chains.values():
-                    if known is not None:
-                        visible = [r for r in chain if _dt(r["recorded_at"]) <= known]
-                    else:
-                        visible = chain
-                    if query is None:
-                        chosen = visible[-1] if visible else None
-                    else:
-                        chosen = next(
-                            (r for r in visible if _valid_at(r, query, None)), None
-                        )
-                    if chosen is not None:
-                        picked.append((chosen, visible))
+                names_map = _entity_names(db, [row["assertion_id"] for row in rows])
+                items = [
+                    _version(row, None, names_map, superseded_by=row["superseded_by"])
+                    for row in rows
+                ]
+        if slots is not None:
+            picked = []
+            for chain in _rows_for_slots(db, slots).values():
+                visible = _known_chain(chain, known)
+                if single_id is not None:
+                    chosen = next((r for r in visible if r["assertion_id"] == single_id
+                                   and _valid_at(r, query)), None)
+                elif query is None:
+                    chosen = visible[-1] if visible else None
+                else:
+                    chosen = next((r for r in visible if _valid_at(r, query)), None)
+                if chosen is not None:
+                    picked.append((chosen, visible))
             picked.sort(key=lambda pair: (
                 pair[0]["subject_norm"], pair[0]["predicate_norm"],
                 pair[0]["valid_from"], pair[0]["assertion_id"],
