@@ -7,6 +7,8 @@ services:
       dockerfile: Dockerfile.personal
     user: "${HUB_UID:-1000}:${HUB_GID:-1000}"
     read_only: true
+    # SQLite may spill index builds and large sorts to a temporary file.
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777"]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     restart: unless-stopped
