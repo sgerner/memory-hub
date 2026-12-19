@@ -63,3 +63,37 @@ The shared `.reply-state.sqlite` ledger stores hashes, timestamps, outcomes,
 reason codes and draft/action IDs. A write is marked uncertain before the
 mail call. If completion cannot be confirmed, it stays blocked across retries.
 Check Mail history and Drafts before taking further action.
+
+### Host intake
+
+The host outcome worker calls `scripts/hub_replies.py` with the current UTC
+time and the existing local index reader. It selects mailboxes explicitly
+approved for `accounts`, `list` and `draft` under `hermes-replies` in
+`$HUB_HOME/mail/policy.json`. Use the mailbox email address as the account
+name. An entry with a send grant is ineligible.
+
+The first enabled check records a separate start time per mailbox in
+`state/outcomes.sqlite`. Both indexing and receipt must be recent. The host
+rereads overlapping active header records for up to 24 hours to catch late
+commits and direct replies. It checks at most 1,000 records per mailbox
+and 4,000 overall, reporting partial coverage at the limit. The queue
+stores hashed mailbox and message identities, memory IDs, timing, status
+and short review references. It does not store subjects or message bodies.
+
+Each batch passes up to four account and memory ID pairs to the fixed
+Hermes command over stdin. Mailboxes take turns. Empty checks do not invoke
+Hermes. A passive call with `dispatch=False` reads only recorded outcomes
+and policy, leaving activation times and queued work unchanged.
+
+A retryable result or nonzero process exit permits replay after 1, 2, 4
+and 8 minutes. A timeout, malformed success response or interrupted host
+attempt leaves a durable stop. Check Mail history and Drafts manually.
+The host never resubmits an uncertain event. Review findings retire after
+a matching owner reply to the original sender in indexed Sent or All Mail,
+withdrawal of the source, or 24 hours from receipt. A missing or delayed
+Sent copy can leave a reminder visible until expiry.
+
+`dispatched` counts events handed to Hermes during this check. `created`
+and `uncertain` count outstanding reviews. `queued`, `retryable` and
+`failed` show waiting work, temporary failures and exhausted attempts.
+`dispatch_errors` flags a transport or response problem during this check.
