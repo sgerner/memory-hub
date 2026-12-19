@@ -1913,8 +1913,11 @@ def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, ali
         return None
     return f"({alias}.lifecycle_status IS NULL OR {alias}.lifecycle_status = 'active')"
 
-NUMERIC_METADATA_REGEX = r"^-?(0|[1-9][0-9]*)([.][0-9]+)?$"
+NUMERIC_METADATA_REGEX = r"^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]{1,4})?$"
 NUMERIC_METADATA_PATTERN = re.compile(NUMERIC_METADATA_REGEX)
+CUSTOM_KEY_NUMERIC_METADATA_PATTERN = re.compile(
+    r"^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-][0-9]{1,4})?$"
+)
 NUMERIC_METADATA_KEYS = frozenset({"score", "confidence", "importance", "priority", "delta"})
 NUMERIC_RANGE_OPERATORS = frozenset({">", ">=", "<", "<="})
 
@@ -1927,10 +1930,16 @@ def parse_numeric_filter_value(value: Any, key: str, *, allow_any_key: bool = Fa
         return str(value) if math.isfinite(value) else None
     # Keep exact matches for numeric-looking string identifiers, e.g. project names,
     # while parsing canonical numeric strings for ordered range comparisons on any key.
-    if isinstance(value, str) and (allow_any_key or key in NUMERIC_METADATA_KEYS):
+    if isinstance(value, str):
         trimmed = value.strip()
-        if trimmed and NUMERIC_METADATA_PATTERN.fullmatch(trimmed):
-            return trimmed
+        if not trimmed:
+            return None
+        if key in NUMERIC_METADATA_KEYS:
+            if NUMERIC_METADATA_PATTERN.fullmatch(trimmed):
+                return trimmed
+        elif allow_any_key:
+            if CUSTOM_KEY_NUMERIC_METADATA_PATTERN.fullmatch(trimmed):
+                return trimmed
     return None
 
 def _numeric_guarded_predicate(col_expr: str, op: str) -> str:
