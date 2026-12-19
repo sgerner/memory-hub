@@ -245,6 +245,66 @@ def _candidate_recency_multiplier(cand: Dict[str, Any], recency_decay: Optional[
         return 1.0
 
 
+# Grounding guards apply only to multiword queries: with fewer meaningful
+# terms, semantic (synonym) matches without lexical overlap are legitimate
+# and lexical coverage is too brittle to judge by.
+_GROUNDING_MIN_QUERY_TERMS = 3
+
+
+def _lexical_query_terms(query_text: str) -> list[str]:
+    terms: list[str] = []
+    seen: set[str] = set()
+    normalized = unicodedata.normalize("NFC", query_text or "").lower()
+    for raw_term in _iter_lexical_tokens(normalized):
+        min_len = 3 if raw_term.isascii() else 2
+        if len(raw_term) < min_len or raw_term in LEXICAL_STOP_WORDS or raw_term in seen:
+            continue
+        seen.add(raw_term)
+        terms.append(raw_term)
+        if len(terms) >= 12:
+            break
+    return terms
+
+
+def _document_token_matches_term(term: str, token: str) -> bool:
+    if token == term or token.startswith(term):
+        return True
+    if len(token) >= 4 and term.startswith(token):
+        return True
+    # Shared stem prefix catches memory/memories and reflection/reflective.
+    shared = 0
+    for term_ch, token_ch in zip(term, token):
+        if term_ch != token_ch:
+            break
+        shared += 1
+    return shared >= 5
+
+
+def _grounding_coverage(terms: list[str], document: Any) -> float:
+    if not terms or not isinstance(document, str) or not document:
+        return 0.0
+    tokens = set(_iter_lexical_tokens(unicodedata.normalize("NFC", document).lower()))
+    matched = sum(
+        1
+        for term in terms
+        if any(_document_token_matches_term(term, token) for token in tokens)
+    )
+    return matched / len(terms)
+
+
+def _candidate_grounding(cand: Dict[str, Any], terms: list[str]) -> tuple[bool, float]:
+    coverage = _grounding_coverage(terms, cand.get("document"))
+    if coverage > 0 or _finite_float_or_zero(cand.get("lexical_rank")) > 0:
+        return True, coverage
+    explanation = cand.get("explanation")
+    if isinstance(explanation, dict) and (
+        explanation.get("matched_via") in ("lexical", "hybrid")
+        or _finite_float_or_zero(explanation.get("text_score")) > 0
+    ):
+        return True, coverage
+    return False, coverage
+
+
 def rerank_candidates(
     query_text: str,
     candidates: list[Dict[str, Any]],
@@ -254,6 +314,12 @@ def rerank_candidates(
     recency_decay: Optional[float] = None,
 ) -> list[Dict[str, Any]]:
     multipliers = [_candidate_recency_multiplier(cand, recency_decay=recency_decay) for cand in candidates]
+    grounding_terms = _lexical_query_terms(query_text)
+    grounding_applies = len(grounding_terms) >= _GROUNDING_MIN_QUERY_TERMS
+    grounding_by_candidate: dict[int, tuple[bool, float]] = {}
+    if grounding_applies and candidates:
+        for cand in candidates:
+            grounding_by_candidate[id(cand)] = _candidate_grounding(cand, grounding_terms)
     decay_requested = bool(recency_decay is not None and recency_decay > 0)
     reranker_applied = False
     if reranker_model and candidates:
@@ -285,6 +351,33 @@ def rerank_candidates(
     if diagnostics is not None:
         diagnostics["reranker_applied"] = reranker_applied
 
+    if grounding_applies and candidates and any(
+        grounding_by_candidate[id(cand)][0] for cand in candidates
+    ):
+        # Grounded evidence exists in the set, so ungrounded vector-only hits
+        # must not outrank it. With a cross-encoder judgment available, keep
+        # ungrounded candidates below grounded ones; without one, abstain on
+        # them entirely and order grounded hits by coverage.
+        if reranker_applied:
+            candidates = [cand for cand in candidates if grounding_by_candidate[id(cand)][0]] + [
+                cand for cand in candidates if not grounding_by_candidate[id(cand)][0]
+            ]
+        else:
+            grounded = [cand for cand in candidates if grounding_by_candidate[id(cand)][0]]
+            grounded.sort(
+                key=lambda item: (
+                    -grounding_by_candidate[id(item)][1],
+                    -_finite_float_or_zero(item.get("score")),
+                    (
+                        dist
+                        if (dist := _finite_float_or_none(item.get("distance"))) is not None
+                        else math.inf
+                    ),
+                    -_finite_float_or_zero(item.get("lexical_rank")),
+                )
+            )
+            candidates = grounded
+
     sliced = candidates[:limit]
     if explain and not reranker_applied:
         for cand in sliced:
@@ -292,6 +385,12 @@ def rerank_candidates(
                 cand["explanation"]["cross_encoder_score"] = None
                 cand["explanation"]["rerank_score"] = None
                 cand["explanation"]["ranked_by"] = "hybrid"
+    if explain and grounding_applies:
+        for cand in sliced:
+            grounded, coverage = grounding_by_candidate.get(id(cand), (False, 0.0))
+            cand_explanation = cand.setdefault("explanation", {})
+            cand_explanation["grounded"] = grounded
+            cand_explanation["grounding_coverage"] = coverage
     return sliced
 
 
@@ -974,6 +1073,53 @@ def get_cached_embedding(text: str) -> List[float]:
             embedding_cache.pop(oldest_key, None)
         embedding_cache[key] = (now, embedding)
     return embedding
+
+
+SEARCH_EMBED_TIMEOUT_MS = _parse_positive_int_env("SEARCH_EMBED_TIMEOUT_MS", 800) or 800
+SEARCH_EMBED_TIMEOUT_SECONDS = SEARCH_EMBED_TIMEOUT_MS / 1000.0
+_embed_slots = threading.BoundedSemaphore(8)
+_search_embedding_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="search-embed")
+
+
+def get_cached_embedding_with_timeout(
+    text: str, timeout_seconds: Optional[float] = None
+) -> List[float]:
+    """Return a cached embedding, giving up after ``timeout_seconds``.
+
+    Search paths use this so a slow or unavailable embedding backend
+    degrades to lexical-only results instead of blocking the request.
+    A timed-out attempt is abandoned; its thread may still populate the
+    embedding cache if it eventually succeeds. Failures are not cached.
+    """
+    key = str(text).replace("\x00", "").strip().lower()
+    now = time.time()
+    with embedding_cache_lock:
+        cached = embedding_cache.get(key)
+        if cached and now - cached[0] <= EMBED_CACHE_TTL_SECONDS:
+            return cached[1]
+    timeout = SEARCH_EMBED_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+    if timeout is None or timeout <= 0:
+        return []
+    if not _embed_slots.acquire(blocking=False):
+        return []
+    try:
+        future = _search_embedding_executor.submit(get_cached_embedding, text)
+    except RuntimeError:
+        _embed_slots.release()
+        return []
+    future.add_done_callback(lambda _: _embed_slots.release())
+    try:
+        return future.result(timeout=timeout) or []
+    except FuturesTimeoutError:
+        logger.warning(
+            "Search embedding timed out after %.3fs; falling back to lexical search", timeout
+        )
+        return []
+    except Exception as exc:
+        logger.warning(
+            "Search embedding failed (%s); falling back to lexical search", type(exc).__name__
+        )
+        return []
 
 def verify_token(authorization: Optional[str] = Header(None)):
     if not authorization or not authorization.startswith("Bearer "):
@@ -1990,18 +2136,7 @@ def _iter_lexical_tokens(text: str) -> Iterable[str]:
         yield text[start:]
 
 def build_lexical_tsquery(query_text: str) -> str:
-    terms: list[str] = []
-    seen: set[str] = set()
-    normalized = unicodedata.normalize("NFC", query_text).lower()
-    for raw_term in _iter_lexical_tokens(normalized):
-        min_len = 3 if raw_term.isascii() else 2
-        if len(raw_term) < min_len or raw_term in LEXICAL_STOP_WORDS or raw_term in seen:
-            continue
-        seen.add(raw_term)
-        terms.append(raw_term)
-        if len(terms) >= 12:
-            break
-    return " | ".join(f"{term}:*" for term in terms)
+    return " | ".join(f"{term}:*" for term in _lexical_query_terms(query_text))
 
 def _finite_float_or_none(value: Any) -> Optional[float]:
     if value is None:
@@ -2116,8 +2251,8 @@ def combine_candidates(
             }
         results.append(row)
 
-    results.sort(
-        key=lambda item: (
+    def _combine_sort_key(item: Dict[str, Any]) -> tuple[float, float, float]:
+        return (
             -_finite_float_or_zero(item.get("score")),
             (
                 dist
@@ -2126,8 +2261,17 @@ def combine_candidates(
             ),
             -_finite_float_or_zero(item.get("lexical_rank")),
         )
-    )
-    return results[:limit]
+
+    results.sort(key=_combine_sort_key)
+    selected = results[:limit]
+    # Retain at least one exact-term candidate for reranking while allowing
+    # strong semantic hits to compete with weak keyword matches.
+    if selected and not any(row.get("lexical_rank") for row in selected):
+        for row in results[limit:]:
+            if _finite_float_or_zero(row.get("lexical_rank")) > 0:
+                selected[-1] = row
+                break
+    return selected
 
 def _remaining_deadline_ms(deadline: Optional[float]) -> Optional[int]:
     if deadline is None:
@@ -3367,22 +3511,120 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
         logger.error(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
 
+def _lexical_fallback_single(
+    data: SearchQuery,
+    result_limit: int,
+    fetch_limit: int,
+    search_diag: Dict[str, Any],
+) -> list[Dict[str, Any]]:
+    """Lexical-only search used when the query embedding is unavailable."""
+    plan = _prepare_category_search_plan(
+        category=data.category,
+        query_text=data.query,
+        emb_str="",
+        limit=fetch_limit,
+        metadata=data.metadata,
+        filters=data.filters,
+        include_inactive=data.include_inactive,
+        project=data.project,
+        base_limit=result_limit,
+    )
+    if plan.empty or not plan.run_lexical:
+        return []
+    lex_rows, lex_diag = _execute_lexical_query_task(plan, None, None)
+    search_diag.update(lex_diag)
+    results = combine_candidates(
+        data.category, lex_rows, fetch_limit, data.recency_decay, explain=data.explain
+    )
+    return _hydrate_search_stage1(results, data.document_max_chars)
+
+
+def _lexical_fallback_multi(
+    data: MultiSearchQuery,
+    categories: list[str],
+    result_limit: int,
+    per_category_limit: int,
+    deadline: float,
+) -> tuple[list[Dict[str, Any]], set[str], set[str], bool, bool]:
+    """Lexical-only multi-category search used when embedding is unavailable.
+
+    Returns (combined, failed_categories, completed_categories,
+    lexical_timed_out, budget_timed_out).
+    """
+    combined: list[Dict[str, Any]] = []
+    failed_set: set[str] = set()
+    completed: set[str] = set()
+    lexical_timed_out = False
+    budget_timed_out = False
+    shared_tsquery = build_lexical_tsquery(data.query)
+    for category in categories:
+        if _remaining_deadline_ms(deadline) <= 0:
+            budget_timed_out = True
+            logger.warning("Search category %s skipped after budget expired", category)
+            continue
+        try:
+            plan = _prepare_category_search_plan(
+                category=category,
+                query_text=data.query,
+                emb_str="",
+                limit=per_category_limit,
+                metadata=data.metadata,
+                filters=data.filters,
+                include_inactive=data.include_inactive,
+                project=data.project,
+                base_limit=result_limit,
+                lexical_tsquery=shared_tsquery,
+                deadline=deadline,
+            )
+        except HTTPException:
+            raise
+        except (_SearchBudgetExpired, psycopg2.errors.QueryCanceled):
+            budget_timed_out = True
+            logger.warning("Search category %s timed out preparing plan", category)
+            continue
+        except Exception as exc:
+            failed_set.add(category)
+            logger.warning("Search failed for category=%s: %s", category, type(exc).__name__)
+            continue
+
+        if plan.empty or not plan.run_lexical:
+            completed.add(category)
+            continue
+
+        lex_rows, lex_diag = _execute_lexical_query_task(plan, deadline, None)
+        if lex_diag.get("lexical_timed_out"):
+            lexical_timed_out = True
+        if lex_diag.get("budget_timed_out"):
+            budget_timed_out = True
+            continue
+        if lex_rows:
+            combined.extend(
+                combine_candidates(
+                    category, lex_rows, per_category_limit, data.recency_decay, explain=False
+                )
+            )
+        completed.add(category)
+    return combined, failed_set, completed, lexical_timed_out, budget_timed_out
+
+
 @app.post("/search")
 def search(data: SearchQuery, token: str = Depends(verify_token)):
     try:
         started_at = time.time()
-        emb = get_cached_embedding(data.query)
-        if not emb:
-            raise Exception("Failed to generate embedding")
+        emb = get_cached_embedding_with_timeout(data.query)
+        embedding_fallback = not emb
 
         ef_search = data.ef_search or HNSW_EF_SEARCH
-        emb_str = f"[{','.join(map(str, emb))}]"
+        emb_str = f"[{','.join(map(str, emb))}]" if emb else ""
         result_limit = max(1, min(int(data.limit or 10), 100))
         fetch_limit = result_limit * 2
 
         search_diag: Dict[str, Any] = {}
         rerank_diag: Dict[str, Any] = {}
-        if search_category is not _DEFAULT_SEARCH_CATEGORY:
+        if embedding_fallback:
+            logger.warning("Embedding unavailable for /search; using lexical-only fallback")
+            results = _lexical_fallback_single(data, result_limit, fetch_limit, search_diag)
+        elif search_category is not _DEFAULT_SEARCH_CATEGORY:
             with get_db_connection() as conn:
                 with conn.cursor() as cur:
                     _apply_local_search_settings(cur, ef_search=ef_search)
@@ -3485,12 +3727,16 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
         results = _truncate_result_documents(results, data.document_max_chars)
 
         response: Dict[str, Any] = {"success": True, "results": results}
+        if embedding_fallback:
+            response["degraded"] = True
+            response["embedding_fallback"] = True
         if data.explain:
             response["explanation"] = {
                 "reranker_applied": bool(rerank_diag.get("reranker_applied", False)),
                 "lexical_timed_out": bool(search_diag.get("lexical_timed_out", False)),
                 "budget_timed_out": False,
                 "cache_hit": False,
+                "embedding_fallback": embedding_fallback,
                 "latency_ms": round((time.time() - started_at) * 1000, 2),
             }
         return response
@@ -3530,12 +3776,11 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                 explanation["latency_ms"] = latency_ms
                 response["explanation"] = explanation
             return response
-        emb = get_cached_embedding(data.query)
-        if not emb:
-            raise Exception("Failed to generate embedding")
+        emb = get_cached_embedding_with_timeout(data.query)
+        embedding_fallback = not emb
 
         sep = ","
-        emb_str = f"[{sep.join(map(str, emb))}]"
+        emb_str = f"[{sep.join(map(str, emb))}]" if emb else ""
         combined: list[Dict[str, Any]] = []
         completed_categories: set[str] = set()
         failed_set: set[str] = set()
@@ -3543,7 +3788,18 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         budget_timed_out = False
         executor = get_search_executor()
         deadline = time.monotonic() + SEARCH_TOTAL_BUDGET_MS / 1000.0
-        if (
+        if embedding_fallback:
+            logger.warning("Embedding unavailable for /search-multi; using lexical-only fallback")
+            (
+                combined,
+                failed_set,
+                completed_categories,
+                lexical_timed_out,
+                budget_timed_out,
+            ) = _lexical_fallback_multi(
+                data, categories, result_limit, per_category_limit, deadline
+            )
+        elif (
             search_category_parallel is not _DEFAULT_SEARCH_CATEGORY_PARALLEL
             or search_category is not _DEFAULT_SEARCH_CATEGORY
         ):
@@ -3754,7 +4010,9 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             for category in categories
             if category not in completed_categories and category not in failed_set
         ]
-        partial = bool(failed_categories or timed_out_categories or lexical_timed_out)
+        partial = bool(
+            embedding_fallback or failed_categories or timed_out_categories or lexical_timed_out
+        )
 
         combined = combine_candidates("multi", combined, fetch_limit, data.recency_decay, explain=data.explain)
         combined = _hydrate_search_stage1(combined, data.document_max_chars)
@@ -3793,15 +4051,19 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             "failed_categories": failed_categories,
             "timed_out_categories": timed_out_categories,
         }
+        if embedding_fallback:
+            response["degraded"] = True
+            response["embedding_fallback"] = True
         if data.explain:
             response["explanation"] = {
                 "reranker_applied": bool(rerank_diag.get("reranker_applied", False)),
                 "lexical_timed_out": lexical_timed_out,
                 "budget_timed_out": budget_timed_out,
                 "cache_hit": False,
+                "embedding_fallback": embedding_fallback,
                 "latency_ms": latency_ms,
             }
-        if not partial:
+        if not partial and not embedding_fallback:
             put_cached_search(cache_key, response, use_redis=use_redis_cache, categories=categories)
         return response
     except HTTPException:

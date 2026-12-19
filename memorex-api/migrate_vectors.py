@@ -1919,9 +1919,37 @@ async def _sleep_or_shutdown(seconds: float, shutdown_event: asyncio.Event) -> N
         sleep_task.result()
 
 
+async def _warm_if_unloaded(session):
+    base = _ollama_base_url()
+    async with session.get(base + "/api/ps", timeout=4) as response:
+        response.raise_for_status()
+        models = (await response.json())["models"]
+    if any(m.get("name") in {DEFAULT_MODEL, DEFAULT_MODEL + ":latest"} for m in models):
+        return
+    # Exercise both short and batched GPU kernels before real queries arrive.
+    async with session.post(base + "/api/embed", timeout=240, json={
+        "model": DEFAULT_MODEL, "input": ["ready", "warm up " * 32],
+    }) as response:
+        response.raise_for_status()
+        await response.read()
+
+
+async def _keep_model_warm():
+    async with aiohttp.ClientSession() as session:
+        while True:
+            try:
+                await _warm_if_unloaded(session)
+            except Exception as exc:
+                logging.warning("Embedding warm-up unavailable (%s)", type(exc).__name__)
+            await asyncio.sleep(30)
+
+
 async def main(shutdown_event: Optional[asyncio.Event] = None):
     shutdown_event = shutdown_event if shutdown_event is not None else asyncio.Event()
     loop = asyncio.get_running_loop()
+    warmup = None
+    if EMBEDDING_PROVIDER == "ollama" and os.getenv("OLLAMA_WARMUP") == "1":
+        warmup = asyncio.create_task(_keep_model_warm())
     installed_signals = []
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -2051,6 +2079,9 @@ async def main(shutdown_event: Optional[asyncio.Event] = None):
             await save_status_async(status_payload)
             await _sleep_or_shutdown(sleep_seconds, shutdown_event)
     finally:
+        if warmup is not None:
+            warmup.cancel()
+            await asyncio.gather(warmup, return_exceptions=True)
         for sig in installed_signals:
             try:
                 loop.remove_signal_handler(sig)
