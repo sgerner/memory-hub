@@ -5,13 +5,15 @@ always require review; scanning never silently creates trusted commitments.
 """
 
 import hashlib
+import json
 import math
 import re
 import sqlite3
 import time
 import uuid
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import parseaddr
 
 
 MAX_SCAN_ITEMS = 100
@@ -21,18 +23,23 @@ DIGEST_LIMIT = 3
 STALE_PENDING_DAYS = 30
 STALE_PENDING_SECONDS = STALE_PENDING_DAYS * 86400
 NEAR_DUPLICATE_SIMILARITY = 0.8
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _DELETE_CHUNK_SIZE = 500
 _EVIDENCE_CHUNK_SIZE = 500
 _READ_ACTIONS = frozenset({"inbox", "digest", "subscriptions", "research"})
 _BAD_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _SPLIT_SENTENCES = re.compile(r"(?<=[.!?])\s+|\n+")
+_ACTION = (
+    r"send|share|write|draft|prepare|review|check|contact|schedule|deliver|"
+    r"build|create|finish|complete|update|investigate|research|fix|provide|"
+    r"confirm|make|handle|take|look|follow[ -]?up|approve|reply|respond|"
+    r"sign|submit|call|pay|book|upload|return|forward|meet|file|let me know|"
+    r"circle back|touch base|revisit|check back"
+)
 _COMMITMENT = re.compile(
     r"\b(?:i|we)(?:(?:\s+(?:will|shall|need to|should|am going to|are going to))|"
     r"(?:['’]ll)|(?:['’](?:m|re)\s+going to))\s+"
-    r"(?:send|share|write|draft|prepare|review|check|contact|schedule|deliver|"
-    r"build|create|finish|complete|update|investigate|research|fix|provide|"
-    r"confirm|make|handle|take|look|follow)\b",
+    rf"(?P<action>{_ACTION})\b",
     re.I,
 )
 _FOLLOWUP = re.compile(
@@ -182,6 +189,10 @@ def _near_duplicate(left, right):
     # distinct item, not a rewording of the same one.
     if any(token.isdigit() for token in left ^ right):
         return False
+    # A shared sentence frame is insufficient when the object, recipient
+    # or action changes (even with a high overall token overlap).
+    if left - right and right - left:
+        return False
     union = left | right
     return len(left & right) / len(union) >= NEAR_DUPLICATE_SIMILARITY
 
@@ -286,27 +297,303 @@ def _score(
     return round(score, 2)
 
 
-def _extract(text):
-    candidates = []
-    for raw in _SPLIT_SENTENCES.split(text):
-        sentence = " ".join(raw.split()).strip(" \t-*•")
-        if not sentence:
+# Match only the current author's text. Keep the originals in memory/Atlas.
+_MAIL_END = re.compile(
+    r"^(?:--+$|_{4,}$|(?:-+\s*)?(?:original message|forwarded message|begin forwarded message)"
+    r"|on .{1,500} wrote:|from:\s|sent from my\b|get outlook for\b|"
+    r"(?:best(?: regards)?|kind regards|regards|sincerely|cheers|thanks|thank you)[,!]?$)",
+    re.I,
+)
+_EXAMPLE = re.compile(
+    r"^(?:examples?|samples?|templates?|fixtures?|tests?|e\.g\.)\b|"
+    r"\{\{|\[\s*(?:name|task|action|insert|date|your)\b|<[^>]+>|"
+    r"^(?:#|//|/\*|\* @|[\x22“']|\w+\s*=)|\x60", re.I,
+)
+_DISCUSSION = re.compile(r"^(?:Title: )?(?:Issue|Pull Request|PR|Discussion) #\d+\b", re.I)
+_REQUEST = re.compile(
+    rf"^(?:(?:hi |hey )?@?[\w-]+,\s+)?(?:(?:could|can|would|will) you (?:please )?|"
+    rf"please |i need you to |please could you )(?P<action>{_ACTION})\b", re.I,
+)
+_CANCEL = re.compile(
+    r"^(?:please )?(?:cancel(?:led|ed)?|never ?mind|disregard|ignore (?:my |the )?"
+    r"(?:previous|earlier|last)|no (?:longer )?need to|don['’]t (?:worry|send|review)|"
+    r"(?:it|this|that|the .+?) (?:is |was )?(?:cancelled|canceled|no longer needed))\b", re.I,
+)
+_DONE = re.compile(
+    r"^(?:done|completed|resolved|all set|(?:i|we)(?:['’]ve| have)? (?:already )?"
+    r"(?:sent|shared|reviewed|finished|completed|submitted|approved|delivered|paid|signed)|"
+    r"(?:it|this|that|the .+?) (?:is |was )?(?:done|complete|completed|resolved))\b", re.I,
+)
+_CORRECT = re.compile(
+    r"^(?:correction|actually|change of plans?|make that|new deadline|updated? deadline|"
+    r"(?:the )?(?:due date|deadline) (?:is|moved|changed)|rescheduled)\b[:,! ]*|\binstead\b", re.I,
+)
+_WEEKDAYS = "monday tuesday wednesday thursday friday saturday sunday".split()
+_DATE = re.compile(
+    r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}|today|tomorrow|tonight|eod|"
+    r"end of (?:the )?day|(?:next |this )?(?:" + "|".join(_WEEKDAYS) + r"))\b", re.I,
+)
+
+
+def _due_date(sentence, timestamp):
+    match = _DATE.search(sentence)
+    if not match:
+        return None
+    value = match[0].lower()
+    try:
+        if value[0].isdigit():
+            return datetime.strptime(value, "%Y-%m-%d" if "-" in value else "%m/%d/%Y").date().isoformat()
+        today = datetime.fromtimestamp(timestamp, timezone.utc).date()
+        weekday = value.split()[-1]
+        days = int(value == "tomorrow")
+        if weekday in _WEEKDAYS:
+            days = _WEEKDAYS.index(weekday) - today.weekday()
+            days = days + 7 if value.startswith("next ") else days % 7
+        return (today + timedelta(days=days)).isoformat()
+    except (ValueError, OverflowError):
+        return None
+
+
+def _sentences(text, mail=False):
+    if mail and text.startswith("Subject:") and "\nBody:\n" in text:
+        text = text.partition("\nBody:\n")[2]
+    fenced = example = False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith(("```", "~~~")):
+            fenced = not fenced
             continue
-        if len(sentence) > 1000:
-            sentence = sentence[:1000].rstrip()
-        if _ACTION_LABEL.match(raw):
-            kind = "commitment"
-            sentence = re.sub(
+        if not line:
+            example = False
+        elif re.fullmatch(r"(?:examples?|samples?|templates?|fixtures?):", line, re.I):
+            example = True
+        if example or fenced or not line or line.startswith(">"):
+            continue
+        if mail and _MAIL_END.match(line):
+            break
+        if _EXAMPLE.search(line):
+            continue
+        for raw in _SPLIT_SENTENCES.split(line):
+            sentence = " ".join(raw.split()).strip(" \t-*•")
+            if sentence and len(sentence) <= 1000 and not _EXAMPLE.search(sentence):
+                yield sentence
+
+
+def _extract(text, mail=False):
+    for sentence in _sentences(text, mail):
+        if _CANCEL.match(sentence):
+            yield "cancelled", sentence
+        elif _DONE.match(sentence):
+            yield "completed", sentence
+        elif _CORRECT.search(sentence) and _DATE.search(sentence):
+            yield "updated", sentence
+        elif _ACTION_LABEL.match(sentence):
+            yield "commitment", re.sub(
                 r"^(?:todo|to-do|action item)\s*:\s*", "", sentence, flags=re.I
             )
-        elif _FOLLOWUP.search(sentence):
-            kind = "follow_up"
-        elif _COMMITMENT.search(sentence):
-            kind = "commitment"
+        elif _REQUEST.match(sentence) or _COMMITMENT.match(sentence) or _FOLLOWUP.match(sentence):
+            kind = "follow_up" if _FOLLOWUP.search(sentence) else "commitment"
+            yield kind, sentence
+
+
+def _metadata(raw, key):
+    value = raw.get(key)
+    return "" if value is None else _text(value, key, 500, required=False)
+
+
+def _context(raw, category, source_id, now):
+    account = _metadata(raw, "account")
+    thread = next(
+        (value.split()[0].strip("<>") for key in ("thread_id", "references_ids", "in_reply_to", "message_id")
+         if (value := _metadata(raw, key))), ""
+    )
+    sender = _metadata(raw, "sender")
+    receiver = _metadata(raw, "receiver")
+    folder = _metadata(raw, "folder")
+    outgoing = bool(re.search(r"(?:^|[/\.])sent(?: items| mail| messages)?$", folder, re.I))
+    outgoing |= bool(account and "@" in account and parseaddr(sender)[1].casefold() == account.casefold())
+    timestamp = _now({"now": raw.get("occurred_at", now)})
+    # Legacy bare scan calls can still corroborate each other. Live events
+    # always have provenance and never use global wording similarity.
+    scoped = account or thread or sender or folder or category == "code" or "source_revision" in raw or "occurred_at" in raw
+    scope = json.dumps([category, account, thread, None if thread else source_id]) if scoped else ""
+    return scope, dict(account=account or None, thread_id=thread or None,
+                       _sender=sender, _receiver=receiver, _outgoing=outgoing, _at=timestamp)
+
+
+def _counterparty(context):
+    value = context["_receiver"] if context["_outgoing"] else context["_sender"]
+    return (parseaddr(value)[1] or value).casefold()
+
+
+def _next_step(action, waiting, owner):
+    if waiting:
+        return f"Follow up with {owner} about “{action}”"
+    return action[:1].upper() + action[1:]
+
+
+def _intent(sentence, context):
+    request = _REQUEST.match(sentence)
+    inbound = not context["_outgoing"]
+    waiting = not inbound if request else inbound and bool(context["_sender"])
+    owner = (context["_sender"] if inbound else context["_receiver"]) or "recipient"
+    action = sentence
+    if request:
+        action = sentence[request.start("action"):]
+    elif match := _COMMITMENT.match(sentence):
+        action = sentence[match.start("action"):]
+    action = action.rstrip(".?! ")
+    step = _next_step(action, waiting, owner)
+    return dict(account=context["account"], thread_id=context["thread_id"],
+                direction="waiting" if waiting else "mine", owner=owner if waiting else "me",
+                next_step=step, due_date=_due_date(sentence, context["_at"]), amendment=None,
+                _at=context["_at"], _action=action, _counterparty=_counterparty(context))
+
+
+def _without_date(action):
+    return re.sub(r"\b(?:by|on|before|due)\s*$", "", _DATE.sub("", action), flags=re.I).strip(" ,.")
+
+
+def _match_amendment(records, sentence):
+    # A standalone "done" is useful for one open request, dangerous for two.
+    # Require distinguishing words when the reply names an object.
+    words = set(re.findall(r"\w+", _DATE.sub("", sentence.casefold())))
+    words -= set(
+        "please it this that the my your our request no longer need to needed cancel cancelled "
+        "canceled never mind nevermind disregard ignore previous earlier last done completed "
+        "complete all set resolved i we ve have is was already sent shared reviewed finished "
+        "submitted approved delivered paid signed correction actually instead by on make "
+        "change of plans deadline updated new moved rescheduled due date changed".split()
+    )
+    matches = []
+    for record in records:
+        action = record["intent"].get("_action", record["title"])
+        overlap = words.intersection(re.findall(r"\w+", action.casefold()))
+        if overlap or not words:
+            matches.append((len(overlap), record))
+    if matches:
+        best = max(score for score, _ in matches)
+        winners = [record for score, record in matches if score == best]
+        if len(winners) == 1:
+            return winners[0]
+    return None
+
+
+def _apply_snapshot(db, item_id, title, intent):
+    # Source changes never write reviewed_by/at or reverse a human review.
+    amendment = intent["amendment"]
+    status = amendment if amendment in ("cancelled", "completed") else "needs_review"
+    db.execute(
+        """UPDATE radar_items SET title=?,intent=?,
+           status=CASE WHEN status IN ('accepted','dismissed') THEN status
+                       WHEN status='expired' AND ?='needs_review' THEN status ELSE ? END
+           WHERE id=?""",
+        (title, json.dumps(intent), status, status, item_id),
+    )
+
+
+def _scan_scoped(db, actor, now, source, scope, context, candidates, subscription_id, *, replacement):
+    category, source_id, source_title, _, url = source
+    # Also recognize a pre-migration card when its original source is edited.
+    prior = db.execute(
+        """SELECT id,title,intent,created_at FROM radar_items
+           WHERE (scope=? OR (scope='' AND id IN (
+             SELECT item_id FROM radar_evidence WHERE category=? AND source_id=?)))
+           AND status!='quarantined'""", (scope, category, source_id)
+    )
+    records = []
+    for item_id, title, data, created in prior:
+        intent = json.loads(data) or _intent(title, {**context, "_at": min(context["_at"], created)})
+        records.append(dict(id=item_id, title=title, intent=intent))
+    # A replaced source can stop containing an action. Retire only pending
+    # cards supported exclusively by that source, never a corroborated card.
+    withdrawn = set()
+    if replacement:
+        withdrawn = {row[0] for row in db.execute(
+            """SELECT DISTINCT e.item_id FROM radar_evidence e
+               JOIN radar_items i ON i.id=e.item_id
+               WHERE e.category=? AND e.source_id=? AND i.status='needs_review'
+                 AND i.scope=? AND NOT EXISTS (
+                   SELECT 1 FROM radar_evidence other WHERE other.item_id=e.item_id
+                   AND (other.category!=e.category OR other.source_id!=e.source_id))""",
+            (category, source_id, scope),
+        )}
+    added = extracted = evidence_added = 0
+    for kind, sentence in candidates:
+        if kind in ("cancelled", "completed", "updated"):
+            participant = _counterparty(context)
+            active = [
+                r for r in records
+                if r["intent"]["amendment"] not in ("completed", "cancelled")
+                and r["intent"]["_counterparty"] == participant
+            ]
+            record = _match_amendment(active, sentence)
+            if not record or context["_at"] < record["intent"]["_at"]:
+                # An ambiguous amendment is not evidence of withdrawal.
+                withdrawn.clear()
+                continue
+            intent = dict(record["intent"], amendment=kind, _at=context["_at"])
+            title = record["title"]
+            if kind == "updated":
+                due = _due_date(sentence, context["_at"])
+                if not due:
+                    continue
+                intent["due_date"] = due
+                title = f"{_without_date(title)} by {due}"
+                intent["_action"] = f"{_without_date(intent['_action'])} by {due}"
+                intent["next_step"] = _next_step(
+                    intent["_action"], intent["direction"] == "waiting", intent["owner"]
+                )
         else:
-            continue
-        candidates.append((kind, sentence))
-    return candidates
+            intent = _intent(sentence, context)
+            title = sentence
+            action = _without_date(intent["_action"]).casefold()
+            matches = [
+                r for r in records
+                if r["intent"]["direction"] == intent["direction"]
+                and r["intent"]["_counterparty"] == intent["_counterparty"]
+                and _without_date(r["intent"]["_action"]).casefold() == action
+            ]
+            record = matches[0] if len(matches) == 1 else None
+            if record:
+                withdrawn.discard(record["id"])
+                old = record["intent"]
+                if old["_at"] > context["_at"] or old["amendment"] in ("completed", "cancelled"):
+                    continue
+                if old["due_date"] != intent["due_date"]:
+                    intent["amendment"] = "updated"
+                else:
+                    intent, title = dict(old, _at=context["_at"]), record["title"]
+            else:
+                item_id = uuid.uuid4().hex
+                db.execute(
+                    """INSERT INTO radar_items
+                       (id,kind,title,dedup_key,created_by,created_at,scope,intent)
+                       VALUES(?,?,?,?,?,?,?,?)""",
+                    (item_id, kind, title, item_id, actor, now, scope, json.dumps(intent)),
+                )
+                record = dict(id=item_id)
+                records.append(record)
+                added += 1
+        extracted += 1
+        withdrawn.discard(record["id"])
+        record.update(title=title, intent=intent)
+        db.execute("UPDATE radar_items SET scope=? WHERE id=? AND scope=''", (scope, record["id"]))
+        _apply_snapshot(db, record["id"], title, intent)
+        snapshot = json.dumps([title, intent])
+        evidence_added += db.execute(
+            """INSERT INTO radar_evidence
+               (item_id,category,source_id,source_title,url,excerpt,subscription_id,snapshot)
+               VALUES(?,?,?,?,?,?,?,?)
+               ON CONFLICT(item_id,category,source_id,excerpt) DO UPDATE SET
+               source_title=excluded.source_title,url=excluded.url,snapshot=excluded.snapshot
+               WHERE source_title!=excluded.source_title OR url IS NOT excluded.url
+                  OR snapshot IS NOT excluded.snapshot""",
+            (record["id"], category, source_id, source_title, url, sentence, subscription_id, snapshot),
+        ).rowcount
+    db.executemany("UPDATE radar_items SET status='superseded' WHERE id=?",
+                   [(item_id,) for item_id in withdrawn])
+    return extracted, added, evidence_added
 
 
 def _source(item):
@@ -347,6 +634,22 @@ def _ensure_schema(db):
         if db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
             for stmt in _SCHEMA_STATEMENTS:
                 db.execute(stmt)
+            db.execute("ALTER TABLE radar_items ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
+            db.execute("ALTER TABLE radar_items ADD COLUMN intent TEXT NOT NULL DEFAULT '{}'")
+            db.execute("CREATE INDEX radar_scope ON radar_items(scope)")
+            db.execute("ALTER TABLE radar_evidence ADD COLUMN snapshot TEXT")
+            db.execute("""CREATE TABLE radar_versions (
+                category TEXT NOT NULL, source_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                PRIMARY KEY(category,source_id))""")
+            # Legacy code file candidates lack typed metadata. The GitHub
+            # worker's issue/PR titles identify the discussions to retain.
+            db.create_function("discussion", 1, lambda title: bool(_DISCUSSION.match(title)))
+            db.create_function("sample", 1, lambda text: bool(_EXAMPLE.search(text) or text.startswith(">")))
+            db.execute("""UPDATE radar_items SET status='quarantined'
+                WHERE status IN ('needs_review','expired')
+                AND id IN (SELECT item_id FROM radar_evidence
+                           GROUP BY item_id
+                           HAVING max((category!='code' OR discussion(source_title)) AND NOT sample(excerpt))=0)""")
             db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
         db.execute("COMMIT")
     except BaseException:
@@ -430,7 +733,16 @@ def _public_item(row, evidence, reference_now, score=None, duplicate_ids=()):
         score = _score(
             row[1], row[2], sources, categories, count, row[4], reference_now
         )
+    intent = json.loads(row[6])
+    if not intent:
+        intent = _intent(row[2], _context({}, "", "", row[4])[1])
+    fields = {key: value for key, value in intent.items() if not key.startswith("_")}
+    revision = hashlib.sha256(json.dumps(
+        [row[1], row[2], fields, evidence], sort_keys=True
+    ).encode()).hexdigest()
     return {
+        **fields,
+        "revision": revision,
         "id": row[0],
         "kind": row[1],
         "title": row[2],
@@ -491,6 +803,10 @@ def _consolidate_rows(rows, evidence_by_item, reference_now, *, consolidate=True
         matcher = _NearDuplicateIndex(token_sets.values())
         groups = []
         for row in ranked:
+            if row[5]:
+                # Scoped events are reconciled at ingestion only.
+                groups.append([row])
+                continue
             tokens = token_sets[row[0]]
             matched_groups = matcher.matches(row[1], tokens)
             if matched_groups:
@@ -522,14 +838,14 @@ def _merge_evidence(group, evidence_by_item):
     return evidence
 
 
-def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolidate=True):
+def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolidate=True, exclude=None):
     """Return (page, active_total, expired_total) for pending suggestions.
 
     Expiry uses the current clock and also honours the materialized
     'expired' status written by scan sweeps. Rows are never deleted here.
     """
     rows = db.execute(
-        """SELECT id,kind,title,status,created_at FROM radar_items
+        """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
            WHERE status IN ('needs_review','expired')"""
     ).fetchall()
     expired_total = sum(
@@ -580,6 +896,8 @@ def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolid
             )
         )
     merged.sort(key=lambda entry: entry[:4])
+    if exclude:
+        merged = [entry for entry in merged if exclude.get(entry[3]) != entry[4]["revision"]]
     return [entry[4] for entry in merged[:limit]], active_total, expired_total
 
 
@@ -632,6 +950,26 @@ def _monitor_results_by_subscriptions(db, subscription_ids, limit=10):
     return grouped
 
 
+def accepted_updates(path, ids):
+    """Return the current evidence for accepted cards, without another review."""
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        return {}
+    with closing(sqlite3.connect(path, timeout=15, isolation_level=None)) as db:
+        _ensure_schema(db)
+        db.execute("BEGIN")
+        rows = []
+        for start in range(0, len(ids), _EVIDENCE_CHUNK_SIZE):
+            chunk = ids[start:start + _EVIDENCE_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            rows.extend(db.execute(
+                f"""SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
+                    WHERE status='accepted' AND id IN ({placeholders})""", chunk
+            ))
+        evidence = _evidence_by_items(db, [row[0] for row in rows])
+        return {row[0]: _public_item(row, evidence[row[0]], None) for row in rows}
+
+
 def run(path, actor, action, args, on_accept=None):
     """Run a radar action against the shared pilot database.
 
@@ -668,7 +1006,7 @@ def run(path, actor, action, args, on_accept=None):
             "rules": [
                 {
                     "kind": "commitment",
-                    "matches": "I/we will, shall, need to, or should do a recognized action; or TODO/action item labels.",
+                    "matches": "I/we will, shall, need to, or should do a recognized action, direct requests, or TODO/action item labels.",
                 },
                 {
                     "kind": "follow_up",
@@ -724,7 +1062,7 @@ def _dispatch(db, actor, action, args, now, on_accept):
             pending_rows = db.execute(
                 """SELECT id,kind,title,created_at
                    FROM radar_items
-                   WHERE status='needs_review'"""
+                   WHERE status='needs_review' AND scope=''"""
             ).fetchall()
             scan_evidence_counts = _evidence_counts_by_items(
                 db, [pending[0] for pending in pending_rows]
@@ -742,7 +1080,8 @@ def _dispatch(db, actor, action, args, now, on_accept):
                 scan_matcher.add(cand_kind, cand_tokens, cand_id)
 
         for raw in sources:
-            category, source_id, source_title, text, url = _source(raw)
+            source = _source(raw)
+            category, source_id, source_title, text, url = source
             if subscription:
                 db.execute(
                     """INSERT INTO radar_monitor_results
@@ -761,7 +1100,41 @@ def _dispatch(db, actor, action, args, now, on_accept):
                         now,
                     ),
                 )
-            for kind, sentence in _extract(text):
+            if raw.get("historical"):
+                continue
+            if category == "code" and raw.get("source_type", raw.get("type")) != "github_discussion":
+                continue
+            if category == "emails" and re.search(r"(?i)(?:no[._-]?reply|mailer-daemon)@", _metadata(raw, "sender")):
+                continue
+            if "source_revision" in raw:
+                version = raw["source_revision"]
+                if type(version) is not int or not 0 <= version < 2**63:
+                    _fail("source_revision must be a nonnegative integer")
+                if not db.execute(
+                    """INSERT INTO radar_versions VALUES(?,?,?)
+                       ON CONFLICT(category,source_id) DO UPDATE SET revision=excluded.revision
+                       WHERE revision < excluded.revision""",
+                    (category, source_id, version),
+                ).rowcount:
+                    continue
+            scope, context = _context(raw, category, source_id, now)
+            candidates = list(_extract(text, category == "emails"))
+            if category == "code" and re.search(r"(?im)^Status: closed$", text):
+                candidates = [("completed", "Completed")]
+            if not scope and any(kind in ("updated", "cancelled", "completed") for kind, _ in candidates):
+                scope = json.dumps([category, "", "", source_id])
+            if scope:
+                counts = _scan_scoped(
+                    db, actor, now, source, scope, context, candidates, subscription_id,
+                    replacement="source_revision" in raw,
+                )
+                extracted += counts[0]
+                added += counts[1]
+                evidence_added += counts[2]
+                continue
+            for kind, sentence in candidates:
+                if kind in ("cancelled", "completed", "updated"):
+                    continue
                 extracted += 1
                 key = _key(kind, sentence)
                 row = db.execute(
@@ -877,7 +1250,7 @@ def _dispatch(db, actor, action, args, now, on_accept):
         status = "accepted" if decision == "accept" else "dismissed"
         reference_now = now
         row = db.execute(
-            """SELECT id,kind,title,status,created_at FROM radar_items
+            """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
                WHERE id=? AND status IN ('needs_review','expired')""",
             (item_id,),
         ).fetchone()
@@ -885,7 +1258,7 @@ def _dispatch(db, actor, action, args, now, on_accept):
             _fail("unknown or already reviewed item")
         if resolve_duplicates:
             kind_rows = db.execute(
-                """SELECT id,kind,title,status,created_at FROM radar_items
+                """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
                    WHERE kind=? AND status IN ('needs_review','expired')""",
                 (row[1],),
             ).fetchall()
@@ -923,7 +1296,7 @@ def _dispatch(db, actor, action, args, now, on_accept):
         if changed != len(resolved_ids):
             _fail("unknown or already reviewed item")
         row = db.execute(
-            "SELECT id,kind,title,status,created_at FROM radar_items WHERE id=?",
+            "SELECT id,kind,title,status,created_at,scope,intent FROM radar_items WHERE id=?",
             (item_id,),
         ).fetchone()
         result = {
@@ -1012,8 +1385,11 @@ def _dispatch(db, actor, action, args, now, on_accept):
         reference_now = now
         # Highly selective: only the top DIGEST_LIMIT consolidated,
         # non-expired suggestions, regardless of the caller's limit.
+        exclude = args.get("exclude", {})
+        if not isinstance(exclude, dict) or not all(isinstance(v, str) for v in exclude.values()):
+            _fail("exclude must map ids to revisions")
         items, active, expired = _ranked_pending(
-            db, reference_now, min(limit, DIGEST_LIMIT)
+            db, reference_now, min(limit, DIGEST_LIMIT), exclude=exclude
         )
         due = _due(db, now, limit)
         return {
@@ -1043,6 +1419,7 @@ def _dispatch(db, actor, action, args, now, on_accept):
                 (category, source_id),
             )
         ]
+        db.execute("DELETE FROM radar_versions WHERE category=? AND source_id=?", (category, source_id))
         evidence_count = db.execute(
             "DELETE FROM radar_evidence WHERE category=? AND source_id=?",
             (category, source_id),
@@ -1051,6 +1428,14 @@ def _dispatch(db, actor, action, args, now, on_accept):
             "DELETE FROM radar_monitor_results WHERE category=? AND source_id=?",
             (category, source_id),
         ).rowcount
+        # Do not leave a forgotten correction in the card's title or date.
+        for item_id in ids:
+            prior = db.execute(
+                """SELECT snapshot FROM radar_evidence
+                   WHERE item_id=? ORDER BY id DESC LIMIT 1""", (item_id,)
+            ).fetchone()
+            if prior and prior[0]:
+                _apply_snapshot(db, item_id, *json.loads(prior[0]))
         removed = 0
         for i in range(0, len(ids), _DELETE_CHUNK_SIZE):
             chunk = ids[i : i + _DELETE_CHUNK_SIZE]
