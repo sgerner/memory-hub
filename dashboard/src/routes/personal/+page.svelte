@@ -1,5 +1,6 @@
 <script lang="ts">
 	import Outcomes from './Outcomes.svelte';
+	import WorkEditor from './WorkEditor.svelte';
 	import { findingUrl } from './outcomes';
 	import { goto } from '$app/navigation';
 	import { fade, fly } from 'svelte/transition';
@@ -17,7 +18,7 @@
 		resolveRowScore
 	} from '$lib/recall-explain';
 	import { contextualActionLabel } from '$lib/a11y-links';
-	import { draftTrackedWork, dueDateLabel, followUpMessage } from '$lib/radar-work';
+	import { isWorkEditable, draftTrackedWork, dueDateLabel, followUpMessage } from '$lib/radar-work';
 
 	let {data, form} = $props();
 	const reducedMotion = $derived(prefersReducedMotion.current);
@@ -121,6 +122,11 @@
 	</header>
 
 	{#if form?.message}<p role="status" class="mt-8 border-l-2 border-primary-500 pl-4 text-sm text-surface-200" in:fade={{ duration: reducedMotion ? 0 : 200 }}>{form.message}</p>{/if}
+
+	{#if form?.savedWorkId}
+		<a class="mt-3 inline-block text-sm font-medium text-primary-300 hover:underline focus-visible:outline-2 focus-visible:outline-primary-400"
+			href={'/personal?view=Today&work=' + encodeURIComponent(form.savedWorkId) + '#tracked-work'}>View saved work</a>
+	{/if}
 
 	{#if form?.trackedWork}
 		<section aria-labelledby="tracked-work-created-heading" data-testid="tracked-work-created" class="mt-6 rounded-xl border border-surface-800 bg-surface-900/50 p-5" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300 }}>
@@ -351,7 +357,10 @@
 			</div>
 		{/if}
 		{#if data.view === 'Today'}
-			<details id="tracked-work" open={Boolean(data.workId || inspectedWork || !data.outcomes?.page)} class="border-t border-surface-800">
+			{#if data.outcomes && !data.workId}
+				<WorkEditor requestId={data.outcomes.requestId} draft={form?.workDraft} />
+			{/if}
+			<details id="tracked-work" open={Boolean(data.workId || inspectedWork || form?.workDraft?.id || form?.savedWorkId || form?.editWorkId || !data.outcomes?.page)} class="border-t border-surface-800">
 				<summary class="cursor-pointer py-5 font-semibold text-surface-100 focus-visible:outline-2 focus-visible:outline-primary-400">
 					Tracked work
 					{#if typeof data.result.unresolved === 'number'}
@@ -375,6 +384,7 @@
 				{@const itemHeadingId=`personal-item-${toDomIdSlug(item.id || itemLabel, i)}-title`}
 				{@const itemDueLabel=data.view==='Today' ? dueDateLabel(item.due_date, todayIso) : null}
 				{@const itemDraft=data.view==='Inbox' ? draftTrackedWork({kind:item.kind, title:itemHeading, evidence:item.evidence}) : null}
+				{@const editable = data.view === 'Today' && item.version && isWorkEditable(item.status)}
 				{@const isInspected=Boolean(data.view==='Today' && inspectedWork && item.id && inspectedWork.id === item.id)}
 				<article id={item === radarTarget ? 'radar-' + data.radarId : undefined}
 					class="scroll-mt-4 py-10 target:border-l-2 target:border-primary-400 target:pl-4" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
@@ -414,7 +424,7 @@
 								<input type="hidden" name="version" value={item.version}/>
 								<button type="button" class="btn preset-tonal" aria-label={contextualActionLabel('Draft follow-up', itemLabel)}
 									onclick={() => goto('/mail#compose', {state:{followUp:followUpMessage(item)}})}>Draft follow-up</button>
-								{#if !['done','completed','complete','closed','cancelled','canceled','archived'].includes(item.status ?? '')}
+								{#if editable}
 									<button name="intent" value="finish" class="btn preset-tonal-success" aria-label={contextualActionLabel('Mark complete', itemLabel)}>Mark complete</button>
 								{/if}
 							{/if}
@@ -431,6 +441,9 @@
 							{#if itemDueLabel && item.owner}<span aria-hidden="true"> · </span>{/if}
 							{#if item.owner}<span>Owner: {item.owner}</span>{/if}
 						</p>
+					{/if}
+					{#if editable && data.outcomes}
+						<WorkEditor {item} requestId={data.outcomes.requestId} draft={form?.workDraft} />
 					{/if}
 					{#if isInspected && inspectedWork}
 						<section

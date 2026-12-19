@@ -157,3 +157,19 @@ export function parseEvidencePointers(pointers: unknown): EvidenceLink[] {
 	}
 	return links;
 }
+
+export type WorkDraft = {
+	id:string;
+	version:number;
+	owner:string;
+	next_step:string;
+	due_date:string;
+	title:string;
+	project:string;
+	status:string;
+	request_id:string;
+};
+
+export function isWorkEditable(status?: string) {
+	return !['done','completed','complete','closed','cancelled','canceled','archived','accepted','decided','rejected'].includes(status ?? '');
+}

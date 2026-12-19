@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { draftTrackedWork, dueDateLabel, followUpMessage, parseEvidencePointers, summarizeTrackedWork, trackedWorkKind } from './radar-work.ts';
+import { draftTrackedWork, dueDateLabel, followUpMessage, isWorkEditable, parseEvidencePointers, summarizeTrackedWork, trackedWorkKind } from './radar-work.ts';
+
+test('isWorkEditable excludes terminal and reviewed work', () => {
+	assert.equal(isWorkEditable('open'), true);
+	assert.equal(isWorkEditable('blocked'), true);
+	for (const status of ['done', 'completed', 'cancelled', 'archived', 'accepted', 'rejected']) {
+		assert.equal(isWorkEditable(status), false);
+	}
+});
 
 test('trackedWorkKind mirrors the backend accept mapping', () => {
 	assert.equal(trackedWorkKind('commitment'), 'commitment');
