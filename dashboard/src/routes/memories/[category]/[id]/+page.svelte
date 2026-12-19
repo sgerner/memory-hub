@@ -11,6 +11,7 @@
 		type RetentionTier
 	} from '$lib/memory-reader';
 	import { formatProvenance } from '$lib/provenance';
+	import { tick } from 'svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade, fly } from 'svelte/transition';
 
@@ -98,6 +99,7 @@
 	let reasonInput = $state('');
 
 	let supersedeOpenOverride = $state<boolean | null>(null);
+	let supersedeTriggerEl = $state<HTMLButtonElement | undefined>();
 	let pendingSupersede = $state(false);
 	let draftContent = $state<string | null>(null);
 	let draftKind = $state<MemoryKind | null>(null);
@@ -123,18 +125,20 @@
 
 	function toggleSupersede() {
 		if (supersedeOpen) {
-			closeSupersede();
+			void closeSupersede();
 		} else {
 			supersedeOpenOverride = true;
 		}
 	}
 
-	function closeSupersede() {
+	async function closeSupersede() {
 		supersedeOpenOverride = false;
 		draftContent = null;
 		draftKind = null;
 		draftRetention = null;
 		draftReason = null;
+		await tick();
+		supersedeTriggerEl?.focus();
 	}
 
 	const enhanceSupersede = () => {
@@ -238,6 +242,7 @@
 				</button>
 				{#if lifecycle === 'active'}
 					<button
+						bind:this={supersedeTriggerEl}
 						type="button"
 						class="btn min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 {supersedeOpen ? 'preset-tonal-primary ring-1 ring-primary-400/60' : 'preset-tonal-surface border border-surface-700 hover:border-surface-500'}"
 						aria-expanded={supersedeOpen}
