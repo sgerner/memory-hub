@@ -155,7 +155,7 @@ def run(path, actor, action, args):
                 db.execute("INSERT OR REPLACE INTO limits VALUES(?,?,?)", (actor, depth, budget))
                 return {"depth": depth, "budget": budget}
             if action == "rate":
-                if args["rating"] not in ("helpful", "missed", "irrelevant", "stale"):
+                if args["rating"] not in ("helpful", "saved_repeat", "missed", "irrelevant", "stale"):
                     raise ValueError
                 db.execute("DELETE FROM impressions WHERE ts < unixepoch()-7776000")
                 if not db.execute("UPDATE impressions SET rating=? WHERE id=? AND actor=?",
