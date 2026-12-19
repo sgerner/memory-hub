@@ -10,6 +10,22 @@ CREATE TEMP TABLE memory_emails(
 );
 SET search_path TO pg_temp;
 \ir outbox.sql
+DO $$
+DECLARE
+    idx_def text;
+BEGIN
+    SELECT indexdef INTO idx_def
+    FROM pg_indexes
+    WHERE schemaname = current_schema()
+      AND tablename = 'hub_pending'
+      AND indexname = 'hub_historical_cat_rev';
+    IF idx_def IS NULL THEN
+        RAISE EXCEPTION 'Missing partial index hub_historical_cat_rev on hub_pending';
+    END IF;
+    IF idx_def NOT LIKE '%(category, revision)%' OR idx_def !~* 'WHERE \(?historical\)?$' THEN
+        RAISE EXCEPTION 'Unexpected definition for hub_historical_cat_rev: %', idx_def;
+    END IF;
+END $$;
 INSERT INTO memory_agent(document) VALUES ('one');
 BEGIN;
 DELETE FROM memory_agent;

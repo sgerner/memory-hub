@@ -350,10 +350,8 @@ def test_history_batches_inactive_updates(tmp_path, monkeypatch):
     ]
 
     def sql(statement):
-        if "SELECT 1 FROM hub_pending WHERE category='agent'" in statement:
-            return ["1"]
-        if "SELECT 1 FROM hub_pending" in statement:
-            return []
+        if "FROM unnest(" in statement and "hub_pending" in statement:
+            return ["agent"]
         if "pg_attribute" in statement:
             return ["created_at", "lifecycle_status"]
         if "LEFT JOIN memory_agent" in statement:
@@ -409,16 +407,12 @@ def test_history_demotes_failed_batch_and_process_isolates_poison_row(
         return {int(r.strip()) for r in inner.split(",") if r.strip()}
 
     def sql(statement):
-        if "SELECT 1 FROM hub_pending WHERE category='agent'" in statement:
-            return (
-                ["1"]
-                if any(
-                    r["category"] == "agent" and r["historical"] for r in pending
-                )
-                else []
-            )
-        if "SELECT 1 FROM hub_pending" in statement:
-            return []
+        if "FROM unnest(" in statement and "hub_pending" in statement:
+            return [
+                cat
+                for cat in pump["CATEGORIES"]
+                if any(r["category"] == cat and r["historical"] for r in pending)
+            ]
         if "pg_attribute" in statement:
             return ["created_at", "lifecycle_status"]
         if "LEFT JOIN memory_agent" in statement:
@@ -510,6 +504,109 @@ def test_history_demotes_failed_batch_and_process_isolates_poison_row(
     assert pending == [
         dict(category="agent", source_id=20, revision=2, historical=False, attempts=1)
     ]
+
+
+def test_history_subprocess_budget_and_category_order(tmp_path, monkeypatch):
+    # 1. Empty backlog must execute exactly one batched sql() probe and never touch columns/LEFT JOIN.
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["history"].__globals__
+    empty_queries = []
+
+    def empty_sql(statement):
+        empty_queries.append(statement)
+        return []
+
+    monkeypatch.setitem(env, "sql", empty_sql)
+    assert pump["history"](tmp_path, 1000) == 0
+    assert len(empty_queries) == 1
+    assert "FROM unnest(" in empty_queries[0]
+    assert "EXISTS" in empty_queries[0]
+    assert "due <= now()" in empty_queries[0]
+    assert not any("pg_attribute" in q or "LEFT JOIN" in q for q in empty_queries)
+
+    # 2. Active 5-category round (with warm columns cache) uses 11 sql() calls (1 probe + 5 fetches + 5 deletes),
+    #    never issues per-category SELECT 1 probes, and iterates in CATEGORIES order.
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["history"].__globals__
+    state = tmp_path / "state"
+    state.mkdir()
+    active_queries = []
+    fetched_cats = []
+
+    def active_sql(statement):
+        active_queries.append(statement)
+        if "FROM unnest(" in statement and "hub_pending" in statement:
+            # Return categories in reverse order to verify CATEGORIES ordering is preserved.
+            return list(reversed(pump["CATEGORIES"]))
+        if "pg_attribute" in statement:
+            return ["created_at", "lifecycle_status"]
+        if "LEFT JOIN memory_" in statement:
+            cat = statement.split("LEFT JOIN memory_", 1)[1].split()[0]
+            fetched_cats.append(cat)
+            rev = pump["CATEGORIES"].index(cat) + 1
+            return [
+                json.dumps(
+                    dict(
+                        revision=rev,
+                        id=rev * 10,
+                        body=f"doc-{cat}",
+                        meta=dict(
+                            created_at="2026-01-01T00:00:00Z",
+                            lifecycle_status="active",
+                        ),
+                    )
+                )
+            ]
+        return []
+
+    monkeypatch.setitem(env, "sql", active_sql)
+    # Warm columns cache (steady-state behavior across rounds).
+    for cat in pump["CATEGORIES"]:
+        pump["columns"](cat)
+    active_queries.clear()
+
+    assert pump["history"](tmp_path, 1000) == len(pump["CATEGORIES"])
+    assert len(active_queries) == 1 + 2 * len(pump["CATEGORIES"])
+    assert fetched_cats == list(pump["CATEGORIES"])
+    assert sum(1 for q in active_queries if "FROM unnest(" in q) == 1
+    assert not any(q.lstrip().startswith("SELECT 1 FROM hub_pending") for q in active_queries)
+
+    # 3. Partial backlog skips absent categories without calling columns(cat) or LEFT JOIN.
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["history"].__globals__
+    partial_queries = []
+
+    def partial_sql(statement):
+        partial_queries.append(statement)
+        if "FROM unnest(" in statement and "hub_pending" in statement:
+            return ["emails"]
+        if "pg_attribute" in statement:
+            assert "memory_emails" in statement
+            return ["created_at", "lifecycle_status"]
+        if "LEFT JOIN memory_emails" in statement:
+            return [
+                json.dumps(
+                    dict(
+                        revision=99,
+                        id=990,
+                        body="only-email",
+                        meta=dict(
+                            created_at="2026-01-01T00:00:00Z",
+                            lifecycle_status="active",
+                        ),
+                    )
+                )
+            ]
+        return []
+
+    monkeypatch.setitem(env, "sql", partial_sql)
+    assert pump["history"](tmp_path, 1000) == 1
+    assert not any(
+        f"memory_{cat}" in q
+        for q in partial_queries
+        for cat in pump["CATEGORIES"]
+        if cat != "emails"
+    )
 
 
 def test_process_100_events_subprocess_budget(monkeypatch):
