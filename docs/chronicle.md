@@ -43,6 +43,29 @@ Replaying an assertion is idempotent: the same slot, value, and `valid_from` (or
 {"action":"asof","args":{"subject":"Atlas","predicate":"owner","at":"2026-04-01"}}
 ```
 
+### Reproduce what was known
+
+Set `at` to the effective time and `known_at` to the recording cutoff.
+A correction recorded on April 2 with a February 1 effective date changes
+the current view of March. A March query with a March 31 recording cutoff
+still returns the original value.
+
+```json
+{"action":"asof","args":{"subject":"Atlas","predicate":"owner","at":"2026-03-15","known_at":"2026-03-31T23:59:59Z"}}
+```
+
+The cutoff includes assertions recorded at that instant. It applies before
+choosing versions, constructing intervals and links, and limiting the page.
+A later recording cannot shorten the visible interval, add a conflict or
+reveal a predecessor or successor. An explicit end date remains binding.
+Once a visible successor expires, the older version stays closed.
+
+With `known_at` alone, slot queries return the latest effective version
+recorded by the cutoff. An assertion ID selects that individual version
+if it was known. The aliases `recorded_before` and `transaction_at` accept
+the same inclusive cutoff. This view uses retained assertions. It cannot
+restore forgotten evidence.
+
 ## Trace history
 
 `history` returns the full chain for one slot in valid-time order, each version with its `valid_to`, `supersedes`, and `superseded_by` links, plus `current` for the head version. Identify the slot as for `asof`; unfiltered and multi-slot filtered queries are capped by `limit` (default 50, maximum 100, as in Atlas). A single-slot chain is returned in full unless `limit` is given.

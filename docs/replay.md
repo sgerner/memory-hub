@@ -21,9 +21,14 @@ Expected response:
 {"results":[{"category":"agent","id":123}]}
 ```
 
-Only `category` and `id` are read from each result. Everything else
-(summaries, documents, explanations, error bodies) is discarded unread
-into the report — see Privacy below.
+The harness checks coverage and failure indicators before scoring references.
+Only complete searches contribute to quality scores. A response with
+`partial: true`, failed or timed-out categories, an explicitly empty
+`searched_categories` list, or HTTP 206 is classified as `unknown` with
+`error_kind` set to `partial_search`. An explicit failure in a successful
+HTTP response produces `unknown` with `failed_search`. The report discards
+partial results, category failure details, summaries and error bodies.
+Responses containing only a valid `results` list remain supported.
 
 ## Configuration
 
@@ -98,8 +103,8 @@ Exit codes:
 
 | Code | Meaning |
 |---|---|
-| `0` | Report produced and every non-error case passed (all hits / correct abstentions). |
-| `1` | Report produced, but at least one miss, false-positive abstention, or per-case error. |
+| `0` | All cases returned a hit or a correct abstention. |
+| `1` | At least one case was a miss, a false-positive abstention, unknown or an error. |
 | `2` | No report: invalid case file, unsafe URL, unreadable input/output, or bad flags. |
 
 Add `--no-fail` to always exit `0` when a report was produced, if you want an
@@ -110,7 +115,7 @@ report-safe `error_kind` (`http_503`, `timeout`, `transport`,
 
 ## Metrics
 
-Per case (non-abstain, non-error):
+### Complete searches with expected references
 
 - **hit / miss** — at least one expected reference was retrieved.
 - **recall@limit** — `matched / expected`. With a single expected ID this is
@@ -121,15 +126,21 @@ Per case (non-abstain, non-error):
 - **reciprocal rank** — `1 / rank` of the first retrieved expected reference,
   or 0 on a miss.
 
-Aggregates: hit rate, mean recall@limit, mean precision@limit, mean
-reciprocal rank (MRR), abstain accuracy (`correct / abstain cases`), error
-count, and latency/context-byte summaries (mean, p50, p95; totals for
-context). Errors are excluded from latency/context statistics; abstain cases
-are excluded from recall/precision/MRR denominators.
+### Coverage and aggregate scores
+
+The report counts `unknowns` separately from transport, HTTP and malformed
+response `errors`. Both groups are excluded from hit rate, recall,
+precision, mean reciprocal rank (MRR), abstention accuracy and context
+bytes. Unknown cases have null retrieved and matched counts. When every
+case is unknown, quality rates are null. Read the counts alongside the
+rates so coverage loss stays visible.
+
+Only complete abstention cases contribute to `abstain_accuracy`. They
+are excluded from the expected-reference metrics.
 
 - **Latency** is wall-clock time of the HTTP request including reading the
-  response body, in milliseconds. Cases that error still contribute their
-  measured latency when one was recorded.
+  response body, in milliseconds. All measured requests contribute,
+  including errors and unknown cases.
 - **Context bytes** is the size of the retrieved context payload: the UTF-8
   length of the compact-JSON `results` array exactly as returned. It measures
   what a caller would inject downstream, not the HTTP envelope. Responses
