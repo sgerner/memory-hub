@@ -266,6 +266,16 @@ def _lexical_query_terms(query_text: str) -> list[str]:
     return terms
 
 
+def _grounding_applies_for_query(query_text: str) -> bool:
+    return len(_lexical_query_terms(query_text)) >= _GROUNDING_MIN_QUERY_TERMS
+
+
+def _stage1_reranker_document_max_chars(grounding_applies: bool) -> int:
+    if grounding_applies:
+        return SEARCH_DOCUMENT_MAX_CHARS
+    return _effective_reranker_document_max_chars()
+
+
 def _document_token_matches_term(term: str, token: str) -> bool:
     if token == term or token.startswith(term):
         return True
@@ -2902,8 +2912,17 @@ def _hydrate_search_stage1(
     document_max_chars: Optional[int],
     *,
     cur=None,
+    grounding_applies: bool = False,
 ) -> list[Dict[str, Any]]:
     if reranker_model is None:
+        if grounding_applies:
+            return _hydrate_candidates_stage(
+                candidates,
+                cur=cur,
+                document_max_chars=SEARCH_DOCUMENT_MAX_CHARS,
+                include_document=True,
+                include_metadata=True,
+            )
         if cur is not None:
             if document_max_chars is not None:
                 return hydrate_candidates(candidates, cur=cur, document_max_chars=document_max_chars)
@@ -2911,11 +2930,11 @@ def _hydrate_search_stage1(
         if document_max_chars is not None:
             return hydrate_candidates(candidates, document_max_chars=document_max_chars)
         return hydrate_candidates(candidates)
-    reranker_max_chars = _effective_reranker_document_max_chars()
+    stage1_max_chars = _stage1_reranker_document_max_chars(grounding_applies)
     return _hydrate_candidates_stage(
         candidates,
         cur=cur,
-        document_max_chars=reranker_max_chars,
+        document_max_chars=stage1_max_chars,
         include_document=True,
         include_metadata=False,
     )
@@ -3532,8 +3551,12 @@ def _lexical_fallback_single(
     result_limit: int,
     fetch_limit: int,
     search_diag: Dict[str, Any],
+    *,
+    grounding_applies: Optional[bool] = None,
 ) -> list[Dict[str, Any]]:
     """Lexical-only search used when the query embedding is unavailable."""
+    if grounding_applies is None:
+        grounding_applies = _grounding_applies_for_query(data.query)
     plan = _prepare_category_search_plan(
         category=data.category,
         query_text=data.query,
@@ -3552,7 +3575,11 @@ def _lexical_fallback_single(
     results = combine_candidates(
         data.category, lex_rows, fetch_limit, data.recency_decay, explain=data.explain
     )
-    return _hydrate_search_stage1(results, data.document_max_chars)
+    return _hydrate_search_stage1(
+        results,
+        data.document_max_chars,
+        grounding_applies=grounding_applies,
+    )
 
 
 def _lexical_fallback_multi(
@@ -3637,9 +3664,16 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
 
         search_diag: Dict[str, Any] = {}
         rerank_diag: Dict[str, Any] = {}
+        grounding_applies = _grounding_applies_for_query(data.query)
         if embedding_fallback:
             logger.warning("Embedding unavailable for /search; using lexical-only fallback")
-            results = _lexical_fallback_single(data, result_limit, fetch_limit, search_diag)
+            results = _lexical_fallback_single(
+                data,
+                result_limit,
+                fetch_limit,
+                search_diag,
+                grounding_applies=grounding_applies,
+            )
         elif search_category is not _DEFAULT_SEARCH_CATEGORY:
             with get_db_connection() as conn:
                 with conn.cursor() as cur:
@@ -3663,7 +3697,12 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                         base_limit=result_limit,
                         **search_kwargs,
                     )
-                    results = _hydrate_search_stage1(results, data.document_max_chars, cur=cur)
+                    results = _hydrate_search_stage1(
+                        results,
+                        data.document_max_chars,
+                        cur=cur,
+                        grounding_applies=grounding_applies,
+                    )
         else:
             plan = _prepare_category_search_plan(
                 category=data.category,
@@ -3704,7 +3743,11 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                     data.recency_decay,
                     explain=data.explain,
                 )
-                results = _hydrate_search_stage1(results, data.document_max_chars)
+                results = _hydrate_search_stage1(
+                    results,
+                    data.document_max_chars,
+                    grounding_applies=grounding_applies,
+                )
             else:
                 with get_db_connection() as conn:
                     with conn.cursor() as cur:
@@ -3717,7 +3760,12 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                             explain=data.explain,
                             diagnostics=search_diag if data.explain else None,
                         )
-                        results = _hydrate_search_stage1(results, data.document_max_chars, cur=cur)
+                        results = _hydrate_search_stage1(
+                            results,
+                            data.document_max_chars,
+                            cur=cur,
+                            grounding_applies=grounding_applies,
+                        )
         results = rerank_candidates(
             data.query,
             results,
@@ -3727,13 +3775,13 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
             recency_decay=data.recency_decay,
         )
         if reranker_model is not None and results:
-            reranker_max_chars = _effective_reranker_document_max_chars()
+            stage1_max_chars = _stage1_reranker_document_max_chars(grounding_applies)
             effective_target_max_chars = (
                 min(SEARCH_DOCUMENT_MAX_CHARS, data.document_max_chars)
                 if data.document_max_chars is not None
                 else SEARCH_DOCUMENT_MAX_CHARS
             )
-            need_stage2_document = effective_target_max_chars > reranker_max_chars
+            need_stage2_document = effective_target_max_chars > stage1_max_chars
             results = _hydrate_candidates_stage(
                 results,
                 document_max_chars=data.document_max_chars if need_stage2_document else None,
@@ -4030,8 +4078,13 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             embedding_fallback or failed_categories or timed_out_categories or lexical_timed_out
         )
 
+        grounding_applies = _grounding_applies_for_query(data.query)
         combined = combine_candidates("multi", combined, fetch_limit, data.recency_decay, explain=data.explain)
-        combined = _hydrate_search_stage1(combined, data.document_max_chars)
+        combined = _hydrate_search_stage1(
+            combined,
+            data.document_max_chars,
+            grounding_applies=grounding_applies,
+        )
         rerank_diag: Dict[str, Any] = {}
         final_results = rerank_candidates(
             data.query,
@@ -4042,13 +4095,13 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             recency_decay=data.recency_decay,
         )
         if reranker_model is not None and final_results:
-            reranker_max_chars = _effective_reranker_document_max_chars()
+            stage1_max_chars = _stage1_reranker_document_max_chars(grounding_applies)
             effective_target_max_chars = (
                 min(SEARCH_DOCUMENT_MAX_CHARS, data.document_max_chars)
                 if data.document_max_chars is not None
                 else SEARCH_DOCUMENT_MAX_CHARS
             )
-            need_stage2_document = effective_target_max_chars > reranker_max_chars
+            need_stage2_document = effective_target_max_chars > stage1_max_chars
             final_results = _hydrate_candidates_stage(
                 final_results,
                 document_max_chars=data.document_max_chars if need_stage2_document else None,
