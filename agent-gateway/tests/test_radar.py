@@ -1127,3 +1127,303 @@ def test_inbox_rejects_non_boolean_selectivity_flags(db):
         radar.run(db, "a", "inbox", {"consolidate": 1})
 
 
+def test_prefix_matcher_parity_with_brute_force_for_inbox_and_scan(tmp_path):
+    # 1. Inbox consolidation parity: empty/short titles, digit differences,
+    # contractions, Jaccard 0.8 boundary, and earliest-group selection when an
+    # item matches multiple existing canonical groups.
+    inbox_db = str(tmp_path / "inbox_parity.sqlite")
+    radar.run(inbox_db, "alice", "inbox", {"now": "2026-06-01T00:00:00Z"})
+
+    # Rows with varied kinds, timestamps, evidence counts, and tricky titles.
+    # Explicit multi-group bridge:
+    # - g1 (5 tokens): "i will send alpha beta"
+    # - g2 (5 tokens): "i will send alpha gamma" (4/6 = 0.667 -> distinct group)
+    # - bridge (4 tokens): "i will send alpha" (4/5 = 0.8 with BOTH g1 and g2!)
+    # Ranked order puts g1 before g2, so bridge must consolidate into g1 (earliest).
+    seed_rows = [
+        ("g1", "commitment", "I will send alpha beta.", 1700000030, 3),
+        ("g2", "commitment", "I will send alpha gamma.", 1700000020, 2),
+        ("bridge", "commitment", "I will send alpha.", 1700000010, 1),
+        ("empty1", "commitment", "!!!", 1700000009, 2),
+        ("empty2", "commitment", "---", 1700000008, 1),
+        ("short1", "commitment", "Send it.", 1700000007, 2),
+        ("short2", "commitment", "Send it!", 1700000006, 1),
+        ("short3", "commitment", "Send now.", 1700000005, 1),
+        ("digit1", "commitment", "I will send revised draft 1 on Friday.", 1700000004, 2),
+        ("digit2", "commitment", "I will send revised draft 2 on Friday.", 1700000003, 1),
+        ("contr1", "commitment", "I'll send the revised plan on Friday.", 1700000002, 2),
+        ("contr2", "commitment", "I will send the revised plan on Friday please.", 1700000001, 1),
+        ("repeat1", "commitment", "I will review the review plan on Friday.", 1700000000, 1),
+        ("kind_fu", "follow_up", "I will send the revised plan on Friday.", 1700000002, 2),
+    ]
+
+    conn = sqlite3.connect(inbox_db)
+    try:
+        for idx, (item_id, kind, title, created_at, ev_count) in enumerate(seed_rows):
+            conn.execute(
+                "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at) "
+                "VALUES (?,?,?,?,'needs_review','alice',?)",
+                (item_id, kind, title, f"key-{idx}", created_at),
+            )
+            for e in range(ev_count):
+                conn.execute(
+                    "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (item_id, "emails", f"src-{idx}-{e}", "T", None, f"{title} #{e}"),
+                )
+        conn.commit()
+
+        # Compute brute-force expected consolidation groups using the original logic.
+        ref_now = 1700086400
+        db_rows = conn.execute(
+            "SELECT id,kind,title,status,created_at FROM radar_items "
+            "WHERE status IN ('needs_review','expired')"
+        ).fetchall()
+        ev_map = radar._evidence_by_items(conn, [r[0] for r in db_rows])
+        ranked = sorted(
+            db_rows,
+            key=lambda r: (
+                radar._expired(r[4], r[3], ref_now),
+                -radar._score(
+                    r[1], r[2], *radar._evidence_stats(ev_map[r[0]]), r[4], ref_now
+                ),
+                -r[4],
+                r[0],
+            ),
+        )
+        bf_groups = []
+        for r in ranked:
+            toks = set(radar._tokens(r[2]))
+            placed = False
+            for grp in bf_groups:
+                if grp[0][1] == r[1] and radar._near_duplicate(
+                    set(radar._tokens(grp[0][2])), toks
+                ):
+                    grp.append(r)
+                    placed = True
+                    break
+            if not placed:
+                bf_groups.append([r])
+        expected_map = {grp[0][0]: [m[0] for m in grp[1:]] for grp in bf_groups}
+    finally:
+        conn.close()
+
+    inbox = radar.run(inbox_db, "bob", "inbox", {"now": 1700086400, "limit": 50})
+    actual_map = {item["id"]: item["duplicate_ids"] for item in inbox["items"]}
+    assert actual_map == expected_map
+    # Explicitly verify key edge-case expectations:
+    assert "bridge" in actual_map["g1"]
+    assert "bridge" not in actual_map.get("g2", [])
+    assert actual_map["empty1"] == ["empty2"]
+    assert actual_map["short1"] == ["short2"]
+    assert "short3" in actual_map
+    assert "digit1" in actual_map and "digit2" in actual_map
+    assert "contr2" in actual_map["contr1"]
+    assert "kind_fu" in actual_map
+
+    # 2. Scan tie-breaking & dynamic-insert parity: verify (-cand_evidence,
+    # cand_created, cand_id) tie-breaking including in-batch evidence updates
+    # and dynamic insertions within a single scan call.
+    scan_db = str(tmp_path / "scan_parity.sqlite")
+    radar.run(scan_db, "alice", "inbox", {"now": "2026-06-01T00:00:00Z"})
+    conn = sqlite3.connect(scan_db)
+    try:
+        # Three preexisting candidates that all match "I will send alpha." (4/5 = 0.8):
+        # - c_high_ev: 1 evidence initially, will get +1 via dedup_key hit in batch -> 2 evidence
+        # - c_older: 1 evidence, older created_at (1000)
+        # - c_id_a vs c_id_b: both 1 evidence, same created_at (2000), id 'c_id_a' < 'c_id_b'
+        pre = [
+            ("c_high_ev", "I will send alpha delta.", 3000, 1),
+            ("c_older", "I will send alpha epsilon.", 1000, 1),
+            ("c_id_b", "I will send alpha zeta.", 2000, 1),
+            ("c_id_a", "I will send alpha eta.", 2000, 1),
+        ]
+        for item_id, title, created_at, ev_count in pre:
+            conn.execute(
+                "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at) "
+                "VALUES (?,'commitment',?,?,'needs_review','alice',?)",
+                (item_id, title, radar._key("commitment", title), created_at),
+            )
+            for e in range(ev_count):
+                conn.execute(
+                    "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+                    "VALUES (?,'emails',?,'T',NULL,?)",
+                    (item_id, f"pre-{item_id}-{e}", title),
+                )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Batch exercises:
+    # 1) New unique sentence inserted dynamically ("dyn1").
+    # 2) Near-duplicate of dyn1 in the SAME scan batch -> must consolidate into dyn1.
+    # 3) Digit-different sentence ("draft 1" vs "draft 2") -> must NOT consolidate.
+    # 4) Exact dedup_key hit on c_high_ev -> boosts c_high_ev evidence from 1 to 2.
+    # 5) "I will send alpha." matches all 4 pre-existing candidates -> must pick
+    #    c_high_ev because its in-batch evidence count is now 2 > 1!
+    batch_sources = [
+        source("b1", "I will prepare the quarterly security audit checklist."),
+        source("b2", "I will prepare the quarterly security audit checklist today."),
+        source("b3", "I will send revised draft 1 on Friday."),
+        source("b4", "I will send revised draft 2 on Friday."),
+        source("b5", "I will send alpha delta."),
+        source("b6", "I will send alpha."),
+    ]
+    res = radar.run(
+        scan_db, "bob", "scan", {"items": batch_sources, "now": 4000}
+    )
+    assert res["extracted"] == 6
+    assert res["added"] == 3  # b1, b3, b4
+    assert res["consolidated"] == 2  # b2 -> b1, b6 -> c_high_ev
+    assert res["duplicates"] == 3  # b2, b5, b6
+    assert res["evidence_added"] == 6
+
+    conn = sqlite3.connect(scan_db)
+    try:
+        ev_for_high = [
+            r[0]
+            for r in conn.execute(
+                "SELECT excerpt FROM radar_evidence WHERE item_id='c_high_ev' ORDER BY id"
+            ).fetchall()
+        ]
+        assert "I will send alpha." in ev_for_high
+        assert len(ev_for_high) == 3
+
+        # Now test tie-break by created_at and id when evidence counts are equal:
+        # Remove c_high_ev so c_older (created 1000) beats c_id_a/c_id_b (created 2000).
+        conn.execute("DELETE FROM radar_items WHERE id='c_high_ev'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    res2 = radar.run(
+        scan_db, "bob", "scan", {"items": [source("b7", "I will send alpha.")], "now": 4001}
+    )
+    assert res2["consolidated"] == 1
+    conn = sqlite3.connect(scan_db)
+    try:
+        ev_for_older = [
+            r[0]
+            for r in conn.execute(
+                "SELECT excerpt FROM radar_evidence WHERE item_id='c_older'"
+            ).fetchall()
+        ]
+        assert "I will send alpha." in ev_for_older
+
+        # Remove c_older so c_id_a and c_id_b tie on evidence (1) and created_at (2000):
+        # c_id_a must win by id tie-break.
+        conn.execute("DELETE FROM radar_items WHERE id='c_older'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    res3 = radar.run(
+        scan_db, "bob", "scan", {"items": [source("b8", "I will send alpha.")], "now": 4002}
+    )
+    assert res3["consolidated"] == 1
+    conn = sqlite3.connect(scan_db)
+    try:
+        ev_for_a = [
+            r[0]
+            for r in conn.execute(
+                "SELECT excerpt FROM radar_evidence WHERE item_id='c_id_a'"
+            ).fetchall()
+        ]
+        assert "I will send alpha." in ev_for_a
+    finally:
+        conn.close()
+
+
+def test_linear_tokenization_and_single_candidate_query_for_scan_inbox_digest(
+    db, monkeypatch
+):
+    n_pending = 40
+    m_scan = 15
+    now_iso = "2026-06-01T00:00:00Z"
+
+    # Seed N distinct pending items (enough differing tokens that none are
+    # near-duplicates of each other).
+    seed_items = [
+        source(
+            f"seed-{i}",
+            f"I will send workspace topic{i:03d} budget{i:03d} memo{i:03d} before Friday.",
+        )
+        for i in range(n_pending)
+    ]
+    radar.run(db, "alice", "scan", {"items": seed_items, "now": "2026-05-20T00:00:00Z"})
+
+    def count_tokens(fn):
+        calls = 0
+        real_tokens = radar._tokens
+
+        def wrapped(title):
+            nonlocal calls
+            calls += 1
+            return real_tokens(title)
+
+        monkeypatch.setattr(radar, "_tokens", wrapped)
+        try:
+            return fn(), calls
+        finally:
+            monkeypatch.setattr(radar, "_tokens", real_tokens)
+
+    # 1. inbox: O(N) tokenization (at most once per visible row)
+    inbox_res, inbox_token_calls = count_tokens(
+        lambda: radar.run(db, "bob", "inbox", {"limit": 50, "now": now_iso})
+    )
+    assert inbox_res["total"] == n_pending
+    assert inbox_token_calls == n_pending
+
+    # 2. digest: O(N) tokenization (at most once per visible row)
+    digest_res, digest_token_calls = count_tokens(
+        lambda: radar.run(db, "bob", "digest", {"limit": 50, "now": now_iso})
+    )
+    assert digest_res["counts"]["review"] == n_pending
+    assert digest_token_calls == n_pending
+
+    # 3. scan: O(N + M) tokenization and at most one pending-candidate SELECT
+    # (no per-sentence radar_items candidate queries or correlated subqueries).
+    new_items = [
+        source(
+            f"new-{j}",
+            f"I will prepare account client{j:03d} checklist{j:03d} packet{j:03d} tomorrow.",
+        )
+        for j in range(m_scan)
+    ]
+    (scan_res, _all_stmts, scan_reads), scan_token_calls = count_tokens(
+        lambda: _trace_sql(
+            monkeypatch,
+            lambda: radar.run(db, "bob", "scan", {"items": new_items, "now": now_iso}),
+        )
+    )
+    assert scan_res["added"] == m_scan
+    assert scan_token_calls <= n_pending + m_scan
+
+    candidate_queries = [
+        q
+        for q in scan_reads
+        if "FROM radar_items" in q and "needs_review" in q
+    ]
+    assert len(candidate_queries) == 1
+    assert not any("radar_evidence" in q and "FROM radar_items" in q for q in scan_reads)
+
+    # Verify grouped evidence-count query plan uses covering index without temp B-tree.
+    conn = sqlite3.connect(db)
+    try:
+        plan_lines = [
+            row[3]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT item_id,count(*) FROM radar_evidence "
+                "WHERE item_id IN (?,?) GROUP BY item_id",
+                ("a", "b"),
+            ).fetchall()
+        ]
+        assert any("COVERING INDEX radar_evidence_item" in line for line in plan_lines)
+        for line in plan_lines:
+            assert "TEMP B-TREE" not in line
+            assert not line.startswith("SCAN radar_")
+    finally:
+        conn.close()
+
+
+
