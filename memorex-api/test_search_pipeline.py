@@ -3928,24 +3928,46 @@ class TestSearchDocumentMaxChars(unittest.TestCase):
             mock.patch.object(main, "hydrate_candidates", side_effect=recording_hydrate),
             mock.patch.object(main, "reranker_model", None),
         ):
-            r_single = client.post(
+            # Short queries (< _GROUNDING_MIN_QUERY_TERMS) keep SQL-level truncation.
+            r_single_short = client.post(
                 "/search",
                 headers=headers,
                 json={"query": "sql trunc", "category": "agent", "limit": 1, "document_max_chars": 300},
             )
-            self.assertEqual(r_single.status_code, 200)
-            self.assertEqual(len(r_single.json()["results"][0]["document"]), 300)
+            self.assertEqual(r_single_short.status_code, 200)
+            self.assertEqual(len(r_single_short.json()["results"][0]["document"]), 300)
             self.assertEqual(hydrated_calls[-1]["document_max_chars"], 300)
 
-            r_multi = client.post(
+            r_multi_short = client.post(
+                "/search-multi",
+                headers=headers,
+                json={"query": "sql trunc", "categories": ["agent", "code"], "limit": 2, "document_max_chars": 400},
+            )
+            self.assertEqual(r_multi_short.status_code, 200)
+            for row in r_multi_short.json()["results"]:
+                self.assertEqual(len(row["document"]), 400)
+            self.assertEqual(hydrated_calls[-1]["document_max_chars"], 400)
+
+            # Multiword grounded queries (>= _GROUNDING_MIN_QUERY_TERMS) hydrate
+            # SEARCH_DOCUMENT_MAX_CHARS before ranking and truncate post-ranking.
+            r_single_grounded = client.post(
+                "/search",
+                headers=headers,
+                json={"query": "sql trunc single", "category": "agent", "limit": 1, "document_max_chars": 300},
+            )
+            self.assertEqual(r_single_grounded.status_code, 200)
+            self.assertEqual(len(r_single_grounded.json()["results"][0]["document"]), 300)
+            self.assertEqual(hydrated_calls[-1]["document_max_chars"], main.SEARCH_DOCUMENT_MAX_CHARS)
+
+            r_multi_grounded = client.post(
                 "/search-multi",
                 headers=headers,
                 json={"query": "sql trunc multi", "categories": ["agent", "code"], "limit": 2, "document_max_chars": 400},
             )
-            self.assertEqual(r_multi.status_code, 200)
-            for row in r_multi.json()["results"]:
+            self.assertEqual(r_multi_grounded.status_code, 200)
+            for row in r_multi_grounded.json()["results"]:
                 self.assertEqual(len(row["document"]), 400)
-            self.assertEqual(hydrated_calls[-1]["document_max_chars"], 400)
+            self.assertEqual(hydrated_calls[-1]["document_max_chars"], main.SEARCH_DOCUMENT_MAX_CHARS)
 
     def test_search_and_search_multi_preserve_reranker_inputs_and_truncate_post_rerank(self):
         headers = {"Authorization": "Bearer test"}
@@ -4763,11 +4785,13 @@ class TestTwoStageSearchHydration(unittest.TestCase):
                 {"id": 4, "category": "code", "distance": 0.25, "score": 0.75, "lexical_rank": 0.0},
             ]
 
-        for doc_max_chars, expect_stage2_doc, expected_final_len, expected_stage2_sql_limit in (
-            (1024, False, 1024, None),
-            (None, True, 12000, 12000),
+        for query_text, doc_max_chars, expected_s1_limit, expect_stage2_doc, expected_final_len, expected_stage2_sql_limit in (
+            ("find targets", 1024, 3000, False, 1024, None),
+            ("find targets", None, 3000, True, 12000, 12000),
+            ("find targets multi", 1024, 12000, False, 1024, None),
+            ("find targets multi", None, 12000, False, 12000, None),
         ):
-            with self.subTest(document_max_chars=doc_max_chars):
+            with self.subTest(query=query_text, document_max_chars=doc_max_chars):
                 main.search_cache.clear()
                 fake_conn, hydration_queries, pool_state = self._make_two_stage_db(docs, metas)
                 seen_pairs: list[tuple[str, str]] = []
@@ -4786,7 +4810,7 @@ class TestTwoStageSearchHydration(unittest.TestCase):
                         return scores
 
                 payload = {
-                    "query": "find targets multi",
+                    "query": query_text,
                     "categories": ["agent", "code"],
                     "limit": 2,
                 }
@@ -4818,7 +4842,7 @@ class TestTwoStageSearchHydration(unittest.TestCase):
                 self.assertEqual(pool_state["peak"], 1)
                 self.assertEqual(pool_state["active"], 0)
 
-                # Stage 1: 2 category queries (agent + code), doc-only left(document, 3000).
+                # Stage 1: 2 category queries (agent + code), doc-only left(document, expected_s1_limit).
                 stage1_queries = hydration_queries[:2]
                 stage2_queries = hydration_queries[2:]
                 self.assertEqual(len(stage1_queries), 2)
@@ -4828,7 +4852,7 @@ class TestTwoStageSearchHydration(unittest.TestCase):
                 for sql, params in stage1_queries:
                     self.assertIn("left(document, %s) AS document", sql)
                     self.assertNotIn("AS metadata", sql)
-                    self.assertEqual(params[0], 3000)
+                    self.assertEqual(params[0], expected_s1_limit)
                     s1_ids.extend(params[1])
                 self.assertCountEqual(s1_ids, [1, 2, 3, 4])
 
