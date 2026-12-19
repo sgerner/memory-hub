@@ -46,3 +46,16 @@ An optional now argument accepts an ISO timestamp or Unix timestamp for
 scheduling tests. All returned times are UTC. The database stores extracted
 sentences and source pointers rather than the full scanned text. Monitor scan
 results retain a bounded excerpt of at most 1,000 characters.
+
+## Priorities and review
+
+Digest returns up to three suggestions, prioritizing corroborating sources,
+commitments, time cues, urgency and recency. Similar pending suggestions
+share evidence. A suggestion leaves the active list after 30 days. Use
+`inbox` with `include_expired: true` and `consolidate: false` to inspect
+older and individually stored suggestions. Review by ID remains available.
+
+Hermes preflight remembers a hash of the suggestion ID and evidence count
+for seven days. Additional evidence can surface it earlier. This records
+preflight selection, not confirmed delivery. Unattended checks never accept
+suggestions or create work.

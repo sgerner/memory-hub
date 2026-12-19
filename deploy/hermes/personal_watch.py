@@ -119,11 +119,24 @@ def run(mode, dry=False):
             tmp.replace(path)
     else:
         try:
-            radar = call("radar", "digest", limit=4)
-            out["reviews"] = radar["counts"]["review"]
-            out["untrusted_suggestions"] = [
-                {"title": clean(r["title"]), "kind": r["kind"]} for r in radar["items"]
-            ]
+            radar = call("radar", "digest", limit=3)
+            review_path = home / ".watch-reviews"
+            seen = json.loads(review_path.read_text()) if review_path.exists() else {}
+            seen = {key: ts for key, ts in seen.items() if now - ts < 7 * 86400}
+            suggestions = []
+            for row in radar["items"][:3]:
+                key = hashlib.sha256(json.dumps([
+                    row.get("id", row["title"]), row.get("evidence_count")
+                ]).encode()).hexdigest()
+                if key not in seen:
+                    suggestions.append({"title": clean(row["title"]), "kind": row["kind"]})
+                    seen[key] = now
+            out["reviews"] = len(suggestions)
+            out["untrusted_suggestions"] = suggestions
+            if suggestions and not dry:
+                tmp = review_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(seen))
+                tmp.replace(review_path)
         except Exception:
             out["unavailable"].append("review queue")
         try:

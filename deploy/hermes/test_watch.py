@@ -17,6 +17,9 @@ def test_review_wakes_daily_only(tmp_path):
     run.__globals__["call"] = call
     assert run("morning",dry=True)["wakeAgent"]
     assert not run("alert",dry=True)["wakeAgent"]
+    assert run("morning")["wakeAgent"]
+    assert not run("afternoon")["wakeAgent"]
+    assert "follow up" not in (tmp_path / ".watch-reviews").read_text()
 
 
 def test_alert_overflow_is_available_next_run(tmp_path):
