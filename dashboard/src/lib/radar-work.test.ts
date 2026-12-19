@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { draftTrackedWork, dueDateLabel, summarizeTrackedWork, trackedWorkKind } from './radar-work.ts';
+import { draftTrackedWork, dueDateLabel, followUpMessage, summarizeTrackedWork, trackedWorkKind } from './radar-work.ts';
 
 test('trackedWorkKind mirrors the backend accept mapping', () => {
 	assert.equal(trackedWorkKind('commitment'), 'commitment');
@@ -70,4 +70,12 @@ test('dueDateLabel labels overdue, today, future, and invalid dates', () => {
 	assert.equal(dueDateLabel('not-a-date', '2026-12-18'), null);
 	assert.equal(dueDateLabel(undefined, '2026-12-18'), null);
 	assert.equal(dueDateLabel('2026-12-19', 'not-a-date'), null);
+});
+
+test('follow-up composes both fields with the work context', () => {
+	const draft = followUpMessage({title:'I will review the renewal.', next_step:'Check the revised terms.', due_date:'2027-01-15'});
+	assert.equal(draft.subject, 'Follow-up: review the renewal');
+	assert.match(draft.body, /Check the revised terms/);
+	assert.match(draft.body, /2027-01-15/);
+	assert.match(followUpMessage({title:'Deposit'}).body, /where things stand/);
 });

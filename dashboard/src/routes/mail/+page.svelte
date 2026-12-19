@@ -74,8 +74,8 @@
 	// Compose values: freshly submitted (failed) values win, then a loaded
 	// preview, then URL/load prefill (reply links and pasted draft IDs).
 	const composeTo = $derived(result?.values?.to ?? preview?.to ?? data.compose.to);
-	const composeSubject = $derived(result?.values?.subject ?? preview?.subject ?? page.state.followUp ?? data.compose.subject);
-	const composeBody = $derived(result?.values?.body ?? preview?.body ?? data.compose.body);
+	const composeSubject = $derived(result?.values?.subject ?? preview?.subject ?? page.state.followUp?.subject ?? data.compose.subject);
+	const composeBody = $derived(result?.values?.body ?? preview?.body ?? page.state.followUp?.body ?? data.compose.body);
 	const composeReplyToId = $derived(result?.values?.reply_to_id ?? data.compose.reply_to_id);
 	const composeDraftId = $derived(
 		result?.values?.draft_id ?? savedDraft?.draft_id ?? preview?.draft_id ?? data.compose.draft_id
