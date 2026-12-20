@@ -3075,14 +3075,16 @@ def _ensure_outbox_trigger(cur, category: str, table_name: str) -> bool:
 
     cur.execute(
         """
-        SELECT n.nspname AS schema_name
+        SELECT
+            n.nspname AS schema_name,
+            bool_or(p.proname = 'hub_notify') AS has_notify,
+            bool_or(p.proname = 'hub_notify_update') AS has_notify_update
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
         WHERE p.proname IN ('hub_notify', 'hub_notify_update')
           AND p.pronargs = 0
           AND n.nspname = current_schema()
         GROUP BY n.nspname
-        HAVING count(DISTINCT p.proname) = 2
         LIMIT 1
         """
     )
@@ -3091,6 +3093,23 @@ def _ensure_outbox_trigger(cur, category: str, table_name: str) -> bool:
         return False
     notify_schema = notify_row.get("schema_name")
     if not isinstance(notify_schema, str) or not notify_schema:
+        return False
+
+    has_notify = bool(notify_row.get("has_notify", True))
+    has_notify_update = bool(notify_row.get("has_notify_update", True))
+    if not (has_notify and has_notify_update):
+        missing_fns = []
+        if not has_notify:
+            missing_fns.append("hub_notify()")
+        if not has_notify_update:
+            missing_fns.append("hub_notify_update()")
+        logger.warning(
+            "Skipping outbox trigger attachment for %s: partial outbox schema in %s (missing %s). "
+            "Run `python3 scripts/hub-pump.py --install` to upgrade the outbox schema.",
+            table_name,
+            notify_schema,
+            ", ".join(missing_fns),
+        )
         return False
 
     cur.execute(

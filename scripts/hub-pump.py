@@ -111,18 +111,70 @@ def install_outbox():
 
 def reconcile_triggers():
     cat_array = ",".join(f"'{cat}'" for cat in CATEGORIES)
-    missing = sql(
-        f"""SELECT cat
-        FROM unnest(ARRAY[{cat_array}]) AS cat
-        WHERE EXISTS (
-            SELECT 1
-            FROM pg_proc p
-            JOIN pg_namespace n ON n.oid = p.pronamespace
-            WHERE p.proname IN ('hub_notify', 'hub_notify_update')
-              AND p.pronargs = 0
-              AND n.nspname = current_schema()
-            HAVING count(DISTINCT p.proname) = 2
+    rows = sql(
+        f"""WITH schema_state AS (
+            SELECT
+                EXISTS (
+                    SELECT 1
+                    FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = current_schema()
+                      AND c.relname = 'hub_pending'
+                      AND c.relkind IN ('r', 'p')
+                ) AS has_pending,
+                EXISTS (
+                    SELECT 1
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = current_schema()
+                      AND p.proname = 'hub_notify'
+                      AND p.pronargs = 0
+                ) AS has_notify,
+                EXISTS (
+                    SELECT 1
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = current_schema()
+                      AND p.proname = 'hub_notify_update'
+                      AND p.pronargs = 0
+                ) AS has_notify_update,
+                EXISTS (
+                    SELECT 1
+                    FROM pg_indexes
+                    WHERE schemaname = current_schema()
+                      AND tablename = 'hub_pending'
+                      AND indexname = 'hub_historical_cat_rev'
+                ) AS has_historical_idx
         )
+        SELECT 'missing:' || req.obj
+        FROM schema_state
+        CROSS JOIN LATERAL (VALUES
+            ('hub_pending', schema_state.has_pending),
+            ('hub_notify()', schema_state.has_notify),
+            ('hub_notify_update()', schema_state.has_notify_update),
+            ('hub_historical_cat_rev', schema_state.has_historical_idx)
+        ) AS req(obj, present)
+        WHERE (
+            schema_state.has_pending
+            OR schema_state.has_notify
+            OR schema_state.has_notify_update
+            OR schema_state.has_historical_idx
+        )
+          AND NOT (
+            schema_state.has_pending
+            AND schema_state.has_notify
+            AND schema_state.has_notify_update
+            AND schema_state.has_historical_idx
+        )
+          AND NOT req.present
+        UNION ALL
+        SELECT cat
+        FROM unnest(ARRAY[{cat_array}]) AS cat
+        CROSS JOIN schema_state
+        WHERE schema_state.has_pending
+          AND schema_state.has_notify
+          AND schema_state.has_notify_update
+          AND schema_state.has_historical_idx
           AND to_regclass('memory_' || cat) IS NOT NULL
           AND (
             SELECT count(DISTINCT tgname)
@@ -132,6 +184,18 @@ def reconcile_triggers():
               AND NOT tgisinternal
           ) < 2"""
     )
+    missing_objects = [
+        row[len("missing:") :] for row in rows if row.startswith("missing:")
+    ]
+    if missing_objects:
+        print(
+            "Error: partial or legacy outbox schema detected "
+            f"(missing: {', '.join(missing_objects)}). "
+            "Run `python3 scripts/hub-pump.py --install` to upgrade the outbox schema.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    missing = rows
     reconciled = []
     for cat in missing:
         if cat not in CATEGORIES:

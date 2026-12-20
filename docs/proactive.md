@@ -46,13 +46,17 @@ change to the evidence can make the same finding relevant again.
 
 Run from the repository root on the host. Rebuild the personal service,
 dashboard, mail actions and email worker. Run `python3 scripts/pilot-setup.py`
-to refresh the existing client grants. Keep the Hub home private to the
+to refresh the existing client grants, and run
+`python3 scripts/hub-pump.py --install --limit 0` during upgrades and after
+restoring a database backup so `hub_notify()`, `hub_notify_update()` and the
+`hub_historical_cat_rev` index are current. Keep the Hub home private to the
 service owner. The host requires Python 3.11 or later, Docker access to the
 existing services and the pilot databases.
 
 ```sh
 export HUB_HOME="${HUB_HOME:-$HOME/.local/share/personal-hub}"
 umask 077
+python3 scripts/hub-pump.py --install --limit 0
 python3 -B scripts/hub-proactive.py --force --no-drafts
 touch "$HUB_HOME/proactive.enabled"
 ```
@@ -60,7 +64,17 @@ touch "$HUB_HOME/proactive.enabled"
 This uses the existing `scripts/pilot-jobs.sh events` invocation. No additional
 scheduler, database server or always-on model is needed. The manual check
 publishes local observations and passive proposals. It does not advance mail
-intake. Logs contain feed status, counts and error types only.
+intake. Logs contain feed status, counts and error types only. If an upgrade or
+restore skips `--install` and leaves a partial or legacy outbox schema (for
+example, `hub_pending` or `hub_notify()` exists while `hub_notify_update()` or
+`hub_historical_cat_rev` is missing), scheduled `scripts/hub-pump.py` runs
+print an error to stderr listing the missing objects and
+`python3 scripts/hub-pump.py --install` and exit non-zero without running DDL
+automatically. `scripts/pilot-jobs.sh events` then invokes
+`hub-proactive.py --pump-failed --no-drafts` to quarantine proactive dispatch
+until you run `python3 scripts/hub-pump.py --install --limit 0`; the next
+scheduled pump pass reconciles any late category tables and resumes normal
+delivery.
 
 * Enable the optional Mindwtr reader with `$HUB_HOME/mindwtr.enabled`.
 * To enable review-only drafts, first deploy and verify the

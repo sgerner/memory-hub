@@ -450,13 +450,73 @@ class SchemaCacheWriteTests(unittest.TestCase):
         cursor.fetchall.return_value = [{"column_name": col} for col in BASE_AND_CONTROL_COLS]
         cursor.fetchone.return_value = None
 
-        api._ensure_table(conn, "documents", {"title": "Standalone"})
+        with patch.object(api.logger, "warning") as mock_warning:
+            api._ensure_table(conn, "documents", {"title": "Standalone"})
 
         sqls = [call.args[0] for call in cursor.execute.call_args_list]
         self.assertTrue(any("FROM pg_proc" in sql for sql in sqls))
         self.assertFalse(any("FROM pg_trigger" in sql for sql in sqls))
         self.assertFalse(any("CREATE OR REPLACE TRIGGER" in sql for sql in sqls))
         self.assertEqual(conn.commit.call_count, 1)
+        mock_warning.assert_not_called()
+
+    def test_late_table_write_warns_non_blocking_on_partial_outbox_schema(self):
+        cases = [
+            (
+                {"schema_name": "public", "has_notify": True, "has_notify_update": False},
+                "hub_notify_update()",
+            ),
+            (
+                {"schema_name": "public", "has_notify": False, "has_notify_update": True},
+                "hub_notify()",
+            ),
+        ]
+        for proc_row, missing_fn in cases:
+            with self.subTest(missing=missing_fn):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                conn, cursor = _make_mock_conn()
+                last_sql = {"text": ""}
+
+                def execute_side_effect(sql, params=None):
+                    last_sql["text"] = sql
+
+                def fetchone_side_effect(row=proc_row):
+                    sql = last_sql["text"]
+                    if "FROM pg_proc" in sql:
+                        return row
+                    if sql.strip().startswith("INSERT INTO memory_documents"):
+                        return {"id": 404}
+                    return None
+
+                cursor.execute.side_effect = execute_side_effect
+                cursor.fetchall.return_value = [
+                    {"column_name": col} for col in api.BASE_TABLE_COLUMNS
+                ]
+                cursor.fetchone.side_effect = fetchone_side_effect
+
+                with patch.object(api, "get_db_connection") as db, patch.object(
+                    api, "invalidate_search_cache"
+                ), self.assertLogs(api.logger, level="WARNING") as cm:
+                    db.return_value.__enter__.return_value = conn
+                    result = api.remember(
+                        api.MemoryCreate(
+                            content="document written during pending outbox upgrade",
+                            category="documents",
+                            metadata={"title": "Upgrade Note"},
+                        )
+                    )
+
+                self.assertTrue(result["success"])
+                self.assertEqual(result["memory"]["id"], 404)
+                sqls = [call.args[0] for call in cursor.execute.call_args_list]
+                self.assertTrue(any("FROM pg_proc" in sql for sql in sqls))
+                self.assertFalse(any("FROM pg_trigger" in sql for sql in sqls))
+                self.assertFalse(any("CREATE OR REPLACE TRIGGER" in sql for sql in sqls))
+                warning_text = "\n".join(cm.output)
+                self.assertIn("memory_documents", warning_text)
+                self.assertIn(missing_fn, warning_text)
+                self.assertIn("python3 scripts/hub-pump.py --install", warning_text)
 
     def test_ensure_table_skips_outbox_check_for_non_outbox_category(self):
         conn, cursor = _make_mock_conn()
