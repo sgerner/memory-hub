@@ -599,6 +599,298 @@ class ConcurrentMemoryWriteTests(unittest.TestCase):
         # Cursor must equal the exact contiguous completed prefix flushed to disk.
         self.assertEqual(saved_state["acct"]["INBOX"], {"uid": max(finished_uids), "uidvalidity": "1"})
 
+    def test_sequential_duplicate_fallback_fetches_and_pushes_after_permanent_failure(self):
+        messages = {
+            100: make_email_bytes(100, message_id="<dup@example.test>", body="first copy"),
+            101: make_email_bytes(101, message_id="<dup@example.test>", body="second copy"),
+            102: make_email_bytes(102, message_id="<other@example.test>", body="third email"),
+        }
+        fake_client = ThreadCheckingFakeIMAPClient(
+            [("INBOX", [b"\\Inbox"])],
+            {"INBOX": messages},
+        )
+        pushed_uids = []
+
+        class SequentialFallbackSession:
+            def post(self, url, json=None, timeout=None, headers=None):
+                uid = int(json["metadata"]["uid"])
+                pushed_uids.append(uid)
+                if uid == 100:
+                    return FakeResponse(422, {"detail": "unprocessable payload"})
+                return FakeResponse(200, {"memory": {"id": uid}})
+
+        state_path = self.temp_dir / "state-seq-dup-fallback.json"
+        statuses = []
+        with patch.object(worker, "EMAIL_MEMORY_CONCURRENCY", 1), \
+             patch.object(worker, "IMAPClient", return_value=fake_client), \
+             patch.object(worker, "STATE_PATH", str(state_path)), \
+             patch.object(worker, "session", SequentialFallbackSession()), \
+             patch.object(worker, "save_status", side_effect=statuses.append):
+            ok = worker.process_account(
+                {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(pushed_uids, [100, 101, 102])
+        self.assertTrue(any(101 in uids for _, uids, _ in fake_client.full_fetches))
+        saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_state["acct"]["INBOX"], {"uid": 102, "uidvalidity": "1"})
+        self.assertEqual(statuses[-1]["status"], "idle")
+        self.assertEqual(statuses[-1]["items_processed"], 2)
+        self.assertEqual(statuses[-1]["details"]["dead_letter_count"], 1)
+        self.assertEqual(fake_client.imap_thread_ids, {threading.get_ident()})
+
+    def test_sequential_duplicate_fallback_blocks_folder_on_error_and_propagates_dead_letter_error(self):
+        messages = {
+            100: make_email_bytes(100, message_id="<dup@example.test>"),
+            101: make_email_bytes(101, message_id="<dup@example.test>"),
+            102: make_email_bytes(102, message_id="<other@example.test>"),
+        }
+
+        with self.subTest("unexpected exception blocks folder at failing duplicate UID"):
+            class FailingFallbackIMAPClient(ThreadCheckingFakeIMAPClient):
+                def fetch(self, uids, items):
+                    if items == worker.BODY_FETCH_ITEMS and 101 in uids:
+                        raise RuntimeError("imap fetch failure on fallback")
+                    return super().fetch(uids, items)
+
+            fake_client = FailingFallbackIMAPClient(
+                [("INBOX", [b"\\Inbox"])],
+                {"INBOX": messages},
+            )
+            pushed_uids = []
+
+            class PermFailFirstSession:
+                def post(self, url, json=None, timeout=None, headers=None):
+                    uid = int(json["metadata"]["uid"])
+                    pushed_uids.append(uid)
+                    if uid == 100:
+                        return FakeResponse(422, {"detail": "bad first copy"})
+                    return FakeResponse(200, {"memory": {"id": uid}})
+
+            state_path = self.temp_dir / "state-seq-dup-block.json"
+            statuses = []
+            with patch.object(worker, "EMAIL_MEMORY_CONCURRENCY", 1), \
+                 patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "session", PermFailFirstSession()), \
+                 patch.object(worker, "save_status", side_effect=statuses.append):
+                ok = worker.process_account(
+                    {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(pushed_uids, [100])
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_state["acct"]["INBOX"], {"uid": 100, "uidvalidity": "1"})
+            self.assertEqual(statuses[-1]["status"], "deferred")
+
+        with self.subTest("DeadLetterLedgerError propagates instead of blocking folder"):
+            fake_client = ThreadCheckingFakeIMAPClient(
+                [("INBOX", [b"\\Inbox"])],
+                {"INBOX": messages},
+            )
+            record_calls = 0
+            original_record = worker.record_dead_letter
+
+            def failing_second_dead_letter(*args, **kwargs):
+                nonlocal record_calls
+                record_calls += 1
+                if record_calls == 2:
+                    raise worker.DeadLetterLedgerError("ledger write failed")
+                return original_record(*args, **kwargs)
+
+            class PermFailBothCopiesSession:
+                def post(self, url, json=None, timeout=None, headers=None):
+                    uid = int(json["metadata"]["uid"])
+                    if uid in (100, 101):
+                        return FakeResponse(422, {"detail": "unprocessable"})
+                    return FakeResponse(200, {"memory": {"id": uid}})
+
+            state_path = self.temp_dir / "state-seq-dup-dlq-err.json"
+            statuses = []
+            with patch.object(worker, "EMAIL_MEMORY_CONCURRENCY", 1), \
+                 patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "session", PermFailBothCopiesSession()), \
+                 patch.object(worker, "record_dead_letter", side_effect=failing_second_dead_letter), \
+                 patch.object(worker, "save_status", side_effect=statuses.append):
+                ok = worker.process_account(
+                    {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+                )
+
+            self.assertFalse(ok)
+            self.assertEqual(statuses[-1]["status"], "error")
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_state["acct"]["INBOX"], {"uid": 100, "uidvalidity": "1"})
+
+    def test_concurrent_normal_chunk_halts_on_unresolved_duplicate_when_later_uid_hits_transient_error(self):
+        inbox_msgs = {
+            100: make_email_bytes(100, message_id="<dup@example.test>"),
+            101: make_email_bytes(101, message_id="<dup@example.test>"),
+            102: make_email_bytes(102, message_id="<ok@example.test>"),
+            103: make_email_bytes(103, message_id="<transient@example.test>"),
+        }
+        archive_msgs = {
+            200: make_email_bytes(200, message_id="<archive@example.test>"),
+        }
+        fake_client = ThreadCheckingFakeIMAPClient(
+            [("INBOX", [b"\\Inbox"]), ("Archive", [])],
+            {"INBOX": inbox_msgs, "Archive": archive_msgs},
+        )
+        ok_102_done = threading.Event()
+        transient_103_started = threading.Event()
+        lock = threading.Lock()
+        pushed_uids = []
+
+        class ConcurrentTransientSession:
+            def post(self, url, json=None, timeout=None, headers=None):
+                uid = int(json["metadata"]["uid"])
+                with lock:
+                    pushed_uids.append(uid)
+                if uid == 102:
+                    ok_102_done.set()
+                    return FakeResponse(200, {"memory": {"id": uid}})
+                if uid == 103:
+                    transient_103_started.set()
+                    return FakeResponse(503, {"detail": "backend overloaded"})
+                if uid == 100:
+                    ok_102_done.wait(timeout=2.0)
+                    transient_103_started.wait(timeout=2.0)
+                    time.sleep(0.02)
+                    return FakeResponse(422, {"detail": "invalid email"})
+                return FakeResponse(200, {"memory": {"id": uid}})
+
+        state_path = self.temp_dir / "state-conc-dup-transient.json"
+        statuses = []
+        with patch.object(worker, "EMAIL_MEMORY_CONCURRENCY", 4), \
+             patch.object(worker, "IMAPClient", return_value=fake_client), \
+             patch.object(worker, "STATE_PATH", str(state_path)), \
+             patch.object(worker, "session", ConcurrentTransientSession()), \
+             patch.object(worker, "save_status", side_effect=statuses.append):
+            ok = worker.process_account(
+                {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+            )
+
+        self.assertTrue(ok)
+        self.assertNotIn(101, pushed_uids)
+        self.assertNotIn(200, pushed_uids)
+        saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_state["acct"]["INBOX"], {"uid": 100, "uidvalidity": "1"})
+        self.assertNotIn("Archive", saved_state["acct"])
+        self.assertEqual(statuses[-1]["status"], "deferred")
+
+    def test_concurrent_normal_chunk_halts_on_unresolved_duplicate_when_shutdown_requested(self):
+        inbox_msgs = {
+            100: make_email_bytes(100, message_id="<dup@example.test>"),
+            101: make_email_bytes(101, message_id="<dup@example.test>"),
+            102: make_email_bytes(102, message_id="<ok@example.test>"),
+        }
+        fake_client = ThreadCheckingFakeIMAPClient(
+            [("INBOX", [b"\\Inbox"])],
+            {"INBOX": inbox_msgs},
+        )
+        ok_102_done = threading.Event()
+        lock = threading.Lock()
+        pushed_uids = []
+
+        class ConcurrentShutdownDupSession:
+            def post(self, url, json=None, timeout=None, headers=None):
+                uid = int(json["metadata"]["uid"])
+                with lock:
+                    pushed_uids.append(uid)
+                if uid == 102:
+                    ok_102_done.set()
+                    return FakeResponse(200, {"memory": {"id": uid}})
+                if uid == 100:
+                    ok_102_done.wait(timeout=2.0)
+                    worker._shutdown_requested = True
+                    return FakeResponse(422, {"detail": "invalid email"})
+                return FakeResponse(200, {"memory": {"id": uid}})
+
+        state_path = self.temp_dir / "state-conc-dup-shutdown.json"
+        with patch.object(worker, "EMAIL_MEMORY_CONCURRENCY", 4), \
+             patch.object(worker, "IMAPClient", return_value=fake_client), \
+             patch.object(worker, "STATE_PATH", str(state_path)), \
+             patch.object(worker, "session", ConcurrentShutdownDupSession()), \
+             patch.object(worker, "save_status"):
+            ok = worker.process_account(
+                {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+            )
+
+        self.assertTrue(ok)
+        self.assertNotIn(101, pushed_uids)
+        saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_state["acct"]["INBOX"], {"uid": 100, "uidvalidity": "1"})
+
+    def test_concurrent_quarantine_delete_halts_on_unresolved_duplicate_and_skips_phase_2(self):
+        spam_msgs = {
+            100: make_email_bytes(100, message_id="<dup-spam@example.test>"),
+            101: make_email_bytes(101, message_id="<dup-spam@example.test>"),
+            102: make_email_bytes(102, message_id="<ok-spam@example.test>"),
+            103: make_email_bytes(103, message_id="<transient-spam@example.test>"),
+        }
+        inbox_msgs = {
+            200: make_email_bytes(200, message_id="<normal@example.test>"),
+        }
+        fake_client = ThreadCheckingFakeIMAPClient(
+            [("Spam", [b"\\Junk"]), ("INBOX", [b"\\Inbox"])],
+            {"Spam": spam_msgs, "INBOX": inbox_msgs},
+        )
+        ok_102_done = threading.Event()
+        transient_103_started = threading.Event()
+        lock = threading.Lock()
+        deleted_uids = []
+        normal_pushed_uids = []
+
+        class ConcurrentQuarantineSession:
+            def post(self, url, json=None, timeout=None, headers=None):
+                if url.endswith("/delete-email"):
+                    uid = int(json["uid"])
+                    with lock:
+                        deleted_uids.append(uid)
+                    if uid == 102:
+                        ok_102_done.set()
+                        return FakeResponse(200, {"deleted": 1})
+                    if uid == 103:
+                        transient_103_started.set()
+                        return FakeResponse(503, {"detail": "backend overloaded"})
+                    if uid == 100:
+                        ok_102_done.wait(timeout=2.0)
+                        transient_103_started.wait(timeout=2.0)
+                        time.sleep(0.02)
+                        return FakeResponse(422, {"detail": "invalid delete"})
+                    return FakeResponse(200, {"deleted": 1})
+                uid = int(json["metadata"]["uid"])
+                with lock:
+                    normal_pushed_uids.append(uid)
+                return FakeResponse(200, {"memory": {"id": uid}})
+
+        state_path = self.temp_dir / "state-conc-quarantine-dup.json"
+        statuses = []
+        with patch.object(worker, "EMAIL_MEMORY_CONCURRENCY", 4), \
+             patch.object(worker, "IMAPClient", return_value=fake_client), \
+             patch.object(worker, "STATE_PATH", str(state_path)), \
+             patch.object(worker, "session", ConcurrentQuarantineSession()), \
+             patch.object(worker, "save_status", side_effect=statuses.append):
+            ok = worker.process_account(
+                {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+                {"batch_size": 200, "attachment_text_limit": 50000, "content_limit": 100000},
+            )
+
+        self.assertTrue(ok)
+        self.assertNotIn(101, deleted_uids)
+        self.assertEqual(normal_pushed_uids, [])
+        saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_state["acct"]["Spam"], {"uid": 100, "uidvalidity": "1"})
+        self.assertNotIn("INBOX", saved_state["acct"])
+        self.assertEqual(statuses[-1]["status"], "deferred")
+
 
 if __name__ == "__main__":
     unittest.main()
