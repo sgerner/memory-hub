@@ -1082,6 +1082,105 @@ def test_main_drains_after_reconcile_trigger_timeout(tmp_path, monkeypatch, caps
     assert "Reconciled outbox trigger for memory_documents" in captured.err
 
 
+def test_reconcile_triggers_silent_on_standalone_and_current_schemas(monkeypatch, capsys):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["reconcile_triggers"].__globals__
+    queries = []
+
+    def fake_sql(statement):
+        queries.append(statement)
+        return []
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    assert pump["reconcile_triggers"]() == []
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+    assert len(queries) == 1
+    assert "hub_pending" in queries[0]
+    assert "hub_notify" in queries[0]
+    assert "hub_notify_update" in queries[0]
+    assert "hub_historical_cat_rev" in queries[0]
+    assert "CREATE OR REPLACE FUNCTION" not in queries[0]
+    assert "CREATE OR REPLACE TRIGGER" not in queries[0]
+
+
+@pytest.mark.parametrize(
+    "missing_rows,expected_names",
+    [
+        (
+            ["missing:hub_notify_update()", "missing:hub_historical_cat_rev"],
+            ["hub_notify_update()", "hub_historical_cat_rev"],
+        ),
+        (
+            ["missing:hub_notify_update()"],
+            ["hub_notify_update()"],
+        ),
+        (
+            ["missing:hub_historical_cat_rev"],
+            ["hub_historical_cat_rev"],
+        ),
+    ],
+)
+def test_reconcile_triggers_fails_loudly_on_partial_schema(
+    monkeypatch, capsys, missing_rows, expected_names
+):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["reconcile_triggers"].__globals__
+    queries = []
+
+    def fake_sql(statement):
+        queries.append(statement)
+        return list(missing_rows)
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    with pytest.raises(SystemExit) as exc_info:
+        pump["reconcile_triggers"]()
+    assert exc_info.value.code != 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    for name in expected_names:
+        assert name in captured.err
+    assert "python3 scripts/hub-pump.py --install" in captured.err
+    assert len(queries) == 1
+    assert not any("CREATE OR REPLACE FUNCTION" in q for q in queries)
+    assert not any("CREATE OR REPLACE TRIGGER" in q for q in queries)
+
+
+def test_main_exits_nonzero_before_draining_on_partial_outbox_schema(
+    tmp_path, monkeypatch, capsys
+):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["main"].__globals__
+    called = []
+
+    def fake_sql(statement):
+        called.append("sql")
+        return ["missing:hub_notify_update()", "missing:hub_historical_cat_rev"]
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    monkeypatch.setitem(env, "history", lambda home, size: called.append("history") or 0)
+    monkeypatch.setitem(
+        env, "process", lambda limit: called.append("process") or {"processed": 0, "failed": 0}
+    )
+    monkeypatch.setitem(env, "research", lambda: called.append("research") or 0)
+    monkeypatch.setenv("HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("HUB_AGENT_TOKEN", "test-token")
+    monkeypatch.setattr(
+        "sys.argv", ["hub-pump.py", "--history-batches", "3", "--limit", "100"]
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        pump["main"]()
+    assert exc_info.value.code != 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "hub_notify_update()" in captured.err
+    assert "hub_historical_cat_rev" in captured.err
+    assert "python3 scripts/hub-pump.py --install" in captured.err
+    assert called == ["sql"]
+
+
 def test_process_batches_radar_scan_by_item_limit(monkeypatch):
     pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
     env = pump["process"].__globals__

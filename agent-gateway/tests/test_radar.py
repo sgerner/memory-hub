@@ -1864,3 +1864,33 @@ def test_schema_v1_and_v2_migrate_to_v3_and_add_reviewed_index(db, monkeypatch, 
     upper_sql = [s.strip().upper() for s in traced_sql]
     assert not any(s.startswith("CREATE ") for s in upper_sql), traced_sql
 
+
+def test_migrate_upgrades_v1_idempotently_and_rejects_missing_or_newer(tmp_path):
+    missing = tmp_path / "missing.sqlite"
+    with pytest.raises(FileNotFoundError):
+        radar.migrate(missing)
+    assert not missing.exists()
+
+    v1_db = tmp_path / "radar.sqlite"
+    with sqlite3.connect(v1_db) as conn:
+        conn.executescript(radar._SCHEMA + "PRAGMA user_version=1;")
+        conn.execute(
+            "INSERT INTO radar_items "
+            "(id,kind,title,dedup_key,status,created_by,created_at,reviewed_by,reviewed_at) "
+            "VALUES ('acc','commitment','Please send it by 2026-12-25.','k1','accepted','a',100,'b',101)"
+        )
+        conn.execute(
+            "INSERT INTO radar_evidence(item_id,category,source_id,source_title,excerpt) "
+            "VALUES('acc','emails','1','Subject','Please send it by 2026-12-25.')"
+        )
+    assert radar.migrate(v1_db) == radar.SCHEMA_VERSION
+    assert radar.migrate(v1_db) == radar.SCHEMA_VERSION
+    newer = radar.SCHEMA_VERSION + 1
+    with sqlite3.connect(v1_db) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (radar.SCHEMA_VERSION,)
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        conn.execute(f"PRAGMA user_version = {newer}")
+    with pytest.raises(ValueError, match=f"unsupported radar schema version {newer}"):
+        radar.migrate(v1_db)
+    with sqlite3.connect(v1_db) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (newer,)

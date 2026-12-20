@@ -1,7 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+
+const UUID_PATTERN = /^[a-f0-9-]{36}$/;
+const STATE_SUFFIXES = [
+  ["claimed", "quarantined"],
+  ["queued", "queued"],
+  ["sent", "completed"],
+];
+const OFFLINE_USAGE = "usage: memorex offline status [--verbose] | inspect <id> | replay --confirm | requeue <id> --confirm | discard <id>";
 
 const defaultRoot = path.join(os.homedir(), ".local", "state", "memorex");
 const cacheRoot = () => process.env.MEMOREX_CACHE_DIR || path.join(os.homedir(), ".cache", "memorex", "responses");
@@ -76,20 +84,151 @@ async function writeCache(key, value) {
   }
 }
 
+async function writeJsonAtomic(filename, value) {
+  const temporary = `${filename}.${process.pid}.${randomUUID()}.tmp`;
+  const data = JSON.stringify(value, null, 2);
+  try {
+    await writeFile(temporary, data, { mode: 0o600, flag: "wx" });
+    await rename(temporary, filename);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+async function writeJsonExclusiveAtomic(filename, value) {
+  const temporary = `${filename}.${process.pid}.${randomUUID()}.tmp`;
+  const data = JSON.stringify(value, null, 2);
+  try {
+    await writeFile(temporary, data, { mode: 0o600, flag: "wx" });
+    await link(temporary, filename);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function withProvenanceMetadata(body, { createdAt, id, overwrite = false }) {
+  const existingMetadata = isPlainObject(body?.metadata) ? body.metadata : {};
+  const nextMetadata = { ...existingMetadata };
+  if (overwrite || nextMetadata.queued_at === undefined) {
+    if (createdAt !== undefined) nextMetadata.queued_at = createdAt;
+  }
+  if (overwrite || nextMetadata.offline_queue_id === undefined) {
+    if (id !== undefined) nextMetadata.offline_queue_id = id;
+  }
+  return {
+    ...body,
+    metadata: nextMetadata,
+  };
+}
+
+function contentPreview(content) {
+  if (typeof content !== "string") return null;
+  const flattened = content.replace(/\s+/gu, " ").trim();
+  const chars = [...flattened];
+  return chars.length > 120 ? `${chars.slice(0, 119).join("")}…` : flattened;
+}
+
+function recallFilterHint(id) {
+  return `offline_queue_id:=:${id}`;
+}
+
+async function readQueueEntry(filePath, state, fallbackId) {
+  let raw;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (error) {
+    return { ok: false, id: fallbackId, state, error: error.message };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    return { ok: false, id: fallbackId, state, corrupt: true, error: error.message };
+  }
+  if (!isPlainObject(parsed)) {
+    return { ok: false, id: fallbackId, state, corrupt: true, error: "queue entry must be a JSON object" };
+  }
+  return { ok: true, id: typeof parsed.id === "string" && parsed.id ? parsed.id : fallbackId, state, data: parsed };
+}
+
+function summarizeEntry(entry) {
+  if (!entry.ok) {
+    return {
+      id: entry.id,
+      state: entry.state,
+      corrupt: Boolean(entry.corrupt),
+      error: entry.error,
+      recall_filter: recallFilterHint(entry.id),
+    };
+  }
+  const { id, state, data } = entry;
+  return {
+    id,
+    state,
+    created_at: data.created_at ?? null,
+    queued_at: data.body?.metadata?.queued_at ?? data.created_at ?? null,
+    claimed_at: data.claimed_at ?? null,
+    failed_at: data.failed_at ?? null,
+    completed_at: data.completed_at ?? null,
+    last_error: data.last_error ?? null,
+    category: data.body?.category ?? null,
+    content_preview: contentPreview(data.body?.content),
+    recall_filter: recallFilterHint(id),
+  };
+}
+
+function inspectEntry(entry) {
+  if (!entry.ok) {
+    return {
+      id: entry.id,
+      state: entry.state,
+      corrupt: Boolean(entry.corrupt),
+      error: entry.error,
+      last_error: null,
+      recall_filter: recallFilterHint(entry.id),
+    };
+  }
+  const { id, state, data } = entry;
+  const inspected = {
+    id,
+    state,
+    created_at: data.created_at ?? null,
+    queued_at: data.body?.metadata?.queued_at ?? data.created_at ?? null,
+    claimed_at: data.claimed_at ?? null,
+    failed_at: data.failed_at ?? null,
+    completed_at: data.completed_at ?? null,
+    last_error: data.last_error ?? null,
+    recall_filter: recallFilterHint(id),
+  };
+  if (data.requeued_at !== undefined) inspected.requeued_at = data.requeued_at;
+  if (data.url !== undefined) inspected.url = data.url;
+  if (data.agent !== undefined) inspected.agent = data.agent;
+  if (data.device !== undefined) inspected.device = data.device;
+  if (data.method !== undefined) inspected.method = data.method;
+  if (data.path !== undefined) inspected.path = data.path;
+  if (data.body !== undefined) inspected.body = data.body;
+  return inspected;
+}
+
 async function enqueueStore(pathname, method, body, config) {
   const directory = queueRoot(config);
   await secureDirectory(directory);
   const id = randomUUID();
+  const createdAt = new Date().toISOString();
   const item = {
     id,
-    created_at: new Date().toISOString(),
+    created_at: createdAt,
     url: config.url,
     token_hash: hash(config.token || "anonymous"),
     agent: process.env.MEMOREX_AGENT || "agent",
     device: process.env.MEMOREX_DEVICE || os.hostname(),
     path: pathname,
     method,
-    body,
+    body: withProvenanceMetadata(body, { createdAt, id, overwrite: true }),
   };
   await writeFile(path.join(directory, `${id}.queued.json`), JSON.stringify(item, null, 2), { mode: 0o600, flag: "wx" });
   return { queued: true, id };
@@ -131,15 +270,87 @@ export async function handleOfflineCommand(args, config, request) {
   const action = args[1];
   const directory = queueRoot(config);
   await secureDirectory(directory);
-  if (action === "status" && args.length === 2) {
-    const files = await readdir(directory);
+  if (action === "status" && (args.length === 2 || (args.length === 3 && args[2] === "--verbose"))) {
+    const verbose = args[2] === "--verbose";
+    const files = (await readdir(directory)).sort();
+    const queuedFiles = files.filter((name) => name.endsWith(".queued.json"));
+    const quarantinedFiles = files.filter((name) => name.endsWith(".claimed.json"));
+    const completedFiles = files.filter((name) => name.endsWith(".sent.json"));
+    if (!verbose) {
+      return { handled: true, result: {
+        queued: queuedFiles.map((name) => name.split(".")[0]),
+        quarantined: quarantinedFiles.map((name) => name.split(".")[0]),
+        completed: completedFiles.map((name) => name.split(".")[0]),
+      } };
+    }
+    const loadGroup = (names, state) => Promise.all(
+      names.map(async (name) => summarizeEntry(await readQueueEntry(path.join(directory, name), state, name.split(".")[0]))),
+    );
     return { handled: true, result: {
-      queued: files.filter((name) => name.endsWith(".queued.json")).map((name) => name.split(".")[0]),
-      quarantined: files.filter((name) => name.endsWith(".claimed.json")).map((name) => name.split(".")[0]),
-      completed: files.filter((name) => name.endsWith(".sent.json")).map((name) => name.split(".")[0]),
+      queued: await loadGroup(queuedFiles, "queued"),
+      quarantined: await loadGroup(quarantinedFiles, "quarantined"),
+      completed: await loadGroup(completedFiles, "completed"),
     } };
   }
-  if (action === "discard" && args.length === 3 && /^[a-f0-9-]{36}$/.test(args[2])) {
+  if (action === "inspect" && args.length === 3 && UUID_PATTERN.test(args[2])) {
+    const id = args[2];
+    for (const [suffix, state] of STATE_SUFFIXES) {
+      const candidate = path.join(directory, `${id}.${suffix}.json`);
+      try {
+        await stat(candidate);
+      } catch (error) {
+        if (error.code === "ENOENT") continue;
+        throw error;
+      }
+      const entry = await readQueueEntry(candidate, state, id);
+      return { handled: true, result: inspectEntry(entry) };
+    }
+    throw new Error(`offline queue item not found: ${id}`);
+  }
+  if (action === "requeue" && args.length === 4 && UUID_PATTERN.test(args[2]) && args[3] === "--confirm") {
+    const id = args[2];
+    const claimed = path.join(directory, `${id}.claimed.json`);
+    const queued = path.join(directory, `${id}.queued.json`);
+    let raw;
+    try {
+      raw = await readFile(claimed, "utf8");
+    } catch (error) {
+      if (error.code === "ENOENT") {
+        throw new Error(`offline queue item is not quarantined: ${id}`);
+      }
+      throw error;
+    }
+    try {
+      await stat(queued);
+      throw new Error(`offline queue item is already queued: ${id}`);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    let item;
+    try {
+      item = JSON.parse(raw);
+    } catch (error) {
+      throw new Error(`quarantined item has corrupt JSON: ${id} (${error.message})`);
+    }
+    if (!isPlainObject(item)) {
+      throw new Error(`quarantined item has corrupt JSON: ${id}`);
+    }
+    const requeuedItem = { ...item, requeued_at: new Date().toISOString() };
+    delete requeuedItem.claimed_at;
+    delete requeuedItem.last_error;
+    delete requeuedItem.failed_at;
+    try {
+      await writeJsonExclusiveAtomic(queued, requeuedItem);
+    } catch (error) {
+      if (error.code === "EEXIST") {
+        throw new Error(`offline queue item is already queued: ${id}`);
+      }
+      throw error;
+    }
+    await rm(claimed);
+    return { handled: true, result: { requeued: id } };
+  }
+  if (action === "discard" && args.length === 3 && UUID_PATTERN.test(args[2])) {
     let removed = false;
     for (const suffix of ["queued", "claimed", "sent"]) {
       try { await rm(path.join(directory, `${args[2]}.${suffix}.json`)); removed = true; } catch {}
@@ -164,7 +375,12 @@ export async function handleOfflineCommand(args, config, request) {
       }
       let item;
       try {
-        item = JSON.parse(await readFile(claimed, "utf8"));
+        const parsed = JSON.parse(await readFile(claimed, "utf8"));
+        if (!isPlainObject(parsed)) {
+          throw new Error("queued item must be a JSON object");
+        }
+        item = { ...parsed, claimed_at: new Date().toISOString() };
+        await writeJsonAtomic(claimed, item);
         if (item.url !== config.url || item.token_hash !== hash(config.token || "anonymous") ||
             item.agent !== (process.env.MEMOREX_AGENT || "agent") ||
             item.device !== (process.env.MEMOREX_DEVICE || os.hostname())) {
@@ -175,17 +391,31 @@ export async function handleOfflineCommand(args, config, request) {
             item.body.category === "emails" || !/^[a-z][a-z0-9_]{0,62}$/.test(item.body.category || "agent")) {
           throw new Error("queued item is not a valid memory store");
         }
-        const result = await request(item.path, item.method, item.body, config);
+        const replayBody = withProvenanceMetadata(item.body, {
+          createdAt: item.created_at,
+          id: item.id,
+          overwrite: false,
+        });
+        const result = await request(item.path, item.method, replayBody, config);
         const sent = claimed.replace(/\.claimed\.json$/, ".sent.json");
         await writeFile(sent, JSON.stringify({ id: item.id, completed_at: new Date().toISOString() }), { mode: 0o600, flag: "wx" });
         await rm(claimed);
         outcomes.push({ id: item.id, status: "sent", result });
       } catch (error) {
         // A claim is never automatically retried because the server may have committed it.
+        if (isPlainObject(item)) {
+          try {
+            await writeJsonAtomic(claimed, {
+              ...item,
+              last_error: error.message,
+              failed_at: new Date().toISOString(),
+            });
+          } catch {}
+        }
         outcomes.push({ id: name.split(".")[0], status: "quarantined", error: error.message });
       }
     }
     return { handled: true, result: { outcomes } };
   }
-  throw new Error("usage: memorex offline status | replay --confirm | discard <id>");
+  throw new Error(OFFLINE_USAGE);
 }

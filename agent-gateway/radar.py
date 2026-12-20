@@ -14,6 +14,7 @@ import uuid
 from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
+from pathlib import Path
 
 
 MAX_SCAN_ITEMS = 100
@@ -958,6 +959,26 @@ def _monitor_results_by_subscriptions(db, subscription_ids, limit=10):
     return grouped
 
 
+def migrate(path):
+    """Migrate an existing Radar SQLite store to the current schema version."""
+    target = Path(path)
+    if not target.is_file():
+        raise FileNotFoundError(target)
+    with closing(
+        sqlite3.connect(
+            target.resolve().as_uri() + "?mode=rw",
+            uri=True,
+            timeout=15,
+            isolation_level=None,
+        )
+    ) as db:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version > _SCHEMA_VERSION:
+            raise ValueError(f"unsupported radar schema version {version}")
+        _ensure_schema(db)
+        return db.execute("PRAGMA user_version").fetchone()[0]
+
+
 def accepted_updates(path, ids):
     """Read accepted cards from a path or a caller-owned snapshot connection."""
     ids = list(dict.fromkeys(ids))
@@ -968,12 +989,22 @@ def accepted_updates(path, ids):
         if not borrowed:
             _ensure_schema(db)
             db.execute("BEGIN")
+            columns = "id,kind,title,status,created_at,scope,intent"
+        else:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version > _SCHEMA_VERSION:
+                raise ValueError(f"unsupported radar schema version {version}")
+            columns = (
+                "id,kind,title,status,created_at,'','{}'"
+                if version == 1
+                else "id,kind,title,status,created_at,scope,intent"
+            )
         rows = []
         for start in range(0, len(ids), _EVIDENCE_CHUNK_SIZE):
             chunk = ids[start:start + _EVIDENCE_CHUNK_SIZE]
             placeholders = ",".join("?" for _ in chunk)
             rows.extend(db.execute(
-                f"""SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
+                f"""SELECT {columns} FROM radar_items
                     WHERE status='accepted' AND id IN ({placeholders})""", chunk
             ))
         evidence = _evidence_by_items(db, [row[0] for row in rows])

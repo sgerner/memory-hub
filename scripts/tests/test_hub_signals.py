@@ -189,3 +189,40 @@ def test_snapshot_bounds_and_replay_without_timing_noise(db):
     assert "\u202e" not in str(first)
     assert len(item["prepared"]) <= 4000
     assert not collect(db, watch(), now=NOW+timedelta(days=15))["decisions"]["items"]
+
+
+def test_indexed_uses_sargable_active_lifecycle_predicate(db):
+    queries = []
+
+    def sql(query):
+        queries.append(query)
+        if "pg_attribute" in query:
+            if "memory_obsidian" in query:
+                return ["id", "document", "mtime", "created_at", "title", "lifecycle_status"]
+            if "memory_code" in query:
+                return ["id", "document", "created_at", "title", "type", "lifecycle_status"]
+        return []
+
+    collect(db, watch(scope="obsidian"), watch(scope="code"), sql=sql)
+    data_queries = [q for q in queries if "pg_attribute" not in q]
+    assert len(data_queries) == 2
+    for query in data_queries:
+        assert "WHERE (lifecycle_status IS NULL OR lifecycle_status = 'active')" in query
+        assert "coalesce(lifecycle_status" not in query.lower()
+    obsidian_q = next(q for q in data_queries if "FROM memory_obsidian" in q)
+    code_q = next(q for q in data_queries if "FROM memory_code" in q)
+    assert "ORDER BY mtime DESC NULLS LAST,id DESC LIMIT 1001" in obsidian_q
+    assert "ORDER BY created_at DESC NULLS LAST,id DESC LIMIT 1001" in code_q
+
+    no_lifecycle_queries = []
+
+    def sql_without_lifecycle(query):
+        no_lifecycle_queries.append(query)
+        if "pg_attribute" in query:
+            return ["id", "document", "created_at", "title"]
+        return []
+
+    collect(db, watch(scope="code"), sql=sql_without_lifecycle)
+    code_no_lc = [q for q in no_lifecycle_queries if "FROM memory_code" in q]
+    assert len(code_no_lc) == 1
+    assert "lifecycle_status" not in code_no_lc[0]

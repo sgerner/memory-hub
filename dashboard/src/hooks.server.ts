@@ -30,6 +30,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		pathname.startsWith('/mail/');
 	const settings = event.route.id === '/settings' || pathname === '/settings' || pathname.startsWith('/settings/');
 	const access = event.route.id === '/access' || pathname === '/access' || pathname.startsWith('/access/');
+	const api = (event.route.id?.startsWith('/api/') ?? false) || pathname.startsWith('/api/');
 	const password = env.MEMORY_DASHBOARD_PASSWORD;
 	if (password) {
 		const expected = 'Basic ' + Buffer.from('memory:' + password).toString('base64');
@@ -54,5 +55,5 @@ export const handle: Handle = async ({ event, resolve }) => {
 		);
 	}
 	const response = await resolve(event);
-	return applySecurityHeaders(response, reader || protectedRoute || settings || access);
+	return applySecurityHeaders(response, reader || protectedRoute || settings || access || api);
 };

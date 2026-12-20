@@ -1,7 +1,6 @@
 import { fail } from '@sveltejs/kit';
 import { MEMORY_CATEGORIES, MEMORY_ID_PATTERN, gateway } from '$lib/server/gateway';
 import type { HitExplanation, RecallExplanation } from '$lib/recall-explain';
-import { loadObservability } from '$lib/server/observability';
 import type { Actions, PageServerLoad } from './$types';
 
 type Metadata = Record<string, string | number | boolean | null>;
@@ -17,53 +16,32 @@ type Memory = {
 	explanation?: HitExplanation | null;
 };
 
-type QueueStatus = {
-	totals: {
-		embedding_pending: number;
-		enrichment_pending: number;
-	};
-	categories: Record<string, { embedding_pending: number; enrichment_pending: number }>;
-	generated_at: string;
-};
-
 const categories: string[] = [...MEMORY_CATEGORIES];
 const OVERVIEW_DOCUMENT_MAX_CHARS = 1500;
 
-export const load: PageServerLoad = async ({ url }) => {
+export const load: PageServerLoad = async ({ url, depends }) => {
+	depends('app:memories');
 	const category = categories.includes(url.searchParams.get('category') ?? '')
 		? (url.searchParams.get('category') as string)
 		: 'agent';
 	const includeInactive = url.searchParams.get('inactive') === 'true';
 	try {
-		const [listed, observability, queueStatus] = await Promise.all([
-			gateway<{ memories: Memory[] }>(
-				`/v1/memories/${category}?limit=30&include_inactive=${includeInactive}&document_max_chars=${OVERVIEW_DOCUMENT_MAX_CHARS}`
-			),
-			loadObservability(),
-			gateway<QueueStatus>('/v1/queue-status')
-		]);
+		const listed = await gateway<{ memories: Memory[] }>(
+			`/v1/memories/${category}?limit=30&include_inactive=${includeInactive}&document_max_chars=${OVERVIEW_DOCUMENT_MAX_CHARS}`
+		);
 		return {
 			memories: listed.memories,
 			categories,
 			category,
 			includeInactive,
-			observability,
-			queueStatus,
 			backendError: null
 		};
 	} catch {
-		const queueStatus: QueueStatus = {
-			totals: { embedding_pending: 0, enrichment_pending: 0 },
-			categories: {},
-			generated_at: new Date().toISOString()
-		};
 		return {
 			memories: [],
 			categories,
 			category,
 			includeInactive,
-			observability: [],
-			queueStatus,
 			backendError: 'Memory data is temporarily unavailable while the backend is busy or restarting.'
 		};
 	}

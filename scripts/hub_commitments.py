@@ -180,11 +180,12 @@ def _pending(db, now):
     return items, len(rows)
 
 
-def _snapshot(feed, items, count, *, offline=False, incomplete=False):
+def _snapshot(feed, items, count, *, offline=False, incomplete=False, reason=None):
     incomplete = incomplete or count > MAX_ROWS or len(items) > MAX_ITEMS
     state = "offline" if offline else "partial" if incomplete else "ok"
-    reason = {"ok": "", "offline": "Local store unavailable.",
-              "partial": "Some records or linked evidence could not be checked."}[state]
+    if reason is None:
+        reason = {"ok": "", "offline": "Local store unavailable.",
+                  "partial": "Some records or linked evidence could not be checked."}[state]
     items.sort(key=lambda item: -item["priority"])
     return dict(feed=feed, state=state, reason=reason, items=items[:MAX_ITEMS],
                 metrics=dict(scanned=min(count, MAX_ROWS), matches=len(items)))
@@ -206,9 +207,39 @@ def collect(home: Path, *, now: datetime):
     accepted = {}
     try:
         with _read(state / "radar.sqlite") as db:
-            accepted = radar.accepted_updates(db, linked)
-            pending, count = _pending(db, int(now.timestamp()))
-        inbox = _snapshot("radar", pending, count)
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if 2 <= version <= radar._SCHEMA_VERSION:
+                accepted = radar.accepted_updates(db, linked)
+                pending, count = _pending(db, int(now.timestamp()))
+                inbox = _snapshot("radar", pending, count)
+            elif version == 1:
+                db.execute("SELECT 1 FROM radar_items LIMIT 1").fetchone()
+                accepted = radar.accepted_updates(db, linked)
+                inbox = _snapshot(
+                    "radar", [], 0, incomplete=True,
+                    reason=(
+                        "Radar store is on schema v1; run scripts/pilot-setup.py or radar.migrate "
+                        f"to upgrade to schema v{radar._SCHEMA_VERSION} for pending commitment checks."
+                    ),
+                )
+            elif version > radar._SCHEMA_VERSION:
+                inbox = _snapshot(
+                    "radar", [], 0, offline=True,
+                    reason=(
+                        f"Radar store uses unsupported schema v{version}; "
+                        f"schema v{radar._SCHEMA_VERSION} is required."
+                    ),
+                )
+            else:
+                has_radar = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='radar_items'"
+                ).fetchone()
+                reason = (
+                    f"Radar store uses unsupported schema v{version}; "
+                    f"migrate to schema v{radar._SCHEMA_VERSION}."
+                    if has_radar else None
+                )
+                inbox = _snapshot("radar", [], 0, offline=True, reason=reason)
     except ERRORS:
         inbox = _snapshot("radar", [], 0, offline=True)
 

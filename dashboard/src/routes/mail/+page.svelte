@@ -1,13 +1,17 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { enhance } from '$app/forms';
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import {
 		firstPageHref,
+		isDraftsFolder,
 		mailHref,
 		nextPageHref,
+		prependHistoryAction,
 		replyHrefForMessage,
+		type MailHistoryAction,
 		type MailPageParams,
 		type MailPreview
 	} from '$lib/mail';
@@ -21,6 +25,8 @@
 		error?: boolean;
 		status?: string | null;
 		action_id?: string | null;
+		nextRequestId?: string | null;
+		historyEntry?: MailHistoryAction | null;
 		draft?: { draft_id: string | null; version: string | null; account: string } | null;
 		preview?: MailPreview | null;
 		previewAccount?: string;
@@ -37,7 +43,7 @@
 	const result = $derived((form ?? null) as FormResult | null);
 
 	let pendingAction = $state<string | null>(null);
-	const makeEnhancer = (action: string, options?: { invalidateAll?: boolean }) => {
+	const makeEnhancer = (action: string, options?: { invalidateAll?: boolean | (() => boolean) }) => {
 		return () => {
 			pendingAction = action;
 			return async ({
@@ -45,8 +51,12 @@
 			}: {
 				update: (options?: { reset?: boolean; invalidateAll?: boolean }) => Promise<void>;
 			}) => {
+				const shouldInvalidateAll =
+					typeof options?.invalidateAll === 'function'
+						? options.invalidateAll()
+						: (options?.invalidateAll ?? true);
 				try {
-					await update({ reset: action !== 'draft', invalidateAll: options?.invalidateAll ?? true });
+					await update({ reset: action !== 'draft', invalidateAll: shouldInvalidateAll });
 				} finally {
 					pendingAction = null;
 				}
@@ -54,6 +64,60 @@
 		};
 	};
 	const busy = (action: string) => pendingAction === action;
+
+	let draftRequestIdOverride = $state<string | null>(null);
+	let lastDraftNonce = $state<string | null>(null);
+	let localHistory = $state<MailHistoryAction[]>([]);
+	let localHistoryNonce = $state<string | null>(null);
+	let clearedPreviewErrorNonce = $state<string | null>(null);
+
+	$effect(() => {
+		const nonce = data.nonce;
+		if (untrack(() => localHistoryNonce) !== nonce) {
+			localHistoryNonce = nonce;
+			localHistory = [];
+			draftRequestIdOverride = null;
+			clearedPreviewErrorNonce = null;
+		}
+	});
+
+	$effect(() => {
+		if (result?.operation !== 'draft') return;
+		if (result.nextRequestId) {
+			draftRequestIdOverride = result.nextRequestId;
+			lastDraftNonce = data.nonce;
+		}
+		if (!result.error) {
+			clearedPreviewErrorNonce = data.nonce;
+			const entry = result.values?.account === data.account ? result.historyEntry : null;
+			if (entry) {
+				untrack(() => {
+					localHistory = prependHistoryAction(localHistory, entry);
+				});
+			}
+		}
+	});
+
+	const draftRequestId = $derived(
+		draftRequestIdOverride && lastDraftNonce === data.nonce
+			? draftRequestIdOverride
+			: `${data.nonce}-draft`
+	);
+
+	const displayedHistory = $derived.by(() => {
+		let merged = data.history;
+		const entries = localHistoryNonce === data.nonce ? localHistory : [];
+		for (let i = entries.length - 1; i >= 0; i -= 1) {
+			merged = prependHistoryAction(merged, entries[i]);
+		}
+		return merged;
+	});
+
+	const showPreviewError = $derived(
+		Boolean(data.previewError) &&
+			clearedPreviewErrorNonce !== data.nonce &&
+			!(result?.operation === 'draft' && !result.error)
+	);
 
 	const pageParams: MailPageParams = $derived({
 		account: data.account,
@@ -396,8 +460,8 @@
 			</div>
 		{/if}
 
-		<form method="POST" action="?/draft" use:enhance={makeEnhancer('draft')} class="mt-8 grid gap-5" aria-busy={busy('draft')}>
-			<input type="hidden" name="request_id" value={`${data.nonce}-draft`} />
+		<form method="POST" action="?/draft" use:enhance={makeEnhancer('draft', { invalidateAll: () => isDraftsFolder(data.folder) })} class="mt-8 grid gap-5" aria-busy={busy('draft')}>
+			<input type="hidden" name="request_id" value={draftRequestId} />
 			<div class="grid gap-5 sm:grid-cols-2">
 				<div>
 					<label class="mb-2 block text-sm font-medium text-surface-300" for="draft-account">Account</label>
@@ -481,7 +545,7 @@
 			</button>
 		</form>
 
-		{#if data.previewError}
+		{#if showPreviewError}
 			<p class="mt-6 border-l-2 border-warning-400 bg-warning-500/10 px-4 py-3 text-sm leading-relaxed text-warning-300" role="note">Draft preview is unavailable: {data.previewError}</p>
 		{/if}
 
@@ -543,11 +607,11 @@
 			History{#if data.account}<span class="font-normal text-surface-300"> · {data.account}</span>{/if}
 		</h2>
 
-		{#if data.history.length === 0}
+		{#if displayedHistory.length === 0}
 			<p class="py-8 text-sm leading-relaxed text-surface-300">No mailbox actions recorded for this account yet.</p>
 		{:else}
 			<ol class="mt-2 divide-y divide-surface-800">
-				{#each data.history as item (item.action_id)}
+				{#each displayedHistory as item (item.action_id)}
 					<li class="flex items-start justify-between gap-4 py-4">
 						<div class="min-w-0">
 							<div class="flex flex-wrap items-center gap-2">
