@@ -8,7 +8,9 @@ datetime and the hub home directory. The host runner provides
 The collector opens `state/work.sqlite` and `state/radar.sqlite` in read-only
 transactions. A missing store stays missing. Each snapshot is consistent
 within its own database. The two stores can advance independently. The next
-scan reconciles changes made between reads.
+scan reconciles changes made between reads. `scripts/pilot-setup.py` migrates
+an existing `state/radar.sqlite` store to schema v2 automatically without
+creating a missing store.
 
 ## Tracked work
 
@@ -52,8 +54,15 @@ A suggestion expires seven days after the source event.
 
 Each feed checks up to 5,000 candidate records and returns up to 500 items.
 Truncation or missing linked evidence coverage produces a partial snapshot.
-An unreadable source reports offline. The publisher can withdraw unseen
-updates only after a complete scan.
+On an unmigrated schema v1 `state/radar.sqlite` (for example after restoring a
+pre-v2 backup), the collector remains read-only: accepted Radar cards are still
+evaluated for tracked `work`, while v2-only pending Radar checks are skipped
+and the `radar` feed reports `partial` with a schema v1 migration notice. Run
+`python3 scripts/pilot-setup.py` or `radar.migrate(path)` to upgrade a restored
+v1 store to schema v2. An unreadable source or unsupported schema version
+reports `offline` (with schema mismatches named distinctly from missing or
+corrupt stores). The publisher can withdraw unseen updates only after a
+complete scan.
 
 Run the offline tests from the repository root with
 `python3 -m pytest -q scripts/tests/test_hub_commitments.py agent-gateway/tests/test_radar.py agent-gateway/tests/test_work_items.py agent-gateway/tests/test_outcomes.py`.

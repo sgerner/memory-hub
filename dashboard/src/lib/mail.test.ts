@@ -8,8 +8,10 @@ import {
 	flagPayload,
 	firstPageHref,
 	historyPayload,
+	isDraftsFolder,
 	isSingleEmailAddress,
 	listPayload,
+	MAIL_HISTORY_LIMIT,
 	mailHref,
 	movePayload,
 	nextPageHref,
@@ -17,10 +19,12 @@ import {
 	normalizeAccounts,
 	normalizeFlags,
 	normalizeHistory,
+	normalizeHistoryEntry,
 	normalizeList,
 	normalizePreview,
 	normalizeWriteResult,
 	parseMailParams,
+	prependHistoryAction,
 	previewPayload,
 	replyHrefForMessage,
 	replySubject,
@@ -225,4 +229,78 @@ test('request IDs are unique strings', () => {
 	const b = newMailRequestId('mail-send');
 	assert.ok(a.startsWith('mail-send-'));
 	assert.notEqual(a, b);
+});
+
+test('isDraftsFolder matches Drafts, DRAFT, and /drafts or .drafts paths case-insensitively', () => {
+	for (const folder of [
+		'Drafts',
+		'drafts',
+		'DRAFTS',
+		'  Drafts  ',
+		'DRAFT',
+		'draft',
+		'[Gmail]/Drafts',
+		'[Gmail]/drafts',
+		'INBOX/Drafts',
+		'INBOX.Drafts',
+		'INBOX.DRAFTS'
+	]) {
+		assert.equal(isDraftsFolder(folder), true, `expected ${folder} to match drafts folder`);
+	}
+
+	for (const folder of ['INBOX', 'Archive', 'Sent', 'Trash', 'MyDrafts', 'Drafts/Sub', 'Drafts2', '', null, undefined]) {
+		assert.equal(isDraftsFolder(folder), false, `expected ${String(folder)} not to match drafts folder`);
+	}
+});
+
+test('prependHistoryAction deduplicates by action_id and caps length at MAIL_HISTORY_LIMIT', () => {
+	const existing = Array.from({ length: MAIL_HISTORY_LIMIT }, (_, i) =>
+		normalizeHistoryEntry({
+			action_id: `act-${i + 1}`,
+			action: 'draft',
+			account: 'work',
+			status: 'completed',
+			created_at: '2026-12-12T10:00:00Z',
+			undoable: false,
+			draft_id: `draft-${i + 1}`
+		})!
+	);
+
+	const fresh = normalizeHistoryEntry({
+		action_id: 'act-new',
+		action: 'draft',
+		account: 'work',
+		status: 'completed',
+		created_at: '2026-12-12T12:00:00Z',
+		undoable: false,
+		draft_id: 'draft-new'
+	});
+	assert.ok(fresh);
+	assert.equal(fresh.undoable, false);
+	assert.equal(fresh.draft_id, 'draft-new');
+
+	const prepended = prependHistoryAction(existing, fresh);
+	assert.equal(prepended.length, MAIL_HISTORY_LIMIT);
+	assert.equal(prepended[0].action_id, 'act-new');
+	assert.equal(prepended[MAIL_HISTORY_LIMIT - 1].action_id, `act-${MAIL_HISTORY_LIMIT - 1}`);
+
+	// Deduplicates existing action_id and moves updated entry to the front.
+	const duplicate = normalizeHistoryEntry({
+		action_id: 'act-5',
+		action: 'draft',
+		account: 'work',
+		status: 'saved',
+		created_at: '2026-12-12T12:05:00Z',
+		undoable: false,
+		draft_id: 'draft-5-updated'
+	});
+	const deduped = prependHistoryAction(existing, duplicate);
+	assert.equal(deduped.length, MAIL_HISTORY_LIMIT);
+	assert.equal(deduped[0].action_id, 'act-5');
+	assert.equal(deduped[0].draft_id, 'draft-5-updated');
+	assert.equal(deduped.filter((item) => item.action_id === 'act-5').length, 1);
+
+	// Ignores null/invalid entries while preserving limit.
+	assert.equal(prependHistoryAction(existing, null).length, MAIL_HISTORY_LIMIT);
+	assert.equal(normalizeHistoryEntry({ action_id: '', action: 'draft' }), null);
 });

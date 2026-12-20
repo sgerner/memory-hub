@@ -349,3 +349,43 @@ def test_backup_mail_journal_rejects_symlink_and_hardlink(tmp_path):
     os.link(real_db, hardlink_dir / "actions.sqlite")
     res_hard = _run_backup("backup", state, tmp_path / "snap-hardlink", "--mail-journal", hardlink_dir)
     assert res_hard.returncode != 0
+
+
+def test_snapshot_writes_utc_metadata_and_restore_preserves_it(tmp_path):
+    from datetime import datetime
+    import json
+
+    state = tmp_path / "state"
+    _create_state(state)
+    backup = tmp_path / "snapshot"
+    restored = tmp_path / "restored"
+
+    res = _run_backup("backup", state, backup)
+    assert res.returncode == 0, res.stderr
+    assert _run_backup("verify", backup).returncode == 0
+
+    manifest = json.loads((backup / "manifest.json").read_text())
+    assert "metadata.json" not in manifest
+    assert set(manifest.keys()) == {"activity.sqlite", "files/notes.md"}
+
+    metadata = json.loads((backup / "metadata.json").read_text())
+    assert list(metadata.keys()) == ["created_at"]
+    assert metadata["created_at"].endswith("Z")
+    parsed = datetime.fromisoformat(metadata["created_at"].replace("Z", "+00:00"))
+    assert parsed.tzinfo is not None
+
+    assert _run_backup("restore", backup, restored).returncode == 0
+    assert (restored / "metadata.json").read_text() == (backup / "metadata.json").read_text()
+
+    # Legacy snapshots without metadata.json still verify and restore cleanly.
+    (backup / "metadata.json").unlink()
+    legacy_restored = tmp_path / "legacy-restored"
+    assert _run_backup("verify", backup).returncode == 0
+    assert _run_backup("restore", backup, legacy_restored).returncode == 0
+    assert not (legacy_restored / "metadata.json").exists()
+
+    # Symlinked metadata.json is rejected on restore.
+    secret = tmp_path / "secret.json"
+    secret.write_text('{"created_at":"2026-11-23T14:00:00Z"}')
+    (backup / "metadata.json").symlink_to(secret)
+    assert _run_backup("restore", backup, tmp_path / "symlink-restored").returncode != 0

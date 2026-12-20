@@ -2,6 +2,7 @@
 """Online snapshot and isolated restore of the personal service's defined state."""
 import argparse
 import contextlib
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -85,7 +86,14 @@ def verify(root):
     return manifest
 
 
-def snapshot(root, stage, mail):
+def _utc_timestamp(now=None):
+    current = datetime.now(timezone.utc) if now is None else now
+    if current.tzinfo is None:
+        raise ValueError("Expected a timezone-aware timestamp")
+    return current.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def snapshot(root, stage, mail, now=None):
     files = root / "files"
     if files.is_symlink() or not files.is_dir():
         raise ValueError("Expected a workspace files directory")
@@ -118,6 +126,9 @@ def snapshot(root, stage, mail):
             dest.execute("PRAGMA journal_mode=DELETE")
         names.append(name)
     (stage / "manifest.json").write_text(json.dumps({n:checksum(stage / n) for n in names}, sort_keys=True))
+    (stage / "metadata.json").write_text(
+        json.dumps({"created_at": _utc_timestamp(now)}, sort_keys=True) + "\n"
+    )
     return verify(stage)
 
 
@@ -155,6 +166,9 @@ def main():
             for name in [*manifest, "manifest.json"]:
                 (stage / name).parent.mkdir(exist_ok=True)
                 shutil.copyfile(regular(args.source / name), stage / name)
+            metadata = args.source / "metadata.json"
+            if metadata.exists() or metadata.is_symlink():
+                shutil.copyfile(regular(metadata), stage / "metadata.json")
             if verify(stage) != manifest:
                 raise ValueError("Restore did not match snapshot")
         stage.rename(target)

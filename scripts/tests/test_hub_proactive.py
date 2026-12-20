@@ -165,3 +165,38 @@ def test_event_script_preserves_pump_errors(tmp_path):
     assert not run()
     (tmp_path / "proactive.enabled").touch()
     assert "--pump-failed" in run() and "--no-drafts" in run()
+
+
+def test_event_script_exports_hub_status_dir_from_dotenv(tmp_path):
+    import os, shutil
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    path = shutil.copy(Path(__file__).parents[1] / "pilot-jobs.sh", scripts)
+    (scripts / "hub-pump.py").write_text("import sys; sys.exit(0)")
+    (scripts / "hub-proactive.py").write_text(
+        "import os; print(os.environ.get('HUB_STATUS_DIR', ''))"
+    )
+    (tmp_path / "proactive.enabled").touch()
+    data_dir = tmp_path / "memory-data"
+    (tmp_path / ".env").write_text(f"MEMORY_DATA_DIR={data_dir}\n")
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("HUB_STATUS_DIR", "MEMORY_DATA_DIR")
+    }
+    base_env["HUB_HOME"] = str(tmp_path)
+
+    res = subprocess.run(
+        ["bash", path, "events"], text=True, env=base_env, capture_output=True
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == str(data_dir / "status")
+
+    override_env = {**base_env, "HUB_STATUS_DIR": str(tmp_path / "explicit-status")}
+    res_override = subprocess.run(
+        ["bash", path, "events"], text=True, env=override_env, capture_output=True
+    )
+    assert res_override.returncode == 0, res_override.stderr
+    assert res_override.stdout.strip() == str(tmp_path / "explicit-status")

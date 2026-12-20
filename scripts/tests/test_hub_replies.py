@@ -52,6 +52,8 @@ class Host:
     def sql(self, query):
         self.queries.append(query)
         assert "FROM memory_emails" in query and "lifecycle_status" in query
+        assert "(lifecycle_status IS NULL OR lifecycle_status = 'active')" in query
+        assert "coalesce(lifecycle_status" not in query.lower()
         assert "document" not in query and "subject" not in query and ONE not in query
         assert "PARTITION BY account" in query and "created_at::double precision" in query
         return [json.dumps(row) for row in self.rows]

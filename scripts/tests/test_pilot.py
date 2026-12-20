@@ -104,3 +104,63 @@ def test_pilot_rerun_without_clients_dashboard_uses_env_token(tmp_path):
     assert "HUB_DASHBOARD_TOKEN" in str(exc_info.value)
     assert "revoke dashboard" in str(exc_info.value)
 
+
+def test_pilot_migrates_existing_v1_radar_store_and_preserves_missing(tmp_path):
+    from contextlib import closing
+    from datetime import datetime, timezone
+    import sqlite3
+    import sys
+
+    root = Path(__file__).parents[2]
+    for path in (str(root / "agent-gateway"), str(root / "scripts")):
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    import hub_commitments
+    import radar
+    import work_items
+
+    setup = runpy.run_path(str(Path(__file__).parents[1] / "pilot-setup.py"))
+    policy = tmp_path / "private/agents.json"
+    policy.parent.mkdir(mode=0o700)
+    (tmp_path / "state").mkdir(mode=0o700)
+    env = tmp_path / ".env"
+    env.write_text("A=1\n")
+    policy.write_text(
+        json.dumps({"operator": {"allow": ["mail.list"], "categories": ["agent"]}})
+    )
+
+    # Missing state/radar.sqlite must remain absent.
+    radar_db = tmp_path / "state/radar.sqlite"
+    setup["configure"](tmp_path, env)
+    assert not radar_db.exists()
+
+    # Existing v1 state/radar.sqlite is migrated in place to v2 and passes integrity_check.
+    with closing(sqlite3.connect(radar_db)) as conn, conn:
+        conn.executescript(radar._SCHEMA + "PRAGMA user_version=1;")
+        conn.execute(
+            "INSERT INTO radar_items "
+            "(id,kind,title,dedup_key,status,created_by,created_at,reviewed_by,reviewed_at) "
+            "VALUES ('acc-1','commitment','Please send terms by 2026-12-25.','k1','accepted','a',100,'owner',101)"
+        )
+        conn.execute(
+            "INSERT INTO radar_evidence(item_id,category,source_id,source_title,excerpt) "
+            "VALUES('acc-1','emails','1','Terms','Please send terms by 2026-12-25.')"
+        )
+    work_items.run(tmp_path / "state/work.sqlite", "fixture", "list", {})
+
+    setup["configure"](tmp_path, env)
+    with closing(sqlite3.connect(radar_db)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (2,)
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+    # Rerunning configure is idempotent, and proactive collection reports ok on both feeds.
+    setup["configure"](tmp_path, env)
+    snapshots = {
+        s["feed"]: s
+        for s in hub_commitments.collect(
+            tmp_path, now=datetime(2026, 12, 19, 14, tzinfo=timezone.utc)
+        )
+    }
+    assert snapshots["work"]["state"] == "ok"
+    assert snapshots["radar"]["state"] == "ok"
+

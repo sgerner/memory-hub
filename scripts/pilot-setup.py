@@ -9,6 +9,14 @@ import os
 from pathlib import Path
 import runpy
 import secrets
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+GATEWAY = str(ROOT / "agent-gateway")
+if GATEWAY not in sys.path:
+    sys.path.insert(0, GATEWAY)
+
+import radar
 
 install = runpy.run_path(str(Path(__file__).with_name("hub-grant.py")))["install"]
 
@@ -81,6 +89,9 @@ def configure(home, env):
         install(path, json.dumps(policy, indent=2))
         if line not in settings:
             install(env, "\n".join(settings + [line]) + "\n")
+        radar_db = home / "state/radar.sqlite"
+        if radar_db.exists():
+            radar.migrate(radar_db)
 
 
 if __name__ == "__main__":

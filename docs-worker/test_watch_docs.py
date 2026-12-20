@@ -4,6 +4,8 @@ import math
 import os
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -121,6 +123,7 @@ class DocsWorkerTests(unittest.TestCase):
                 patch.object(worker, "DOCS_DIR", str(docs_dir)),
                 patch.object(worker, "STATE_PATH", str(state_path)),
                 patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "DOCS_MEMORY_CONCURRENCY", 1),
                 patch.object(worker.session, "post", side_effect=fake_post),
             ):
                 with self.assertRaises(SystemExit):
@@ -173,19 +176,23 @@ class DocsWorkerTests(unittest.TestCase):
             stored_paths = []
             bad_path = {"value": None}
             remember_calls = {"count": 0}
+            post_lock = threading.Lock()
 
             def fake_post(url, json=None, timeout=35):
                 if url.endswith("/delete"):
-                    deleted_ids.append(json["id"])
+                    with post_lock:
+                        deleted_ids.append(json["id"])
                     return _FakeResponse(200, {"success": True})
                 if url.endswith("/remember"):
-                    remember_calls["count"] += 1
-                    file_path = json["metadata"]["file_path"]
-                    if remember_calls["count"] == 1:
-                        bad_path["value"] = file_path
-                        return _FakeResponse(422, {"detail": "validation error"})
-                    stored_paths.append(file_path)
-                    return _FakeResponse(200, {"memory": {"id": f"mem-{remember_calls['count']}"}})
+                    with post_lock:
+                        remember_calls["count"] += 1
+                        call_num = remember_calls["count"]
+                        file_path = json["metadata"]["file_path"]
+                        if call_num == 1:
+                            bad_path["value"] = file_path
+                            return _FakeResponse(422, {"detail": "validation error"})
+                        stored_paths.append(file_path)
+                    return _FakeResponse(200, {"memory": {"id": f"mem-{call_num}"}})
                 raise AssertionError(f"Unexpected URL: {url}")
 
             with (
@@ -247,6 +254,7 @@ class DocsWorkerTests(unittest.TestCase):
                         patch.object(worker, "DOCS_DIR", str(docs_dir)),
                         patch.object(worker, "STATE_PATH", str(state_path)),
                         patch.object(worker, "STATUS_PATH", str(status_path)),
+                        patch.object(worker, "DOCS_MEMORY_CONCURRENCY", 1),
                         patch.object(worker.session, "post", side_effect=fake_post),
                     ):
                         worker.scan_directory({"content_limit": 100000, "source_paths": []})
@@ -540,6 +548,7 @@ class DocsWorkerTests(unittest.TestCase):
                 patch.object(worker, "DOCS_DIR", str(docs_dir)),
                 patch.object(worker, "STATE_PATH", str(state_path)),
                 patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "DOCS_MEMORY_CONCURRENCY", 1),
                 patch.object(worker, "delete_from_memory", side_effect=fake_delete),
             ):
                 with self.assertRaises(SystemExit):
@@ -869,6 +878,338 @@ class DocsWorkerTests(unittest.TestCase):
             self.assertEqual(counter["calls"], 2)
             self.assertEqual(len(stored_payloads), 1)
             self.assertEqual(stored_payloads[0]["content"], "Title: broken\n\n1234567890\nabcd")
+
+    def test_default_concurrency_and_http_adapter_pool_sizing(self):
+        import requests
+        from requests.adapters import HTTPAdapter
+
+        self.assertEqual(worker.DOCS_MEMORY_CONCURRENCY, 8)
+        self.assertEqual(worker._resolve_memory_concurrency(0), 1)
+        self.assertEqual(worker._resolve_memory_concurrency(-3), 1)
+        self.assertEqual(worker._resolve_memory_concurrency("invalid"), 8)
+
+        for scheme in ("http://example.test", "https://example.test"):
+            adapter = worker.session.get_adapter(scheme)
+            self.assertIsInstance(adapter, HTTPAdapter)
+            self.assertGreaterEqual(adapter._pool_connections, max(10, worker.DOCS_MEMORY_CONCURRENCY))
+            self.assertGreaterEqual(adapter._pool_maxsize, max(10, worker.DOCS_MEMORY_CONCURRENCY))
+
+        custom_session = requests.Session()
+        worker._configure_session_pool(custom_session, 16)
+        for scheme in ("http://example.test", "https://example.test"):
+            adapter = custom_session.get_adapter(scheme)
+            self.assertEqual(adapter._pool_connections, 16)
+            self.assertEqual(adapter._pool_maxsize, 16)
+
+        small_session = requests.Session()
+        worker._configure_session_pool(small_session, 4)
+        for scheme in ("http://example.test", "https://example.test"):
+            adapter = small_session.get_adapter(scheme)
+            self.assertEqual(adapter._pool_connections, 10)
+            self.assertEqual(adapter._pool_maxsize, 10)
+
+    def test_concurrent_extraction_pushes_and_deletes_overlap_within_pool_limit(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docs_dir = Path(tmpdir) / "ingest"
+            docs_dir.mkdir()
+            n_push = 24
+            for idx in range(n_push):
+                (docs_dir / f"doc_{idx:03d}.pdf").write_bytes(b"%PDF-1.4 fake")
+
+            n_delete = 16
+            initial_state = {
+                str(docs_dir / f"gone_{idx:03d}.txt"): {"mtime": 100.0, "id": f"doc-gone-{idx}"}
+                for idx in range(n_delete)
+            }
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps(initial_state), encoding="utf-8")
+            status_path = Path(tmpdir) / "status" / "docs-worker.json"
+
+            main_tid = threading.get_ident()
+            lock = threading.Lock()
+            extract_threads = set()
+            extract_in_flight = 0
+            max_extract_in_flight = 0
+            push_in_flight = 0
+            max_push_in_flight = 0
+            delete_in_flight = 0
+            max_delete_in_flight = 0
+            overlapped_extract_and_push = False
+            id_counter = 0
+
+            def fake_extract(file_path, content_limit=None):
+                nonlocal extract_in_flight, max_extract_in_flight, overlapped_extract_and_push
+                with lock:
+                    extract_threads.add(threading.get_ident())
+                    extract_in_flight += 1
+                    max_extract_in_flight = max(max_extract_in_flight, extract_in_flight)
+                    if push_in_flight > 0:
+                        overlapped_extract_and_push = True
+                try:
+                    time.sleep(0.015)
+                    return f"Extracted text for {os.path.basename(file_path)}"
+                finally:
+                    with lock:
+                        extract_in_flight -= 1
+
+            def fake_post(url, json=None, timeout=35):
+                nonlocal push_in_flight, max_push_in_flight, delete_in_flight, max_delete_in_flight
+                nonlocal overlapped_extract_and_push, id_counter
+                if url.endswith("/remember"):
+                    with lock:
+                        push_in_flight += 1
+                        max_push_in_flight = max(max_push_in_flight, push_in_flight)
+                        if extract_in_flight > 0:
+                            overlapped_extract_and_push = True
+                        id_counter += 1
+                        mem_id = f"doc-{id_counter}"
+                    try:
+                        time.sleep(0.015)
+                        return _FakeResponse(200, {"memory": {"id": mem_id}})
+                    finally:
+                        with lock:
+                            push_in_flight -= 1
+                if url.endswith("/delete"):
+                    with lock:
+                        delete_in_flight += 1
+                        max_delete_in_flight = max(max_delete_in_flight, delete_in_flight)
+                    try:
+                        time.sleep(0.015)
+                        return _FakeResponse(200, {"success": True})
+                    finally:
+                        with lock:
+                            delete_in_flight -= 1
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            with (
+                patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "DOCS_MEMORY_CONCURRENCY", 8),
+                patch.object(worker, "_extraction_retries", {}),
+                patch.object(worker, "extract_text", side_effect=fake_extract),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                started = time.perf_counter()
+                worker.scan_directory({"content_limit": 100000, "source_paths": []})
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+
+            self.assertNotIn(main_tid, extract_threads)
+            self.assertGreater(max_extract_in_flight, 1)
+            self.assertLessEqual(max_extract_in_flight, 8)
+            self.assertGreater(max_push_in_flight, 1)
+            self.assertLessEqual(max_push_in_flight, 8)
+            self.assertGreater(max_delete_in_flight, 1)
+            self.assertLessEqual(max_delete_in_flight, 8)
+            self.assertTrue(overlapped_extract_and_push)
+            # Sequential would take at least (24 * 30 + 16 * 15) = 960 ms.
+            self.assertLess(elapsed_ms, 450.0, f"Concurrent scan took {elapsed_ms:.1f} ms")
+
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved), n_push)
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["status"], "idle")
+            self.assertEqual(status["items_processed"], n_push)
+            self.assertEqual(status["items_deleted"], n_delete)
+
+    def test_concurrency_one_runs_sequentially_without_spawning_thread_pool(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docs_dir = Path(tmpdir) / "ingest"
+            docs_dir.mkdir()
+            (docs_dir / "a.txt").write_text("Doc A", encoding="utf-8")
+            (docs_dir / "b.txt").write_text("Doc B", encoding="utf-8")
+            removed = str(docs_dir / "removed.txt")
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps({removed: {"mtime": 100.0, "id": "doc-old"}}), encoding="utf-8")
+            status_path = Path(tmpdir) / "status" / "docs-worker.json"
+
+            counter = {"n": 0}
+
+            def fake_post(url, json=None, timeout=35):
+                if url.endswith("/delete"):
+                    return _FakeResponse(200, {"success": True})
+                counter["n"] += 1
+                return _FakeResponse(200, {"memory": {"id": f"doc-{counter['n']}"}})
+
+            with (
+                patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "DOCS_MEMORY_CONCURRENCY", 1),
+                patch.object(worker, "_extraction_retries", {}),
+                patch.object(
+                    worker.concurrent.futures,
+                    "ThreadPoolExecutor",
+                    side_effect=AssertionError("ThreadPoolExecutor must not be spawned when concurrency=1"),
+                ),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                worker.scan_directory({"content_limit": 100000, "source_paths": []})
+
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["status"], "idle")
+            self.assertEqual(status["items_processed"], 2)
+            self.assertEqual(status["items_deleted"], 1)
+
+    def test_concurrent_transient_failure_stops_submissions_persists_completed_and_skips_deletions(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docs_dir = Path(tmpdir) / "ingest"
+            docs_dir.mkdir()
+            for idx in range(20):
+                (docs_dir / f"doc_{idx:03d}.txt").write_text(f"Document {idx}", encoding="utf-8")
+            removed = str(docs_dir / "removed.txt")
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps({removed: {"mtime": 100.0, "id": "doc-removed"}}), encoding="utf-8")
+            status_path = Path(tmpdir) / "status" / "docs-worker.json"
+
+            lock = threading.Lock()
+            calls = 0
+
+            def fake_post(url, json=None, timeout=35):
+                nonlocal calls
+                if url.endswith("/delete"):
+                    raise AssertionError("Deletions must be skipped after transient failure")
+                with lock:
+                    calls += 1
+                    n = calls
+                time.sleep(0.01)
+                if n <= 2:
+                    return _FakeResponse(200, {"memory": {"id": f"doc-ok-{n}"}})
+                return _FakeResponse(503, {"detail": "backend overloaded"})
+
+            with (
+                patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "DOCS_MEMORY_CONCURRENCY", 4),
+                patch.object(worker, "_extraction_retries", {}),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                worker.scan_directory({"content_limit": 100000, "source_paths": []})
+
+            self.assertLess(calls, 20)
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIn(removed, saved)
+            committed = [entry for path, entry in saved.items() if path != removed and not entry.get("pending")]
+            self.assertEqual(len(committed), 2)
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["status"], "deferred")
+            self.assertEqual(status["items_processed"], 2)
+            self.assertIn("503", status["last_error"])
+
+    def test_concurrent_shutdown_stops_submissions_persists_completed_and_skips_deletions(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docs_dir = Path(tmpdir) / "ingest"
+            docs_dir.mkdir()
+            for idx in range(20):
+                (docs_dir / f"doc_{idx:03d}.txt").write_text(f"Document {idx}", encoding="utf-8")
+            removed = str(docs_dir / "removed.txt")
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps({removed: {"mtime": 100.0, "id": "doc-removed"}}), encoding="utf-8")
+            status_path = Path(tmpdir) / "status" / "docs-worker.json"
+
+            lock = threading.Lock()
+            calls = 0
+
+            def fake_post(url, json=None, timeout=35):
+                nonlocal calls
+                if url.endswith("/delete"):
+                    raise AssertionError("Deletions must be skipped on shutdown")
+                with lock:
+                    calls += 1
+                    n = calls
+                    if n == 3:
+                        worker._shutdown_requested = True
+                time.sleep(0.01)
+                return _FakeResponse(200, {"memory": {"id": f"doc-ok-{n}"}})
+
+            with (
+                patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "DOCS_MEMORY_CONCURRENCY", 4),
+                patch.object(worker, "_extraction_retries", {}),
+                patch.object(worker, "_shutdown_requested", False),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                worker.scan_directory({"content_limit": 100000, "source_paths": []})
+
+            self.assertLess(calls, 20)
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIn(removed, saved)
+            committed = [entry for path, entry in saved.items() if path != removed and not entry.get("pending")]
+            self.assertEqual(len(committed), calls)
+
+    def test_concurrent_pending_sidecar_recorded_before_remember_and_404_recreate(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docs_dir = Path(tmpdir) / "ingest"
+            docs_dir.mkdir()
+            new_paths = []
+            recreate_paths = []
+            initial_state = {}
+            for idx in range(4):
+                p = docs_dir / f"new_{idx}.txt"
+                p.write_text(f"New doc {idx}", encoding="utf-8")
+                new_paths.append(str(p))
+            for idx in range(4):
+                p = docs_dir / f"stale_{idx}.txt"
+                p.write_text(f"Stale doc {idx}", encoding="utf-8")
+                os.utime(p, (2000, 2000))
+                recreate_paths.append(str(p))
+                initial_state[str(p)] = {"mtime": 1000.0, "id": f"stale-id-{idx}"}
+
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps(initial_state), encoding="utf-8")
+            status_path = Path(tmpdir) / "status" / "docs-worker.json"
+            pending_sidecar = state_path.parent / "state.pending"
+
+            lock = threading.Lock()
+            seen_pending_before_remember = {}
+            counter = 0
+
+            def fake_post(url, json=None, timeout=35):
+                nonlocal counter
+                file_path = json["metadata"]["file_path"]
+                if url.endswith("/update"):
+                    return _FakeResponse(404, {"detail": "not found"})
+                if url.endswith("/remember"):
+                    pending_lines = (
+                        [json_loads(line) for line in pending_sidecar.read_text(encoding="utf-8").splitlines() if line.strip()]
+                        if pending_sidecar.exists()
+                        else []
+                    )
+                    with lock:
+                        seen_pending_before_remember[file_path] = file_path in pending_lines
+                        counter += 1
+                        mem_id = f"doc-new-{counter}"
+                    time.sleep(0.01)
+                    return _FakeResponse(200, {"memory": {"id": mem_id}})
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            json_loads = json.loads
+            with (
+                patch.object(worker, "DOCS_DIR", str(docs_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "DOCS_MEMORY_CONCURRENCY", 4),
+                patch.object(worker, "_extraction_retries", {}),
+                patch.object(worker, "STATE_FLUSH_INTERVAL", 50),
+                patch.object(worker, "STATE_FLUSH_MAX_SECONDS", 60.0),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                worker.scan_directory({"content_limit": 100000, "source_paths": []})
+
+            all_paths = set(new_paths + recreate_paths)
+            self.assertEqual(set(seen_pending_before_remember.keys()), all_paths)
+            self.assertTrue(all(seen_pending_before_remember.values()))
+            self.assertFalse(pending_sidecar.exists())
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(set(saved.keys()), all_paths)
 
 
 if __name__ == "__main__":

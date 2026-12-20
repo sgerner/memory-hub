@@ -79,7 +79,7 @@ def _scan(sql, boxes, floors, stamp):
                    right(references_ids,512) AS references_ids,
                    row_number() OVER (PARTITION BY account ORDER BY created_at DESC,id DESC) AS position
             FROM memory_emails JOIN approved ON account=mailbox
-            WHERE coalesce(lifecycle_status,'active')='active'
+            WHERE (lifecycle_status IS NULL OR lifecycle_status = 'active')
               AND created_at >= '{int(stamp - DAY)}'
               AND CASE WHEN created_at ~ '^[0-9]{{10}}([.][0-9]+)?$'
                   THEN created_at::double precision BETWEEN lower_bound AND {stamp:.6f}

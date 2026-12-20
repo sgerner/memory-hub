@@ -8,9 +8,77 @@
 	import Icon from '$lib/Icon.svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { slide } from 'svelte/transition';
+	import type { QueueStatus } from './api/queue-status/+server';
 
 	let { children } = $props();
 	let expanded = $state(false);
+	let queueStatus = $state<QueueStatus | null>(null);
+	let queueStatusLoading = $state(false);
+	let queueStatusError = $state(false);
+	let queueStatusController: AbortController | null = null;
+	let queueStatusRequestId = 0;
+
+	function abortQueueStatusRequest() {
+		queueStatusController?.abort();
+		queueStatusController = null;
+	}
+
+	async function loadQueueStatus() {
+		abortQueueStatusRequest();
+		const controller = new AbortController();
+		queueStatusController = controller;
+		const requestId = ++queueStatusRequestId;
+		queueStatusLoading = true;
+		queueStatusError = false;
+		try {
+			const response = await fetch(`${base}/api/queue-status`, {
+				signal: controller.signal,
+				headers: { accept: 'application/json' }
+			});
+			if (requestId !== queueStatusRequestId) return;
+			if (!response.ok) {
+				queueStatus = null;
+				queueStatusError = true;
+				return;
+			}
+			const payload = (await response.json()) as QueueStatus;
+			if (requestId !== queueStatusRequestId) return;
+			if (payload?.totals) {
+				queueStatus = payload;
+				queueStatusError = false;
+			} else {
+				queueStatus = null;
+				queueStatusError = true;
+			}
+		} catch (err) {
+			if (err instanceof DOMException && err.name === 'AbortError') return;
+			if (requestId !== queueStatusRequestId) return;
+			queueStatus = null;
+			queueStatusError = true;
+		} finally {
+			if (requestId === queueStatusRequestId) {
+				queueStatusLoading = false;
+			}
+		}
+	}
+
+	function toggleStatusDrawer() {
+		expanded = !expanded;
+		if (expanded) {
+			void loadQueueStatus();
+		} else {
+			abortQueueStatusRequest();
+			queueStatusLoading = false;
+		}
+	}
+
+	$effect(() => {
+		if (page.url.pathname !== '/') {
+			expanded = false;
+			abortQueueStatusRequest();
+			queueStatusLoading = false;
+		}
+	});
 	const nav = [
 		{ href: '/', label: 'Memory', icon: 'hub' },
 		{ href: '/personal', label: 'Personal', icon: 'personal' },
@@ -78,7 +146,7 @@
 			{/each}
 		</nav>
 		{#if page.url.pathname === '/'}
-			<button type="button" class="btn min-h-11 px-2 text-sm lg:mt-auto lg:justify-start lg:px-4 {page.data.backendError || issues.length ? 'preset-tonal-error' : 'preset-tonal'}" aria-expanded={expanded} aria-controls="health" onclick={() => expanded = !expanded}>
+			<button type="button" class="btn min-h-11 px-2 text-sm lg:mt-auto lg:justify-start lg:px-4 {page.data.backendError || issues.length ? 'preset-tonal-error' : 'preset-tonal'}" aria-expanded={expanded} aria-controls="health" onclick={toggleStatusDrawer}>
 				<Icon name="activity" size={18} />
 				{page.data.backendError ? 'Offline' : issues.length ? 'Worker errors' : 'Gateway online'}
 			</button>
@@ -90,8 +158,12 @@
 				{#if expanded}
 					<section class="mb-8 space-y-3 border-b border-surface-800 pb-6" transition:slide={{ duration }}>
 						<p class="text-xl font-semibold">System status</p>
-						{#if page.data.queueStatus?.totals && !page.data.backendError}
-							<p class="text-sm text-surface-200">Pending embeddings · {formatBacklog(page.data.queueStatus.totals.embedding_pending)} &nbsp; Pending enrichment · {formatBacklog(page.data.queueStatus.totals.enrichment_pending)}</p>
+						{#if queueStatusLoading}
+							<p class="text-sm text-surface-300">Loading queue status…</p>
+						{:else if queueStatusError}
+							<p class="text-sm text-surface-300">Queue status is temporarily unavailable.</p>
+						{:else if queueStatus?.totals}
+							<p class="text-sm text-surface-200">Pending embeddings · {formatBacklog(queueStatus.totals.embedding_pending)} &nbsp; Pending enrichment · {formatBacklog(queueStatus.totals.enrichment_pending)}</p>
 						{/if}
 						<ul class="grid gap-3 text-sm sm:grid-cols-2">
 							{#each workers as entry}

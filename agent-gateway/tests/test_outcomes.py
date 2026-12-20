@@ -177,3 +177,431 @@ def test_backup_restores_owner_attention(tmp_path, call):
         dest / "outcomes.sqlite", "helper", "list", {"all": True}, now=NOW
     )
     assert restored["items"][0]["disposition"] == "done"
+
+
+def test_schema_upgrades_from_v1_to_v2_with_indexes(tmp_path):
+    db_path = tmp_path / "legacy_v1.sqlite"
+    with sqlite3.connect(db_path) as db:
+        db.executescript(
+            """
+            CREATE TABLE watches (
+             id TEXT PRIMARY KEY, spec TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL,
+             actor TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);
+            CREATE TABLE findings (
+             id TEXT PRIMARY KEY, feed TEXT NOT NULL, revision TEXT NOT NULL, body TEXT NOT NULL,
+             watch_id TEXT, state TEXT NOT NULL, priority INTEGER NOT NULL, first_seen INTEGER NOT NULL,
+             changed INTEGER NOT NULL, expires INTEGER, disposition TEXT, quiet_until INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX finding_feed ON findings(feed, state);
+            CREATE INDEX finding_watch ON findings(watch_id);
+            CREATE TABLE signals (
+             id TEXT NOT NULL, revision TEXT NOT NULL, event TEXT NOT NULL, actor TEXT NOT NULL,
+             at INTEGER NOT NULL, PRIMARY KEY(id, revision, event, actor, at));
+            CREATE INDEX signal_time ON signals(at);
+            CREATE TABLE coverage (
+             feed TEXT PRIMARY KEY, state TEXT NOT NULL, checked INTEGER NOT NULL, verified INTEGER,
+             metrics TEXT NOT NULL, reason TEXT NOT NULL);
+            CREATE TABLE reservations (
+             token TEXT PRIMARY KEY, items TEXT NOT NULL, created INTEGER NOT NULL, outcome TEXT);
+            PRAGMA user_version = 1;
+            """
+        )
+        db.execute(
+            "INSERT INTO coverage VALUES ('accounting','ok',?,?,'{}','')",
+            (NOW, NOW),
+        )
+        db.execute(
+            """INSERT INTO findings
+               (id,feed,revision,body,watch_id,state,priority,first_seen,changed,expires)
+               VALUES ('f1','accounting','r1',?,NULL,'ready',3,?,?,NULL)""",
+            (
+                json.dumps(
+                    {
+                        "title": "Legacy item",
+                        "reason": "Pre-upgrade row",
+                        "next_step": "Review",
+                        "evidence": ["emails:1"],
+                        "due_date": None,
+                        "prepared": "",
+                        "work_id": "w1",
+                        "project": "Alpha",
+                    }
+                ),
+                NOW,
+                NOW,
+            ),
+        )
+        db.execute(
+            "INSERT INTO reservations VALUES ('tok1',?,?,'delivered')",
+            (json.dumps([{"id": "f1", "revision": "r1"}]), NOW - 10),
+        )
+
+    listed = outcomes.run(db_path, "test", "list", {"work_id": "w1"}, now=NOW)
+    assert listed["total"] == 1
+    assert listed["items"][0]["id"] == "f1"
+
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        tables = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        assert tables == {"watches", "findings", "signals", "coverage", "reservations"}
+        indexes = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL"
+            )
+        }
+        expected_indexes = {
+            "finding_feed",
+            "finding_watch",
+            "finding_work_id",
+            "finding_project",
+            "finding_state_changed",
+            "signal_time",
+            "signal_feedback",
+            "reservation_created",
+            "reservation_active",
+        }
+        assert expected_indexes.issubset(indexes)
+
+
+def test_explain_query_plan_uses_materialized_cte_and_indexes(tmp_path):
+    db_path = tmp_path / "plans.sqlite"
+    outcomes.run(db_path, "test", "summary", {}, now=NOW)
+
+    def explain_list(args, *, brief=False, compact=False):
+        with sqlite3.connect(db_path) as db:
+            db.row_factory = sqlite3.Row
+            traced = []
+            db.set_trace_callback(traced.append)
+            outcomes._list(db, args, NOW, brief=brief, compact=compact)
+            db.set_trace_callback(None)
+            sql = [q for q in traced if q.lstrip().startswith("WITH")][0]
+            return [
+                row["detail"]
+                for row in db.execute("EXPLAIN QUERY PLAN " + sql).fetchall()
+            ]
+
+    brief_plan = explain_list({}, brief=True)
+    brief_text = "\n".join(brief_plan)
+    assert "MATERIALIZE active_reserved" in brief_text
+    assert "USING INDEX reservation_active" in brief_text
+    assert "USING AUTOMATIC COVERING INDEX" in brief_text
+    assert "USING COVERING INDEX signal_feedback" in brief_text
+    assert "SCAN ar" not in brief_text
+    # Ensure json_each virtual table is only scanned inside the materialized CTE, not correlated per finding.
+    assert "SEARCH r USING INDEX reservation_active" in brief_text
+
+    project_plan = "\n".join(explain_list({"project": "Hub", "limit": 1}, brief=True))
+    assert "USING INDEX finding_project" in project_plan
+    assert "MATERIALIZE active_reserved" in project_plan
+    assert "USING COVERING INDEX signal_feedback" in project_plan
+
+    work_plan = "\n".join(explain_list({"work_id": "work-1", "limit": 3}, compact=True))
+    assert "USING INDEX finding_work_id" in work_plan
+    assert "USING COVERING INDEX signal_feedback" in work_plan
+    assert "active_reserved" not in work_plan
+
+    with sqlite3.connect(db_path) as db:
+        db.row_factory = sqlite3.Row
+        res_del_plan = "\n".join(
+            row["detail"]
+            for row in db.execute(
+                "EXPLAIN QUERY PLAN DELETE FROM reservations WHERE created<?",
+                (NOW - 7 * 86400,),
+            )
+        )
+        assert "USING INDEX reservation_created" in res_del_plan
+
+        find_del_plan = "\n".join(
+            row["detail"]
+            for row in db.execute(
+                "EXPLAIN QUERY PLAN DELETE FROM findings WHERE state='withdrawn' AND changed<?",
+                (NOW - 90 * 86400,),
+            )
+        )
+        assert "USING INDEX finding_state_changed" in find_del_plan
+
+
+def _baseline_list(db, args, now, *, brief=False, compact=False):
+    limit = outcomes._count(args.get("limit", 3 if brief else 30), 3 if brief else 100)
+    where = ["f.state!='withdrawn'", "(f.expires IS NULL OR f.expires>?)"]
+    bind = [now]
+    if brief or args.get("all") is not True:
+        where.extend(
+            [
+                "f.state='ready'",
+                "f.disposition IS NULL",
+                "f.quiet_until<=?",
+                "c.state='ok'",
+                "c.checked>?",
+            ]
+        )
+        bind.extend([now, now - 7200])
+    if brief:
+        where.extend(
+            [
+                """NOT EXISTS (SELECT 1 FROM signals s WHERE s.id=f.id AND s.revision=f.revision
+                           AND s.event='delivered' AND (f.quiet_until=0 OR s.at>=f.quiet_until))""",
+                """NOT EXISTS (SELECT 1 FROM signals s WHERE s.id=f.id AND s.revision=f.revision
+                           AND s.event='suppressed' AND s.at>? AND (f.quiet_until=0 OR s.at>=f.quiet_until))""",
+                """NOT EXISTS (SELECT 1 FROM reservations r, json_each(r.items) i
+                           WHERE r.outcome IS NULL AND r.created>? AND json_extract(i.value,'$.id')=f.id
+                           AND json_extract(i.value,'$.revision')=f.revision)""",
+            ]
+        )
+        bind.extend([now - 86400, now - 1800])
+    if args.get("feed"):
+        where.append("f.feed=?")
+        bind.append(outcomes._choice(args["feed"], outcomes.FEEDS))
+    if args.get("work_id"):
+        where.append("json_extract(f.body,'$.work_id')=?")
+        bind.append(outcomes._id(args["work_id"]))
+    if args.get("project"):
+        where.append("lower(json_extract(f.body,'$.project'))=lower(?)")
+        bind.append(outcomes._text(args["project"], 150, True))
+    rows = db.execute(
+        f"""
+        WITH feedback AS (
+          SELECT feed, max(-1,min(1,sum(CASE event WHEN 'helpful' THEN 1 ELSE -1 END))) AS adjustment
+          FROM signals s JOIN findings ON s.id=findings.id
+          WHERE event IN ('helpful','irrelevant') AND s.at>=? GROUP BY feed)
+        SELECT f.*, CASE WHEN c.state='ok' AND c.checked<=? THEN 'stale' ELSE c.state END AS coverage,
+        count(*) OVER () AS n FROM findings f
+        JOIN coverage c ON c.feed=f.feed LEFT JOIN feedback t ON t.feed=f.feed
+        WHERE {" AND ".join(where)}
+        ORDER BY (f.priority=5) DESC, f.priority+coalesce(t.adjustment,0) DESC, f.changed DESC, f.id LIMIT ?
+    """,
+        (now - 30 * 86400, now - 7200, *bind, limit),
+    ).fetchall()
+    return {
+        "items": [outcomes._public(row, compact or brief) for row in rows],
+        "total": rows[0]["n"] if rows else 0,
+    }
+
+
+def test_list_matches_baseline_correlated_query(tmp_path, call):
+    call(
+        "publish",
+        feed="accounting",
+        state="ok",
+        items=[
+            change("a1", priority=5, project="Alpha", work_id="w1"),
+            change("a2", priority=4, project="alpha", work_id="w1"),
+            change("a3", priority=3, project="Beta", work_id="w2"),
+            change("a4", priority=2, project="Alpha", state="waiting"),
+            change("a5", priority=3, project="Alpha", expires=NOW - 10),
+        ],
+    )
+    call(
+        "publish",
+        feed="work",
+        state="ok",
+        items=[
+            change("w1", priority=4, project="Alpha", work_id="w1"),
+            change("w2", priority=3, project="Beta", work_id="w2"),
+            change("w3", priority=2, project="Alpha"),
+        ],
+    )
+    # Active reservation on top 2 items
+    call("reserve", token="active-res", limit=2)
+    # Expired reservation (created > 1800s ago at t=2000)
+    call("reserve", token="old-res", limit=1, t=-2000)
+    # Completed reservation (failed -> should still be eligible)
+    res_fail = call("reserve", token="failed-res", limit=1)
+    if res_fail["reserved"]:
+        call("receipt", token="failed-res", event="failed")
+    # Feedback signal to exercise feedback CTE adjustment
+    listed_work = call("list", feed="work")["items"]
+    call("mark", event="helpful", **ref(listed_work[0]))
+
+    db_path = tmp_path / "outcomes.sqlite"
+    with sqlite3.connect(db_path) as db:
+        db.row_factory = sqlite3.Row
+        cases = [
+            ({}, True, False),
+            ({"project": "ALPHA", "limit": 3}, True, False),
+            ({"feed": "work", "limit": 3}, True, False),
+            ({"work_id": "w1", "limit": 3}, False, True),
+            ({"all": True, "limit": 30}, False, False),
+        ]
+        for query_args, is_brief, is_compact in cases:
+            got = outcomes._list(db, query_args, NOW, brief=is_brief, compact=is_compact)
+            want = _baseline_list(db, query_args, NOW, brief=is_brief, compact=is_compact)
+            assert got == want
+
+
+def test_publish_batches_watch_lookups(tmp_path):
+    db_path = tmp_path / "watches.sqlite"
+    w1 = outcomes.run(
+        db_path,
+        "owner",
+        "propose",
+        {"kind": "routine", "title": "W1", "query": "q1", "request_id": "r1"},
+        now=NOW,
+    )
+    w2 = outcomes.run(
+        db_path,
+        "owner",
+        "propose",
+        {"kind": "routine", "title": "W2", "query": "q2", "request_id": "r2"},
+        now=NOW,
+    )
+    w3 = outcomes.run(
+        db_path,
+        "owner",
+        "propose",
+        {"kind": "routine", "title": "W3", "query": "q3", "request_id": "r3"},
+        now=NOW,
+    )
+    w1 = outcomes.run(
+        db_path,
+        "owner",
+        "decide",
+        {"id": w1["id"], "version": 1, "state": "active"},
+        now=NOW,
+    )
+    w2 = outcomes.run(
+        db_path,
+        "owner",
+        "decide",
+        {"id": w2["id"], "version": 1, "state": "active"},
+        now=NOW,
+    )
+    w3 = outcomes.run(
+        db_path,
+        "owner",
+        "decide",
+        {"id": w3["id"], "version": 1, "state": "paused"},
+        now=NOW,
+    )
+
+    items = [
+        change("ok1", watch_id=w1["id"], watch_version=w1["version"]),
+        change("ok2", watch_id=w1["id"], watch_version=w1["version"]),
+        change("ok3", watch_id=w2["id"], watch_version=w2["version"]),
+        change("stale-ver", watch_id=w1["id"], watch_version=1),
+        change("paused", watch_id=w3["id"], watch_version=w3["version"]),
+        change("missing", watch_id="nonexistent-watch", watch_version=1),
+        change("no-watch"),
+    ]
+    with sqlite3.connect(db_path) as db:
+        db.row_factory = sqlite3.Row
+        watch_queries = []
+
+        def trace(sql):
+            if "FROM watches" in sql:
+                watch_queries.append(sql)
+
+        db.set_trace_callback(trace)
+        db.execute("BEGIN IMMEDIATE")
+        result = outcomes._publish(
+            db, "op", {"feed": "radar", "state": "ok", "items": items}, NOW
+        )
+        db.commit()
+        db.set_trace_callback(None)
+
+    assert result["observed"] == 4
+    assert len(watch_queries) == 1
+    assert "WHERE id IN (" in watch_queries[0]
+
+def test_reopen_clears_dispositions_and_snooze_and_preserves_history(call):
+    snapshot(call, change("case-reopen", revision="rev1"))
+    item = call("list")["items"][0]
+
+    for idx, disposition in enumerate(("done", "dismiss", "irrelevant"), start=1):
+        call("mark", event=disposition, t=idx * 10, actor="owner", **ref(item))
+        assert call("list", t=idx * 10)["total"] == 0
+        assert call("get", id=item["id"], t=idx * 10)["disposition"] == disposition
+
+        call("mark", event="reopen", t=idx * 10 + 1, actor="owner", **ref(item))
+        reopened = call("get", id=item["id"], t=idx * 10 + 1)
+        assert reopened["disposition"] is None
+        assert reopened["quiet_until"] == 0
+        assert call("list", t=idx * 10 + 1)["total"] == 1
+
+    # Snooze then reopen early
+    call("mark", event="snooze", hours=168, t=50, actor="owner", **ref(item))
+    assert call("list", t=50)["total"] == 0
+    assert call("get", id=item["id"], t=50)["quiet_until"] == NOW + 50 + 168 * 3600
+
+    call("mark", event="reopen", t=51, actor="owner", **ref(item))
+    reopened = call("get", id=item["id"], t=51)
+    assert reopened["disposition"] is None
+    assert reopened["quiet_until"] == 0
+    assert call("list", t=51)["total"] == 1
+
+    # History preserves all prior signals alongside reopen events
+    events = [row["event"] for row in call("history", id=item["id"], t=52)["items"]]
+    assert events == [
+        "reopen",
+        "snooze",
+        "reopen",
+        "irrelevant",
+        "reopen",
+        "dismiss",
+        "reopen",
+        "done",
+    ]
+
+
+def test_reopen_rejects_stale_revision_and_withdrawn_findings(call):
+    snapshot(call, change("case-stale", revision="v1"))
+    v1 = call("list")["items"][0]
+    call("mark", event="dismiss", **ref(v1))
+
+    # New revision arrives; reopening with stale revision must fail
+    snapshot(call, change("case-stale", revision="v2", title="Updated title"))
+    v2 = call("list")["items"][0]
+    assert v2["revision"] != v1["revision"]
+    with pytest.raises(ValueError):
+        call("mark", event="reopen", **ref(v1))
+
+    # Withdraw finding via empty ok snapshot; reopening withdrawn finding must fail
+    call("mark", event="done", **ref(v2))
+    snapshot(call)
+    with pytest.raises(ValueError):
+        call("mark", event="reopen", **ref(v2))
+
+
+def test_reopen_preserves_briefing_dedup_and_ranking_weights(call):
+    # Deliver finding, then dismiss and reopen: returns to Open updates without re-delivering in brief
+    snapshot(call, change("case-brief", priority=3))
+    reserved = call("reserve", token="brief-1")
+    assert reserved["reserved"] is True
+    assert call("receipt", token="brief-1", event="delivered")["recorded"] == 1
+    assert call("brief")["total"] == 0
+
+    item = call("list")["items"][0]
+    call("mark", event="dismiss", t=10, **ref(item))
+    assert call("list", t=10)["total"] == 0
+    call("mark", event="reopen", t=11, **ref(item))
+    assert call("list", t=11)["total"] == 1
+    assert call("brief", t=11)["total"] == 0
+
+    # Reopen must not skew 30-day ranking adjustment (only helpful/irrelevant adjust priority)
+    call(
+        "publish",
+        feed="routines",
+        state="ok",
+        items=[change("r1", priority=3)],
+        t=20,
+    )
+    call(
+        "publish",
+        feed="work",
+        state="ok",
+        items=[change("w1", priority=3)],
+        t=20,
+    )
+    r_item = call("list", feed="routines", t=20)["items"][0]
+    call("mark", event="irrelevant", t=21, **ref(r_item))
+    call("mark", event="reopen", t=22, **ref(r_item))
+    call("mark", event="reopen", t=23, **ref(r_item))
+    ordered = call("list", t=24)["items"]
+    feeds = [row["feed"] for row in ordered]
+    # routines has -1 adjustment from irrelevant (unaffected by reopen), so work ranks ahead of routines
+    assert feeds.index("work") < feeds.index("routines")
