@@ -2,10 +2,12 @@
 	import Outcomes from './Outcomes.svelte';
 	import WorkEditor from './WorkEditor.svelte';
 	import { findingUrl } from './outcomes';
+	import { enhance } from '$app/forms';
 	import { goto } from '$app/navigation';
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { toDomIdSlug } from '$lib/dom-id';
+	import { createPersonalEnhancer } from '$lib/personal-enhance';
 	import {
 		buildTimelineHref,
 		formatChronicleSubtitle,
@@ -29,13 +31,45 @@
 	let summaryEl = $state<HTMLElement | null>(null);
 	let dismissedInspectedForm = $state.raw<unknown>(null);
 
+	type AskAnswer = NonNullable<NonNullable<typeof form>['answer']>;
+	let preservedAsk = $state<{ answer: AskAnswer; query: string; explain: boolean } | null>(null);
+
+	const enhancePersonalForm = createPersonalEnhancer();
+	const enhanceAskOrWatch = createPersonalEnhancer({
+		onSubmit: ({ intent }) => {
+			if (intent === 'ask') preservedAsk = null;
+		}
+	});
+
+	$effect(() => {
+		if (data.view !== 'Ask') {
+			preservedAsk = null;
+		} else if (form?.answer) {
+			preservedAsk = {
+				answer: form.answer,
+				query: form.query ?? '',
+				explain: Boolean(form.explain)
+			};
+		}
+	});
+
+	const activeAnswer = $derived(
+		data.view === 'Ask' ? (form?.answer ?? preservedAsk?.answer ?? null) : null
+	);
+	const askQuery = $derived(
+		data.view === 'Ask' ? (form?.query ?? preservedAsk?.query ?? '') : (form?.query || '')
+	);
+	const askExplain = $derived(
+		data.view === 'Ask' ? Boolean(form?.explain ?? preservedAsk?.explain) : Boolean(form?.explain)
+	);
+
 	const inspectedWork = $derived(
 		data.view === 'Today' && form?.inspectedWork && dismissedInspectedForm !== form
 			? form.inspectedWork
 			: null
 	);
 
-	const askExplanation = $derived(data.view === 'Ask' ? form?.answer?.explanation : null);
+	const askExplanation = $derived(data.view === 'Ask' ? activeAnswer?.explanation : null);
 	const recallDiagnostics = $derived(formatRecallDiagnostics(askExplanation));
 	const focusDiagnostics = $derived(formatFocusDiagnostics(askExplanation?.focus));
 	const diagnosticsSummaryText = $derived(
@@ -300,12 +334,12 @@
 			</form>
 		{/if}
 		{#if data.view==='Ask'||data.view==='Research'}
-			<form method="POST" class="flex flex-col gap-3 {data.view==='Ask' ? 'pt-8 pb-5' : 'py-10'} sm:flex-row sm:items-center" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
+			<form method="POST" use:enhance={enhanceAskOrWatch} class="flex flex-col gap-3 {data.view==='Ask' ? 'pt-8 pb-5' : 'py-10'} sm:flex-row sm:items-center" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
 				<input type="hidden" name="intent" value={data.view==='Ask'?'ask':'watch'}/>
-				<input class="input min-w-0 flex-1 text-sm" aria-label="Search terms" name="query" value={form?.query || ''} placeholder="Search your indexed sources" maxlength="500" required/>
+				<input class="input min-w-0 flex-1 text-sm" aria-label="Search terms" name="query" value={askQuery} placeholder="Search your indexed sources" maxlength="500" required/>
 				{#if data.view==='Ask'}
 					<label class="flex min-h-11 cursor-pointer items-center gap-2 text-sm whitespace-nowrap text-surface-200 select-none">
-						<input id="ask-explain" type="checkbox" class="checkbox" name="explain" value="true" checked={Boolean(form?.explain)}/>
+						<input id="ask-explain" type="checkbox" class="checkbox" name="explain" value="true" checked={askExplain}/>
 						<span>Explain ranking</span>
 					</label>
 				{/if}
@@ -315,7 +349,7 @@
 				<button class="btn preset-filled-primary-500 w-full text-sm sm:w-auto">{data.view==='Ask'?'Search':'Watch topic'}</button>
 			</form>
 		{/if}
-		{#if form?.answer?.partial}<p class="mb-4 border-l-2 border-warning-400 pl-4 text-sm text-surface-300">Some sources did not respond.</p>{/if}
+		{#if activeAnswer?.partial}<p class="mb-4 border-l-2 border-warning-400 pl-4 text-sm text-surface-300">Some sources did not respond.</p>{/if}
 		{#if data.view==='Ask' && hasDiagnostics}
 			<div class="flex flex-wrap items-center justify-between gap-3 pb-4" data-testid="ask-diagnostics">
 				{#if diagnosticsSummaryText}
@@ -374,7 +408,7 @@
 		{/if}
 		{#snippet items()}
 		<div class="divide-y divide-surface-800 border-t border-surface-800">
-			{#each (data.view==='Ask'?form?.answer?.results:data.result.items) || [] as item, i}
+			{#each (data.view==='Ask'?activeAnswer?.results:data.result.items) || [] as item, i}
 				{@const href=link(item.category,item.id)}
 				{@const date=(item.recorded_at || item.occurred_at)?.slice(0,10)}
 				{@const meta=[item.category || item.kind || item.actor,date,item.status].filter(Boolean).join(' · ')}
@@ -418,7 +452,7 @@
 						{/each}
 					{/if}
 					{#if data.view==='Today' && (item.version || item.id)}
-						<form method="POST" class="my-3 flex flex-wrap gap-2">
+						<form method="POST" use:enhance={enhancePersonalForm} class="my-3 flex flex-wrap gap-2">
 							<input type="hidden" name="id" value={item.id}/>
 							{#if item.version}
 								<input type="hidden" name="version" value={item.version}/>
@@ -524,7 +558,7 @@
 						<pre tabindex="0" role="region" aria-label={item.body.name ? `Proposed file change for ${item.body.name}` : 'Proposed file change preview'} class="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words bg-surface-900 p-5 text-sm leading-6 text-surface-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">{item.body.content}</pre>
 					{/if}
 					{#if ['Inbox','Approvals','Research'].includes(data.view)}
-						<form method="POST" aria-labelledby={itemHeadingId} class="mt-6 flex flex-wrap gap-2">
+						<form method="POST" use:enhance={enhancePersonalForm} aria-labelledby={itemHeadingId} class="mt-6 flex flex-wrap gap-2">
 							<input type="hidden" name="id" value={item.id}/>
 							{#if data.view==='Research'}
 								<button name="intent" value="stop" aria-label="Stop watching {itemLabel}" class="btn preset-tonal text-sm">Stop watching</button>
@@ -580,7 +614,7 @@
 					{/if}
 				</article>
 			{:else}
-				{#if data.view!=='Ask'||form?.answer}
+				{#if data.view!=='Ask'||activeAnswer}
 					<div class="py-12 space-y-2">
 						<p class="text-sm text-surface-300">{data.view==='Ask'?'No matching excerpts. Try different terms.':'Nothing here yet.'}</p>
 						{#if data.view==='Ask' && activeDropLabels.length > 0}
@@ -591,9 +625,9 @@
 			{/each}
 		</div>
 		{/snippet}
-		{#if data.view==='Ask' && form?.answer}
-			<form method="POST" class="border-t border-surface-800 py-8">
-				<input type="hidden" name="intent" value="rate"/><input type="hidden" name="id" value={form.answer.id}/>
+		{#if data.view==='Ask' && activeAnswer}
+			<form method="POST" use:enhance={enhancePersonalForm} class="border-t border-surface-800 py-8">
+				<input type="hidden" name="intent" value="rate"/><input type="hidden" name="id" value={activeAnswer.id}/>
 				<fieldset class="border-0 p-0">
 					<legend class="mb-2 text-sm font-medium text-surface-300">Rate this answer</legend>
 					<div class="flex flex-wrap gap-2">

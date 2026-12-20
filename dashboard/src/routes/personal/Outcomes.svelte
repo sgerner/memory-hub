@@ -1,7 +1,9 @@
 <script lang="ts">
+	import { enhance } from '$app/forms';
 	import { fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { contextualActionLabel } from '$lib/a11y-links';
+	import { createPersonalEnhancer } from '$lib/personal-enhance';
 	import Icon from '$lib/Icon.svelte';
 	import Watches from './Watches.svelte';
 	import OutcomeSources from './OutcomeSources.svelte';
@@ -9,6 +11,7 @@
 	import { outcomeUrl, timestamp, type Coverage, type OutcomePage } from './outcomes';
 
 	let { data }: { data: OutcomePage } = $props();
+	const enhancePersonalForm = createPersonalEnhancer();
 	const duration = $derived(prefersReducedMotion.current ? 0 : 180);
 	const today = $derived(data.section === 'today');
 	const detail = $derived(data.section === 'detail');
@@ -137,7 +140,7 @@
 							<div class="flex flex-wrap items-center gap-x-5 gap-y-1">
 								<OutcomeSources title={item.title} evidence={item.evidence} feed={item.feed} workId={item.work_id} />
 								{#if !detail}
-									<form method="POST">
+									<form method="POST" use:enhance={enhancePersonalForm}>
 										<input type="hidden" name="intent" value="outcomeMark" />
 										<input type="hidden" name="id" value={item.id} />
 										<input type="hidden" name="revision" value={item.revision} />
@@ -149,7 +152,7 @@
 								{/if}
 							</div>
 							{#if !item.disposition}
-								<form method="POST" aria-label={contextualActionLabel('Review update',item.title)} class="flex flex-wrap items-center gap-2">
+								<form method="POST" use:enhance={enhancePersonalForm} aria-label={contextualActionLabel('Review update',item.title)} class="flex flex-wrap items-center gap-2">
 									<input type="hidden" name="intent" value="outcomeMark" />
 									<input type="hidden" name="id" value={item.id} />
 									<input type="hidden" name="revision" value={item.revision} />
@@ -184,7 +187,7 @@
 			<section aria-labelledby="signals-heading">
 				<div class="flex flex-wrap items-center justify-between gap-x-4">
 					<h2 id="signals-heading" class="text-lg font-semibold">Update history</h2>
-					<form method="POST">
+					<form method="POST" use:enhance={enhancePersonalForm}>
 						<input type="hidden" name="intent" value="outcomeMark" />
 						<input type="hidden" name="id" value={item.id} />
 						<input type="hidden" name="revision" value={item.revision} />
