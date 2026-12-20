@@ -23,7 +23,7 @@ DIGEST_LIMIT = 3
 STALE_PENDING_DAYS = 30
 STALE_PENDING_SECONDS = STALE_PENDING_DAYS * 86400
 NEAR_DUPLICATE_SIMILARITY = 0.8
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _DELETE_CHUNK_SIZE = 500
 _EVIDENCE_CHUNK_SIZE = 500
 _READ_ACTIONS = frozenset({"inbox", "digest", "subscriptions", "research"})
@@ -78,6 +78,7 @@ _SCHEMA_STATEMENTS = (
     reviewed_at INTEGER
 )""",
     "CREATE INDEX IF NOT EXISTS radar_items_pending ON radar_items(status, created_at DESC, id)",
+    "CREATE INDEX IF NOT EXISTS radar_items_reviewed ON radar_items(status, reviewed_at)",
     """CREATE TABLE IF NOT EXISTS radar_evidence (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     item_id TEXT NOT NULL REFERENCES radar_items(id) ON DELETE CASCADE,
@@ -634,25 +635,29 @@ def _ensure_schema(db):
         pass
     db.execute("BEGIN IMMEDIATE")
     try:
-        if db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
-            for stmt in _SCHEMA_STATEMENTS:
-                db.execute(stmt)
-            db.execute("ALTER TABLE radar_items ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
-            db.execute("ALTER TABLE radar_items ADD COLUMN intent TEXT NOT NULL DEFAULT '{}'")
-            db.execute("CREATE INDEX radar_scope ON radar_items(scope)")
-            db.execute("ALTER TABLE radar_evidence ADD COLUMN snapshot TEXT")
-            db.execute("""CREATE TABLE radar_versions (
-                category TEXT NOT NULL, source_id TEXT NOT NULL, revision INTEGER NOT NULL,
-                PRIMARY KEY(category,source_id))""")
-            # Legacy code file candidates lack typed metadata. The GitHub
-            # worker's issue/PR titles identify the discussions to retain.
-            db.create_function("discussion", 1, lambda title: bool(_DISCUSSION.match(title)))
-            db.create_function("sample", 1, lambda text: bool(_EXAMPLE.search(text) or text.startswith(">")))
-            db.execute("""UPDATE radar_items SET status='quarantined'
-                WHERE status IN ('needs_review','expired')
-                AND id IN (SELECT item_id FROM radar_evidence
-                           GROUP BY item_id
-                           HAVING max((category!='code' OR discussion(source_title)) AND NOT sample(excerpt))=0)""")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version < _SCHEMA_VERSION:
+            if version < 2:
+                for stmt in _SCHEMA_STATEMENTS:
+                    db.execute(stmt)
+                db.execute("ALTER TABLE radar_items ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
+                db.execute("ALTER TABLE radar_items ADD COLUMN intent TEXT NOT NULL DEFAULT '{}'")
+                db.execute("CREATE INDEX IF NOT EXISTS radar_scope ON radar_items(scope)")
+                db.execute("ALTER TABLE radar_evidence ADD COLUMN snapshot TEXT")
+                db.execute("""CREATE TABLE IF NOT EXISTS radar_versions (
+                    category TEXT NOT NULL, source_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                    PRIMARY KEY(category,source_id))""")
+                # Legacy code file candidates lack typed metadata. The GitHub
+                # worker's issue/PR titles identify the discussions to retain.
+                db.create_function("discussion", 1, lambda title: bool(_DISCUSSION.match(title)))
+                db.create_function("sample", 1, lambda text: bool(_EXAMPLE.search(text) or text.startswith(">")))
+                db.execute("""UPDATE radar_items SET status='quarantined'
+                    WHERE status IN ('needs_review','expired')
+                    AND id IN (SELECT item_id FROM radar_evidence
+                               GROUP BY item_id
+                               HAVING max((category!='code' OR discussion(source_title)) AND NOT sample(excerpt))=0)""")
+            if version < 3:
+                db.execute("CREATE INDEX IF NOT EXISTS radar_items_reviewed ON radar_items(status, reviewed_at)")
             db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
         db.execute("COMMIT")
     except BaseException:

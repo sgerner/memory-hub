@@ -608,11 +608,12 @@ def test_schema_v1_migrates_to_v2_and_adds_partial_index(tmp_path, monkeypatch):
     assert [i["title"] for i in res["items"]] == ["still-open"]
 
     with sqlite3.connect(str(v1_db)) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == work_items._SCHEMA_VERSION
         indexes_after = {
             r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
         }
         assert "idx_work_items_brief_unresolved" in indexes_after
+        assert "idx_work_item_history_created_at" in indexes_after
 
     # Subsequent reads must skip DDL
     traced_sql = []
@@ -628,4 +629,45 @@ def test_schema_v1_migrates_to_v2_and_adds_partial_index(tmp_path, monkeypatch):
     upper_sql = [s.strip().upper() for s in traced_sql]
     assert not any(s.startswith("CREATE ") for s in upper_sql), traced_sql
     assert not any("JOURNAL_MODE" in s for s in upper_sql), traced_sql
+
+
+def test_schema_v2_migrates_to_v3_and_adds_history_created_at_index(tmp_path, monkeypatch):
+    import sqlite3
+    import work_items
+
+    v2_db = tmp_path / "v2_work.sqlite"
+    with sqlite3.connect(str(v2_db)) as raw:
+        for stmt in work_items._SCHEMA_STATEMENTS:
+            if "idx_work_item_history_created_at" in stmt:
+                continue
+            raw.execute(stmt)
+        raw.execute("PRAGMA user_version = 2")
+        raw.commit()
+        indexes_before = {
+            r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "idx_work_item_history_created_at" not in indexes_before
+
+    work_items.run(str(v2_db), "alice", "list", {})
+
+    with sqlite3.connect(str(v2_db)) as raw:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == work_items._SCHEMA_VERSION
+        indexes_after = {
+            r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "idx_work_item_history_created_at" in indexes_after
+
+    traced_sql = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(traced_sql.append)
+        return conn
+
+    monkeypatch.setattr(work_items.sqlite3, "connect", tracing_connect)
+    work_items.run(str(v2_db), "alice", "list", {})
+    upper_sql = [s.strip().upper() for s in traced_sql]
+    assert not any(s.startswith("CREATE ") for s in upper_sql), traced_sql
+
 
