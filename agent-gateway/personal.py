@@ -329,13 +329,23 @@ async def execute(actor, grant, tool, action, args):
             return await asyncio.to_thread(outcomes.run, STATE/"outcomes.sqlite", actor, "brief",
                                            {"project":args["project"], "limit":1})
         partial = False
+        degraded = False
+        embedding_fallback = False
+        failed_categories = None
+        timed_out_categories = None
         upstream_explanation = None
         if action == "context":
             if "search" not in allowed(grant, "knowledge"):
                 raise HTTPException(403)
             started = time.monotonic()
             response = await execute(actor, grant, "knowledge", "search", dict(args, limit=10))
-            partial = response.get("partial", False)
+            partial = bool(response.get("partial", False))
+            degraded = bool(response.get("degraded", False))
+            embedding_fallback = bool(response.get("embedding_fallback", False))
+            if "failed_categories" in response:
+                failed_categories = response["failed_categories"]
+            if "timed_out_categories" in response:
+                timed_out_categories = response["timed_out_categories"]
             if isinstance(response.get("explanation"), dict):
                 upstream_explanation = response["explanation"]
             args = dict(args, results=response["results"], ms=int((time.monotonic()-started)*1000))
@@ -346,8 +356,16 @@ async def execute(actor, grant, tool, action, args):
             if isinstance(focus_explanation, dict):
                 merged.update(focus_explanation)
             result["explanation"] = merged
-        if partial:
+        if partial or degraded or embedding_fallback:
             result["partial"] = True
+        if degraded or embedding_fallback:
+            result["degraded"] = True
+        if embedding_fallback:
+            result["embedding_fallback"] = True
+        if failed_categories is not None:
+            result["failed_categories"] = failed_categories
+        if timed_out_categories is not None:
+            result["timed_out_categories"] = timed_out_categories
         return result
     if tool == "work":
         if action == "resume":

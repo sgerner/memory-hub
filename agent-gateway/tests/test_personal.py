@@ -808,3 +808,53 @@ def test_outcomes_and_cold_resume(client):
     assert call("outcomes", "brief").json()["total"] == 0
     assert call("work", "resume", id=item["id"], since_version=10).status_code == 422
     assert "outcomes" in [t["name"] for t in rpc(client, "tools/list")["tools"]]
+
+
+def test_focus_context_forwards_degraded_recall_flags(client, monkeypatch):
+    p.POLICY.write_text(json.dumps({"one": dict(GRANT, allow=["knowledge.search", "focus.context"])}))
+    upstream_payload = {}
+
+    async def fake_upstream(path, body):
+        assert path == "/v1/recall"
+        return dict(upstream_payload)
+
+    monkeypatch.setattr(p, "upstream", fake_upstream)
+
+    upstream_payload.update({
+        "results": [{"category": "agent", "id": "h1", "summary": "degraded context hit"}],
+        "searched_categories": ["agent"],
+        "partial": True,
+        "degraded": True,
+        "embedding_fallback": True,
+        "failed_categories": ["emails"],
+        "timed_out_categories": ["code"],
+    })
+    degraded = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "degraded context", "session": "s-deg"}},
+    )
+    assert degraded.status_code == 200
+    body = degraded.json()
+    assert body["partial"] is True
+    assert body["degraded"] is True
+    assert body["embedding_fallback"] is True
+    assert body["failed_categories"] == ["emails"]
+    assert body["timed_out_categories"] == ["code"]
+
+    upstream_payload.clear()
+    upstream_payload.update({
+        "results": [{"category": "agent", "id": "h2", "summary": "healthy context hit"}],
+        "searched_categories": ["agent"],
+    })
+    healthy = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "healthy context", "session": "s-ok"}},
+    )
+    assert healthy.status_code == 200
+    healthy_body = healthy.json()
+    assert "partial" not in healthy_body
+    assert "degraded" not in healthy_body
+    assert "embedding_fallback" not in healthy_body
+    assert "failed_categories" not in healthy_body
+    assert "timed_out_categories" not in healthy_body
+

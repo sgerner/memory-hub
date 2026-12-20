@@ -3893,7 +3893,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                             fetch_limit,
                             recency_decay=data.recency_decay,
                             explain=data.explain,
-                            diagnostics=search_diag if data.explain else None,
+                            diagnostics=search_diag,
                         )
                         results = _hydrate_search_stage1(
                             results,
@@ -3925,7 +3925,8 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
             )
         results = _truncate_result_documents(results, data.document_max_chars)
 
-        response: Dict[str, Any] = {"success": True, "results": results}
+        partial = bool(embedding_fallback or search_diag.get("lexical_timed_out"))
+        response: Dict[str, Any] = {"success": True, "results": results, "partial": partial}
         if embedding_fallback:
             response["degraded"] = True
             response["embedding_fallback"] = True

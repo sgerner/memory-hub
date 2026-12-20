@@ -356,3 +356,104 @@ test("memorex supersede omits MEMORY_HUB_PROJECT by default and forwards explici
     await gateway.close();
   }
 });
+
+test("memorex recall compact output preserves degraded and embedding_fallback and omits them when healthy", async () => {
+  let degradedMode = true;
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (degradedMode) {
+        res.end(
+          JSON.stringify({
+            results: [{ id: "1", category: "agent", document: "Fallback hit." }],
+            searched_categories: ["agent"],
+            partial: true,
+            degraded: true,
+            embedding_fallback: true,
+            failed_categories: ["emails"],
+            timed_out_categories: ["code"],
+          }),
+        );
+      } else {
+        res.end(
+          JSON.stringify({
+            results: [{ id: "1", category: "agent", document: "Healthy hit." }],
+            searched_categories: ["agent"],
+          }),
+        );
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const degradedOut = JSON.parse(
+      (
+        await execFileAsync(process.execPath, [
+          cliPath,
+          "recall",
+          "auth",
+          "--category",
+          "agent",
+          "--url",
+          url,
+          "--token",
+          "test-token",
+        ])
+      ).stdout,
+    );
+    assert.equal(degradedOut.partial, true);
+    assert.equal(degradedOut.degraded, true);
+    assert.equal(degradedOut.embedding_fallback, true);
+    assert.deepEqual(degradedOut.failed_categories, ["emails"]);
+    assert.deepEqual(degradedOut.timed_out_categories, ["code"]);
+
+    degradedMode = false;
+    const healthyOut = JSON.parse(
+      (
+        await execFileAsync(process.execPath, [
+          cliPath,
+          "recall",
+          "auth",
+          "--category",
+          "agent",
+          "--url",
+          url,
+          "--token",
+          "test-token",
+        ])
+      ).stdout,
+    );
+    assert.equal("partial" in healthyOut, false);
+    assert.equal("degraded" in healthyOut, false);
+    assert.equal("embedding_fallback" in healthyOut, false);
+  } finally {
+    await new Promise((done) => server.close(done));
+  }
+});
+
+test("MCP plugin scripts keep compactRecall allowlist parity with memorex-cli", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const extractAllowlist = (src) => {
+    const match = src.match(/function compactRecall[\s\S]*?for \(const key of (\[[^\]]+\])\)/);
+    assert.ok(match, "compactRecall allowlist not found");
+    return JSON.parse(match[1]);
+  };
+  const cliAllowlist = extractAllowlist(await readFile(cliPath, "utf8"));
+  const memoryHubPlugin = extractAllowlist(
+    await readFile(path.resolve(__dirname, "../../plugins/memory-hub/scripts/memory-hub-mcp.mjs"), "utf8"),
+  );
+  const antigravityPlugin = extractAllowlist(
+    await readFile(path.resolve(__dirname, "../../plugins/antigravity-memory-hub/scripts/memory-hub-mcp.mjs"), "utf8"),
+  );
+  assert.ok(cliAllowlist.includes("degraded"));
+  assert.ok(cliAllowlist.includes("embedding_fallback"));
+  assert.deepEqual(memoryHubPlugin, cliAllowlist);
+  assert.deepEqual(antigravityPlugin, cliAllowlist);
+});
+

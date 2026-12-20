@@ -161,6 +161,7 @@ class LexicalFallbackEndpointTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         self.assertTrue(body["success"])
+        self.assertTrue(body["partial"])
         self.assertTrue(body["degraded"])
         self.assertTrue(body["embedding_fallback"])
         self.assertEqual([row["id"] for row in body["results"]], [1, 2])
@@ -402,9 +403,65 @@ class LexicalFallbackEndpointTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         self.assertEqual([row["id"] for row in body["results"]], [7])
+        self.assertFalse(body["partial"])
         self.assertNotIn("degraded", body)
         self.assertNotIn("embedding_fallback", body)
         self.assertFalse(body["explanation"]["embedding_fallback"])
+
+    def test_search_sequential_lexical_timeout_sets_partial_without_explain(self):
+        class _LexicalTimeoutCursor(_FakeCursor):
+            def execute(self, sql, params=None):
+                self._executed.append(sql)
+                if "ts_rank_cd" in sql:
+                    raise main.psycopg2.errors.QueryCanceled("canceling statement due to statement timeout")
+                if "<=>" in sql:
+                    self._last = [
+                        {
+                            "id": 1,
+                            "created_at": "2026-01-01T00:00:00+00:00",
+                            "distance": 0.1,
+                            "lexical_rank": None,
+                        }
+                    ]
+                elif "id = ANY" in sql:
+                    ids = list(params[-1]) if params else []
+                    self._last = [
+                        {
+                            "id": doc_id,
+                            "document": f"document {doc_id} alpha beta",
+                            "metadata": {"source": "unit"},
+                        }
+                        for doc_id in ids
+                    ]
+                elif "information_schema" in sql:
+                    self._last = [{"column_name": col} for col in sorted(TABLE_COLS)]
+                else:
+                    self._last = []
+
+        @contextlib.contextmanager
+        def timeout_conn():
+            yield _FakeConn(_LexicalTimeoutCursor(LEXICAL_ROWS, self.executed))
+
+        with (
+            mock.patch.object(main, "get_db_connection", side_effect=timeout_conn),
+            mock.patch.object(main, "table_search_metadata", return_value=(TABLE_COLS, True)),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "_try_acquire_parallel_lexical_slot", return_value=False),
+        ):
+            resp = self.client.post(
+                "/search",
+                headers=self.headers,
+                json={"query": "alpha beta", "category": "agent", "limit": 10, "explain": False},
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["success"])
+        self.assertTrue(body["partial"])
+        self.assertNotIn("degraded", body)
+        self.assertNotIn("embedding_fallback", body)
+        self.assertNotIn("explanation", body)
+        self.assertEqual([row["id"] for row in body["results"]], [1])
 
 
 if __name__ == "__main__":

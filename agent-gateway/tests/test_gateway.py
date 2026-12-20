@@ -483,6 +483,7 @@ def test_recall_fallback_aggregates_explanations(monkeypatch):
             "lexical_timed_out": True,
             "budget_timed_out": False,
             "cache_hit": False,
+            "embedding_fallback": False,
             "latency_ms": 24.8,
             "scope": {
                 "profile": "all",
@@ -5475,6 +5476,167 @@ def test_mail_pooled_clients_do_not_replay_cookies_across_callers(monkeypatch):
         assert "cookie" not in seen_source[0]
         assert "cookie" not in seen_source[1]
         assert len(module._mail_source_client.cookies) == 0
+
+
+def test_recall_forwards_degraded_and_embedding_fallback_across_all_paths(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    state = {
+        "fail_multi_404": False,
+        "single_response": {},
+        "multi_response": {},
+    }
+
+    class DegradedBackend(FakeBackend):
+        async def post(self, path, payload):
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                if state["fail_multi_404"]:
+                    raise HTTPException(404, "not found")
+                return dict(state["multi_response"])
+            if path == "/search":
+                category = payload["category"]
+                if isinstance(state["single_response"], dict) and category in state["single_response"]:
+                    return dict(state["single_response"][category])
+                return dict(state["single_response"])
+            return await super().post(path, payload)
+
+    module.service.backend = DegradedBackend()
+
+    with TestClient(module.app) as client:
+        # 1. Single-category /search with embedding fallback
+        state["fail_multi_404"] = False
+        state["single_response"] = {
+            "results": [{"id": "a1", "document": "agent hit", "metadata": {}, "score": 0.7}],
+            "partial": True,
+            "degraded": True,
+            "embedding_fallback": True,
+        }
+        single_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent"]},
+        )
+        assert single_resp.status_code == 200
+        single_body = single_resp.json()
+        assert single_body["partial"] is True
+        assert single_body["degraded"] is True
+        assert single_body["embedding_fallback"] is True
+        assert single_body["failed_categories"] == []
+        assert single_body["timed_out_categories"] == []
+
+        # 2. Single-category /search with lexical timeout only (partial=True, no degraded/embedding_fallback)
+        state["single_response"] = {
+            "results": [{"id": "a2", "document": "agent vector hit", "metadata": {}, "score": 0.8}],
+            "partial": True,
+        }
+        lex_timeout_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent"]},
+        )
+        assert lex_timeout_resp.status_code == 200
+        lex_timeout_body = lex_timeout_resp.json()
+        assert lex_timeout_body["partial"] is True
+        assert "degraded" not in lex_timeout_body
+        assert "embedding_fallback" not in lex_timeout_body
+
+        # 3. Multi-category /search-multi with embedding fallback
+        state["multi_response"] = {
+            "results": [
+                {"id": "a1", "category": "agent", "document": "agent hit", "metadata": {}, "score": 0.7},
+                {"id": "c1", "category": "code", "document": "code hit", "metadata": {}, "score": 0.6},
+            ],
+            "partial": True,
+            "degraded": True,
+            "embedding_fallback": True,
+            "failed_categories": [],
+            "timed_out_categories": [],
+        }
+        multi_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"]},
+        )
+        assert multi_resp.status_code == 200
+        multi_body = multi_resp.json()
+        assert multi_body["partial"] is True
+        assert multi_body["degraded"] is True
+        assert multi_body["embedding_fallback"] is True
+
+        # 4. Legacy 404 fan-out aggregates partial, degraded, embedding_fallback, and explanation.embedding_fallback
+        state["fail_multi_404"] = True
+        state["single_response"] = {
+            "agent": {
+                "results": [{"id": "a1", "document": "agent hit", "metadata": {}, "score": 0.8}],
+                "partial": False,
+                "explanation": {
+                    "reranker_applied": False,
+                    "lexical_timed_out": False,
+                    "budget_timed_out": False,
+                    "cache_hit": False,
+                    "embedding_fallback": False,
+                    "latency_ms": 10.0,
+                },
+            },
+            "code": {
+                "results": [{"id": "c1", "document": "code hit", "metadata": {}, "score": 0.6}],
+                "partial": True,
+                "degraded": True,
+                "embedding_fallback": True,
+                "explanation": {
+                    "reranker_applied": False,
+                    "lexical_timed_out": False,
+                    "budget_timed_out": False,
+                    "cache_hit": False,
+                    "embedding_fallback": True,
+                    "latency_ms": 15.0,
+                },
+            },
+        }
+        fanout_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"], "explain": True},
+        )
+        assert fanout_resp.status_code == 200
+        fanout_body = fanout_resp.json()
+        assert fanout_body["partial"] is True
+        assert fanout_body["degraded"] is True
+        assert fanout_body["embedding_fallback"] is True
+        assert fanout_body["explanation"]["embedding_fallback"] is True
+
+        # 5. Healthy single and multi recalls omit partial, degraded, and embedding_fallback
+        state["fail_multi_404"] = False
+        state["single_response"] = {
+            "results": [{"id": "a3", "document": "healthy agent", "metadata": {}, "score": 0.9}],
+            "partial": False,
+        }
+        healthy_single = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent"]},
+        ).json()
+        assert "partial" not in healthy_single
+        assert "degraded" not in healthy_single
+        assert "embedding_fallback" not in healthy_single
+
+        state["multi_response"] = {
+            "results": [{"id": "a3", "category": "agent", "document": "healthy agent", "metadata": {}, "score": 0.9}],
+            "partial": False,
+            "failed_categories": [],
+            "timed_out_categories": [],
+        }
+        healthy_multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"]},
+        ).json()
+        assert "partial" not in healthy_multi
+        assert "degraded" not in healthy_multi
+        assert "embedding_fallback" not in healthy_multi
+
 
 
 

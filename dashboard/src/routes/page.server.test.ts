@@ -526,4 +526,66 @@ describe('home route +page.server.ts load', () => {
 		assert.equal(bodies[2].include_inactive, true);
 		assert.equal(onResult.includeInactive, true);
 	});
+
+	it('recall action returns partial, degraded, embedding_fallback, failed_categories, and timed_out_categories from /v1/recall', async () => {
+		let degradedMode = true;
+		globalThis.fetch = (async () => {
+			if (degradedMode) {
+				return new Response(
+					JSON.stringify({
+						results: [
+							{
+								category: 'agent',
+								id: 'mem-1',
+								document: 'Fallback memory.',
+								metadata: { lifecycle_status: 'active' }
+							}
+						],
+						partial: true,
+						degraded: true,
+						embedding_fallback: true,
+						failed_categories: ['emails'],
+						timed_out_categories: ['code']
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			return new Response(
+				JSON.stringify({
+					results: [
+						{
+							category: 'agent',
+							id: 'mem-2',
+							document: 'Healthy memory.',
+							metadata: { lifecycle_status: 'active' }
+						}
+					]
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } }
+			);
+		}) as typeof fetch;
+
+		const degradedForm = new FormData();
+		degradedForm.set('query', 'fallback check');
+		const degradedResult = await recallAction({
+			request: new Request('http://localhost/?/recall', { method: 'POST', body: degradedForm })
+		});
+		assert.equal(degradedResult.partial, true);
+		assert.equal(degradedResult.degraded, true);
+		assert.equal(degradedResult.embedding_fallback, true);
+		assert.deepEqual(degradedResult.failed_categories, ['emails']);
+		assert.deepEqual(degradedResult.timed_out_categories, ['code']);
+
+		degradedMode = false;
+		const healthyForm = new FormData();
+		healthyForm.set('query', 'healthy check');
+		const healthyResult = await recallAction({
+			request: new Request('http://localhost/?/recall', { method: 'POST', body: healthyForm })
+		});
+		assert.equal(healthyResult.partial, false);
+		assert.equal(healthyResult.degraded, false);
+		assert.equal(healthyResult.embedding_fallback, false);
+		assert.deepEqual(healthyResult.failed_categories, []);
+		assert.deepEqual(healthyResult.timed_out_categories, []);
+	});
 });
