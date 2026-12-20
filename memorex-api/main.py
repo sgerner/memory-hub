@@ -4502,7 +4502,9 @@ def get_memories_endpoint(
                 where_vals: list[Any] = []
 
                 existing_cols = existing_columns(cur, table_name)
-                if needs_enrichment is not None and "needs_enrichment" in existing_cols:
+                if needs_enrichment is not None:
+                    if "needs_enrichment" not in existing_cols:
+                        return {"success": True, "memories": []}
                     where_clauses.append("LOWER(t.needs_enrichment) = LOWER(%s)")
                     where_vals.append(needs_enrichment)
                 if normalized_reflected == "false":
