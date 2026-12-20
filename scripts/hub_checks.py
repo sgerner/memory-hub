@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 import runpy
 import sqlite3
+import stat
+import tempfile
 
 import outcomes
 
@@ -28,10 +30,239 @@ LEGACY_STATUS_DIR = Path("~/opt/appdata/memory-hub/status")
 VERIFY = runpy.run_path(str(Path(__file__).with_name("backup-personal-state.py")))[
     "verify"
 ]
+LOCAL_RECEIPT = ".local-verified"
 
 
 def _stamp(name):
     return datetime.strptime(name, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
+
+
+def _stat_tuple(st):
+    return [
+        st.st_dev,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_nlink,
+    ]
+
+
+def _read_regular_file(path, *, require_single_link=False):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if require_single_link and st.st_nlink != 1:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = None
+    try:
+        fd = os.open(path, flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (
+            st.st_dev,
+            st.st_ino,
+        ):
+            return None
+        if require_single_link and fst.st_nlink != 1:
+            return None
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            data = stream.read()
+        if len(data) != fst.st_size:
+            return None
+        return data, _stat_tuple(fst)
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _read_regular_bytes(path, *, require_single_link=False):
+    result = _read_regular_file(path, require_single_link=require_single_link)
+    return None if result is None else result[0]
+
+
+def _entry_meta(root, name):
+    parts = Path(name).parts
+    if not parts or ".." in parts or Path(name).is_absolute():
+        return None
+    target = root / name
+    try:
+        current = root
+        for part in parts[:-1]:
+            current = current / part
+            parent_st = os.lstat(current)
+            if not stat.S_ISDIR(parent_st.st_mode):
+                return None
+        st = os.lstat(target)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        return None
+    return _stat_tuple(st)
+
+
+def _capture_snapshot_state(latest):
+    try:
+        dir_st = os.lstat(latest)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return None
+    manifest_file = _read_regular_file(
+        latest / "manifest.json", require_single_link=True
+    )
+    if manifest_file is None:
+        return None
+    manifest_bytes, manifest_meta = manifest_file
+    try:
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(manifest, dict) or "activity.sqlite" not in manifest:
+        return None
+    entries = {}
+    parents = {}
+    for name in manifest:
+        meta = _entry_meta(latest, name)
+        if meta is None:
+            return None
+        entries[name] = meta
+        parts = Path(name).parts
+        current = latest
+        for part in parts[:-1]:
+            current = current / part
+            key = str(current)
+            if key not in parents:
+                try:
+                    parent_st = os.lstat(current)
+                except OSError:
+                    return None
+                if not stat.S_ISDIR(parent_st.st_mode):
+                    return None
+                parents[key] = (parent_st.st_dev, parent_st.st_ino)
+    return {
+        "dir_id": (dir_st.st_dev, dir_st.st_ino),
+        "parents": parents,
+        "manifest_meta": manifest_meta,
+        "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+        "manifest": manifest,
+        "entries": entries,
+    }
+
+
+def _unlink_receipt(receipt):
+    try:
+        receipt.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _read_local_receipt(receipt):
+    raw = _read_regular_bytes(receipt)
+    if raw is None:
+        return None
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _cached_manifest(latest, now, cached):
+    if not isinstance(cached, dict) or cached.get("snapshot") != latest.name:
+        return None
+    verified_at = cached.get("verified_at")
+    if isinstance(verified_at, bool) or not isinstance(verified_at, (int, float)):
+        return None
+    age = now.timestamp() - verified_at
+    if not (0 <= age <= DAY):
+        return None
+    try:
+        if not stat.S_ISDIR(os.lstat(latest).st_mode):
+            return None
+    except OSError:
+        return None
+    manifest_bytes = _read_regular_bytes(
+        latest / "manifest.json", require_single_link=True
+    )
+    if manifest_bytes is None:
+        return None
+    if hashlib.sha256(manifest_bytes).hexdigest() != cached.get("manifest_sha256"):
+        return None
+    try:
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(manifest, dict) or "activity.sqlite" not in manifest:
+        return None
+    entries = cached.get("entries")
+    if not isinstance(entries, dict) or set(entries.keys()) != set(manifest.keys()):
+        return None
+    for name in manifest:
+        meta = _entry_meta(latest, name)
+        if meta is None or entries.get(name) != meta:
+            return None
+    return manifest
+
+
+def _write_local_receipt(directory, latest, now, state):
+    payload = {
+        "snapshot": latest.name,
+        "verified_at": now.timestamp(),
+        "manifest_sha256": state["manifest_sha256"],
+        "entries": state["entries"],
+    }
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=directory,
+            prefix=LOCAL_RECEIPT + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            json.dump(payload, handle, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, directory / LOCAL_RECEIPT)
+        tmp_path = None
+    except OSError:
+        pass
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _verify_local(directory, latest, now):
+    receipt = directory / LOCAL_RECEIPT
+    cached = _read_local_receipt(receipt)
+    manifest = _cached_manifest(latest, now, cached)
+    if manifest is not None:
+        return manifest
+    before = _capture_snapshot_state(latest)
+    try:
+        manifest = VERIFY(latest)
+    except Exception:
+        if isinstance(cached, dict) and cached.get("snapshot") == latest.name:
+            _unlink_receipt(receipt)
+        raise
+    after = _capture_snapshot_state(latest)
+    if before is not None and after == before and after["manifest"] == manifest:
+        _write_local_receipt(directory, latest, now, after)
+    elif isinstance(cached, dict) and cached.get("snapshot") == latest.name:
+        _unlink_receipt(receipt)
+    return manifest
 
 
 def _snapshot_time(snapshot_dir):
@@ -113,7 +344,7 @@ def _backup(home, now, metrics, issues):
     if candidates:
         latest = candidates[-1]
         try:
-            manifest = VERIFY(latest)
+            manifest = _verify_local(directory, latest, now)
         except (ValueError, OSError, TypeError, sqlite3.Error):
             issues.append(
                 (
