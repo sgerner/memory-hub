@@ -437,8 +437,6 @@ def test_summary_indexed_and_legacy_parity_query_plans_and_readonly(tmp_path, mo
         )
     with sqlite3.connect(legacy_dir / "radar.sqlite") as db:
         for stmt in radar._SCHEMA_STATEMENTS:
-            if "radar_items_reviewed" in stmt:
-                continue
             db.execute(stmt)
         db.execute("ALTER TABLE radar_items ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
         db.execute("ALTER TABLE radar_items ADD COLUMN intent TEXT NOT NULL DEFAULT '{}'")
@@ -450,6 +448,10 @@ def test_summary_indexed_and_legacy_parity_query_plans_and_readonly(tmp_path, mo
                 PRIMARY KEY(category,source_id))"""
         )
         db.execute("PRAGMA user_version = 2")
+    legacy_v1_radar_dir = tmp_path / "legacy-v1-radar"
+    legacy_v1_radar_dir.mkdir()
+    with sqlite3.connect(legacy_v1_radar_dir / "radar.sqlite") as db:
+        db.executescript(radar._SCHEMA + "PRAGMA user_version = 1;")
     with sqlite3.connect(legacy_dir / "work.sqlite") as db:
         for stmt in work_items._SCHEMA_STATEMENTS:
             if "idx_work_item_history_created_at" in stmt:
@@ -474,7 +476,23 @@ def test_summary_indexed_and_legacy_parity_query_plans_and_readonly(tmp_path, mo
         ("r3", "commitment", "t3", "k3", "dismissed", "alice", now - 1000, "bob", now - 20),
         ("r4", "commitment", "t4", "k4", "needs_review", "alice", now - 1000, None, None),
     ]
-    work_history_rows = [
+    # Include representative historical volume (>30 days old) so the 30-day
+    # cutoff is selective and planner assertions reflect real workloads.
+    work_history_rows = []
+    for idx in range(400):
+        old_open = datetime.fromtimestamp(
+            now - WINDOW_SECONDS - 86400 * (idx % 90 + 5), timezone.utc
+        ).isoformat()
+        old_done = datetime.fromtimestamp(
+            now - WINDOW_SECONDS - 86400 * (idx % 90 + 2), timezone.utc
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        work_history_rows.append(
+            (f"w-hist-{idx}", 1, "alice", "create", json.dumps({"status": "open"}), "[]", old_open)
+        )
+        work_history_rows.append(
+            (f"w-hist-{idx}", 2, "alice", "update", json.dumps({"status": "done"}), '["status"]', old_done)
+        )
+    work_history_rows.extend([
         # ISO-8601 T-separated recent completion
         ("w-iso", 1, "alice", "create", json.dumps({"status": "open"}), "[]", iso_old),
         ("w-iso", 2, "alice", "update", json.dumps({"status": "done"}), '["status"]', iso_recent),
@@ -487,7 +505,7 @@ def test_summary_indexed_and_legacy_parity_query_plans_and_readonly(tmp_path, mo
         # Later edit to already-completed item should not count
         ("w-edit", 1, "alice", "create", json.dumps({"status": "done"}), "[]", iso_old),
         ("w-edit", 2, "alice", "update", json.dumps({"status": "done"}), '["title"]', iso_recent),
-    ]
+    ])
 
     for directory in (indexed_dir, legacy_dir):
         with sqlite3.connect(directory / "activity.sqlite") as db:
@@ -500,6 +518,21 @@ def test_summary_indexed_and_legacy_parity_query_plans_and_readonly(tmp_path, mo
             )
         with sqlite3.connect(directory / "work.sqlite") as db:
             db.executemany("INSERT INTO work_item_history VALUES(?,?,?,?,?,?,?)", work_history_rows)
+    with sqlite3.connect(legacy_v1_radar_dir / "radar.sqlite") as db:
+        db.executemany(
+            "INSERT INTO radar_items(id,kind,title,dedup_key,status,created_by,created_at,reviewed_by,reviewed_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            radar_rows,
+        )
+
+    legacy_bytes_before = {
+        path: path.read_bytes()
+        for path in (
+            legacy_dir / "radar.sqlite",
+            legacy_dir / "work.sqlite",
+            legacy_v1_radar_dir / "radar.sqlite",
+        )
+    }
 
     captured_by_db = {}
     orig_connect = insights._connect_readonly
@@ -514,11 +547,20 @@ def test_summary_indexed_and_legacy_parity_query_plans_and_readonly(tmp_path, mo
     indexed_result = summary(indexed_dir)
     monkeypatch.setattr(insights, "_connect_readonly", orig_connect)
     legacy_result = summary(legacy_dir)
+    legacy_v1_radar_result = summary(legacy_v1_radar_dir)
 
     assert json.dumps(indexed_result, sort_keys=True) == json.dumps(legacy_result, sort_keys=True)
     assert indexed_result["outcomes"] == {"accepted": 1, "dismissed": 1, "completed": 2}
+    assert legacy_v1_radar_result["outcomes"] == {"accepted": 1, "dismissed": 1}
 
     # Verify read-only guarantee: legacy DBs were not mutated or migrated
+    for path, before in legacy_bytes_before.items():
+        assert path.read_bytes() == before
+    with sqlite3.connect(legacy_v1_radar_dir / "radar.sqlite") as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert "radar_items_reviewed" not in {
+            r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
     with sqlite3.connect(legacy_dir / "radar.sqlite") as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 2
         assert "radar_items_reviewed" not in {
@@ -549,7 +591,21 @@ def test_summary_indexed_and_legacy_parity_query_plans_and_readonly(tmp_path, mo
     work_queries = [q for q in captured_by_db["work.sqlite"] if "FROM work_item_history" in q]
     assert len(work_queries) == 1
     with sqlite3.connect(indexed_dir / "work.sqlite") as db:
-        plan = [r[3] for r in db.execute(f"EXPLAIN QUERY PLAN {work_queries[0]}").fetchall()]
-        assert any("SEARCH h USING INDEX idx_work_item_history_created_at" in step for step in plan), plan
-        assert not any("SCAN h" in step for step in plan), plan
+        for analyzed in (False, True):
+            if analyzed:
+                db.execute("ANALYZE")
+            plan = [r[3] for r in db.execute(f"EXPLAIN QUERY PLAN {work_queries[0]}").fetchall()]
+            assert any(
+                "SEARCH work_item_history USING INDEX idx_work_item_history_created_at" in step
+                for step in plan
+            ), (analyzed, plan)
+            assert any(
+                "SEARCH prev USING INDEX sqlite_autoindex_work_item_history_1" in step
+                for step in plan
+            ), (analyzed, plan)
+            assert not any("SCAN work_item_history" in step for step in plan), (analyzed, plan)
+            assert not any(
+                "SCAN h USING INDEX sqlite_autoindex_work_item_history_1" in step
+                for step in plan
+            ), (analyzed, plan)
 

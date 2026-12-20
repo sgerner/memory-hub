@@ -24,6 +24,7 @@ STALE_PENDING_DAYS = 30
 STALE_PENDING_SECONDS = STALE_PENDING_DAYS * 86400
 NEAR_DUPLICATE_SIMILARITY = 0.8
 _SCHEMA_VERSION = 3
+SCHEMA_VERSION = _SCHEMA_VERSION
 _DELETE_CHUNK_SIZE = 500
 _EVIDENCE_CHUNK_SIZE = 500
 _READ_ACTIONS = frozenset({"inbox", "digest", "subscriptions", "research"})
@@ -78,7 +79,6 @@ _SCHEMA_STATEMENTS = (
     reviewed_at INTEGER
 )""",
     "CREATE INDEX IF NOT EXISTS radar_items_pending ON radar_items(status, created_at DESC, id)",
-    "CREATE INDEX IF NOT EXISTS radar_items_reviewed ON radar_items(status, reviewed_at)",
     """CREATE TABLE IF NOT EXISTS radar_evidence (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     item_id TEXT NOT NULL REFERENCES radar_items(id) ON DELETE CASCADE,

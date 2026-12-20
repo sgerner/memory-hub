@@ -1789,11 +1789,33 @@ def test_reply_headers_separate_people_and_reject_stale_cancellation(db):
     assert [r["evidence"][0]["id"] for r in remaining] == ["2"]
 
 
-def test_schema_v2_migrates_to_v3_and_adds_reviewed_index_without_alter(db, monkeypatch):
+def test_schema_v1_and_v2_migrate_to_v3_and_add_reviewed_index(db, monkeypatch, tmp_path):
+    assert radar.SCHEMA_VERSION == radar._SCHEMA_VERSION == 3
+
+    # v1 base _SCHEMA stays free of the v3 index and upgrades v1 -> v3 cleanly
+    v1_db = tmp_path / "radar-v1.sqlite"
+    with sqlite3.connect(v1_db) as conn:
+        conn.executescript(radar._SCHEMA + "PRAGMA user_version=1;")
+        conn.execute(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,reviewed_by,reviewed_at) "
+            "VALUES ('r1','commitment','Send it','k1','accepted','alice',1700000000,'bob',1700000100)"
+        )
+        conn.commit()
+        v1_indexes = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "radar_items_reviewed" not in v1_indexes
+    radar.run(str(v1_db), "alice", "inbox", {})
+    with sqlite3.connect(v1_db) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == radar.SCHEMA_VERSION
+        v1_indexes_after = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "radar_items_reviewed" in v1_indexes_after
+
+    # v2 upgrades to v3 by adding radar_items_reviewed without re-running ALTER TABLE
     with sqlite3.connect(db) as conn:
         for stmt in radar._SCHEMA_STATEMENTS:
-            if "radar_items_reviewed" in stmt:
-                continue
             conn.execute(stmt)
         conn.execute("ALTER TABLE radar_items ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
         conn.execute("ALTER TABLE radar_items ADD COLUMN intent TEXT NOT NULL DEFAULT '{}'")
@@ -1831,7 +1853,7 @@ def test_schema_v2_migrates_to_v3_and_adds_reviewed_index_without_alter(db, monk
     assert any("RADAR_ITEMS_REVIEWED" in s for s in upper_sql), traced_sql
 
     with sqlite3.connect(db) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == radar._SCHEMA_VERSION
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == radar.SCHEMA_VERSION
         indexes_after = {
             r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
         }

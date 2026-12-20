@@ -255,15 +255,21 @@ def summary(state: Path):
                     cutoff - 86400, timezone.utc
                 ).strftime("%Y-%m-%d %H:%M:%S")
                 # Count distinct obligations crossing into completion, excluding
-                # later edits to an already completed record.
+                # later edits to an already completed record. Materialize the
+                # time-bounded candidate set first so SQLite uses the created_at
+                # range index rather than scanning the primary key for DISTINCT.
                 outcomes["completed"] = db.execute("""
+                    WITH recent AS MATERIALIZED (
+                        SELECT item_id, version
+                        FROM work_item_history
+                        WHERE created_at >= ?
+                          AND unixepoch(created_at) >= ?
+                          AND json_extract(snapshot_json,'$.status') IN ('done','completed','complete','closed')
+                    )
                     SELECT count(DISTINCT h.item_id)
-                    FROM work_item_history h LEFT JOIN work_item_history prev
+                    FROM recent h LEFT JOIN work_item_history prev
                       ON prev.item_id=h.item_id AND prev.version=h.version-1
-                    WHERE h.created_at >= ?
-                      AND unixepoch(h.created_at) >= ?
-                      AND json_extract(h.snapshot_json,'$.status') IN ('done','completed','complete','closed')
-                      AND coalesce(json_extract(prev.snapshot_json,'$.status'),'')
+                    WHERE coalesce(json_extract(prev.snapshot_json,'$.status'),'')
                           NOT IN ('done','completed','complete','closed')
                 """, (cutoff_lower, cutoff)).fetchone()[0]
     return {"items": items, **({"outcomes": outcomes} if outcomes else {})}
