@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
-	import { goto } from '$app/navigation';
+	import { goto, invalidate } from '$app/navigation';
 	import Icon from '$lib/Icon.svelte';
 	import { onMount, untrack } from 'svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
@@ -40,18 +40,24 @@
 		if (!target) menu.querySelector('summary')?.focus();
 	}
 
-	const makeEnhancer = (action: string, options?: { invalidateAll?: boolean }) => {
+	const makeEnhancer = (action: string, options?: { invalidate?: string | false }) => {
 		return () => {
 			pendingAction = action;
 			if (action === 'recall') expandedBreakdowns = {};
 			closeMenu();
 			return async ({
+				result,
 				update
 			}: {
+				result: { type: string };
 				update: (options?: { reset?: boolean; invalidateAll?: boolean }) => Promise<void>;
 			}) => {
 				try {
-					await update({ invalidateAll: options?.invalidateAll ?? true });
+					await update({ invalidateAll: false });
+					const target = options?.invalidate === undefined ? 'app:memories' : options.invalidate;
+					if (target && result.type === 'success') {
+						await invalidate(target);
+					}
 				} finally {
 					pendingAction = null;
 				}
@@ -161,7 +167,7 @@
 	{/if}
 
 	{#if !recording}
-		<form method="POST" action="?/recall" use:enhance={makeEnhancer('recall', { invalidateAll: false })} aria-busy={actionBusy('recall')}
+		<form method="POST" action="?/recall" use:enhance={makeEnhancer('recall', { invalidate: false })} aria-busy={actionBusy('recall')}
 			class="card preset-filled-surface-100-900 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 p-3 shadow-lg focus-within:ring-2 focus-within:ring-primary-400 md:grid-cols-[minmax(0,1fr)_auto_auto_auto_auto]"
 			in:fly={{ y: 6, duration }}>
 			<label class="col-span-2 flex min-w-0 items-center gap-3 px-2 md:col-span-1">

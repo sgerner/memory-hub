@@ -104,6 +104,8 @@ _REQUIRED_SCHEMA_OBJECTS = frozenset({
     ("index", "chronicle_key"),
     ("index", "chronicle_history_order"),
     ("index", "chronicle_asof_order"),
+    ("index", "chronicle_predicate_asof_order"),
+    ("index", "chronicle_recorded_at"),
     ("trigger", "chronicle_records_before_delete"),
     ("trigger", "chronicle_assertions_after_delete"),
 })
@@ -170,6 +172,10 @@ def _schema(db):
         ON chronicle_assertions(valid_from,recorded_at,seq);
       CREATE INDEX IF NOT EXISTS chronicle_asof_order
         ON chronicle_assertions(subject_norm,predicate_norm,valid_from,assertion_id);
+      CREATE INDEX IF NOT EXISTS chronicle_predicate_asof_order
+        ON chronicle_assertions(predicate_norm,subject_norm,valid_from,assertion_id);
+      CREATE INDEX IF NOT EXISTS chronicle_recorded_at
+        ON chronicle_assertions(recorded_at,fact_id,valid_from,seq);
       CREATE TABLE IF NOT EXISTS chronicle_dirty_slots(
         fact_id TEXT PRIMARY KEY);
       CREATE TRIGGER IF NOT EXISTS chronicle_records_before_delete
@@ -591,6 +597,45 @@ def _resolve_query(db, args, known_iso=None):
     return _slot_ids(db, " AND ".join(clauses), params, known_iso), None
 
 
+def _resolve_asof_query(db, args, known_iso=None):
+    """Return (slots_or_None, single_id_or_None, subject_norm_or_None, predicate_norm_or_None).
+
+    Explicit fact_id/fact_key/assertion_id lookups return concrete slot IDs for
+    exact single-slot hydration. Unfiltered and subject/predicate-filtered
+    queries return slots=None along with normalized filter bounds so _asof can
+    execute temporal filtering, ordering, and LIMIT in SQL.
+    """
+    present, fact_ref = _present(args, "fact_id", "fact_key", "key", "chain_id")
+    if present:
+        fact_ref = _id_string(fact_ref, "fact_id")
+        return (
+            _slot_ids(db, "fact_id=? OR fact_key=?", (fact_ref, fact_ref), known_iso),
+            None,
+            None,
+            None,
+        )
+    _, assertion_ref = _present(args, "assertion_id", "assertionId", "id")
+    subject, _, subject_supplied = _subject_from(args)
+    predicate = _predicate_from(args)
+    if assertion_ref is not None:
+        assertion_ref = _id_string(assertion_ref, "id")
+        row = db.execute(
+            "SELECT fact_id FROM chronicle_assertions WHERE assertion_id=? "
+            "AND (? IS NULL OR recorded_at<=?)",
+            (assertion_ref, known_iso, known_iso),
+        ).fetchone()
+        if row:
+            return [row[0]], assertion_ref, None, None
+        slots = _slot_ids(db, "fact_id=? OR fact_key=?", (assertion_ref, assertion_ref), known_iso)
+        if slots:
+            return slots, None, None, None
+        if not subject_supplied and predicate is None:
+            return [], None, None, None
+    subject_norm = _norm(subject) if subject_supplied else None
+    predicate_norm = _norm(predicate) if predicate is not None else None
+    return None, None, subject_norm, predicate_norm
+
+
 def _valid_at(row, query):
     if query is None:
         return True
@@ -903,35 +948,56 @@ def _assert(path, actor, args):
         return _assert_response(db, row, chain, True, plan["conflict"], prev)
 
 
-def _unfiltered_asof_query(query_iso, known_iso, limit):
+def _asof_query(query_iso, known_iso, limit, subject_norm=None, predicate_norm=None):
     order = "ORDER BY a.subject_norm, a.predicate_norm, a.valid_from, a.assertion_id LIMIT ?"
+    filters = []
+    filter_params = []
+    if subject_norm is not None:
+        filters.append("a.subject_norm = ?")
+        filter_params.append(subject_norm)
+    if predicate_norm is not None:
+        filters.append("a.predicate_norm = ?")
+        filter_params.append(predicate_norm)
+    has_both_filters = subject_norm is not None and predicate_norm is not None
+
     if query_iso is None and known_iso is None:
+        conditions = [
+            *filters,
+            "NOT EXISTS ("
+            "SELECT 1 FROM chronicle_assertions nxt "
+            "WHERE nxt.supersedes = a.assertion_id"
+            ")",
+        ]
         sql = (
             "SELECT a.*, NULL AS superseded_by "
             "FROM chronicle_assertions a "
-            "WHERE NOT EXISTS ("
-            "SELECT 1 FROM chronicle_assertions nxt "
-            "WHERE nxt.supersedes = a.assertion_id"
-            ") "
+            f"WHERE {' AND '.join(conditions)} "
             f"{order}"
         )
-        return sql, (limit,)
+        return sql, (*filter_params, limit)
     if query_iso is not None and known_iso is None:
+        valid_from_cmp = "a.valid_from <= ?" if has_both_filters else "+a.valid_from <= ?"
+        conditions = [
+            *filters,
+            valid_from_cmp,
+            "(a.valid_to IS NULL OR a.valid_to > ?)",
+        ]
         sql = (
             "SELECT a.*, nxt.assertion_id AS superseded_by "
             "FROM chronicle_assertions a "
             "LEFT JOIN chronicle_assertions nxt ON nxt.supersedes = a.assertion_id "
-            "WHERE +a.valid_from <= ? AND (a.valid_to IS NULL OR a.valid_to > ?) "
+            f"WHERE {' AND '.join(conditions)} "
             f"{order}"
         )
-        return sql, (query_iso, query_iso, limit)
+        return sql, (*filter_params, query_iso, query_iso, limit)
     # Select the latest visible version at or before the effective time.
     # A later version blocks earlier ones even after it explicitly expires.
     # Full-chain valid_to and supersedes may describe a future correction.
-    conditions = ["a.recorded_at <= ?"]
-    params = [known_iso]
+    conditions = [*filters, "+a.recorded_at <= ?"]
+    params = [*filter_params, known_iso]
     if query_iso is not None:
-        conditions.extend(("+a.valid_from <= ?", "(a.explicit_valid_to IS NULL OR a.explicit_valid_to > ?)"))
+        valid_from_cmp = "a.valid_from <= ?" if has_both_filters else "+a.valid_from <= ?"
+        conditions.extend((valid_from_cmp, "(a.explicit_valid_to IS NULL OR a.explicit_valid_to > ?)"))
         params.extend((query_iso, query_iso))
     later = ["b.fact_id = a.fact_id", "b.recorded_at <= ?"]
     params.append(known_iso)
@@ -962,9 +1028,17 @@ def _asof(path, actor, args):
     with closing(_connect(path)) as db, db:
         _schema(db)
         _repair(db)
-        slots, single_id = _resolve_query(db, args, known_iso)
+        slots, single_id, subject_norm, predicate_norm = _resolve_asof_query(
+            db, args, known_iso
+        )
         if slots is None:
-            sql, params = _unfiltered_asof_query(query_iso, known_iso, limit)
+            sql, params = _asof_query(
+                query_iso,
+                known_iso,
+                limit,
+                subject_norm=subject_norm,
+                predicate_norm=predicate_norm,
+            )
             rows = [dict(r) for r in db.execute(sql, params)]
             if known is not None:
                 # Hydrate only the selected page, using the same projection

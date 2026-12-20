@@ -1,29 +1,149 @@
 // Keep ranked hits intact whenever possible, including their lookup keys.
+function isRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 export function contextBundle(response) {
   const envelope = Array.isArray(response) ? { results: response } : response;
   const seen = new Set();
+  let deduped = 0;
   const results = envelope.results.filter(({ category, id }) => {
     const key = JSON.stringify([category, String(id)]);
-    if (seen.has(key)) return false;
+    if (seen.has(key)) {
+      deduped += 1;
+      return false;
+    }
     seen.add(key);
     return true;
   });
-  return { ...envelope, results };
+  if (!isRecord(envelope.explanation)) {
+    return { ...envelope, results };
+  }
+  const prevDropped = isRecord(envelope.explanation.dropped) ? envelope.explanation.dropped : {};
+  const prevDedup = typeof prevDropped.context_dedup === "number" ? prevDropped.context_dedup : 0;
+  return {
+    ...envelope,
+    results,
+    explanation: {
+      ...envelope.explanation,
+      dropped: {
+        ...prevDropped,
+        context_dedup: prevDedup + deduped,
+      },
+    },
+  };
+}
+
+function formatScore(value) {
+  return String(Number(value.toFixed(3)));
+}
+
+function primaryScore(explanation) {
+  const keys = typeof explanation.ranked_by === "string" && explanation.ranked_by.startsWith("cross_encoder")
+    ? ["rerank_score", "cross_encoder_score", "hybrid_score", "vector_score", "text_score"]
+    : ["hybrid_score", "rerank_score", "cross_encoder_score", "vector_score", "text_score"];
+  for (const key of keys) {
+    if (typeof explanation[key] === "number" && Number.isFinite(explanation[key])) {
+      return explanation[key];
+    }
+  }
+  return null;
+}
+
+function formatHitExplanation(explanation) {
+  if (!isRecord(explanation)) return "";
+  const parts = [];
+  if (typeof explanation.matched_via === "string" && explanation.matched_via) {
+    parts.push(`via=${explanation.matched_via}`);
+  }
+  if (typeof explanation.ranked_by === "string" && explanation.ranked_by) {
+    parts.push(`rank=${explanation.ranked_by}`);
+  }
+  const score = primaryScore(explanation);
+  if (score !== null) {
+    parts.push(`score=${formatScore(score)}`);
+  }
+  return parts.length ? `(${parts.join(" ")})` : "";
+}
+
+function formatPartialLine(value) {
+  const failed = Array.isArray(value.failed_categories)
+    ? value.failed_categories.filter(Boolean)
+    : [];
+  const timedOut = Array.isArray(value.timed_out_categories)
+    ? value.timed_out_categories.filter(Boolean)
+    : [];
+  const parts = [];
+  if (failed.length) parts.push(`failed: ${failed.join(", ")}`);
+  if (timedOut.length) parts.push(`timed_out: ${timedOut.join(", ")}`);
+  return parts.length ? `[partial results: ${parts.join("; ")}]` : "[partial results]";
+}
+
+function formatExplanationFooter(explanation) {
+  if (!isRecord(explanation)) return "";
+  const flags = Object.entries(explanation)
+    .filter(([, val]) => val === true)
+    .map(([key]) => key);
+  const dropped = isRecord(explanation.dropped)
+    ? Object.entries(explanation.dropped)
+      .filter(([, count]) => typeof count === "number" && Number.isFinite(count) && count > 0)
+      .map(([key, count]) => `${key}=${count}`)
+    : [];
+  const sections = [];
+  if (flags.length) sections.push(flags.join(", "));
+  if (dropped.length) sections.push(`dropped: ${dropped.join(", ")}`);
+  return sections.length ? `[explain: ${sections.join("; ")}]` : "";
+}
+
+function formatTruncatedLine(value) {
+  const omitted = Number.isInteger(value.omitted_count) && value.omitted_count > 0
+    ? value.omitted_count
+    : 0;
+  return omitted > 0 ? `[truncated: omitted=${omitted}]` : "[truncated]";
 }
 
 function textOutput(value) {
   const rows = Array.isArray(value) ? value : value?.results;
   if (Array.isArray(rows) && rows.every(row => typeof row?.summary === "string" && row.category && row.id != null)) {
     const lines = rows.map(row => [
-      `[${row.category}/${row.id}]`, row.recorded_at, row.summary, row.provenance,
+      `[${row.category}/${row.id}]`,
+      row.recorded_at,
+      row.summary,
+      row.clipped ? "[clipped]" : "",
+      row.provenance,
+      formatHitExplanation(row.explanation),
     ].filter(Boolean).join(" "));
-    if (value.partial) lines.unshift("[partial results]");
-    if (value.truncated) lines.push("[truncated]");
+    if (value?.partial) lines.unshift(formatPartialLine(value));
+    const explainFooter = formatExplanationFooter(value?.explanation);
+    if (explainFooter) lines.push(explainFooter);
+    if (value?.truncated) lines.push(formatTruncatedLine(value));
     return lines.join("\n") || "No results";
   }
   if (typeof value === "string") return value;
   return Object.entries(value ?? {}).map(([key, item]) =>
     `${key}: ${typeof item === "string" ? item : JSON.stringify(item)}`).join("\n");
+}
+
+function pruneNullAndZero(obj) {
+  const pruned = {};
+  for (const [key, val] of Object.entries(obj)) {
+    if (val === null || val === undefined || val === 0) continue;
+    pruned[key] = val;
+  }
+  return pruned;
+}
+
+function updateEvictionCounts(bounded, omittedCount, baseTokenBudget, pruneZeros) {
+  bounded.omitted_count = omittedCount;
+  if (!isRecord(bounded.explanation)) return;
+  const tokenBudget = baseTokenBudget + omittedCount;
+  const dropped = isRecord(bounded.explanation.dropped) ? { ...bounded.explanation.dropped } : {};
+  if (pruneZeros && tokenBudget === 0) {
+    delete dropped.token_budget;
+  } else {
+    dropped.token_budget = tokenBudget;
+  }
+  bounded.explanation = { ...bounded.explanation, dropped };
 }
 
 export async function render(value, format, budget) {
@@ -39,23 +159,59 @@ export async function render(value, format, budget) {
   if (!Array.isArray(envelope?.results)) {
     throw new Error("response exceeds --max-tokens, reduce --limit or request a smaller range");
   }
+  const total = envelope.results.length;
+  const baseTokenBudget = isRecord(envelope.explanation) && isRecord(envelope.explanation.dropped)
+    && typeof envelope.explanation.dropped.token_budget === "number"
+    ? envelope.explanation.dropped.token_budget
+    : 0;
+  let pruneZeros = false;
   const bounded = { ...envelope, results: [], truncated: true };
+  if (isRecord(envelope.explanation)) {
+    bounded.explanation = {
+      ...envelope.explanation,
+      ...(isRecord(envelope.explanation.dropped) ? { dropped: { ...envelope.explanation.dropped } } : {}),
+    };
+  }
+  updateEvictionCounts(bounded, total, baseTokenBudget, pruneZeros);
+  if (!fits(serialize(bounded)) && isRecord(bounded.explanation)) {
+    pruneZeros = true;
+    const prunedExplanation = { ...bounded.explanation };
+    if (isRecord(prunedExplanation.scope)) {
+      prunedExplanation.scope = pruneNullAndZero(prunedExplanation.scope);
+    }
+    if (isRecord(prunedExplanation.dropped)) {
+      prunedExplanation.dropped = pruneNullAndZero(prunedExplanation.dropped);
+    }
+    bounded.explanation = prunedExplanation;
+    updateEvictionCounts(bounded, total, baseTokenBudget, pruneZeros);
+    if (!fits(serialize(bounded))) {
+      const { scope: _scope, ...rest } = bounded.explanation;
+      bounded.explanation = { ...rest, compacted: true };
+      updateEvictionCounts(bounded, total, baseTokenBudget, pruneZeros);
+    }
+  }
   if (!fits(serialize(bounded))) throw new Error("increase --max-tokens to fit result metadata");
   for (const hit of envelope.results) {
     bounded.results.push(hit);
+    updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
     if (fits(serialize(bounded))) continue;
     bounded.results.pop();
+    updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
     if (typeof hit?.summary === "string" && hit.summary.length <= 1024) {
       const chars = [...hit.summary];
-      let low = 0, high = chars.length;
+      let low = 0, high = Math.max(0, chars.length - 1);
       while (low < high) {
         const mid = Math.ceil((low + high) / 2);
-        bounded.results.push({ ...hit, summary: chars.slice(0, mid).join("") + "…" });
+        bounded.results.push({ ...hit, summary: chars.slice(0, mid).join("") + "…", clipped: true });
+        updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
         if (fits(serialize(bounded))) low = mid;
         else high = mid - 1;
         bounded.results.pop();
       }
-      if (low) bounded.results.push({ ...hit, summary: chars.slice(0, low).join("") + "…" });
+      if (low) {
+        bounded.results.push({ ...hit, summary: chars.slice(0, low).join("") + "…", clipped: true });
+      }
+      updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
     }
     break;
   }

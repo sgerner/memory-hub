@@ -5,6 +5,8 @@ import math
 import os
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -69,6 +71,7 @@ class ObsidianWorkerTests(unittest.TestCase):
                 patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
                 patch.object(worker, "STATE_PATH", str(state_path)),
                 patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "OBSIDIAN_MEMORY_CONCURRENCY", 1),
                 patch.object(worker.session, "post", side_effect=fake_post),
             ):
                 with self.assertRaises(SystemExit):
@@ -121,19 +124,23 @@ class ObsidianWorkerTests(unittest.TestCase):
             stored_paths = []
             bad_path = {"value": None}
             remember_calls = {"count": 0}
+            post_lock = threading.Lock()
 
             def fake_post(url, json=None, timeout=35):
                 if url.endswith("/delete"):
-                    deleted_ids.append(json["id"])
+                    with post_lock:
+                        deleted_ids.append(json["id"])
                     return _FakeResponse(200, {"success": True})
                 if url.endswith("/remember"):
-                    remember_calls["count"] += 1
-                    file_path = json["metadata"]["file_path"]
-                    if remember_calls["count"] == 1:
-                        bad_path["value"] = file_path
-                        return _FakeResponse(422, {"detail": "validation error"})
-                    stored_paths.append(file_path)
-                    return _FakeResponse(200, {"memory": {"id": f"obs-{remember_calls['count']}"}})
+                    with post_lock:
+                        remember_calls["count"] += 1
+                        call_num = remember_calls["count"]
+                        file_path = json["metadata"]["file_path"]
+                        if call_num == 1:
+                            bad_path["value"] = file_path
+                            return _FakeResponse(422, {"detail": "validation error"})
+                        stored_paths.append(file_path)
+                    return _FakeResponse(200, {"memory": {"id": f"obs-{call_num}"}})
                 raise AssertionError(f"Unexpected URL: {url}")
 
             with (
@@ -195,6 +202,7 @@ class ObsidianWorkerTests(unittest.TestCase):
                         patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
                         patch.object(worker, "STATE_PATH", str(state_path)),
                         patch.object(worker, "STATUS_PATH", str(status_path)),
+                        patch.object(worker, "OBSIDIAN_MEMORY_CONCURRENCY", 1),
                         patch.object(worker.session, "post", side_effect=fake_post),
                     ):
                         worker.scan_directory({"content_limit": 100000, "vault_path": ""})
@@ -621,6 +629,7 @@ class ObsidianWorkerTests(unittest.TestCase):
                 patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
                 patch.object(worker, "STATE_PATH", str(state_path)),
                 patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "OBSIDIAN_MEMORY_CONCURRENCY", 1),
                 patch.object(worker, "delete_from_memory", side_effect=fake_delete),
             ):
                 with self.assertRaises(SystemExit):
@@ -1100,6 +1109,305 @@ class ObsidianWorkerTests(unittest.TestCase):
             self.assertEqual(status["status"], "idle")
             self.assertEqual(status["items_deleted"], 2)
             self.assertEqual(status["details"], {"skipped_roots": [], "protected_files": 0, "failed_files": []})
+
+    def test_default_concurrency_and_http_adapter_pool_sizing(self):
+        import requests
+        from requests.adapters import HTTPAdapter
+
+        self.assertEqual(worker.OBSIDIAN_MEMORY_CONCURRENCY, 8)
+        self.assertEqual(worker._resolve_memory_concurrency(0), 1)
+        self.assertEqual(worker._resolve_memory_concurrency(-5), 1)
+        self.assertEqual(worker._resolve_memory_concurrency("invalid"), 8)
+
+        for scheme in ("http://example.test", "https://example.test"):
+            adapter = worker.session.get_adapter(scheme)
+            self.assertIsInstance(adapter, HTTPAdapter)
+            self.assertGreaterEqual(adapter._pool_connections, max(10, worker.OBSIDIAN_MEMORY_CONCURRENCY))
+            self.assertGreaterEqual(adapter._pool_maxsize, max(10, worker.OBSIDIAN_MEMORY_CONCURRENCY))
+
+        custom_session = requests.Session()
+        worker._configure_session_pool(custom_session, 16)
+        for scheme in ("http://example.test", "https://example.test"):
+            adapter = custom_session.get_adapter(scheme)
+            self.assertEqual(adapter._pool_connections, 16)
+            self.assertEqual(adapter._pool_maxsize, 16)
+
+        small_session = requests.Session()
+        worker._configure_session_pool(small_session, 4)
+        for scheme in ("http://example.test", "https://example.test"):
+            adapter = small_session.get_adapter(scheme)
+            self.assertEqual(adapter._pool_connections, 10)
+            self.assertEqual(adapter._pool_maxsize, 10)
+
+    def test_concurrent_pushes_and_deletes_overlap_within_pool_limit(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_dir = Path(tmpdir) / "obsidian"
+            vault_dir.mkdir()
+            n_push = 24
+            for idx in range(n_push):
+                (vault_dir / f"note_{idx:03d}.md").write_text(f"# Note {idx}\nBody", encoding="utf-8")
+
+            n_delete = 16
+            initial_state = {
+                str(vault_dir / f"gone_{idx:03d}.md"): {"mtime": 100.0, "id": f"obs-gone-{idx}"}
+                for idx in range(n_delete)
+            }
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps(initial_state), encoding="utf-8")
+            status_path = Path(tmpdir) / "status" / "obsidian-worker.json"
+
+            lock = threading.Lock()
+            push_in_flight = 0
+            max_push_in_flight = 0
+            delete_in_flight = 0
+            max_delete_in_flight = 0
+            id_counter = 0
+
+            def fake_post(url, json=None, timeout=35):
+                nonlocal push_in_flight, max_push_in_flight, delete_in_flight, max_delete_in_flight, id_counter
+                if url.endswith("/remember"):
+                    with lock:
+                        push_in_flight += 1
+                        max_push_in_flight = max(max_push_in_flight, push_in_flight)
+                        id_counter += 1
+                        mem_id = f"obs-{id_counter}"
+                    try:
+                        time.sleep(0.02)
+                        return _FakeResponse(200, {"memory": {"id": mem_id}})
+                    finally:
+                        with lock:
+                            push_in_flight -= 1
+                if url.endswith("/delete"):
+                    with lock:
+                        delete_in_flight += 1
+                        max_delete_in_flight = max(max_delete_in_flight, delete_in_flight)
+                    try:
+                        time.sleep(0.02)
+                        return _FakeResponse(200, {"success": True})
+                    finally:
+                        with lock:
+                            delete_in_flight -= 1
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            with (
+                patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "OBSIDIAN_MEMORY_CONCURRENCY", 8),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                started = time.perf_counter()
+                worker.scan_directory({"content_limit": 100000, "vault_path": ""})
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+
+            self.assertGreater(max_push_in_flight, 1)
+            self.assertLessEqual(max_push_in_flight, 8)
+            self.assertGreater(max_delete_in_flight, 1)
+            self.assertLessEqual(max_delete_in_flight, 8)
+            # Sequential would take at least (24 + 16) * 20 ms = 800 ms.
+            self.assertLess(elapsed_ms, 400.0, f"Concurrent scan took {elapsed_ms:.1f} ms")
+
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved), n_push)
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["status"], "idle")
+            self.assertEqual(status["items_processed"], n_push)
+            self.assertEqual(status["items_deleted"], n_delete)
+
+    def test_concurrency_one_runs_sequentially_without_spawning_thread_pool(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_dir = Path(tmpdir) / "obsidian"
+            vault_dir.mkdir()
+            (vault_dir / "a.md").write_text("# A", encoding="utf-8")
+            (vault_dir / "b.md").write_text("# B", encoding="utf-8")
+            removed = str(vault_dir / "removed.md")
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps({removed: {"mtime": 100.0, "id": "obs-old"}}), encoding="utf-8")
+            status_path = Path(tmpdir) / "status" / "obsidian-worker.json"
+
+            counter = {"n": 0}
+
+            def fake_post(url, json=None, timeout=35):
+                if url.endswith("/delete"):
+                    return _FakeResponse(200, {"success": True})
+                counter["n"] += 1
+                return _FakeResponse(200, {"memory": {"id": f"obs-{counter['n']}"}})
+
+            with (
+                patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "OBSIDIAN_MEMORY_CONCURRENCY", 1),
+                patch.object(
+                    worker.concurrent.futures,
+                    "ThreadPoolExecutor",
+                    side_effect=AssertionError("ThreadPoolExecutor must not be spawned when concurrency=1"),
+                ),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                worker.scan_directory({"content_limit": 100000, "vault_path": ""})
+
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["status"], "idle")
+            self.assertEqual(status["items_processed"], 2)
+            self.assertEqual(status["items_deleted"], 1)
+
+    def test_concurrent_transient_failure_stops_submissions_persists_completed_and_skips_deletions(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_dir = Path(tmpdir) / "obsidian"
+            vault_dir.mkdir()
+            for idx in range(20):
+                (vault_dir / f"note_{idx:03d}.md").write_text(f"# Note {idx}", encoding="utf-8")
+            removed = str(vault_dir / "removed.md")
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps({removed: {"mtime": 100.0, "id": "obs-removed"}}), encoding="utf-8")
+            status_path = Path(tmpdir) / "status" / "obsidian-worker.json"
+
+            lock = threading.Lock()
+            calls = 0
+
+            def fake_post(url, json=None, timeout=35):
+                nonlocal calls
+                if url.endswith("/delete"):
+                    raise AssertionError("Deletions must be skipped after transient failure")
+                with lock:
+                    calls += 1
+                    n = calls
+                time.sleep(0.01)
+                if n <= 2:
+                    return _FakeResponse(200, {"memory": {"id": f"obs-ok-{n}"}})
+                return _FakeResponse(503, {"detail": "backend overloaded"})
+
+            with (
+                patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "OBSIDIAN_MEMORY_CONCURRENCY", 4),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                worker.scan_directory({"content_limit": 100000, "vault_path": ""})
+
+            self.assertLess(calls, 20)
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIn(removed, saved)
+            committed = [entry for path, entry in saved.items() if path != removed and not entry.get("pending")]
+            self.assertEqual(len(committed), 2)
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(status["status"], "deferred")
+            self.assertEqual(status["items_processed"], 2)
+            self.assertIn("503", status["last_error"])
+
+    def test_concurrent_shutdown_stops_submissions_persists_completed_and_skips_deletions(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_dir = Path(tmpdir) / "obsidian"
+            vault_dir.mkdir()
+            for idx in range(20):
+                (vault_dir / f"note_{idx:03d}.md").write_text(f"# Note {idx}", encoding="utf-8")
+            removed = str(vault_dir / "removed.md")
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps({removed: {"mtime": 100.0, "id": "obs-removed"}}), encoding="utf-8")
+            status_path = Path(tmpdir) / "status" / "obsidian-worker.json"
+
+            lock = threading.Lock()
+            calls = 0
+
+            def fake_post(url, json=None, timeout=35):
+                nonlocal calls
+                if url.endswith("/delete"):
+                    raise AssertionError("Deletions must be skipped on shutdown")
+                with lock:
+                    calls += 1
+                    n = calls
+                    if n == 3:
+                        worker._shutdown_requested = True
+                time.sleep(0.01)
+                return _FakeResponse(200, {"memory": {"id": f"obs-ok-{n}"}})
+
+            with (
+                patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "OBSIDIAN_MEMORY_CONCURRENCY", 4),
+                patch.object(worker, "_shutdown_requested", False),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                worker.scan_directory({"content_limit": 100000, "vault_path": ""})
+
+            self.assertLess(calls, 20)
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIn(removed, saved)
+            committed = [entry for path, entry in saved.items() if path != removed and not entry.get("pending")]
+            self.assertEqual(len(committed), calls)
+
+    def test_concurrent_pending_sidecar_recorded_before_remember_and_404_recreate(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_dir = Path(tmpdir) / "obsidian"
+            vault_dir.mkdir()
+            new_paths = []
+            recreate_paths = []
+            initial_state = {}
+            for idx in range(4):
+                p = vault_dir / f"new_{idx}.md"
+                p.write_text(f"# New {idx}", encoding="utf-8")
+                new_paths.append(str(p))
+            for idx in range(4):
+                p = vault_dir / f"stale_{idx}.md"
+                p.write_text(f"# Stale {idx}", encoding="utf-8")
+                os.utime(p, (2000, 2000))
+                recreate_paths.append(str(p))
+                initial_state[str(p)] = {"mtime": 1000.0, "id": f"stale-id-{idx}"}
+
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps(initial_state), encoding="utf-8")
+            status_path = Path(tmpdir) / "status" / "obsidian-worker.json"
+            pending_sidecar = state_path.parent / "state.pending"
+
+            lock = threading.Lock()
+            seen_pending_before_remember = {}
+            counter = 0
+
+            def fake_post(url, json=None, timeout=35):
+                nonlocal counter
+                file_path = json["metadata"]["file_path"]
+                if url.endswith("/update"):
+                    return _FakeResponse(404, {"detail": "not found"})
+                if url.endswith("/remember"):
+                    pending_lines = (
+                        [json_loads(line) for line in pending_sidecar.read_text(encoding="utf-8").splitlines() if line.strip()]
+                        if pending_sidecar.exists()
+                        else []
+                    )
+                    with lock:
+                        seen_pending_before_remember[file_path] = file_path in pending_lines
+                        counter += 1
+                        mem_id = f"obs-new-{counter}"
+                    time.sleep(0.01)
+                    return _FakeResponse(200, {"memory": {"id": mem_id}})
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            json_loads = json.loads
+            with (
+                patch.object(worker, "OBSIDIAN_DIR", str(vault_dir)),
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "OBSIDIAN_MEMORY_CONCURRENCY", 4),
+                patch.object(worker, "STATE_FLUSH_INTERVAL", 50),
+                patch.object(worker, "STATE_FLUSH_MAX_SECONDS", 60.0),
+                patch.object(worker.session, "post", side_effect=fake_post),
+            ):
+                worker.scan_directory({"content_limit": 100000, "vault_path": ""})
+
+            all_paths = set(new_paths + recreate_paths)
+            self.assertEqual(set(seen_pending_before_remember.keys()), all_paths)
+            self.assertTrue(all(seen_pending_before_remember.values()))
+            self.assertFalse(pending_sidecar.exists())
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(set(saved.keys()), all_paths)
 
 
 if __name__ == "__main__":

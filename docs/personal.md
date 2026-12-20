@@ -101,7 +101,7 @@ Check the runtime can call work brief with an empty args object. It returns unre
 Use Python 3.10+ as the state owner with private, trusted source and target directories.
 
 ```sh
-stamp="$(date +%Y%m%d-%H%M%S)"
+stamp="$(date -u +%Y%m%d-%H%M%S)"
 snapshot="$HUB_HOME/snapshots/$stamp"
 python3 scripts/backup-personal-state.py backup "$HUB_HOME/state" "$snapshot"
 python3 scripts/backup-personal-state.py verify "$snapshot"
@@ -240,8 +240,12 @@ before the second machine has verified that copy. Check both timestamps.
 
 The operations feed tests checksums and SQLite integrity on the newest
 personal snapshot. It separately checks age of database dump staging and
-source worker successes from `HUB_STATUS_DIR` (default
-`~/opt/appdata/memory-hub/status`), dead letters and the live event queue.
+source worker successes from `HUB_STATUS_DIR` when set, otherwise
+`${MEMORY_DATA_DIR}/status` (from the environment or `.env`), falling back to
+`~/opt/appdata/memory-hub/status` if that directory exists, plus dead letters
+and the live event queue. When no status directory is configured or present,
+the operations feed reports `partial` coverage and skips database dump and
+worker status checks without withdrawing earlier findings.
 The database dump status only confirms staging. It cannot prove a PostgreSQL
 restore or an offsite copy of that dump. The off-host receipt covers personal
 state, workspace and the included mail journal only.

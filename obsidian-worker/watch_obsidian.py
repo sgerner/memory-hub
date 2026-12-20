@@ -1,3 +1,5 @@
+import concurrent.futures
+import contextlib
 import errno
 import io
 import json
@@ -5,6 +7,7 @@ import logging
 import os
 import signal
 import stat
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,7 +51,17 @@ def _parse_non_negative_float_env(name, default):
 
 STATE_FLUSH_INTERVAL = _parse_positive_int_env("STATE_FLUSH_INTERVAL", 50)
 STATE_FLUSH_MAX_SECONDS = _parse_non_negative_float_env("STATE_FLUSH_MAX_SECONDS", 5.0)
+OBSIDIAN_MEMORY_CONCURRENCY = _parse_positive_int_env("OBSIDIAN_MEMORY_CONCURRENCY", 8)
 _shutdown_requested = False
+_TASK_CANCELLED = object()
+
+
+def _resolve_memory_concurrency(concurrency=None):
+    raw = OBSIDIAN_MEMORY_CONCURRENCY if concurrency is None else concurrency
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 8
 
 PUSH_OK = "ok"
 PERMANENT_FAILURE = "permanent"
@@ -105,7 +118,21 @@ def _response_error_detail(response, status_code):
         return f"HTTP {status_code}: {text.strip()[:200]}"
     return f"HTTP {status_code}"
 
+def _configure_session_pool(target_session, pool_size):
+    try:
+        from requests.adapters import HTTPAdapter
+    except Exception:
+        return
+    if not hasattr(target_session, "mount"):
+        return
+    effective_pool_size = max(10, int(pool_size))
+    adapter = HTTPAdapter(pool_connections=effective_pool_size, pool_maxsize=effective_pool_size)
+    target_session.mount("http://", adapter)
+    target_session.mount("https://", adapter)
+
+
 session = requests.Session()
+_configure_session_pool(session, OBSIDIAN_MEMORY_CONCURRENCY)
 session.headers.update({"Authorization": f"Bearer {os.getenv('AGENTMEMORY_TOKEN', '')}"})
 
 
@@ -795,6 +822,101 @@ def scan_directory(settings):
     updated_count = 0
     failed_files = []
     checkpointer = StateCheckpointer(state, on_flush=_clear_pending_sidecar)
+    state_lock = threading.RLock()
+    stop_submitting = threading.Event()
+    concurrency = _resolve_memory_concurrency()
+    transient_error = None
+
+    def mark_pending(path):
+        with state_lock:
+            state[path] = {"mtime": 0, "id": None, "pending": True}
+            try:
+                _append_pending_path(path)
+            except OSError as exc:
+                logger.warning(
+                    "Could not append pending path %s to sidecar (%s); falling back to immediate state flush",
+                    path,
+                    exc,
+                )
+                checkpointer.flush(force=True)
+
+    def process_note_task(file_path, mtime, previous_memory_id):
+        if stop_submitting.is_set() or _shutdown_requested:
+            return _TASK_CANCELLED
+        content = read_safe_text_file(OBSIDIAN_DIR, file_path)
+        if content is None:
+            return None
+        if stop_submitting.is_set() or _shutdown_requested:
+            return _TASK_CANCELLED
+        result = push_to_memory(
+            file_path,
+            content,
+            mtime,
+            settings["content_limit"],
+            previous_memory_id,
+            on_before_remember=lambda path=file_path: mark_pending(path),
+        )
+        if result.status not in (PUSH_OK, PERMANENT_FAILURE):
+            stop_submitting.set()
+        return result
+
+    def apply_push_result(file_path, mtime, result):
+        nonlocal updated_count, transient_error
+        if result is None or result is _TASK_CANCELLED:
+            return
+        if result.status == PUSH_OK and result.memory_id:
+            with state_lock:
+                state[file_path] = {"mtime": mtime, "id": result.memory_id}
+                updated_count += 1
+                checkpointer.mark_dirty()
+        elif result.status == PERMANENT_FAILURE:
+            with state_lock:
+                if state_is_pending(state.get(file_path)):
+                    state.pop(file_path, None)
+                    checkpointer.mark_dirty()
+            failed_files.append({"path": file_path, "error": result.error})
+            logger.error(
+                "Skipping note %s after permanent backend error: %s",
+                file_path,
+                result.error,
+            )
+        else:
+            stop_submitting.set()
+            if transient_error is None:
+                transient_error = result.error
+
+    def drain_push_futures(in_flight, wait_all=False):
+        while in_flight:
+            done, _ = concurrent.futures.wait(
+                in_flight,
+                return_when=(
+                    concurrent.futures.ALL_COMPLETED
+                    if wait_all
+                    else concurrent.futures.FIRST_COMPLETED
+                ),
+            )
+            base_exc = None
+            for fut in done:
+                file_path, mtime = in_flight.pop(fut)
+                try:
+                    result = fut.result()
+                except Exception as exc:
+                    logger.error("Error processing %s: %s", file_path, exc)
+                    continue
+                except BaseException as exc:
+                    if base_exc is None:
+                        base_exc = exc
+                    continue
+                apply_push_result(file_path, mtime, result)
+            if base_exc is not None:
+                raise base_exc
+            if not wait_all:
+                break
+
+    def delete_note_task(missing_file, memory_id):
+        if _shutdown_requested:
+            return None
+        return delete_from_memory(missing_file, memory_id)
 
     def handle_walk_error(exc):
         failed_path = exc.filename or vault_root
@@ -805,173 +927,220 @@ def scan_directory(settings):
         )
         protected_roots[failed_path] = "walk_error"
 
+    executor_cm = (
+        concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
+        if concurrency > 1
+        else contextlib.nullcontext(None)
+    )
+
     try:
-        try:
-            for root, dirs, files in os.walk(vault_root, followlinks=False, onerror=handle_walk_error):
-                if _shutdown_requested:
-                    break
-                if any(part.startswith(".") for part in root.split(os.sep)):
-                    dirs[:] = []
+        with executor_cm as executor:
+            in_flight_pushes = {}
+            try:
+                for root, dirs, files in os.walk(vault_root, followlinks=False, onerror=handle_walk_error):
+                    if _shutdown_requested or stop_submitting.is_set():
+                        break
+                    if any(part.startswith(".") for part in root.split(os.sep)):
+                        dirs[:] = []
+                        continue
+                    safe_dirs = []
+                    for dirname in dirs:
+                        dir_path = os.path.join(root, dirname)
+                        try:
+                            dir_stat = os.lstat(dir_path)
+                        except OSError as exc:
+                            logger.warning(
+                                "Error inspecting Obsidian vault directory %s (%s). Protecting tracked notes under this path.",
+                                dir_path,
+                                exc,
+                            )
+                            protected_roots[dir_path] = "walk_error"
+                            continue
+                        if not stat.S_ISDIR(dir_stat.st_mode):
+                            logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)
+                            continue
+                        safe_dirs.append(dirname)
+                    dirs[:] = safe_dirs
+                    for filename in files:
+                        if _shutdown_requested or stop_submitting.is_set():
+                            break
+                        if not filename.endswith(".md"):
+                            continue
+                        file_path = os.path.join(root, filename)
+                        try:
+                            file_stat = os.lstat(file_path)
+                        except FileNotFoundError:
+                            logger.warning("Obsidian note %s vanished during scan", file_path)
+                            continue
+                        except OSError as exc:
+                            logger.warning(
+                                "Error inspecting Obsidian note %s (%s). Protecting tracked note from deletion.",
+                                file_path,
+                                exc,
+                            )
+                            protected_files.add(file_path)
+                            continue
+                        if not stat.S_ISREG(file_stat.st_mode):
+                            logger.warning("Skipping symlinked or out-of-root file %s", file_path)
+                            continue
+                        current_files.add(file_path)
+                        try:
+                            mtime = file_stat.st_mtime
+                            with state_lock:
+                                previous = state.get(file_path)
+                            if previous is not None and not state_is_pending(previous) and state_mtime(previous) >= mtime:
+                                continue
+                            previous_memory_id = state_id(previous)
+                            if executor is None:
+                                result = process_note_task(file_path, mtime, previous_memory_id)
+                                apply_push_result(file_path, mtime, result)
+                            else:
+                                while len(in_flight_pushes) >= concurrency:
+                                    drain_push_futures(in_flight_pushes, wait_all=False)
+                                if _shutdown_requested or stop_submitting.is_set():
+                                    break
+                                fut = executor.submit(process_note_task, file_path, mtime, previous_memory_id)
+                                in_flight_pushes[fut] = (file_path, mtime)
+                        except Exception as exc:
+                            logger.error("Error processing %s: %s", file_path, exc)
+            except OSError as exc:
+                logger.warning(
+                    "Error walking Obsidian vault %s (%s). Protecting tracked notes under this root.",
+                    vault_root,
+                    exc,
+                )
+                protected_roots[vault_root] = "walk_error"
+            finally:
+                if in_flight_pushes:
+                    drain_push_futures(in_flight_pushes, wait_all=True)
+
+            if transient_error is not None or stop_submitting.is_set():
+                if not _shutdown_requested:
+                    with state_lock:
+                        checkpointer.flush()
+                    logger.warning("Memory backend is busy; deferring remaining notes until the next scan.")
+                    finished_at = utc_now()
+                    save_status(
+                        {
+                            "service": "obsidian-worker",
+                            "status": "deferred",
+                            "last_cycle_started_at": cycle_started_at,
+                            "last_cycle_finished_at": finished_at,
+                            "last_error": transient_error,
+                            "items_processed": updated_count,
+                            "source": vault_root,
+                            "details": {
+                                "failed_files": failed_files,
+                            },
+                            "updated_at": finished_at,
+                        }
+                    )
+                    return
+
+            if _shutdown_requested:
+                logger.info("Shutdown requested during scan; skipping deletion phase and flushing state.")
+                return
+
+            deleted_count = 0
+            protected_count = 0
+            with state_lock:
+                missing = set(state) - current_files
+                total_tracked = len(state)
+            if len(missing) > 20 and len(missing) > total_tracked * 0.1:
+                logger.warning("Protecting %d notes after unusually large disappearance", len(missing))
+                protected_count = len(missing)
+                missing.clear()
+
+            deletable = []
+            for missing_file in missing:
+                if missing_file in protected_files or any(is_path_under_root(missing_file, root) for root in protected_roots):
+                    protected_count += 1
                     continue
-                safe_dirs = []
-                for dirname in dirs:
-                    dir_path = os.path.join(root, dirname)
-                    try:
-                        dir_stat = os.lstat(dir_path)
-                    except OSError as exc:
-                        logger.warning(
-                            "Error inspecting Obsidian vault directory %s (%s). Protecting tracked notes under this path.",
-                            dir_path,
-                            exc,
-                        )
-                        protected_roots[dir_path] = "walk_error"
-                        continue
-                    if not stat.S_ISDIR(dir_stat.st_mode):
-                        logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)
-                        continue
-                    safe_dirs.append(dirname)
-                dirs[:] = safe_dirs
-                for filename in files:
+                with state_lock:
+                    mem_id = state_id(state[missing_file])
+                deletable.append((missing_file, mem_id))
+
+            if executor is None:
+                for missing_file, mem_id in deletable:
                     if _shutdown_requested:
                         break
-                    if not filename.endswith(".md"):
-                        continue
-                    file_path = os.path.join(root, filename)
-                    try:
-                        file_stat = os.lstat(file_path)
-                    except FileNotFoundError:
-                        logger.warning("Obsidian note %s vanished during scan", file_path)
-                        continue
-                    except OSError as exc:
-                        logger.warning(
-                            "Error inspecting Obsidian note %s (%s). Protecting tracked note from deletion.",
-                            file_path,
-                            exc,
-                        )
-                        protected_files.add(file_path)
-                        continue
-                    if not stat.S_ISREG(file_stat.st_mode):
-                        logger.warning("Skipping symlinked or out-of-root file %s", file_path)
-                        continue
-                    current_files.add(file_path)
-                    try:
-                        mtime = file_stat.st_mtime
-                        previous = state.get(file_path)
-                        if previous is not None and not state_is_pending(previous) and state_mtime(previous) >= mtime:
-                            continue
-                        content = read_safe_text_file(OBSIDIAN_DIR, file_path)
-                        if content is None:
-                            continue
-
-                        def mark_pending(path=file_path):
-                            state[path] = {"mtime": 0, "id": None, "pending": True}
-                            try:
-                                _append_pending_path(path)
-                            except OSError as exc:
-                                logger.warning(
-                                    "Could not append pending path %s to sidecar (%s); falling back to immediate state flush",
-                                    path,
-                                    exc,
-                                )
-                                checkpointer.flush(force=True)
-
-                        result = push_to_memory(
-                            file_path,
-                            content,
-                            mtime,
-                            settings["content_limit"],
-                            state_id(previous),
-                            on_before_remember=mark_pending,
-                        )
-                        if result.status == PUSH_OK and result.memory_id:
-                            state[file_path] = {"mtime": mtime, "id": result.memory_id}
-                            updated_count += 1
+                    if delete_from_memory(missing_file, mem_id):
+                        with state_lock:
+                            del state[missing_file]
+                            deleted_count += 1
                             checkpointer.mark_dirty()
-                        elif result.status == PERMANENT_FAILURE:
-                            if state_is_pending(state.get(file_path)):
-                                state.pop(file_path, None)
-                                checkpointer.mark_dirty()
-                            failed_files.append({"path": file_path, "error": result.error})
-                            logger.error(
-                                "Skipping note %s after permanent backend error: %s",
-                                file_path,
-                                result.error,
-                            )
-                            continue
-                        else:
-                            checkpointer.flush()
-                            logger.warning("Memory backend is busy; deferring remaining notes until the next scan.")
-                            finished_at = utc_now()
-                            save_status(
-                                {
-                                    "service": "obsidian-worker",
-                                    "status": "deferred",
-                                    "last_cycle_started_at": cycle_started_at,
-                                    "last_cycle_finished_at": finished_at,
-                                    "last_error": result.error,
-                                    "items_processed": updated_count,
-                                    "source": vault_root,
-                                    "details": {
-                                        "failed_files": failed_files,
-                                    },
-                                    "updated_at": finished_at,
-                                }
-                            )
-                            return
-                    except Exception as exc:
-                        logger.error("Error processing %s: %s", file_path, exc)
-        except OSError as exc:
-            logger.warning(
-                "Error walking Obsidian vault %s (%s). Protecting tracked notes under this root.",
-                vault_root,
-                exc,
+            else:
+                in_flight_deletes = {}
+
+                def drain_delete_futures(wait_all=False):
+                    nonlocal deleted_count
+                    while in_flight_deletes:
+                        done, _ = concurrent.futures.wait(
+                            in_flight_deletes,
+                            return_when=(
+                                concurrent.futures.ALL_COMPLETED
+                                if wait_all
+                                else concurrent.futures.FIRST_COMPLETED
+                            ),
+                        )
+                        base_exc = None
+                        for fut in done:
+                            missing_file = in_flight_deletes.pop(fut)
+                            try:
+                                deleted = fut.result()
+                            except BaseException as exc:
+                                if base_exc is None:
+                                    base_exc = exc
+                                continue
+                            if deleted:
+                                with state_lock:
+                                    del state[missing_file]
+                                    deleted_count += 1
+                                    checkpointer.mark_dirty()
+                        if base_exc is not None:
+                            raise base_exc
+                        if not wait_all:
+                            break
+
+                try:
+                    for missing_file, mem_id in deletable:
+                        if _shutdown_requested:
+                            break
+                        while len(in_flight_deletes) >= concurrency:
+                            drain_delete_futures(wait_all=False)
+                        if _shutdown_requested:
+                            break
+                        fut = executor.submit(delete_note_task, missing_file, mem_id)
+                        in_flight_deletes[fut] = missing_file
+                finally:
+                    if in_flight_deletes:
+                        drain_delete_futures(wait_all=True)
+
+            with state_lock:
+                checkpointer.flush()
+            logger.info("Scan complete. %s notes updated. %s deleted.", updated_count, deleted_count)
+            finished_at = utc_now()
+            save_status(
+                {
+                    "service": "obsidian-worker",
+                    "status": "idle",
+                    "last_cycle_started_at": cycle_started_at,
+                    "last_cycle_finished_at": finished_at,
+                    "last_success_at": finished_at,
+                    "items_processed": updated_count,
+                    "items_deleted": deleted_count,
+                    "source": vault_root,
+                    "details": {
+                        "skipped_roots": skipped_roots_details(),
+                        "protected_files": protected_count,
+                        "failed_files": failed_files,
+                    },
+                    "updated_at": finished_at,
+                }
             )
-            protected_roots[vault_root] = "walk_error"
-
-        if _shutdown_requested:
-            logger.info("Shutdown requested during scan; skipping deletion phase and flushing state.")
-            return
-
-        deleted_count = 0
-        protected_count = 0
-        missing = set(state) - current_files
-        if len(missing) > 20 and len(missing) > len(state) * 0.1:
-            logger.warning("Protecting %d notes after unusually large disappearance", len(missing))
-            protected_count = len(missing)
-            missing.clear()
-        for missing_file in missing:
-            if _shutdown_requested:
-                break
-            if missing_file in protected_files or any(is_path_under_root(missing_file, root) for root in protected_roots):
-                protected_count += 1
-                continue
-            if delete_from_memory(missing_file, state_id(state[missing_file])):
-                del state[missing_file]
-                deleted_count += 1
-                checkpointer.mark_dirty()
-        checkpointer.flush()
-        logger.info("Scan complete. %s notes updated. %s deleted.", updated_count, deleted_count)
-        finished_at = utc_now()
-        save_status(
-            {
-                "service": "obsidian-worker",
-                "status": "idle",
-                "last_cycle_started_at": cycle_started_at,
-                "last_cycle_finished_at": finished_at,
-                "last_success_at": finished_at,
-                "items_processed": updated_count,
-                "items_deleted": deleted_count,
-                "source": vault_root,
-                "details": {
-                    "skipped_roots": skipped_roots_details(),
-                    "protected_files": protected_count,
-                    "failed_files": failed_files,
-                },
-                "updated_at": finished_at,
-            }
-        )
     finally:
-        checkpointer.flush()
+        with state_lock:
+            checkpointer.flush()
 
 
 def main():

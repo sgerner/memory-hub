@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import signal
 import time
 from datetime import datetime, timezone
 
@@ -1086,6 +1087,9 @@ class RateLimiter:
         self._lock = asyncio.Lock()
         self._last_call = 0.0
 
+    def update_rate(self, requests_per_minute: int) -> None:
+        self.min_interval = 60.0 / max(1, requests_per_minute)
+
     async def wait(self):
         if self.min_interval <= 0:
             return
@@ -1095,6 +1099,47 @@ class RateLimiter:
             if wait > 0:
                 await asyncio.sleep(wait)
             self._last_call = time.time()
+
+
+class WorkerRuntime:
+    def __init__(
+        self,
+        fallback_requests_per_minute: int = 4,
+        nvidia_requests_per_minute: int = NVIDIA_REQUESTS_PER_MINUTE,
+    ):
+        self.session: aiohttp.ClientSession | None = None
+        self.connector_limit: int | None = None
+        self.fallback_limiter = RateLimiter(fallback_requests_per_minute)
+        self.nvidia_limiter = RateLimiter(nvidia_requests_per_minute)
+
+    def configure_limiters(
+        self,
+        fallback_requests_per_minute: int,
+        nvidia_requests_per_minute: int,
+    ) -> tuple[RateLimiter, RateLimiter]:
+        self.fallback_limiter.update_rate(fallback_requests_per_minute)
+        self.nvidia_limiter.update_rate(nvidia_requests_per_minute)
+        return self.fallback_limiter, self.nvidia_limiter
+
+    async def ensure_session(self, concurrency: int) -> aiohttp.ClientSession:
+        required_limit = max(1, int(concurrency))
+        if (
+            self.session is None
+            or self.session.closed
+            or self.connector_limit != required_limit
+        ):
+            await self.close()
+            connector = aiohttp.TCPConnector(limit=required_limit)
+            self.session = aiohttp.ClientSession(connector=connector)
+            self.connector_limit = required_limit
+        return self.session
+
+    async def close(self) -> None:
+        session = self.session
+        self.session = None
+        self.connector_limit = None
+        if session is not None and not session.closed:
+            await session.close()
 
 
 def should_use_remote_email_ollama(category: str, text: str, source_metadata: dict, settings: dict) -> bool:
@@ -1110,6 +1155,34 @@ def should_use_remote_email_ollama(category: str, text: str, source_metadata: di
     return email_matches_strategy(text, source_metadata, settings)
 
 
+def _build_pending_memories_params(category, settings, page_size, before_id=None):
+    params = {
+        "limit": page_size,
+        "needs_enrichment": "true",
+        "include_inactive": "false",
+    }
+    if before_id is not None:
+        params["before_id"] = before_id
+    if category == "emails":
+        params["email_strategy"] = normalize_text(
+            settings.get("email_strategy", ENRICH_EMAIL_STRATEGY)
+        ).lower()
+        params["email_max_chars"] = int(
+            settings.get("email_max_chars", ENRICH_EMAIL_MAX_CHARS)
+        )
+        params["email_require_no_attachments"] = (
+            "true"
+            if normalize_bool(
+                settings.get(
+                    "email_require_no_attachments",
+                    ENRICH_EMAIL_REQUIRE_NO_ATTACHMENTS,
+                )
+            )
+            else "false"
+        )
+    return params
+
+
 def get_pending_memories(settings):
     try:
         pending = []
@@ -1121,30 +1194,7 @@ def get_pending_memories(settings):
             before_id = None
             # Keep paging with keyset cursor until we fill the batch with matching rows or exhaust the category.
             while len(category_pending) < batch_target:
-                params = {
-                    "limit": page_size,
-                    "needs_enrichment": "true",
-                    "include_inactive": "false",
-                }
-                if before_id is not None:
-                    params["before_id"] = before_id
-                if category == "emails":
-                    params["email_strategy"] = normalize_text(
-                        settings.get("email_strategy", ENRICH_EMAIL_STRATEGY)
-                    ).lower()
-                    params["email_max_chars"] = int(
-                        settings.get("email_max_chars", ENRICH_EMAIL_MAX_CHARS)
-                    )
-                    params["email_require_no_attachments"] = (
-                        "true"
-                        if normalize_bool(
-                            settings.get(
-                                "email_require_no_attachments",
-                                ENRICH_EMAIL_REQUIRE_NO_ATTACHMENTS,
-                            )
-                        )
-                        else "false"
-                    )
+                params = _build_pending_memories_params(category, settings, page_size, before_id)
                 url = f"{AGENTMEMORY_URL}/memories/{category}"
                 response = memory_session.get(url, params=params, timeout=15)
                 if response.status_code != 200:
@@ -1179,6 +1229,81 @@ def get_pending_memories(settings):
                 before_id = next_before_id
             pending.extend(category_pending)
         return pending
+    except Exception as exc:
+        logger.error("Failed to fetch pending memories: %s", exc)
+        return []
+
+
+async def _fetch_pending_memories_for_category(session, category, settings, batch_target, page_size, headers):
+    category_pending = []
+    before_id = None
+    timeout = aiohttp.ClientTimeout(total=15)
+    # Keep paging with keyset cursor until we fill the batch with matching rows or exhaust the category.
+    while len(category_pending) < batch_target:
+        params = _build_pending_memories_params(category, settings, page_size, before_id)
+        url = f"{AGENTMEMORY_URL}/memories/{category}"
+        async with session.get(url, params=params, headers=headers, timeout=timeout) as response:
+            if response.status != 200:
+                break
+            payload = await response.json()
+        memories = payload.get("memories", [])
+        if not memories:
+            break
+        for item in memories:
+            content = item.get("document", item.get("content", ""))
+            metadata = item.get("metadata") or {}
+            if category == "emails" and not email_matches_strategy(content, metadata, settings):
+                continue
+            category_pending.append(
+                {
+                    "id": item.get("id"),
+                    "category": category,
+                    "content": content,
+                    "metadata": metadata,
+                }
+            )
+            if len(category_pending) >= batch_target:
+                break
+        if len(memories) < page_size:
+            break
+        raw_last_id = memories[-1].get("id")
+        try:
+            next_before_id = int(raw_last_id)
+        except (TypeError, ValueError):
+            break
+        if before_id is not None and next_before_id >= before_id:
+            break
+        before_id = next_before_id
+    return category_pending
+
+
+async def fetch_pending_memories(session, settings):
+    try:
+        categories = parse_category_selection(settings.get("enrich_categories", ENRICH_CATEGORIES))
+        if not categories:
+            return []
+        batch_target = max(1, int(settings["batch_size"]))
+        page_size = max(1, min(250, batch_target))
+        headers = {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"} if AGENTMEMORY_TOKEN else {}
+        per_category = await asyncio.gather(
+            *(
+                _fetch_pending_memories_for_category(
+                    session,
+                    category,
+                    settings,
+                    batch_target,
+                    page_size,
+                    headers,
+                )
+                for category in categories
+            )
+        )
+        pending = []
+        for category_pending in per_category:
+            pending.extend(category_pending)
+        return pending
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         logger.error("Failed to fetch pending memories: %s", exc)
         return []
@@ -1599,28 +1724,61 @@ async def process_item(
         return "SKIPPED"
 
 
-async def enrich_batch():
-    settings = load_settings()
-    secrets = load_secrets()
-    concurrency = effective_concurrency(settings, secrets)
-    pending = get_pending_memories(settings)
-    fallback_requests_per_minute = max(1, settings["fallback_requests_per_minute"])
-    nvidia_requests_per_minute = max(1, int(settings.get("nvidia_requests_per_minute", NVIDIA_REQUESTS_PER_MINUTE)))
-    primary_cooldown = PrimaryCooldownState()
-    fallback_cooldown = FallbackCooldownState()
-    remote_ollama_semaphore = asyncio.Semaphore(max(1, int(settings.get("remote_ollama_concurrency", REMOTE_OLLAMA_CONCURRENCY))))
+async def enrich_batch(runtime: WorkerRuntime | None = None):
+    owns_runtime = runtime is None
+    if runtime is None:
+        runtime = WorkerRuntime()
 
-    if not pending:
-        now = utc_now()
+    try:
+        settings = load_settings()
+        secrets = load_secrets()
+        concurrency = max(1, int(effective_concurrency(settings, secrets)))
+        fallback_requests_per_minute = max(1, settings["fallback_requests_per_minute"])
+        nvidia_requests_per_minute = max(1, int(settings.get("nvidia_requests_per_minute", NVIDIA_REQUESTS_PER_MINUTE)))
+        primary_cooldown = PrimaryCooldownState()
+        fallback_cooldown = FallbackCooldownState()
+        remote_ollama_semaphore = asyncio.Semaphore(max(1, int(settings.get("remote_ollama_concurrency", REMOTE_OLLAMA_CONCURRENCY))))
+        session = await runtime.ensure_session(concurrency)
+        limiter, nvidia_limiter = runtime.configure_limiters(
+            fallback_requests_per_minute,
+            nvidia_requests_per_minute,
+        )
+        pending = await fetch_pending_memories(session, settings)
+
+        if not pending:
+            now = utc_now()
+            save_status(
+                {
+                    "service": WORKER_NAME,
+                    "status": "idle",
+                    "last_cycle_started_at": now,
+                    "last_cycle_finished_at": now,
+                    "last_success_at": now,
+                    "items_processed": 0,
+                    "items_remaining": 0,
+                    **provider_status_fields(settings, secrets, primary_cooldown, fallback_cooldown),
+                    "concurrency": concurrency,
+                    "batch_size": settings["batch_size"],
+                    "rate_limit_per_minute": fallback_requests_per_minute,
+                    "nvidia_rate_limit_per_minute": nvidia_requests_per_minute,
+                    "email_strategy": settings.get("email_strategy", ENRICH_EMAIL_STRATEGY),
+                    "enrich_categories": settings.get("enrich_categories", ENRICH_CATEGORIES),
+                    "updated_at": now,
+                }
+            )
+            logger.info("No memories pending enrichment. Sleeping...")
+            return False
+
+        started_at = utc_now()
+        semaphore = asyncio.Semaphore(concurrency)
+
         save_status(
             {
                 "service": WORKER_NAME,
-                "status": "idle",
-                "last_cycle_started_at": now,
-                "last_cycle_finished_at": now,
-                "last_success_at": now,
-                "items_processed": 0,
-                "items_remaining": 0,
+                "status": "running",
+                "last_cycle_started_at": started_at,
+                "items_total": len(pending),
+                "items_remaining": len(pending),
                 **provider_status_fields(settings, secrets, primary_cooldown, fallback_cooldown),
                 "concurrency": concurrency,
                 "batch_size": settings["batch_size"],
@@ -1628,40 +1786,13 @@ async def enrich_batch():
                 "nvidia_rate_limit_per_minute": nvidia_requests_per_minute,
                 "email_strategy": settings.get("email_strategy", ENRICH_EMAIL_STRATEGY),
                 "enrich_categories": settings.get("enrich_categories", ENRICH_CATEGORIES),
-                "updated_at": now,
+                "updated_at": started_at,
             }
         )
-        logger.info("No memories pending enrichment. Sleeping...")
-        return False
 
-    started_at = utc_now()
-    limiter = RateLimiter(fallback_requests_per_minute)
-    nvidia_limiter = RateLimiter(nvidia_requests_per_minute)
-    semaphore = asyncio.Semaphore(concurrency)
-    connector = aiohttp.TCPConnector(limit=concurrency)
+        enriched_count = 0
+        skipped_count = 0
 
-    save_status(
-        {
-            "service": WORKER_NAME,
-            "status": "running",
-            "last_cycle_started_at": started_at,
-            "items_total": len(pending),
-            "items_remaining": len(pending),
-            **provider_status_fields(settings, secrets, primary_cooldown, fallback_cooldown),
-            "concurrency": concurrency,
-            "batch_size": settings["batch_size"],
-            "rate_limit_per_minute": fallback_requests_per_minute,
-            "nvidia_rate_limit_per_minute": nvidia_requests_per_minute,
-            "email_strategy": settings.get("email_strategy", ENRICH_EMAIL_STRATEGY),
-            "enrich_categories": settings.get("enrich_categories", ENRICH_CATEGORIES),
-            "updated_at": started_at,
-        }
-    )
-
-    enriched_count = 0
-    skipped_count = 0
-
-    async with aiohttp.ClientSession(connector=connector) as session:
         tasks = [
             asyncio.create_task(
                 process_item(session, semaphore, item, settings, secrets, limiter, nvidia_limiter, primary_cooldown, fallback_cooldown, remote_ollama_semaphore)
@@ -1702,6 +1833,12 @@ async def enrich_batch():
                         }
                     )
                     return False
+        except asyncio.CancelledError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         except Exception as exc:
             logger.error("Batch error: %s", exc)
             for task in tasks:
@@ -1730,58 +1867,99 @@ async def enrich_batch():
             )
             return True
 
-    finished_at = utc_now()
-    save_status(
-        {
-            "service": WORKER_NAME,
-            "status": "idle",
-            "last_cycle_started_at": started_at,
-            "last_cycle_finished_at": finished_at,
-            "last_success_at": finished_at,
-            "items_processed": enriched_count,
-            "items_remaining": max(0, len(pending) - enriched_count - skipped_count),
-            **provider_status_fields(settings, secrets, primary_cooldown, fallback_cooldown),
-            "concurrency": concurrency,
-            "batch_size": settings["batch_size"],
-            "rate_limit_per_minute": fallback_requests_per_minute,
-            "nvidia_rate_limit_per_minute": nvidia_requests_per_minute,
-            "email_strategy": settings.get("email_strategy", ENRICH_EMAIL_STRATEGY),
-            "enrich_categories": settings.get("enrich_categories", ENRICH_CATEGORIES),
-            "updated_at": finished_at,
-        }
-    )
-    return True
+        finished_at = utc_now()
+        save_status(
+            {
+                "service": WORKER_NAME,
+                "status": "idle",
+                "last_cycle_started_at": started_at,
+                "last_cycle_finished_at": finished_at,
+                "last_success_at": finished_at,
+                "items_processed": enriched_count,
+                "items_remaining": max(0, len(pending) - enriched_count - skipped_count),
+                **provider_status_fields(settings, secrets, primary_cooldown, fallback_cooldown),
+                "concurrency": concurrency,
+                "batch_size": settings["batch_size"],
+                "rate_limit_per_minute": fallback_requests_per_minute,
+                "nvidia_rate_limit_per_minute": nvidia_requests_per_minute,
+                "email_strategy": settings.get("email_strategy", ENRICH_EMAIL_STRATEGY),
+                "enrich_categories": settings.get("enrich_categories", ENRICH_CATEGORIES),
+                "updated_at": finished_at,
+            }
+        )
+        return True
+    finally:
+        if owns_runtime:
+            await runtime.close()
+
+
+async def run_worker(max_cycles: int | None = None):
+    runtime = WorkerRuntime()
+    loop = asyncio.get_running_loop()
+    current_task = asyncio.current_task()
+    registered_signals = []
+
+    def _request_shutdown():
+        if current_task is not None and not current_task.done():
+            current_task.cancel()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _request_shutdown)
+            registered_signals.append(sig)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
+
+    cycles = 0
+    try:
+        while max_cycles is None or cycles < max_cycles:
+            cycles += 1
+            try:
+                processed = await enrich_batch(runtime)
+                if not processed and (max_cycles is None or cycles < max_cycles):
+                    await asyncio.sleep(load_settings()["sleep_interval"])
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error("Cycle error: %s", exc)
+                finished_at = utc_now()
+                try:
+                    settings = load_settings()
+                    secrets = load_secrets()
+                    primary_cooldown = PrimaryCooldownState()
+                    fallback_cooldown = FallbackCooldownState()
+                    provider_fields = provider_status_fields(settings, secrets, primary_cooldown, fallback_cooldown)
+                except Exception:
+                    provider_fields = {}
+                save_status(
+                    {
+                        "service": WORKER_NAME,
+                        "status": "error",
+                        "last_cycle_started_at": finished_at,
+                        "last_cycle_finished_at": finished_at,
+                        "last_error": str(exc),
+                        **provider_fields,
+                        "updated_at": finished_at,
+                    }
+                )
+                if max_cycles is None or cycles < max_cycles:
+                    await asyncio.sleep(load_settings()["sleep_interval"])
+    except asyncio.CancelledError:
+        logger.info("Worker shutdown requested. Closing resources cleanly.")
+    finally:
+        for sig in registered_signals:
+            try:
+                loop.remove_signal_handler(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+        await runtime.close()
 
 
 def main():
-    while True:
-        try:
-            processed = asyncio.run(enrich_batch())
-            if not processed:
-                time.sleep(load_settings()["sleep_interval"])
-        except Exception as exc:
-            logger.error("Cycle error: %s", exc)
-            finished_at = utc_now()
-            try:
-                settings = load_settings()
-                secrets = load_secrets()
-                primary_cooldown = PrimaryCooldownState()
-                fallback_cooldown = FallbackCooldownState()
-                provider_fields = provider_status_fields(settings, secrets, primary_cooldown, fallback_cooldown)
-            except Exception:
-                provider_fields = {}
-            save_status(
-                {
-                    "service": "enricher-worker",
-                    "status": "error",
-                    "last_cycle_started_at": finished_at,
-                    "last_cycle_finished_at": finished_at,
-                    "last_error": str(exc),
-                    **provider_fields,
-                    "updated_at": finished_at,
-                }
-            )
-            time.sleep(load_settings()["sleep_interval"])
+    try:
+        asyncio.run(run_worker())
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":

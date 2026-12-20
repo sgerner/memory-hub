@@ -3,16 +3,32 @@
 On the Compose host, after enabling atlas and radar for operator, run
 `python3 scripts/hub-pump.py --install --seed 100 --limit 100`. Installation
 reports which category tables had `hub_change_event` and
-`hub_change_event_update` installed and which absent tables were skipped; rerun
-`--install` when upgrading `hub_notify()` or `hub_notify_update()`. Once
-`hub_notify()` and `hub_notify_update()` are installed, `memorex-api`
-automatically attaches `hub_change_event` and `hub_change_event_update` when
-creating a late `memory_<category>` table so its first insert enters
-`hub_pending` as a live event. Before draining `hub_pending`, scheduled
-`hub-pump.py` (including `scripts/pilot-jobs.sh events`) runs also reconcile any
-existing category tables created outside `memorex-api` by attaching
-`hub_change_event` and `hub_change_event_update` and queuing existing active
-rows as historical entries. Schedule `python3 scripts/hub-pump.py --limit 100`
+`hub_change_event_update` installed and which absent tables were skipped. During
+upgrades and after restoring a database backup, run
+`python3 scripts/hub-pump.py --install --limit 0` to keep `hub_notify()`,
+`hub_notify_update()`, and the `hub_historical_cat_rev` index current without
+draining events during maintenance. Once `hub_notify()` and
+`hub_notify_update()` are installed, `memorex-api` automatically attaches
+`hub_change_event` and `hub_change_event_update` when creating a late
+`memory_<category>` table so its first insert enters `hub_pending` as a live
+event. If `memorex-api` encounters a partial outbox schema where `hub_notify()`
+and `hub_notify_update()` are mismatched, the write still completes and
+`memorex-api` logs a warning naming the affected table, missing function, and
+`python3 scripts/hub-pump.py --install`. Before draining `hub_pending`,
+scheduled `hub-pump.py` (including `scripts/pilot-jobs.sh events`) runs also
+reconcile any existing category tables created outside `memorex-api` by
+attaching `hub_change_event` and `hub_change_event_update` and queuing existing
+active rows as historical entries. Scheduled runs never apply
+`scripts/outbox.sql` automatically: if a partial or legacy outbox schema is
+detected (for example, `hub_pending` or `hub_notify()` exists while
+`hub_notify_update()` or `hub_historical_cat_rev` is missing), `hub-pump.py`
+prints an error to stderr listing the missing objects and
+`python3 scripts/hub-pump.py --install` and exits non-zero so
+`scripts/pilot-jobs.sh events` quarantines proactive dispatch via
+`hub-proactive.py --pump-failed --no-drafts`. Run
+`python3 scripts/hub-pump.py --install --limit 0` to recover; the next
+scheduled pump pass reconciles late tables, backfills active rows, and resumes
+delivery. Standalone deployments with no outbox objects remain quiet no-ops. Schedule `python3 scripts/hub-pump.py --limit 100`
 each minute under the same account. For non-zero `--limit` runs, `hub-pump.py`
 uses `HUB_AGENT_TOKEN` from the environment when set and falls back to
 `$HUB_HOME/clients/operator` otherwise; it preserves a non-empty `HUB_AGENT_URL`

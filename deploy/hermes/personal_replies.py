@@ -1,20 +1,31 @@
 """Review-only replies. Events and the periodic inbox scan use the same ledger."""
+import concurrent.futures
 from contextlib import closing
 from datetime import datetime, timezone
 from email.utils import parseaddr, parsedate_to_datetime
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
+import queue
 import re
+import select
 import sqlite3
+import ssl
 import sys
+import threading
 import time
-import urllib.request
+import urllib.parse
 
 HOME = Path(__file__).resolve().parent.parent
 TOKEN = HOME / ".reply-token"
+HUB_URL = "http://personal-hub:3122"
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+DEFAULT_POOL_SIZE = 16
+EVENT_WORKERS = 4
+POLL_WORKERS = 5
 MID = re.compile(r"[1-9][0-9]{0,9}")
 OUTCOMES = ("created", "skipped", "retryable", "uncertain")
 SKIP = re.compile(
@@ -42,14 +53,213 @@ otherwise SKIP if an answer requires unknown facts. Match the sender's language 
 Plain text body only, no headers, commentary, placeholders or markdown. Sign Steven."""
 
 
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
+
+
+def _is_connection_stale(conn):
+    """Return True if an idle pooled socket is closed, errored, or has unread data."""
+    sock = conn.sock
+    if sock is None:
+        return True
+    try:
+        if hasattr(sock, "pending") and sock.pending() > 0:
+            return True
+        fd = sock.fileno()
+        if fd < 0:
+            return True
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+            return bool(poller.poll(0))
+        readable, _, errored = select.select([sock], [], [sock], 0.0)
+        return bool(readable or errored)
+    except Exception:
+        return True
+
+
+class _HTTPConnectionPool:
+    """Thread-safe pool of stdlib http.client keep-alive connections.
+
+    Security invariants:
+    - Connects directly to (host, port), ignoring HTTP(S)_PROXY env vars.
+    - Never follows HTTP redirects (3xx responses are returned directly).
+    - Uses default verified TLS context (ssl.create_default_context()) for HTTPS.
+    - Never stores or replays Set-Cookie headers.
+    - Enforces MAX_RESPONSE_BYTES and discards any oversized or unclosed socket.
+    - Proactively discards closed/stale idle sockets before sending any request.
+    - Never retries non-safe methods (e.g. POST) after a disconnect or timeout.
+    """
+
+    def __init__(self, max_size=DEFAULT_POOL_SIZE):
+        self._max_size = max(1, int(max_size))
+        self._pool = queue.LifoQueue(maxsize=self._max_size)
+        self._ssl_context = None
+        self._ssl_lock = threading.Lock()
+
+    def _get_ssl_context(self):
+        with self._ssl_lock:
+            if self._ssl_context is None:
+                self._ssl_context = ssl.create_default_context()
+            return self._ssl_context
+
+    def _new_connection(self, scheme, host, port, timeout):
+        if scheme == "https":
+            return http.client.HTTPSConnection(
+                host, port, timeout=timeout, context=self._get_ssl_context())
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _acquire(self, origin, timeout):
+        scheme, host, port = origin
+        while True:
+            try:
+                pooled_origin, conn = self._pool.get_nowait()
+            except queue.Empty:
+                return self._new_connection(scheme, host, port, timeout), False
+            if pooled_origin != origin or _is_connection_stale(conn):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            conn.timeout = timeout
+            try:
+                conn.sock.settimeout(timeout)
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            return conn, True
+
+    def _release(self, origin, conn):
+        try:
+            self._pool.put_nowait((origin, conn))
+        except queue.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self):
+        while True:
+            try:
+                _origin, conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def request(self, method, url, headers, body, timeout):
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if scheme not in ("http", "https") or not host:
+            raise OSError("Upstream unavailable")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        origin = (scheme, host, port)
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+
+        method_upper = method.upper()
+        is_safe = method_upper in _SAFE_METHODS
+        conn, reused = self._acquire(origin, timeout)
+        while True:
+            try:
+                conn.request(method_upper, target, body=body, headers=headers)
+                response = conn.getresponse()
+            except _STALE_CONN_ERRORS:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and is_safe:
+                    conn = self._new_connection(scheme, host, port, timeout)
+                    reused = False
+                    continue
+                raise OSError("Upstream unavailable") from None
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise OSError("Upstream unavailable") from None
+
+            try:
+                data = response.read(MAX_RESPONSE_BYTES + 1)
+                status = response.status
+                reusable = (
+                    len(data) <= MAX_RESPONSE_BYTES
+                    and not response.will_close
+                    and response.isclosed()
+                    and conn.sock is not None
+                )
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise OSError("Upstream unavailable") from None
+
+            if reusable:
+                self._release(origin, conn)
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if len(data) > MAX_RESPONSE_BYTES:
+                raise OSError("Upstream unavailable")
+            return status, data
+
+
+_HTTP_POOL = _HTTPConnectionPool(max_size=DEFAULT_POOL_SIZE)
+_TOKEN_LOCK = threading.Lock()
+_TOKEN_PATH = None
+_TOKEN_VALUE = None
+
+
+def _bearer_token():
+    global _TOKEN_PATH, _TOKEN_VALUE
+    with _TOKEN_LOCK:
+        if _TOKEN_VALUE is None or _TOKEN_PATH != TOKEN:
+            _TOKEN_VALUE = TOKEN.read_text().strip()
+            _TOKEN_PATH = TOKEN
+        return _TOKEN_VALUE
+
+
 def call(tool, action, **args):
-    req = urllib.request.Request(
-        "http://personal-hub:3122/tools/" + tool,
-        data=json.dumps({"action": action, "args": args}).encode(),
-        headers={"Authorization": "Bearer " + TOKEN.read_text().strip(),
-                 "Content-Type": "application/json"})
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=45) as r:
-        return json.load(r)
+    body = json.dumps({"action": action, "args": args}).encode()
+    headers = {
+        "Authorization": "Bearer " + _bearer_token(),
+        "Content-Type": "application/json",
+        "Connection": "keep-alive",
+    }
+    status, data = _HTTP_POOL.request(
+        "POST",
+        HUB_URL.rstrip("/") + "/tools/" + tool,
+        headers,
+        body,
+        timeout=45,
+    )
+    if status < 200 or status >= 300:
+        raise OSError("Upstream unavailable")
+    try:
+        return json.loads(data)
+    except ValueError:
+        raise ValueError("Invalid upstream response") from None
 
 
 def compose(context):
@@ -123,10 +333,19 @@ def latest(mid, reply):
     return rows
 
 
+def _parallel(first, second):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        second_fut = pool.submit(second)
+        first_res = first()
+        return first_res, second_fut.result()
+
+
 def prepare(account, mid, own, since):
     reply = preflight(account, mid, own, since)
-    rows = latest(mid, reply)
-    source = call("knowledge", "read", category="emails", id=mid, limit=6000)
+    rows, source = _parallel(
+        lambda: latest(mid, reply),
+        lambda: call("knowledge", "read", category="emails", id=mid, limit=6000),
+    )
     meta = rows[-1]["metadata"]
     prefix = f"Subject: {meta['subject']}\nFrom: {meta['sender']}\nDate: {meta['date']}\n\nBody:\n"
     if (source["id"] != mid or source["next_offset"] is not None or source["offset"] != 0
@@ -142,7 +361,11 @@ def prepare(account, mid, own, since):
     if not body or body.upper().startswith("SKIP") or len(body) > 2000 or SKIP.search(body) or re.search(
             r"(?im)^\s*(to|cc|bcc|subject|from|reply-to):|[\x00\r<>\[\]]|\S+@\S+|\bI('ve| have) (sent|attached)", body):
         raise Skip("model")
-    if latest(mid, reply) != rows or preflight(account, mid, own, since) != reply:
+    new_rows, new_reply = _parallel(
+        lambda: latest(mid, reply),
+        lambda: preflight(account, mid, own, since),
+    )
+    if new_rows != rows or new_reply != reply:
         raise Skip("changed")
     return dict(account=account, to=reply["reply_to"], reply_to_id=mid, body=body,
                 subject=subject if subject.lower().startswith("re:") else "Re: " + subject)
@@ -181,6 +404,27 @@ def record(db, key, status, reason, draft_id=None, action_id=None):
     return result
 
 
+def _prepare_event(account, mid, own, since):
+    try:
+        return "draft", prepare(account, mid, own, since)
+    except Skip as exc:
+        return "skipped", str(exc)
+    except Exception:
+        return "retryable", "preparation"
+
+
+def _send_draft(draft, key):
+    try:
+        result = call("mail", "draft", **draft, request_id="reply-" + key)
+        if (result["status"] != "completed" or
+                any(not isinstance(result[k], str) or not 0 < len(result[k]) <= 1024
+                    for k in ("draft_id", "action_id"))):
+            return None
+        return result["draft_id"], result["action_id"]
+    except Exception:
+        return None
+
+
 def process(db, account, mid, accounts, since):
     key = event_key(account, mid)
     old = saved(db, key)
@@ -190,24 +434,68 @@ def process(db, account, mid, accounts, since):
         return record(db, key, "retryable", "accounts")
     if account not in accounts:
         return dict(status="skipped", reason="account")
-    try:
-        draft = prepare(account, mid, {a.lower() for a in accounts}, since)
-    except Skip as exc:
-        return record(db, key, "skipped", str(exc))
-    except Exception:
-        return record(db, key, "retryable", "preparation")
+    kind, payload = _prepare_event(account, mid, {a.lower() for a in accounts}, since)
+    if kind != "draft":
+        return record(db, key, kind, payload)
     # Commit before starting any write. Death, timeout or ambiguous replies
     # leave a durable stop even when the mail journal cannot be reached.
     uncertain = record(db, key, "uncertain", "check_history")
-    try:
-        result = call("mail", "draft", **draft, request_id="reply-" + key)
-        if (result["status"] != "completed" or
-                any(not isinstance(result[k], str) or not 0 < len(result[k]) <= 1024
-                    for k in ("draft_id", "action_id"))):
-            return uncertain
-    except Exception:
+    draft_info = _send_draft(payload, key)
+    if draft_info is None:
         return uncertain
-    return record(db, key, "created", "review", result["draft_id"], result["action_id"])
+    return record(db, key, "created", "review", draft_info[0], draft_info[1])
+
+
+def _process_batch(db, pairs, accounts, since, max_workers=EVENT_WORKERS):
+    outcomes = {}
+    pending = []
+    seen = set()
+    for pair in pairs:
+        if pair in seen:
+            continue
+        seen.add(pair)
+        account, mid = pair
+        key = event_key(account, mid)
+        old = saved(db, key)
+        if old:
+            outcomes[pair] = old
+        elif accounts is None:
+            outcomes[pair] = record(db, key, "retryable", "accounts")
+        elif account not in accounts:
+            outcomes[pair] = dict(status="skipped", reason="account")
+        else:
+            pending.append((pair, key))
+
+    if not pending:
+        return outcomes
+
+    own = {a.lower() for a in accounts}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(pending))) as pool:
+        prep_futures = {
+            pool.submit(_prepare_event, pair[0], pair[1], own, since): (pair, key)
+            for pair, key in pending
+        }
+        draft_futures = {}
+        for fut in concurrent.futures.as_completed(prep_futures):
+            pair, key = prep_futures[fut]
+            kind, payload = fut.result()
+            if kind != "draft":
+                outcomes[pair] = record(db, key, kind, payload)
+                continue
+            # Commit before starting any write. Death, timeout or ambiguous replies
+            # leave a durable stop even when the mail journal cannot be reached.
+            uncertain = record(db, key, "uncertain", "check_history")
+            draft_futures[pool.submit(_send_draft, payload, key)] = (pair, key, uncertain)
+
+        for fut in concurrent.futures.as_completed(draft_futures):
+            pair, key, uncertain = draft_futures[fut]
+            draft_info = fut.result()
+            if draft_info is None:
+                outcomes[pair] = uncertain
+            else:
+                outcomes[pair] = record(db, key, "created", "review", draft_info[0], draft_info[1])
+
+    return outcomes
 
 
 def parse_events(stream):
@@ -234,8 +522,9 @@ def run_events(db, since, events):
         accounts = call("mail", "accounts")["accounts"] if events else []
     except Exception:
         accounts = None
-    results = [dict(id=e["id"], **process(db, e["account"], e["id"], accounts, since))
-               for e in events]
+    pairs = [(e["account"], e["id"]) for e in events]
+    outcomes = _process_batch(db, pairs, accounts, since, max_workers=EVENT_WORKERS)
+    results = [dict(id=e["id"], **outcomes[(e["account"], e["id"])]) for e in events]
     counts = {status: sum(r["status"] == status for r in results) for status in OUTCOMES}
     return dict(counts, results=results)
 
@@ -247,25 +536,37 @@ def status(db):
     return dict(counts, last_ts=db.execute("SELECT max(ts) FROM replies").fetchone()[0])
 
 
+def _list_account(account):
+    try:
+        return call("mail", "list", account=account, limit=20)["messages"], False
+    except Exception:
+        return None, True
+
+
 def run(db, since, dry=False):
     accounts = call("mail", "accounts")["accounts"]
     own = {a.lower() for a in accounts}
     candidates = []
     errors = 0
-    for account in accounts:
-        try:
-            for message in call("mail", "list", account=account, limit=20)["messages"]:
+    if accounts:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(POLL_WORKERS, len(accounts))) as pool:
+            listings = list(pool.map(_list_account, accounts))
+        for account, (messages, failed) in zip(accounts, listings):
+            if failed:
+                errors += 1
+                continue
+            for message in messages:
                 mid = str(message.get("memory_id") or "")
                 if (MID.fullmatch(mid) and candidate(message, own, since)
                         and not saved(db, event_key(account, mid))):
                     candidates.append((account, mid))
-        except Exception:
-            errors += 1
     if dry:
         return len(accounts), len(candidates), errors
+    selected = candidates[:6]
+    outcomes = _process_batch(db, selected, accounts, since, max_workers=EVENT_WORKERS)
     created = 0
-    for account, mid in candidates[:6]:
-        outcome = process(db, account, mid, accounts, since)["status"]
+    for pair in selected:
+        outcome = outcomes[pair]["status"]
         created += outcome == "created"
         errors += outcome in ("retryable", "uncertain")
     if created:
@@ -279,20 +580,23 @@ def main(args):
         raise SystemExit("Expected no arguments, --events, --status or --dry-run")
     os.umask(0o077)
     events = parse_events(sys.stdin.buffer) if args == ["--events"] else None
-    with closing(sqlite3.connect(HOME / ".reply-state.sqlite")) as db:
-        initialize(db)
-        if args == ["--status"]:
-            print(json.dumps(status(db)))
-            return
-        with TOKEN.open() as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            since = max(os.fstat(lock.fileno()).st_mtime, time.time() - 86400)
-            if events is not None:
-                print(json.dumps(run_events(db, since, events)))
-            else:
-                result = run(db, since, "--dry-run" in args)
-                if result:
-                    print(result)
+    try:
+        with closing(sqlite3.connect(HOME / ".reply-state.sqlite")) as db:
+            initialize(db)
+            if args == ["--status"]:
+                print(json.dumps(status(db)))
+                return
+            with TOKEN.open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                since = max(os.fstat(lock.fileno()).st_mtime, time.time() - 86400)
+                if events is not None:
+                    print(json.dumps(run_events(db, since, events)))
+                else:
+                    result = run(db, since, "--dry-run" in args)
+                    if result:
+                        print(result)
+    finally:
+        _HTTP_POOL.close()
 
 
 if __name__ == "__main__":

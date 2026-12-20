@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { createServer, type ViteDevServer } from 'vite';
 
-type LoadFn = (event: { url: URL }) => Promise<Record<string, unknown>>;
+type LoadFn = (event: { url: URL; depends: (...deps: string[]) => void }) => Promise<Record<string, unknown>>;
 type ActionFn = (event: { request: Request }) => Promise<Record<string, unknown>>;
 type ActionsMap = Record<'archive' | 'forget' | 'restore', ActionFn>;
 
@@ -53,18 +53,14 @@ describe('home route +page.server.ts load', () => {
 		await vite.close();
 	});
 
-	it('fetches only /v1/memories/{category} and /v1/queue-status and omits overview', async () => {
+	it('fetches only /v1/memories/{category}, registers app:memories dependency, and omits queueStatus/observability/overview', async () => {
 		const requestedUrls: string[] = [];
+		const registeredDeps: string[] = [];
 		const sampleMemory = {
 			category: 'agent',
 			id: 'mem-1',
 			document: 'Prefer migration scripts.',
 			metadata: { lifecycle_status: 'active' }
-		};
-		const sampleQueueStatus = {
-			totals: { embedding_pending: 3, enrichment_pending: 1 },
-			categories: { agent: { embedding_pending: 3, enrichment_pending: 1 } },
-			generated_at: '2026-12-12T00:00:00Z'
 		};
 
 		globalThis.fetch = (async (input: string | URL | Request) => {
@@ -77,36 +73,38 @@ describe('home route +page.server.ts load', () => {
 					headers: { 'Content-Type': 'application/json' }
 				});
 			}
-			if (urlStr.includes('/v1/queue-status')) {
-				return new Response(JSON.stringify(sampleQueueStatus), {
-					status: 200,
-					headers: { 'Content-Type': 'application/json' }
-				});
-			}
 			return new Response(JSON.stringify({ detail: `Unexpected endpoint: ${urlStr}` }), {
 				status: 404,
 				headers: { 'Content-Type': 'application/json' }
 			});
 		}) as typeof fetch;
 
-		const data = await load({ url: new URL('http://localhost/') });
+		const data = await load({
+			url: new URL('http://localhost/'),
+			depends: (...deps: string[]) => registeredDeps.push(...deps)
+		});
 
-		assert.deepEqual(requestedUrls.sort(), [
-			'http://gateway.test/v1/memories/agent?limit=30&include_inactive=false&document_max_chars=1500',
-			'http://gateway.test/v1/queue-status'
+		assert.deepEqual(registeredDeps, ['app:memories']);
+		assert.deepEqual(requestedUrls, [
+			'http://gateway.test/v1/memories/agent?limit=30&include_inactive=false&document_max_chars=1500'
 		]);
 		assert.equal(
 			requestedUrls.some((u) => u.includes('/v1/overview')),
 			false,
 			'load must never call /v1/overview'
 		);
+		assert.equal(
+			requestedUrls.some((u) => u.includes('/v1/queue-status')),
+			false,
+			'load must never call /v1/queue-status'
+		);
 		assert.equal('overview' in data, false, 'returned page data must omit overview');
+		assert.equal('observability' in data, false, 'returned page data must omit observability');
+		assert.equal('queueStatus' in data, false, 'returned page data must omit queueStatus');
 		assert.deepEqual(data.memories, [sampleMemory]);
 		assert.deepEqual(data.categories, ['agent', 'emails', 'obsidian', 'documents', 'code']);
 		assert.equal(data.category, 'agent');
 		assert.equal(data.includeInactive, false);
-		assert.equal(Array.isArray(data.observability), true);
-		assert.deepEqual(data.queueStatus, sampleQueueStatus);
 		assert.equal(data.backendError, null);
 	});
 
@@ -123,55 +121,103 @@ describe('home route +page.server.ts load', () => {
 					headers: { 'Content-Type': 'application/json' }
 				});
 			}
-			return new Response(
-				JSON.stringify({
-					totals: { embedding_pending: 0, enrichment_pending: 0 },
-					categories: {},
-					generated_at: '2026-12-12T00:00:00Z'
-				}),
-				{ status: 200, headers: { 'Content-Type': 'application/json' } }
-			);
+			return new Response(JSON.stringify({ detail: `Unexpected endpoint: ${urlStr}` }), {
+				status: 404,
+				headers: { 'Content-Type': 'application/json' }
+			});
 		}) as typeof fetch;
 
-		const validData = await load({ url: new URL('http://localhost/?category=emails&inactive=true') });
+		const validData = await load({
+			url: new URL('http://localhost/?category=emails&inactive=true'),
+			depends: () => {}
+		});
 		assert.equal(validData.category, 'emails');
 		assert.equal(validData.includeInactive, true);
-		assert.ok(
-			requestedUrls.includes(
-				'http://gateway.test/v1/memories/emails?limit=30&include_inactive=true&document_max_chars=1500'
-			)
-		);
+		assert.deepEqual(requestedUrls, [
+			'http://gateway.test/v1/memories/emails?limit=30&include_inactive=true&document_max_chars=1500'
+		]);
 
 		requestedUrls.length = 0;
-		const fallbackData = await load({ url: new URL('http://localhost/?category=unknown&inactive=yes') });
+		const fallbackData = await load({
+			url: new URL('http://localhost/?category=unknown&inactive=yes'),
+			depends: () => {}
+		});
 		assert.equal(fallbackData.category, 'agent');
 		assert.equal(fallbackData.includeInactive, false);
-		assert.ok(
-			requestedUrls.includes(
-				'http://gateway.test/v1/memories/agent?limit=30&include_inactive=false&document_max_chars=1500'
-			)
-		);
+		assert.deepEqual(requestedUrls, [
+			'http://gateway.test/v1/memories/agent?limit=30&include_inactive=false&document_max_chars=1500'
+		]);
 	});
 
-	it('returns fallback page data without overview when gateway requests fail', async () => {
+	it('returns fallback page data without overview, observability, or queueStatus when gateway requests fail', async () => {
 		globalThis.fetch = (async () => {
 			throw new Error('ECONNREFUSED');
 		}) as typeof fetch;
 
-		const data = await load({ url: new URL('http://localhost/?category=code&inactive=true') });
+		const data = await load({
+			url: new URL('http://localhost/?category=code&inactive=true'),
+			depends: () => {}
+		});
 
 		assert.equal('overview' in data, false, 'fallback page data must omit overview');
+		assert.equal('observability' in data, false, 'fallback page data must omit observability');
+		assert.equal('queueStatus' in data, false, 'fallback page data must omit queueStatus');
 		assert.deepEqual(data.memories, []);
 		assert.deepEqual(data.categories, ['agent', 'emails', 'obsidian', 'documents', 'code']);
 		assert.equal(data.category, 'code');
 		assert.equal(data.includeInactive, true);
-		assert.deepEqual(data.observability, []);
-		assert.deepEqual((data.queueStatus as { totals: unknown }).totals, {
-			embedding_pending: 0,
-			enrichment_pending: 0
-		});
 		assert.equal(typeof data.backendError, 'string');
 		assert.ok((data.backendError as string).length > 0);
+	});
+
+	it('keeps load latency near /v1/memories/emails latency even if /v1/queue-status would take 120ms or return 500', async () => {
+		const requestedUrls: string[] = [];
+		const sampleEmail = {
+			category: 'emails',
+			id: 'email-1',
+			document: 'Quarterly planning email.',
+			metadata: { lifecycle_status: 'active' }
+		};
+
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			requestedUrls.push(urlStr);
+
+			if (urlStr.includes('/v1/queue-status')) {
+				await new Promise((resolve) => setTimeout(resolve, 120));
+				return new Response(JSON.stringify({ detail: 'Internal Server Error' }), {
+					status: 500,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			}
+			if (urlStr.includes('/v1/memories/emails')) {
+				await new Promise((resolve) => setTimeout(resolve, 5));
+				return new Response(JSON.stringify({ memories: [sampleEmail] }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify({ detail: `Unexpected endpoint: ${urlStr}` }), {
+				status: 404,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}) as typeof fetch;
+
+		const start = performance.now();
+		const data = await load({
+			url: new URL('http://localhost/?category=emails'),
+			depends: () => {}
+		});
+		const elapsedMs = performance.now() - start;
+
+		assert.deepEqual(data.memories, [sampleEmail]);
+		assert.equal(data.backendError, null);
+		assert.equal(
+			requestedUrls.some((u) => u.includes('/v1/queue-status')),
+			false,
+			'overview load must not call /v1/queue-status'
+		);
+		assert.ok(elapsedMs < 60, `expected load() latency near 5ms, got ${elapsedMs.toFixed(1)}ms`);
 	});
 
 	it('lifecycle actions forward valid category and id to gateway', async () => {

@@ -27,7 +27,7 @@ function usage() {
   memorex agent <tool> <action> [--args-json <object>]
   memorex batch [--input-json <array>]
   memorex context <query> [recall options | --personal] [--max-tokens <number>]
-  memorex offline status | replay --confirm | discard <id>
+  memorex offline status [--verbose] | inspect <id> | replay --confirm | requeue <id> --confirm | discard <id>
   memorex health
   memorex ready
   memorex overview [--limit <number>]
@@ -77,7 +77,7 @@ function parse(tokens) {
     }
     if (token === "--") { positional.push(...tokens.slice(index + 1)); break; }
     const key = token.slice(2);
-    if (["inactive", "json", "full", "explain", "confirm", "personal"].includes(key)) {
+    if (["inactive", "json", "full", "explain", "confirm", "personal", "verbose"].includes(key)) {
       options[key] = true;
       continue;
     }

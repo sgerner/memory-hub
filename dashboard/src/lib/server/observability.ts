@@ -37,15 +37,23 @@ const knownStatuses: Array<[string, string]> = [
 	['Backup job', 'backup.json']
 ];
 
+async function readWorkerStatus(path: string): Promise<WorkerStatus | null> {
+	try {
+		return await readJson<WorkerStatus | null>(path, null);
+	} catch {
+		return null;
+	}
+}
+
 export async function loadObservability(): Promise<ObservabilityCard[]> {
 	return Promise.all(
 		knownStatuses.map(async ([label, file]) => ({
 			label,
 			file,
 			data:
-				(await readJson<WorkerStatus | null>(`${statusDir}/${file}`, null)) ??
+				(await readWorkerStatus(`${statusDir}/${file}`)) ??
 				(label === 'Embedding worker'
-					? await readJson<WorkerStatus | null>(`${statusDir}/migration-worker.json`, null)
+					? await readWorkerStatus(`${statusDir}/migration-worker.json`)
 					: null)
 		}))
 	);

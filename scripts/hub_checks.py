@@ -24,6 +24,9 @@ WORKERS = {
     "obsidian-worker": 8,
     "github-worker": 12,
 }
+REPO_ROOT = Path(__file__).resolve().parents[1]
+ENV_FILE = REPO_ROOT / ".env"
+LEGACY_STATUS_DIR = Path("~/opt/appdata/memory-hub/status")
 VERIFY = runpy.run_path(str(Path(__file__).with_name("backup-personal-state.py")))[
     "verify"
 ]
@@ -200,6 +203,71 @@ def _verify_local(directory, latest, now):
     return manifest
 
 
+def _snapshot_time(snapshot_dir):
+    metadata = snapshot_dir / "metadata.json"
+    if metadata.exists() or metadata.is_symlink():
+        if metadata.is_symlink() or not metadata.is_file():
+            raise ValueError("Invalid metadata.json file")
+        doc = json.loads(metadata.read_text())
+        if not isinstance(doc, dict):
+            raise ValueError("Invalid metadata.json object")
+        raw = doc.get("created_at")
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("Missing created_at in metadata.json")
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError("Naive created_at in metadata.json")
+        return parsed.astimezone(timezone.utc), "metadata"
+    return _stamp(snapshot_dir.name), "dirname"
+
+
+def _read_dotenv(path):
+    values = {}
+    if not path or path.is_symlink() or not path.is_file():
+        return values
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return values
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, sep, val = line.partition("=")
+        if not sep:
+            continue
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        if key and val:
+            values[key] = val
+    return values
+
+
+def _resolve_status_dir(env_file=None):
+    explicit = os.getenv("HUB_STATUS_DIR", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    dotenv = _read_dotenv(ENV_FILE if env_file is None else env_file)
+    dotenv_status = dotenv.get("HUB_STATUS_DIR", "").strip()
+    if dotenv_status:
+        return Path(dotenv_status).expanduser()
+    data_dir = os.getenv("MEMORY_DATA_DIR", "").strip() or dotenv.get(
+        "MEMORY_DATA_DIR", ""
+    ).strip()
+    if data_dir:
+        candidate = Path(data_dir).expanduser() / "status"
+        if candidate.is_dir():
+            return candidate
+    legacy = LEGACY_STATUS_DIR.expanduser()
+    if legacy.is_dir():
+        return legacy
+    return None
+
+
 def _backup(home, now, metrics, issues):
     directory = home / "snapshots"
     candidates = sorted(
@@ -214,79 +282,139 @@ def _backup(home, now, metrics, issues):
     if candidates:
         latest = candidates[-1]
         try:
-            when = _stamp(latest.name)
-            age = int((now - when).total_seconds())
-            if age < -60:
-                raise ValueError
-            metrics["snapshot_age_minutes"] = max(0, age // 60)
             manifest = _verify_local(directory, latest, now)
+        except (ValueError, OSError, TypeError, sqlite3.Error):
+            issues.append(
+                (
+                    "snapshot-integrity",
+                    "The newest personal snapshot failed checksum or SQLite integrity verification.",
+                )
+            )
+        else:
             metrics["local_verified"] = 1
             metrics["journal_included"] = int("mail/actions.sqlite" in manifest)
             metrics["outcomes_included"] = int("outcomes.sqlite" in manifest)
-            if age > 36 * 3600:
-                issues.append(
-                    (
-                        "snapshot-late",
-                        "The latest personal snapshot is older than 36 hours.",
-                    )
-                )
             if (home / "mail/policy.json").exists() and not metrics["journal_included"]:
                 issues.append(
                     ("journal", "The personal snapshot lacks the mail action journal.")
                 )
-        except (ValueError, OSError, TypeError, sqlite3.Error):
+        try:
+            when, source = _snapshot_time(latest)
+        except (ValueError, OSError, TypeError):
             issues.append(
                 (
-                    "snapshot-check",
-                    "The newest personal snapshot did not pass the integrity check.",
+                    "snapshot-metadata",
+                    "The newest personal snapshot metadata.json is unreadable or has an invalid UTC created_at timestamp.",
                 )
             )
+        else:
+            age = int((now - when).total_seconds())
+            if age < -60:
+                if source == "dirname":
+                    msg = (
+                        "The newest personal snapshot directory timestamp is in the future "
+                        "(likely local-time naming or clock skew). Use UTC directory names or record metadata.json."
+                    )
+                else:
+                    msg = (
+                        "The newest personal snapshot created_at timestamp is in the future "
+                        "(possible clock skew)."
+                    )
+                issues.append(("snapshot-skew", msg))
+            else:
+                metrics["snapshot_age_minutes"] = max(0, age // 60)
+                if age > 36 * 3600:
+                    issues.append(
+                        (
+                            "snapshot-late",
+                            "The latest personal snapshot is older than 36 hours.",
+                        )
+                    )
     else:
         issues.append(("snapshot", "There is no completed local personal snapshot."))
     receipt = directory / ".offsite-verified"
     metrics["offsite_verified"] = 0
-    if not receipt.exists() and not (home / "offsite.enabled").exists():
+    if not receipt.exists() and not receipt.is_symlink() and not (home / "offsite.enabled").exists():
+        return
+    if not receipt.exists() and not receipt.is_symlink():
+        issues.append(("offsite-missing", "The off-host restore receipt is missing."))
         return
     try:
-        name, digest = receipt.read_text().strip().split()
+        if receipt.is_symlink() or not receipt.is_file():
+            raise ValueError("Invalid receipt file")
+        parts = receipt.read_text().strip().split()
+        if len(parts) != 2:
+            raise ValueError("Invalid receipt format")
+        name, digest = parts
         if not STAMP.fullmatch(name) or not re.fullmatch("[0-9a-f]{64}", digest):
-            raise ValueError
-        manifest = directory / name / "manifest.json"
-        if (
-            manifest.is_symlink()
-            or manifest.parent.is_symlink()
-            or hashlib.sha256(manifest.read_bytes()).hexdigest() != digest
-        ):
-            raise ValueError
-        age = int((now - _stamp(name)).total_seconds())
-        if age < -60:
-            raise ValueError
-        metrics["offsite_age_minutes"] = max(0, age // 60)
-        if age > 48 * 3600:
-            issues.append(
-                (
-                    "offsite-late",
-                    "No confirmed off-host restore of a snapshot from the last 48 hours.",
-                )
-            )
-        else:
-            metrics["offsite_verified"] = 1
+            raise ValueError("Invalid receipt contents")
     except (OSError, ValueError):
         issues.append(
             (
-                "offsite",
-                "The off-host restore receipt is missing or does not match its manifest.",
+                "offsite-invalid",
+                "The off-host restore receipt is invalid or unreadable.",
             )
         )
+        return
+    manifest = directory / name / "manifest.json"
+    try:
+        if (
+            manifest.is_symlink()
+            or manifest.parent.is_symlink()
+            or not manifest.is_file()
+            or hashlib.sha256(manifest.read_bytes()).hexdigest() != digest
+        ):
+            raise ValueError("Manifest digest mismatch")
+    except (OSError, ValueError):
+        issues.append(
+            (
+                "offsite-mismatch",
+                "The off-host restore receipt does not match its snapshot manifest.",
+            )
+        )
+        return
+    try:
+        when, source = _snapshot_time(directory / name)
+    except (OSError, ValueError, TypeError):
+        issues.append(
+            (
+                "offsite-metadata",
+                "The off-host snapshot metadata.json is unreadable or has an invalid UTC created_at timestamp.",
+            )
+        )
+        return
+    age = int((now - when).total_seconds())
+    if age < -60:
+        if source == "dirname":
+            msg = (
+                "The off-host snapshot directory timestamp is in the future "
+                "(likely local-time naming or clock skew). Use UTC directory names or record metadata.json."
+            )
+        else:
+            msg = (
+                "The off-host snapshot created_at timestamp is in the future "
+                "(possible clock skew)."
+            )
+        issues.append(("offsite-skew", msg))
+        return
+    metrics["offsite_age_minutes"] = max(0, age // 60)
+    if age > 48 * 3600:
+        issues.append(
+            (
+                "offsite-late",
+                "No confirmed off-host restore of a snapshot from the last 48 hours.",
+            )
+        )
+    else:
+        metrics["offsite_verified"] = 1
 
 
 def operations(home, *, now, sql):
     issues, metrics = [], {}
     _backup(home, now, metrics, issues)
-    status_dir = Path(
-        os.getenv("HUB_STATUS_DIR", "~/opt/appdata/memory-hub/status")
-    ).expanduser()
-    if status_dir.is_dir() or os.getenv("HUB_STATUS_DIR"):
+    status_dir = _resolve_status_dir()
+    checked_workers = status_dir is not None and status_dir.is_dir()
+    if checked_workers:
         for service, hours in WORKERS.items():
             label = (
                 "Database dump staging"
@@ -356,12 +484,18 @@ def operations(home, *, now, sql):
                 prepared="\n".join(msg for _, msg in issues),
             )
         )
+    state = "ok" if checked_workers else "partial"
+    reason = (
+        "Verifies personal snapshots and matching off-host receipts when enabled. Database staging is a separate check."
+        if checked_workers
+        else "Verified personal snapshots and event queue; skipped database dump and worker status checks because no status directory is configured or present."
+    )
     return dict(
         feed="operations",
-        state="ok",
+        state=state,
         items=items,
         metrics=dict(metrics, concerns=len(issues)),
-        reason="Verifies personal snapshots and matching off-host receipts when enabled. Database staging is a separate check.",
+        reason=reason,
     )
 
 
