@@ -8,6 +8,7 @@
 	import { toDomIdSlug } from '$lib/dom-id';
 	import {
 		buildTimelineHref,
+		formatChronicleEmptyMessage,
 		formatChronicleSubtitle,
 		normalizeChronicleItems
 	} from '$lib/chronicle-lineage';
@@ -60,7 +61,12 @@
 	);
 	const chronicleSubtitle = $derived(
 		data.view === 'Timeline'
-			? formatChronicleSubtitle(chronicleItems.length, data.timelineFilters ?? {}, data.chronicle?.asOf)
+			? formatChronicleSubtitle(
+					chronicleItems.length,
+					data.timelineFilters ?? {},
+					data.chronicle?.asOf,
+					data.chronicle?.knownAt
+				)
 			: ''
 	);
 	const radarTarget = $derived(data.radarId
@@ -208,6 +214,13 @@
 							<a href={buildTimelineHref(data.timelineFilters, 'as_of')} aria-label="Clear As of date filter" class="text-xs font-medium text-surface-300 underline-offset-4 hover:text-surface-100 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Clear</a>
 						{/if}
 					</div>
+					<div class="flex items-center gap-2">
+						<label class="text-xs font-medium text-surface-300" for="timeline-known-at">Known as of</label>
+						<input id="timeline-known-at" name="known_at" type="date" value={data.timelineFilters?.known_at || ''} class="input w-auto px-2.5 py-1 text-sm tabular-nums"/>
+						{#if data.timelineFilters?.known_at}
+							<a href={buildTimelineHref(data.timelineFilters, 'known_at')} aria-label="Clear Known as of date filter" class="text-xs font-medium text-surface-300 underline-offset-4 hover:text-surface-100 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Clear</a>
+						{/if}
+					</div>
 				</div>
 				<button type="submit" class="btn preset-filled-primary-500 min-h-9 px-4 text-sm">Apply</button>
 			</form>
@@ -216,7 +229,7 @@
 				<p role="status" data-testid="chronicle-unavailable" class="mt-6 border-l-2 border-warning-400 pl-4 text-sm text-surface-300">
 					Chronicle fact lineage is unavailable right now. Showing Atlas timeline records.
 				</p>
-			{:else if chronicleItems.length > 0 || data.chronicle?.asOf}
+			{:else if chronicleItems.length > 0 || data.chronicle?.asOf || data.chronicle?.knownAt}
 				<section aria-labelledby="chronicle-lineage-heading" data-testid="chronicle-lineage" class="mt-6 rounded-xl border border-surface-800 bg-surface-900/50 p-5 sm:p-6" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300 }}>
 					<div class="space-y-1">
 						<h2 id="chronicle-lineage-heading" class="text-lg font-semibold tracking-tight text-surface-100">Chronicle fact lineage</h2>
@@ -246,8 +259,14 @@
 										{/if}
 									</div>
 									<h3 class="text-base font-medium tracking-tight text-surface-100 tabular-nums">{version.heading}</h3>
-									{#if version.supersedes || version.supersededBy}
-										<p class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-400">
+									{#if version.recordedLabel || version.supersedes || version.supersededBy}
+										<p class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-400 tabular-nums">
+											{#if version.recordedLabel}
+												<span>{version.recordedLabel}</span>
+											{/if}
+											{#if version.recordedLabel && (version.supersedes || version.supersededBy)}
+												<span aria-hidden="true" class="text-surface-500">•</span>
+											{/if}
 											{#if version.supersedes}
 												<span>
 													Supersedes
@@ -279,7 +298,7 @@
 							{/each}
 						</div>
 					{:else}
-						<p class="mt-4 text-sm text-surface-400">No Chronicle facts valid as of {data.chronicle?.asOf}.</p>
+						<p class="mt-4 text-sm text-surface-400">{formatChronicleEmptyMessage(data.chronicle?.asOf, data.chronicle?.knownAt)}</p>
 					{/if}
 				</section>
 			{/if}

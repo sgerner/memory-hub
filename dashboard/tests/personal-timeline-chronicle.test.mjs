@@ -105,7 +105,140 @@ globalThis.fetch = async (input, init) => {
 		}
 
 		if (body.action === 'asof') {
-			if (args.at !== '2026-04-01' || args.person !== 'Riley' || args.limit !== undefined) {
+			if (args.limit !== undefined) {
+				return new Response(JSON.stringify({ error: 'limit must be omitted on asof', args }), { status: 400 });
+			}
+			if (args.person === 'Riley' && args.at === undefined && args.known_at === '2026-03-31T23:59:59Z') {
+				return new Response(JSON.stringify({
+					known_at: '2026-03-31T23:59:59Z',
+					items: [
+						{
+							id: 'assert-v1',
+							assertion_id: 'assert-v1',
+							subject: 'Atlas',
+							predicate: 'delivery_date',
+							value: '2026-03-15',
+							valid_from: '2026-03-01T09:00:00Z',
+							valid_to: null,
+							recorded_at: '2026-03-01T09:05:00Z',
+							recorded_by: 'sync-worker',
+							supersedes: null,
+							superseded_by: null,
+							current: true,
+							conflict: false,
+							source: { category: 'documents', id: 'doc-101' },
+							evidence: {
+								source: { category: 'documents', id: 'doc-101' },
+								text: 'Requested revised document by March 15.',
+								references: [{ category: 'documents', id: 'doc-101' }]
+							}
+						}
+					]
+				}), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (args.person === 'Riley' && args.at === undefined && args.known_at === '2026-03-31T12:30:00Z') {
+				return new Response(JSON.stringify({
+					known_at: '2026-03-31T12:30:00Z',
+					items: [
+						{
+							id: 'assert-iso',
+							assertion_id: 'assert-iso',
+							subject: 'Atlas',
+							predicate: 'delivery_date',
+							value: '2026-03-15',
+							valid_from: '2026-03-01T09:00:00Z',
+							valid_to: null,
+							recorded_at: '2026-03-01T09:05:00Z',
+							recorded_by: 'agent',
+							current: true,
+							conflict: false
+						}
+					]
+				}), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (
+				args.person === 'Riley' &&
+				args.at === '2026-03-15' &&
+				args.known_at === '2026-03-31T23:59:59Z'
+			) {
+				return new Response(JSON.stringify({
+					at: '2026-03-15T00:00:00Z',
+					known_at: '2026-03-31T23:59:59Z',
+					items: [
+						{
+							id: 'assert-v2',
+							assertion_id: 'assert-v2',
+							subject: 'Atlas',
+							predicate: 'delivery_date',
+							value: '2026-03-20',
+							valid_from: '2026-03-14T15:00:00Z',
+							valid_to: null,
+							recorded_at: '2026-03-14T15:10:00Z',
+							recorded_by: 'agent',
+							supersedes: 'assert-v1',
+							superseded_by: null,
+							current: true,
+							conflict: true,
+							evidence: {
+								source: { category: 'emails', id: 'msg-409' },
+								text: 'Moved revised document deadline to March 20.',
+								references: [{ category: 'emails', id: 'msg-409' }]
+							}
+						},
+						{
+							id: 'assert-v1',
+							assertion_id: 'assert-v1',
+							subject: 'Atlas',
+							predicate: 'owner',
+							value: 'Riley',
+							valid_from: '2026-03-01T09:00:00Z',
+							valid_to: null,
+							recorded_at: '2026-03-01T09:05:00Z',
+							recorded_by: null,
+							supersedes: null,
+							superseded_by: 'assert-v2',
+							current: false,
+							conflict: false
+						},
+						{
+							id: 'assert-actor-only',
+							assertion_id: 'assert-actor-only',
+							subject: 'Atlas',
+							predicate: 'review_stage',
+							value: 'draft',
+							valid_from: '2026-02-20T09:00:00Z',
+							valid_to: null,
+							recorded_at: null,
+							recorded_by: 'manual-audit',
+							current: false,
+							conflict: false
+						},
+						{
+							id: 'assert-no-provenance',
+							assertion_id: 'assert-no-provenance',
+							subject: 'Atlas',
+							predicate: 'legacy_tag',
+							value: 'q1',
+							valid_from: '2026-02-01T09:00:00Z',
+							valid_to: null,
+							recorded_at: null,
+							recorded_by: null,
+							current: false,
+							conflict: false
+						}
+					]
+				}), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (args.at !== '2026-04-01' || args.person !== 'Riley' || args.known_at !== undefined) {
 				return new Response(JSON.stringify({ error: 'unexpected asof args', args }), { status: 400 });
 			}
 			return new Response(JSON.stringify({
@@ -121,6 +254,7 @@ globalThis.fetch = async (input, init) => {
 						valid_from: '2026-03-14T15:00:00Z',
 						valid_to: null,
 						recorded_at: '2026-03-14T15:10:00Z',
+						recorded_by: 'agent',
 						supersedes: 'assert-v1',
 						superseded_by: null,
 						current: true,
@@ -359,5 +493,85 @@ test('Personal Hub Timeline renders inline Chronicle lineage, supports as_of, an
 		emptyHtml,
 		/<h3\b[^>]*id="personal-item-msg-409-0-title"[^>]*>Re: Revised architecture document timing(?:<!---->)?<\/h3>/,
 		'renders Atlas timeline items as h3 when Chronicle is empty'
+	);
+
+	// 6. Standalone known_at calls chronicle.asof with T23:59:59Z, omits at & limit, and renders provenance + Clear link
+	const knownAtRes = await fetch(`${baseUrl}/personal?view=Timeline&person=Riley&known_at=2026-03-31`, {
+		headers: { authorization: authHeader }
+	});
+	assert.equal(knownAtRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const knownAtHtml = await knownAtRes.text();
+	assert.match(knownAtHtml, /id="timeline-known-at"[^>]*name="known_at"[^>]*type="date"[^>]*value="2026-03-31"/, 'renders Known as of date input with value');
+	assert.match(knownAtHtml, /1 fact version for Riley known as of 2026-03-31/, 'renders standalone known_at subtitle');
+	assert.match(knownAtHtml, /Recorded 2026-03-01 by sync-worker/, 'renders recorded date and actor provenance');
+	assert.match(
+		knownAtHtml,
+		/<a\b[^>]*href="\/personal\?view=Timeline&amp;person=Riley"[^>]*aria-label="Clear Known as of date filter"[^>]*>Clear<\/a>/,
+		'renders Known as of Clear link preserving person filter'
+	);
+
+	// 7. Combined as_of + known_at forwards both, preserves all filters on Clear links, and renders provenance fallbacks
+	const combinedRes = await fetch(
+		`${baseUrl}/personal?view=Timeline&person=Riley&project=Atlas&query=deadline&category=emails&as_of=2026-03-15&known_at=2026-03-31`,
+		{ headers: { authorization: authHeader } }
+	);
+	assert.equal(combinedRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const combinedHtml = await combinedRes.text();
+	assert.match(
+		combinedHtml,
+		/4 fact versions for Riley · Atlas as of 2026-03-15 · known as of 2026-03-31/,
+		'renders combined as_of and known_at subtitle'
+	);
+	assert.match(
+		combinedHtml,
+		/href="\/personal\?view=Timeline&amp;person=Riley&amp;project=Atlas&amp;query=deadline&amp;category=emails&amp;as_of=2026-03-15"[^>]*aria-label="Clear Known as of date filter"/,
+		'clearing Known as of preserves person, project, query, category, and as_of'
+	);
+	assert.match(
+		combinedHtml,
+		/href="\/personal\?view=Timeline&amp;person=Riley&amp;project=Atlas&amp;query=deadline&amp;category=emails&amp;known_at=2026-03-31"[^>]*aria-label="Clear As of date filter"/,
+		'clearing As of preserves person, project, query, category, and known_at'
+	);
+	assert.match(combinedHtml, /Recorded 2026-03-14 by agent/, 'renders date + actor provenance');
+	assert.match(combinedHtml, /Recorded 2026-03-01<\/span>/, 'renders date-only provenance fallback');
+	assert.match(combinedHtml, /Recorded by manual-audit<\/span>/, 'renders actor-only provenance fallback');
+	const legacyIdx = combinedHtml.indexOf('id="chronicle-assert-no-provenance"');
+	assert.ok(legacyIdx > 0, 'renders card without provenance fields');
+	const legacyCardEnd = combinedHtml.indexOf('</article>', legacyIdx);
+	assert.doesNotMatch(
+		combinedHtml.slice(legacyIdx, legacyCardEnd),
+		/Recorded /,
+		'omits recorded label when both recorded_at and recorded_by are empty'
+	);
+
+	// 8. Full ISO timestamp in known_at is passed through untouched
+	const isoRes = await fetch(
+		`${baseUrl}/personal?view=Timeline&person=Riley&known_at=2026-03-31T12:30:00Z`,
+		{ headers: { authorization: authHeader } }
+	);
+	assert.equal(isoRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const isoHtml = await isoRes.text();
+	assert.match(isoHtml, /1 fact version for Riley known as of 2026-03-31T12:30:00Z/, 'passes full ISO timestamp through untouched');
+
+	// 9. Empty-state copy names active known_at or combined cutoffs
+	const emptyKnownAtRes = await fetch(
+		`${baseUrl}/personal?view=Timeline&person=EmptyChronicle&known_at=2026-03-31`,
+		{ headers: { authorization: authHeader } }
+	);
+	assert.equal(emptyKnownAtRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const emptyKnownAtHtml = await emptyKnownAtRes.text();
+	assert.match(emptyKnownAtHtml, /data-testid="chronicle-lineage"/, 'renders Chronicle section when known_at is active even if empty');
+	assert.match(emptyKnownAtHtml, /No Chronicle facts known as of 2026-03-31\./, 'empty state names standalone known_at cutoff');
+
+	const emptyCombinedRes = await fetch(
+		`${baseUrl}/personal?view=Timeline&person=EmptyChronicle&as_of=2026-03-15&known_at=2026-03-31`,
+		{ headers: { authorization: authHeader } }
+	);
+	assert.equal(emptyCombinedRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const emptyCombinedHtml = await emptyCombinedRes.text();
+	assert.match(
+		emptyCombinedHtml,
+		/No Chronicle facts valid as of 2026-03-15 and known as of 2026-03-31\./,
+		'empty state names combined as_of and known_at cutoffs'
 	);
 });

@@ -42,12 +42,14 @@ export type TimelineFilters = {
 	query: string;
 	category: string;
 	as_of: string;
+	known_at: string;
 };
 
 export type ChronicleState = {
 	items: ChronicleVersion[];
 	mode: 'history' | 'asof';
 	asOf: string | null;
+	knownAt: string | null;
 	error: boolean;
 };
 
@@ -74,6 +76,9 @@ export type ChronicleDisplayItem = {
 	statusLabel: 'Current' | 'Superseded';
 	conflict: boolean;
 	validityLabel: string;
+	recordedAt: string | null;
+	recordedBy: string | null;
+	recordedLabel: string | null;
 	supersedes: ChronicleLinkRef | null;
 	supersededBy: ChronicleLinkRef | null;
 	evidenceText: string | null;
@@ -82,6 +87,14 @@ export type ChronicleDisplayItem = {
 
 const READER_CATEGORY_RE = /^(agent|emails|documents|obsidian|code)$/;
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]+$/;
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function normalizeKnownAtCutoff(value?: string | null): string | null {
+	if (typeof value !== 'string') return null;
+	const trimmed = value.trim();
+	if (!trimmed) return null;
+	return DATE_ONLY_RE.test(trimmed) ? `${trimmed}T23:59:59Z` : trimmed;
+}
 
 export function memorySourceHref(category?: string | null, id?: string | null): string | null {
 	if (!category || !id) return null;
@@ -117,6 +130,18 @@ export function formatValidityWindow(validFrom?: string | null, validTo?: string
 	if (start) return `Valid ${start} to present`;
 	if (end) return `Valid until ${end}`;
 	return 'Validity window unavailable';
+}
+
+export function formatRecordedLabel(
+	recordedAt?: string | null,
+	recordedBy?: string | null
+): string | null {
+	const date = formatChronicleDate(recordedAt);
+	const actor = typeof recordedBy === 'string' ? recordedBy.trim() : '';
+	if (date && actor) return `Recorded ${date} by ${actor}`;
+	if (date) return `Recorded ${date}`;
+	if (actor) return `Recorded by ${actor}`;
+	return null;
 }
 
 function collectSourceLinks(item: ChronicleVersion): ChronicleSourceLink[] {
@@ -223,6 +248,16 @@ export function normalizeChronicleItems(rawItems?: ChronicleVersion[] | null): C
 		const evidenceText =
 			rawEvidenceText || (rawFallbackText && rawFallbackText !== valueText ? rawFallbackText : null);
 
+		const recordedAt =
+			typeof item.recorded_at === 'string' && item.recorded_at.trim()
+				? item.recorded_at.trim()
+				: null;
+		const recordedBy =
+			typeof item.recorded_by === 'string' && item.recorded_by.trim()
+				? item.recorded_by.trim()
+				: null;
+		const recordedLabel = formatRecordedLabel(recordedAt, recordedBy);
+
 		return {
 			id,
 			anchorId: safeAnchorId(id),
@@ -234,6 +269,9 @@ export function normalizeChronicleItems(rawItems?: ChronicleVersion[] | null): C
 			statusLabel: isCurrent ? 'Current' : 'Superseded',
 			conflict: Boolean(item.conflict),
 			validityLabel: formatValidityWindow(item.valid_from, item.valid_to),
+			recordedAt,
+			recordedBy,
+			recordedLabel,
 			supersedes,
 			supersededBy,
 			evidenceText,
@@ -248,7 +286,14 @@ export function buildTimelineHref(
 ): string {
 	const params = new URLSearchParams();
 	params.set('view', 'Timeline');
-	const keys: (keyof TimelineFilters)[] = ['person', 'project', 'query', 'category', 'as_of'];
+	const keys: (keyof TimelineFilters)[] = [
+		'person',
+		'project',
+		'query',
+		'category',
+		'as_of',
+		'known_at'
+	];
 	for (const key of keys) {
 		if (key === omitKey) continue;
 		const value = filters[key]?.trim();
@@ -260,11 +305,23 @@ export function buildTimelineHref(
 export function formatChronicleSubtitle(
 	count: number,
 	filters: Partial<TimelineFilters>,
-	asOf?: string | null
+	asOf?: string | null,
+	knownAt?: string | null
 ): string {
 	const noun = count === 1 ? 'fact version' : 'fact versions';
 	const scopeParts = [filters.person?.trim(), filters.project?.trim()].filter(Boolean);
 	const scopeText = scopeParts.length > 0 ? ` for ${scopeParts.join(' · ')}` : '';
 	const asOfText = asOf ? ` as of ${asOf}` : '';
-	return `${count} ${noun}${scopeText}${asOfText}`;
+	const knownAtText = knownAt ? `${asOf ? ' · ' : ' '}known as of ${knownAt}` : '';
+	return `${count} ${noun}${scopeText}${asOfText}${knownAtText}`;
+}
+
+export function formatChronicleEmptyMessage(
+	asOf?: string | null,
+	knownAt?: string | null
+): string {
+	if (asOf && knownAt) return `No Chronicle facts valid as of ${asOf} and known as of ${knownAt}.`;
+	if (asOf) return `No Chronicle facts valid as of ${asOf}.`;
+	if (knownAt) return `No Chronicle facts known as of ${knownAt}.`;
+	return 'No Chronicle facts found.';
 }

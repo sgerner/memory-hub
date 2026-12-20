@@ -2,7 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { findingUrl, scopes, type OutcomePage, type Finding, type Summary, type Signal, type Watch } from './outcomes';
 import { env } from '$env/dynamic/private';
 import { fail, isRedirect, redirect, type ActionFailure } from '@sveltejs/kit';
-import type { ChronicleState, ChronicleVersion, TimelineFilters } from '$lib/chronicle-lineage';
+import {
+	normalizeKnownAtCutoff,
+	type ChronicleState,
+	type ChronicleVersion,
+	type TimelineFilters
+} from '$lib/chronicle-lineage';
 import type { HitExplanation, RecallExplanation } from '$lib/recall-explain';
 import { isWorkEditable, type WorkDraft, parseEvidencePointers, summarizeTrackedWork, type EvidenceLink } from '$lib/radar-work';
 import type { Actions, PageServerLoad } from './$types';
@@ -199,22 +204,25 @@ export const load:PageServerLoad = async ({url})=>{
 			if (value) filters[key] = value.slice(0,256);
 		}
 		const asOf = url.searchParams.get('as_of')?.trim().slice(0,64) || '';
+		const knownAt = url.searchParams.get('known_at')?.trim().slice(0,64) || '';
+		const knownAtCutoff = normalizeKnownAtCutoff(knownAt);
 		const timelineFilters: TimelineFilters = {
 			person: filters.person || '',
 			project: filters.project || '',
 			query: filters.query || '',
 			category: filters.category || '',
-			as_of: asOf
+			as_of: asOf,
+			known_at: knownAt
 		};
 		const chronicleArgs: Record<string,string|number> = {};
 		if (filters.person) chronicleArgs.person = filters.person;
 		if (filters.project) chronicleArgs.project = filters.project;
-		if (asOf) {
-			chronicleArgs.at = asOf;
-		} else {
+		if (asOf) chronicleArgs.at = asOf;
+		if (knownAtCutoff) chronicleArgs.known_at = knownAtCutoff;
+		const chronicleMode: ChronicleState['mode'] = asOf || knownAtCutoff ? 'asof' : 'history';
+		if (chronicleMode === 'history') {
 			chronicleArgs.limit = 50;
 		}
-		const chronicleMode: ChronicleState['mode'] = asOf ? 'asof' : 'history';
 
 		const [atlasOutcome, chronicleOutcome] = await Promise.allSettled([
 			call<Result>(tool, action, filters),
@@ -227,12 +235,14 @@ export const load:PageServerLoad = async ({url})=>{
 						items: Array.isArray(chronicleOutcome.value.items) ? chronicleOutcome.value.items : [],
 						mode: chronicleMode,
 						asOf: asOf || null,
+						knownAt: knownAt || null,
 						error: false
 					}
 				: {
 						items: [],
 						mode: chronicleMode,
 						asOf: asOf || null,
+						knownAt: knownAt || null,
 						error: true
 					};
 
