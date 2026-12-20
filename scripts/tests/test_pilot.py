@@ -134,7 +134,7 @@ def test_pilot_migrates_existing_v1_radar_store_and_preserves_missing(tmp_path):
     setup["configure"](tmp_path, env)
     assert not radar_db.exists()
 
-    # Existing v1 state/radar.sqlite is migrated in place to v2 and passes integrity_check.
+    # Existing v1 state/radar.sqlite is migrated in place to current schema and passes integrity_check.
     with closing(sqlite3.connect(radar_db)) as conn, conn:
         conn.executescript(radar._SCHEMA + "PRAGMA user_version=1;")
         conn.execute(
@@ -150,7 +150,7 @@ def test_pilot_migrates_existing_v1_radar_store_and_preserves_missing(tmp_path):
 
     setup["configure"](tmp_path, env)
     with closing(sqlite3.connect(radar_db)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone() == (2,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (radar.SCHEMA_VERSION,)
         assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
 
     # Rerunning configure is idempotent, and proactive collection reports ok on both feeds.

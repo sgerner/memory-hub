@@ -340,3 +340,271 @@ def test_review_and_work_outcomes_are_distinct_and_recent(tmp_path):
     assert result["outcomes"] == {"accepted": 1, "dismissed": 1, "completed": 1, "saved_repeat": 1}
     assert result["items"][0]["helpful"] == 1
     assert "private" not in json.dumps(result)
+
+
+def test_summary_activity_sql_edge_cases_and_nearest_rank_p95(tmp_path):
+    now = int(time.time())
+    with sqlite3.connect(tmp_path / "activity.sqlite") as db:
+        db.execute(
+            """CREATE TABLE activity(
+                ts INTEGER, actor TEXT, tool TEXT, action TEXT, status INTEGER,
+                ms INTEGER, bytes INTEGER, feedback TEXT)"""
+        )
+        rows = [
+            # Filtered out actors (empty, NULL, blob)
+            (now, "", "focus", "context", 200, 10, 10, "helpful"),
+            (now, None, "focus", "context", 200, 10, 10, "helpful"),
+            (now, b"bytes-actor", "focus", "context", 200, 10, 10, "helpful"),
+            # Actor with NULL ms only, negative bytes, NULL status, non-text tool/action, unknown feedback
+            (now, "nullms", None, "act", None, None, -50, "unknown"),
+            (now, "nullms", "tool-a", None, 200, None, None, 999),
+            # Actor with 20 latencies 10..200 -> nearest-rank p95 is index 18 (190)
+            *[
+                (now, "p95_20", "t", "a", 200, (i + 1) * 10, 5, None)
+                for i in range(20)
+            ],
+            # Actor with 21 latencies: negative clamped to 0, plus 1..20 -> index 19 (19)
+            (now, "p95_21", "z_tool", "b_act", 400, -15, -5, "stale"),
+            *[
+                (now, "p95_21", "a_tool", "a_act", 200, i + 1, 1, "missed" if i == 0 else None)
+                for i in range(20)
+            ],
+        ]
+        db.executemany("INSERT INTO activity VALUES(?,?,?,?,?,?,?,?)", rows)
+
+    result = summary(tmp_path)
+    by_name = {item["name"]: item for item in result["items"]}
+    assert list(by_name) == ["nullms", "p95_20", "p95_21"]
+
+    assert by_name["nullms"] == {
+        "name": "nullms",
+        "calls": 2,
+        "p95_ms": None,
+        "bytes": 0,
+        "errors": 1,
+        "ratings": {"helpful": 0, "missed": 0, "irrelevant": 0, "stale": 0},
+        "helpful": 0,
+        "abstained": 0,
+        "context_calls": 0,
+        "context_results": 0,
+        "context_bytes": 0,
+        "actions": [],
+    }
+    assert by_name["p95_20"]["calls"] == 20
+    assert by_name["p95_20"]["p95_ms"] == 190
+    assert by_name["p95_20"]["bytes"] == 100
+    assert by_name["p95_21"]["calls"] == 21
+    assert by_name["p95_21"]["p95_ms"] == 19
+    assert by_name["p95_21"]["errors"] == 1
+    assert by_name["p95_21"]["ratings"] == {
+        "helpful": 0,
+        "missed": 1,
+        "irrelevant": 0,
+        "stale": 1,
+    }
+    assert by_name["p95_21"]["actions"] == [
+        {"tool": "a_tool", "action": "a_act", "calls": 20, "errors": 0},
+        {"tool": "z_tool", "action": "b_act", "calls": 1, "errors": 1},
+    ]
+
+
+def test_summary_indexed_and_legacy_parity_query_plans_and_readonly(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import radar
+    import work_items
+
+    now = int(time.time())
+    indexed_dir = tmp_path / "indexed"
+    legacy_dir = tmp_path / "legacy"
+    indexed_dir.mkdir()
+    legacy_dir.mkdir()
+
+    # Build indexed databases
+    monkeypatch.setattr(personal, "STATE", indexed_dir)
+    try:
+        personal._audit_connection()
+    finally:
+        personal._close_audit()
+    radar.run(str(indexed_dir / "radar.sqlite"), "seed", "inbox", {})
+    work_items.run(str(indexed_dir / "work.sqlite"), "seed", "list", {})
+
+    # Build legacy unindexed v2 databases (without new indexes)
+    with sqlite3.connect(legacy_dir / "activity.sqlite") as db:
+        db.execute(
+            """CREATE TABLE activity(
+                ts INTEGER, actor TEXT, tool TEXT, action TEXT, status INTEGER,
+                ms INTEGER, bytes INTEGER, feedback TEXT)"""
+        )
+    with sqlite3.connect(legacy_dir / "radar.sqlite") as db:
+        for stmt in radar._SCHEMA_STATEMENTS:
+            db.execute(stmt)
+        db.execute("ALTER TABLE radar_items ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
+        db.execute("ALTER TABLE radar_items ADD COLUMN intent TEXT NOT NULL DEFAULT '{}'")
+        db.execute("CREATE INDEX radar_scope ON radar_items(scope)")
+        db.execute("ALTER TABLE radar_evidence ADD COLUMN snapshot TEXT")
+        db.execute(
+            """CREATE TABLE radar_versions (
+                category TEXT NOT NULL, source_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                PRIMARY KEY(category,source_id))"""
+        )
+        db.execute("PRAGMA user_version = 2")
+    legacy_v1_radar_dir = tmp_path / "legacy-v1-radar"
+    legacy_v1_radar_dir.mkdir()
+    with sqlite3.connect(legacy_v1_radar_dir / "radar.sqlite") as db:
+        db.executescript(radar._SCHEMA + "PRAGMA user_version = 1;")
+    with sqlite3.connect(legacy_dir / "work.sqlite") as db:
+        for stmt in work_items._SCHEMA_STATEMENTS:
+            if "idx_work_item_history_created_at" in stmt:
+                continue
+            db.execute(stmt)
+        db.execute("PRAGMA user_version = 2")
+
+    iso_recent = datetime.fromtimestamp(now - 60, timezone.utc).isoformat()
+    space_recent = datetime.fromtimestamp(now - 120, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    iso_old = datetime.fromtimestamp(now - WINDOW_SECONDS - 3600, timezone.utc).isoformat()
+    space_old = datetime.fromtimestamp(now - WINDOW_SECONDS - 7200, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+    activity_rows = [
+        (now - 10, "alpha", "focus", "context", 200, 120, 200, "helpful"),
+        (now - 20, "alpha", "mail", "preview", 500, 300, 50, None),
+        (now - WINDOW_SECONDS - 5, "alpha", "old", "act", 500, 999, 999, "missed"),
+        (now - 15, "beta", "work", "list", 200, 45, 80, "stale"),
+    ]
+    radar_rows = [
+        ("r1", "commitment", "t1", "k1", "accepted", "alice", now - 1000, "bob", now - 10),
+        ("r2", "commitment", "t2", "k2", "accepted", "alice", now - 1000, "bob", now - WINDOW_SECONDS - 10),
+        ("r3", "commitment", "t3", "k3", "dismissed", "alice", now - 1000, "bob", now - 20),
+        ("r4", "commitment", "t4", "k4", "needs_review", "alice", now - 1000, None, None),
+    ]
+    # Include representative historical volume (>30 days old) so the 30-day
+    # cutoff is selective and planner assertions reflect real workloads.
+    work_history_rows = []
+    for idx in range(400):
+        old_open = datetime.fromtimestamp(
+            now - WINDOW_SECONDS - 86400 * (idx % 90 + 5), timezone.utc
+        ).isoformat()
+        old_done = datetime.fromtimestamp(
+            now - WINDOW_SECONDS - 86400 * (idx % 90 + 2), timezone.utc
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        work_history_rows.append(
+            (f"w-hist-{idx}", 1, "alice", "create", json.dumps({"status": "open"}), "[]", old_open)
+        )
+        work_history_rows.append(
+            (f"w-hist-{idx}", 2, "alice", "update", json.dumps({"status": "done"}), '["status"]', old_done)
+        )
+    work_history_rows.extend([
+        # ISO-8601 T-separated recent completion
+        ("w-iso", 1, "alice", "create", json.dumps({"status": "open"}), "[]", iso_old),
+        ("w-iso", 2, "alice", "update", json.dumps({"status": "done"}), '["status"]', iso_recent),
+        # Space-separated datetime('now')-style recent completion
+        ("w-space", 1, "alice", "create", json.dumps({"status": "open"}), "[]", space_old),
+        ("w-space", 2, "alice", "update", json.dumps({"status": "completed"}), '["status"]', space_recent),
+        # Old completion outside 30-day window
+        ("w-old", 1, "alice", "create", json.dumps({"status": "open"}), "[]", iso_old),
+        ("w-old", 2, "alice", "update", json.dumps({"status": "done"}), '["status"]', iso_old),
+        # Later edit to already-completed item should not count
+        ("w-edit", 1, "alice", "create", json.dumps({"status": "done"}), "[]", iso_old),
+        ("w-edit", 2, "alice", "update", json.dumps({"status": "done"}), '["title"]', iso_recent),
+    ])
+
+    for directory in (indexed_dir, legacy_dir):
+        with sqlite3.connect(directory / "activity.sqlite") as db:
+            db.executemany("INSERT INTO activity VALUES(?,?,?,?,?,?,?,?)", activity_rows)
+        with sqlite3.connect(directory / "radar.sqlite") as db:
+            db.executemany(
+                "INSERT INTO radar_items(id,kind,title,dedup_key,status,created_by,created_at,reviewed_by,reviewed_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                radar_rows,
+            )
+        with sqlite3.connect(directory / "work.sqlite") as db:
+            db.executemany("INSERT INTO work_item_history VALUES(?,?,?,?,?,?,?)", work_history_rows)
+    with sqlite3.connect(legacy_v1_radar_dir / "radar.sqlite") as db:
+        db.executemany(
+            "INSERT INTO radar_items(id,kind,title,dedup_key,status,created_by,created_at,reviewed_by,reviewed_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            radar_rows,
+        )
+
+    legacy_bytes_before = {
+        path: path.read_bytes()
+        for path in (
+            legacy_dir / "radar.sqlite",
+            legacy_dir / "work.sqlite",
+            legacy_v1_radar_dir / "radar.sqlite",
+        )
+    }
+
+    captured_by_db = {}
+    orig_connect = insights._connect_readonly
+
+    def traced_connect(path):
+        db = orig_connect(path)
+        queries = captured_by_db.setdefault(Path(path).name, [])
+        db.set_trace_callback(queries.append)
+        return db
+
+    monkeypatch.setattr(insights, "_connect_readonly", traced_connect)
+    indexed_result = summary(indexed_dir)
+    monkeypatch.setattr(insights, "_connect_readonly", orig_connect)
+    legacy_result = summary(legacy_dir)
+    legacy_v1_radar_result = summary(legacy_v1_radar_dir)
+
+    assert json.dumps(indexed_result, sort_keys=True) == json.dumps(legacy_result, sort_keys=True)
+    assert indexed_result["outcomes"] == {"accepted": 1, "dismissed": 1, "completed": 2}
+    assert legacy_v1_radar_result["outcomes"] == {"accepted": 1, "dismissed": 1}
+
+    # Verify read-only guarantee: legacy DBs were not mutated or migrated
+    for path, before in legacy_bytes_before.items():
+        assert path.read_bytes() == before
+    with sqlite3.connect(legacy_v1_radar_dir / "radar.sqlite") as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert "radar_items_reviewed" not in {
+            r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+    with sqlite3.connect(legacy_dir / "radar.sqlite") as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert "radar_items_reviewed" not in {
+            r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+    with sqlite3.connect(legacy_dir / "work.sqlite") as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert "idx_work_item_history_created_at" not in {
+            r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+
+    # Verify EXPLAIN QUERY PLAN on indexed DBs
+    activity_queries = [q for q in captured_by_db["activity.sqlite"] if "FROM activity" in q]
+    assert len(activity_queries) == 1
+    with sqlite3.connect(indexed_dir / "activity.sqlite") as db:
+        plan = [r[3] for r in db.execute(f"EXPLAIN QUERY PLAN {activity_queries[0]}").fetchall()]
+        assert any("SEARCH activity USING INDEX idx_activity_ts (ts>?)" in step for step in plan), plan
+        assert not any("idx_activity_actor_ts" in step for step in plan), plan
+        assert not any("SCAN activity" in step for step in plan), plan
+
+    radar_queries = [q for q in captured_by_db["radar.sqlite"] if "FROM radar_items" in q]
+    assert len(radar_queries) == 1
+    with sqlite3.connect(indexed_dir / "radar.sqlite") as db:
+        plan = [r[3] for r in db.execute(f"EXPLAIN QUERY PLAN {radar_queries[0]}").fetchall()]
+        assert any("radar_items_reviewed" in step and "SEARCH radar_items" in step for step in plan), plan
+        assert not any("SCAN radar_items" in step for step in plan), plan
+
+    work_queries = [q for q in captured_by_db["work.sqlite"] if "FROM work_item_history" in q]
+    assert len(work_queries) == 1
+    with sqlite3.connect(indexed_dir / "work.sqlite") as db:
+        for analyzed in (False, True):
+            if analyzed:
+                db.execute("ANALYZE")
+            plan = [r[3] for r in db.execute(f"EXPLAIN QUERY PLAN {work_queries[0]}").fetchall()]
+            assert any(
+                "SEARCH work_item_history USING INDEX idx_work_item_history_created_at" in step
+                for step in plan
+            ), (analyzed, plan)
+            assert any(
+                "SEARCH prev USING INDEX sqlite_autoindex_work_item_history_1" in step
+                for step in plan
+            ), (analyzed, plan)
+            assert not any("SCAN work_item_history" in step for step in plan), (analyzed, plan)
+            assert not any(
+                "SCAN h USING INDEX sqlite_autoindex_work_item_history_1" in step
+                for step in plan
+            ), (analyzed, plan)

@@ -2,8 +2,8 @@
 
 import sqlite3
 import time
-from collections import Counter, defaultdict
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -53,34 +53,133 @@ def summary(state: Path):
     cutoff = int(time.time()) - WINDOW_SECONDS
     outcomes = {}
     actors = {}
-    latencies = defaultdict(list)
-    actions = defaultdict(Counter)
 
     activity_path = state / "activity.sqlite"
     if activity_path.is_file():
         with closing(_connect_readonly(activity_path)) as db:
             if _has_table(db, "activity"):
                 rows = db.execute(
-                    """SELECT actor,tool,action,status,ms,bytes,feedback
-                       FROM activity WHERE ts>=?""",
+                    """WITH recent AS MATERIALIZED (
+                           SELECT actor,
+                                  CASE WHEN typeof(tool) = 'text' AND typeof(action) = 'text' THEN tool ELSE NULL END AS tool,
+                                  CASE WHEN typeof(tool) = 'text' AND typeof(action) = 'text' THEN action ELSE NULL END AS action,
+                                  CASE WHEN status IS NULL OR CAST(status AS INTEGER) >= 400 THEN 1 ELSE 0 END AS is_err,
+                                  CASE WHEN ms IS NULL THEN NULL WHEN CAST(ms AS INTEGER) > 0 THEN CAST(ms AS INTEGER) ELSE 0 END AS ms_clamped,
+                                  CASE WHEN CAST(bytes AS INTEGER) > 0 THEN CAST(bytes AS INTEGER) ELSE 0 END AS bytes_clamped,
+                                  feedback
+                           FROM activity
+                           WHERE ts >= ? AND typeof(actor) = 'text' AND actor != ''
+                       ),
+                       by_action AS MATERIALIZED (
+                           SELECT actor,
+                                  tool,
+                                  action,
+                                  COUNT(*) AS calls,
+                                  SUM(bytes_clamped) AS bytes,
+                                  SUM(is_err) AS errors,
+                                  SUM(CASE WHEN ms_clamped IS NOT NULL THEN 1 ELSE 0 END) AS ms_cnt,
+                                  SUM(CASE WHEN typeof(feedback) = 'text' AND feedback = 'helpful' THEN 1 ELSE 0 END) AS helpful,
+                                  SUM(CASE WHEN typeof(feedback) = 'text' AND feedback = 'missed' THEN 1 ELSE 0 END) AS missed,
+                                  SUM(CASE WHEN typeof(feedback) = 'text' AND feedback = 'irrelevant' THEN 1 ELSE 0 END) AS irrelevant,
+                                  SUM(CASE WHEN typeof(feedback) = 'text' AND feedback = 'stale' THEN 1 ELSE 0 END) AS stale
+                           FROM recent
+                           GROUP BY actor, tool, action
+                       ),
+                       actor_totals AS (
+                           SELECT actor,
+                                  SUM(calls) AS calls,
+                                  SUM(bytes) AS bytes,
+                                  SUM(errors) AS errors,
+                                  SUM(ms_cnt) AS ms_cnt,
+                                  SUM(helpful) AS helpful,
+                                  SUM(missed) AS missed,
+                                  SUM(irrelevant) AS irrelevant,
+                                  SUM(stale) AS stale
+                           FROM by_action
+                           GROUP BY actor
+                       ),
+                       ms_hist AS (
+                           SELECT actor, ms_clamped, COUNT(*) AS freq
+                           FROM recent
+                           WHERE ms_clamped IS NOT NULL
+                           GROUP BY actor, ms_clamped
+                       ),
+                       actor_p95 AS (
+                           SELECT actor, MIN(ms_clamped) AS p95_ms
+                           FROM (
+                               SELECT h.actor,
+                                      h.ms_clamped,
+                                      SUM(h.freq) OVER (PARTITION BY h.actor ORDER BY h.ms_clamped) AS cum,
+                                      t.ms_cnt
+                               FROM ms_hist h
+                               JOIN actor_totals t ON t.actor = h.actor
+                           )
+                           WHERE cum >= (95 * ms_cnt + 99) / 100
+                           GROUP BY actor
+                       )
+                       SELECT 'actor' AS kind,
+                              t.actor,
+                              NULL AS tool,
+                              NULL AS action,
+                              t.calls,
+                              t.bytes,
+                              t.errors,
+                              p.p95_ms,
+                              t.helpful,
+                              t.missed,
+                              t.irrelevant,
+                              t.stale
+                       FROM actor_totals t
+                       LEFT JOIN actor_p95 p ON p.actor = t.actor
+                       UNION ALL
+                       SELECT 'action' AS kind,
+                              actor,
+                              tool,
+                              action,
+                              calls,
+                              NULL AS bytes,
+                              errors,
+                              NULL AS p95_ms,
+                              NULL AS helpful,
+                              NULL AS missed,
+                              NULL AS irrelevant,
+                              NULL AS stale
+                       FROM by_action
+                       WHERE tool IS NOT NULL AND action IS NOT NULL""",
                     (cutoff,),
                 )
-                for actor, tool, action, status, ms, byte_count, feedback in rows:
-                    if not isinstance(actor, str) or not actor:
-                        continue
+                for (
+                    kind,
+                    actor,
+                    tool,
+                    action,
+                    calls,
+                    byte_count,
+                    errors,
+                    p95_ms,
+                    helpful,
+                    missed,
+                    irrelevant,
+                    stale,
+                ) in rows:
                     item = actors.setdefault(actor, _empty(actor))
-                    item["calls"] += 1
-                    item["bytes"] += max(0, int(byte_count or 0))
-                    item["errors"] += int(status is None or int(status) >= 400)
-                    if ms is not None:
-                        latencies[actor].append(max(0, int(ms)))
-                    if isinstance(feedback, str) and feedback in RATINGS:
-                        item["ratings"][feedback] += 1
-                    if isinstance(tool, str) and isinstance(action, str):
-                        key = (actor, tool, action)
-                        actions[key]["calls"] += 1
-                        actions[key]["errors"] += int(
-                            status is None or int(status) >= 400
+                    if kind == "actor":
+                        item["calls"] += int(calls)
+                        item["bytes"] += int(byte_count)
+                        item["errors"] += int(errors)
+                        item["p95_ms"] = None if p95_ms is None else int(p95_ms)
+                        item["ratings"]["helpful"] += int(helpful)
+                        item["ratings"]["missed"] += int(missed)
+                        item["ratings"]["irrelevant"] += int(irrelevant)
+                        item["ratings"]["stale"] += int(stale)
+                    else:
+                        item["actions"].append(
+                            {
+                                "tool": tool,
+                                "action": action,
+                                "calls": int(calls),
+                                "errors": int(errors),
+                            }
                         )
 
     focus_path = state / "focus.sqlite"
@@ -126,16 +225,6 @@ def summary(state: Path):
                     item["ratings"]["irrelevant"] += int(irrelevant)
                     item["ratings"]["stale"] += int(stale)
 
-    for actor, values in latencies.items():
-        values.sort()
-        # Nearest-rank p95, bounded to one latency value per actor in output.
-        item = actors[actor]
-        item["p95_ms"] = values[((95 * len(values) + 99) // 100) - 1]
-    for (actor, tool, action), counts in actions.items():
-        actors[actor]["actions"].append(
-            {"tool": tool, "action": action, **dict(counts)}
-        )
-
     items = []
     for actor in sorted(actors):
         item = actors[actor]
@@ -148,24 +237,39 @@ def summary(state: Path):
     if radar.is_file():
         with closing(_connect_readonly(radar)) as db:
             if _has_table(db, "radar_items"):
-                for decision in ("accepted", "dismissed"):
-                    outcomes[decision] = db.execute(
-                        "SELECT count(*) FROM radar_items WHERE reviewed_at>=? AND status=?",
-                        (cutoff, decision),
-                    ).fetchone()[0]
+                outcomes["accepted"] = 0
+                outcomes["dismissed"] = 0
+                for decision, count in db.execute(
+                    """SELECT status, COUNT(*)
+                       FROM radar_items
+                       WHERE status IN ('accepted', 'dismissed') AND reviewed_at >= ?
+                       GROUP BY status""",
+                    (cutoff,),
+                ):
+                    outcomes[decision] = int(count)
     work = state / "work.sqlite"
     if work.is_file():
         with closing(_connect_readonly(work)) as db:
             if _has_table(db, "work_item_history"):
+                cutoff_lower = datetime.fromtimestamp(
+                    cutoff - 86400, timezone.utc
+                ).strftime("%Y-%m-%d %H:%M:%S")
                 # Count distinct obligations crossing into completion, excluding
-                # later edits to an already completed record.
+                # later edits to an already completed record. Materialize the
+                # time-bounded candidate set first so SQLite uses the created_at
+                # range index rather than scanning the primary key for DISTINCT.
                 outcomes["completed"] = db.execute("""
+                    WITH recent AS MATERIALIZED (
+                        SELECT item_id, version
+                        FROM work_item_history
+                        WHERE created_at >= ?
+                          AND unixepoch(created_at) >= ?
+                          AND json_extract(snapshot_json,'$.status') IN ('done','completed','complete','closed')
+                    )
                     SELECT count(DISTINCT h.item_id)
-                    FROM work_item_history h LEFT JOIN work_item_history prev
+                    FROM recent h LEFT JOIN work_item_history prev
                       ON prev.item_id=h.item_id AND prev.version=h.version-1
-                    WHERE unixepoch(h.created_at)>=?
-                      AND json_extract(h.snapshot_json,'$.status') IN ('done','completed','complete','closed')
-                      AND coalesce(json_extract(prev.snapshot_json,'$.status'),'')
+                    WHERE coalesce(json_extract(prev.snapshot_json,'$.status'),'')
                           NOT IN ('done','completed','complete','closed')
-                """, (cutoff,)).fetchone()[0]
+                """, (cutoff_lower, cutoff)).fetchone()[0]
     return {"items": items, **({"outcomes": outcomes} if outcomes else {})}
