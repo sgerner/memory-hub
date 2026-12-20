@@ -107,6 +107,17 @@ function startFakeGateway(port, calls) {
 					draft_id: body.draft_id ?? 'draft-9'
 				});
 			}
+			if (url.pathname === '/v1/mail/draft') {
+				if (body.subject === 'Trigger error') {
+					return send(409, { detail: 'Request already recorded. Check history before taking further action.' });
+				}
+				return send(200, {
+					draft_id: body.draft_id || 'draft-new',
+					version: 'v1',
+					status: 'completed',
+					action_id: `act-draft-${calls.filter((c) => c.pathname === '/v1/mail/draft').length}`
+				});
+			}
 			return send(404, { detail: `Unexpected: ${req.method} ${url.pathname}` });
 		});
 	});
@@ -153,13 +164,13 @@ test('read-only dashboard forms disable invalidateAll while mutating forms keep 
 	// Both makeEnhancer helpers forward options?.invalidateAll ?? true into update(...)
 	assert.match(
 		mailSource,
-		/makeEnhancer\s*=\s*\(action:\s*string,\s*options\?:\s*\{\s*invalidateAll\?:\s*boolean\s*\}\)/,
-		'mail makeEnhancer should accept optional invalidateAll option'
+		/makeEnhancer\s*=\s*\(action:\s*string,\s*options\?:\s*\{\s*invalidateAll\?:\s*boolean\s*\|\s*\(\(\)\s*=>\s*boolean\)\s*\}\)/,
+		'mail makeEnhancer should accept optional boolean or getter invalidateAll option'
 	);
 	assert.match(
 		mailSource,
-		/await\s+update\(\{\s*reset:\s*action\s*!==\s*'draft',\s*invalidateAll:\s*options\?\.invalidateAll\s*\?\?\s*true\s*\}\)/,
-		'mail makeEnhancer should retain draft values and pass invalidateAll defaulting to true'
+		/await\s+update\(\{\s*reset:\s*action\s*!==\s*'draft',\s*invalidateAll:\s*shouldInvalidateAll\s*\}\)/,
+		'mail makeEnhancer should retain draft values and pass resolved invalidateAll'
 	);
 	assert.match(
 		homeSource,
@@ -179,13 +190,18 @@ test('read-only dashboard forms disable invalidateAll while mutating forms keep 
 		'?/preview form must disable invalidateAll'
 	);
 	assert.match(
+		mailSource,
+		/<form[^>]*action="\?\/draft"[^>]*use:enhance=\{makeEnhancer\('draft',\s*\{\s*invalidateAll:\s*\(\)\s*=>\s*isDraftsFolder\(data\.folder\)\s*\}\)\}/,
+		'?/draft form must only invalidateAll on Drafts folders'
+	);
+	assert.match(
 		homeSource,
 		/<form[^>]*action="\?\/recall"[^>]*use:enhance=\{makeEnhancer\('recall',\s*\{\s*invalidateAll:\s*false\s*\}\)\}/,
 		'?/recall form must disable invalidateAll'
 	);
 
-	// Every mutating form in mail/+page.svelte keeps default invalidation
-	for (const action of ['archive', 'flag', 'move', 'draft', 'send', 'undo']) {
+	// Every other mutating form in mail/+page.svelte keeps default invalidation
+	for (const action of ['archive', 'flag', 'move', 'send', 'undo']) {
 		const matches = [...mailSource.matchAll(new RegExp(`<form[^>]*action="\\?\\/${action}"[^>]*>`, 'g'))];
 		assert.ok(matches.length >= 1, `expected at least one ?/${action} form in mail/+page.svelte`);
 		for (const [tag] of matches) {
@@ -272,6 +288,71 @@ test('POST /mail?/preview and POST /?/recall each trigger only 1 gateway call an
 			calls.map((c) => `${c.method} ${c.pathname}`),
 			['POST /v1/mail/preview'],
 			'POST /mail?draft_id=...&/preview must only call /v1/mail/preview'
+		);
+
+		// Enhanced POST /mail?account=work&draft_id=draft-9&/draft triggers only POST /v1/mail/draft
+		// and returns nextRequestId + normalized historyEntry.
+		calls.length = 0;
+		const draftRes = await fetch(`${baseUrl}/mail?account=work&draft_id=draft-9&/draft`, {
+			method: 'POST',
+			headers: {
+				'content-type': 'application/x-www-form-urlencoded',
+				'x-sveltekit-action': 'true',
+				accept: 'application/json',
+				origin: baseUrl,
+				authorization: authHeader
+			},
+			body: new URLSearchParams({
+				account: 'work',
+				request_id: 'req-draft-1',
+				to: 'alice@example.com',
+				subject: 'Draft subject',
+				body: 'Draft body',
+				reply_to_id: '',
+				draft_id: 'draft-9'
+			}).toString()
+		});
+		assert.equal(draftRes.status, 200, `draft failed: ${stderr()}`);
+		const draftText = await draftRes.text();
+		assert.ok(draftText.includes('nextRequestId'), `expected nextRequestId in draft response: ${draftText}`);
+		assert.ok(draftText.includes('mail-draft-'), `expected mail-draft-* nextRequestId: ${draftText}`);
+		assert.ok(draftText.includes('historyEntry'), `expected historyEntry in draft response: ${draftText}`);
+		assert.ok(draftText.includes('act-draft-1'), `expected action_id in draft response: ${draftText}`);
+		assert.deepEqual(
+			calls.map((c) => `${c.method} ${c.pathname}`),
+			['POST /v1/mail/draft'],
+			'POST /mail?/draft must only call /v1/mail/draft'
+		);
+
+		// Enhanced POST /mail?/draft worker error also rotates nextRequestId and triggers no loader calls.
+		calls.length = 0;
+		const draftErrRes = await fetch(`${baseUrl}/mail?account=work&/draft`, {
+			method: 'POST',
+			headers: {
+				'content-type': 'application/x-www-form-urlencoded',
+				'x-sveltekit-action': 'true',
+				accept: 'application/json',
+				origin: baseUrl,
+				authorization: authHeader
+			},
+			body: new URLSearchParams({
+				account: 'work',
+				request_id: 'req-draft-2',
+				to: 'alice@example.com',
+				subject: 'Trigger error',
+				body: 'Draft body',
+				reply_to_id: '',
+				draft_id: ''
+			}).toString()
+		});
+		assert.equal(draftErrRes.status, 200, `draft error response failed: ${stderr()}`);
+		const draftErrText = await draftErrRes.text();
+		assert.ok(draftErrText.includes('nextRequestId'), `expected nextRequestId on worker error: ${draftErrText}`);
+		assert.ok(draftErrText.includes('mail-draft-'), `expected mail-draft-* nextRequestId on worker error: ${draftErrText}`);
+		assert.deepEqual(
+			calls.map((c) => `${c.method} ${c.pathname}`),
+			['POST /v1/mail/draft'],
+			'worker error on POST /mail?/draft must only call /v1/mail/draft'
 		);
 
 		// Enhanced POST /?/recall triggers only POST /v1/recall (no /v1/memories/*, /v1/queue-status, or observability)

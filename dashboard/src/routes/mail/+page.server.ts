@@ -7,6 +7,7 @@ import {
 	flagPayload,
 	movePayload,
 	newMailRequestId,
+	normalizeHistoryEntry,
 	normalizePreview,
 	normalizeWriteResult,
 	previewPayload,
@@ -52,14 +53,20 @@ type DraftValues = {
 	draft_id: string;
 };
 
-function failFromError(operation: string, cause: unknown, values?: DraftValues) {
+function failFromError(
+	operation: string,
+	cause: unknown,
+	values?: DraftValues,
+	nextRequestId?: string
+) {
 	if (isHttpError(cause)) {
 		const status = cause.status >= 400 && cause.status < 600 ? cause.status : 502;
 		return fail(status, {
 			operation,
 			error: true,
 			message: mailErrorDetail(cause),
-			...(values ? { values } : {})
+			...(values ? { values } : {}),
+			...(nextRequestId ? { nextRequestId } : {})
 		});
 	}
 	return fail(502, {
@@ -201,20 +208,36 @@ export const actions: Actions = {
 				})
 			);
 			const result = normalizeWriteResult(raw);
+			const draft_id = result.draft_id ?? values.draft_id;
+			const historyEntry = result.action_id
+				? normalizeHistoryEntry({
+						action_id: result.action_id,
+						action: 'draft',
+						account: values.account,
+						status: result.status ?? 'completed',
+						created_at: new Date().toISOString(),
+						undoable: false,
+						actor: 'dashboard',
+						draft_id,
+						memory_id: values.reply_to_id
+					})
+				: null;
 			return {
 				operation: 'draft',
 				message: values.draft_id ? 'Draft updated.' : 'Draft saved.',
 				status: result.status,
 				action_id: result.action_id,
+				nextRequestId: newMailRequestId('mail-draft'),
+				historyEntry,
 				draft: {
-					draft_id: result.draft_id ?? values.draft_id,
+					draft_id,
 					version: result.version ?? '',
 					account: values.account
 				},
 				values
 			};
 		} catch (cause) {
-			return failFromError('draft', cause, values);
+			return failFromError('draft', cause, values, newMailRequestId('mail-draft'));
 		}
 	},
 

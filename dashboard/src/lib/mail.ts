@@ -116,6 +116,16 @@ export function parseMailParams(searchParams: { get(name: string): string | null
 	};
 }
 
+export function isDraftsFolder(folder: unknown): boolean {
+	const normalized = clean(folder, 200).toLowerCase();
+	return (
+		normalized === 'drafts' ||
+		normalized === 'draft' ||
+		normalized.endsWith('/drafts') ||
+		normalized.endsWith('.drafts')
+	);
+}
+
 export function normalizeFlag(flag: unknown): string {
 	return asString(flag).trim().toLowerCase().replace(/^\\+/, '');
 }
@@ -198,6 +208,20 @@ export function normalizeHistory(raw: unknown): MailHistoryAction[] {
 			};
 		})
 		.filter((action) => Boolean(action.action_id));
+}
+
+export function normalizeHistoryEntry(raw: unknown): MailHistoryAction | null {
+	return normalizeHistory([raw])[0] ?? null;
+}
+
+export function prependHistoryAction(
+	history: MailHistoryAction[],
+	entry: MailHistoryAction | null | undefined,
+	limit = MAIL_HISTORY_LIMIT
+): MailHistoryAction[] {
+	if (!entry || !entry.action_id) return history.slice(0, limit);
+	const deduped = history.filter((item) => item.action_id !== entry.action_id);
+	return [entry, ...deduped].slice(0, limit);
 }
 
 export function normalizePreview(raw: unknown): MailPreview {
