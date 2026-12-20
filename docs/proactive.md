@@ -46,9 +46,11 @@ change to the evidence can make the same finding relevant again.
 
 Run from the repository root on the host. Rebuild the personal service,
 dashboard, mail actions and email worker. Run `python3 scripts/pilot-setup.py`
-to refresh the existing client grants. Keep the Hub home private to the
-service owner. The host requires Python 3.11 or later, Docker access to the
-existing services and the pilot databases.
+to refresh the existing client grants and migrate an existing
+`state/radar.sqlite` store to schema v2 in place (a missing store is left
+untouched). Keep the Hub home private to the service owner. The host requires
+Python 3.11 or later, Docker access to the existing services and the pilot
+databases.
 
 ```sh
 export HUB_HOME="${HUB_HOME:-$HOME/.local/share/personal-hub}"
@@ -56,6 +58,19 @@ umask 077
 python3 -B scripts/hub-proactive.py --force --no-drafts
 touch "$HUB_HOME/proactive.enabled"
 ```
+
+If you restore a pre-v2 `state/radar.sqlite` backup, migrate it before running
+proactive checks by rerunning `python3 scripts/pilot-setup.py` or calling
+`radar.migrate` directly:
+
+```sh
+PYTHONPATH=agent-gateway python3 -B -c \
+  'import os, pathlib, radar; radar.migrate(pathlib.Path(os.environ.get("HUB_HOME", "~/.local/share/personal-hub")).expanduser() / "state/radar.sqlite")'
+```
+
+If a read-only proactive check runs before migration, tracked `work` still
+evaluates accepted Radar cards while the `radar` feed reports `partial` with a
+schema v1 migration notice.
 
 This uses the existing `scripts/pilot-jobs.sh events` invocation. No additional
 scheduler, database server or always-on model is needed. The manual check

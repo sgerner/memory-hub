@@ -207,3 +207,102 @@ def test_corrupt_work_metadata_never_withdraws_radar(home):
     assert result["work"]["state"] == "offline"
     assert result["radar"]["state"] == "ok"
     assert len(result["radar"]["items"]) == 1
+
+
+def _write_v1_radar(path, *, with_accepted=True):
+    if path.exists():
+        path.unlink()
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executescript(radar._SCHEMA + "PRAGMA user_version=1;")
+        if with_accepted:
+            conn.execute(
+                "INSERT INTO radar_items "
+                "(id,kind,title,dedup_key,status,created_by,created_at,reviewed_by,reviewed_at) "
+                "VALUES ('acc-1','commitment','Please send the agreement by 2026-12-25.','k-acc',"
+                "'accepted','fixture',?, 'owner', ?)",
+                (EPOCH - 600, EPOCH - 300),
+            )
+            conn.execute(
+                "INSERT INTO radar_evidence(item_id,category,source_id,source_title,excerpt) "
+                "VALUES('acc-1','emails','m1','Agreement','Please send the agreement by 2026-12-25.')"
+            )
+        conn.execute(
+            "INSERT INTO radar_items "
+            "(id,kind,title,dedup_key,status,created_by,created_at) "
+            "VALUES ('pend-1','commitment','I will send the report.','k-pend','needs_review','fixture',?)",
+            (EPOCH - 300,),
+        )
+        conn.execute(
+            "INSERT INTO radar_evidence(item_id,category,source_id,source_title,excerpt) "
+            "VALUES('pend-1','emails','m2','Report','I will send the report.')"
+        )
+
+
+def test_v1_radar_store_readonly_fallback_preserves_linked_work(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    radar_db = state / "radar.sqlite"
+    _write_v1_radar(radar_db)
+    work_items.run(state / "work.sqlite", "fixture", "list", {})
+    wid = create(
+        tmp_path,
+        due_date="2026-12-19",
+        metadata={"direction": "mine", "radar_id": "acc-1", "radar_revision": "stale-rev"},
+    )
+    before = {path: path.read_bytes() for path in state.glob("*.sqlite")}
+    snapshots = collect(tmp_path)
+    assert all(path.read_bytes() == contents for path, contents in before.items())
+    assert snapshots["work"]["state"] == "ok"
+    item, = snapshots["work"]["items"]
+    assert item["key"] == wid
+    assert "radar:acc-1" in item["evidence"]
+    assert "emails:m1" in item["evidence"]
+    assert snapshots["radar"]["state"] == "partial"
+    assert snapshots["radar"]["items"] == []
+    assert "schema v1" in snapshots["radar"]["reason"]
+    assert "pilot-setup.py" in snapshots["radar"]["reason"]
+    outcomes_db = state / "outcomes.sqlite"
+    for snapshot in snapshots.values():
+        outcomes.run(outcomes_db, "operator", "publish", snapshot, now=EPOCH)
+
+
+def test_borrowed_v1_radar_connection_returns_accepted_defaults(tmp_path):
+    radar_db = tmp_path / "radar.sqlite"
+    _write_v1_radar(radar_db)
+    before = radar_db.read_bytes()
+    with closing(sqlite3.connect(radar_db.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        cards = radar.accepted_updates(db, ["acc-1", "pend-1"])
+        assert set(cards) == {"acc-1"}
+        assert cards["acc-1"]["status"] == "accepted"
+        assert cards["acc-1"]["due_date"] == "2026-12-25"
+        assert cards["acc-1"]["evidence_count"] == 1
+        assert db.in_transaction
+        assert db.execute("PRAGMA user_version").fetchone() == (1,)
+    assert radar_db.read_bytes() == before
+
+
+def test_corrupt_and_unsupported_radar_schema_distinguish_offline_reasons(home):
+    radar_db = home / "state/radar.sqlite"
+    create(home, due_date="2026-12-25", metadata={"direction": "mine", "radar_id": "acc-1"})
+
+    # Newer unsupported schema version (v3) reports offline with schema reason.
+    with closing(sqlite3.connect(radar_db)) as conn, conn:
+        conn.execute("PRAGMA user_version = 3")
+    v3_bytes = radar_db.read_bytes()
+    v3 = collect(home)
+    assert radar_db.read_bytes() == v3_bytes
+    assert v3["radar"]["state"] == "offline"
+    assert "schema v3" in v3["radar"]["reason"]
+    assert v3["radar"]["reason"] != "Local store unavailable."
+    assert v3["work"]["state"] == "partial"
+
+    # Corrupt file reports offline as unavailable without mutating bytes.
+    corrupt_bytes = b"not a sqlite database"
+    radar_db.write_bytes(corrupt_bytes)
+    corrupt = collect(home)
+    assert radar_db.read_bytes() == corrupt_bytes
+    assert corrupt["radar"]["state"] == "offline"
+    assert corrupt["radar"]["reason"] == "Local store unavailable."
+    assert corrupt["work"]["state"] == "partial"
+
