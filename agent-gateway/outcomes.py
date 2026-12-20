@@ -46,27 +46,69 @@ MARKS = {
     "missed",
 }
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS watches (
+_SCHEMA_VERSION = 2
+_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS finding_work_id ON findings(json_extract(body, '$.work_id'))",
+    "CREATE INDEX IF NOT EXISTS finding_project ON findings(lower(json_extract(body, '$.project')))",
+    "CREATE INDEX IF NOT EXISTS finding_state_changed ON findings(state, changed) WHERE state = 'withdrawn'",
+    "CREATE INDEX IF NOT EXISTS signal_feedback ON signals(event, at, id) WHERE event IN ('helpful', 'irrelevant')",
+    "CREATE INDEX IF NOT EXISTS reservation_created ON reservations(created)",
+    "CREATE INDEX IF NOT EXISTS reservation_active ON reservations(created) WHERE outcome IS NULL",
+)
+_SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS watches (
  id TEXT PRIMARY KEY, spec TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL,
- actor TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS findings (
+ actor TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS findings (
  id TEXT PRIMARY KEY, feed TEXT NOT NULL, revision TEXT NOT NULL, body TEXT NOT NULL,
  watch_id TEXT, state TEXT NOT NULL, priority INTEGER NOT NULL, first_seen INTEGER NOT NULL,
- changed INTEGER NOT NULL, expires INTEGER, disposition TEXT, quiet_until INTEGER NOT NULL DEFAULT 0);
-CREATE INDEX IF NOT EXISTS finding_feed ON findings(feed, state);
-CREATE INDEX IF NOT EXISTS finding_watch ON findings(watch_id);
-CREATE TABLE IF NOT EXISTS signals (
+ changed INTEGER NOT NULL, expires INTEGER, disposition TEXT, quiet_until INTEGER NOT NULL DEFAULT 0)""",
+    "CREATE INDEX IF NOT EXISTS finding_feed ON findings(feed, state)",
+    "CREATE INDEX IF NOT EXISTS finding_watch ON findings(watch_id)",
+    """CREATE TABLE IF NOT EXISTS signals (
  id TEXT NOT NULL, revision TEXT NOT NULL, event TEXT NOT NULL, actor TEXT NOT NULL,
- at INTEGER NOT NULL, PRIMARY KEY(id, revision, event, actor, at));
-CREATE INDEX IF NOT EXISTS signal_time ON signals(at);
-CREATE TABLE IF NOT EXISTS coverage (
+ at INTEGER NOT NULL, PRIMARY KEY(id, revision, event, actor, at))""",
+    "CREATE INDEX IF NOT EXISTS signal_time ON signals(at)",
+    """CREATE TABLE IF NOT EXISTS coverage (
  feed TEXT PRIMARY KEY, state TEXT NOT NULL, checked INTEGER NOT NULL, verified INTEGER,
- metrics TEXT NOT NULL, reason TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS reservations (
- token TEXT PRIMARY KEY, items TEXT NOT NULL, created INTEGER NOT NULL, outcome TEXT);
-PRAGMA user_version = 1;
-"""
+ metrics TEXT NOT NULL, reason TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS reservations (
+ token TEXT PRIMARY KEY, items TEXT NOT NULL, created INTEGER NOT NULL, outcome TEXT)""",
+    *_INDEXES,
+)
+SCHEMA = (
+    "\n"
+    + ";\n".join((*_SCHEMA_STATEMENTS, f"PRAGMA user_version = {_SCHEMA_VERSION}"))
+    + ";\n"
+)
+
+
+def _rollback_quietly(db):
+    try:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+    except sqlite3.Error:
+        pass
+
+
+def _ensure_schema(db):
+    if db.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
+        return
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
+            for stmt in _SCHEMA_STATEMENTS:
+                db.execute(stmt)
+        elif version < _SCHEMA_VERSION:
+            for stmt in _INDEXES:
+                db.execute(stmt)
+        if version < _SCHEMA_VERSION:
+            db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+        db.execute("COMMIT")
+    except BaseException:
+        _rollback_quietly(db)
+        raise
 
 
 def _json(value):
@@ -201,13 +243,17 @@ def _decide(db, actor, args, now):
     return _watch(db.execute("SELECT * FROM watches WHERE id=?", (key,)).fetchone())
 
 
-def _observation(db, feed, item, now):
+def _observation(db, feed, item, now, watches=None):
     key = fingerprint([feed, _id(item["key"])])
     watch_id = _id(item["watch_id"]) if item.get("watch_id") else None
     if watch_id:
-        watch = db.execute(
-            "SELECT version,state FROM watches WHERE id=?", (watch_id,)
-        ).fetchone()
+        watch = (
+            watches.get(watch_id)
+            if watches is not None
+            else db.execute(
+                "SELECT version,state FROM watches WHERE id=?", (watch_id,)
+            ).fetchone()
+        )
         if (
             not watch
             or watch["state"] != "active"
@@ -287,9 +333,26 @@ def _publish(db, actor, args, now):
     for k, v in metrics.items():
         _id(k)
         _count(v, 2**53, 0)
+    watch_ids = list(
+        dict.fromkeys(
+            _id(item["watch_id"])
+            for item in items
+            if isinstance(item, dict) and item.get("watch_id")
+        )
+    )
+    watches = {}
+    if watch_ids:
+        placeholders = ",".join("?" * len(watch_ids))
+        watches = {
+            row["id"]: row
+            for row in db.execute(
+                f"SELECT id, version, state FROM watches WHERE id IN ({placeholders})",
+                watch_ids,
+            )
+        }
     seen = set()
     for item in items:
-        key = _observation(db, feed, item, now)
+        key = _observation(db, feed, item, now, watches=watches)
         if not key:
             continue
         if key in seen:
@@ -385,6 +448,13 @@ def _list(db, args, now, *, brief=False, compact=False):
     limit = _count(args.get("limit", 3 if brief else 30), 3 if brief else 100)
     where = ["f.state!='withdrawn'", "(f.expires IS NULL OR f.expires>?)"]
     bind = [now]
+    ctes = [
+        """feedback AS (
+          SELECT feed, max(-1,min(1,sum(CASE event WHEN 'helpful' THEN 1 ELSE -1 END))) AS adjustment
+          FROM signals s JOIN findings ON s.id=findings.id
+          WHERE event IN ('helpful','irrelevant') AND s.at>=? GROUP BY feed)"""
+    ]
+    cte_bind = [now - 30 * 86400]
     if brief or args.get("all") is not True:
         where.extend(
             [
@@ -397,18 +467,24 @@ def _list(db, args, now, *, brief=False, compact=False):
         )
         bind.extend([now, now - 7200])
     if brief:
+        ctes.append(
+            """active_reserved AS MATERIALIZED (
+          SELECT CAST(json_extract(i.value,'$.id') AS TEXT) AS id,
+                 CAST(json_extract(i.value,'$.revision') AS TEXT) AS revision
+          FROM reservations r, json_each(r.items) i
+          WHERE r.outcome IS NULL AND r.created>?)"""
+        )
+        cte_bind.append(now - 1800)
         where.extend(
             [
                 """NOT EXISTS (SELECT 1 FROM signals s WHERE s.id=f.id AND s.revision=f.revision
                            AND s.event='delivered' AND (f.quiet_until=0 OR s.at>=f.quiet_until))""",
                 """NOT EXISTS (SELECT 1 FROM signals s WHERE s.id=f.id AND s.revision=f.revision
                            AND s.event='suppressed' AND s.at>? AND (f.quiet_until=0 OR s.at>=f.quiet_until))""",
-                """NOT EXISTS (SELECT 1 FROM reservations r, json_each(r.items) i
-                           WHERE r.outcome IS NULL AND r.created>? AND json_extract(i.value,'$.id')=f.id
-                           AND json_extract(i.value,'$.revision')=f.revision)""",
+                """NOT EXISTS (SELECT 1 FROM active_reserved ar WHERE ar.id=f.id AND ar.revision=f.revision)""",
             ]
         )
-        bind.extend([now - 86400, now - 1800])
+        bind.append(now - 86400)
     if args.get("feed"):
         where.append("f.feed=?")
         bind.append(_choice(args["feed"], FEEDS))
@@ -421,17 +497,14 @@ def _list(db, args, now, *, brief=False, compact=False):
     # Only explicit preference signals influence ranking. No inferred dislike from silence.
     rows = db.execute(
         f"""
-        WITH feedback AS (
-          SELECT feed, max(-1,min(1,sum(CASE event WHEN 'helpful' THEN 1 ELSE -1 END))) AS adjustment
-          FROM signals s JOIN findings ON s.id=findings.id
-          WHERE event IN ('helpful','irrelevant') AND s.at>=? GROUP BY feed)
+        WITH {", ".join(ctes)}
         SELECT f.*, CASE WHEN c.state='ok' AND c.checked<=? THEN 'stale' ELSE c.state END AS coverage,
         count(*) OVER () AS n FROM findings f
         JOIN coverage c ON c.feed=f.feed LEFT JOIN feedback t ON t.feed=f.feed
         WHERE {" AND ".join(where)}
         ORDER BY (f.priority=5) DESC, f.priority+coalesce(t.adjustment,0) DESC, f.changed DESC, f.id LIMIT ?
     """,
-        (now - 30 * 86400, now - 7200, *bind, limit),
+        (*cte_bind, now - 7200, *bind, limit),
     ).fetchall()
     return {
         "items": [_public(row, compact or brief) for row in rows],
@@ -507,8 +580,7 @@ def run(path, actor, action, args, *, now=None):
     now = int(time.time() if now is None else now)
     with closing(sqlite3.connect(Path(path), timeout=8)) as db, db:
         db.row_factory = sqlite3.Row
-        if not db.execute("PRAGMA user_version").fetchone()[0]:
-            db.executescript(SCHEMA)
+        _ensure_schema(db)
         db.execute(
             "BEGIN IMMEDIATE"
             if action
