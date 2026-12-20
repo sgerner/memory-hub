@@ -503,6 +503,143 @@ class MigrateVectorsBatchingPoolingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(breaker.tripped)
         self.assertEqual(breaker.consecutive_failures, 0)
 
+    def test_pack_rows_for_embedding_isolates_retried_rows_into_single_row_groups(self):
+        rows = [
+            {"id": 1, "document": "f1", "embedding_attempts": 1},
+            {"id": 2, "document": "r1", "embedding_attempts": 2},
+            {"id": 3, "document": "f2", "embedding_attempts": 0},
+            {"id": 4, "document": "r2", "embedding_attempts": 5},
+            {"id": 5, "document": "f3"},
+            {"id": 6, "document": "", "embedding_attempts": 2},
+            {"id": 7, "document": "r_big", "embedding_attempts": 3},
+        ]
+        chunk_map = {
+            "f1": ["f1-0"],
+            "r1": ["r1-0"],
+            "f2": ["f2-0", "f2-1"],
+            "r2": ["r2-0", "r2-1"],
+            "f3": ["f3-0"],
+            "": [],
+            "r_big": ["b0", "b1", "b2", "b3", "b4"],
+        }
+        with mock.patch.object(mv, "split_embedding_text", side_effect=lambda t, *a, **kw: list(chunk_map[t])):
+            groups = mv._pack_rows_for_embedding(rows, embed_batch_size=4)
+
+        # Fresh rows (ids 1, 3, 5) pack together into a single 4-chunk group.
+        # Every retried row (ids 2, 4, 6, 7) is isolated in its own standalone single-row group.
+        self.assertEqual(
+            [[(r["id"], s, e) for r, s, e in g["row_slices"]] for g in groups],
+            [
+                [(1, 0, 1), (3, 1, 3), (5, 3, 4)],
+                [(2, 0, 1)],
+                [(4, 0, 2)],
+                [(6, 0, 0)],
+                [(7, 0, 5)],
+            ],
+        )
+        self.assertEqual(groups[0]["chunks"], ["f1-0", "f2-0", "f2-1", "f3-0"])
+        self.assertEqual(groups[1]["chunks"], ["r1-0"])
+        self.assertEqual(groups[2]["chunks"], ["r2-0", "r2-1"])
+        self.assertEqual(groups[3]["chunks"], [])
+        self.assertEqual(groups[4]["chunks"], ["b0", "b1", "b2", "b3", "b4"])
+
+    async def test_embed_row_slices_salvages_valid_vectors_from_partial_http_200_batch(self):
+        rows = [{"id": i, "document": f"doc-{i}"} for i in range(1, 11)]
+        all_chunks = [f"c{i}" for i in range(1, 11)]
+        row_slices = [(rows[i], i, i + 1) for i in range(10)]
+
+        def handler(url, payload, timeout):
+            vectors = [[] if chunk == "c5" else [1.0, 0.0] for chunk in payload["input"]]
+            return _FakeAsyncResponse(status=200, json_data={"embeddings": vectors})
+
+        session = _FakeAsyncSession(handler)
+        breaker = mv._BatchCircuitBreaker(3)
+        breaker.consecutive_failures = 2
+        outcomes = await mv._embed_row_slices(session, row_slices, all_chunks, 64, breaker)
+
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(
+            [(r["id"], emb, type(err) if err else None) for r, emb, err in outcomes],
+            [
+                (i, None, mv.TransientEmbeddingError) if i == 5 else (i, [1.0, 0.0], None)
+                for i in range(1, 11)
+            ],
+        )
+        self.assertFalse(breaker.tripped)
+        self.assertEqual(breaker.consecutive_failures, 0)
+
+    async def test_embed_row_slices_fails_multi_chunk_row_with_empty_chunk_without_partial_averaging(self):
+        rows = [
+            {"id": 1, "document": "healthy"},
+            {"id": 2, "document": "partial"},
+            {"id": 3, "document": "healthy2"},
+        ]
+        all_chunks = ["c1", "c2a", "c2b", "c3"]
+        row_slices = [(rows[0], 0, 1), (rows[1], 1, 3), (rows[2], 3, 4)]
+
+        session = _FakeAsyncSession(
+            lambda url, payload, timeout: _FakeAsyncResponse(
+                status=200,
+                json_data={"embeddings": [[1.0, 0.0], [0.5, 0.5], [], [0.0, 1.0]]},
+            )
+        )
+        outcomes = await mv._embed_row_slices(session, row_slices, all_chunks, 64)
+
+        self.assertEqual(
+            [(r["id"], emb, type(err) if err else None) for r, emb, err in outcomes],
+            [
+                (1, [1.0, 0.0], None),
+                (2, None, mv.TransientEmbeddingError),
+                (3, [0.0, 1.0], None),
+            ],
+        )
+
+    async def test_embed_row_slices_rejects_whole_batch_on_missing_or_mismatched_embeddings(self):
+        rows = [{"id": 1, "document": "a"}, {"id": 2, "document": "b"}]
+        all_chunks = ["c1", "c2"]
+        row_slices = [(rows[0], 0, 1), (rows[1], 1, 2)]
+
+        for bad_payload in (
+            {},
+            {"embeddings": None},
+            {"embeddings": [[1.0, 0.0]]},
+            {"embeddings": [[1.0, 0.0], [0.0, 1.0], [0.5, 0.5]]},
+        ):
+            with self.subTest(bad_payload=bad_payload):
+                session = _FakeAsyncSession(
+                    lambda url, payload, timeout, data=bad_payload: _FakeAsyncResponse(
+                        status=200, json_data=data
+                    )
+                )
+                outcomes = await mv._embed_row_slices(session, row_slices, all_chunks, 64)
+                self.assertEqual(
+                    [(r["id"], emb, type(err) if err else None) for r, emb, err in outcomes],
+                    [
+                        (1, None, mv.TransientEmbeddingError),
+                        (2, None, mv.TransientEmbeddingError),
+                    ],
+                )
+
+    def test_compute_failed_cooldown_delay_applies_bounded_jitter(self):
+        with (
+            mock.patch.object(mv, "EMBEDDING_FAILED_COOLDOWN_SECONDS", 1800.0),
+            mock.patch.object(mv, "EMBEDDING_BACKOFF_JITTER_RATIO", 0.2),
+        ):
+            with mock.patch.object(mv.random, "uniform", return_value=-1.0):
+                self.assertEqual(mv._compute_failed_cooldown_delay(), 1440.0)
+            with mock.patch.object(mv.random, "uniform", return_value=1.0):
+                self.assertEqual(mv._compute_failed_cooldown_delay(), 2160.0)
+            for _ in range(50):
+                delay = mv._compute_failed_cooldown_delay()
+                self.assertGreaterEqual(delay, 1440.0)
+                self.assertLessEqual(delay, 2160.0)
+
+        with (
+            mock.patch.object(mv, "EMBEDDING_FAILED_COOLDOWN_SECONDS", 1800.0),
+            mock.patch.object(mv, "EMBEDDING_BACKOFF_JITTER_RATIO", 0.0),
+        ):
+            self.assertEqual(mv._compute_failed_cooldown_delay(), 1800.0)
+
 
 if __name__ == "__main__":
     unittest.main()
