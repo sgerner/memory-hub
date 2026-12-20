@@ -631,4 +631,176 @@ def test_short_token_natural_language_stopwords_filtered(tmp_path):
         assert text not in raw_db
 
 
+def test_mixed_short_token_queries_retain_short_and_symbol_tokens(tmp_path):
+    path = tmp_path / "focus.sqlite"
+    cases = [
+        ("Go timeout", "Go concurrency patterns and goroutines", "Weekly grocery list"),
+        ("AI latency", "AI model evaluation rubric", "Kitchen renovation checklist"),
+        ("DB migration", "DB connection pool sizing guide", "Weekend hiking trails"),
+        ("S3 upload", "S3 bucket lifecycle policy", "Quarterly travel itinerary"),
+        ("C++ compiler", "C++ memory safety guidelines", "C language pointer primer"),
+        ("C# runtime", "C# async task guidelines", "C language pointer primer"),
+        ("PR #42 auth", "Merged PR #42 yesterday", "Office supply inventory"),
+        ("UI layout", "UI accessibility contrast audit", "Lunch menu options"),
+    ]
+    for idx, (query, matching_summary, unrelated_summary) in enumerate(cases):
+        res = focus.run(
+            path,
+            "alpha",
+            "context",
+            dict(
+                query=query,
+                results=[
+                    {"id": f"u-{idx}", "summary": unrelated_summary},
+                    {"id": f"m-{idx}", "summary": matching_summary},
+                ],
+                ms=7,
+                explain=True,
+            ),
+        )
+        assert [h["id"] for h in res["results"]] == [f"m-{idx}"], f"Failed for query={query!r}"
+        assert res["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 1
+
+    # C++ mixed query must never match a summary that only mentions C.
+    cpp_vs_c = focus.run(
+        path,
+        "alpha",
+        "context",
+        dict(
+            query="C++ templates",
+            results=[{"id": "c-only", "summary": "C language pointer primer"}],
+            ms=5,
+            explain=True,
+        ),
+    )
+    assert cpp_vs_c["results"] == []
+    assert cpp_vs_c["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 1
+
+
+def test_morphological_stems_and_slash_expansion_recall_and_precision(tmp_path):
+    path = tmp_path / "focus.sqlite"
+
+    morph_cases = [
+        ("deploying", "Production deploy checklist", "Weekly grocery list"),
+        ("deployments", "Deployed service to staging", "Weekend hiking trails"),
+        ("migrating", "Database migration runbook", "Kitchen renovation checklist"),
+        ("migrations", "Migrate legacy user table", "Quarterly travel itinerary"),
+        ("retries", "Auth retry backoff strategy", "Office supply inventory"),
+        ("retried", "Retrying webhook delivery", "Lunch menu options"),
+        ("caching", "HTTP cache invalidation rules", "Garden watering schedule"),
+        ("configuring", "Gateway configuration reference", "Book club reading list"),
+        ("crashes", "Worker crash dump analysis", "Holiday flight booking"),
+        ("debugging", "Debug memory leak in worker", "Coffee bean roast notes"),
+        ("verification", "Verify backup snapshot integrity", "Gym workout routine"),
+    ]
+    for idx, (query, matching_summary, unrelated_summary) in enumerate(morph_cases):
+        res = focus.run(
+            path,
+            "alpha",
+            "context",
+            dict(
+                query=query,
+                results=[
+                    {"id": f"mu-{idx}", "summary": unrelated_summary},
+                    {"id": f"mm-{idx}", "summary": matching_summary},
+                ],
+                ms=6,
+                explain=True,
+            ),
+        )
+        assert [h["id"] for h in res["results"]] == [f"mm-{idx}"], f"Failed morph pair: {query!r}"
+        assert res["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 1
+
+    # Slash-versus-spaced bidirectional matching.
+    slash_cases = [
+        ("CI/CD", "CI CD pipeline rollout notes", "Weekly grocery list"),
+        ("CI CD", "Migrated CI/CD workflow to runners", "Weekend hiking trails"),
+        ("UI/UX", "UX research interview synthesis", "Kitchen renovation checklist"),
+        ("UX design", "UI/UX component library audit", "Quarterly travel itinerary"),
+    ]
+    for idx, (query, matching_summary, unrelated_summary) in enumerate(slash_cases):
+        res = focus.run(
+            path,
+            "alpha",
+            "context",
+            dict(
+                query=query,
+                results=[
+                    {"id": f"su-{idx}", "summary": unrelated_summary},
+                    {"id": f"sm-{idx}", "summary": matching_summary},
+                ],
+                ms=6,
+                explain=True,
+            ),
+        )
+        assert [h["id"] for h in res["results"]] == [f"sm-{idx}"], f"Failed slash pair: {query!r}"
+        assert res["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 1
+
+    # Single-character slash segments ("a", "b") must not be expanded from "a/b".
+    ab_res = focus.run(
+        path,
+        "alpha",
+        "context",
+        dict(
+            query="a/b",
+            results=[
+                {"id": "single-b", "summary": "Building b conference room schedule"},
+                {"id": "exact-ab", "summary": "Ran an A/B pricing experiment"},
+            ],
+            ms=5,
+            explain=True,
+        ),
+    )
+    assert [h["id"] for h in ab_res["results"]] == ["exact-ab"]
+    assert ab_res["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 1
+
+
+def test_mixed_query_hash_stability_and_rating_isolation(tmp_path):
+    path = tmp_path / "focus.sqlite"
+
+    def call(action="context", **args):
+        return focus.run(path, "alpha", action, args)
+
+    pure_hit = [{"id": "t1", "summary": "Timeout budget tuning notes"}]
+    mixed_hit = [{"id": "g1", "summary": "Go timeout handling notes"}]
+
+    # Pure >=3-char query keeps exact legacy query_hash.
+    pure = call(query="timeout", results=pure_hit, ms=8, explain=True)
+    mixed = call(query="Go timeout", results=mixed_hit, ms=8, explain=True)
+    pure_short = call(query="CI/CD", results=[{"id": "c1", "summary": "CI/CD pipeline"}], ms=8)
+
+    with sqlite3.connect(path) as db:
+        pure_hash = db.execute(
+            "SELECT query_hash FROM impressions WHERE id=?", (pure["id"],)
+        ).fetchone()[0]
+        mixed_hash = db.execute(
+            "SELECT query_hash FROM impressions WHERE id=?", (mixed["id"],)
+        ).fetchone()[0]
+        short_hash = db.execute(
+            "SELECT query_hash FROM impressions WHERE id=?", (pure_short["id"],)
+        ).fetchone()[0]
+
+    assert pure_hash == focus.fingerprint(sorted(focus.words("timeout")))
+    assert mixed_hash == focus.fingerprint({"v": "short", "tokens": ["go", "timeout"]})
+    assert short_hash == focus.fingerprint({"v": "short", "tokens": ["ci/cd"]})
+    assert len({pure_hash, mixed_hash, short_hash}) == 3
+
+    # Rating the mixed query must not affect the single-word query's depth.
+    call("rate", id=mixed["id"], rating="irrelevant")
+
+    mixed_after = call(query="Go timeout", results=mixed_hit, ms=8, explain=True)
+    assert mixed_after["depth"] == 1
+    assert mixed_after["explanation"]["focus"]["rating_adjusted"] is True
+
+    pure_after = call(query="timeout", results=pure_hit, ms=8, explain=True)
+    assert pure_after["depth"] == 2
+    assert pure_after["explanation"]["focus"]["rating_adjusted"] is False
+
+    # Privacy invariant: no plaintext queries or summaries stored on disk.
+    raw_db = path.read_bytes()
+    for text in (b"Go timeout", b"timeout", b"CI/CD", b"goroutines", b"pricing"):
+        assert text not in raw_db
+
+
+
 
