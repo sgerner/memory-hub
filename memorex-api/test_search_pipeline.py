@@ -3761,6 +3761,297 @@ def test_search_multi_retains_vector_candidates_on_clamped_lexical_query_cancele
     assert len(main.search_cache) == 0
 
 
+def test_search_multi_skips_failed_category_when_lexical_fails_after_vector_hits():
+    import threading
+    import time
+
+    agent_table = main.table_for("agent")
+    code_table = main.table_for("code")
+    agent_vector_done = threading.Event()
+
+    agent_vector_rows = [
+        {"id": i, "created_at": None, "distance": 0.01 * i, "lexical_rank": 0.0}
+        for i in range(1, 12)
+    ]
+    code_vector_rows = [
+        {"id": 100 + i, "created_at": None, "distance": 0.35 + 0.01 * i, "lexical_rank": 0.0}
+        for i in range(1, 4)
+    ]
+    code_lexical_rows = [
+        {"id": 100 + i, "created_at": None, "distance": None, "lexical_rank": 0.3}
+        for i in range(1, 4)
+    ]
+
+    class _CategoryCursor(ExplainFakeCursor):
+        def execute(self, sql, params=None):
+            if f"FROM {agent_table}" in sql and "ORDER BY embedding" in sql:
+                self.vector_rows = agent_vector_rows
+                res = super().execute(sql, params)
+                agent_vector_done.set()
+                return res
+            if f"FROM {agent_table}" in sql and "ts_rank_cd" in sql:
+                assert agent_vector_done.wait(timeout=5.0)
+                time.sleep(0.02)
+                self.executed.append((sql, params))
+                raise RuntimeError("agent lexical failure")
+            if f"FROM {code_table}" in sql:
+                self.vector_rows = code_vector_rows
+                self.lexical_rows = code_lexical_rows
+            return super().execute(sql, params)
+
+    @main.contextmanager
+    def _fake_db():
+        yield FakeConnection(_CategoryCursor([]))
+
+    def _fake_hydrate(candidates, cur=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    main.search_cache.clear()
+    with (
+        mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 12),
+        mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", 8),
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "get_db_connection", side_effect=_fake_db),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+    ):
+        resp = main.search_multi(
+            main.MultiSearchQuery(
+                query="deployment pipeline",
+                categories=["agent", "code"],
+                limit=3,
+                explain=True,
+            ),
+            token="test",
+        )
+
+    assert resp["success"] is True
+    assert resp["partial"] is True
+    assert resp["failed_categories"] == ["agent"]
+    assert resp["timed_out_categories"] == []
+    assert len(resp["results"]) == 3
+    assert [row["category"] for row in resp["results"]] == ["code", "code", "code"]
+    assert {row["id"] for row in resp["results"]} == {101, 102, 103}
+    assert len(main.search_cache) == 0
+
+
+def test_search_multi_skips_failed_category_when_lexical_fails_before_vector_hits():
+    import threading
+    import time
+
+    agent_table = main.table_for("agent")
+    code_table = main.table_for("code")
+    agent_lexical_failed = threading.Event()
+
+    agent_vector_rows = [
+        {"id": i, "created_at": None, "distance": 0.01 * i, "lexical_rank": 0.0}
+        for i in range(1, 12)
+    ]
+    code_vector_rows = [
+        {"id": 200 + i, "created_at": None, "distance": 0.35 + 0.01 * i, "lexical_rank": 0.0}
+        for i in range(1, 4)
+    ]
+    code_lexical_rows = [
+        {"id": 200 + i, "created_at": None, "distance": None, "lexical_rank": 0.3}
+        for i in range(1, 4)
+    ]
+
+    class _CategoryCursor(ExplainFakeCursor):
+        def execute(self, sql, params=None):
+            if f"FROM {agent_table}" in sql and "ts_rank_cd" in sql:
+                self.executed.append((sql, params))
+                agent_lexical_failed.set()
+                raise RuntimeError("agent lexical failure")
+            if f"FROM {agent_table}" in sql and "ORDER BY embedding" in sql:
+                assert agent_lexical_failed.wait(timeout=5.0)
+                time.sleep(0.02)
+                self.vector_rows = agent_vector_rows
+                return super().execute(sql, params)
+            if f"FROM {code_table}" in sql:
+                self.vector_rows = code_vector_rows
+                self.lexical_rows = code_lexical_rows
+            return super().execute(sql, params)
+
+    @main.contextmanager
+    def _fake_db():
+        yield FakeConnection(_CategoryCursor([]))
+
+    def _fake_hydrate(candidates, cur=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    main.search_cache.clear()
+    with (
+        mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 12),
+        mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", 8),
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "get_db_connection", side_effect=_fake_db),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+    ):
+        resp = main.search_multi(
+            main.MultiSearchQuery(
+                query="deployment pipeline",
+                categories=["agent", "code"],
+                limit=3,
+                explain=True,
+            ),
+            token="test",
+        )
+
+    assert resp["success"] is True
+    assert resp["partial"] is True
+    assert resp["failed_categories"] == ["agent"]
+    assert resp["timed_out_categories"] == []
+    assert len(resp["results"]) == 3
+    assert [row["category"] for row in resp["results"]] == ["code", "code", "code"]
+    assert {row["id"] for row in resp["results"]} == {201, 202, 203}
+    assert len(main.search_cache) == 0
+
+
+def test_search_multi_skips_failed_category_when_vector_fails_with_lexical_hits():
+    import threading
+    import time
+
+    agent_table = main.table_for("agent")
+    code_table = main.table_for("code")
+
+    for vector_fails_first in (False, True):
+        gate = threading.Event()
+        agent_lexical_rows = [
+            {"id": i, "created_at": None, "distance": None, "lexical_rank": 0.99 - 0.01 * i}
+            for i in range(1, 12)
+        ]
+        code_vector_rows = [
+            {"id": 300 + i, "created_at": None, "distance": 0.35 + 0.01 * i, "lexical_rank": 0.0}
+            for i in range(1, 4)
+        ]
+        code_lexical_rows = [
+            {"id": 300 + i, "created_at": None, "distance": None, "lexical_rank": 0.3}
+            for i in range(1, 4)
+        ]
+
+        class _CategoryCursor(ExplainFakeCursor):
+            def execute(self, sql, params=None):
+                if f"FROM {agent_table}" in sql and "ORDER BY embedding" in sql:
+                    if vector_fails_first:
+                        self.executed.append((sql, params))
+                        gate.set()
+                        raise RuntimeError("agent vector failure")
+                    assert gate.wait(timeout=5.0)
+                    time.sleep(0.02)
+                    self.executed.append((sql, params))
+                    raise RuntimeError("agent vector failure")
+                if f"FROM {agent_table}" in sql and "ts_rank_cd" in sql:
+                    if vector_fails_first:
+                        assert gate.wait(timeout=5.0)
+                        time.sleep(0.02)
+                    self.lexical_rows = agent_lexical_rows
+                    res = super().execute(sql, params)
+                    if not vector_fails_first:
+                        gate.set()
+                    return res
+                if f"FROM {code_table}" in sql:
+                    self.vector_rows = code_vector_rows
+                    self.lexical_rows = code_lexical_rows
+                return super().execute(sql, params)
+
+        @main.contextmanager
+        def _fake_db():
+            yield FakeConnection(_CategoryCursor([]))
+
+        def _fake_hydrate(candidates, cur=None):
+            for c in candidates:
+                c["document"] = f"doc-{c['category']}-{c['id']}"
+                c["metadata"] = {}
+            return candidates
+
+        main.search_cache.clear()
+        with (
+            mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 12),
+            mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", 8),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "get_db_connection", side_effect=_fake_db),
+            mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+            mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+            mock.patch.object(main, "reranker_model", None),
+        ):
+            resp = main.search_multi(
+                main.MultiSearchQuery(
+                    query="deployment pipeline",
+                    categories=["agent", "code"],
+                    limit=3,
+                    explain=True,
+                ),
+                token="test",
+            )
+
+        assert resp["success"] is True
+        assert resp["partial"] is True
+        assert resp["failed_categories"] == ["agent"]
+        assert resp["timed_out_categories"] == []
+        assert len(resp["results"]) == 3
+        assert [row["category"] for row in resp["results"]] == ["code", "code", "code"]
+        assert {row["id"] for row in resp["results"]} == {301, 302, 303}
+        assert len(main.search_cache) == 0
+
+
+def test_search_multi_returns_empty_results_when_all_parallel_categories_fail():
+    class _FailingLexicalCursor(ExplainFakeCursor):
+        def execute(self, sql, params=None):
+            if "ts_rank_cd" in sql:
+                self.executed.append((sql, params))
+                raise RuntimeError("lexical failure")
+            return super().execute(sql, params)
+
+    @main.contextmanager
+    def _fake_db():
+        cur = _FailingLexicalCursor(
+            vector_rows=[{"id": 1, "created_at": None, "distance": 0.1, "lexical_rank": 0.0}],
+        )
+        yield FakeConnection(cur)
+
+    def _fake_hydrate(candidates, cur=None):
+        for c in candidates:
+            c["document"] = f"doc-{c['category']}-{c['id']}"
+            c["metadata"] = {}
+        return candidates
+
+    main.search_cache.clear()
+    with (
+        mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 12),
+        mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", 8),
+        mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+        mock.patch.object(main, "get_db_connection", side_effect=_fake_db),
+        mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, True)),
+        mock.patch.object(main, "hydrate_candidates", side_effect=_fake_hydrate),
+        mock.patch.object(main, "reranker_model", None),
+    ):
+        resp = main.search_multi(
+            main.MultiSearchQuery(
+                query="deployment pipeline",
+                categories=["agent", "code"],
+                limit=3,
+                explain=True,
+            ),
+            token="test",
+        )
+
+    assert resp["success"] is True
+    assert resp["partial"] is True
+    assert resp["results"] == []
+    assert resp["failed_categories"] == ["agent", "code"]
+    assert resp["timed_out_categories"] == []
+    assert len(main.search_cache) == 0
+
+
 def test_search_multi_three_concurrent_five_category_requests_complete_without_timeouts():
     from concurrent.futures import ThreadPoolExecutor
 

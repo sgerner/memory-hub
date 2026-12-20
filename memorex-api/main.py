@@ -4151,16 +4151,16 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                                 if not task_diag.get("budget_timed_out"):
                                     completed_categories.add(category)
                             elif kind == "vector_only":
-                                if rows_or_results:
+                                if rows_or_results and not state.get("failed"):
                                     state["rows"].extend(rows_or_results)
-                                if not task_diag.get("budget_timed_out"):
+                                if not task_diag.get("budget_timed_out") and not state.get("failed"):
                                     completed_categories.add(category)
                             elif kind == "vector":
-                                if rows_or_results:
+                                if rows_or_results and not state.get("failed"):
                                     state["rows"].extend(rows_or_results)
                                 state["vector_done"] = True
                             elif kind == "lexical":
-                                if rows_or_results:
+                                if rows_or_results and not state.get("failed"):
                                     state["rows"].extend(rows_or_results)
                                 state["lexical_done"] = True
                         except HTTPException:
@@ -4171,6 +4171,8 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                             logger.warning("Search category %s timed out after budget expired", category)
                         except Exception as exc:
                             state["failed"] = True
+                            if "rows" in state:
+                                state["rows"].clear()
                             failed_set.add(category)
                             logger.warning("Search failed for category=%s: %s", category, type(exc).__name__)
 
@@ -4192,7 +4194,13 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
 
             for category in categories:
                 state = category_states.get(category)
-                if state and state.get("mode") in {"parallel", "vector_only"} and state.get("rows"):
+                if (
+                    state
+                    and state.get("mode") in {"parallel", "vector_only"}
+                    and not state.get("failed")
+                    and category not in failed_set
+                    and state.get("rows")
+                ):
                     combined.extend(
                         combine_candidates(
                             category,
