@@ -140,6 +140,8 @@ CREATE TABLE IF NOT EXISTS work_item_history (
     created_at TEXT NOT NULL,
     PRIMARY KEY (item_id, version)
 );
+CREATE INDEX IF NOT EXISTS idx_work_item_history_created_at
+    ON work_item_history(created_at);
 CREATE TABLE IF NOT EXISTS idempotency_keys (
     key TEXT PRIMARY KEY,
     actor TEXT NOT NULL,
@@ -150,7 +152,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     created_at TEXT NOT NULL
 );
 """
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _SCHEMA_STATEMENTS = tuple(
     stmt.strip() for stmt in _SCHEMA.split(";") if stmt.strip()
 )

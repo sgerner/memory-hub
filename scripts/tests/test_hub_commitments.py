@@ -286,16 +286,17 @@ def test_corrupt_and_unsupported_radar_schema_distinguish_offline_reasons(home):
     radar_db = home / "state/radar.sqlite"
     create(home, due_date="2026-12-25", metadata={"direction": "mine", "radar_id": "acc-1"})
 
-    # Newer unsupported schema version (v3) reports offline with schema reason.
+    # Newer unsupported schema version reports offline with schema reason.
+    newer = radar.SCHEMA_VERSION + 1
     with closing(sqlite3.connect(radar_db)) as conn, conn:
-        conn.execute("PRAGMA user_version = 3")
-    v3_bytes = radar_db.read_bytes()
-    v3 = collect(home)
-    assert radar_db.read_bytes() == v3_bytes
-    assert v3["radar"]["state"] == "offline"
-    assert "schema v3" in v3["radar"]["reason"]
-    assert v3["radar"]["reason"] != "Local store unavailable."
-    assert v3["work"]["state"] == "partial"
+        conn.execute(f"PRAGMA user_version = {newer}")
+    newer_bytes = radar_db.read_bytes()
+    newer_snap = collect(home)
+    assert radar_db.read_bytes() == newer_bytes
+    assert newer_snap["radar"]["state"] == "offline"
+    assert f"schema v{newer}" in newer_snap["radar"]["reason"]
+    assert newer_snap["radar"]["reason"] != "Local store unavailable."
+    assert newer_snap["work"]["state"] == "partial"
 
     # Corrupt file reports offline as unavailable without mutating bytes.
     corrupt_bytes = b"not a sqlite database"

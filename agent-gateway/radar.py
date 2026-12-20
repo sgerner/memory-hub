@@ -628,7 +628,13 @@ def _rollback_quietly(db):
 
 
 def _ensure_schema(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
+    # Keep the additive index compatible with deployed v2 read-only clients.
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version > _SCHEMA_VERSION:
+        return
+    if version == _SCHEMA_VERSION and any(
+        row[1] == "radar_items_reviewed" for row in db.execute("PRAGMA index_list(radar_items)")
+    ):
         return
     try:
         db.execute("PRAGMA journal_mode=WAL")
@@ -656,6 +662,7 @@ def _ensure_schema(db):
                            GROUP BY item_id
                            HAVING max((category!='code' OR discussion(source_title)) AND NOT sample(excerpt))=0)""")
             db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+        db.execute("CREATE INDEX IF NOT EXISTS radar_items_reviewed ON radar_items(status, reviewed_at)")
         db.execute("COMMIT")
     except BaseException:
         _rollback_quietly(db)
