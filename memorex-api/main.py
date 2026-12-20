@@ -4298,6 +4298,22 @@ CROSS JOIN LATERAL (
 """.strip()
 
 
+EMAIL_NON_EMPTY_BODY_SQL = f"""(
+    CASE
+        WHEN t.document IS NULL OR t.document = '' THEN FALSE
+        WHEN BTRIM(LEFT(t.document, 1), {EMAIL_TRIM_CHARS_SQL}) <> ''
+             AND LEFT(t.document, 11) <> 'Enrichment:' THEN TRUE
+        ELSE (
+            BTRIM(t.document, {EMAIL_TRIM_CHARS_SQL}) <> ''
+            AND (
+                LEFT(BTRIM(t.document, {EMAIL_TRIM_CHARS_SQL}), 11) <> 'Enrichment:'
+                OR STRPOS(BTRIM(t.document, {EMAIL_TRIM_CHARS_SQL}), E'\\n\\n') > 0
+            )
+        )
+    END
+)""".strip()
+
+
 def normalize_email_strategy(email_strategy: Optional[str]) -> Optional[str]:
     if email_strategy is None:
         return None
@@ -4313,35 +4329,38 @@ def build_email_strategy_sql(
     max_chars = int(email_max_chars)
     require_no_attachments = bool(email_require_no_attachments)
 
-    has_attachments_sql = (
-        "(STRPOS(LOWER(stripped.body), 'attachments:') > 0 "
-        "OR STRPOS(LOWER(stripped.body), 'attachment content:') > 0)"
-    )
-    no_attachments_sql = (
-        "(STRPOS(LOWER(stripped.body), 'attachments:') = 0 "
-        "AND STRPOS(LOWER(stripped.body), 'attachment content:') = 0)"
-    )
+    if strategy == "off":
+        return "", ["FALSE"], []
+
+    if strategy not in {"small_only", "large_only", "no_attachments"}:
+        # "all", "", and unknown strategy values fall back to matching all non-empty bodies,
+        # mirroring email_matches_strategy in enricher-worker/enrich_memory.py without lateral joins.
+        return "", [EMAIL_NON_EMPTY_BODY_SQL], []
+
+    has_attachments_sql = "stripped.body ~* 'attachments:|attachment content:'"
+    no_attachments_sql = "stripped.body !~* 'attachments:|attachment content:'"
 
     where_clauses = ["stripped.body <> ''"]
     where_vals: list[Any] = []
 
     if strategy == "small_only":
-        where_clauses.append("CHAR_LENGTH(stripped.body) <= %s")
-        where_vals.append(max_chars)
         if require_no_attachments:
-            where_clauses.append(no_attachments_sql)
+            where_clauses.append(
+                f"(CASE WHEN CHAR_LENGTH(stripped.body) <= %s THEN {no_attachments_sql} ELSE FALSE END)"
+            )
+        else:
+            where_clauses.append("CHAR_LENGTH(stripped.body) <= %s")
+        where_vals.append(max_chars)
     elif strategy == "large_only":
         if require_no_attachments:
-            where_clauses.append(f"(CHAR_LENGTH(stripped.body) > %s OR {has_attachments_sql})")
+            where_clauses.append(
+                f"(CASE WHEN CHAR_LENGTH(stripped.body) > %s THEN TRUE ELSE {has_attachments_sql} END)"
+            )
         else:
             where_clauses.append("CHAR_LENGTH(stripped.body) > %s")
         where_vals.append(max_chars)
     elif strategy == "no_attachments":
         where_clauses.append(no_attachments_sql)
-    elif strategy == "off":
-        where_clauses.append("FALSE")
-    # "all", "", and unknown strategy values fall back to matching all non-empty bodies,
-    # mirroring email_matches_strategy in enricher-worker/enrich_memory.py.
 
     return EMAIL_STRIPPED_BODY_LATERAL_SQL, where_clauses, where_vals
 
