@@ -2,7 +2,10 @@
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 
-const args = process.argv.slice(2);
+import { prepare } from "./profiles.js";
+import { contextBundle, render } from "./output.js";
+import { runExtra } from "./extra.js";
+import { createOfflineRequest, handleOfflineCommand } from "./offline.js";
 const PROFILE_CATEGORIES = {
   coding: ["agent", "code"],
   personal: ["agent", "emails", "documents", "obsidian"],
@@ -18,6 +21,13 @@ function fail(message) {
 
 function usage() {
   console.log(`Usage:
+  memorex setup --profile <name> --agent <agent> [--device <name>] [--url <url>] [--token-env <name>]
+  memorex doctor [--agent-profile <name>]
+  memorex capabilities
+  memorex agent <tool> <action> [--args-json <object>]
+  memorex batch [--input-json <array>]
+  memorex context <query> [recall options | --personal] [--max-tokens <number>]
+  memorex offline status | replay --confirm | discard <id>
   memorex health
   memorex ready
   memorex overview [--limit <number>]
@@ -37,6 +47,11 @@ function usage() {
   memorex restore <category> <id> --reason <text> [--agent <name>]
   memorex mail <list|draft|archive|move|flag|history|undo|preview> [--profile personal|email|all] [--account <name>] [--request-id <id>] [--folder <name>] [--limit <number>] [--before-uid <positive-int|gmail:cursor>] [--to <one address>] [--subject <text>] [--body <text>] [--reply-to-id <memory id>] [--draft-id <id>] [--memory-id <id>] [--flag seen|flagged] [--enabled true|false] [--action-id <id>]
 
+Output:
+  --format compact|json|text   Minified JSON, indented JSON, or readable text
+  --max-tokens <number>        Budget for recall, context, list, read, get, history or thread
+  --agent-profile <name>       Use a configured agent identity
+
 Configuration:
   MEMOREX_URL       Gateway base URL, for example https://your-memory-domain.example
   MEMOREX_TOKEN     Agent gateway bearer token
@@ -52,7 +67,7 @@ Recall filters:
 
 function parse(tokens) {
   const positional = [];
-  const options = {};
+  const options = Object.create(null);
   const filterArgs = [];
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
@@ -62,7 +77,7 @@ function parse(tokens) {
     }
     if (token === "--") { positional.push(...tokens.slice(index + 1)); break; }
     const key = token.slice(2);
-    if (["inactive", "json", "full", "explain"].includes(key)) {
+    if (["inactive", "json", "full", "explain", "confirm", "personal"].includes(key)) {
       options[key] = true;
       continue;
     }
@@ -338,6 +353,7 @@ function recallProject(profile, hasExplicitCategories, override) {
 
 function storeMetadata(category, values) {
   const result = metadata(values);
+  if (process.env.MEMOREX_DEVICE) result.device = process.env.MEMOREX_DEVICE;
   if (category === "agent" && profileOption(process.env.MEMORY_HUB_PROFILE) === "coding" && result.project === undefined) {
     const project = configuredProject();
     const resolved = project === undefined ? inferredProject() : project;
@@ -563,7 +579,7 @@ function mailEnabledProfile(options) {
   return profile;
 }
 
-async function request(path, method, body, config) {
+async function networkRequest(path, method, body, config) {
   const headers = { Accept: "application/json" };
   if (config.token) {
     headers.Authorization = `Bearer ${config.token}`;
@@ -586,19 +602,52 @@ async function request(path, method, body, config) {
     value = { message: responseBody };
   }
   if (!response.ok) {
-    throw new Error(`${response.status} ${value.detail ?? value.message ?? response.statusText}`);
+    const error = new Error(`${response.status} ${value.detail ?? value.message ?? response.statusText}`);
+    error.status = response.status;
+    throw error;
   }
   return value;
 }
 
-async function main() {
-  if (!args.length || args.includes("--help") || args.includes("-h")) {
-    usage();
-    return;
-  }
+const request = createOfflineRequest(networkRequest);
 
+async function main() {
+  const raw = process.argv.slice(2);
+  if (!raw.length || raw.includes("--help") || raw.includes("-h")) return usage();
+  const args = await prepare(raw);
+  if (!args) return;
   const command = args[0];
-  const { positional, options, filterArgs } = parse(args.slice(1));
+  const parsed = parse(args.slice(1));
+  const { options, positional } = parsed;
+  const compact = ["read", "thread", "open", "context"].includes(command) ||
+    (command === "recall" && !options.full);
+  const format = options.format ?? (compact ? "compact" : "json");
+  if (!["text", "json", "compact"].includes(format)) throw new Error("invalid --format");
+  let budget;
+  if (options["max-tokens"] !== undefined || command === "context") {
+    if (!["recall", "context", "list", "get", "read", "history", "thread"].includes(command)) {
+      throw new Error("--max-tokens is only available on memory reads");
+    }
+    budget = optionInteger(options, "max-tokens", 1500);
+  }
+  delete options.format;
+  const extra = await runExtra(command, positional, options, async argv => {
+    const item = parse(argv.slice(1));
+    const flags = item.options;
+    if (flags.format || flags["agent-profile"] || flags.config) {
+      throw new Error("set format and agent profile on the batch command");
+    }
+    const bounded = flags["max-tokens"] !== undefined || argv[0] === "context";
+    const limit = bounded ? optionInteger(flags, "max-tokens", 1500) : undefined;
+    const value = await runMemory(argv, item);
+    return bounded ? JSON.parse(await render(value, "compact", limit)) : value;
+  });
+  const result = extra.handled ? extra.result : await runMemory(args, parsed);
+  console.log(await render(result, format, budget));
+}
+
+async function runMemory(args, { positional, options, filterArgs }) {
+  const command = args[0];
   if (options["mail-token"] !== undefined) {
     throw new Error("--mail-token is not accepted; set MEMORY_MAIL_TOKEN in the environment");
   }
@@ -606,11 +655,34 @@ async function main() {
     url: (options.url ?? process.env.MEMOREX_URL ?? "http://127.0.0.1:3112").replace(/\/$/, ""),
     token: options.token ?? process.env.MEMOREX_TOKEN,
   };
+  if (options.personal) {
+    if (!["context", "recall"].includes(command)) throw new Error("--personal requires context or recall");
+    const allowed = ["personal", "category", "limit", "max-tokens", "explain"];
+    for (const key of Object.keys(options)) {
+      if (!allowed.includes(key)) throw new Error(`--personal does not support --${key}`);
+    }
+    const categories = validateCategories(categoryOption(options));
+    if (categories.length > 1) throw new Error("--personal accepts at most one category");
+    const input = {
+      query: validateQuery(positional.join(" ")),
+      category: categories[0],
+      limit: optionInteger(options, "limit", command === "context" ? 10 : 3, { max: 10 }),
+      explain: options.explain,
+    };
+    const response = await runExtra("agent", ["knowledge", "search"], { "args-json": JSON.stringify(input) });
+    const hits = compactRecall(response.result, categories.length ? categories : null);
+    return command === "context" ? contextBundle(hits) : hits;
+  }
   const mailToken = process.env.MEMORY_MAIL_TOKEN;
   if (command !== "health" && command !== "mail" && !config.token) {
     throw new Error("set MEMOREX_TOKEN or pass --token");
   }
 
+  if (command === "offline") {
+    const response = await handleOfflineCommand(args, config, networkRequest);
+    if (response.result.outcomes?.some(item => item.status === "quarantined")) process.exitCode = 1;
+    return response.result;
+  }
   let result;
   switch (command) {
     case "ready":
@@ -630,6 +702,9 @@ async function main() {
     case "queue":
       result = await request("/v1/queue-status", "GET", undefined, config);
       break;
+    case "context":
+      if (options.full) throw new Error("context requires compact hits, use recall for --full");
+      // Fall through to the same validated, scoped retrieval as recall.
     case "recall":
       if (!positional.length) throw new Error("recall requires a query");
       {
@@ -653,7 +728,7 @@ async function main() {
           ...(categories ? { categories } : {}),
           project: recallProject(profile, explicitCategories.length > 0, options.project),
           compact: !options.full,
-          limit: optionInteger(options, "limit", 3, { min: 1, max: 50 }),
+          limit: optionInteger(options, "limit", command === "context" ? 10 : 3, { min: 1, max: 50 }),
           include_inactive: Boolean(options.inactive),
           explain: options.explain ? true : undefined,
           min_score: minScore,
@@ -663,6 +738,7 @@ async function main() {
         };
         const response = await request("/v1/recall", "POST", requestBody, config);
         result = options.full ? fullRecall(response, categories) : compactRecall(response, categories);
+        if (command === "context") result = contextBundle(result);
       }
       break;
     case "list":
@@ -744,7 +820,7 @@ async function main() {
           importance: options.importance ? optionNumber(options, "importance") : undefined,
           confidence: options.confidence ? optionNumber(options, "confidence") : undefined,
           retention: options.retention,
-          source_agent: options.agent,
+          source_agent: options.agent ?? process.env.MEMOREX_AGENT,
           metadata: storeMetadata(targetCategory, options.meta),
           related_to: options["related-to"] ? options["related-to"].split(",") : undefined,
         }, config);
@@ -754,7 +830,7 @@ async function main() {
       if (!positional[0] || !positional[1]) throw new Error("patch requires category and id");
       result = await request(`/v1/memories/${encodeURIComponent(positional[0])}/${encodeURIComponent(positional[1])}`, "PATCH", {
         content: options.content,
-        source_agent: options.agent,
+        source_agent: options.agent ?? process.env.MEMOREX_AGENT,
         metadata: metadata(options.meta),
         related_to: options["related-to"] ? options["related-to"].split(",") : undefined,
       }, config);
@@ -772,7 +848,7 @@ async function main() {
           category: targetCategory,
           kind: options.kind,
           reason: options.reason,
-          source_agent: options.agent,
+          source_agent: options.agent ?? process.env.MEMOREX_AGENT,
           metadata: metadata(options.meta),
         }, config);
       }
@@ -786,7 +862,7 @@ async function main() {
       result = await request(
         `/v1/memories/${encodeURIComponent(positional[0])}/${encodeURIComponent(positional[1])}/${command}`,
         "POST",
-        { reason: options.reason, source_agent: options.agent },
+        { reason: options.reason, source_agent: options.agent ?? process.env.MEMOREX_AGENT },
         config,
       );
       break;
@@ -848,8 +924,7 @@ async function main() {
     default:
       throw new Error(`unknown command: ${command}`);
   }
-  const compactOutput = ["read", "thread", "open"].includes(command) || (command === "recall" && !options.full);
-  console.log(JSON.stringify(result, null, compactOutput ? 0 : 2));
+  return result;
 }
 
 main().catch((error) => fail(error.message));
