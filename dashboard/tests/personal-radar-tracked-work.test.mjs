@@ -188,6 +188,10 @@ test('Radar inbox drafts tracked work, accept confirms it, and Today shows follo
 	assert.match(acceptHtml, /Tracked work created/);
 	assert.match(acceptHtml, /Send the renewal summary/);
 	assert.match(acceptHtml, /href="\/personal\?view=Today"/);
+	assert.match(
+		acceptHtml,
+		/<a\b[^>]*href="\/personal\?view=Today"[^>]*aria-label="View in Today: Send the renewal summary"[^>]*>View in Today <span aria-hidden="true">↗<\/span><\/a>/
+	);
 
 	// Dismiss: explicit that nothing was created.
 	const dismissRes = await postReview(baseUrl, 'radar-2', 'dismiss', 'revision-2');

@@ -23,6 +23,10 @@ test('contextualActionLabel formats "<Action>: <context>" starting with visible 
 		contextualActionLabel('View timeline · 4 sources', 'Alice Chen'),
 		'View timeline · 4 sources: Alice Chen'
 	);
+	assert.equal(
+		contextualActionLabel('View in Today', 'Send the renewal summary'),
+		'View in Today: Send the renewal summary'
+	);
 });
 
 test('contextualActionLabel normalizes whitespace and strips newlines in action and context', () => {

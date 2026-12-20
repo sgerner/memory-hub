@@ -172,7 +172,7 @@
 		<section aria-labelledby="tracked-work-created-heading" data-testid="tracked-work-created" class="mt-6 rounded-xl border border-surface-800 bg-surface-900/50 p-5" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300 }}>
 			<h2 id="tracked-work-created-heading" class="text-lg font-semibold tracking-tight text-surface-100">Tracked work created</h2>
 			<p class="mt-2 text-sm text-surface-300">{form.trackedWork.title} · {form.trackedWork.kindLabel} · {form.trackedWork.status}</p>
-			<p class="mt-3"><a href="/personal?view=Today" aria-label={contextualActionLabel('View tracked work in Today', form.trackedWork.title)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View in Today <span aria-hidden="true">↗</span></a></p>
+			<p class="mt-3"><a href="/personal?view=Today" aria-label={contextualActionLabel('View in Today', form.trackedWork.title)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View in Today <span aria-hidden="true">↗</span></a></p>
 		</section>
 	{/if}
 
