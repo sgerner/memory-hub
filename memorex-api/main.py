@@ -507,6 +507,59 @@ def ensure_vector_indexes():
                             cur.execute(create_sql.format(name=index_name))
                             logger.info("Operational index ready: %s", index_name)
 
+                    proactive_indexes: list[tuple[str, str]] = []
+                    if category == "emails" and {"account", "created_at", "lifecycle_status"}.issubset(existing_cols):
+                        proactive_indexes.append(
+                            (
+                                f"{table_name}_active_account_created_at_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} "
+                                "(account, created_at DESC, id DESC) "
+                                "WHERE (lifecycle_status IS NULL OR lifecycle_status = 'active')",
+                            )
+                        )
+                    if category == "obsidian" and {"mtime", "lifecycle_status"}.issubset(existing_cols):
+                        proactive_indexes.append(
+                            (
+                                f"{table_name}_active_mtime_id_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} "
+                                "(mtime DESC NULLS LAST, id DESC) "
+                                "WHERE (lifecycle_status IS NULL OR lifecycle_status = 'active')",
+                            )
+                        )
+                    if category == "code" and {"created_at", "lifecycle_status"}.issubset(existing_cols):
+                        proactive_indexes.append(
+                            (
+                                f"{table_name}_active_created_at_id_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} "
+                                "(created_at DESC NULLS LAST, id DESC) "
+                                "WHERE (lifecycle_status IS NULL OR lifecycle_status = 'active')",
+                            )
+                        )
+
+                    for index_name, create_sql in proactive_indexes:
+                        cur.execute(
+                            """
+                            SELECT i.indisvalid AND i.indisready AS ready
+                            FROM pg_index i
+                            JOIN pg_class c ON c.oid = i.indexrelid
+                            WHERE c.relname = %s
+                            """,
+                            (index_name,),
+                        )
+                        index_status = cur.fetchone()
+                        if index_status and not index_status["ready"]:
+                            logger.info(
+                                "Dropping invalid proactive index %s on %s",
+                                index_name,
+                                table_name,
+                            )
+                            cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
+                            index_status = None
+                        if not index_status:
+                            logger.info("Creating proactive index %s on %s", index_name, table_name)
+                            cur.execute(create_sql.format(name=index_name))
+                            logger.info("Proactive index ready: %s", index_name)
+
                     if category == "emails" and {"in_reply_to", "references_ids"}.issubset(existing_cols):
                         thread_parents_index_name = f"{table_name}_thread_parents_gin_idx"
                         cur.execute(
