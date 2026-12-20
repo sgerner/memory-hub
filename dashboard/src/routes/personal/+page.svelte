@@ -209,7 +209,7 @@
 							{/each}
 						</dl>
 						<details class="mt-10">
-							<summary class="cursor-pointer text-sm font-medium text-primary-300 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-primary-400">Tool activity</summary>
+							<summary aria-label={contextualActionLabel('Tool activity', agent.name)} class="cursor-pointer text-sm font-medium text-primary-300 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-primary-400">Tool activity</summary>
 							<div class="mt-4 space-y-2">
 								{#each agent.actions || [] as entry}
 									<p class="text-sm text-surface-300">{entry.tool}.{entry.action} · {entry.calls} calls · {entry.errors} errors</p>
@@ -547,7 +547,7 @@
 					{#if data.view==='Ask' && item.explanation}
 						{@const breakdownMetrics = formatScoreBreakdown(item.explanation)}
 						<details class="group mt-3">
-							<summary class="btn preset-tonal min-h-11 w-fit cursor-pointer list-none px-3 text-sm [&::-webkit-details-marker]:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">
+							<summary aria-label={contextualActionLabel('Score breakdown', itemLabel)} class="btn preset-tonal min-h-11 w-fit cursor-pointer list-none px-3 text-sm [&::-webkit-details-marker]:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">
 								<span aria-hidden="true" class="group-open:hidden">▸</span>
 								<span aria-hidden="true" class="hidden group-open:inline">▾</span>
 								Score breakdown

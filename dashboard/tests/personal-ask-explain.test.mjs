@@ -328,6 +328,16 @@ test('Personal Hub Ask renders provenance by default, forwards opt-in explain, a
 	assert.match(explainHtml, /LEXICAL/, 'renders LEXICAL match badge');
 	assert.match(explainHtml, /score 0\.640/, 'renders hybrid score label');
 	assert.match(explainHtml, /Score breakdown/, 'renders expandable Score breakdown disclosure');
+	assert.match(
+		explainHtml,
+		/<summary\b[^>]*\baria-label="Score breakdown: auth\/tokens\.ts: Rotate refresh tokens on each exchange and revoke expired chains"[^>]*>[\s\S]*?Score breakdown\s*<\/summary>/,
+		'first Ask result Score breakdown summary renders contextual aria-label from itemLabel'
+	);
+	assert.match(
+		explainHtml,
+		/<summary\b[^>]*\baria-label="Score breakdown: Auth runbook: Verify callback state and rotate OAuth secrets quarterly"[^>]*>[\s\S]*?Score breakdown\s*<\/summary>/,
+		'second Ask result Score breakdown summary renders contextual aria-label from itemLabel'
+	);
 	assert.match(explainHtml, /0\.842/, 'renders vector score inside breakdown');
 	assert.match(explainHtml, /0\.914/, 'renders cross-encoder score inside breakdown');
 

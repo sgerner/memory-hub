@@ -258,6 +258,17 @@ test('GET /settings renders safe IMAP IDs, semantic grouping, ul/li source_paths
 		assert.equal(browseHtmlRes.status, 200, `Expected 200 from deep-linked /settings; stderr=${stderr}`);
 		const browseHtml = await browseHtmlRes.text();
 
+		assert.match(
+			browseHtml,
+			/<a\b[^>]*\baria-label="root: Documents File Explorer"[^>]*>\s*root\s*<\/a>/,
+			'Documents File Explorer root link must have SC 2.4.4 / SC 2.5.3 aria-label="root: Documents File Explorer"'
+		);
+		assert.match(
+			browseHtml,
+			/<a\b[^>]*\baria-label="root: Obsidian Vault Explorer"[^>]*>\s*root\s*<\/a>/,
+			'Obsidian Vault Explorer root link must have SC 2.4.4 / SC 2.5.3 aria-label="root: Obsidian Vault Explorer"'
+		);
+
 		for (const entryName of ['invoices', 'reports']) {
 			assert.match(
 				browseHtml,
