@@ -1,6 +1,6 @@
 {
   "name": "memory-hub-cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "CLI client for a Personal Memory Hub agent gateway",
   "type": "module",
   "bin": {
@@ -8,7 +8,10 @@
   },
   "files": [
     "bin",
-    "README.md"
+    "README.md",
+    "profiles.md",
+    "offline.md",
+    "extra.md"
   ],
   "publishConfig": {
     "access": "public"
@@ -21,5 +24,11 @@
     "agent",
     "mcp"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "gpt-tokenizer": "4.1.2"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
 }

@@ -432,13 +432,14 @@ If your sources are remote, like Gmail, GitHub, or Google Drive, the repo plus t
 
 ## CLI
 
-`memorex-cli` is a thin wrapper around the gateway REST API:
+Install the [CLI](memorex-cli/README.md) once per device and select a [profile](memorex-cli/profiles.md) for each shell agent. It supports bounded context, read-only batches, personal tools and an optional [offline store queue](memorex-cli/offline.md).
 
 ```bash
 export MEMOREX_URL=https://your-memory-domain.example
 export MEMOREX_TOKEN=replace-with-agent-gateway-token
 
-memorex recall "What decisions did I make about authentication?"
+memorex doctor
+memorex context "What decisions did I make about authentication?" --max-tokens 750
 memorex store "Prefer migration scripts to manual schema edits." --kind preference --retention durable
 memorex list agent --limit 10 --inactive
 memorex history agent <id> --max-hops 20
