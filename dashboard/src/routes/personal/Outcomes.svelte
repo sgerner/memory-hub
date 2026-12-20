@@ -165,11 +165,21 @@
 										</div>
 									{/if}
 									<button name="event" value="dismiss" class="btn preset-tonal min-h-10 text-sm" aria-label={contextualActionLabel('Dismiss',item.title)}>Dismiss</button>
+									{#if snoozed}
+										<button name="event" value="reopen" class="btn preset-tonal-primary min-h-10 text-sm" aria-label={contextualActionLabel('Reopen',item.title)}>Reopen</button>
+									{/if}
 									<div class="flex gap-1 sm:ml-auto">
 										{#each ['Helpful','Irrelevant'] as rating}
 											<button class="btn min-h-10 px-2 text-sm text-surface-300 hover:preset-tonal" name="event" value={rating.toLowerCase()} aria-label={contextualActionLabel(rating,item.title)}>{rating}</button>
 										{/each}
 									</div>
+								</form>
+							{:else}
+								<form method="POST" aria-label={contextualActionLabel('Review update',item.title)} class="flex flex-wrap items-center gap-2">
+									<input type="hidden" name="intent" value="outcomeMark" />
+									<input type="hidden" name="id" value={item.id} />
+									<input type="hidden" name="revision" value={item.revision} />
+									<button name="event" value="reopen" class="btn preset-tonal-primary min-h-10 text-sm" aria-label={contextualActionLabel('Reopen',item.title)}>Reopen</button>
 								</form>
 							{/if}
 						</article>

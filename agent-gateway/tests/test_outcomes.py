@@ -177,3 +177,103 @@ def test_backup_restores_owner_attention(tmp_path, call):
         dest / "outcomes.sqlite", "helper", "list", {"all": True}, now=NOW
     )
     assert restored["items"][0]["disposition"] == "done"
+
+
+def test_reopen_clears_dispositions_and_snooze_and_preserves_history(call):
+    snapshot(call, change("case-reopen", revision="rev1"))
+    item = call("list")["items"][0]
+
+    for idx, disposition in enumerate(("done", "dismiss", "irrelevant"), start=1):
+        call("mark", event=disposition, t=idx * 10, actor="owner", **ref(item))
+        assert call("list", t=idx * 10)["total"] == 0
+        assert call("get", id=item["id"], t=idx * 10)["disposition"] == disposition
+
+        call("mark", event="reopen", t=idx * 10 + 1, actor="owner", **ref(item))
+        reopened = call("get", id=item["id"], t=idx * 10 + 1)
+        assert reopened["disposition"] is None
+        assert reopened["quiet_until"] == 0
+        assert call("list", t=idx * 10 + 1)["total"] == 1
+
+    # Snooze then reopen early
+    call("mark", event="snooze", hours=168, t=50, actor="owner", **ref(item))
+    assert call("list", t=50)["total"] == 0
+    assert call("get", id=item["id"], t=50)["quiet_until"] == NOW + 50 + 168 * 3600
+
+    call("mark", event="reopen", t=51, actor="owner", **ref(item))
+    reopened = call("get", id=item["id"], t=51)
+    assert reopened["disposition"] is None
+    assert reopened["quiet_until"] == 0
+    assert call("list", t=51)["total"] == 1
+
+    # History preserves all prior signals alongside reopen events
+    events = [row["event"] for row in call("history", id=item["id"], t=52)["items"]]
+    assert events == [
+        "reopen",
+        "snooze",
+        "reopen",
+        "irrelevant",
+        "reopen",
+        "dismiss",
+        "reopen",
+        "done",
+    ]
+
+
+def test_reopen_rejects_stale_revision_and_withdrawn_findings(call):
+    snapshot(call, change("case-stale", revision="v1"))
+    v1 = call("list")["items"][0]
+    call("mark", event="dismiss", **ref(v1))
+
+    # New revision arrives; reopening with stale revision must fail
+    snapshot(call, change("case-stale", revision="v2", title="Updated title"))
+    v2 = call("list")["items"][0]
+    assert v2["revision"] != v1["revision"]
+    with pytest.raises(ValueError):
+        call("mark", event="reopen", **ref(v1))
+
+    # Withdraw finding via empty ok snapshot; reopening withdrawn finding must fail
+    call("mark", event="done", **ref(v2))
+    snapshot(call)
+    with pytest.raises(ValueError):
+        call("mark", event="reopen", **ref(v2))
+
+
+def test_reopen_preserves_briefing_dedup_and_ranking_weights(call):
+    # Deliver finding, then dismiss and reopen: returns to Open updates without re-delivering in brief
+    snapshot(call, change("case-brief", priority=3))
+    reserved = call("reserve", token="brief-1")
+    assert reserved["reserved"] is True
+    assert call("receipt", token="brief-1", event="delivered")["recorded"] == 1
+    assert call("brief")["total"] == 0
+
+    item = call("list")["items"][0]
+    call("mark", event="dismiss", t=10, **ref(item))
+    assert call("list", t=10)["total"] == 0
+    call("mark", event="reopen", t=11, **ref(item))
+    assert call("list", t=11)["total"] == 1
+    assert call("brief", t=11)["total"] == 0
+
+    # Reopen must not skew 30-day ranking adjustment (only helpful/irrelevant adjust priority)
+    call(
+        "publish",
+        feed="routines",
+        state="ok",
+        items=[change("r1", priority=3)],
+        t=20,
+    )
+    call(
+        "publish",
+        feed="work",
+        state="ok",
+        items=[change("w1", priority=3)],
+        t=20,
+    )
+    r_item = call("list", feed="routines", t=20)["items"][0]
+    call("mark", event="irrelevant", t=21, **ref(r_item))
+    call("mark", event="reopen", t=22, **ref(r_item))
+    call("mark", event="reopen", t=23, **ref(r_item))
+    ordered = call("list", t=24)["items"]
+    feeds = [row["feed"] for row in ordered]
+    # routines has -1 adjustment from irrelevant (unaffected by reopen), so work ranks ahead of routines
+    assert feeds.index("work") < feeds.index("routines")
+

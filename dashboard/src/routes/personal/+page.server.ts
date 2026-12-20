@@ -280,7 +280,7 @@ export const actions:Actions = {
 					const revision = get('revision'), event = get('event');
 					const hours = Number(get('hours') || 24);
 					if (!validId(id) || !validId(revision) ||
-						!['done','snooze','dismiss','helpful','irrelevant','opened','missed'].includes(event) ||
+						!['done','snooze','dismiss','helpful','irrelevant','opened','missed','reopen'].includes(event) ||
 						(event === 'snooze' && ![1,24,168].includes(hours))) {
 						return fail(400,{message:'Choose an update and a valid action.'});
 					}
@@ -292,7 +292,10 @@ export const actions:Actions = {
 					if (event === 'missed') return {message:'Reported as missed. The update stays in its current state.'};
 					return {message:event === 'done' ? 'Update marked done. Tracked work is unchanged.'
 						: event === 'snooze' ? 'Update snoozed.'
-						: event === 'dismiss' ? 'Update dismissed.' : 'Feedback recorded.'};
+						: event === 'dismiss' ? 'Update dismissed.'
+						: event === 'irrelevant' ? 'Marked irrelevant and hidden. You can reopen it from All updates.'
+						: event === 'reopen' ? 'Update reopened. It is back in Open updates.'
+						: 'Feedback recorded.'};
 				}
 				case 'outcomePropose': {
 					const kind = get('kind'), title = get('title'), next_step = get('next_step');

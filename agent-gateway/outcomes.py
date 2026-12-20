@@ -44,6 +44,7 @@ MARKS = {
     "snooze",
     "done",
     "missed",
+    "reopen",
 }
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 SCHEMA = """
@@ -374,6 +375,11 @@ def _mark(db, actor, args, now, *, receipt=False):
         )
     elif event in {"dismiss", "done", "irrelevant"}:
         db.execute("UPDATE findings SET disposition=? WHERE id=?", (event, key))
+    elif event == "reopen":
+        db.execute(
+            "UPDATE findings SET disposition=NULL,quiet_until=0 WHERE id=?",
+            (key,),
+        )
     db.execute(
         "INSERT OR IGNORE INTO signals VALUES(?,?,?,?,?)",
         (key, revision, event, actor, now),
