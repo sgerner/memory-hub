@@ -542,3 +542,82 @@ def test_local_verification_corrupt_unreadable_symlink_and_readonly_fallbacks(
     finally:
         dest.parent.chmod(0o700)
 
+
+def test_local_verification_skips_caching_on_replacement_during_verify(
+    tmp_path, monkeypatch
+):
+    dest = _setup_snapshot_env(tmp_path, monkeypatch)
+    receipt = dest.parent / ".local-verified"
+    real_verify = checks.VERIFY
+    calls = []
+    on_verify = []
+
+    def hooked_verify(root):
+        calls.append(root)
+        manifest = real_verify(root)
+        if on_verify:
+            action = on_verify.pop(0)
+            action(root)
+        return manifest
+
+    monkeypatch.setattr(checks, "VERIFY", hooked_verify)
+
+    def run_ops(when=NOW):
+        return checks.operations(tmp_path, now=when, sql=lambda q: [json.dumps([0, 0])])
+
+    # 1. Atomic replacement of activity.sqlite during VERIFY must skip writing the receipt.
+    activity = dest / "activity.sqlite"
+    original_activity = activity.read_bytes()
+
+    def replace_activity(root):
+        replacement = root / "activity.sqlite.replacement"
+        replacement.write_bytes(b"corrupted-during-verify")
+        os.replace(replacement, root / "activity.sqlite")
+
+    on_verify.append(replace_activity)
+    first = run_ops()
+    assert len(calls) == 1
+    assert first["metrics"]["local_verified"] == 1
+    assert not receipt.exists()
+
+    # Next check must re-run VERIFY instead of trusting the replaced bytes.
+    second = run_ops(NOW + timedelta(minutes=15))
+    assert len(calls) == 2
+    assert second["metrics"]["local_verified"] == 0
+    assert not receipt.exists()
+    assert "checksum or sqlite integrity" in second["items"][0]["prepared"].lower()
+
+    # Restore valid activity.sqlite and verify replacing manifest.json during VERIFY also skips caching.
+    activity.write_bytes(original_activity)
+
+    def replace_manifest(root):
+        manifest_path = root / "manifest.json"
+        replacement = root / "manifest.json.replacement"
+        replacement.write_bytes(manifest_path.read_bytes())
+        os.replace(replacement, manifest_path)
+
+    on_verify.append(replace_manifest)
+    third = run_ops(NOW + timedelta(minutes=30))
+    assert len(calls) == 3
+    assert third["metrics"]["local_verified"] == 1
+    assert not receipt.exists()
+
+    # Unchanged run populates the receipt.
+    fourth = run_ops(NOW + timedelta(minutes=45))
+    assert len(calls) == 4
+    assert fourth["metrics"]["local_verified"] == 1
+    assert receipt.exists()
+
+    # 2. Replacement during re-verification of an expired receipt unlinks the stale receipt.
+    on_verify.append(replace_activity)
+    expired = run_ops(NOW + timedelta(hours=25))
+    assert len(calls) == 5
+    assert expired["metrics"]["local_verified"] == 1
+    assert not receipt.exists()
+
+    after_expired = run_ops(NOW + timedelta(hours=25, minutes=15))
+    assert len(calls) == 6
+    assert after_expired["metrics"]["local_verified"] == 0
+    assert not receipt.exists()
+
+
