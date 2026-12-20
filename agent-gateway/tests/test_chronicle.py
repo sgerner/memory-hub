@@ -1256,3 +1256,377 @@ def test_hidden_assertion_id_cannot_shadow_a_known_slot(tmp_path):
     _assert_owner(path, "Other slot", "2026-01-02", recorded_at="2026-02-01",
                   subject="Other", assertion_id="shared-id")
     assert chronicle.run(path, "reader", "asof", args) == before
+
+
+def _seed_predicate_slots(path, count, predicate="status"):
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        chronicle._schema(db)
+        ev = json.dumps(
+            {
+                "source": {"category": "emails", "id": "e1"},
+                "text": None,
+                "references": [{"category": "emails", "id": "e1"}],
+            }
+        )
+        pred_norm = chronicle._norm(predicate)
+        for i in range(count):
+            subject = f"Project_{i:04d}"
+            subj_norm = chronicle._norm(subject)
+            fid = f"pred-fact-{i:04d}"
+            fkey = f"{subj_norm}|{pred_norm}"
+            a1 = f"pred-assert-{i:04d}-1"
+            a2 = f"pred-assert-{i:04d}-2"
+            vf1 = f"2026-01-01T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}+00:00"
+            vf2 = f"2026-02-01T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}+00:00"
+            db.execute(
+                "INSERT INTO records(id,kind,title,text,occurred_at,created_by,source_category,source_id) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (a1, "fact", predicate, "v1", vf1, "one", "emails", "e1"),
+            )
+            db.execute(
+                "INSERT INTO records(id,kind,title,text,occurred_at,created_by,source_category,source_id) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (a2, "fact", predicate, "v2", vf2, "one", "emails", "e1"),
+            )
+            db.execute(
+                "INSERT INTO chronicle_assertions("
+                "assertion_id,fact_id,fact_key,subject,subject_norm,subject_type,"
+                "predicate,predicate_norm,kind,value_json,text,valid_from,valid_to,"
+                "explicit_valid_to,recorded_at,recorded_by,supersedes,conflict,evidence_json"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    a1, fid, fkey, subject, subj_norm, "project",
+                    predicate, pred_norm, "fact", '"v1"', "v1", vf1, vf2,
+                    None, vf1, "one", None, 0, ev,
+                ),
+            )
+            db.execute(
+                "INSERT INTO chronicle_assertions("
+                "assertion_id,fact_id,fact_key,subject,subject_norm,subject_type,"
+                "predicate,predicate_norm,kind,value_json,text,valid_from,valid_to,"
+                "explicit_valid_to,recorded_at,recorded_by,supersedes,conflict,evidence_json"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    a2, fid, fkey, subject, subj_norm, "project",
+                    predicate, pred_norm, "fact", '"v2"', "v2", vf2, None,
+                    None, vf2, "one", a1, 1, ev,
+                ),
+            )
+
+
+def test_filtered_asof_query_plans_use_indexes_without_temp_btree(tmp_path, monkeypatch):
+    path = tmp_path / "plans.sqlite"
+    _seed_slots(path, 120, subject="Atlas")
+    _seed_predicate_slots(path, 120, predicate="status")
+
+    temporal_modes = (
+        {},
+        {"at": "2026-01-15T00:00:00+00:00"},
+        {"known_at": "2026-01-15T00:00:00+00:00"},
+        {
+            "at": "2026-01-15T00:00:00+00:00",
+            "known_at": "2026-02-15T00:00:00+00:00",
+        },
+    )
+    selector_expectations = (
+        ({"predicate": "status"}, ("chronicle_predicate_asof_order",)),
+        ({"subject": "Atlas"}, ("chronicle_asof_order",)),
+        (
+            {"subject": "Atlas", "predicate": "metric_0005"},
+            ("chronicle_asof_order", "chronicle_predicate_asof_order"),
+        ),
+    )
+
+    for selector, expected_indexes in selector_expectations:
+        for mode in temporal_modes:
+            args = {**selector, **mode, "limit": 10}
+            traced = []
+            orig_connect = sqlite3.connect
+
+            def traced_connect(*c_args, **c_kwargs):
+                conn = orig_connect(*c_args, **c_kwargs)
+
+                def trace(sql):
+                    if "FROM chronicle_assertions a" in sql:
+                        traced.append(sql)
+
+                conn.set_trace_callback(trace)
+                return conn
+
+            monkeypatch.setattr(sqlite3, "connect", traced_connect)
+            chronicle.run(path, "one", "asof", args)
+            monkeypatch.setattr(sqlite3, "connect", orig_connect)
+
+            assert len(traced) == 1, args
+            with sqlite3.connect(path) as db:
+                plan = [
+                    row[3]
+                    for row in db.execute(f"EXPLAIN QUERY PLAN {traced[0]}")
+                ]
+            assert any(
+                "SEARCH a USING INDEX" in step
+                and any(idx in step for idx in expected_indexes)
+                for step in plan
+            ), (args, plan)
+            assert not any("SCAN a USING INDEX chronicle_slot" in step for step in plan), (args, plan)
+            assert not any("TEMP B-TREE" in step.upper() for step in plan), (args, plan)
+
+
+def test_filtered_asof_bounds_hydration_to_limit(tmp_path, monkeypatch):
+    path = tmp_path / "bounded.sqlite"
+    _seed_slots(path, 120, subject="Atlas")
+    _seed_predicate_slots(path, 120, predicate="status")
+
+    orig_rows_for_slots = chronicle._rows_for_slots
+    hydrated_slot_counts = []
+
+    def spy_rows_for_slots(db, slots):
+        hydrated_slot_counts.append(len(slots))
+        return orig_rows_for_slots(db, slots)
+
+    monkeypatch.setattr(chronicle, "_rows_for_slots", spy_rows_for_slots)
+
+    # Non-known_at filtered asof queries must bypass _rows_for_slots completely.
+    for args in (
+        {"subject": "Atlas", "limit": 10},
+        {"subject": "Atlas", "at": "2026-01-15T00:00:00+00:00", "limit": 10},
+        {"predicate": "status", "limit": 10},
+        {"predicate": "status", "at": "2026-01-15T00:00:00+00:00", "limit": 10},
+        {"subject": "Atlas", "predicate": "metric_0005", "limit": 10},
+        {
+            "subject": "Atlas",
+            "predicate": "metric_0005",
+            "at": "2026-01-15T00:00:00+00:00",
+            "limit": 10,
+        },
+    ):
+        hydrated_slot_counts.clear()
+        res = chronicle.run(path, "one", "asof", args)
+        assert len(res["items"]) >= 1
+        assert hydrated_slot_counts == [], (args, hydrated_slot_counts)
+
+    # Bitemporal known_at filtered asof queries must hydrate at most `limit` slots.
+    for args in (
+        {"subject": "Atlas", "known_at": "2026-01-15T00:00:00+00:00", "limit": 10},
+        {
+            "subject": "Atlas",
+            "at": "2026-01-15T00:00:00+00:00",
+            "known_at": "2026-02-15T00:00:00+00:00",
+            "limit": 10,
+        },
+        {"predicate": "status", "known_at": "2026-01-15T00:00:00+00:00", "limit": 10},
+        {
+            "predicate": "status",
+            "at": "2026-01-15T00:00:00+00:00",
+            "known_at": "2026-02-15T00:00:00+00:00",
+            "limit": 10,
+        },
+    ):
+        hydrated_slot_counts.clear()
+        res = chronicle.run(path, "one", "asof", args)
+        assert len(res["items"]) == 10
+        assert len(hydrated_slot_counts) == 1
+        assert hydrated_slot_counts[0] <= 10, (args, hydrated_slot_counts)
+
+
+def test_filtered_asof_matches_full_chain_projection_parity(tmp_path):
+    path = _path_with_source(tmp_path)
+
+    # Same-instant correction + later supersession + conflict on Atlas / owner.
+    _assert_owner(
+        path,
+        "Riley",
+        "2026-01-01T00:00:00+00:00",
+        recorded_at="2026-01-02T00:00:00+00:00",
+    )
+    _assert_owner(
+        path,
+        "R. Smith",
+        "2026-01-01T00:00:00+00:00",
+        recorded_at="2026-01-05T00:00:00+00:00",
+    )
+    _assert_owner(
+        path,
+        "Morgan",
+        "2026-03-01T00:00:00+00:00",
+        recorded_at="2026-03-02T00:00:00+00:00",
+    )
+
+    # Out-of-order recorded_at on Beacon / owner (backdated correction recorded later).
+    _assert_owner(
+        path,
+        "Sam",
+        "2026-01-01T00:00:00+00:00",
+        recorded_at="2026-01-02T00:00:00+00:00",
+        subject="Beacon",
+    )
+    _assert_owner(
+        path,
+        "Taylor",
+        "2026-03-01T00:00:00+00:00",
+        recorded_at="2026-03-02T00:00:00+00:00",
+        subject="Beacon",
+    )
+    _assert_owner(
+        path,
+        "Jordan",
+        "2026-02-01T00:00:00+00:00",
+        recorded_at="2026-05-01T00:00:00+00:00",
+        subject="Beacon",
+    )
+
+    # explicit_valid_to with gap + expired successor blocking earlier assertion.
+    chronicle.run(
+        path,
+        "one",
+        "assert",
+        {
+            "subject": "Atlas",
+            "predicate": "status",
+            "value": "alpha",
+            "valid_from": "2026-01-01T00:00:00+00:00",
+            "valid_to": "2026-04-01T00:00:00+00:00",
+            "recorded_at": "2026-01-02T00:00:00+00:00",
+            "evidence_text": "Alpha status",
+        },
+    )
+    chronicle.run(
+        path,
+        "one",
+        "assert",
+        {
+            "subject": "Atlas",
+            "predicate": "status",
+            "value": "beta",
+            "valid_from": "2026-02-01T00:00:00+00:00",
+            "valid_to": "2026-03-01T00:00:00+00:00",
+            "recorded_at": "2026-05-01T00:00:00+00:00",
+            "evidence_text": "Beta short window",
+        },
+    )
+    chronicle.run(
+        path,
+        "one",
+        "assert",
+        {
+            "subject": "Cobalt",
+            "predicate": "status",
+            "value": "ga",
+            "valid_from": "2026-01-01T00:00:00+00:00",
+            "recorded_at": "2026-06-01T00:00:00+00:00",
+            "evidence_text": "Late-recorded GA status",
+        },
+    )
+
+    def full_chain_reference(args):
+        query_iso = chronicle._parse_time(args["at"], "at") if args.get("at") is not None else None
+        query = chronicle._dt(query_iso) if query_iso else None
+        known_iso = chronicle._parse_time(args["known_at"], "known_at") if args.get("known_at") is not None else None
+        known = chronicle._dt(known_iso) if known_iso else None
+        limit = chronicle._limit(args.get("limit"))
+        subj_filter = chronicle._norm(args["subject"]) if args.get("subject") is not None else None
+        pred_filter = chronicle._norm(args["predicate"]) if args.get("predicate") is not None else None
+        with chronicle._connect(path) as db:
+            all_slots = [
+                r[0]
+                for r in db.execute(
+                    "SELECT DISTINCT fact_id FROM chronicle_assertions"
+                )
+            ]
+            picked = []
+            for chain in chronicle._rows_for_slots(db, all_slots).values():
+                visible = chronicle._known_chain(chain, known)
+                if query is None:
+                    chosen = visible[-1] if visible else None
+                else:
+                    chosen = next((r for r in visible if chronicle._valid_at(r, query)), None)
+                if chosen is None:
+                    continue
+                if subj_filter is not None and chosen["subject_norm"] != subj_filter:
+                    continue
+                if pred_filter is not None and chosen["predicate_norm"] != pred_filter:
+                    continue
+                picked.append((chosen, visible))
+            picked.sort(
+                key=lambda pair: (
+                    pair[0]["subject_norm"],
+                    pair[0]["predicate_norm"],
+                    pair[0]["valid_from"],
+                    pair[0]["assertion_id"],
+                )
+            )
+            picked = picked[:limit]
+            names_map = chronicle._entity_names(db, [row["assertion_id"] for row, _ in picked])
+            return [chronicle._version(row, chain, names_map) for row, chain in picked]
+
+    selectors = (
+        {},
+        {"subject": "Atlas"},
+        {"subject": "Beacon"},
+        {"predicate": "owner"},
+        {"predicate": "status"},
+        {"subject": "Atlas", "predicate": "owner"},
+        {"subject": "Atlas", "predicate": "status"},
+    )
+    temporal_cases = (
+        {},
+        {"limit": 1},
+        {"at": "2026-01-01T00:00:00+00:00"},
+        {"at": "2026-02-15T00:00:00+00:00"},
+        {"at": "2026-03-15T00:00:00+00:00"},
+        {"known_at": "2026-01-03T00:00:00+00:00"},
+        {"known_at": "2026-04-01T00:00:00+00:00"},
+        {"known_at": "2026-05-15T00:00:00+00:00"},
+        {
+            "at": "2026-03-15T00:00:00+00:00",
+            "known_at": "2026-04-01T00:00:00+00:00",
+        },
+        {
+            "at": "2026-03-15T00:00:00+00:00",
+            "known_at": "2026-05-15T00:00:00+00:00",
+        },
+        {
+            "at": "2026-02-15T00:00:00+00:00",
+            "known_at": "2026-05-15T00:00:00+00:00",
+            "limit": 1,
+        },
+    )
+
+    for selector in selectors:
+        for temporal in temporal_cases:
+            args = {**selector, **temporal}
+            actual = chronicle.run(path, "one", "asof", args)
+            expected_items = full_chain_reference(args)
+            assert actual["items"] == expected_items, args
+            expected_single = expected_items[0] if len(expected_items) == 1 else None
+            assert actual["item"] == expected_single, args
+
+
+def test_schema_migration_adds_predicate_and_recorded_at_indexes_without_orphan_repair(
+    tmp_path, monkeypatch
+):
+    path = _path_with_source(tmp_path)
+    _assert_owner(path, "Riley", "2026-03-01")
+
+    with sqlite3.connect(path) as db:
+        db.execute("DROP INDEX chronicle_predicate_asof_order")
+        db.execute("DROP INDEX chronicle_recorded_at")
+
+    def fail_orphan_repair(_db):
+        raise AssertionError("_full_orphan_repair should not run")
+
+    monkeypatch.setattr(chronicle, "_full_orphan_repair", fail_orphan_repair)
+    res = chronicle.run(path, "one", "asof", {"predicate": "owner", "limit": 5})
+    assert len(res["items"]) == 1
+    assert res["item"]["value"] == "Riley"
+
+    with sqlite3.connect(path) as db:
+        indexes = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            )
+        }
+    assert "chronicle_predicate_asof_order" in indexes
+    assert "chronicle_recorded_at" in indexes

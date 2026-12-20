@@ -16,9 +16,21 @@ After reconnecting, inspect the listed item IDs and replay them explicitly:
 
 ```sh
 memorex offline status
+memorex offline status --verbose
+memorex offline inspect <id>
 memorex offline replay --confirm
 ```
 
-The queue is scoped to the agent, device, gateway and token identity. Replay atomically claims each matching item before sending. A successful response is recorded as completed. If a request fails or the process stops after the claim, that item stays quarantined and is never retried automatically because the server may already have stored it. Replay exits nonzero if any delivery is quarantined. Review the gateway and queue state before deciding what to do with a quarantined item. `memorex offline discard <id>` removes an item from local queue state.
+Each queued store attaches `queued_at` and `offline_queue_id` provenance metadata to the memory body (and replay backfills them for older queued files) while preserving user-supplied metadata keys.
+
+The queue is scoped to the agent, device, gateway and token identity. Replay atomically claims each matching item before sending and records `claimed_at`. A successful response is recorded as completed. If a request fails or the process stops after the claim, that item stays quarantined with `last_error` and `failed_at` recorded on disk and is never retried automatically because the server may already have stored it. Replay exits nonzero if any delivery is quarantined.
+
+Before handling a quarantined item, inspect it with `memorex offline inspect <id>` and check whether it already reached the gateway using its provenance ID:
+
+```sh
+memorex recall "<query>" --filter offline_queue_id:=:<id>
+```
+
+If the gateway does not have the memory and it is safe to retry, move the quarantined item back to the queue with `memorex offline requeue <id> --confirm` and run `memorex offline replay --confirm`. If it was already stored or is no longer needed, remove it from local queue state with `memorex offline discard <id>`.
 
 This queue is limited to memory stores. Mail operations are never cached or queued. Replay requires a configured gateway URL and token, and the URL must match the one saved with the queued item.

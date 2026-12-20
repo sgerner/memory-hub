@@ -1,12 +1,15 @@
 <script lang="ts">
+	import { enhance } from '$app/forms';
 	import { fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { contextualActionLabel } from '$lib/a11y-links';
+	import { createPersonalEnhancer } from '$lib/personal-enhance';
 	import { scopes, type Watch } from './outcomes';
 	import OutcomeSources from './OutcomeSources.svelte';
 
 	let { watches, requestId }: { watches: Watch[] | null; requestId: string } = $props();
 	const duration = $derived(prefersReducedMotion.current ? 0 : 200);
+	const enhancePersonalForm = createPersonalEnhancer();
 </script>
 
 <section aria-labelledby="watches-title" class="space-y-4" in:fly={{y:8,duration}}>
@@ -21,7 +24,7 @@
 					<summary class="cursor-pointer px-4 py-3 text-sm font-medium text-primary-300 focus-visible:outline-2 focus-visible:outline-primary-400">
 						{dated ? 'Track a deadline or renewal' : 'Watch a phrase'}
 					</summary>
-					<form method="POST" class="grid gap-4 p-4 pt-1 text-sm sm:grid-cols-2" aria-label={dated ? 'Date watch proposal' : 'Phrase watch proposal'}>
+					<form method="POST" use:enhance={enhancePersonalForm} class="grid gap-4 p-4 pt-1 text-sm sm:grid-cols-2" aria-label={dated ? 'Date watch proposal' : 'Phrase watch proposal'}>
 						<input type="hidden" name="intent" value="outcomePropose" />
 						<input type="hidden" name="request_id" value={requestId + (dated ? '-date' : '-phrase')} />
 						<label>Title
@@ -87,7 +90,7 @@
 								{/if}
 								<OutcomeSources title={watch.title} evidence={watch.evidence} />
 							</div>
-							<form method="POST" aria-label={contextualActionLabel('Manage watch', watch.title)} class="flex max-w-64 flex-wrap items-start gap-2">
+							<form method="POST" use:enhance={enhancePersonalForm} aria-label={contextualActionLabel('Manage watch', watch.title)} class="flex max-w-64 flex-wrap items-start gap-2">
 								<input type="hidden" name="intent" value="outcomeDecide" />
 								<input type="hidden" name="id" value={watch.id} />
 								<input type="hidden" name="version" value={watch.version} />

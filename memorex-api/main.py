@@ -507,6 +507,59 @@ def ensure_vector_indexes():
                             cur.execute(create_sql.format(name=index_name))
                             logger.info("Operational index ready: %s", index_name)
 
+                    proactive_indexes: list[tuple[str, str]] = []
+                    if category == "emails" and {"account", "created_at", "lifecycle_status"}.issubset(existing_cols):
+                        proactive_indexes.append(
+                            (
+                                f"{table_name}_active_account_created_at_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} "
+                                "(account, created_at DESC, id DESC) "
+                                "WHERE (lifecycle_status IS NULL OR lifecycle_status = 'active')",
+                            )
+                        )
+                    if category == "obsidian" and {"mtime", "lifecycle_status"}.issubset(existing_cols):
+                        proactive_indexes.append(
+                            (
+                                f"{table_name}_active_mtime_id_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} "
+                                "(mtime DESC NULLS LAST, id DESC) "
+                                "WHERE (lifecycle_status IS NULL OR lifecycle_status = 'active')",
+                            )
+                        )
+                    if category == "code" and {"created_at", "lifecycle_status"}.issubset(existing_cols):
+                        proactive_indexes.append(
+                            (
+                                f"{table_name}_active_created_at_id_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} "
+                                "(created_at DESC NULLS LAST, id DESC) "
+                                "WHERE (lifecycle_status IS NULL OR lifecycle_status = 'active')",
+                            )
+                        )
+
+                    for index_name, create_sql in proactive_indexes:
+                        cur.execute(
+                            """
+                            SELECT i.indisvalid AND i.indisready AS ready
+                            FROM pg_index i
+                            JOIN pg_class c ON c.oid = i.indexrelid
+                            WHERE c.relname = %s
+                            """,
+                            (index_name,),
+                        )
+                        index_status = cur.fetchone()
+                        if index_status and not index_status["ready"]:
+                            logger.info(
+                                "Dropping invalid proactive index %s on %s",
+                                index_name,
+                                table_name,
+                            )
+                            cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
+                            index_status = None
+                        if not index_status:
+                            logger.info("Creating proactive index %s on %s", index_name, table_name)
+                            cur.execute(create_sql.format(name=index_name))
+                            logger.info("Proactive index ready: %s", index_name)
+
                     if category == "emails" and {"in_reply_to", "references_ids"}.issubset(existing_cols):
                         thread_parents_index_name = f"{table_name}_thread_parents_gin_idx"
                         cur.execute(
@@ -3075,14 +3128,17 @@ def _ensure_outbox_trigger(cur, category: str, table_name: str) -> bool:
 
     cur.execute(
         """
-        SELECT n.nspname AS schema_name
+        SELECT
+            n.nspname AS schema_name,
+            bool_or(p.proname = 'hub_notify') AS has_notify,
+            bool_or(p.proname = 'hub_notify_update') AS has_notify_update,
+            to_regclass(format('%I.hub_pending', n.nspname)) IS NOT NULL AS has_pending
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
         WHERE p.proname IN ('hub_notify', 'hub_notify_update')
           AND p.pronargs = 0
           AND n.nspname = current_schema()
         GROUP BY n.nspname
-        HAVING count(DISTINCT p.proname) = 2
         LIMIT 1
         """
     )
@@ -3091,6 +3147,26 @@ def _ensure_outbox_trigger(cur, category: str, table_name: str) -> bool:
         return False
     notify_schema = notify_row.get("schema_name")
     if not isinstance(notify_schema, str) or not notify_schema:
+        return False
+
+    has_notify = bool(notify_row.get("has_notify", True))
+    has_notify_update = bool(notify_row.get("has_notify_update", True))
+    has_pending = bool(notify_row.get("has_pending", True))
+    if not (has_notify and has_notify_update and has_pending):
+        missing_objects = []
+        if not has_pending:
+            missing_objects.append("hub_pending")
+        if not has_notify:
+            missing_objects.append("hub_notify()")
+        if not has_notify_update:
+            missing_objects.append("hub_notify_update()")
+        logger.warning(
+            "Skipping outbox trigger attachment for %s: partial outbox schema in %s (missing %s). "
+            "Run `python3 scripts/hub-pump.py --install --limit 0` to upgrade the outbox schema.",
+            table_name,
+            notify_schema,
+            ", ".join(missing_objects),
+        )
         return False
 
     cur.execute(
@@ -4298,6 +4374,22 @@ CROSS JOIN LATERAL (
 """.strip()
 
 
+EMAIL_NON_EMPTY_BODY_SQL = f"""(
+    CASE
+        WHEN t.document IS NULL OR t.document = '' THEN FALSE
+        WHEN BTRIM(LEFT(t.document, 1), {EMAIL_TRIM_CHARS_SQL}) <> ''
+             AND LEFT(t.document, 11) <> 'Enrichment:' THEN TRUE
+        ELSE (
+            BTRIM(t.document, {EMAIL_TRIM_CHARS_SQL}) <> ''
+            AND (
+                LEFT(BTRIM(t.document, {EMAIL_TRIM_CHARS_SQL}), 11) <> 'Enrichment:'
+                OR STRPOS(BTRIM(t.document, {EMAIL_TRIM_CHARS_SQL}), E'\\n\\n') > 0
+            )
+        )
+    END
+)""".strip()
+
+
 def normalize_email_strategy(email_strategy: Optional[str]) -> Optional[str]:
     if email_strategy is None:
         return None
@@ -4313,35 +4405,38 @@ def build_email_strategy_sql(
     max_chars = int(email_max_chars)
     require_no_attachments = bool(email_require_no_attachments)
 
-    has_attachments_sql = (
-        "(STRPOS(LOWER(stripped.body), 'attachments:') > 0 "
-        "OR STRPOS(LOWER(stripped.body), 'attachment content:') > 0)"
-    )
-    no_attachments_sql = (
-        "(STRPOS(LOWER(stripped.body), 'attachments:') = 0 "
-        "AND STRPOS(LOWER(stripped.body), 'attachment content:') = 0)"
-    )
+    if strategy == "off":
+        return "", ["FALSE"], []
+
+    if strategy not in {"small_only", "large_only", "no_attachments"}:
+        # "all", "", and unknown strategy values fall back to matching all non-empty bodies,
+        # mirroring email_matches_strategy in enricher-worker/enrich_memory.py without lateral joins.
+        return "", [EMAIL_NON_EMPTY_BODY_SQL], []
+
+    has_attachments_sql = "stripped.body ~* 'attachments:|attachment content:'"
+    no_attachments_sql = "stripped.body !~* 'attachments:|attachment content:'"
 
     where_clauses = ["stripped.body <> ''"]
     where_vals: list[Any] = []
 
     if strategy == "small_only":
-        where_clauses.append("CHAR_LENGTH(stripped.body) <= %s")
-        where_vals.append(max_chars)
         if require_no_attachments:
-            where_clauses.append(no_attachments_sql)
+            where_clauses.append(
+                f"(CASE WHEN CHAR_LENGTH(stripped.body) <= %s THEN {no_attachments_sql} ELSE FALSE END)"
+            )
+        else:
+            where_clauses.append("CHAR_LENGTH(stripped.body) <= %s")
+        where_vals.append(max_chars)
     elif strategy == "large_only":
         if require_no_attachments:
-            where_clauses.append(f"(CHAR_LENGTH(stripped.body) > %s OR {has_attachments_sql})")
+            where_clauses.append(
+                f"(CASE WHEN CHAR_LENGTH(stripped.body) > %s THEN TRUE ELSE {has_attachments_sql} END)"
+            )
         else:
             where_clauses.append("CHAR_LENGTH(stripped.body) > %s")
         where_vals.append(max_chars)
     elif strategy == "no_attachments":
         where_clauses.append(no_attachments_sql)
-    elif strategy == "off":
-        where_clauses.append("FALSE")
-    # "all", "", and unknown strategy values fall back to matching all non-empty bodies,
-    # mirroring email_matches_strategy in enricher-worker/enrich_memory.py.
 
     return EMAIL_STRIPPED_BODY_LATERAL_SQL, where_clauses, where_vals
 

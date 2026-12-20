@@ -1,7 +1,9 @@
 import asyncio
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import AsyncMock, patch
 
 import aiohttp
 from multidict import CIMultiDict, CIMultiDictProxy
@@ -155,6 +157,333 @@ class CallGeminiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.last_headers.get("x-goog-api-key"), canary_key)
         self.assertNotIn(canary_key, captured_logs)
         self.assertIn("TimeoutError", captured_logs)
+
+
+class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    def _base_settings(self, **overrides):
+        settings = {
+            "batch_size": 2,
+            "sleep_interval": 0,
+            "concurrency": 4,
+            "gemini_concurrency": 4,
+            "text_limit": 4000,
+            "gemini_model": "gemini-3.1-flash-lite",
+            "gemini_request_timeout_seconds": 30,
+            "nvidia_api_key": "",
+            "nvidia_base_url": "https://integrate.api.nvidia.com/v1",
+            "nvidia_model": "nvidia/nemotron-3-super-120b-a12b",
+            "nvidia_request_timeout_seconds": 30,
+            "nvidia_requests_per_minute": 15,
+            "nvidia_concurrency": 2,
+            "nvidia_max_tokens": 512,
+            "nvidia_temperature": 0.2,
+            "nvidia_enable_thinking": False,
+            "remote_ollama_host": "",
+            "remote_ollama_model": "qwen3.5:9b",
+            "remote_ollama_timeout_seconds": 30,
+            "remote_ollama_text_limit": 4000,
+            "remote_ollama_num_predict": 384,
+            "remote_ollama_temperature": 0.1,
+            "remote_ollama_concurrency": 2,
+            "remote_ollama_think": False,
+            "enrich_categories": ["emails"],
+            "email_strategy": "all",
+            "email_max_chars": 4000,
+            "email_require_no_attachments": True,
+            "email_primary_provider": "opencode",
+            "email_fallback_provider": "opencode",
+            "email_model": "deepseek-v4-flash",
+            "email_fallback_model": "deepseek-v4-flash-free",
+            "knowledge_model": "deepseek-v4-flash",
+            "knowledge_fallback_model": "deepseek-v4-flash-free",
+            "knowledge_primary_provider": "opencode",
+            "knowledge_fallback_provider": "opencode",
+            "fallback_requests_per_minute": 4,
+        }
+        settings.update(overrides)
+        return settings
+
+    def _base_secrets(self, **overrides):
+        secrets = {
+            "llm_api_key": "test-primary-key",
+            "gemini_api_key": "",
+            "nvidia_api_key": "",
+            "fallback_api_key": "test-fallback-key",
+        }
+        secrets.update(overrides)
+        return secrets
+
+    async def test_consecutive_batches_reuse_client_session_and_preserve_rate_limiter_state(self):
+        created_sessions = []
+        real_client_session = aiohttp.ClientSession
+
+        def tracked_client_session(*args, **kwargs):
+            session = real_client_session(*args, **kwargs)
+            created_sessions.append(session)
+            return session
+
+        fetch_sessions = []
+        process_records = []
+
+        async def fake_fetch(session, settings):
+            fetch_sessions.append((session, session.closed))
+            batch_idx = len(fetch_sessions)
+            return [{"id": batch_idx, "category": "emails", "content": f"body {batch_idx}", "metadata": {}}]
+
+        async def fake_process_item(
+            session,
+            semaphore,
+            item,
+            settings,
+            secrets,
+            limiter,
+            nvidia_limiter,
+            primary_cooldown,
+            fallback_cooldown,
+            remote_ollama_semaphore,
+        ):
+            recorded_before = (limiter._last_call, nvidia_limiter._last_call)
+            if len(process_records) == 0:
+                limiter._last_call = 12345.0
+                nvidia_limiter._last_call = 67890.0
+            process_records.append(
+                {
+                    "session": session,
+                    "session_closed": session.closed,
+                    "limiter": limiter,
+                    "nvidia_limiter": nvidia_limiter,
+                    "last_call_before": recorded_before,
+                }
+            )
+            return "SUCCESS"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            status_path = str(Path(tmpdir) / "status.json")
+            with (
+                patch.object(enrich_memory, "STATUS_PATH", status_path),
+                patch.object(enrich_memory, "PRIMARY_COOLDOWN_STATE_PATH", str(Path(tmpdir) / "p.json")),
+                patch.object(enrich_memory, "FALLBACK_COOLDOWN_STATE_PATH", str(Path(tmpdir) / "f.json")),
+                patch.object(enrich_memory.aiohttp, "ClientSession", side_effect=tracked_client_session),
+                patch.object(enrich_memory, "load_settings", return_value=self._base_settings(concurrency=4)),
+                patch.object(enrich_memory, "load_secrets", return_value=self._base_secrets()),
+                patch.object(enrich_memory, "fetch_pending_memories", side_effect=fake_fetch),
+                patch.object(enrich_memory, "process_item", side_effect=fake_process_item),
+            ):
+                await enrich_memory.run_worker(max_cycles=2)
+
+        self.assertEqual(len(created_sessions), 1)
+        self.assertEqual(len(fetch_sessions), 2)
+        self.assertIs(fetch_sessions[0][0], fetch_sessions[1][0])
+        self.assertFalse(fetch_sessions[0][1])
+        self.assertFalse(fetch_sessions[1][1])
+
+        self.assertEqual(len(process_records), 2)
+        self.assertIs(process_records[0]["session"], process_records[1]["session"])
+        self.assertIs(process_records[0]["limiter"], process_records[1]["limiter"])
+        self.assertIs(process_records[0]["nvidia_limiter"], process_records[1]["nvidia_limiter"])
+        self.assertEqual(process_records[1]["last_call_before"], (12345.0, 67890.0))
+        self.assertTrue(created_sessions[0].closed)
+
+    async def test_dynamic_settings_update_rate_limiters_in_place_and_recreate_session_only_on_concurrency_change(self):
+        created_sessions = []
+        real_client_session = aiohttp.ClientSession
+
+        def tracked_client_session(*args, **kwargs):
+            session = real_client_session(*args, **kwargs)
+            created_sessions.append(session)
+            return session
+
+        settings_sequence = [
+            self._base_settings(concurrency=4, fallback_requests_per_minute=4, nvidia_requests_per_minute=15),
+            self._base_settings(concurrency=4, fallback_requests_per_minute=12, nvidia_requests_per_minute=30),
+            self._base_settings(concurrency=10, fallback_requests_per_minute=12, nvidia_requests_per_minute=30),
+        ]
+        settings_iter = iter(settings_sequence)
+        observed = []
+
+        async def fake_fetch(session, settings):
+            return [{"id": len(observed) + 1, "category": "emails", "content": "msg", "metadata": {}}]
+
+        async def fake_process_item(
+            session,
+            semaphore,
+            item,
+            settings,
+            secrets,
+            limiter,
+            nvidia_limiter,
+            primary_cooldown,
+            fallback_cooldown,
+            remote_ollama_semaphore,
+        ):
+            if not observed:
+                limiter._last_call = 555.0
+                nvidia_limiter._last_call = 777.0
+            observed.append(
+                {
+                    "session": session,
+                    "connector_limit": session.connector.limit,
+                    "semaphore_value": semaphore._value,
+                    "limiter": limiter,
+                    "nvidia_limiter": nvidia_limiter,
+                    "fallback_interval": limiter.min_interval,
+                    "nvidia_interval": nvidia_limiter.min_interval,
+                    "fallback_last_call": limiter._last_call,
+                    "nvidia_last_call": nvidia_limiter._last_call,
+                }
+            )
+            return "SUCCESS"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                patch.object(enrich_memory, "STATUS_PATH", str(Path(tmpdir) / "status.json")),
+                patch.object(enrich_memory, "PRIMARY_COOLDOWN_STATE_PATH", str(Path(tmpdir) / "p.json")),
+                patch.object(enrich_memory, "FALLBACK_COOLDOWN_STATE_PATH", str(Path(tmpdir) / "f.json")),
+                patch.object(enrich_memory.aiohttp, "ClientSession", side_effect=tracked_client_session),
+                patch.object(enrich_memory, "load_settings", side_effect=lambda: next(settings_iter)),
+                patch.object(enrich_memory, "load_secrets", return_value=self._base_secrets()),
+                patch.object(enrich_memory, "fetch_pending_memories", side_effect=fake_fetch),
+                patch.object(enrich_memory, "process_item", side_effect=fake_process_item),
+            ):
+                await enrich_memory.run_worker(max_cycles=3)
+
+        self.assertEqual(len(created_sessions), 2)
+        self.assertIs(observed[0]["session"], observed[1]["session"])
+        self.assertIsNot(observed[1]["session"], observed[2]["session"])
+        self.assertTrue(created_sessions[0].closed)
+        self.assertTrue(created_sessions[1].closed)
+
+        self.assertEqual(observed[0]["connector_limit"], 4)
+        self.assertEqual(observed[1]["connector_limit"], 4)
+        self.assertEqual(observed[2]["connector_limit"], 10)
+        self.assertEqual(observed[2]["semaphore_value"], 10)
+
+        self.assertIs(observed[0]["limiter"], observed[1]["limiter"])
+        self.assertIs(observed[1]["limiter"], observed[2]["limiter"])
+        self.assertAlmostEqual(observed[0]["fallback_interval"], 15.0)
+        self.assertAlmostEqual(observed[1]["fallback_interval"], 5.0)
+        self.assertAlmostEqual(observed[1]["nvidia_interval"], 2.0)
+        self.assertEqual(observed[1]["fallback_last_call"], 555.0)
+        self.assertEqual(observed[2]["fallback_last_call"], 555.0)
+        self.assertEqual(observed[2]["nvidia_last_call"], 777.0)
+
+    async def test_rate_limit_early_exit_cancels_tasks_writes_deferred_and_reuses_session(self):
+        created_sessions = []
+        real_client_session = aiohttp.ClientSession
+
+        def tracked_client_session(*args, **kwargs):
+            session = real_client_session(*args, **kwargs)
+            created_sessions.append(session)
+            return session
+
+        cancelled_items = []
+        statuses = []
+        cycle = 0
+        item2_started = asyncio.Event()
+        never_set = asyncio.Event()
+
+        async def fake_fetch(session, settings):
+            nonlocal cycle
+            cycle += 1
+            if cycle == 1:
+                return [
+                    {"id": 1, "category": "emails", "content": "a", "metadata": {}},
+                    {"id": 2, "category": "emails", "content": "b", "metadata": {}},
+                ]
+            return [{"id": 3, "category": "emails", "content": "c", "metadata": {}}]
+
+        async def fake_process_item(session, semaphore, item, *args):
+            if item["id"] == 1:
+                await item2_started.wait()
+                return "RATE_LIMIT"
+            if item["id"] == 2:
+                item2_started.set()
+                try:
+                    await never_set.wait()
+                except asyncio.CancelledError:
+                    cancelled_items.append(item["id"])
+                    raise
+            return "SUCCESS"
+
+        sleep_mock = AsyncMock()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                patch.object(enrich_memory, "STATUS_PATH", str(Path(tmpdir) / "status.json")),
+                patch.object(enrich_memory, "PRIMARY_COOLDOWN_STATE_PATH", str(Path(tmpdir) / "p.json")),
+                patch.object(enrich_memory, "FALLBACK_COOLDOWN_STATE_PATH", str(Path(tmpdir) / "f.json")),
+                patch.object(enrich_memory.aiohttp, "ClientSession", side_effect=tracked_client_session),
+                patch.object(enrich_memory, "load_settings", return_value=self._base_settings(sleep_interval=7)),
+                patch.object(enrich_memory, "load_secrets", return_value=self._base_secrets()),
+                patch.object(enrich_memory, "fetch_pending_memories", side_effect=fake_fetch),
+                patch.object(enrich_memory, "process_item", side_effect=fake_process_item),
+                patch.object(enrich_memory, "save_status", side_effect=lambda payload: statuses.append(payload)),
+                patch.object(enrich_memory.asyncio, "sleep", sleep_mock),
+            ):
+                await enrich_memory.run_worker(max_cycles=2)
+
+        self.assertEqual(cancelled_items, [2])
+        self.assertEqual(len(created_sessions), 1)
+        self.assertTrue(created_sessions[0].closed)
+        self.assertTrue(any(s.get("status") == "deferred" for s in statuses))
+        self.assertEqual(statuses[-1].get("status"), "idle")
+        sleep_mock.assert_awaited_once_with(7)
+
+    async def test_cancellation_cancels_in_flight_tasks_and_closes_session(self):
+        created_sessions = []
+        real_client_session = aiohttp.ClientSession
+
+        def tracked_client_session(*args, **kwargs):
+            session = real_client_session(*args, **kwargs)
+            created_sessions.append(session)
+            return session
+
+        started = asyncio.Event()
+        item_cancelled = asyncio.Event()
+
+        async def fake_fetch(session, settings):
+            return [{"id": 1, "category": "emails", "content": "a", "metadata": {}}]
+
+        async def fake_process_item(session, semaphore, item, *args):
+            started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                item_cancelled.set()
+                raise
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                patch.object(enrich_memory, "STATUS_PATH", str(Path(tmpdir) / "status.json")),
+                patch.object(enrich_memory, "PRIMARY_COOLDOWN_STATE_PATH", str(Path(tmpdir) / "p.json")),
+                patch.object(enrich_memory, "FALLBACK_COOLDOWN_STATE_PATH", str(Path(tmpdir) / "f.json")),
+                patch.object(enrich_memory.aiohttp, "ClientSession", side_effect=tracked_client_session),
+                patch.object(enrich_memory, "load_settings", return_value=self._base_settings()),
+                patch.object(enrich_memory, "load_secrets", return_value=self._base_secrets()),
+                patch.object(enrich_memory, "fetch_pending_memories", side_effect=fake_fetch),
+                patch.object(enrich_memory, "process_item", side_effect=fake_process_item),
+            ):
+                worker_task = asyncio.create_task(enrich_memory.run_worker())
+                await asyncio.wait_for(started.wait(), timeout=2.0)
+                worker_task.cancel()
+                await asyncio.wait_for(worker_task, timeout=2.0)
+
+        self.assertTrue(item_cancelled.is_set())
+        self.assertEqual(len(created_sessions), 1)
+        self.assertTrue(created_sessions[0].closed)
+
+    def test_main_calls_asyncio_run_once(self):
+        ran = []
+
+        def fake_asyncio_run(coro):
+            ran.append(coro)
+            coro.close()
+
+        with patch.object(enrich_memory.asyncio, "run", side_effect=fake_asyncio_run) as run_mock:
+            enrich_memory.main()
+
+        run_mock.assert_called_once()
+        self.assertEqual(len(ran), 1)
 
 
 if __name__ == "__main__":

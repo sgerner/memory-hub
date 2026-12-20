@@ -155,7 +155,7 @@ def _indexed(sql, category, now, sources, gaps):
     wanted = ("created_at", "mtime", "title", "project", "enrichment_project", "source",
               "repo", "path", "type", "sha", "github_updated_at")
     columns = ", ".join(key if key in fields else f"NULL AS {key}" for key in wanted)
-    active = "WHERE coalesce(lifecycle_status,'active')='active'" if "lifecycle_status" in fields else ""
+    active = "WHERE (lifecycle_status IS NULL OR lifecycle_status = 'active')" if "lifecycle_status" in fields else ""
     # A generic updated_at bump can be re-embedding. Never use it as a change event.
     order = next((key for key in ("mtime", "created_at") if key in fields), "id")
     rows = sql(f"""SELECT row_to_json(r) FROM (

@@ -162,14 +162,80 @@ class GetMemoriesEndpointTests(unittest.TestCase):
         )
         self.assertIn("CROSS JOIN LATERAL", join_sql)
         self.assertIn("stripped.body <> ''", clauses)
-        self.assertIn("CHAR_LENGTH(stripped.body) <= %s", clauses)
+        combined = " AND ".join(clauses)
+        self.assertIn("CHAR_LENGTH(stripped.body) <= %s", combined)
         self.assertEqual(vals, [8000])
 
-        _, unknown_clauses, unknown_vals = api.build_email_strategy_sql(
+        unknown_join, unknown_clauses, unknown_vals = api.build_email_strategy_sql(
             "unexpected_mode", email_max_chars=8000, email_require_no_attachments=True
         )
-        self.assertEqual(unknown_clauses, ["stripped.body <> ''"])
+        self.assertEqual(unknown_join, "")
+        self.assertNotIn("CROSS JOIN LATERAL", unknown_join)
+        self.assertEqual(unknown_clauses, [api.EMAIL_NON_EMPTY_BODY_SQL])
         self.assertEqual(unknown_vals, [])
+
+    def test_all_empty_unknown_and_off_strategies_omit_lateral_joins(self):
+        for strategy in ("all", "ALL", " all ", "", "unexpected_mode", "off"):
+            with self.subTest(strategy=strategy):
+                join_sql, clauses, vals = api.build_email_strategy_sql(
+                    strategy, email_max_chars=1500, email_require_no_attachments=True
+                )
+                self.assertEqual(join_sql, "")
+                self.assertNotIn("LATERAL", join_sql.upper())
+                self.assertTrue(clauses)
+                self.assertEqual(vals, [])
+
+        conn, cursor = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document", "needs_enrichment"}
+        ):
+            db.return_value.__enter__.return_value = conn
+            result = api.get_memories_endpoint(
+                category="emails",
+                limit=50,
+                needs_enrichment="true",
+                email_strategy="all",
+                token="test",
+            )
+        self.assertTrue(result["success"])
+        select_calls = [
+            call for call in cursor.execute.call_args_list if "FROM memory_emails" in call.args[0]
+        ]
+        self.assertEqual(len(select_calls), 1)
+        sql, params = select_calls[0].args
+        self.assertNotIn("LATERAL", sql.upper())
+        self.assertEqual(params, ["true", 50, 0])
+
+    def test_filtered_strategies_do_not_duplicate_lower_and_short_circuit_length(self):
+        for strategy in ("small_only", "large_only", "no_attachments"):
+            for require_no_attachments in (True, False):
+                with self.subTest(
+                    strategy=strategy,
+                    require_no_attachments=require_no_attachments,
+                ):
+                    join_sql, clauses, _ = api.build_email_strategy_sql(
+                        strategy,
+                        email_max_chars=1500,
+                        email_require_no_attachments=require_no_attachments,
+                    )
+                    full_sql = f"{join_sql} {' AND '.join(clauses)}".upper()
+                    self.assertIn("CROSS JOIN LATERAL", join_sql)
+                    self.assertLessEqual(
+                        full_sql.count("LOWER(STRIPPED.BODY)"),
+                        1,
+                        f"Expected at most 1 LOWER(stripped.body) call for {strategy}",
+                    )
+
+        _, small_clauses, small_vals = api.build_email_strategy_sql(
+            "small_only", email_max_chars=1500, email_require_no_attachments=True
+        )
+        small_where = " AND ".join(small_clauses)
+        length_pos = small_where.find("CHAR_LENGTH(stripped.body) <= %s")
+        attachment_pos = small_where.find("attachments:")
+        self.assertGreaterEqual(length_pos, 0)
+        self.assertGreater(attachment_pos, length_pos)
+        self.assertIn("CASE WHEN CHAR_LENGTH(stripped.body) <= %s THEN", small_where)
+        self.assertEqual(small_vals, [1500])
 
     def test_document_max_chars_uses_sql_left_for_offset_and_before_id_queries(self):
         conn, cursor = self._mock_db(
@@ -482,6 +548,12 @@ class EmailStrategySqlParityTests(unittest.TestCase):
             ("enrichment_prefix_long_body", "Enrichment:\nSummary: old\n\n" + ("z" * (m + 10))),
             ("enrichment_prefix_no_separator", "Enrichment:\nSummary: orphaned without blank line"),
             ("enrichment_prefix_blank_body", "Enrichment:\nSummary: old\n\n   \n\t  "),
+            ("enrichment_prefix_only", "Enrichment:"),
+            ("enrichment_prefix_without_colon", "Enrichment"),
+            ("enrichment_prefix_with_leading_ws_no_sep", "  \n\tEnrichment:\nSummary: orphaned"),
+            ("enrichment_prefix_with_leading_ws_blank_body", "  \nEnrichment:\nSummary: old\n\n  \t "),
+            ("enrichment_prefix_with_leading_ws_and_body", "  \nEnrichment:\nSummary: old\n\nReal body"),
+            ("summary_with_trailing_blank_body", "Subject: Hi\nSummary: old\n\n   \n\t "),
             (
                 "enrichment_prefix_attachment_only_in_header",
                 "Enrichment:\nAttachments: mentioned in header\n\nClean short body.",
