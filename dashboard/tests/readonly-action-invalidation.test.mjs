@@ -163,16 +163,26 @@ test('read-only dashboard forms disable invalidateAll while mutating forms keep 
 	);
 	assert.match(
 		homeSource,
-		/makeEnhancer\s*=\s*\(action:\s*string,\s*options\?:\s*\{\s*invalidateAll\?:\s*boolean\s*\}\)/,
-		'home makeEnhancer should accept optional invalidateAll option'
+		/makeEnhancer\s*=\s*\(action:\s*string,\s*options\?:\s*\{\s*invalidate\?:\s*string\s*\|\s*false\s*\}\)/,
+		'home makeEnhancer should accept optional targeted invalidate option'
 	);
 	assert.match(
 		homeSource,
-		/await\s+update\(\{\s*invalidateAll:\s*options\?\.invalidateAll\s*\?\?\s*true\s*\}\)/,
-		'home makeEnhancer should pass invalidateAll option defaulting to true'
+		/await\s+update\(\{\s*invalidateAll:\s*false\s*\}\)/,
+		'home makeEnhancer should disable invalidateAll'
+	);
+	assert.match(
+		homeSource,
+		/const\s+target\s*=\s*options\?\.invalidate\s*===\s*undefined\s*\?\s*'app:memories'\s*:\s*options\.invalidate/,
+		'home makeEnhancer should default targeted invalidation to app:memories'
+	);
+	assert.match(
+		homeSource,
+		/await\s+invalidate\(target\)/,
+		'home makeEnhancer should call targeted invalidate(target)'
 	);
 
-	// Read-only actions pass { invalidateAll: false }
+	// Read-only actions disable invalidation
 	assert.match(
 		mailSource,
 		/<form[^>]*action="\?\/preview"[^>]*use:enhance=\{makeEnhancer\('preview',\s*\{\s*invalidateAll:\s*false\s*\}\)\}/,
@@ -180,8 +190,8 @@ test('read-only dashboard forms disable invalidateAll while mutating forms keep 
 	);
 	assert.match(
 		homeSource,
-		/<form[^>]*action="\?\/recall"[^>]*use:enhance=\{makeEnhancer\('recall',\s*\{\s*invalidateAll:\s*false\s*\}\)\}/,
-		'?/recall form must disable invalidateAll'
+		/<form[^>]*action="\?\/recall"[^>]*use:enhance=\{makeEnhancer\('recall',\s*\{\s*invalidate:\s*false\s*\}\)\}/,
+		'?/recall form must disable invalidation'
 	);
 
 	// Every mutating form in mail/+page.svelte keeps default invalidation
@@ -194,18 +204,18 @@ test('read-only dashboard forms disable invalidateAll while mutating forms keep 
 		}
 	}
 
-	// Every mutating form in +page.svelte keeps default invalidation (?/store and ?/archive|forget|restore)
+	// Every mutating form in +page.svelte keeps default targeted invalidation ('app:memories')
 	const storeMatches = [...homeSource.matchAll(/<form[^>]*action="\?\/store"[^>]*>/g)];
 	assert.equal(storeMatches.length, 1, 'expected ?/store form in +page.svelte');
 	assert.ok(storeMatches[0][0].includes('use:enhance={makeEnhancer('), '?/store should use makeEnhancer');
-	assert.ok(!storeMatches[0][0].includes('invalidateAll'), 'mutating ?/store must keep default invalidateAll: true');
+	assert.ok(!storeMatches[0][0].includes('invalidate'), 'mutating ?/store must keep default targeted app:memories invalidation');
 
 	const lifecycleMatches = [...homeSource.matchAll(/<form[^>]*action=\{'\?\/'\+action\}[^>]*>/g)];
 	assert.equal(lifecycleMatches.length, 1, 'expected lifecycle action form in +page.svelte');
 	assert.ok(lifecycleMatches[0][0].includes('use:enhance={makeEnhancer('), 'lifecycle form should use makeEnhancer');
 	assert.ok(
-		!lifecycleMatches[0][0].includes('invalidateAll'),
-		'mutating lifecycle actions (?/archive, ?/forget, ?/restore) must keep default invalidateAll: true'
+		!lifecycleMatches[0][0].includes('invalidate'),
+		'mutating lifecycle actions (?/archive, ?/forget, ?/restore) must keep default targeted app:memories invalidation'
 	);
 });
 
