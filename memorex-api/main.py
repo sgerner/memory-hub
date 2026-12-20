@@ -3750,10 +3750,13 @@ def _lexical_fallback_multi(
                 category = task_futures[future]
                 try:
                     lex_rows, lex_diag = future.result()
-                    if lex_diag.get("lexical_timed_out"):
+                    lex_timed_out = bool(lex_diag.get("lexical_timed_out"))
+                    bud_timed_out = bool(lex_diag.get("budget_timed_out"))
+                    if lex_timed_out:
                         lexical_timed_out = True
-                    if lex_diag.get("budget_timed_out"):
+                    if bud_timed_out:
                         budget_timed_out = True
+                    if lex_timed_out or bud_timed_out:
                         continue
                     if lex_rows:
                         category_rows[category] = lex_rows
