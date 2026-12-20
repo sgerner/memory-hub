@@ -1,3 +1,5 @@
+import concurrent.futures
+import contextlib
 import errno
 import io
 import json
@@ -5,6 +7,7 @@ import logging
 import os
 import signal
 import stat
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,7 +53,17 @@ def _parse_non_negative_float_env(name, default):
 
 STATE_FLUSH_INTERVAL = _parse_positive_int_env("STATE_FLUSH_INTERVAL", 50)
 STATE_FLUSH_MAX_SECONDS = _parse_non_negative_float_env("STATE_FLUSH_MAX_SECONDS", 5.0)
+DOCS_MEMORY_CONCURRENCY = _parse_positive_int_env("DOCS_MEMORY_CONCURRENCY", 8)
 _shutdown_requested = False
+_TASK_CANCELLED = object()
+
+
+def _resolve_memory_concurrency(concurrency=None):
+    raw = DOCS_MEMORY_CONCURRENCY if concurrency is None else concurrency
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 8
 
 PUSH_OK = "ok"
 PERMANENT_FAILURE = "permanent"
@@ -107,7 +120,21 @@ def _response_error_detail(response, status_code):
         return f"HTTP {status_code}: {text.strip()[:200]}"
     return f"HTTP {status_code}"
 
+def _configure_session_pool(target_session, pool_size):
+    try:
+        from requests.adapters import HTTPAdapter
+    except Exception:
+        return
+    if not hasattr(target_session, "mount"):
+        return
+    effective_pool_size = max(10, int(pool_size))
+    adapter = HTTPAdapter(pool_connections=effective_pool_size, pool_maxsize=effective_pool_size)
+    target_session.mount("http://", adapter)
+    target_session.mount("https://", adapter)
+
+
 session = requests.Session()
+_configure_session_pool(session, DOCS_MEMORY_CONCURRENCY)
 session.headers.update({"Authorization": f"Bearer {os.getenv('AGENTMEMORY_TOKEN', '')}"})
 
 
@@ -770,6 +797,10 @@ def scan_directory(settings):
     updated_count = 0
     supported_extensions = {".txt", ".pdf", ".docx", ".xls", ".xlsx"}
     checkpointer = StateCheckpointer(state, on_flush=_clear_pending_sidecar)
+    state_lock = threading.RLock()
+    stop_submitting = threading.Event()
+    concurrency = _resolve_memory_concurrency()
+    transient_error = None
 
     def skipped_roots_details():
         return [
@@ -777,237 +808,397 @@ def scan_directory(settings):
             for root, reason in protected_roots.items()
         ]
 
-    try:
-        for source_path in source_paths:
-            if _shutdown_requested:
-                break
-            docs_root = resolve_configured_root(DOCS_DIR, source_path)
-            if docs_root is None:
-                protected_roots[DOCS_DIR] = "invalid_source"
-                continue
-            if not os.path.exists(docs_root):
-                logger.warning(
-                    "Document source %s does not exist. Skipping and protecting tracked files...",
-                    docs_root,
-                )
-                protected_roots[docs_root] = "missing"
-                continue
+    def mark_pending(path):
+        with state_lock:
+            state[path] = {"mtime": 0, "id": None, "pending": True}
             try:
-                entries = os.listdir(docs_root)
+                _append_pending_path(path)
             except OSError as exc:
                 logger.warning(
-                    "Document source %s is unreadable (%s). Skipping and protecting tracked files...",
-                    docs_root,
+                    "Could not append pending path %s to sidecar (%s); falling back to immediate state flush",
+                    path,
                     exc,
                 )
-                protected_roots[docs_root] = "unreadable"
-                continue
-            if not entries and any(is_path_under_root(tracked_path, docs_root) for tracked_path in state):
-                logger.warning(
-                    "Document source %s is empty while tracked files exist. Skipping and protecting tracked files...",
-                    docs_root,
-                )
-                protected_roots[docs_root] = "empty"
-                continue
+                checkpointer.flush(force=True)
 
-            def handle_walk_error(exc, current_root=docs_root):
-                logger.warning(
-                    "Error walking document source %s (%s). Protecting tracked files under this root.",
-                    current_root,
-                    exc,
-                )
-                protected_roots[current_root] = "walk_error"
+    def process_doc_task(file_path, filename, ext, mtime, previous_memory_id):
+        if stop_submitting.is_set() or _shutdown_requested:
+            return ("cancelled", None)
+        content = (
+            f"Spreadsheet Document: {filename}"
+            if ext in {".xls", ".xlsx"}
+            else extract_text(file_path, content_limit=settings["content_limit"])
+        )
+        if content is None:
+            return ("extract_failed", None)
+        if not content.strip():
+            return ("empty_content", None)
+        if stop_submitting.is_set() or _shutdown_requested:
+            return ("cancelled", None)
+        result = push_to_memory(
+            file_path,
+            content,
+            mtime,
+            settings["content_limit"],
+            previous_memory_id,
+            on_before_remember=lambda path=file_path: mark_pending(path),
+        )
+        if result.status not in (PUSH_OK, PERMANENT_FAILURE):
+            stop_submitting.set()
+        return ("pushed", result)
 
+    def apply_doc_outcome(file_path, mtime, signature, failed_signature, previous_memory_id, outcome):
+        nonlocal updated_count, transient_error
+        kind, result = outcome
+        if kind == "cancelled":
+            return
+        if kind == "extract_failed":
+            # Retry a transient read on the very next scan.
+            retry_at = time.monotonic() + 3600 if signature == failed_signature else 0
+            _extraction_retries[file_path] = (signature, retry_at)
+            failed_files.append({"path": file_path, "error": "Text extraction failed"})
+            return
+        _extraction_retries.pop(file_path, None)
+        if kind == "empty_content":
+            with state_lock:
+                state[file_path] = {"mtime": mtime, "id": previous_memory_id}
+                checkpointer.mark_dirty()
+            return
+        if result.status == PUSH_OK and result.memory_id:
+            with state_lock:
+                state[file_path] = {"mtime": mtime, "id": result.memory_id}
+                updated_count += 1
+                checkpointer.mark_dirty()
+        elif result.status == PERMANENT_FAILURE:
+            with state_lock:
+                if state_is_pending(state.get(file_path)):
+                    state.pop(file_path, None)
+                    checkpointer.mark_dirty()
+            failed_files.append({"path": file_path, "error": result.error})
+            logger.error(
+                "Skipping document %s after permanent backend error: %s",
+                file_path,
+                result.error,
+            )
+        else:
+            stop_submitting.set()
+            if transient_error is None:
+                transient_error = result.error
+
+    def drain_push_futures(in_flight, in_flight_paths, wait_all=False):
+        while in_flight:
+            done, _ = concurrent.futures.wait(
+                in_flight,
+                return_when=(
+                    concurrent.futures.ALL_COMPLETED
+                    if wait_all
+                    else concurrent.futures.FIRST_COMPLETED
+                ),
+            )
+            base_exc = None
+            for fut in done:
+                file_path, mtime, signature, failed_signature, previous_memory_id = in_flight.pop(fut)
+                in_flight_paths.discard(file_path)
+                try:
+                    outcome = fut.result()
+                except Exception as exc:
+                    logger.error("Error processing %s: %s", file_path, exc)
+                    continue
+                except BaseException as exc:
+                    if base_exc is None:
+                        base_exc = exc
+                    continue
+                apply_doc_outcome(file_path, mtime, signature, failed_signature, previous_memory_id, outcome)
+            if base_exc is not None:
+                raise base_exc
+            if not wait_all:
+                break
+
+    def delete_doc_task(missing_file, memory_id):
+        if _shutdown_requested:
+            return None
+        return delete_from_memory(missing_file, memory_id)
+
+    executor_cm = (
+        concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
+        if concurrency > 1
+        else contextlib.nullcontext(None)
+    )
+
+    try:
+        with executor_cm as executor:
+            in_flight_pushes = {}
+            in_flight_paths = set()
             try:
-                for root, dirs, files in os.walk(docs_root, followlinks=False, onerror=handle_walk_error):
-                    if _shutdown_requested:
+                for source_path in source_paths:
+                    if _shutdown_requested or stop_submitting.is_set():
                         break
-                    if any(part.startswith(".") for part in root.split(os.sep)):
-                        dirs[:] = []
+                    docs_root = resolve_configured_root(DOCS_DIR, source_path)
+                    if docs_root is None:
+                        protected_roots[DOCS_DIR] = "invalid_source"
                         continue
-                    safe_dirs = []
-                    for dirname in dirs:
-                        dir_path = os.path.join(root, dirname)
-                        try:
-                            dir_stat = os.lstat(dir_path)
-                        except OSError as exc:
-                            logger.warning(
-                                "Error inspecting document directory %s (%s). Protecting tracked files under this path.",
-                                dir_path,
-                                exc,
-                            )
-                            protected_roots[dir_path] = "walk_error"
-                            continue
-                        if not stat.S_ISDIR(dir_stat.st_mode):
-                            logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)
-                            continue
-                        safe_dirs.append(dirname)
-                    dirs[:] = safe_dirs
-                    for filename in files:
-                        if _shutdown_requested:
-                            break
-                        ext = os.path.splitext(filename)[1].lower()
-                        if ext not in supported_extensions:
-                            continue
-                        file_path = os.path.join(root, filename)
-                        try:
-                            file_stat = os.lstat(file_path)
-                        except FileNotFoundError:
-                            logger.warning("Document file %s vanished during scan", file_path)
-                            continue
-                        except OSError as exc:
-                            logger.warning(
-                                "Error inspecting document file %s (%s). Protecting tracked file from deletion.",
-                                file_path,
-                                exc,
-                            )
-                            protected_files.add(file_path)
-                            continue
-                        if not stat.S_ISREG(file_stat.st_mode):
-                            logger.warning("Skipping symlinked or out-of-root file %s", file_path)
-                            continue
-                        current_files.add(file_path)
-                        try:
-                            mtime = file_stat.st_mtime
-                            previous = state.get(file_path)
-                            if previous is not None and not state_is_pending(previous) and state_mtime(previous) >= mtime:
-                                continue
-                            signature = (file_stat.st_ino, file_stat.st_size, file_stat.st_mtime_ns)
-                            failed_signature, retry_at = _extraction_retries.get(file_path, (None, 0))
-                            if signature == failed_signature and time.monotonic() < retry_at:
-                                failed_files.append({"path": file_path, "error": "Extraction retry pending"})
-                                continue
-                            content = (
-                                f"Spreadsheet Document: {filename}"
-                                if ext in {".xls", ".xlsx"}
-                                else extract_text(file_path, content_limit=settings["content_limit"])
-                            )
-                            if content is None:
-                                # Retry a transient read on the very next scan.
-                                retry_at = time.monotonic() + 3600 if signature == failed_signature else 0
-                                _extraction_retries[file_path] = (signature, retry_at)
-                                failed_files.append({"path": file_path, "error": "Text extraction failed"})
-                                continue
-                            _extraction_retries.pop(file_path, None)
-                            if not content.strip():
-                                state[file_path] = {"mtime": mtime, "id": state_id(previous)}
-                                checkpointer.mark_dirty()
-                                continue
+                    if not os.path.exists(docs_root):
+                        logger.warning(
+                            "Document source %s does not exist. Skipping and protecting tracked files...",
+                            docs_root,
+                        )
+                        protected_roots[docs_root] = "missing"
+                        continue
+                    try:
+                        entries = os.listdir(docs_root)
+                    except OSError as exc:
+                        logger.warning(
+                            "Document source %s is unreadable (%s). Skipping and protecting tracked files...",
+                            docs_root,
+                            exc,
+                        )
+                        protected_roots[docs_root] = "unreadable"
+                        continue
+                    with state_lock:
+                        has_tracked_under_root = any(
+                            is_path_under_root(tracked_path, docs_root) for tracked_path in state
+                        )
+                    if not entries and has_tracked_under_root:
+                        logger.warning(
+                            "Document source %s is empty while tracked files exist. Skipping and protecting tracked files...",
+                            docs_root,
+                        )
+                        protected_roots[docs_root] = "empty"
+                        continue
 
-                            def mark_pending(path=file_path):
-                                state[path] = {"mtime": 0, "id": None, "pending": True}
+                    def handle_walk_error(exc, current_root=docs_root):
+                        logger.warning(
+                            "Error walking document source %s (%s). Protecting tracked files under this root.",
+                            current_root,
+                            exc,
+                        )
+                        protected_roots[current_root] = "walk_error"
+
+                    try:
+                        for root, dirs, files in os.walk(docs_root, followlinks=False, onerror=handle_walk_error):
+                            if _shutdown_requested or stop_submitting.is_set():
+                                break
+                            if any(part.startswith(".") for part in root.split(os.sep)):
+                                dirs[:] = []
+                                continue
+                            safe_dirs = []
+                            for dirname in dirs:
+                                dir_path = os.path.join(root, dirname)
                                 try:
-                                    _append_pending_path(path)
+                                    dir_stat = os.lstat(dir_path)
                                 except OSError as exc:
                                     logger.warning(
-                                        "Could not append pending path %s to sidecar (%s); falling back to immediate state flush",
-                                        path,
+                                        "Error inspecting document directory %s (%s). Protecting tracked files under this path.",
+                                        dir_path,
                                         exc,
                                     )
-                                    checkpointer.flush(force=True)
+                                    protected_roots[dir_path] = "walk_error"
+                                    continue
+                                if not stat.S_ISDIR(dir_stat.st_mode):
+                                    logger.warning("Skipping symlinked or out-of-root directory %s", dir_path)
+                                    continue
+                                safe_dirs.append(dirname)
+                            dirs[:] = safe_dirs
+                            for filename in files:
+                                if _shutdown_requested or stop_submitting.is_set():
+                                    break
+                                ext = os.path.splitext(filename)[1].lower()
+                                if ext not in supported_extensions:
+                                    continue
+                                file_path = os.path.join(root, filename)
+                                try:
+                                    file_stat = os.lstat(file_path)
+                                except FileNotFoundError:
+                                    logger.warning("Document file %s vanished during scan", file_path)
+                                    continue
+                                except OSError as exc:
+                                    logger.warning(
+                                        "Error inspecting document file %s (%s). Protecting tracked file from deletion.",
+                                        file_path,
+                                        exc,
+                                    )
+                                    protected_files.add(file_path)
+                                    continue
+                                if not stat.S_ISREG(file_stat.st_mode):
+                                    logger.warning("Skipping symlinked or out-of-root file %s", file_path)
+                                    continue
+                                current_files.add(file_path)
+                                if file_path in in_flight_paths:
+                                    continue
+                                try:
+                                    mtime = file_stat.st_mtime
+                                    with state_lock:
+                                        previous = state.get(file_path)
+                                    if previous is not None and not state_is_pending(previous) and state_mtime(previous) >= mtime:
+                                        continue
+                                    signature = (file_stat.st_ino, file_stat.st_size, file_stat.st_mtime_ns)
+                                    failed_signature, retry_at = _extraction_retries.get(file_path, (None, 0))
+                                    if signature == failed_signature and time.monotonic() < retry_at:
+                                        failed_files.append({"path": file_path, "error": "Extraction retry pending"})
+                                        continue
+                                    previous_memory_id = state_id(previous)
+                                    if executor is None:
+                                        outcome = process_doc_task(file_path, filename, ext, mtime, previous_memory_id)
+                                        apply_doc_outcome(
+                                            file_path, mtime, signature, failed_signature, previous_memory_id, outcome
+                                        )
+                                    else:
+                                        while len(in_flight_pushes) >= concurrency:
+                                            drain_push_futures(in_flight_pushes, in_flight_paths, wait_all=False)
+                                        if _shutdown_requested or stop_submitting.is_set():
+                                            break
+                                        fut = executor.submit(
+                                            process_doc_task, file_path, filename, ext, mtime, previous_memory_id
+                                        )
+                                        in_flight_pushes[fut] = (
+                                            file_path, mtime, signature, failed_signature, previous_memory_id
+                                        )
+                                        in_flight_paths.add(file_path)
+                                except Exception as exc:
+                                    logger.error("Error processing %s: %s", file_path, exc)
+                    except OSError as exc:
+                        logger.warning(
+                            "Error walking document source %s (%s). Protecting tracked files under this root.",
+                            docs_root,
+                            exc,
+                        )
+                        protected_roots[docs_root] = "walk_error"
+            finally:
+                if in_flight_pushes:
+                    drain_push_futures(in_flight_pushes, in_flight_paths, wait_all=True)
 
-                            result = push_to_memory(
-                                file_path,
-                                content,
-                                mtime,
-                                settings["content_limit"],
-                                state_id(previous),
-                                on_before_remember=mark_pending,
-                            )
-                            if result.status == PUSH_OK and result.memory_id:
-                                state[file_path] = {"mtime": mtime, "id": result.memory_id}
-                                updated_count += 1
-                                checkpointer.mark_dirty()
-                            elif result.status == PERMANENT_FAILURE:
-                                if state_is_pending(state.get(file_path)):
-                                    state.pop(file_path, None)
-                                    checkpointer.mark_dirty()
-                                failed_files.append({"path": file_path, "error": result.error})
-                                logger.error(
-                                    "Skipping document %s after permanent backend error: %s",
-                                    file_path,
-                                    result.error,
-                                )
-                                continue
-                            else:
-                                checkpointer.flush()
-                                logger.warning(
-                                    "Memory backend is busy; deferring remaining documents until the next scan."
-                                )
-                                finished_at = utc_now()
-                                save_status(
-                                    {
-                                        "service": "docs-worker",
-                                        "status": "deferred",
-                                        "last_cycle_started_at": cycle_started_at,
-                                        "last_cycle_finished_at": finished_at,
-                                        "last_error": result.error,
-                                        "items_processed": updated_count,
-                                        "source_paths": source_paths,
-                                        "details": {
-                                            "skipped_roots": skipped_roots_details(),
-                                            "failed_files": failed_files,
-                                        },
-                                        "updated_at": finished_at,
-                                    }
-                                )
-                                return
-                        except Exception as exc:
-                            logger.error("Error processing %s: %s", file_path, exc)
-            except OSError as exc:
-                logger.warning(
-                    "Error walking document source %s (%s). Protecting tracked files under this root.",
-                    docs_root,
-                    exc,
-                )
-                protected_roots[docs_root] = "walk_error"
+            if transient_error is not None or stop_submitting.is_set():
+                if not _shutdown_requested:
+                    with state_lock:
+                        checkpointer.flush()
+                    logger.warning(
+                        "Memory backend is busy; deferring remaining documents until the next scan."
+                    )
+                    finished_at = utc_now()
+                    save_status(
+                        {
+                            "service": "docs-worker",
+                            "status": "deferred",
+                            "last_cycle_started_at": cycle_started_at,
+                            "last_cycle_finished_at": finished_at,
+                            "last_error": transient_error,
+                            "items_processed": updated_count,
+                            "source_paths": source_paths,
+                            "details": {
+                                "skipped_roots": skipped_roots_details(),
+                                "failed_files": failed_files,
+                            },
+                            "updated_at": finished_at,
+                        }
+                    )
+                    return
 
-        if _shutdown_requested:
-            logger.info("Shutdown requested during scan; skipping deletion phase and flushing state.")
-            return
-
-        deleted_count = 0
-        protected_count = 0
-        for path in _extraction_retries.keys() - current_files:
-            del _extraction_retries[path]
-        missing = set(state) - current_files
-        if len(missing) > 20 and len(missing) > len(state) * 0.1:
-            logger.warning("Protecting %d documents after unusually large disappearance", len(missing))
-            protected_count = len(missing)
-            missing.clear()
-        for missing_file in missing:
             if _shutdown_requested:
-                break
-            if missing_file in protected_files or any(is_path_under_root(missing_file, root) for root in protected_roots):
-                protected_count += 1
-                continue
-            if delete_from_memory(missing_file, state_id(state[missing_file])):
-                del state[missing_file]
-                deleted_count += 1
-                checkpointer.mark_dirty()
-        checkpointer.flush()
-        logger.info("Scan complete. %s documents updated. %s deleted.", updated_count, deleted_count)
-        finished_at = utc_now()
-        save_status(
-            {
-                "service": "docs-worker",
-                "status": "idle",
-                "last_cycle_started_at": cycle_started_at,
-                "last_cycle_finished_at": finished_at,
-                "last_success_at": finished_at,
-                "items_processed": updated_count,
-                "items_deleted": deleted_count,
-                "source_paths": source_paths,
-                "details": {
-                    "skipped_roots": skipped_roots_details(),
-                    "protected_files": protected_count,
-                    "failed_files": failed_files,
-                },
-                "updated_at": finished_at,
-            }
-        )
+                logger.info("Shutdown requested during scan; skipping deletion phase and flushing state.")
+                return
+
+            deleted_count = 0
+            protected_count = 0
+            for path in _extraction_retries.keys() - current_files:
+                del _extraction_retries[path]
+            with state_lock:
+                missing = set(state) - current_files
+                total_tracked = len(state)
+            if len(missing) > 20 and len(missing) > total_tracked * 0.1:
+                logger.warning("Protecting %d documents after unusually large disappearance", len(missing))
+                protected_count = len(missing)
+                missing.clear()
+
+            deletable = []
+            for missing_file in missing:
+                if missing_file in protected_files or any(is_path_under_root(missing_file, root) for root in protected_roots):
+                    protected_count += 1
+                    continue
+                with state_lock:
+                    mem_id = state_id(state[missing_file])
+                deletable.append((missing_file, mem_id))
+
+            if executor is None:
+                for missing_file, mem_id in deletable:
+                    if _shutdown_requested:
+                        break
+                    if delete_from_memory(missing_file, mem_id):
+                        with state_lock:
+                            del state[missing_file]
+                            deleted_count += 1
+                            checkpointer.mark_dirty()
+            else:
+                in_flight_deletes = {}
+
+                def drain_delete_futures(wait_all=False):
+                    nonlocal deleted_count
+                    while in_flight_deletes:
+                        done, _ = concurrent.futures.wait(
+                            in_flight_deletes,
+                            return_when=(
+                                concurrent.futures.ALL_COMPLETED
+                                if wait_all
+                                else concurrent.futures.FIRST_COMPLETED
+                            ),
+                        )
+                        base_exc = None
+                        for fut in done:
+                            missing_file = in_flight_deletes.pop(fut)
+                            try:
+                                deleted = fut.result()
+                            except BaseException as exc:
+                                if base_exc is None:
+                                    base_exc = exc
+                                continue
+                            if deleted:
+                                with state_lock:
+                                    del state[missing_file]
+                                    deleted_count += 1
+                                    checkpointer.mark_dirty()
+                        if base_exc is not None:
+                            raise base_exc
+                        if not wait_all:
+                            break
+
+                try:
+                    for missing_file, mem_id in deletable:
+                        if _shutdown_requested:
+                            break
+                        while len(in_flight_deletes) >= concurrency:
+                            drain_delete_futures(wait_all=False)
+                        if _shutdown_requested:
+                            break
+                        fut = executor.submit(delete_doc_task, missing_file, mem_id)
+                        in_flight_deletes[fut] = missing_file
+                finally:
+                    if in_flight_deletes:
+                        drain_delete_futures(wait_all=True)
+
+            with state_lock:
+                checkpointer.flush()
+            logger.info("Scan complete. %s documents updated. %s deleted.", updated_count, deleted_count)
+            finished_at = utc_now()
+            save_status(
+                {
+                    "service": "docs-worker",
+                    "status": "idle",
+                    "last_cycle_started_at": cycle_started_at,
+                    "last_cycle_finished_at": finished_at,
+                    "last_success_at": finished_at,
+                    "items_processed": updated_count,
+                    "items_deleted": deleted_count,
+                    "source_paths": source_paths,
+                    "details": {
+                        "skipped_roots": skipped_roots_details(),
+                        "protected_files": protected_count,
+                        "failed_files": failed_files,
+                    },
+                    "updated_at": finished_at,
+                }
+            )
     finally:
-        checkpointer.flush()
+        with state_lock:
+            checkpointer.flush()
 
 
 def main():
