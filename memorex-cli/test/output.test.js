@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { countTokens } from "gpt-tokenizer/encoding/o200k_base";
-import { render } from "../bin/output.js";
+import { contextBundle, render } from "../bin/output.js";
 
 const cli = fileURLToPath(new URL("../bin/memorex.js", import.meta.url));
 const hit = { category: "code", id: 2, summary: "🌎 中文 <|endoftext|> ".repeat(12) };
@@ -54,4 +54,294 @@ test("CLI context deduplicates in rank order and uses the selected gateway", asy
   await assert.rejects(run("store", "test", "--format", "bad"), /invalid --format/);
   await assert.rejects(run("context", "query", "--personal", "--project", "app"), /does not support/);
   assert.equal(calls.length, 2);
+});
+
+test("textOutput renders row.explanation, top-level explanation, and incomplete categories", async () => {
+  const envelope = {
+    results: [
+      {
+        category: "agent",
+        id: 10,
+        recorded_at: "2026-08-01",
+        summary: "Use migration scripts.",
+        provenance: "codex",
+        explanation: {
+          matched_via: "hybrid",
+          vector_score: 0.85,
+          text_score: 0.9,
+          hybrid_score: 0.864,
+          cross_encoder_score: null,
+          rerank_score: null,
+          ranked_by: "hybrid",
+        },
+      },
+      {
+        category: "code",
+        id: 11,
+        summary: "Reranked hit.",
+        explanation: {
+          matched_via: "vector",
+          hybrid_score: 0.61,
+          cross_encoder_score: 0.914,
+          rerank_score: 0.882,
+          ranked_by: "cross_encoder",
+        },
+      },
+    ],
+    partial: true,
+    failed_categories: ["emails"],
+    timed_out_categories: ["docs", "notes"],
+    explanation: {
+      reranker_applied: true,
+      lexical_timed_out: true,
+      budget_timed_out: false,
+      cache_hit: false,
+      latency_ms: 42.5,
+      dropped: {
+        category_excluded: 0,
+        inactive: 2,
+        project_mismatch: 0,
+        below_min_score: 1,
+        duplicate_summary: 0,
+        limit_trimmed: 0,
+      },
+    },
+  };
+
+  const text = await render(envelope, "text");
+  const lines = text.split("\n");
+  assert.equal(lines[0], "[partial results: failed: emails; timed_out: docs, notes]");
+  assert.equal(
+    lines[1],
+    "[agent/10] 2026-08-01 Use migration scripts. codex (via=hybrid rank=hybrid score=0.864)",
+  );
+  assert.equal(
+    lines[2],
+    "[code/11] Reranked hit. (via=vector rank=cross_encoder score=0.882)",
+  );
+  assert.equal(
+    lines[3],
+    "[explain: reranker_applied, lexical_timed_out; dropped: inactive=2, below_min_score=1]",
+  );
+
+  const emptyPartial = await render({
+    results: [{ category: "code", id: 1, summary: "Fallback partial." }],
+    partial: true,
+    failed_categories: [],
+    timed_out_categories: [],
+  }, "text");
+  assert.equal(emptyPartial.split("\n")[0], "[partial results]");
+});
+
+test("contextBundle records context_dedup in cloned explanation.dropped without mutating input", () => {
+  const originalDropped = { inactive: 1, duplicate_summary: 0 };
+  const input = {
+    results: [
+      { category: "code", id: 1, summary: "first" },
+      { category: "code", id: "1", summary: "duplicate string id" },
+      { category: "agent", id: 2, summary: "second" },
+      { category: "code", id: 1, summary: "duplicate number id" },
+    ],
+    explanation: {
+      reranker_applied: false,
+      dropped: originalDropped,
+    },
+  };
+
+  const bundled = contextBundle(input);
+  assert.equal(bundled.results.length, 2);
+  assert.deepEqual(bundled.results.map(r => [r.category, r.id]), [["code", 1], ["agent", 2]]);
+  assert.equal(bundled.explanation.dropped.context_dedup, 2);
+  assert.equal(bundled.explanation.dropped.inactive, 1);
+  assert.equal("context_dedup" in originalDropped, false);
+
+  const plain = contextBundle({ results: input.results });
+  assert.equal(plain.results.length, 2);
+  assert.equal("explanation" in plain, false);
+});
+
+test("render records omitted_count, clipped, and explanation.dropped.token_budget within budget", async () => {
+  const makeEnvelope = () => ({
+    results: [
+      {
+        category: "agent",
+        id: 1,
+        summary: "First concise memory.",
+        explanation: { matched_via: "hybrid", ranked_by: "hybrid", hybrid_score: 0.91 },
+      },
+      {
+        category: "code",
+        id: 2,
+        summary: "Second longer memory that should be clipped to fit the remaining token budget cleanly. ".repeat(4),
+        explanation: { matched_via: "vector", ranked_by: "hybrid", hybrid_score: 0.77 },
+      },
+      {
+        category: "code",
+        id: 3,
+        summary: "Third memory that will be omitted by the token budget.",
+        explanation: { matched_via: "lexical", ranked_by: "hybrid", hybrid_score: 0.55 },
+      },
+    ],
+    explanation: {
+      reranker_applied: false,
+      lexical_timed_out: false,
+      dropped: {
+        category_excluded: 0,
+        inactive: 1,
+        limit_trimmed: 0,
+      },
+    },
+  });
+
+  const compactInput = makeEnvelope();
+  const compactOut = await render(compactInput, "compact", 180);
+  assert.ok(countTokens(compactOut + "\n", { disallowedSpecial: new Set() }) <= 180);
+  const compactParsed = JSON.parse(compactOut);
+  assert.equal(compactParsed.truncated, true);
+  assert.equal(compactParsed.results.length, 2);
+  assert.equal(compactParsed.omitted_count, 1);
+  assert.equal(compactParsed.results[0].clipped, undefined);
+  assert.equal(compactParsed.results[1].clipped, true);
+  assert.ok(compactParsed.results[1].summary.endsWith("…"));
+  assert.equal(compactParsed.explanation.dropped.token_budget, 1);
+  assert.equal(compactParsed.explanation.dropped.inactive, 1);
+  assert.equal("token_budget" in compactInput.explanation.dropped, false);
+
+  const jsonOut = await render(makeEnvelope(), "json", 240);
+  assert.ok(countTokens(jsonOut + "\n", { disallowedSpecial: new Set() }) <= 240);
+  const jsonParsed = JSON.parse(jsonOut);
+  assert.equal(jsonParsed.truncated, true);
+  assert.equal(jsonParsed.results.length, 2);
+  assert.equal(jsonParsed.omitted_count, 1);
+  assert.equal(jsonParsed.results[1].clipped, true);
+  assert.equal(jsonParsed.explanation.dropped.token_budget, 1);
+
+  const textOut = await render(makeEnvelope(), "text", 85);
+  assert.ok(countTokens(textOut + "\n", { disallowedSpecial: new Set() }) <= 85);
+  assert.match(textOut, /\[agent\/1\] First concise memory\. \(via=hybrid rank=hybrid score=0\.91\)/);
+  assert.match(textOut, /\[code\/2\].*… \[clipped\] \(via=vector rank=hybrid score=0\.77\)/);
+  assert.match(textOut, /\[explain: dropped: inactive=1, token_budget=1\]/);
+  assert.match(textOut, /\[truncated: omitted=1\]/);
+});
+
+test("render compacts explanation metadata in two stages under tight --max-tokens budgets", async () => {
+  const gatewayEnvelope = () => ({
+    results: [
+      { category: "agent", id: 1, summary: "Keep database migrations scripted and reversible." },
+      { category: "code", id: 2, summary: "Verify rollback paths in staging before deploying." },
+    ],
+    searched_categories: ["agent", "code"],
+    explanation: {
+      reranker_applied: true,
+      lexical_timed_out: false,
+      budget_timed_out: false,
+      cache_hit: false,
+      latency_ms: 18.4,
+      scope: {
+        profile: "coding",
+        categories: ["agent", "code"],
+        project: null,
+        include_inactive: false,
+        compact: true,
+        limit: 10,
+        candidate_limit: 40,
+        metadata: null,
+        filters: null,
+        recency_decay: null,
+        min_score: null,
+      },
+      dropped: {
+        category_excluded: 0,
+        inactive: 1,
+        project_mismatch: 0,
+        below_min_score: 0,
+        duplicate_summary: 0,
+        limit_trimmed: 0,
+      },
+    },
+  });
+
+  // Measure empty-results envelope sizes for full, stage-1 pruned, and stage-2 compacted.
+  const base = gatewayEnvelope();
+  const fullEmptyTokens = countTokens(
+    JSON.stringify({
+      ...base,
+      results: [],
+      truncated: true,
+      omitted_count: 2,
+      explanation: { ...base.explanation, dropped: { ...base.explanation.dropped, token_budget: 2 } },
+    }) + "\n",
+    { disallowedSpecial: new Set() },
+  );
+  const stage1EmptyTokens = countTokens(
+    JSON.stringify({
+      ...base,
+      results: [],
+      truncated: true,
+      omitted_count: 2,
+      explanation: {
+        ...base.explanation,
+        scope: {
+          profile: "coding",
+          categories: ["agent", "code"],
+          include_inactive: false,
+          compact: true,
+          limit: 10,
+          candidate_limit: 40,
+        },
+        dropped: { inactive: 1, token_budget: 2 },
+      },
+    }) + "\n",
+    { disallowedSpecial: new Set() },
+  );
+  const stage2EmptyTokens = countTokens(
+    JSON.stringify({
+      ...base,
+      results: [],
+      truncated: true,
+      omitted_count: 2,
+      explanation: {
+        reranker_applied: true,
+        lexical_timed_out: false,
+        budget_timed_out: false,
+        cache_hit: false,
+        latency_ms: 18.4,
+        dropped: { inactive: 1, token_budget: 2 },
+        compacted: true,
+      },
+    }) + "\n",
+    { disallowedSpecial: new Set() },
+  );
+  assert.ok(stage2EmptyTokens < stage1EmptyTokens && stage1EmptyTokens < fullEmptyTokens);
+
+  // Stage 1 budget: smaller than full empty envelope, large enough for pruned scope + dropped.
+  const stage1Budget = fullEmptyTokens - 1;
+  const stage1Out = await render(gatewayEnvelope(), "compact", stage1Budget);
+  assert.ok(countTokens(stage1Out + "\n", { disallowedSpecial: new Set() }) <= stage1Budget);
+  const stage1Parsed = JSON.parse(stage1Out);
+  assert.equal(stage1Parsed.truncated, true);
+  assert.ok("scope" in stage1Parsed.explanation);
+  assert.equal("project" in stage1Parsed.explanation.scope, false);
+  assert.equal("min_score" in stage1Parsed.explanation.scope, false);
+  assert.equal("category_excluded" in stage1Parsed.explanation.dropped, false);
+  assert.equal(stage1Parsed.explanation.dropped.inactive, 1);
+  assert.equal(stage1Parsed.explanation.compacted, undefined);
+
+  // Stage 2 budget: smaller than stage 1 empty envelope, large enough for compacted explanation.
+  const stage2Budget = stage1EmptyTokens - 1;
+  const stage2Out = await render(gatewayEnvelope(), "compact", stage2Budget);
+  assert.ok(countTokens(stage2Out + "\n", { disallowedSpecial: new Set() }) <= stage2Budget);
+  const stage2Parsed = JSON.parse(stage2Out);
+  assert.equal(stage2Parsed.truncated, true);
+  assert.equal("scope" in stage2Parsed.explanation, false);
+  assert.equal(stage2Parsed.explanation.compacted, true);
+  assert.equal(stage2Parsed.explanation.reranker_applied, true);
+  assert.equal(stage2Parsed.explanation.dropped.inactive, 1);
+  assert.equal(stage2Parsed.explanation.dropped.token_budget, stage2Parsed.omitted_count);
+
+  // Impossibly tight budget: still throws the expected error.
+  await assert.rejects(
+    render(gatewayEnvelope(), "compact", stage2EmptyTokens - 1),
+    /increase --max-tokens to fit result metadata/,
+  );
 });
