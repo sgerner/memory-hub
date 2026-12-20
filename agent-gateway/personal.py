@@ -46,7 +46,47 @@ ACTIONS = {
     "mail": "accounts list history preview draft archive move flag undo",
     "operations": "queue ready usage feedback summary",
 }
-CATEGORIES = {"agent", "emails", "documents", "obsidian", "code"}
+CATEGORY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+
+
+def _load_categories() -> set[str]:
+    configured = [
+        value.strip()
+        for value in os.getenv(
+            "MEMORY_CATEGORIES", "agent,emails,obsidian,documents,code"
+        ).split(",")
+        if value.strip()
+    ]
+    for name in configured:
+        if not CATEGORY_PATTERN.fullmatch(name):
+            raise RuntimeError(f"Invalid category name in MEMORY_CATEGORIES: {name}")
+    active = list(dict.fromkeys(configured))
+    if "MEMORY_GATEWAY_CATEGORIES" in os.environ:
+        allowed_names = {
+            name.strip()
+            for name in os.environ["MEMORY_GATEWAY_CATEGORIES"].split(",")
+            if name.strip()
+        }
+        for name in allowed_names:
+            if not CATEGORY_PATTERN.fullmatch(name):
+                raise RuntimeError(f"Invalid category name in MEMORY_GATEWAY_CATEGORIES: {name}")
+        active = [name for name in active if name in allowed_names]
+        if not active:
+            raise RuntimeError("MEMORY_GATEWAY_CATEGORIES enables no configured categories")
+    elif not active:
+        raise RuntimeError("MEMORY_CATEGORIES enables no categories")
+    return set(active)
+
+
+CATEGORIES = _load_categories()
+
+
+def granted_categories(grant) -> list[str]:
+    return sorted(
+        CATEGORIES.intersection(
+            name for name in grant.get("categories", []) if isinstance(name, str)
+        )
+    )
 
 
 _policy_lock = threading.Lock()
@@ -372,7 +412,7 @@ async def execute(actor, grant, tool, action, args):
                 raise ValueError
             return {"recorded": True}
         return await upstream("/ready" if action == "ready" else "/v1/queue-status")
-    cats = sorted(CATEGORIES.intersection(grant.get("categories", [])))
+    cats = granted_categories(grant)
     category = "emails" if action == "thread" else args.get("category")
     if not cats or (category is not None and category not in cats):
         raise HTTPException(403)
@@ -533,7 +573,7 @@ async def protect(request: Request, call_next):
 @app.get("/capabilities")
 async def capabilities(request: Request):
     actor, grant = identity(request)
-    return {"actor": actor, "categories": grant.get("categories", []),
+    return {"actor": actor, "categories": granted_categories(grant),
             "tools": describe(await FastMCP.list_tools(mcp), grant)}
 
 
