@@ -1141,6 +1141,11 @@ def get_cached_embedding(text: str) -> List[float]:
 
 SEARCH_EMBED_TIMEOUT_MS = _parse_positive_int_env("SEARCH_EMBED_TIMEOUT_MS", 800) or 800
 SEARCH_EMBED_TIMEOUT_SECONDS = SEARCH_EMBED_TIMEOUT_MS / 1000.0
+# Embedding time grows with query length (about 1.3-1.7 ms per character on a
+# small GPU). A flat timeout rejects every long prompt, so allow extra time per
+# character up to the gateway's 1,000 character query limit.
+SEARCH_EMBED_SECONDS_PER_CHAR = 0.0015
+SEARCH_EMBED_SCALED_MAX_CHARS = 1000
 _embed_slots = threading.BoundedSemaphore(8)
 _search_embedding_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="search-embed")
 
@@ -1150,6 +1155,7 @@ def get_cached_embedding_with_timeout(
 ) -> List[float]:
     """Return a cached embedding, giving up after ``timeout_seconds``.
 
+    By default the timeout is a base allowance plus time for the query length.
     Search paths use this so a slow or unavailable embedding backend
     degrades to lexical-only results instead of blocking the request.
     A timed-out attempt is abandoned; its thread may still populate the
@@ -1161,8 +1167,12 @@ def get_cached_embedding_with_timeout(
         cached = embedding_cache.get(key)
         if cached and now - cached[0] <= EMBED_CACHE_TTL_SECONDS:
             return cached[1]
-    timeout = SEARCH_EMBED_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
-    if timeout is None or timeout <= 0:
+    if timeout_seconds is None:
+        scaled_chars = min(len(key), SEARCH_EMBED_SCALED_MAX_CHARS)
+        timeout = SEARCH_EMBED_TIMEOUT_SECONDS + scaled_chars * SEARCH_EMBED_SECONDS_PER_CHAR
+    else:
+        timeout = timeout_seconds
+    if timeout <= 0:
         return []
     if not _embed_slots.acquire(blocking=False):
         return []
