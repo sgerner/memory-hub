@@ -447,7 +447,7 @@ memorex queue
 memorex overview --limit 5
 ```
 
-The Streamable HTTP MCP gateway provides tools including `memory_store`, `memory_recall`, `memory_list`, `memory_patch`, `memory_supersede`, `memory_history`, `memory_archive`, `memory_forget`, `memory_restore`, `memory_read`, `memory_thread`, `memory_open`, `memory_overview` and `memory_queue_status`. See the [CLI guide](memorex-cli/README.md) for options and the [personal service guide](docs/personal.md) for its separate tools.
+The Streamable HTTP MCP gateway provides tools including `memory_store`, `memory_recall`, `memory_recent`, `memory_list`, `memory_patch`, `memory_supersede`, `memory_history`, `memory_archive`, `memory_forget`, `memory_restore`, `memory_read`, `memory_thread`, `memory_open`, `memory_overview` and `memory_queue_status`. See the [CLI guide](memorex-cli/README.md) for options and the [personal service guide](docs/personal.md) for its separate tools.
 
 ## Validation
 

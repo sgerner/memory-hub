@@ -33,6 +33,7 @@ function usage() {
   memorex overview [--limit <number>]
   memorex queue
   memorex recall <query> [--project <name>] [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--explain] [--min-score <0..1>] [--recency-decay <number>] [--filter key:op:value] [--filter-json <json>]
+  memorex recent [--project <name>] [--limit <number>]
   memorex list <category> [--limit <number>] [--offset <number>] [--inactive]
   memorex get <category> <id>
   memorex read <category> <id> [--offset <number>] [--limit <number>] [--inactive]
@@ -49,7 +50,7 @@ function usage() {
 
 Output:
   --format compact|json|text   Minified JSON, indented JSON, or readable text
-  --max-tokens <number>        Budget for recall, context, list, read, get, history or thread
+  --max-tokens <number>        Budget for recall, context, recent, list, read, get, history or thread
   --agent-profile <name>       Use a configured agent identity
 
 Configuration:
@@ -619,13 +620,13 @@ async function main() {
   const command = args[0];
   const parsed = parse(args.slice(1));
   const { options, positional } = parsed;
-  const compact = ["read", "thread", "open", "context"].includes(command) ||
+  const compact = ["read", "thread", "open", "context", "recent"].includes(command) ||
     (command === "recall" && !options.full);
   const format = options.format ?? (compact ? "compact" : "json");
   if (!["text", "json", "compact"].includes(format)) throw new Error("invalid --format");
   let budget;
   if (options["max-tokens"] !== undefined || command === "context") {
-    if (!["recall", "context", "list", "get", "read", "history", "thread"].includes(command)) {
+    if (!["recall", "context", "recent", "list", "get", "read", "history", "thread"].includes(command)) {
       throw new Error("--max-tokens is only available on memory reads");
     }
     budget = optionInteger(options, "max-tokens", 1500);
@@ -741,6 +742,14 @@ async function runMemory(args, { positional, options, filterArgs }) {
         if (command === "context") result = contextBundle(result);
       }
       break;
+    case "recent": {
+      if (positional.length) throw new Error("recent takes no query, use recall to search");
+      const project = recallProject("coding", false, options.project);
+      if (!project) throw new Error("recent requires --project outside a Git repository");
+      const limit = optionInteger(options, "limit", 10, { min: 1, max: 50 });
+      result = await request(`/v1/recent?${new URLSearchParams({ project, limit: String(limit) })}`, "GET", undefined, config);
+      break;
+    }
     case "list":
       if (!positional[0]) throw new Error("list requires a category");
       result = await request(

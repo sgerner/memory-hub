@@ -230,6 +230,7 @@ def test_streamable_http_mcp_lists_memory_tools(monkeypatch):
         assert "memory_recall" in tools.text
         assert "memory_store" in tools.text
         assert "memory_list" in tools.text
+        assert "memory_recent" in tools.text
         assert "memory_get" in tools.text
         assert "memory_overview" in tools.text
         assert "memory_queue_status" in tools.text
@@ -3880,6 +3881,34 @@ def test_mcp_memory_recall_supports_managed_metadata_and_filters(monkeypatch):
             assert bad_body.get("error") or bad_body.get("result", {}).get("isError"), (
                 f"Expected MCP validation error for {bad_args}, got {bad_body}"
             )
+def test_recent_returns_compact_active_notes_for_one_project(monkeypatch):
+    module = app(monkeypatch)
+    calls = []
+
+    async def get(path, params=None):
+        calls.append((path, params))
+        return {"memories": [
+            {"id": 3, "document": "x" * 900, "metadata": {"project": "Demo App", "recorded_at": "2026-12-20T00:00:00Z"}},
+            {"id": 2, "document": "other", "metadata": {"project": "elsewhere"}},
+            {"id": 1, "document": "old", "metadata": {"project": "demo-app", "lifecycle_status": "archived"}},
+        ]}
+
+    monkeypatch.setattr(module.service.backend, "get", get, raising=False)
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app) as client:
+        body = client.get("/v1/recent?project=demo-app&limit=5", headers=headers).json()
+        assert client.get("/v1/recent?project=demo-app").status_code == 401
+        for query in ("", "?project=%20", "?project=x&limit=0", "?project=x&limit=51"):
+            assert client.get(f"/v1/recent{query}", headers=headers).status_code == 422
+    assert [hit["id"] for hit in body["results"]] == [3]
+    assert len(body["results"][0]["summary"]) == 260
+    assert body["results"][0]["recorded_at"] == "2026-12-20"
+    assert calls == [("/memories/agent", {
+        "project": "demo-app", "limit": 5, "include_inactive": False,
+        "document_max_chars": module.COMPACT_DOCUMENT_MAX_CHARS,
+    })]
+
+
 def test_matches_project_folds_case_and_separators(monkeypatch):
     module = app(monkeypatch)
     for stored, wanted in (

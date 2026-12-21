@@ -8,7 +8,7 @@ const PERSONAL_READ_ACTIONS = new Set([
   "mail.accounts", "mail.list", "mail.history", "mail.preview",
 ]);
 const MEMORY_READ_COMMANDS = new Set([
-  "health", "ready", "overview", "queue", "recall", "context", "list", "get", "read",
+  "health", "ready", "overview", "queue", "recall", "context", "recent", "list", "get", "read",
   "thread", "open", "history",
 ]);
 const NAME_PATTERN = /^[a-z][a-z0-9_-]{0,62}$/;

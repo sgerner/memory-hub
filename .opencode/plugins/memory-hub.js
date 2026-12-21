@@ -413,6 +413,19 @@ function memoryTools(worktree) {
         );
       },
     }),
+    memory_recent: tool({
+      description: "List the newest notes saved for this project, without a search query. Use it when starting or resuming work to see what earlier sessions did or decided.",
+      args: {
+        project: tool.schema.string().optional(),
+        limit: tool.schema.number().optional(),
+      },
+      async execute(args) {
+        const selected = args.project?.trim() || project;
+        if (!selected) throw new Error("project is required");
+        const params = new URLSearchParams({ project: selected, limit: String(args.limit ?? 10) });
+        return memoryOutput(await gatewayRequest(`/v1/recent?${params}`));
+      },
+    }),
     memory_list: tool({
       description: "List recent memories in a category.",
       args: {

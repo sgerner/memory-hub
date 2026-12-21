@@ -55,6 +55,9 @@ test("memory_read/thread/open/history use bounded paging, encode ids, and reject
   for (const name of ["memory_get", "memory_read", "memory_thread", "memory_open", "memory_history"]) {
     assert.ok(tool[name], name);
   }
+  await assert.rejects(tool.memory_recent.execute({}), /project is required/);
+  await tool.memory_recent.execute({ project: "Demo App", limit: 5 });
+  assert.equal(urls.at(-1), "http://127.0.0.1:3112/v1/recent?project=Demo+App&limit=5");
   await tool.memory_read.execute({ category: "agent", memoryId: "a/b" });
   assert.equal(urls.at(-1), "http://127.0.0.1:3112/v1/memories/agent/a%2Fb/read?offset=0&limit=4000");
   await tool.memory_read.execute({ category: "agent", memoryId: "1", offset: 4000, limit: 16000 });
