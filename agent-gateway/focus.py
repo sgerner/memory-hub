@@ -117,15 +117,102 @@ def short_tokens(text):
     )
 
 
+def _stem_variants(token):
+    if len(token) < 5 or not (token.isascii() and token.isalpha()):
+        return set()
+    stems = set()
+
+    def add(candidate):
+        if len(candidate) >= 4 and candidate not in _STOPWORDS:
+            stems.add(candidate)
+
+    if token.endswith("ications"):
+        add(token[:-8] + "y")
+    elif token.endswith("ication"):
+        add(token[:-7] + "y")
+
+    if token.endswith("ations"):
+        base = token[:-6]
+        add(base)
+        add(base + "e")
+    elif token.endswith("ation"):
+        base = token[:-5]
+        add(base)
+        add(base + "e")
+
+    if token.endswith("ions"):
+        base = token[:-4]
+        add(base)
+        add(base + "e")
+    elif token.endswith("ion"):
+        base = token[:-3]
+        add(base)
+        add(base + "e")
+
+    if token.endswith("ments"):
+        add(token[:-5])
+    elif token.endswith("ment"):
+        add(token[:-4])
+
+    if token.endswith("ies"):
+        add(token[:-3] + "y")
+    elif token.endswith("ied"):
+        add(token[:-3] + "y")
+    elif token.endswith("ing"):
+        base = token[:-3]
+        add(base)
+        if len(base) >= 5 and base[-1] == base[-2] and base[-1] not in "aeiou":
+            add(base[:-1])
+        else:
+            add(base + "e")
+    elif token.endswith("ed"):
+        base = token[:-2]
+        add(base)
+        if len(base) >= 5 and base[-1] == base[-2] and base[-1] not in "aeiou":
+            add(base[:-1])
+        else:
+            add(base + "e")
+    elif token.endswith(("shes", "ches", "xes", "zes", "sses")):
+        add(token[:-2])
+    elif token.endswith("s") and not token.endswith(("ss", "us", "is")):
+        add(token[:-1])
+    elif token.endswith("ily"):
+        add(token[:-3] + "y")
+    elif token.endswith("ly"):
+        add(token[:-2])
+
+    return stems
+
+
+def _expand_tokens(tokens):
+    expanded = set()
+    for token in tokens:
+        expanded.add(token)
+        if "/" in token:
+            for segment in token.split("/"):
+                if len(segment) >= 2 and segment not in _STOPWORDS and segment not in _SHORT_STOPWORDS:
+                    expanded.add(segment)
+                    expanded.update(_stem_variants(segment))
+        else:
+            expanded.update(_stem_variants(token))
+    return expanded
+
+
+def _lexical_tokens(text):
+    return _expand_tokens(short_tokens(text))
+
+
 def _query_plan(raw_query):
     normalized = " ".join(raw_query.casefold().split())
-    primary = words(raw_query)
-    if primary:
-        return primary, words, fingerprint(sorted(primary)), False
-    fallback = short_tokens(raw_query)
-    if fallback:
-        return fallback, short_tokens, fingerprint({"v": "short", "tokens": sorted(fallback)}), False
-    return set(), short_tokens, fingerprint({"v": "raw", "query": normalized}), not normalized
+    tokens = short_tokens(raw_query)
+    if tokens:
+        primary = words(raw_query)
+        if primary == tokens:
+            key = fingerprint(sorted(primary))
+        else:
+            key = fingerprint({"v": "short", "tokens": sorted(tokens)})
+        return _expand_tokens(tokens), _lexical_tokens, key, False
+    return set(), _lexical_tokens, fingerprint({"v": "raw", "query": normalized}), not normalized
 
 
 def _without_explanation(hit):
