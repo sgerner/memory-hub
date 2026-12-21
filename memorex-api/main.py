@@ -2055,6 +2055,12 @@ def _expand_mixed_boolean_in_values(in_vals: list[str], bool_in_vals: list[Optio
 def _escape_like_pattern(value: Any) -> str:
     return str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
+def _project_key_sql(lowered: str) -> str:
+    # Agents write the same project as "feed-me-maybe" or "Feed Me Maybe".
+    # Keep in step with project_key() in agent-gateway/main.py.
+    return f"translate(replace({lowered}, '&', 'and'), ' ._-', '')"
+
+
 def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t", include_inactive: bool = True, project: Optional[str] = None) -> tuple[str, list[Any]]:
     where_clauses: list[str] = []
     where_vals: list[Any] = []
@@ -2070,7 +2076,7 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
             scope = f"lower(coalesce({', '.join(fields)}))"
             if "/" not in project:
                 scope = f"regexp_replace({scope}, '^.*/', '')"
-            where_clauses.append(f"{scope} = lower(%s)")
+            where_clauses.append(f"{_project_key_sql(scope)} = {_project_key_sql('lower(%s)')}")
             where_vals.append(project)
     if metadata:
         for key, value in metadata.items():
