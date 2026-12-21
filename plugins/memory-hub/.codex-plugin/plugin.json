@@ -6,6 +6,7 @@
     "name": "Local developer"
   },
   "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Memory Hub",
     "shortDescription": "Direct Memory Hub tools for recall and capture.",
@@ -16,9 +17,8 @@
       "Interactive"
     ],
     "defaultPrompt": [
-      "Recall relevant context before answering.",
-      "Store durable facts, preferences, and decisions after confirmation.",
-      "Use queue status when the task depends on backlog health."
+      "Recall missing context when prior decisions matter.",
+      "Store confirmed reusable knowledge."
     ]
   }
 }

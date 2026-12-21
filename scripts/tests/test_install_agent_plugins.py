@@ -181,6 +181,11 @@ def test_piped_execution_clones_installs_and_cleans_temp_dir(tmp_path):
     assert "http://127.0.0.1:4112" in env_text
     assert "test-gateway-token" in env_text
 
+    manifest = json.loads(
+        (home_dir / "plugins" / "memory-hub" / ".mcp.json").read_text(encoding="utf-8")
+    )
+    assert manifest["mcpServers"]["memory-hub"]["command"] == str(codex_launch)
+
     marketplace = json.loads(
         (home_dir / ".agents" / "plugins" / "marketplace.json").read_text(
             encoding="utf-8"
@@ -200,6 +205,53 @@ def test_piped_execution_clones_installs_and_cleans_temp_dir(tmp_path):
     calls = log_file.read_text(encoding="utf-8")
     assert "codex plugin add memory-hub@personal" in calls
     assert "agy plugin install" in calls
+
+
+def test_reinstall_keeps_mcp_registration_and_other_env_settings(tmp_path):
+    repo_url = _create_bare_repo(tmp_path)
+    bin_dir, _ = _create_stub_bin(tmp_path)
+    env, home_dir, xdg_dir, _ = _isolated_env(
+        tmp_path,
+        bin_dir,
+        extra={"MEMORY_HUB_REPO_URL": repo_url, "MEMORY_HUB_REPO_REF": "main"},
+    )
+    env.pop("MEMORY_GATEWAY_URL", None)
+    env.pop("MEMORY_GATEWAY_TOKEN", None)
+    env_file = xdg_dir / "memory-hub" / "agent.env"
+    env_file.parent.mkdir(parents=True)
+    env_file.write_text(
+        "MEMOREX_TOKEN=cli-token\n"
+        "export MEMORY_GATEWAY_URL=http://127.0.0.1:4112\n"
+        "MEMORY_GATEWAY_TOKEN=gateway-token\n",
+        encoding="utf-8",
+    )
+    kept = {
+        home_dir / "plugins" / "memory-hub" / ".mcp.json": '{"custom": "codex"}\n',
+        home_dir / "plugins" / "antigravity-memory-hub" / "mcp_config.json": '{"custom": "agy"}\n',
+    }
+    for path, text in kept.items():
+        path.parent.mkdir(parents=True)
+        path.write_text(text, encoding="utf-8")
+
+    for _ in range(2):
+        result = subprocess.run(
+            ["bash"],
+            input=SCRIPT.read_text(encoding="utf-8"),
+            text=True,
+            capture_output=True,
+            env=env,
+            start_new_session=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
+    for path, text in kept.items():
+        assert path.read_text(encoding="utf-8") == text
+    assert sorted(env_file.read_text(encoding="utf-8").splitlines()) == [
+        "MEMOREX_TOKEN=cli-token",
+        "export MEMORY_GATEWAY_TOKEN=gateway-token",
+        "export MEMORY_GATEWAY_URL=http://127.0.0.1:4112",
+    ]
 
 
 def test_install_opencode_preserves_jsonc_entries_and_permissions(tmp_path):
