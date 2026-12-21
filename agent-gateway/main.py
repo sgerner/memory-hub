@@ -707,13 +707,18 @@ def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[
     return hit
 
 
+def project_key(name: str) -> str:
+    """Fold case and separators. Keep in step with _project_key_sql() in memorex-api."""
+    return name.lower().replace("&", "and").translate(str.maketrans("", "", " ._-"))
+
+
 def matches_project(row: dict[str, Any], project: str) -> bool:
     meta = row.get("metadata") or {}
     for key in ("project", "repo", "repository", "enrichment_project"):
         value = str(meta.get(key) or "").strip()
         if value:
             name = value if "/" in project else value.rsplit("/", 1)[-1]
-            return name.lower() == project.lower()
+            return project_key(name) == project_key(project)
     return False
 
 

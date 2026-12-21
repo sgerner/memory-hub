@@ -3880,6 +3880,23 @@ def test_mcp_memory_recall_supports_managed_metadata_and_filters(monkeypatch):
             assert bad_body.get("error") or bad_body.get("result", {}).get("isError"), (
                 f"Expected MCP validation error for {bad_args}, got {bad_body}"
             )
+def test_matches_project_folds_case_and_separators(monkeypatch):
+    module = app(monkeypatch)
+    for stored, wanted in (
+        ("Feed Me Maybe", "feed-me-maybe"),
+        ("Fold & Tick", "fold-and-tick"),
+        ("sgerner/farin.app", "farin-app"),
+        ("sgerner/3fp_road_id", "sgerner/3fp-road-id"),
+    ):
+        assert module.matches_project({"metadata": {"project": stored}}, wanted)
+    for stored, wanted in (
+        ("memory-hub-ui", "memory-hub"),
+        ("other/demo", "sgerner/demo"),
+        ("日本", "中国"),
+    ):
+        assert not module.matches_project({"metadata": {"project": stored}}, wanted)
+
+
 def test_matches_project_falls_back_when_project_is_none_or_absent(monkeypatch):
     module = app(monkeypatch)
 
