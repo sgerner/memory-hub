@@ -448,6 +448,56 @@ class GetMemoriesEndpointTests(unittest.TestCase):
             any("FROM memory_agent" in call.args[0] for call in cursor3.execute.call_args_list)
         )
 
+    def test_needs_enrichment_filter_handles_missing_column(self):
+        # Any non-None needs_enrichment value returns empty without querying the table
+        for value in ("true", "True", "false"):
+            with self.subTest(needs_enrichment=value):
+                conn, cursor = self._mock_db(
+                    rows=[{"id": 11, "document": "unflagged note", "metadata": {}}]
+                )
+                with patch.object(api, "get_db_connection") as db, patch.object(
+                    api, "existing_columns", return_value={"id", "document"}
+                ):
+                    db.return_value.__enter__.return_value = conn
+                    result = api.get_memories_endpoint(
+                        category="agent",
+                        limit=50,
+                        needs_enrichment=value,
+                        include_inactive=False,
+                        before_id=100,
+                        token="test",
+                    )
+                self.assertEqual(result, {"success": True, "memories": []})
+                self.assertFalse(
+                    any("FROM memory_agent" in call.args[0] for call in cursor.execute.call_args_list)
+                )
+
+        # Omitting needs_enrichment (None) still queries and returns rows normally on the same table
+        conn_none, cursor_none = self._mock_db(
+            rows=[{"id": 11, "document": "unflagged note", "metadata": {}}]
+        )
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document"}
+        ):
+            db.return_value.__enter__.return_value = conn_none
+            result_none = api.get_memories_endpoint(
+                category="agent",
+                limit=50,
+                needs_enrichment=None,
+                token="test",
+            )
+        self.assertTrue(result_none["success"])
+        self.assertEqual([item["id"] for item in result_none["memories"]], [11])
+        select_calls = [
+            call
+            for call in cursor_none.execute.call_args_list
+            if "FROM memory_agent" in call.args[0]
+        ]
+        self.assertEqual(len(select_calls), 1)
+        sql, params = select_calls[0].args
+        self.assertNotIn("WHERE", sql)
+        self.assertEqual(params, [50, 0])
+
     def test_reflected_rejects_invalid_values_with_422(self):
         with patch.object(api, "get_db_connection") as db:
             for invalid in ("yes", "1", "0", "", "  ", "invalid", True):
