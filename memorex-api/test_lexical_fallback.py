@@ -121,6 +121,29 @@ class EmbeddingHelperTests(unittest.TestCase):
         with main.embedding_cache_lock:
             self.assertNotIn("slow query", main.embedding_cache)
 
+    def test_default_timeout_allows_extra_time_for_long_queries(self):
+        def slow_embedding(text):
+            time.sleep(0.3)
+            return [0.1, 0.2]
+
+        with (
+            mock.patch.object(main, "get_cached_embedding", side_effect=slow_embedding),
+            mock.patch.object(main, "SEARCH_EMBED_TIMEOUT_SECONDS", 0.05),
+        ):
+            self.assertEqual(main.get_cached_embedding_with_timeout("short"), [])
+            self.assertEqual(main.get_cached_embedding_with_timeout("x" * 1000), [0.1, 0.2])
+
+    def test_default_timeout_growth_is_capped(self):
+        with (
+            mock.patch.object(main, "SEARCH_EMBED_TIMEOUT_SECONDS", 0.8),
+            mock.patch.object(main, "_search_embedding_executor") as executor,
+        ):
+            main.get_cached_embedding_with_timeout("x" * 50_000)
+            # The fake future never runs callbacks, so return the slot here.
+            main._embed_slots.release()
+        timeout = executor.submit.return_value.result.call_args.kwargs["timeout"]
+        self.assertAlmostEqual(timeout, 2.3)
+
     def test_helper_empty_result_is_not_cached(self):
         with mock.patch.object(main, "get_cached_embedding", return_value=[]):
             result = main.get_cached_embedding_with_timeout("empty query", timeout_seconds=5)
