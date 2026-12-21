@@ -105,6 +105,21 @@ class GetMemoriesEndpointTests(unittest.TestCase):
         self.assertIn("LIMIT %s OFFSET %s", sql)
         self.assertEqual(params, [25, 50])
 
+    def test_project_filter_is_bound_and_empty_without_project_columns(self):
+        for cols, expected in (({"id", "document", "project"}, "translate("), ({"id", "document"}, "WHERE FALSE")):
+            conn, cursor = self._mock_db(rows=[])
+            with patch.object(api, "get_db_connection") as db, patch.object(
+                api, "existing_columns", return_value=cols
+            ):
+                db.return_value.__enter__.return_value = conn
+                api.get_memories_endpoint(
+                    category="agent", limit=10, project="Demo", include_inactive=False, token="test"
+                )
+            sql, params = cursor.execute.call_args_list[-1].args
+            self.assertIn(expected, sql)
+            self.assertNotIn("Demo", sql)
+            self.assertEqual(params, (["Demo"] if "project" in cols else []) + [10, 0])
+
     def test_uses_existing_columns_instead_of_information_schema_query(self):
         conn, cursor = self._mock_db(rows=[])
         with patch.object(api, "get_db_connection") as db, patch.object(

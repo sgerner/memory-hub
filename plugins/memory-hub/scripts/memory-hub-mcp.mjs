@@ -505,6 +505,25 @@ server.registerTool(
 );
 
 server.registerTool(
+  "memory_recent",
+  {
+    description:
+      "List the newest notes saved for a project, without a search query. Use it when starting or resuming work to see what earlier sessions did or decided. Pass the repository directory name as project.",
+    inputSchema: z.object({
+      project: z.string().optional(),
+      limit: z.number().int().min(1).max(50).optional(),
+    }),
+  },
+  async ({ project, limit }) => {
+    const selected = validateProject(project) ?? configuredProject();
+    if (!selected) throw new Error("project is required");
+    return textResult(
+      await gatewayRequest(`/v1/recent?${new URLSearchParams({ project: selected, limit: String(limit ?? 10) })}`)
+    );
+  }
+);
+
+server.registerTool(
   "memory_list",
   {
     description: "List recent memories in a category.",

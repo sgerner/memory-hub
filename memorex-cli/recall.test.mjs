@@ -153,7 +153,7 @@ test("both MCP adapters expose bounded memory_read/memory_thread/memory_open/mem
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
     try {
       const tools = (await client.listTools()).tools.map(tool => tool.name);
-      for (const name of ["memory_get", "memory_read", "memory_thread", "memory_open", "memory_history"]) {
+      for (const name of ["memory_get", "memory_read", "memory_thread", "memory_recent", "memory_open", "memory_history"]) {
         assert.ok(tools.includes(name), plugin + " missing " + name);
       }
       const call = (args, name) => client.callTool({ name, arguments: args });
