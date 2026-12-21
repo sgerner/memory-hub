@@ -1,3 +1,8 @@
+---
+name: memory-hub
+description: Recall and store relevant project context with the Memory Hub tools.
+---
+
 # Memory Hub
 
 Use Memory Hub to keep agents consistent across turns.

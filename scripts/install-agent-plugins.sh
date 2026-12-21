@@ -141,9 +141,17 @@ prepare_runtime_env() {
   fi
 
   mkdir -p "$MEMORY_HUB_ENV_DIR"
+  # Other clients, such as the memorex CLI, keep their settings here too.
+  local other_settings=""
+  if [[ -f "$MEMORY_HUB_ENV_FILE" ]]; then
+    other_settings="$(grep -vE '^(export )?(MEMORY_GATEWAY_URL|MEMORY_GATEWAY_TOKEN|MEMORY_ADMIN_TOKEN)=' "$MEMORY_HUB_ENV_FILE" || true)"
+  fi
   (
     umask 077
     {
+      if [[ -n "$other_settings" ]]; then
+        printf '%s\n' "$other_settings"
+      fi
       printf 'export MEMORY_GATEWAY_URL=%q\n' "$gateway_url"
       printf 'export MEMORY_GATEWAY_TOKEN=%q\n' "$gateway_token"
       if [[ -n "$effective_admin" ]]; then
@@ -216,6 +224,15 @@ copy_bundle() {
       return 1
     fi
   fi
+
+  # Keep an MCP registration the user added to an installed bundle.
+  local manifest
+  for manifest in .mcp.json mcp_config.json; do
+    if [[ -f "$target_dir/$manifest" ]] && ! cp -p "$target_dir/$manifest" "$staged_dir/$manifest"; then
+      rm -rf "$stage_parent"
+      return 1
+    fi
+  done
 
   local backup_dir=""
   if [[ -e "$target_dir" || -L "$target_dir" ]]; then
@@ -446,6 +463,25 @@ if __name__ == "__main__":
 PY
 }
 
+# plugin.json points at .mcp.json. The launch path differs per machine, so the
+# file is written here instead of being tracked.
+write_codex_mcp_manifest() {
+  local manifest="$CODEX_BUNDLE_DIR/.mcp.json"
+  if [[ -f "$manifest" ]]; then
+    return
+  fi
+  python3 - "$manifest" "$CODEX_BUNDLE_DIR/scripts/memory-hub-launch.sh" <<'PY'
+import json
+import os
+import sys
+
+manifest, launcher = sys.argv[1:]
+with open(manifest, "w", encoding="utf-8") as handle:
+    json.dump({"mcpServers": {"memory-hub": {"command": os.path.abspath(launcher), "args": []}}}, handle, indent=2)
+    handle.write("\n")
+PY
+}
+
 upsert_codex_marketplace() {
   mkdir -p "$CODEX_MARKETPLACE_DIR"
   update_jsonc_config "codex-marketplace" "$CODEX_MARKETPLACE_FILE" "$CODEX_BUNDLE_DIR"
@@ -497,6 +533,7 @@ main() {
 
   mkdir -p "$INSTALL_DIR"
   copy_bundle "$source_root/plugins/memory-hub" "$CODEX_BUNDLE_DIR"
+  write_codex_mcp_manifest
   copy_bundle "$source_root/plugins/antigravity-memory-hub" "$ANTIGRAVITY_BUNDLE_DIR"
   copy_bundle "$source_root/.opencode/plugins" "$OPENCODE_BUNDLE_DIR"
 
