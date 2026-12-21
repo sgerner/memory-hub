@@ -2208,19 +2208,35 @@ def process_account(account, settings):
 
                     planned_purge_keys = set(purged_message_ids)
                     stop_submitting = threading.Event()
+                    stop_failure_lock = threading.Lock()
+                    first_stop_failure = None
+                    halted_on_unresolved_duplicate = False
                     pending_items = deque()
                     active_futures = set()
                     next_idx = 0
                     transient_failure = None
 
+                    def _record_stop_failure(failure):
+                        nonlocal first_stop_failure
+                        with stop_failure_lock:
+                            if first_stop_failure is None:
+                                first_stop_failure = failure
+                        stop_submitting.set()
+
                     def _delete_task(payload):
-                        result = _normalize_push_result(delete_from_memory(payload))
+                        try:
+                            result = _normalize_push_result(delete_from_memory(payload))
+                        except Exception as error:
+                            _record_stop_failure(
+                                PushResult(TRANSIENT_FAILURE, error=sanitize_worker_error(name, error))
+                            )
+                            raise
                         if result.status not in (PUSH_OK, PERMANENT_FAILURE):
-                            stop_submitting.set()
+                            _record_stop_failure(result)
                         return result
 
                     def _commit_ready_head():
-                        nonlocal deduplicated, transient_failure
+                        nonlocal deduplicated, transient_failure, halted_on_unresolved_duplicate
                         while pending_items:
                             item = pending_items[0]
                             item_kind = item[0]
@@ -2240,14 +2256,18 @@ def process_account(account, settings):
                                 commit_header_parse_error(item[1])
                             elif item_kind == "duplicate":
                                 _, candidate, key = item
-                                pending_items.popleft()
                                 folder_name = candidate["folder"]
                                 uid = candidate["summary"]["uid"]
                                 uidvalidity = candidate["uidvalidity"]
                                 if key and key in purged_message_ids:
+                                    pending_items.popleft()
                                     save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
                                     deduplicated += 1
-                                elif not stop_submitting.is_set() and not _shutdown_requested:
+                                elif stop_submitting.is_set() or _shutdown_requested:
+                                    halted_on_unresolved_duplicate = True
+                                    return True
+                                else:
+                                    pending_items.popleft()
                                     delete_result = _normalize_push_result(delete_from_memory(build_delete_payload(candidate)))
                                     deferred_result = commit_delete_outcome(candidate, key, delete_result)
                                     if deferred_result is not None:
@@ -2301,17 +2321,22 @@ def process_account(account, settings):
                             active_futures.discard(fut)
                             try:
                                 res = fut.result()
-                            except Exception:
-                                stop_submitting.set()
+                            except Exception as error:
+                                _record_stop_failure(
+                                    PushResult(TRANSIENT_FAILURE, error=sanitize_worker_error(name, error))
+                                )
                             else:
                                 if res.status not in (PUSH_OK, PERMANENT_FAILURE):
-                                    stop_submitting.set()
+                                    _record_stop_failure(res)
 
                         if _commit_ready_head():
                             break
 
                     if active_futures:
                         concurrent.futures.wait(active_futures)
+                    if transient_failure is None and halted_on_unresolved_duplicate:
+                        with stop_failure_lock:
+                            transient_failure = first_stop_failure
                     return transient_failure
 
                 def run_bounded_normal_chunk(executor, prepared_items):
@@ -2337,6 +2362,26 @@ def process_account(account, settings):
                                 if key and (key in seen_message_ids or key in quarantine_keys):
                                     save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
                                     deduplicated += 1
+                                else:
+                                    # Earlier duplicate permanently failed; fetch and push this copy synchronously.
+                                    try:
+                                        msg_data = body_cache.pop(uid, None)
+                                        if msg_data is None:
+                                            msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
+                                        parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
+                                        push_result = _normalize_push_result(
+                                            push_to_memory(build_push_payload(candidate, parsed_email))
+                                        )
+                                        deferred_result = commit_push_outcome(candidate, key, parsed_email, push_result)
+                                        if deferred_result is not None:
+                                            return deferred_result
+                                    except DeadLetterLedgerError:
+                                        raise
+                                    except Exception as error:
+                                        logger.error("Error processing email UID %s in %s: %s", uid, folder_name, type(error).__name__)
+                                        blocked_folders[folder_name] = f"UID {uid}: {sanitize_worker_error(name, error)}"
+                                        blocked_from_uid[folder_name] = uid
+                                        break
                             elif item_kind == "push":
                                 _, candidate, key, parsed_email = item
                                 folder_name = candidate["folder"]
@@ -2360,19 +2405,35 @@ def process_account(account, settings):
                         return None
 
                     stop_submitting = threading.Event()
+                    stop_failure_lock = threading.Lock()
+                    first_stop_failure = None
+                    halted_on_unresolved_duplicate = False
                     pending_items = deque()
                     active_futures = set()
                     next_idx = 0
                     transient_failure = None
 
+                    def _record_stop_failure(failure):
+                        nonlocal first_stop_failure
+                        with stop_failure_lock:
+                            if first_stop_failure is None:
+                                first_stop_failure = failure
+                        stop_submitting.set()
+
                     def _push_task(payload):
-                        result = _normalize_push_result(push_to_memory(payload))
+                        try:
+                            result = _normalize_push_result(push_to_memory(payload))
+                        except Exception as error:
+                            _record_stop_failure(
+                                PushResult(TRANSIENT_FAILURE, error=sanitize_worker_error(name, error))
+                            )
+                            raise
                         if result.status not in (PUSH_OK, PERMANENT_FAILURE):
-                            stop_submitting.set()
+                            _record_stop_failure(result)
                         return result
 
                     def _commit_ready_head():
-                        nonlocal deduplicated, transient_failure
+                        nonlocal deduplicated, transient_failure, halted_on_unresolved_duplicate
                         while pending_items:
                             item = pending_items[0]
                             item_kind = item[0]
@@ -2418,16 +2479,21 @@ def process_account(account, settings):
                                 commit_body_parse_error(candidate, parse_error)
                             elif item_kind == "duplicate":
                                 _, candidate, key = item
-                                pending_items.popleft()
                                 folder_name = candidate["folder"]
                                 uid = candidate["summary"]["uid"]
                                 uidvalidity = candidate["uidvalidity"]
                                 if folder_name in blocked_from_uid and uid >= blocked_from_uid[folder_name]:
+                                    pending_items.popleft()
                                     continue
                                 if key and (key in seen_message_ids or key in quarantine_keys):
+                                    pending_items.popleft()
                                     save_account_cursor(state, name, account_state, folder_name, uid, uidvalidity, checkpointer=checkpointer)
                                     deduplicated += 1
-                                elif not stop_submitting.is_set() and not _shutdown_requested:
+                                elif stop_submitting.is_set() or _shutdown_requested:
+                                    halted_on_unresolved_duplicate = True
+                                    return True
+                                else:
+                                    pending_items.popleft()
                                     # Earlier duplicate permanently failed; fetch and push this copy synchronously.
                                     try:
                                         msg_data = body_cache.pop(uid, None)
@@ -2488,17 +2554,22 @@ def process_account(account, settings):
                             active_futures.discard(fut)
                             try:
                                 res = fut.result()
-                            except Exception:
-                                stop_submitting.set()
+                            except Exception as error:
+                                _record_stop_failure(
+                                    PushResult(TRANSIENT_FAILURE, error=sanitize_worker_error(name, error))
+                                )
                             else:
                                 if res.status not in (PUSH_OK, PERMANENT_FAILURE):
-                                    stop_submitting.set()
+                                    _record_stop_failure(res)
 
                         if _commit_ready_head():
                             break
 
                     if active_futures:
                         concurrent.futures.wait(active_futures)
+                    if transient_failure is None and halted_on_unresolved_duplicate:
+                        with stop_failure_lock:
+                            transient_failure = first_stop_failure
                     return transient_failure
 
                 executor_cm = (
