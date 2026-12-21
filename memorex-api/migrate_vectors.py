@@ -518,6 +518,18 @@ def _compute_retry_delay(attempts: int) -> float:
     return max(1.0, base_delay)
 
 
+def _compute_failed_cooldown_delay() -> float:
+    base_delay = max(1.0, float(EMBEDDING_FAILED_COOLDOWN_SECONDS))
+    if EMBEDDING_BACKOFF_JITTER_RATIO > 0:
+        jitter = base_delay * EMBEDDING_BACKOFF_JITTER_RATIO * random.uniform(-1.0, 1.0)
+        return max(1.0, base_delay + jitter)
+    return base_delay
+
+
+def _is_valid_embedding_vector(vector) -> bool:
+    return isinstance(vector, list) and bool(vector)
+
+
 def _clear_ollama_embed_capability_cache() -> None:
     _ollama_embed_unsupported_hosts.clear()
 
@@ -627,7 +639,7 @@ async def _embed_chunk(session, chunk):
         _raise_ollama_http_error(response.status, body)
 
 
-async def _embed_chunks_batch(session, chunks: List[str]) -> List[List[float]]:
+async def _embed_chunks_batch(session, chunks: List[str]) -> List[Optional[List[float]]]:
     if not chunks:
         return []
 
@@ -643,15 +655,11 @@ async def _embed_chunks_batch(session, chunks: List[str]) -> List[List[float]]:
         if response.status == 200:
             data = await response.json()
             embeddings = data.get("embeddings") if isinstance(data, dict) else None
-            if (
-                not isinstance(embeddings, list)
-                or len(embeddings) != len(chunks)
-                or any(not isinstance(vector, list) or not vector for vector in embeddings)
-            ):
+            if not isinstance(embeddings, list) or len(embeddings) != len(chunks):
                 raise TransientEmbeddingError(
                     "Ollama returned an empty, partial, or invalid batch embedding payload."
                 )
-            return embeddings
+            return [vector if _is_valid_embedding_vector(vector) else None for vector in embeddings]
 
         body = await response.text()
         if _is_ollama_embed_endpoint_unsupported(response.status, body):
@@ -672,6 +680,8 @@ async def _embed_chunks_batch(session, chunks: List[str]) -> List[List[float]]:
 
             sub_chunks = _split_overflow_chunk_or_raise(chunks[0])
             nested_vectors = await _embed_chunks_batch(session, sub_chunks)
+            if any(not _is_valid_embedding_vector(vector) for vector in nested_vectors):
+                raise TransientEmbeddingError("Ollama returned an empty embedding for sub-chunks.")
             averaged = average_embeddings(nested_vectors)
             if not averaged:
                 raise TransientEmbeddingError("Ollama returned an empty embedding for sub-chunks.")
@@ -692,7 +702,7 @@ async def get_embedding(session, text):
             batch = chunks[start : start + batch_size]
             vectors.extend(await _embed_chunks_batch(session, batch))
 
-        if len(vectors) != len(chunks):
+        if len(vectors) != len(chunks) or any(not _is_valid_embedding_vector(vector) for vector in vectors):
             raise TransientEmbeddingError("Ollama returned a partial set of chunk embeddings.")
 
         averaged = average_embeddings(vectors)
@@ -712,14 +722,21 @@ _DEFAULT_GET_EMBEDDING = get_embedding
 def _pack_rows_for_embedding(rows: List[dict], embed_batch_size: int) -> List[dict]:
     """Pack claimed rows into chunk-bounded groups of at most embed_batch_size chunks.
 
-    Empty-text rows are recorded as zero-length slices ``(row, 0, 0)`` so they are
-    routed directly to permanent failure handling without consuming chunk budget.
-    Any single row whose chunk count exceeds ``embed_batch_size`` flushes the
-    current open group first and runs in its own standalone group (sequential
-    ``embed_batch_size`` slices) so normal rows are never split across groups.
+    Fresh rows (``embedding_attempts <= 1``) are packed together up to
+    ``embed_batch_size`` chunks. Retried rows (``embedding_attempts > 1``) are
+    emitted in standalone single-row groups so they never share a batch with
+    fresh rows or previous siblings.
+
+    Empty-text fresh rows are recorded as zero-length slices ``(row, 0, 0)`` so
+    they are routed directly to permanent failure handling without consuming
+    chunk budget. Any single fresh row whose chunk count exceeds
+    ``embed_batch_size`` flushes the current open group first and runs in its
+    own standalone group (sequential ``embed_batch_size`` slices) so normal rows
+    are never split across groups.
     """
     batch_size = max(1, int(embed_batch_size))
     groups: List[dict] = []
+    isolated_groups: List[dict] = []
     current_chunks: List[str] = []
     current_slices: List[tuple[dict, int, int]] = []
 
@@ -733,6 +750,13 @@ def _pack_rows_for_embedding(rows: List[dict], embed_batch_size: int) -> List[di
     for row in rows:
         embedding_text = row.get("embedding_source_text") or row.get("document")
         row_chunks = [] if embedding_text is None else split_embedding_text(embedding_text)
+        attempts = int(row.get("embedding_attempts") or 0)
+        if attempts > 1:
+            isolated_groups.append(
+                {"chunks": row_chunks, "row_slices": [(row, 0, len(row_chunks))]}
+            )
+            continue
+
         if not row_chunks:
             if len(current_slices) >= batch_size:
                 _flush_current()
@@ -754,7 +778,7 @@ def _pack_rows_for_embedding(rows: List[dict], embed_batch_size: int) -> List[di
         current_slices.append((row, start, end))
 
     _flush_current()
-    return groups
+    return groups + isolated_groups
 
 
 async def _embed_row_slices(
@@ -768,6 +792,9 @@ async def _embed_row_slices(
 
     If a multi-row group raises PermanentEmbeddingError, bisects the row slices so
     only the offending row fails permanently while healthy sibling rows succeed.
+    When HTTP 200 returns a full-length embeddings list containing individual
+    empty/invalid vectors, salvages all valid sibling rows and fails only rows
+    with empty/invalid chunk vectors.
     Records provider success/failure once per failed or succeeded batch request on
     the circuit breaker.
     """
@@ -780,7 +807,7 @@ async def _embed_row_slices(
     effective_batch_size = max(1, int(batch_size))
 
     try:
-        vectors: List[List[float]] = []
+        vectors: List[Optional[List[float]]] = []
         for start in range(0, len(slice_chunks), effective_batch_size):
             batch = slice_chunks[start : start + effective_batch_size]
             vectors.extend(await _embed_chunks_batch(session, batch))
@@ -809,17 +836,28 @@ async def _embed_row_slices(
             circuit_breaker.record_error(transient_err)
         return [(row, None, transient_err) for row, _, _ in non_empty_slices]
 
-    if circuit_breaker is not None:
-        circuit_breaker.record_success()
-
     outcomes: List[tuple[dict, Optional[List[float]], Optional[EmbeddingError]]] = []
+    any_succeeded = False
     for row, start, end in non_empty_slices:
         row_vectors = vectors[start - base_offset : end - base_offset]
+        if any(not _is_valid_embedding_vector(vector) for vector in row_vectors):
+            outcomes.append(
+                (row, None, TransientEmbeddingError("Ollama returned an empty or invalid embedding."))
+            )
+            continue
         averaged = average_embeddings(row_vectors)
         if not averaged:
             outcomes.append((row, None, TransientEmbeddingError("Ollama returned an empty embedding.")))
         else:
+            any_succeeded = True
             outcomes.append((row, averaged, None))
+
+    if circuit_breaker is not None:
+        if any_succeeded:
+            circuit_breaker.record_success()
+        elif outcomes:
+            circuit_breaker.record_error(outcomes[0][2])
+
     return outcomes
 
 
@@ -1097,7 +1135,7 @@ class _BatchWriteBuffer:
             now_str = str(now)
             if attempt_count >= EMBEDDING_MAX_ATTEMPTS:
                 next_status = "failed"
-                retry_after = str(now + EMBEDDING_FAILED_COOLDOWN_SECONDS)
+                retry_after = str(now + _compute_failed_cooldown_delay())
             else:
                 next_status = "retry"
                 retry_after = str(now + _compute_retry_delay(attempt_count))
@@ -1607,7 +1645,7 @@ async def process_row(session, table_name, row, conn, db_lock, circuit_breaker: 
         elif isinstance(embed_error, ProviderClientEmbeddingError) or getattr(embed_error, "cooldown", False):
             next_status = "failed"
             failure_message = str(embed_error)
-            retry_after = str(time.time() + EMBEDDING_FAILED_COOLDOWN_SECONDS)
+            retry_after = str(time.time() + _compute_failed_cooldown_delay())
         elif attempts >= EMBEDDING_MAX_ATTEMPTS:
             next_status = "failed"
             failure_message = (
@@ -1615,7 +1653,7 @@ async def process_row(session, table_name, row, conn, db_lock, circuit_breaker: 
                 if embed_error is not None
                 else f"Failed to generate embedding after {attempts} attempts."
             )
-            retry_after = str(time.time() + EMBEDDING_FAILED_COOLDOWN_SECONDS)
+            retry_after = str(time.time() + _compute_failed_cooldown_delay())
         else:
             next_status = "retry"
             failure_message = str(embed_error) if embed_error is not None else "Failed to generate embedding."
@@ -1642,6 +1680,7 @@ async def _write_row_outcome(
     emb: Optional[List[float]],
     embed_error: Optional[EmbeddingError],
     is_empty_text: bool,
+    in_multi_row_group: bool = False,
 ) -> bool:
     is_holder = isinstance(conn, _ConnectionHolder)
     if is_holder and conn.aborted:
@@ -1674,9 +1713,14 @@ async def _write_row_outcome(
             failure_message = str(embed_error)
             retry_after = None
         elif isinstance(embed_error, ProviderClientEmbeddingError) or getattr(embed_error, "cooldown", False):
-            next_status = "failed"
-            failure_message = str(embed_error)
-            retry_after = str(time.time() + EMBEDDING_FAILED_COOLDOWN_SECONDS)
+            if in_multi_row_group and isinstance(embed_error, ProviderClientEmbeddingError) and attempts <= 1:
+                next_status = "retry"
+                failure_message = str(embed_error)
+                retry_after = str(time.time() + _compute_retry_delay(attempts))
+            else:
+                next_status = "failed"
+                failure_message = str(embed_error)
+                retry_after = str(time.time() + _compute_failed_cooldown_delay())
         elif attempts >= EMBEDDING_MAX_ATTEMPTS:
             next_status = "failed"
             failure_message = (
@@ -1684,7 +1728,7 @@ async def _write_row_outcome(
                 if embed_error is not None
                 else f"Failed to generate embedding after {attempts} attempts."
             )
-            retry_after = str(time.time() + EMBEDDING_FAILED_COOLDOWN_SECONDS)
+            retry_after = str(time.time() + _compute_failed_cooldown_delay())
         else:
             next_status = "retry"
             failure_message = str(embed_error) if embed_error is not None else "Failed to generate embedding."
@@ -1747,6 +1791,7 @@ async def process_row_group(
         for (row, _, _), (_, emb, err) in zip(non_empty_slices, embedded):
             non_empty_outcomes[id(row)] = (emb, err)
 
+    in_multi_row_group = len(non_empty_slices) > 1
     results: List[bool] = []
     for row, start, end in row_slices:
         if is_holder and conn.aborted:
@@ -1765,6 +1810,7 @@ async def process_row_group(
             emb=emb,
             embed_error=embed_error,
             is_empty_text=is_empty_text,
+            in_multi_row_group=in_multi_row_group,
         )
         results.append(bool(ok))
     return results

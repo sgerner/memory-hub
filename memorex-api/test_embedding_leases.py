@@ -1028,7 +1028,8 @@ class EmbeddingLeaseTests(unittest.TestCase):
                         avail = float(row["embedding_available_at"])
                         if row["embedding_status"] == "failed":
                             failed_rows.append(row_id)
-                            self.assertAlmostEqual(avail, self.now + 1800.0, delta=1.0)
+                            max_jitter = 1800.0 * migrate_vectors.EMBEDDING_BACKOFF_JITTER_RATIO
+                            self.assertAlmostEqual(avail, self.now + 1800.0, delta=max_jitter + 1.0)
                             max_cooldown = max(max_cooldown, avail)
                         elif row["embedding_status"] == "retry":
                             released_rows.append(row_id)

@@ -2882,7 +2882,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
                 "document": f"row {i}",
                 "embedding_source_text": None,
                 "embedding_started_at": "100.0",
-                "embedding_attempts": 2,
+                "embedding_attempts": 1,
             }
             for i in range(1, 21)
         ]
@@ -2952,7 +2952,7 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(committed_embed_ids, list(range(1, 9)))
         self.assertEqual(
             committed_releases,
-            [(i, 1, "Worker shutdown requested") for i in range(9, 21)],
+            [(i, 0, "Worker shutdown requested") for i in range(9, 21)],
         )
         self.assertEqual(
             timeline,
@@ -3019,6 +3019,345 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(saved_statuses[-1]["details"]["circuit_breaker_tripped"])
         self.assertEqual(saved_statuses[-1]["details"]["consecutive_provider_4xx_failures"], 3)
         self.assertEqual(saved_statuses[-1]["details"]["released_in_batch"], 8)
+
+    async def test_migrate_table_64_row_http_400_poison_row_recovers_siblings_on_second_cycle(self):
+        mv._clear_table_schema_cache()
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        poison_id = 37
+
+        def make_rows(attempts):
+            return [
+                {
+                    "id": i,
+                    "document": "poison-400" if i == poison_id else f"healthy-{i}",
+                    "embedding_source_text": None,
+                    "embedding_started_at": "100.0",
+                    "embedding_attempts": attempts,
+                }
+                for i in range(1, 65)
+            ]
+
+        def make_embed_handler():
+            def handler(url, payload, timeout):
+                inputs = payload["input"]
+                if "poison-400" in inputs:
+                    return FakeHTTPResponse(status=400, text_data="invalid input payload")
+                return FakeHTTPResponse(
+                    status=200,
+                    json_data={"embeddings": [[0.2, 0.8] for _ in inputs]},
+                )
+            return handler
+
+        # Cycle 1: 64 fresh rows packed together -> 1 HTTP 400 -> all 64 schedule retry (not 1800s failed cooldown)
+        cycle1_rows = make_rows(attempts=1)
+        cycle1_updates = {}
+
+        def db_handler_cycle1(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(cycle1_rows)}
+            if "WITH claimed AS" in query:
+                return cycle1_rows
+            if "SET embedding_status = %s" in query:
+                next_status, _msg, retry_after, _now, row_id, _started, _attempts = params
+                cycle1_updates[row_id] = (next_status, float(retry_after))
+            return None
+
+        conn1 = FakeConnection(db_handler_cycle1)
+        session1 = FakeHTTPSession(make_embed_handler())
+        fixed_now = 10000.0
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 64),
+            patch.object(mv, "EMBEDDING_BACKOFF_BASE_SECONDS", 30.0),
+            patch.object(mv, "EMBEDDING_BACKOFF_JITTER_RATIO", 0.2),
+            patch.object(mv, "EMBEDDING_FAILED_COOLDOWN_SECONDS", 1800.0),
+            patch.object(mv.time, "time", return_value=fixed_now),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn1)),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session1),
+        ):
+            success_cycle1 = await mv.migrate_table("agent")
+
+        self.assertEqual(success_cycle1, 0)
+        self.assertEqual(len(session1.calls), 1)
+        self.assertEqual(len(session1.calls[0][1]["input"]), 64)
+        self.assertEqual(len(cycle1_updates), 64)
+        for row_id, (status, avail_at) in cycle1_updates.items():
+            self.assertEqual(status, "retry", f"row {row_id} should retry after first multi-row 400")
+            self.assertGreaterEqual(avail_at, fixed_now + 24.0)
+            self.assertLessEqual(avail_at, fixed_now + 36.0)
+
+        # Cycle 2: all 64 retried rows (embedding_attempts=2) run standalone -> 63 healthy commit, only poison fails with jittered 1800s cooldown
+        cycle2_rows = make_rows(attempts=2)
+        cycle2_committed = []
+        cycle2_updates = {}
+
+        def db_handler_cycle2(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(cycle2_rows)}
+            if "WITH claimed AS" in query:
+                return cycle2_rows
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                cycle2_committed.extend(row_ids)
+                return None
+            if "SET embedding_status = %s" in query:
+                next_status, _msg, retry_after, _now, row_id, _started, _attempts = params
+                cycle2_updates[row_id] = (next_status, float(retry_after))
+            return None
+
+        conn2 = FakeConnection(db_handler_cycle2)
+        session2 = FakeHTTPSession(make_embed_handler())
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 64),
+            patch.object(mv, "EMBEDDING_BACKOFF_JITTER_RATIO", 0.2),
+            patch.object(mv, "EMBEDDING_FAILED_COOLDOWN_SECONDS", 1800.0),
+            patch.object(mv.time, "time", return_value=fixed_now),
+            patch.object(mv.random, "uniform", return_value=0.5),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn2)),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session2),
+        ):
+            success_cycle2 = await mv.migrate_table("agent")
+
+        self.assertEqual(success_cycle2, 63)
+        self.assertEqual(len(session2.calls), 64)
+        self.assertTrue(all(len(call[1]["input"]) == 1 for call in session2.calls))
+        expected_healthy = [i for i in range(1, 65) if i != poison_id]
+        self.assertEqual(sorted(cycle2_committed), expected_healthy)
+        self.assertEqual(list(cycle2_updates.keys()), [poison_id])
+        poison_status, poison_avail_at = cycle2_updates[poison_id]
+        self.assertEqual(poison_status, "failed")
+        # 1800.0 + 1800.0 * 0.2 * 0.5 = 1980.0
+        self.assertAlmostEqual(poison_avail_at, fixed_now + 1980.0)
+
+    async def test_migrate_table_10_row_http_200_partial_empty_vector_salvages_siblings(self):
+        mv._clear_table_schema_cache()
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        claimed_rows = [
+            {
+                "id": i,
+                "document": f"doc-{i}",
+                "embedding_source_text": None,
+                "embedding_started_at": "100.0",
+                "embedding_attempts": 1,
+            }
+            for i in range(1, 11)
+        ]
+        committed_ids = []
+        retry_updates = {}
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(claimed_rows)}
+            if "WITH claimed AS" in query:
+                return claimed_rows
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                committed_ids.extend(row_ids)
+                return None
+            if "SET embedding_status = %s" in query:
+                next_status, _msg, retry_after, _now, row_id, _started, _attempts = params
+                retry_updates[row_id] = (next_status, float(retry_after))
+            return None
+
+        def embed_handler(url, payload, timeout):
+            embeddings = [[] if text == "doc-5" else [0.3, 0.7] for text in payload["input"]]
+            return FakeHTTPResponse(status=200, json_data={"embeddings": embeddings})
+
+        conn = FakeConnection(db_handler)
+        session = FakeHTTPSession(embed_handler)
+
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 10),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session),
+        ):
+            success_count = await mv.migrate_table("agent")
+
+        self.assertEqual(success_count, 9)
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(sorted(committed_ids), [1, 2, 3, 4, 6, 7, 8, 9, 10])
+        self.assertEqual(list(retry_updates.keys()), [5])
+        self.assertEqual(retry_updates[5][0], "retry")
+
+    async def test_migrate_table_http_500_poison_row_isolates_and_recovers_siblings_on_second_cycle(self):
+        mv._clear_table_schema_cache()
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        poison_id = 4
+
+        def make_rows(attempts):
+            return [
+                {
+                    "id": i,
+                    "document": "poison-500" if i == poison_id else f"ok-{i}",
+                    "embedding_source_text": None,
+                    "embedding_started_at": "100.0",
+                    "embedding_attempts": attempts,
+                }
+                for i in range(1, 11)
+            ]
+
+        def make_embed_handler():
+            def handler(url, payload, timeout):
+                inputs = payload["input"]
+                if "poison-500" in inputs:
+                    return FakeHTTPResponse(status=500, text_data="internal server error")
+                return FakeHTTPResponse(
+                    status=200,
+                    json_data={"embeddings": [[0.4, 0.6] for _ in inputs]},
+                )
+            return handler
+
+        # Cycle 1: 10 fresh rows packed -> 1 HTTP 500 -> all 10 retry
+        cycle1_rows = make_rows(attempts=1)
+        cycle1_statuses = {}
+
+        def db_handler_cycle1(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(cycle1_rows)}
+            if "WITH claimed AS" in query:
+                return cycle1_rows
+            if "SET embedding_status = %s" in query:
+                cycle1_statuses[params[4]] = params[0]
+            return None
+
+        conn1 = FakeConnection(db_handler_cycle1)
+        session1 = FakeHTTPSession(make_embed_handler())
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 10),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn1)),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session1),
+        ):
+            success1 = await mv.migrate_table("agent")
+
+        self.assertEqual(success1, 0)
+        self.assertEqual(len(session1.calls), 1)
+        self.assertEqual(cycle1_statuses, {i: "retry" for i in range(1, 11)})
+
+        # Cycle 2: retried rows isolated -> 9 healthy commit, only poison retries
+        cycle2_rows = make_rows(attempts=2)
+        cycle2_committed = []
+        cycle2_statuses = {}
+
+        def db_handler_cycle2(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": "memory_agent"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": len(cycle2_rows)}
+            if "WITH claimed AS" in query:
+                return cycle2_rows
+            row_ids = _embedding_update_row_ids(query, params)
+            if row_ids is not None:
+                cycle2_committed.extend(row_ids)
+                return None
+            if "SET embedding_status = %s" in query:
+                cycle2_statuses[params[4]] = params[0]
+            return None
+
+        conn2 = FakeConnection(db_handler_cycle2)
+        session2 = FakeHTTPSession(make_embed_handler())
+        with (
+            patch.object(mv, "CONCURRENCY", 1),
+            patch.object(mv, "EMBED_BATCH_SIZE", 10),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn2)),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.aiohttp, "ClientSession", return_value=session2),
+        ):
+            success2 = await mv.migrate_table("agent")
+
+        self.assertEqual(success2, 9)
+        self.assertEqual(len(session2.calls), 10)
+        self.assertTrue(all(len(call[1]["input"]) == 1 for call in session2.calls))
+        self.assertEqual(sorted(cycle2_committed), [i for i in range(1, 11) if i != poison_id])
+        self.assertEqual(cycle2_statuses, {poison_id: "retry"})
+
+    async def test_failed_cooldown_timestamps_apply_jitter_in_process_row_and_write_row_outcome(self):
+        db_lock = asyncio.Lock()
+        fixed_now = 5000.0
+
+        # Standalone process_row with ProviderClientEmbeddingError uses jittered cooldown
+        conn1 = FakeConnection(lambda q, p: None)
+        session_400 = FakeHTTPSession(FakeHTTPResponse(status=400, text_data="bad request"))
+        with (
+            patch.object(mv, "EMBEDDING_FAILED_COOLDOWN_SECONDS", 1800.0),
+            patch.object(mv, "EMBEDDING_BACKOFF_JITTER_RATIO", 0.2),
+            patch.object(mv.time, "time", return_value=fixed_now),
+            patch.object(mv.random, "uniform", return_value=-0.5),
+        ):
+            await mv.process_row(
+                session_400,
+                "memory_agent",
+                {"id": 1, "document": "text", "embedding_attempts": 1},
+                conn1,
+                db_lock,
+            )
+        _, params1 = conn1.executed[0]
+        self.assertEqual(params1[0], "failed")
+        # 1800.0 + 1800.0 * 0.2 * -0.5 = 1620.0
+        self.assertAlmostEqual(float(params1[2]), fixed_now + 1620.0)
+
+        # Standalone _write_row_outcome with max attempts uses jittered cooldown
+        conn2 = FakeConnection(lambda q, p: None)
+        with (
+            patch.object(mv, "EMBEDDING_MAX_ATTEMPTS", 5),
+            patch.object(mv, "EMBEDDING_FAILED_COOLDOWN_SECONDS", 1800.0),
+            patch.object(mv, "EMBEDDING_BACKOFF_JITTER_RATIO", 0.2),
+            patch.object(mv.time, "time", return_value=fixed_now),
+            patch.object(mv.random, "uniform", return_value=0.75),
+        ):
+            await mv._write_row_outcome(
+                "memory_agent",
+                {"id": 2, "document": "text", "embedding_attempts": 5},
+                conn2,
+                db_lock,
+                emb=None,
+                embed_error=mv.TransientEmbeddingError("boom", status_code=500),
+                is_empty_text=False,
+                in_multi_row_group=False,
+            )
+        _, params2 = conn2.executed[0]
+        self.assertEqual(params2[0], "failed")
+        # 1800.0 + 1800.0 * 0.2 * 0.75 = 2070.0
+        self.assertAlmostEqual(float(params2[2]), fixed_now + 2070.0)
 
 if __name__ == "__main__":
     unittest.main()
