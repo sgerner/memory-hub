@@ -1139,8 +1139,9 @@ def get_cached_embedding(text: str) -> List[float]:
     return embedding
 
 
-SEARCH_EMBED_TIMEOUT_MS = _parse_positive_int_env("SEARCH_EMBED_TIMEOUT_MS", 800) or 800
+SEARCH_EMBED_TIMEOUT_MS = _parse_positive_int_env("SEARCH_EMBED_TIMEOUT_MS", 1400) or 1400
 SEARCH_EMBED_TIMEOUT_SECONDS = SEARCH_EMBED_TIMEOUT_MS / 1000.0
+# The base also covers waiting for one embedding-worker chunk (about 1 s).
 # Embedding time grows with query length (about 1.3-1.7 ms per character on a
 # small GPU). A flat timeout rejects every long prompt, so allow extra time per
 # character up to the gateway's 1,000 character query limit.
