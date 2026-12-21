@@ -92,6 +92,56 @@ function startFakeGateway(port) {
 				return send(200, { memories: [] });
 			}
 			if (pathname === '/v1/recall') {
+				const payload = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+				if (payload.explain) {
+					const explanation = {
+						matched_via: 'hybrid',
+						vector_score: 0.81,
+						text_score: 0.55,
+						recency_multiplier: 0.95,
+						hybrid_score: 0.74,
+						cross_encoder_score: null,
+						ranked_by: 'hybrid'
+					};
+					return send(200, {
+						results: [
+							{
+								category: 'code',
+								id: 'rec-prov-001',
+								document: 'Rotate refresh tokens on exchange',
+								metadata: {
+									repo: 'acme/api',
+									path: 'src/auth/tokens.ts',
+									lifecycle_status: 'active'
+								},
+								explanation
+							},
+							{
+								category: 'agent',
+								id: 'rec-doc-002',
+								document: 'Use exponential backoff for webhook retries',
+								metadata: {
+									lifecycle_status: 'active'
+								},
+								explanation
+							},
+							{
+								category: 'agent',
+								id: 'rec-id-1234567890',
+								document: '   ',
+								metadata: {
+									lifecycle_status: 'active'
+								},
+								explanation
+							}
+						],
+						explanation: {
+							reranker_applied: false,
+							cache_hit: false,
+							latency_ms: 42
+						}
+					});
+				}
 				return send(200, { results: [longMemory] });
 			}
 			if (pathname === '/v1/mail/accounts') {
@@ -249,6 +299,35 @@ test('ARIA labels and toggle attributes comply with WCAG 2.2 SC 2.5.3 and 4.1.2 
 			assert.ok(!/aria-label=/i.test(match[0]), 'every memory entry link must omit aria-label');
 			assert.ok(match[1].includes(LONG_TAIL_MARKER), 'every memory entry link must contain untruncated text');
 		}
+
+		// 2b. / recall with explain=true: Score breakdown buttons preserve aria-expanded/aria-controls and expose contextual aria-labels.
+		const explainRecallRes = await fetch(`${baseUrl}/?/recall`, {
+			method: 'POST',
+			headers: {
+				accept: 'text/html',
+				'content-type': 'application/x-www-form-urlencoded',
+				origin: baseUrl,
+				authorization: authHeader
+			},
+			body: new URLSearchParams({ query: 'token retry policy', category: '', explain: 'true' }).toString()
+		});
+		assert.equal(explainRecallRes.status, 200, `POST /?/recall explain=true failed; stderr=${stderr}`);
+		const explainRecallHtml = await explainRecallRes.text();
+		assert.match(
+			explainRecallHtml,
+			/<button\b[^>]*\baria-expanded="false"[^>]*\baria-controls="breakdown-code-rec-prov-001"[^>]*\baria-label="Score breakdown: repo: acme\/api:src\/auth\/tokens\.ts"[^>]*>[\s\S]*?Score breakdown\s*<\/button>/,
+			'recall Score breakdown button uses provenance as primary contextual label'
+		);
+		assert.match(
+			explainRecallHtml,
+			/<button\b[^>]*\baria-expanded="false"[^>]*\baria-controls="breakdown-agent-rec-doc-002"[^>]*\baria-label="Score breakdown: Use exponential backoff for webhook retries"[^>]*>[\s\S]*?Score breakdown\s*<\/button>/,
+			'recall Score breakdown button falls back to memory.document when provenance is empty'
+		);
+		assert.match(
+			explainRecallHtml,
+			/<button\b[^>]*\baria-expanded="false"[^>]*\baria-controls="breakdown-agent-rec-id-1234567890"[^>]*\baria-label="Score breakdown: #rec-id-12345"[^>]*>[\s\S]*?Score breakdown\s*<\/button>/,
+			'recall Score breakdown button falls back to short memory ID when provenance and document are blank'
+		);
 
 		// 3. /access: renders all 5 copy buttons with matching idle aria-labels and retains role="status" live region.
 		const accessRes = await fetch(`${baseUrl}/access`, { headers: { authorization: authHeader } });

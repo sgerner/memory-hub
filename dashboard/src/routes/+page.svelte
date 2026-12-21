@@ -5,6 +5,7 @@
 	import { onMount, untrack } from 'svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade, fly } from 'svelte/transition';
+	import { contextualActionLabel } from '$lib/a11y-links';
 	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
 	import { memoryHref, supersessionTarget } from '$lib/memory-reader';
 	import {
@@ -276,7 +277,7 @@
 					{@const breakdownId = `breakdown-${memory.category}-${memory.id}`}
 					{@const breakdownOpen = Boolean(expandedBreakdowns[rowKey])}
 					<div>
-						<button type="button" class="btn preset-tonal min-h-11 px-3 text-sm" aria-expanded={breakdownOpen} aria-controls={breakdownId} onclick={() => toggleBreakdown(rowKey)}>
+						<button type="button" class="btn preset-tonal min-h-11 px-3 text-sm" aria-expanded={breakdownOpen} aria-controls={breakdownId} aria-label={contextualActionLabel('Score breakdown', [provenance, memory.document, '#' + String(memory.id).slice(0, 12)])} onclick={() => toggleBreakdown(rowKey)}>
 							<span aria-hidden="true">{breakdownOpen ? '▾' : '▸'}</span> Score breakdown
 						</button>
 						{#if breakdownOpen}

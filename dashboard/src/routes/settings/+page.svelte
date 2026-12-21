@@ -2,6 +2,7 @@
 	import { enhance } from '$app/forms';
 	import { afterNavigate, pushState } from '$app/navigation';
 	import { page } from '$app/state';
+	import { contextualActionLabel } from '$lib/a11y-links';
 	import { flattenBackupManifest } from '$lib/backup-ui';
 	import { toDomIdSlug } from '$lib/dom-id';
 	import {
@@ -657,6 +658,7 @@
 								<a
 									class="btn btn-sm preset-tonal-surface shrink-0"
 									href={browserHref('documents', '')}
+									aria-label={contextualActionLabel('root', 'Documents File Explorer')}
 									onclick={(event) => handleBrowseClick(event, 'documents', '')}
 								>root</a>
 							</div>
@@ -769,6 +771,7 @@
 								<a
 									class="btn btn-sm preset-tonal-surface shrink-0"
 									href={browserHref('obsidian', '')}
+									aria-label={contextualActionLabel('root', 'Obsidian Vault Explorer')}
 									onclick={(event) => handleBrowseClick(event, 'obsidian', '')}
 								>root</a>
 							</div>

@@ -129,6 +129,36 @@ const mockResponses = {
 				}
 			}
 		]
+	},
+	'operations:summary': {
+		items: [
+			{
+				id: 'agent-1',
+				name: 'Claude Code',
+				calls: 12,
+				errors: 0,
+				p95_ms: 45,
+				bytes: 1024,
+				context_calls: 5,
+				abstained: 0,
+				helpful: 3,
+				actions: [{ tool: 'memory', action: 'recall', calls: 12, errors: 0 }]
+			},
+			{
+				id: 'agent-2',
+				name: 'Cursor   Agent',
+				calls: 4,
+				errors: 1,
+				actions: []
+			},
+			{
+				id: 'agent-3',
+				name: '   ',
+				calls: 1,
+				errors: 0,
+				actions: []
+			}
+		]
 	}
 };
 
@@ -247,5 +277,29 @@ test('Personal Hub action links expose contextual aria-labels and hide decorativ
 		timelineHtml,
 		/<a[^>]*href="\/memories\/documents\/doc-101"[^>]*aria-label="documents:doc-101: Atlas · delivery_date — 2026-03-15"[^>]*>\s*documents:doc-101 <span aria-hidden="true">↗<\/span>\s*<\/a>/,
 		'Chronicle multi-source link renders contextual aria-label with source label and version heading'
+	);
+
+	// 4. Agents view: Tool activity summaries carry contextual aria-labels when agent.name is non-empty and omit aria-label when blank
+	const agentsRes = await fetch(`${baseUrl}/personal?view=Agents`, {
+		headers: { authorization: authHeader }
+	});
+	assert.equal(agentsRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const agentsHtml = await agentsRes.text();
+
+	assert.match(
+		agentsHtml,
+		/<summary\b[^>]*\baria-label="Tool activity: Claude Code"[^>]*>\s*Tool activity\s*<\/summary>/,
+		'Agents Tool activity summary renders contextual aria-label for named agent'
+	);
+	assert.match(
+		agentsHtml,
+		/<summary\b[^>]*\baria-label="Tool activity: Cursor Agent"[^>]*>\s*Tool activity\s*<\/summary>/,
+		'Agents Tool activity summary normalizes whitespace in agent.name'
+	);
+	const toolActivitySummaries = [...agentsHtml.matchAll(/<summary\b[^>]*>\s*Tool activity\s*<\/summary>/g)];
+	assert.equal(toolActivitySummaries.length, 3, 'expected 3 Tool activity summaries for 3 agents');
+	assert.ok(
+		!/aria-label=/i.test(toolActivitySummaries[2][0]),
+		'Agent with blank name omits aria-label on Tool activity summary instead of rendering a trailing colon'
 	);
 });
