@@ -334,6 +334,9 @@
 			{#if actionBusy('recall')}
 				{#each loadingRows as _}<div class="placeholder mt-4 h-14 motion-safe:animate-pulse"></div>{/each}
 			{:else}
+				{#if form?.partial || form?.degraded || form?.embedding_fallback}
+					<p class="mt-3 text-sm text-warning-300">Results may be incomplete. Try again later.</p>
+				{/if}
 				<div class="divide-y divide-surface-800">
 					{#each form?.recallResults ?? [] as memory (memory.category+':'+memory.id)}
 						{@render entry(memory,true)}

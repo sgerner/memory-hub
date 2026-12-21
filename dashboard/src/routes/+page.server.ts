@@ -56,7 +56,15 @@ export const actions: Actions = {
 		const includeInactive =
 			input.get('include_inactive') === 'true' || input.get('include_inactive') === 'on';
 		if (!query) return fail(400, { operation: 'recall', message: 'Enter a search query.' });
-		const result = await gateway<{ results: Memory[]; explanation?: RecallExplanation }>('/v1/recall', {
+		const result = await gateway<{
+			results: Memory[];
+			explanation?: RecallExplanation;
+			partial?: boolean;
+			degraded?: boolean;
+			embedding_fallback?: boolean;
+			failed_categories?: string[];
+			timed_out_categories?: string[];
+		}>('/v1/recall', {
 			method: 'POST',
 			body: JSON.stringify({
 				query,
@@ -79,7 +87,14 @@ export const actions: Actions = {
 			explain,
 			includeInactive,
 			recallResults,
-			recallExplanation: explain ? (result.explanation ?? null) : null
+			recallExplanation: explain ? (result.explanation ?? null) : null,
+			partial: Boolean(result.partial),
+			degraded: Boolean(result.degraded),
+			embedding_fallback: Boolean(result.embedding_fallback),
+			failed_categories: Array.isArray(result.failed_categories) ? result.failed_categories : [],
+			timed_out_categories: Array.isArray(result.timed_out_categories)
+				? result.timed_out_categories
+				: []
 		};
 	},
 	store: async ({ request }) => {

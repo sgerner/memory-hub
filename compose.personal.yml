@@ -14,6 +14,8 @@ services:
     restart: unless-stopped
     environment:
       MEMORY_GATEWAY_TOKEN: ${MEMORY_GATEWAY_TOKEN:?Set MEMORY_GATEWAY_TOKEN}
+      MEMORY_CATEGORIES: ${MEMORY_CATEGORIES:-agent,emails,obsidian,documents,code}
+      MEMORY_GATEWAY_CATEGORIES: ${MEMORY_GATEWAY_CATEGORIES-${MEMORY_CATEGORIES:-agent,emails,obsidian,documents,code}}
       HUB_HOSTS: ${HUB_HOSTS:-127.0.0.1:3122,localhost:3122,personal-hub:3122}
     ports: ["127.0.0.1:3122:3122"]
     networks: [memory-internal, clients]

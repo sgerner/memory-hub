@@ -161,6 +161,7 @@ class LexicalFallbackEndpointTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         self.assertTrue(body["success"])
+        self.assertTrue(body["partial"])
         self.assertTrue(body["degraded"])
         self.assertTrue(body["embedding_fallback"])
         self.assertEqual([row["id"] for row in body["results"]], [1, 2])
@@ -382,6 +383,149 @@ class LexicalFallbackEndpointTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 400)
         pending.cancel.assert_called_once()
 
+    def test_search_multi_fallback_all_lexical_timeouts_with_budget_remaining(self):
+        categories = ["agent", "code"]
+
+        class _QueryCanceledCursor(_FakeCursor):
+            def execute(self, sql, params=None):
+                self._executed.append(sql)
+                if "ts_rank_cd" in sql:
+                    raise main.psycopg2.errors.QueryCanceled("canceling statement due to statement timeout")
+                super().execute(sql, params)
+
+        @contextlib.contextmanager
+        def canceled_conn():
+            yield _FakeConn(_QueryCanceledCursor(LEXICAL_ROWS, self.executed))
+
+        with (
+            mock.patch.object(main, "get_db_connection", side_effect=canceled_conn),
+            mock.patch.object(main, "table_search_metadata", return_value=(TABLE_COLS, True)),
+            mock.patch.object(main, "get_cached_embedding", return_value=[]),
+            mock.patch.object(main, "SEARCH_LEXICAL_TIMEOUT_MS", 400),
+            mock.patch.object(main, "SEARCH_TOTAL_BUDGET_MS", 5000),
+        ):
+            resp = self.client.post(
+                "/search-multi",
+                headers=self.headers,
+                json={
+                    "query": "alpha beta",
+                    "categories": categories,
+                    "limit": 10,
+                    "explain": True,
+                },
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["success"])
+        self.assertTrue(body["degraded"])
+        self.assertTrue(body["embedding_fallback"])
+        self.assertTrue(body["partial"])
+        self.assertEqual(body["results"], [])
+        self.assertEqual(body["failed_categories"], [])
+        self.assertEqual(body["timed_out_categories"], categories)
+        self.assertTrue(body["explanation"]["lexical_timed_out"])
+        self.assertFalse(body["explanation"]["budget_timed_out"])
+
+    def test_search_multi_fallback_mixed_lexical_timeout_and_success(self):
+        categories = ["agent", "code"]
+
+        def fake_lex_task(plan, deadline=None, release_slot=None):
+            if plan.category == "agent":
+                return [], {"lexical_timed_out": True}
+            return [dict(LEXICAL_ROWS[0])], {"lexical_timed_out": False}
+
+        with (
+            mock.patch.object(
+                main, "get_db_connection", side_effect=_make_fake_conn(LEXICAL_ROWS[:1], self.executed)
+            ),
+            mock.patch.object(main, "table_search_metadata", return_value=(TABLE_COLS, True)),
+            mock.patch.object(main, "get_cached_embedding", return_value=[]),
+            mock.patch.object(main, "_execute_lexical_query_task", side_effect=fake_lex_task),
+        ):
+            resp = self.client.post(
+                "/search-multi",
+                headers=self.headers,
+                json={
+                    "query": "alpha beta",
+                    "categories": categories,
+                    "limit": 10,
+                    "explain": True,
+                },
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["partial"])
+        self.assertTrue(body["embedding_fallback"])
+        self.assertEqual(body["failed_categories"], [])
+        self.assertEqual(body["timed_out_categories"], ["agent"])
+        self.assertEqual([row["category"] for row in body["results"]], ["code"])
+        self.assertTrue(body["explanation"]["lexical_timed_out"])
+        self.assertFalse(body["explanation"]["budget_timed_out"])
+
+    def test_search_multi_fallback_simultaneous_lexical_and_budget_timeout(self):
+        categories = ["agent", "code"]
+
+        def fake_lex_task(plan, deadline=None, release_slot=None):
+            if plan.category == "agent":
+                return [], {"lexical_timed_out": True, "budget_timed_out": True}
+            return [dict(LEXICAL_ROWS[0])], {"lexical_timed_out": False}
+
+        with (
+            mock.patch.object(
+                main, "get_db_connection", side_effect=_make_fake_conn(LEXICAL_ROWS[:1], self.executed)
+            ),
+            mock.patch.object(main, "table_search_metadata", return_value=(TABLE_COLS, True)),
+            mock.patch.object(main, "get_cached_embedding", return_value=[]),
+            mock.patch.object(main, "_execute_lexical_query_task", side_effect=fake_lex_task),
+        ):
+            resp = self.client.post(
+                "/search-multi",
+                headers=self.headers,
+                json={
+                    "query": "alpha beta",
+                    "categories": categories,
+                    "limit": 10,
+                    "explain": True,
+                },
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["partial"])
+        self.assertEqual(body["failed_categories"], [])
+        self.assertEqual(body["timed_out_categories"], ["agent"])
+        self.assertEqual([row["category"] for row in body["results"]], ["code"])
+        self.assertTrue(body["explanation"]["lexical_timed_out"])
+        self.assertTrue(body["explanation"]["budget_timed_out"])
+
+    def test_search_multi_fallback_non_lexical_plan_remains_completed(self):
+        categories = ["agent", "code"]
+        patches = self._fallback_patches(
+            mock.patch.object(main, "get_cached_embedding", return_value=[])
+        )
+        with patches[0], patches[1], patches[2]:
+            resp = self.client.post(
+                "/search-multi",
+                headers=self.headers,
+                json={
+                    "query": "!!!",
+                    "categories": categories,
+                    "limit": 10,
+                    "explain": True,
+                },
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["embedding_fallback"])
+        self.assertEqual(body["results"], [])
+        self.assertEqual(body["failed_categories"], [])
+        self.assertEqual(body["timed_out_categories"], [])
+        self.assertFalse(body["explanation"]["lexical_timed_out"])
+        self.assertFalse(body["explanation"]["budget_timed_out"])
+
     def test_search_normal_path_has_no_degraded_flags(self):
         def fake_search_category(cur, category, query_text, emb_str, limit, metadata, filters, recency_decay, include_inactive=True, project=None, base_limit=None, **kwargs):
             return [{"id": 7, "category": category, "distance": 0.1, "score": 0.9, "created_at": "2026-01-01"}]
@@ -402,9 +546,65 @@ class LexicalFallbackEndpointTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         self.assertEqual([row["id"] for row in body["results"]], [7])
+        self.assertFalse(body["partial"])
         self.assertNotIn("degraded", body)
         self.assertNotIn("embedding_fallback", body)
         self.assertFalse(body["explanation"]["embedding_fallback"])
+
+    def test_search_sequential_lexical_timeout_sets_partial_without_explain(self):
+        class _LexicalTimeoutCursor(_FakeCursor):
+            def execute(self, sql, params=None):
+                self._executed.append(sql)
+                if "ts_rank_cd" in sql:
+                    raise main.psycopg2.errors.QueryCanceled("canceling statement due to statement timeout")
+                if "<=>" in sql:
+                    self._last = [
+                        {
+                            "id": 1,
+                            "created_at": "2026-01-01T00:00:00+00:00",
+                            "distance": 0.1,
+                            "lexical_rank": None,
+                        }
+                    ]
+                elif "id = ANY" in sql:
+                    ids = list(params[-1]) if params else []
+                    self._last = [
+                        {
+                            "id": doc_id,
+                            "document": f"document {doc_id} alpha beta",
+                            "metadata": {"source": "unit"},
+                        }
+                        for doc_id in ids
+                    ]
+                elif "information_schema" in sql:
+                    self._last = [{"column_name": col} for col in sorted(TABLE_COLS)]
+                else:
+                    self._last = []
+
+        @contextlib.contextmanager
+        def timeout_conn():
+            yield _FakeConn(_LexicalTimeoutCursor(LEXICAL_ROWS, self.executed))
+
+        with (
+            mock.patch.object(main, "get_db_connection", side_effect=timeout_conn),
+            mock.patch.object(main, "table_search_metadata", return_value=(TABLE_COLS, True)),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "_try_acquire_parallel_lexical_slot", return_value=False),
+        ):
+            resp = self.client.post(
+                "/search",
+                headers=self.headers,
+                json={"query": "alpha beta", "category": "agent", "limit": 10, "explain": False},
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["success"])
+        self.assertTrue(body["partial"])
+        self.assertNotIn("degraded", body)
+        self.assertNotIn("embedding_fallback", body)
+        self.assertNotIn("explanation", body)
+        self.assertEqual([row["id"] for row in body["results"]], [1])
 
 
 if __name__ == "__main__":

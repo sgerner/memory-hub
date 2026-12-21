@@ -38,6 +38,10 @@
 	});
 	let documentsHeadingEl = $state<HTMLParagraphElement | undefined>();
 	let obsidianHeadingEl = $state<HTMLParagraphElement | undefined>();
+	let emailAccountSummaryEls = $state<Record<string, HTMLElement | undefined>>({});
+	let addEmailAccountSummaryEl = $state<HTMLElement | undefined>();
+	let documentSourceRemoveEls = $state<Record<string, HTMLButtonElement | undefined>>({});
+	let documentsIngestionHeadingEl = $state<HTMLHeadingElement | undefined>();
 	const browserRequestIds: Record<BrowserRoot, number> = { documents: 0, obsidian: 0 };
 
 	const documentBrowser = $derived(loadedBrowsers.documents ?? data.documentBrowser);
@@ -60,6 +64,92 @@
 			pendingAction = action;
 			return async ({ update }: { update: () => Promise<void> }) => {
 				try { await update(); } finally { pendingAction = null; }
+			};
+		};
+	};
+
+	const enhanceEmailAccount = (accountName: string) => {
+		const action = `email-${accountName}`;
+		return ({
+			formData,
+			submitter
+		}: {
+			formData: FormData;
+			submitter: HTMLElement | null;
+		}) => {
+			pendingAction = action;
+			const modeValues = formData
+				.getAll('mode')
+				.map((value) => String(value).trim())
+				.filter(Boolean);
+			const isDelete = (modeValues.length > 0 ? modeValues[modeValues.length - 1] : 'save') === 'delete';
+			const removedIndex = isDelete
+				? data.emailAccounts.findIndex((account: { name: string }) => account.name === accountName)
+				: -1;
+			return async ({
+				update,
+				result
+			}: {
+				update: () => Promise<void>;
+				result: { type: string };
+			}) => {
+				try {
+					await update();
+				} finally {
+					pendingAction = null;
+				}
+				if (!isDelete) return;
+				await tick();
+				if (result.type === 'success') {
+					const remaining = data.emailAccounts;
+					const targetIndex =
+						removedIndex >= 0 ? Math.min(removedIndex, remaining.length - 1) : 0;
+					const nextAccount = remaining[targetIndex];
+					const nextSummary = nextAccount ? emailAccountSummaryEls[nextAccount.name] : undefined;
+					if (nextSummary?.isConnected) {
+						nextSummary.focus();
+					} else if (addEmailAccountSummaryEl?.isConnected) {
+						addEmailAccountSummaryEl.focus();
+					}
+				} else if (submitter instanceof HTMLElement && submitter.isConnected) {
+					submitter.focus();
+				}
+			};
+		};
+	};
+
+	const enhanceDocumentSourceRemove = (source: string) => {
+		const action = `remove-source-${source}`;
+		return ({ submitter }: { submitter: HTMLElement | null }) => {
+			pendingAction = action;
+			const removedIndex = data.documentSettings.source_paths.indexOf(source);
+			return async ({
+				update,
+				result
+			}: {
+				update: () => Promise<void>;
+				result: { type: string };
+			}) => {
+				try {
+					await update();
+				} finally {
+					pendingAction = null;
+				}
+				await tick();
+				if (result.type === 'success') {
+					const remaining = data.documentSettings.source_paths;
+					const targetIndex =
+						removedIndex >= 0 ? Math.min(removedIndex, remaining.length - 1) : 0;
+					const nextSource = remaining[targetIndex];
+					const nextButton = nextSource ? documentSourceRemoveEls[nextSource] : undefined;
+					if (nextButton?.isConnected) {
+						nextButton.focus();
+					} else if (documentsIngestionHeadingEl?.isConnected) {
+						documentsIngestionHeadingEl.focus();
+					}
+				} else if (submitter instanceof HTMLElement && submitter.isConnected) {
+					submitter.focus();
+				}
 			};
 		};
 	};
@@ -439,10 +529,13 @@
 			<Accordion.ItemContent>
 				<div class="pb-8" transition:fade={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
 					<div class="divide-y divide-surface-800">
-					{#each data.emailAccounts as account, i}
+					{#each data.emailAccounts as account, i (account.name)}
 						{@const accountId = toDomIdSlug(account.name, i)}
 						<details class="group">
-							<summary class="flex cursor-pointer list-none items-center justify-between gap-4 py-5 focus-visible:outline-2 focus-visible:outline-primary-400 [&::-webkit-details-marker]:hidden">
+							<summary
+								bind:this={emailAccountSummaryEls[account.name]}
+								class="flex cursor-pointer list-none items-center justify-between gap-4 py-5 focus-visible:outline-2 focus-visible:outline-primary-400 [&::-webkit-details-marker]:hidden"
+							>
 								<span class="min-w-0">
 									<span id="imap-{accountId}-title" class="block text-sm font-semibold text-surface-100">{account.name}</span>
 									<span class="mt-1 block truncate font-mono text-sm text-surface-300">
@@ -454,7 +547,7 @@
 							<form
 								method="POST"
 								action="?/email_account"
-								use:enhance={makeEnhancer(`email-${account.name}`)}
+								use:enhance={enhanceEmailAccount(account.name)}
 								class="pb-6"
 								aria-labelledby="imap-{accountId}-title"
 								aria-busy={actionBusy(`email-${account.name}`)}
@@ -506,7 +599,10 @@
 
 					<!-- Add Account -->
 					<details class="group pt-6">
-						<summary class="flex cursor-pointer list-none items-center gap-2.5 focus-visible:outline-2 focus-visible:outline-primary-400 [&::-webkit-details-marker]:hidden">
+						<summary
+							bind:this={addEmailAccountSummaryEl}
+							class="flex cursor-pointer list-none items-center gap-2.5 focus-visible:outline-2 focus-visible:outline-primary-400 [&::-webkit-details-marker]:hidden"
+						>
 							<svg class="h-4 w-4 text-primary-300" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-width="2" d="M12 5v14m-7-7h14" /></svg>
 							<span class="text-sm font-medium text-surface-100">Add IMAP account</span>
 						</summary>
@@ -613,24 +709,29 @@
 					<!-- Documents Ingestion -->
 					<div class="border-t border-surface-800 pt-8">
 						<div class="flex flex-wrap items-center justify-between gap-3">
-							<h3 class="text-base font-semibold tracking-tight text-surface-100">Documents Ingestion</h3>
+							<h3
+								bind:this={documentsIngestionHeadingEl}
+								tabindex="-1"
+								class="text-base font-semibold tracking-tight text-surface-100 focus-visible:outline-2 focus-visible:outline-primary-400"
+							>Documents Ingestion</h3>
 							<span class="badge preset-tonal-surface">{data.documentSettings.source_paths.length} paths</span>
 						</div>
 
 						{#if data.documentSettings.source_paths.length > 0}
 							<ul class="mt-2 divide-y divide-surface-800">
-								{#each data.documentSettings.source_paths as source}
+								{#each data.documentSettings.source_paths as source (source)}
 									<li>
 										<form
 											method="POST"
 											action="?/document_source_remove"
-											use:enhance={makeEnhancer(`remove-source-${source}`)}
+											use:enhance={enhanceDocumentSourceRemove(source)}
 											class="flex items-center justify-between gap-4 py-3"
 											aria-busy={actionBusy(`remove-source-${source}`)}
 										>
 											<input type="hidden" name="path" value={source} />
 											<span class="min-w-0 truncate font-mono text-sm text-surface-200">{source}</span>
 											<button
+												bind:this={documentSourceRemoveEls[source]}
 												class="btn preset-tonal-error shrink-0"
 												type="submit"
 												aria-label="Remove {source}"

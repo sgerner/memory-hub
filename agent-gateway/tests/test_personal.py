@@ -780,7 +780,7 @@ def test_upstream_pooled_client_does_not_replay_cookies_across_callers(tmp_path,
 
 
 
-def test_outcomes_and_cold_resume(client):
+def test_outcomes_and_cold_resume(client, monkeypatch):
     p.POLICY.write_text(json.dumps({"one": dict(GRANT, allow=[
         "outcomes.list", "outcomes.brief", "outcomes.publish", "focus.check", "knowledge.read",
         "work.resume", "work.get", "work.history", "work.create", "work.update"])}))
@@ -801,6 +801,9 @@ def test_outcomes_and_cold_resume(client):
     resume = call("work", "resume", id=item["id"], since_version=2).json()
     assert resume["updates"][0]["title"] == "Deploy"
     assert resume["evidence"] == ["agent:22"]
+    with monkeypatch.context() as scoped:
+        scoped.setattr(p, "CATEGORIES", {"documents"})
+        assert call("work", "resume", id=item["id"]).json()["evidence"] == []
     assert resume["changes"][-1]["version"] == 8 and resume["more_history"]
     assert resume["next_step"] == "Review 7"
     call("work", "update", id=item["id"], expected_version=8, status="done",
@@ -808,3 +811,291 @@ def test_outcomes_and_cold_resume(client):
     assert call("outcomes", "brief").json()["total"] == 0
     assert call("work", "resume", id=item["id"], since_version=10).status_code == 422
     assert "outcomes" in [t["name"] for t in rpc(client, "tools/list")["tools"]]
+
+
+def test_configured_categories_custom_subset_and_memory_recall_validation(tmp_path, monkeypatch):
+    import importlib
+    import main as gateway_main
+
+    monkeypatch.setenv("MEMORY_CATEGORIES", " agent , emails , , code , notes ")
+    monkeypatch.delenv("MEMORY_GATEWAY_CATEGORIES", raising=False)
+    importlib.reload(p)
+    importlib.reload(gateway_main)
+    try:
+        assert p.CATEGORIES == {"agent", "emails", "code", "notes"}
+        monkeypatch.setattr(p, "STATE", tmp_path)
+        monkeypatch.setattr(p, "POLICY", tmp_path / "agents.json")
+        grant = dict(
+            GRANT,
+            categories=["agent", "documents", "obsidian", "notes"],
+            allow=[
+                "knowledge.search",
+                "knowledge.read",
+                "knowledge.open",
+                "knowledge.thread",
+                "focus.context",
+            ],
+        )
+        p.POLICY.write_text(json.dumps({"one": grant}))
+
+        captured = []
+
+        async def fake_upstream(path, body=None, mail=None, params=None):
+            captured.append((path, body, params))
+            if path == "/v1/recall":
+                validated = gateway_main.MemoryRecall(**body)
+                assert validated.categories == body["categories"]
+                return {
+                    "results": [
+                        {
+                            "category": "notes",
+                            "id": "n1",
+                            "summary": "custom notes roadmap",
+                        }
+                    ],
+                    "searched_categories": body["categories"],
+                }
+            return {"ok": True, "path": path, "params": params}
+
+        monkeypatch.setattr(p, "upstream", fake_upstream)
+
+        with TestClient(p.app, base_url="http://localhost:3122", headers=HEADER) as c:
+            caps = c.get("/capabilities")
+            assert caps.status_code == 200
+            assert caps.json()["categories"] == ["agent", "notes"]
+
+            # Unscoped knowledge.search omits disabled legacy categories and includes custom category.
+            r_all = c.post("/tools/knowledge", json={"action": "search", "args": {"query": "roadmap"}})
+            assert r_all.status_code == 200
+            assert captured[-1] == (
+                "/v1/recall",
+                {"query": "roadmap", "compact": True, "limit": 3, "categories": ["agent", "notes"]},
+                None,
+            )
+
+            # Explicit custom category works for search, read, and open.
+            r_notes = c.post(
+                "/tools/knowledge",
+                json={"action": "search", "args": {"query": "roadmap", "category": "notes"}},
+            )
+            assert r_notes.status_code == 200
+            assert captured[-1][1]["categories"] == ["notes"]
+
+            r_read = c.post(
+                "/tools/knowledge",
+                json={"action": "read", "args": {"category": "notes", "id": "n1", "limit": 5}},
+            )
+            assert r_read.status_code == 200
+            assert captured[-1] == ("/v1/memories/notes/n1/read", None, {"limit": 5})
+
+            r_open = c.post(
+                "/tools/knowledge",
+                json={"action": "open", "args": {"category": "notes", "id": "n1"}},
+            )
+            assert r_open.status_code == 200
+            assert captured[-1] == ("/v1/memories/notes/n1/open", None, {})
+
+            # focus.context delegates to knowledge.search and passes validated active categories.
+            r_focus = c.post(
+                "/tools/focus",
+                json={"action": "context", "args": {"query": "roadmap"}},
+            )
+            assert r_focus.status_code == 200
+            assert captured[-1][0] == "/v1/recall"
+            assert captured[-1][1]["categories"] == ["agent", "notes"]
+            assert [hit["id"] for hit in r_focus.json()["results"]] == ["n1"]
+
+            # Disabled granted categories and ungranted enabled categories return HTTP 403 without calling upstream.
+            before = len(captured)
+            for req in (
+                {"action": "search", "args": {"query": "roadmap", "category": "documents"}},
+                {"action": "search", "args": {"query": "roadmap", "category": "obsidian"}},
+                {"action": "search", "args": {"query": "roadmap", "category": "code"}},
+                {"action": "read", "args": {"category": "documents", "id": "d1"}},
+                {"action": "open", "args": {"category": "obsidian", "id": "o1"}},
+                {"action": "thread", "args": {"id": "e1"}},
+            ):
+                assert c.post("/tools/knowledge", json=req).status_code == 403
+            assert len(captured) == before
+    finally:
+        monkeypatch.delenv("MEMORY_CATEGORIES", raising=False)
+        monkeypatch.delenv("MEMORY_GATEWAY_CATEGORIES", raising=False)
+        importlib.reload(p)
+        importlib.reload(gateway_main)
+
+
+def test_gateway_categories_narrowing_and_disabled_grants(tmp_path, monkeypatch):
+    import importlib
+    import main as gateway_main
+
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails,code,notes")
+    monkeypatch.setenv("MEMORY_GATEWAY_CATEGORIES", " agent , notes , unconfigured_cat ")
+    importlib.reload(p)
+    importlib.reload(gateway_main)
+    try:
+        assert p.CATEGORIES == {"agent", "notes"}
+        monkeypatch.setattr(p, "STATE", tmp_path)
+        monkeypatch.setattr(p, "POLICY", tmp_path / "agents.json")
+        p.POLICY.write_text(
+            json.dumps(
+                {
+                    "one": dict(
+                        GRANT,
+                        categories=["agent", "emails", "code", "notes"],
+                        allow=[
+                            "knowledge.search",
+                            "knowledge.read",
+                            "knowledge.thread",
+                            "focus.context",
+                        ],
+                    )
+                }
+            )
+        )
+
+        captured = []
+
+        async def fake_upstream(path, body=None, mail=None, params=None):
+            captured.append((path, body, params))
+            if path == "/v1/recall":
+                validated = gateway_main.MemoryRecall(**body)
+                assert validated.categories == body["categories"]
+                return {"results": [{"category": "agent", "id": "a1", "summary": "gateway narrow"}]}
+            return {"ok": True}
+
+        monkeypatch.setattr(p, "upstream", fake_upstream)
+
+        with TestClient(p.app, base_url="http://localhost:3122", headers=HEADER) as c:
+            assert c.get("/capabilities").json()["categories"] == ["agent", "notes"]
+
+            r_search = c.post("/tools/knowledge", json={"action": "search", "args": {"query": "narrow"}})
+            assert r_search.status_code == 200
+            assert captured[-1][1]["categories"] == ["agent", "notes"]
+
+            r_focus = c.post("/tools/focus", json={"action": "context", "args": {"query": "narrow"}})
+            assert r_focus.status_code == 200
+            assert captured[-1][1]["categories"] == ["agent", "notes"]
+
+            # Narrowed-out categories (including emails for thread) fail with 403 before upstream.
+            before = len(captured)
+            assert c.post(
+                "/tools/knowledge",
+                json={"action": "search", "args": {"query": "narrow", "category": "emails"}},
+            ).status_code == 403
+            assert c.post(
+                "/tools/knowledge",
+                json={"action": "thread", "args": {"id": "m1"}},
+            ).status_code == 403
+            assert len(captured) == before
+
+            # Grant containing only disabled categories returns empty capabilities and 403 before upstream.
+            p.POLICY.write_text(
+                json.dumps(
+                    {
+                        "one": dict(
+                            GRANT,
+                            categories=["emails", "code", "documents"],
+                            allow=[
+                                "knowledge.search",
+                                "knowledge.read",
+                                "knowledge.thread",
+                                "focus.context",
+                            ],
+                        )
+                    }
+                )
+            )
+            assert c.get("/capabilities").json()["categories"] == []
+            assert c.post("/tools/knowledge", json={"action": "search", "args": {"query": "narrow"}}).status_code == 403
+            assert c.post("/tools/knowledge", json={"action": "read", "args": {"category": "emails", "id": "m1"}}).status_code == 403
+            assert c.post("/tools/knowledge", json={"action": "thread", "args": {"id": "m1"}}).status_code == 403
+            assert c.post("/tools/focus", json={"action": "context", "args": {"query": "narrow"}}).status_code == 403
+            assert len(captured) == before
+    finally:
+        monkeypatch.delenv("MEMORY_CATEGORIES", raising=False)
+        monkeypatch.delenv("MEMORY_GATEWAY_CATEGORIES", raising=False)
+        importlib.reload(p)
+        importlib.reload(gateway_main)
+
+
+def test_category_env_startup_validation_fails_fast(monkeypatch):
+    import importlib
+
+    try:
+        # Empty intersection with MEMORY_GATEWAY_CATEGORIES fails fast like main.py.
+        monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails,code")
+        for bad_gateway_cats in ("documents,obsidian", "", " , "):
+            monkeypatch.setenv("MEMORY_GATEWAY_CATEGORIES", bad_gateway_cats)
+            with pytest.raises(RuntimeError, match="MEMORY_GATEWAY_CATEGORIES enables no configured categories"):
+                importlib.reload(p)
+
+        # Empty MEMORY_CATEGORIES fails fast.
+        monkeypatch.delenv("MEMORY_GATEWAY_CATEGORIES", raising=False)
+        for empty_cats in ("", " , "):
+            monkeypatch.setenv("MEMORY_CATEGORIES", empty_cats)
+            with pytest.raises(RuntimeError):
+                importlib.reload(p)
+
+        # Invalid category names fail fast.
+        for invalid in ("agent,BadName", "agent,../escape", "123invalid", "agent,foo-bar"):
+            monkeypatch.setenv("MEMORY_CATEGORIES", invalid)
+            with pytest.raises(RuntimeError):
+                importlib.reload(p)
+
+        monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails")
+        monkeypatch.setenv("MEMORY_GATEWAY_CATEGORIES", "agent,BadName")
+        with pytest.raises(RuntimeError):
+            importlib.reload(p)
+    finally:
+        monkeypatch.delenv("MEMORY_CATEGORIES", raising=False)
+        monkeypatch.delenv("MEMORY_GATEWAY_CATEGORIES", raising=False)
+        importlib.reload(p)
+
+
+def test_focus_context_forwards_degraded_recall_flags(client, monkeypatch):
+    p.POLICY.write_text(json.dumps({"one": dict(GRANT, allow=["knowledge.search", "focus.context"])}))
+    upstream_payload = {}
+
+    async def fake_upstream(path, body):
+        assert path == "/v1/recall"
+        return dict(upstream_payload)
+
+    monkeypatch.setattr(p, "upstream", fake_upstream)
+
+    upstream_payload.update({
+        "results": [{"category": "agent", "id": "h1", "summary": "degraded context hit"}],
+        "searched_categories": ["agent"],
+        "partial": True,
+        "degraded": True,
+        "embedding_fallback": True,
+        "failed_categories": ["emails"],
+        "timed_out_categories": ["code"],
+    })
+    degraded = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "degraded context", "session": "s-deg"}},
+    )
+    assert degraded.status_code == 200
+    body = degraded.json()
+    assert body["partial"] is True
+    assert body["degraded"] is True
+    assert body["embedding_fallback"] is True
+    assert body["failed_categories"] == ["emails"]
+    assert body["timed_out_categories"] == ["code"]
+
+    upstream_payload.clear()
+    upstream_payload.update({
+        "results": [{"category": "agent", "id": "h2", "summary": "healthy context hit"}],
+        "searched_categories": ["agent"],
+    })
+    healthy = client.post(
+        "/tools/focus",
+        json={"action": "context", "args": {"query": "healthy context", "session": "s-ok"}},
+    )
+    assert healthy.status_code == 200
+    healthy_body = healthy.json()
+    assert "partial" not in healthy_body
+    assert "degraded" not in healthy_body
+    assert "embedding_fallback" not in healthy_body
+    assert "failed_categories" not in healthy_body
+    assert "timed_out_categories" not in healthy_body

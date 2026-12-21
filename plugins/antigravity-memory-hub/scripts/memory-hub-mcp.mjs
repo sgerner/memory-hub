@@ -369,7 +369,7 @@ function compactRecall(response, allowedCategories) {
   if (Array.isArray(response)) return results;
 
   const compact = { results };
-  for (const key of ["success", "partial", "failed_categories", "timed_out_categories", "searched_categories", "explanation"]) {
+  for (const key of ["success", "partial", "degraded", "embedding_fallback", "failed_categories", "timed_out_categories", "searched_categories", "explanation"]) {
     if (Object.hasOwn(response, key)) compact[key] = response[key];
   }
   return compact;
