@@ -926,28 +926,46 @@ class MemoryService:
         if backend_document_max_chars is not None:
             payload["document_max_chars"] = backend_document_max_chars
 
-        async def single(category: str) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        async def single(
+            category: str,
+        ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, bool, bool, bool]:
             result = await self.backend.post("/search", {**payload, "category": category})
             explanation = (
                 dict(result["explanation"])
                 if request.explain and isinstance(result.get("explanation"), dict)
                 else None
             )
-            return [{**row, "category": category} for row in result["results"]], explanation
+            return (
+                [{**row, "category": category} for row in result["results"]],
+                explanation,
+                bool(result.get("partial", False)),
+                bool(result.get("degraded", False)),
+                bool(result.get("embedding_fallback", False)),
+            )
 
         failed = []
         timed_out = []
         backend_partial = False
+        backend_degraded = False
+        backend_embedding_fallback = False
         top_explanation: dict[str, Any] | None = None
         try:
             if len(categories) == 1:
-                rows, top_explanation = await single(categories[0])
+                (
+                    rows,
+                    top_explanation,
+                    backend_partial,
+                    backend_degraded,
+                    backend_embedding_fallback,
+                ) = await single(categories[0])
             else:
                 result = await self.backend.post("/search-multi", {**payload, "categories": categories})
                 rows = result["results"]
                 failed = result.get("failed_categories", [])
                 timed_out = result.get("timed_out_categories", [])
                 backend_partial = bool(result.get("partial", False))
+                backend_degraded = bool(result.get("degraded", False))
+                backend_embedding_fallback = bool(result.get("embedding_fallback", False))
                 if request.explain and isinstance(result.get("explanation"), dict):
                     top_explanation = dict(result["explanation"])
         except (HTTPException, httpx.HTTPError, KeyError, ValueError) as exc:
@@ -966,8 +984,17 @@ class MemoryService:
                 if isinstance(batch, BaseException):
                     failed.append(category)
                 else:
-                    batch_rows, batch_explanation = batch
+                    (
+                        batch_rows,
+                        batch_explanation,
+                        batch_partial,
+                        batch_degraded,
+                        batch_embedding_fallback,
+                    ) = batch
                     rows.extend(batch_rows)
+                    backend_partial = backend_partial or batch_partial
+                    backend_degraded = backend_degraded or batch_degraded
+                    backend_embedding_fallback = backend_embedding_fallback or batch_embedding_fallback
                     if request.explain and batch_explanation is not None:
                         fallback_explanations.append(batch_explanation)
             if request.explain and fallback_explanations:
@@ -976,6 +1003,10 @@ class MemoryService:
                     "lexical_timed_out": any(bool(exp.get("lexical_timed_out")) for exp in fallback_explanations),
                     "budget_timed_out": any(bool(exp.get("budget_timed_out")) for exp in fallback_explanations),
                     "cache_hit": all(bool(exp.get("cache_hit")) for exp in fallback_explanations),
+                    "embedding_fallback": (
+                        any(bool(exp.get("embedding_fallback")) for exp in fallback_explanations)
+                        or backend_embedding_fallback
+                    ),
                     "latency_ms": round(
                         max((float(exp.get("latency_ms") or 0) for exp in fallback_explanations), default=0.0),
                         2,
@@ -1073,10 +1104,15 @@ class MemoryService:
             hits.append(row)
             if not request.explain and len(hits) == request.limit:
                 break
-        partial = bool(backend_partial or failed or timed_out)
+        degraded = bool(backend_degraded or backend_embedding_fallback)
+        partial = bool(backend_partial or degraded or failed or timed_out)
         response: dict[str, Any] = {"results": hits, "searched_categories": searched}
         if partial:
             response.update(partial=True, failed_categories=failed, timed_out_categories=timed_out)
+        if degraded:
+            response["degraded"] = True
+        if backend_embedding_fallback:
+            response["embedding_fallback"] = True
         if request.explain:
             explanation = dict(top_explanation) if top_explanation is not None else {}
             explanation["scope"] = {

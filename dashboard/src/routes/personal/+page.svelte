@@ -4,6 +4,7 @@
 	import { findingUrl } from './outcomes';
 	import { enhance } from '$app/forms';
 	import { goto } from '$app/navigation';
+	import { tick } from 'svelte';
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { toDomIdSlug } from '$lib/dom-id';
@@ -31,6 +32,7 @@
 	let detailsEl = $state<HTMLDetailsElement | null>(null);
 	let summaryEl = $state<HTMLElement | null>(null);
 	let dismissedInspectedForm = $state.raw<unknown>(null);
+	let inspectButtonEls = $state<Record<string, HTMLButtonElement | undefined>>({});
 
 	type AskAnswer = NonNullable<NonNullable<typeof form>['answer']>;
 	let preservedAsk = $state<{ answer: AskAnswer; query: string; explain: boolean } | null>(null);
@@ -124,6 +126,16 @@
 	function handleWindowClick(e: MouseEvent) {
 		if (moreOpen && detailsEl && e.target instanceof Node && !detailsEl.contains(e.target)) {
 			moreOpen = false;
+		}
+	}
+
+	async function hideInspectedEvidence(itemId?: string) {
+		dismissedInspectedForm = form;
+		await tick();
+		if (!itemId) return;
+		const button = inspectButtonEls[itemId];
+		if (button?.isConnected) {
+			button.focus();
 		}
 	}
 
@@ -439,6 +451,7 @@
 				{@const itemDraft=data.view==='Inbox' ? draftTrackedWork({kind:item.kind, title:itemHeading, evidence:item.evidence}) : null}
 				{@const editable = data.view === 'Today' && item.version && isWorkEditable(item.status)}
 				{@const isInspected=Boolean(data.view==='Today' && inspectedWork && item.id && inspectedWork.id === item.id)}
+				{@const evidencePanelId=`today-evidence-panel-${toDomIdSlug(item.id || itemLabel, i)}`}
 				<article id={item === radarTarget ? 'radar-' + data.radarId : undefined}
 					class="scroll-mt-4 py-10 target:border-l-2 target:border-primary-400 target:pl-4" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
 					{#if meta || item.provenance || scoreSummary?.label || (data.view === 'Inbox' && item.expired)}
@@ -482,7 +495,21 @@
 								{/if}
 							{/if}
 							{#if item.id}
-								<button name="intent" value="inspect" class="btn {isInspected ? 'preset-tonal-primary' : 'preset-tonal'}" aria-expanded={isInspected} aria-label={contextualActionLabel('Inspect evidence', itemLabel)}>Inspect evidence</button>
+								<button
+									bind:this={inspectButtonEls[item.id]}
+									name="intent"
+									value="inspect"
+									class="btn {isInspected ? 'preset-tonal-primary' : 'preset-tonal'}"
+									aria-expanded={isInspected}
+									aria-controls={isInspected ? evidencePanelId : undefined}
+									aria-label={contextualActionLabel('Inspect evidence', itemLabel)}
+									onclick={(event) => {
+										if (isInspected) {
+											event.preventDefault();
+											void hideInspectedEvidence(item.id);
+										}
+									}}
+								>Inspect evidence</button>
 							{/if}
 						</form>
 					{/if}
@@ -500,6 +527,7 @@
 					{/if}
 					{#if isInspected && inspectedWork}
 						<section
+							id={evidencePanelId}
 							aria-label={contextualActionLabel('Supporting evidence', itemLabel)}
 							data-testid="today-evidence-panel"
 							class="mt-4 space-y-2.5 rounded-lg border border-surface-800 bg-surface-900/50 p-4"
@@ -508,7 +536,7 @@
 								<h3 class="text-xs font-medium text-surface-300">Supporting evidence</h3>
 								<button
 									type="button"
-									onclick={() => (dismissedInspectedForm = form)}
+									onclick={() => void hideInspectedEvidence(item.id)}
 									aria-label={contextualActionLabel('Hide supporting evidence', itemLabel)}
 									class="text-xs font-medium text-surface-400 hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
 								>

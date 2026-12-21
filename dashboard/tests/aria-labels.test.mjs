@@ -142,7 +142,7 @@ function startFakeGateway(port) {
 						}
 					});
 				}
-				return send(200, { results: [longMemory] });
+				return send(200, { partial: true, results: [longMemory] });
 			}
 			if (pathname === '/v1/mail/accounts') {
 				return send(200, { accounts: ['work'] });
@@ -292,6 +292,7 @@ test('ARIA labels and toggle attributes comply with WCAG 2.2 SC 2.5.3 and 4.1.2 
 		});
 		assert.equal(recallRes.status, 200, `POST /?/recall failed; stderr=${stderr}`);
 		const recallHtml = await recallRes.text();
+		assert.match(recallHtml, /Results may be incomplete/);
 		assert.ok(!recallHtml.includes('Read source:'), 'recall results memory link must not render "Read source:" aria-label');
 		const allMemoryLinks = [...recallHtml.matchAll(/<a\b[^>]*href="\/memories\/agent\/mem-long"[^>]*>([\s\S]*?)<\/a>/g)];
 		assert.ok(allMemoryLinks.length >= 2, 'expected memory entry links in both Recall results and Recent memories');

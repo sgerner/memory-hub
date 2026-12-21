@@ -46,7 +46,47 @@ ACTIONS = {
     "mail": "accounts list history preview draft archive move flag undo",
     "operations": "queue ready usage feedback summary",
 }
-CATEGORIES = {"agent", "emails", "documents", "obsidian", "code"}
+CATEGORY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+
+
+def _load_categories() -> set[str]:
+    configured = [
+        value.strip()
+        for value in os.getenv(
+            "MEMORY_CATEGORIES", "agent,emails,obsidian,documents,code"
+        ).split(",")
+        if value.strip()
+    ]
+    for name in configured:
+        if not CATEGORY_PATTERN.fullmatch(name):
+            raise RuntimeError(f"Invalid category name in MEMORY_CATEGORIES: {name}")
+    active = list(dict.fromkeys(configured))
+    if "MEMORY_GATEWAY_CATEGORIES" in os.environ:
+        allowed_names = {
+            name.strip()
+            for name in os.environ["MEMORY_GATEWAY_CATEGORIES"].split(",")
+            if name.strip()
+        }
+        for name in allowed_names:
+            if not CATEGORY_PATTERN.fullmatch(name):
+                raise RuntimeError(f"Invalid category name in MEMORY_GATEWAY_CATEGORIES: {name}")
+        active = [name for name in active if name in allowed_names]
+        if not active:
+            raise RuntimeError("MEMORY_GATEWAY_CATEGORIES enables no configured categories")
+    elif not active:
+        raise RuntimeError("MEMORY_CATEGORIES enables no categories")
+    return set(active)
+
+
+CATEGORIES = _load_categories()
+
+
+def granted_categories(grant) -> list[str]:
+    return sorted(
+        CATEGORIES.intersection(
+            name for name in grant.get("categories", []) if isinstance(name, str)
+        )
+    )
 
 
 _policy_lock = threading.Lock()
@@ -248,7 +288,7 @@ def resume(actor, grant, args):
     if isinstance(project, str) and project.strip():
         result["project"] = project.strip()[:150]
     can_read = "read" in allowed(grant, "knowledge")
-    categories = set(grant.get("categories", [])) if can_read else set()
+    categories = set(granted_categories(grant)) if can_read else set()
     if can_read:
         result["evidence"] = [p for p in item.get("evidence_pointers", []) if isinstance(p, str)
                               and outcomes.REF.fullmatch(p) and p.split(":")[0] in categories][:6]
@@ -329,13 +369,23 @@ async def execute(actor, grant, tool, action, args):
             return await asyncio.to_thread(outcomes.run, STATE/"outcomes.sqlite", actor, "brief",
                                            {"project":args["project"], "limit":1})
         partial = False
+        degraded = False
+        embedding_fallback = False
+        failed_categories = None
+        timed_out_categories = None
         upstream_explanation = None
         if action == "context":
             if "search" not in allowed(grant, "knowledge"):
                 raise HTTPException(403)
             started = time.monotonic()
             response = await execute(actor, grant, "knowledge", "search", dict(args, limit=10))
-            partial = response.get("partial", False)
+            partial = bool(response.get("partial", False))
+            degraded = bool(response.get("degraded", False))
+            embedding_fallback = bool(response.get("embedding_fallback", False))
+            if "failed_categories" in response:
+                failed_categories = response["failed_categories"]
+            if "timed_out_categories" in response:
+                timed_out_categories = response["timed_out_categories"]
             if isinstance(response.get("explanation"), dict):
                 upstream_explanation = response["explanation"]
             args = dict(args, results=response["results"], ms=int((time.monotonic()-started)*1000))
@@ -346,8 +396,16 @@ async def execute(actor, grant, tool, action, args):
             if isinstance(focus_explanation, dict):
                 merged.update(focus_explanation)
             result["explanation"] = merged
-        if partial:
+        if partial or degraded or embedding_fallback:
             result["partial"] = True
+        if degraded or embedding_fallback:
+            result["degraded"] = True
+        if embedding_fallback:
+            result["embedding_fallback"] = True
+        if failed_categories is not None:
+            result["failed_categories"] = failed_categories
+        if timed_out_categories is not None:
+            result["timed_out_categories"] = timed_out_categories
         return result
     if tool == "work":
         if action == "resume":
@@ -372,7 +430,7 @@ async def execute(actor, grant, tool, action, args):
                 raise ValueError
             return {"recorded": True}
         return await upstream("/ready" if action == "ready" else "/v1/queue-status")
-    cats = sorted(CATEGORIES.intersection(grant.get("categories", [])))
+    cats = granted_categories(grant)
     category = "emails" if action == "thread" else args.get("category")
     if not cats or (category is not None and category not in cats):
         raise HTTPException(403)
@@ -533,7 +591,7 @@ async def protect(request: Request, call_next):
 @app.get("/capabilities")
 async def capabilities(request: Request):
     actor, grant = identity(request)
-    return {"actor": actor, "categories": grant.get("categories", []),
+    return {"actor": actor, "categories": granted_categories(grant),
             "tools": describe(await FastMCP.list_tools(mcp), grant)}
 
 

@@ -260,7 +260,15 @@ export function createOfflineRequest(request) {
     }
 
     const result = await request(pathname, method, body, config);
-    if (cacheable && !result?.partial && result?.success !== false) await writeCache(key, result);
+    if (
+      cacheable &&
+      !result?.partial &&
+      !result?.degraded &&
+      !result?.embedding_fallback &&
+      result?.success !== false
+    ) {
+      await writeCache(key, result);
+    }
     return result;
   };
 }

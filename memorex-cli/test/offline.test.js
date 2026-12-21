@@ -441,3 +441,46 @@ test("CLI supports offline status --verbose, inspect, requeue --confirm, and hel
   );
   assert.deepEqual(statusAfterRequeue, { queued: [queued.id], quarantined: [], completed: [] });
 });
+
+test("createOfflineRequest never caches partial, degraded, or embedding_fallback recall responses", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-degraded-cache-test-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_CACHE_DIR", "MEMOREX_CACHE_TTL_SEC"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_CACHE_DIR = root;
+  process.env.MEMOREX_CACHE_TTL_SEC = "60";
+  const config = { url: "https://hub.example", token: "token-degraded" };
+
+  for (const [label, degradedResponse] of [
+    ["partial", { results: [{ id: "1" }], partial: true }],
+    ["degraded", { results: [{ id: "1" }], degraded: true }],
+    ["embedding_fallback", { results: [{ id: "1" }], embedding_fallback: true }],
+  ]) {
+    let calls = 0;
+    const wrapped = createOfflineRequest(async () => {
+      calls += 1;
+      if (calls === 1) return degradedResponse;
+      return { results: [{ id: "fresh" }] };
+    });
+    const body = { profile: "coding", compact: true, categories: ["agent"], query: `q-${label}` };
+
+    const first = await wrapped("/v1/recall", "POST", body, config);
+    assert.deepEqual(first, degradedResponse);
+
+    // Next online call after recovery must hit backend instead of serving stale degraded cache.
+    const second = await wrapped("/v1/recall", "POST", body, config);
+    assert.deepEqual(second, { results: [{ id: "fresh" }] });
+    assert.equal(calls, 2, `expected backend call after recovery for ${label}`);
+
+    // Now that a healthy response was returned, offline mode serves the fresh cached response.
+    process.env.MEMOREX_OFFLINE = "1";
+    const cached = await wrapped("/v1/recall", "POST", body, config);
+    delete process.env.MEMOREX_OFFLINE;
+    assert.deepEqual(cached, { results: [{ id: "fresh" }] });
+    assert.equal(calls, 2);
+  }
+});

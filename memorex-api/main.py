@@ -3750,10 +3750,13 @@ def _lexical_fallback_multi(
                 category = task_futures[future]
                 try:
                     lex_rows, lex_diag = future.result()
-                    if lex_diag.get("lexical_timed_out"):
+                    lex_timed_out = bool(lex_diag.get("lexical_timed_out"))
+                    bud_timed_out = bool(lex_diag.get("budget_timed_out"))
+                    if lex_timed_out:
                         lexical_timed_out = True
-                    if lex_diag.get("budget_timed_out"):
+                    if bud_timed_out:
                         budget_timed_out = True
+                    if lex_timed_out or bud_timed_out:
                         continue
                     if lex_rows:
                         category_rows[category] = lex_rows
@@ -3893,7 +3896,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                             fetch_limit,
                             recency_decay=data.recency_decay,
                             explain=data.explain,
-                            diagnostics=search_diag if data.explain else None,
+                            diagnostics=search_diag,
                         )
                         results = _hydrate_search_stage1(
                             results,
@@ -3925,7 +3928,8 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
             )
         results = _truncate_result_documents(results, data.document_max_chars)
 
-        response: Dict[str, Any] = {"success": True, "results": results}
+        partial = bool(embedding_fallback or search_diag.get("lexical_timed_out"))
+        response: Dict[str, Any] = {"success": True, "results": results, "partial": partial}
         if embedding_fallback:
             response["degraded"] = True
             response["embedding_fallback"] = True
@@ -4151,16 +4155,16 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                                 if not task_diag.get("budget_timed_out"):
                                     completed_categories.add(category)
                             elif kind == "vector_only":
-                                if rows_or_results:
+                                if rows_or_results and not state.get("failed"):
                                     state["rows"].extend(rows_or_results)
-                                if not task_diag.get("budget_timed_out"):
+                                if not task_diag.get("budget_timed_out") and not state.get("failed"):
                                     completed_categories.add(category)
                             elif kind == "vector":
-                                if rows_or_results:
+                                if rows_or_results and not state.get("failed"):
                                     state["rows"].extend(rows_or_results)
                                 state["vector_done"] = True
                             elif kind == "lexical":
-                                if rows_or_results:
+                                if rows_or_results and not state.get("failed"):
                                     state["rows"].extend(rows_or_results)
                                 state["lexical_done"] = True
                         except HTTPException:
@@ -4171,6 +4175,8 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                             logger.warning("Search category %s timed out after budget expired", category)
                         except Exception as exc:
                             state["failed"] = True
+                            if "rows" in state:
+                                state["rows"].clear()
                             failed_set.add(category)
                             logger.warning("Search failed for category=%s: %s", category, type(exc).__name__)
 
@@ -4192,7 +4198,13 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
 
             for category in categories:
                 state = category_states.get(category)
-                if state and state.get("mode") in {"parallel", "vector_only"} and state.get("rows"):
+                if (
+                    state
+                    and state.get("mode") in {"parallel", "vector_only"}
+                    and not state.get("failed")
+                    and category not in failed_set
+                    and state.get("rows")
+                ):
                     combined.extend(
                         combine_candidates(
                             category,
