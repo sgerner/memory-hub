@@ -159,6 +159,9 @@ services:
       GEMINI_RETRY_SLEEP_SECONDS: ${GEMINI_RETRY_SLEEP_SECONDS:-2}
       EMBEDDING_PROCESSING_TIMEOUT_SECONDS: ${EMBEDDING_PROCESSING_TIMEOUT_SECONDS:-900}
       EMBED_CHUNK_SIZE: ${EMBED_CHUNK_SIZE:-1500}
+      # Ollama runs one embedding at a time, so a large batch blocks searches
+      # until it finishes. Batching was no faster on a GTX 1660 Ti.
+      EMBED_BATCH_SIZE: ${EMBED_BATCH_SIZE:-1}
       EMBED_CHUNK_OVERLAP: ${EMBED_CHUNK_OVERLAP:-150}
       EMBED_RETRY_MIN_CHUNK: ${EMBED_RETRY_MIN_CHUNK:-256}
       REDIS_URL: ${REDIS_URL:-redis://search-cache:6379/0}
