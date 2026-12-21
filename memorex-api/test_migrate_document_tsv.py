@@ -133,6 +133,10 @@ class MigrateDocumentTsvTests(unittest.TestCase):
         self.assertIn("BEGIN", sqls)
         self.assertIn("COMMIT", sqls)
         self.assertTrue(any(sql == "SET LOCAL lock_timeout = %s" and params == ("5s",) for sql, params in db.executed))
+        statements = [sql for sql, _ in db.executed]
+        serial = statements.index("SET LOCAL max_parallel_maintenance_workers = 0")
+        alter = next(i for i, sql in enumerate(statements) if sql.startswith("ALTER TABLE"))
+        self.assertLess(serial, alter)
         alter_idx = next(i for i, sql in enumerate(sqls) if "ALTER TABLE memory_agent ADD COLUMN" in sql)
         create_idx = next(i for i, sql in enumerate(sqls) if "CREATE INDEX CONCURRENTLY memory_agent_document_tsv_gin_idx" in sql)
         self.assertLess(alter_idx, create_idx)

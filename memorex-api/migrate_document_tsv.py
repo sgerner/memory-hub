@@ -298,6 +298,10 @@ def migrate_table(
                     cur.execute("BEGIN")
                     try:
                         cur.execute("SET LOCAL lock_timeout = %s", (validated_timeout,))
+                        # The rewrite rebuilds every index. A parallel HNSW build needs shared
+                        # memory the size of maintenance_work_mem, which exceeds the 64 MB
+                        # /dev/shm Docker gives containers by default.
+                        cur.execute("SET LOCAL max_parallel_maintenance_workers = 0")
                         cur.execute(sql)
                         cur.execute("COMMIT")
                     except Exception:
