@@ -346,14 +346,62 @@ def _candidate_grounding(cand: Dict[str, Any], terms: list[str]) -> tuple[bool, 
 
 MAX_PINNED_EXACT_NAMES = 2
 
-def _pin_exact_names(rows: list[Dict[str, Any]], limit: int) -> list[Dict[str, Any]]:
-    """Lead with a few code hits containing a name from the query.
+def _pin_exact_names(
+    rows: list[Dict[str, Any]],
+    limit: int,
+    *,
+    pinned_ids: Optional[set[int]] = None,
+) -> list[Dict[str, Any]]:
+    """Lead with exact-name code hits for code queries, or scope them in multi-category recall.
 
     The cross-encoder reads only the start of each file, so it cannot see most of them.
     """
-    pinned = [row for row in rows if row.get("_exact_name")][:MAX_PINNED_EXACT_NAMES]
-    pinned_ids = {id(row) for row in pinned}
-    return (pinned + [row for row in rows if id(row) not in pinned_ids])[:limit]
+    if limit <= 0 or not rows:
+        return []
+    exact_rows = [
+        row
+        for row in rows
+        if row.get("_exact_name") and row.get("category") in (None, "code")
+    ]
+    if not exact_rows:
+        return rows[:limit]
+
+    has_non_code = any(row.get("category") not in (None, "code") for row in rows)
+    if not has_non_code:
+        max_pins = min(MAX_PINNED_EXACT_NAMES, max(1, limit // 2))
+        pinned = exact_rows[:max_pins]
+        selected_pinned_ids = {id(row) for row in pinned}
+        if pinned_ids is not None:
+            pinned_ids.update(selected_pinned_ids)
+        return (pinned + [row for row in rows if id(row) not in selected_pinned_ids])[:limit]
+
+    # Multi-category recall: never let exact-name code hits displace top non-code
+    # memories. Pin within existing code slots in the top window, or reserve at
+    # most one tail slot when limit >= 2 and no code row made the top window.
+    result = list(rows[:limit])
+    code_indices = [idx for idx, row in enumerate(result) if row.get("category") == "code"]
+    if code_indices:
+        max_pins = min(MAX_PINNED_EXACT_NAMES, len(code_indices))
+        pinned = exact_rows[:max_pins]
+        selected_pinned_ids = {id(row) for row in pinned}
+        remaining_code = [
+            row
+            for row in result
+            if row.get("category") == "code" and id(row) not in selected_pinned_ids
+        ]
+        code_replacement = (pinned + remaining_code)[: len(code_indices)]
+        for idx, row in zip(code_indices, code_replacement):
+            result[idx] = row
+        if pinned_ids is not None:
+            pinned_ids.update(selected_pinned_ids)
+        return result
+
+    if limit >= 2:
+        pinned_row = exact_rows[0]
+        result[-1] = pinned_row
+        if pinned_ids is not None:
+            pinned_ids.add(id(pinned_row))
+    return result
 
 
 def rerank_candidates(
@@ -429,7 +477,12 @@ def rerank_candidates(
             )
             candidates = grounded
 
-    sliced = _pin_exact_names(candidates, limit)
+    pinned_ids: set[int] = set()
+    sliced = _pin_exact_names(candidates, limit, pinned_ids=pinned_ids)
+    if explain and pinned_ids:
+        for cand in sliced:
+            if id(cand) in pinned_ids:
+                cand.setdefault("explanation", {})["exact_name_pinned"] = True
     for cand in candidates:
         cand.pop("_exact_name", None)
     if explain and not reranker_applied:
@@ -2275,9 +2328,12 @@ def build_lexical_tsquery(query_text: str) -> str:
     terms = [term for term in terms if not _is_short_ascii_term(term)] or terms
     return " | ".join(term if _is_short_ascii_term(term) else f"{term}:*" for term in terms)
 
-# Names joined by punctuation (snake_case, main.py, install-plugins) or written in camelCase.
+# Code identifiers: snake_case, slash paths, dotted names with letters (allowing hyphens inside
+# paths/filenames like scripts/pilot-jobs.sh), or camelCase. Rejects standalone hyphenated prose
+# (read-only), ISO dates (2026-12-21), and numeric versions (3.12).
 CODE_IDENTIFIER_PATTERN = re.compile(
-    r"[A-Za-z0-9]+(?:[_./-]+[A-Za-z0-9]+)+|[A-Za-z]*[a-z][A-Z][A-Za-z0-9]*"
+    r"(?=[0-9_./-]*[A-Za-z])[A-Za-z0-9]+(?:-+[A-Za-z0-9]+)*[_./]+[A-Za-z0-9]+(?:[_./-]+[A-Za-z0-9]+)*"
+    r"|[A-Za-z]*[a-z][A-Z][A-Za-z0-9]*"
 )
 
 def build_identifier_tsquery(query_text: str) -> str:
@@ -2588,10 +2644,20 @@ def _build_category_search_plan(
 
     resolved_tsquery = build_lexical_tsquery(query_text) if lexical_tsquery is None else lexical_tsquery
     exact_name_sql = ""
+    exact_name_tsquery: Optional[str] = None
     if category == "code":
         if identifier_tsquery := build_identifier_tsquery(query_text):
-            resolved_tsquery = identifier_tsquery
-            exact_name_sql = ", TRUE AS _exact_name"
+            if emb_str:
+                resolved_tsquery = identifier_tsquery
+                exact_name_sql = ", TRUE AS _exact_name"
+            else:
+                fallback_tsquery = build_lexical_tsquery(CODE_IDENTIFIER_PATTERN.sub(" ", query_text or ""))
+                if fallback_tsquery:
+                    resolved_tsquery = f"{identifier_tsquery} | {fallback_tsquery}"
+                    exact_name_tsquery = identifier_tsquery
+                else:
+                    resolved_tsquery = identifier_tsquery
+                    exact_name_sql = ", TRUE AS _exact_name"
         elif emb_str:
             # Any-word matches cover much of the code table and add little to vector results.
             resolved_tsquery = resolved_tsquery.replace(" | ", " & ")
@@ -2600,30 +2666,64 @@ def _build_category_search_plan(
     lexical_params: list[Any] = []
     if run_lexical:
         if _use_document_tsv_lexical_query(table_name, existing_cols):
-            lexical_query = f"""
-                SELECT t.id, t.created_at,
-                       NULL::double precision AS distance,
-                       ts_rank_cd(t.document_tsv, q) AS lexical_rank{exact_name_sql}
-                FROM {table_name} t
-                CROSS JOIN to_tsquery('simple', %s) AS q
-                {where_sql}
-                {"AND" if where_sql else "WHERE"} t.document_tsv @@ q
-                ORDER BY lexical_rank DESC
-                LIMIT %s
-            """
-            lexical_params = [resolved_tsquery] + where_vals + [lexical_limit]
+            if exact_name_tsquery is not None:
+                lexical_query = f"""
+                    SELECT t.id, t.created_at,
+                           NULL::double precision AS distance,
+                           ts_rank_cd(t.document_tsv, q) AS lexical_rank,
+                           (t.document_tsv @@ exact_q) AS _exact_name
+                    FROM {table_name} t
+                    CROSS JOIN to_tsquery('simple', %s) AS q
+                    CROSS JOIN to_tsquery('simple', %s) AS exact_q
+                    {where_sql}
+                    {"AND" if where_sql else "WHERE"} t.document_tsv @@ q
+                    ORDER BY lexical_rank DESC
+                    LIMIT %s
+                """
+                lexical_params = [resolved_tsquery, exact_name_tsquery] + where_vals + [lexical_limit]
+            else:
+                lexical_query = f"""
+                    SELECT t.id, t.created_at,
+                           NULL::double precision AS distance,
+                           ts_rank_cd(t.document_tsv, q) AS lexical_rank{exact_name_sql}
+                    FROM {table_name} t
+                    CROSS JOIN to_tsquery('simple', %s) AS q
+                    {where_sql}
+                    {"AND" if where_sql else "WHERE"} t.document_tsv @@ q
+                    ORDER BY lexical_rank DESC
+                    LIMIT %s
+                """
+                lexical_params = [resolved_tsquery] + where_vals + [lexical_limit]
         else:
-            lexical_query = f"""
-                SELECT id, created_at,
-                       NULL::double precision AS distance,
-                       ts_rank_cd(to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})), to_tsquery('simple', %s)) AS lexical_rank{exact_name_sql}
-                FROM {table_name} t
-                {where_sql}
-                {"AND" if where_sql else "WHERE"} to_tsquery('simple', %s) @@ to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS}))
-                ORDER BY lexical_rank DESC
-                LIMIT %s
-            """
-            lexical_params = [resolved_tsquery] + where_vals + [resolved_tsquery, lexical_limit]
+            if exact_name_tsquery is not None:
+                lexical_query = f"""
+                    SELECT id, created_at,
+                           NULL::double precision AS distance,
+                           ts_rank_cd(to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})), to_tsquery('simple', %s)) AS lexical_rank,
+                           (to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})) @@ to_tsquery('simple', %s)) AS _exact_name
+                    FROM {table_name} t
+                    {where_sql}
+                    {"AND" if where_sql else "WHERE"} to_tsquery('simple', %s) @@ to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS}))
+                    ORDER BY lexical_rank DESC
+                    LIMIT %s
+                """
+                lexical_params = (
+                    [resolved_tsquery, exact_name_tsquery]
+                    + where_vals
+                    + [resolved_tsquery, lexical_limit]
+                )
+            else:
+                lexical_query = f"""
+                    SELECT id, created_at,
+                           NULL::double precision AS distance,
+                           ts_rank_cd(to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})), to_tsquery('simple', %s)) AS lexical_rank{exact_name_sql}
+                    FROM {table_name} t
+                    {where_sql}
+                    {"AND" if where_sql else "WHERE"} to_tsquery('simple', %s) @@ to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS}))
+                    ORDER BY lexical_rank DESC
+                    LIMIT %s
+                """
+                lexical_params = [resolved_tsquery] + where_vals + [resolved_tsquery, lexical_limit]
 
     return _CategorySearchPlan(
         category=category,

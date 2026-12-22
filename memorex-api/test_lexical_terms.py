@@ -149,8 +149,13 @@ class SearchPipelineTests(unittest.TestCase):
             "SEARCH_TOTAL_BUDGET_MS": "'search_total_budget_ms'",
             "getUserName or getUserName in main.py": "'getusername' | 'main.py'",
             "scripts/pilot-jobs.sh": "'scripts/pilot-jobs.sh'",
+            "pilot-jobs.sh in memorex-api/main.py": "'pilot-jobs.sh' | 'memorex-api/main.py'",
             "main.search_multi(limit=5)": "'main.search_multi'",
             "Retry when GPU is down.": "",
+            "read-only multi-category cross-encoder": "",
+            "This mode is read-only.": "",
+            "release on 2026-12-21 with python 3.12 and 3.12.1": "",
+            "date 2026/12/21 and count 1_000": "",
             "x_y'); DROP TABLE memory_code; --": "'x_y' | 'memory_code'",
             "": "",
         }
@@ -159,18 +164,90 @@ class SearchPipelineTests(unittest.TestCase):
                 self.assertEqual(main.build_identifier_tsquery(query), expected)
 
     def test_only_code_plans_use_identifier_phrases(self):
-        def tsquery(category, query, embedding="[0.1]"):
-            plan = main._build_category_search_plan(
-                category, f"memory_{category}", {"id", "document", "created_at"}, True,
-                query, embedding, 5, None,
+        def plan_for(category, query, embedding="[0.1]", cols=None, metadata=None):
+            return main._build_category_search_plan(
+                category,
+                f"memory_{category}",
+                cols or {"id", "document", "created_at"},
+                True,
+                query,
+                embedding,
+                5,
+                metadata,
             )
-            return plan.lexical_params[0]
+
+        def tsquery(category, query, embedding="[0.1]"):
+            return plan_for(category, query, embedding).lexical_params[0]
 
         self.assertEqual(tsquery("code", "find user_auth_token"), "'user_auth_token'")
         self.assertEqual(tsquery("agent", "user_auth_token"), "user:* | auth:* | token:*")
         self.assertEqual(tsquery("agent", "retry policy"), "retry:* | policy:*")
         self.assertEqual(tsquery("code", "retry policy"), "retry:* & policy:*")
         self.assertEqual(tsquery("code", "retry policy", embedding=""), "retry:* | policy:*")
+
+        # Hyphenated prose, dates, and numeric versions do not trigger identifier override or _exact_name.
+        prose_plan = plan_for("code", "read-only multi-category 2026-12-21 python 3.12")
+        self.assertEqual(
+            prose_plan.lexical_params[0],
+            "read:* & only:* & multi:* & category:* & 2026:* & python:*",
+        )
+        self.assertNotIn("_exact_name", prose_plan.lexical_query)
+
+        prose_fallback = plan_for("code", "read-only multi-category 2026-12-21 python 3.12", embedding="")
+        self.assertEqual(
+            prose_fallback.lexical_params[0],
+            "read:* | only:* | multi:* | category:* | 2026:* | python:*",
+        )
+        self.assertNotIn("_exact_name", prose_fallback.lexical_query)
+
+        # With embeddings present, identifier queries keep narrow identifier-only scan and TRUE AS _exact_name.
+        emb_id_plan = plan_for(
+            "code",
+            "retry policy in main.py",
+            embedding="[0.1]",
+            cols={"id", "document", "document_tsv", "created_at"},
+        )
+        self.assertEqual(emb_id_plan.lexical_params[0], "'main.py'")
+        self.assertIn("TRUE AS _exact_name", emb_id_plan.lexical_query)
+
+        # Lexical-only fallback preserves non-identifier terms and computes _exact_name via PostgreSQL match.
+        fallback_tsv = plan_for(
+            "code",
+            "retry policy in main.py",
+            embedding="",
+            cols={"id", "document", "document_tsv", "created_at", "project"},
+            metadata={"project": "alpha"},
+        )
+        self.assertEqual(fallback_tsv.lexical_params[0], "'main.py' | retry:* | policy:*")
+        self.assertEqual(fallback_tsv.lexical_params[1], "'main.py'")
+        self.assertEqual(fallback_tsv.lexical_params[2], "alpha")
+        self.assertNotIn("TRUE AS _exact_name", fallback_tsv.lexical_query)
+        self.assertIn("CROSS JOIN to_tsquery('simple', %s) AS exact_q", fallback_tsv.lexical_query)
+        self.assertIn("(t.document_tsv @@ exact_q) AS _exact_name", fallback_tsv.lexical_query)
+
+        fallback_inline = plan_for(
+            "code",
+            "retry policy in main.py",
+            embedding="",
+            cols={"id", "document", "created_at", "project"},
+            metadata={"project": "alpha"},
+        )
+        self.assertEqual(fallback_inline.lexical_params[0], "'main.py' | retry:* | policy:*")
+        self.assertEqual(fallback_inline.lexical_params[1], "'main.py'")
+        self.assertEqual(fallback_inline.lexical_params[2], "alpha")
+        self.assertEqual(fallback_inline.lexical_params[3], "'main.py' | retry:* | policy:*")
+        self.assertNotIn("TRUE AS _exact_name", fallback_inline.lexical_query)
+        self.assertIn("@@ to_tsquery('simple', %s)) AS _exact_name", fallback_inline.lexical_query)
+
+        # Identifier-only fallback without extra terms keeps identifier_tsquery and TRUE AS _exact_name.
+        id_only_fallback = plan_for(
+            "code",
+            "where is user_auth_token",
+            embedding="",
+            cols={"id", "document", "document_tsv", "created_at"},
+        )
+        self.assertEqual(id_only_fallback.lexical_params[0], "'user_auth_token'")
+        self.assertIn("TRUE AS _exact_name", id_only_fallback.lexical_query)
 
     def test_build_lexical_tsquery_splits_snake_case(self):
         self.assertEqual(

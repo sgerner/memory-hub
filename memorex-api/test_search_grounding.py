@@ -231,9 +231,120 @@ class GroundingMatcherTests(unittest.TestCase):
         model = mock.Mock()
         model.predict.return_value = [-9.0, -9.0, 3.0, 2.0, 1.0]
         with mock.patch.object(main, "reranker_model", model):
-            ranked = main.rerank_candidates("budget_ms", combined, 4)
+            ranked = main.rerank_candidates("budget_ms", combined, 4, explain=True)
         self.assertEqual([row["id"] for row in ranked], [10, 11, 1, 2])
         self.assertFalse(any("_exact_name" in row for row in ranked))
+        self.assertTrue(ranked[0]["explanation"]["exact_name_pinned"])
+        self.assertTrue(ranked[1]["explanation"]["exact_name_pinned"])
+        self.assertNotIn("exact_name_pinned", ranked[2]["explanation"])
+        self.assertNotIn("exact_name_pinned", ranked[3]["explanation"])
+
+    def test_single_category_code_pinning_scales_with_limit(self):
+        def make_code_candidates():
+            return [
+                {"id": 1, "category": "code", "document": "semantic hit 1", "score": 0.9, "distance": 0.1, "lexical_rank": 0.0},
+                {"id": 2, "category": "code", "document": "semantic hit 2", "score": 0.8, "distance": 0.2, "lexical_rank": 0.0},
+                {"id": 10, "category": "code", "document": "deep symbol 1", "score": 0.2, "distance": None, "lexical_rank": 0.1, "_exact_name": True},
+                {"id": 11, "category": "code", "document": "deep symbol 2", "score": 0.1, "distance": None, "lexical_rank": 0.1, "_exact_name": True},
+            ]
+
+        model = mock.Mock()
+        model.predict.return_value = [4.0, 3.0, -4.0, -5.0]
+        with mock.patch.object(main, "reranker_model", model):
+            ranked_1 = main.rerank_candidates("budget_ms", make_code_candidates(), 1, explain=True)
+            ranked_2 = main.rerank_candidates("budget_ms", make_code_candidates(), 2, explain=True)
+            ranked_3 = main.rerank_candidates("budget_ms", make_code_candidates(), 3, explain=True)
+            ranked_4 = main.rerank_candidates("budget_ms", make_code_candidates(), 4, explain=True)
+
+        self.assertEqual([r["id"] for r in ranked_1], [10])
+        self.assertEqual([r["id"] for r in ranked_2], [10, 1])
+        self.assertEqual([r["id"] for r in ranked_3], [10, 1, 2])
+        self.assertEqual([r["id"] for r in ranked_4], [10, 11, 1, 2])
+        self.assertTrue(ranked_2[0]["explanation"]["exact_name_pinned"])
+        self.assertNotIn("exact_name_pinned", ranked_2[1]["explanation"])
+
+    def test_multi_category_exact_name_pinning_preserves_top_agent_hits_with_reranker(self):
+        def make_multi_candidates():
+            return [
+                {"id": 1, "category": "agent", "document": "top agent decision 1", "score": 0.95, "distance": 0.05, "lexical_rank": 0.8},
+                {"id": 2, "category": "agent", "document": "top agent decision 2", "score": 0.90, "distance": 0.10, "lexical_rank": 0.7},
+                {"id": 3, "category": "agent", "document": "top agent decision 3", "score": 0.85, "distance": 0.15, "lexical_rank": 0.6},
+                {"id": 10, "category": "code", "document": "code file 1", "score": 0.20, "distance": None, "lexical_rank": 0.2, "_exact_name": True},
+                {"id": 11, "category": "code", "document": "code file 2", "score": 0.15, "distance": None, "lexical_rank": 0.1, "_exact_name": True},
+            ]
+
+        model = mock.Mock()
+        model.predict.return_value = [4.0, 3.5, 3.0, -3.0, -3.5]
+        with mock.patch.object(main, "reranker_model", model):
+            ranked_1 = main.rerank_candidates("budget_ms", make_multi_candidates(), 1, explain=True)
+            ranked_2 = main.rerank_candidates("budget_ms", make_multi_candidates(), 2, explain=True)
+            ranked_3 = main.rerank_candidates("budget_ms", make_multi_candidates(), 3, explain=True)
+
+        # limit=1: top non-code memory is never evicted.
+        self.assertEqual([(r["category"], r["id"]) for r in ranked_1], [("agent", 1)])
+        self.assertNotIn("exact_name_pinned", ranked_1[0]["explanation"])
+
+        # limit=2: top non-code memory stays #1; at most one tail slot for exact code hit.
+        self.assertEqual([(r["category"], r["id"]) for r in ranked_2], [("agent", 1), ("code", 10)])
+        self.assertNotIn("exact_name_pinned", ranked_2[0]["explanation"])
+        self.assertTrue(ranked_2[1]["explanation"]["exact_name_pinned"])
+
+        # limit=3 (MCP default): top 2 agent memories stay #1 and #2; 1 tail slot for exact code hit.
+        self.assertEqual(
+            [(r["category"], r["id"]) for r in ranked_3],
+            [("agent", 1), ("agent", 2), ("code", 10)],
+        )
+        self.assertNotIn("exact_name_pinned", ranked_3[0]["explanation"])
+        self.assertNotIn("exact_name_pinned", ranked_3[1]["explanation"])
+        self.assertTrue(ranked_3[2]["explanation"]["exact_name_pinned"])
+        self.assertFalse(any("_exact_name" in r for r in ranked_3))
+
+    def test_multi_category_exact_name_pinning_reranker_disabled(self):
+        rows = [
+            {"id": 1, "category": "agent", "distance": 0.05, "lexical_rank": 0.9, "created_at": None},
+            {"id": 2, "category": "agent", "distance": 0.10, "lexical_rank": 0.8, "created_at": None},
+            {"id": 3, "category": "agent", "distance": 0.15, "lexical_rank": 0.7, "created_at": None},
+            {"id": 10, "category": "code", "distance": None, "lexical_rank": 0.2, "created_at": None, "_exact_name": True},
+            {"id": 11, "category": "code", "distance": None, "lexical_rank": 0.1, "created_at": None, "_exact_name": True},
+        ]
+        with mock.patch.object(main, "reranker_model", None):
+            for limit, expected in (
+                (1, [("agent", 1)]),
+                (2, [("agent", 1), ("code", 10)]),
+                (3, [("agent", 1), ("agent", 2), ("code", 10)]),
+            ):
+                with self.subTest(limit=limit):
+                    combined = main.combine_candidates("multi", rows, limit=limit, explain=True)
+                    for cand in combined:
+                        cand["document"] = f"doc {cand['category']} {cand['id']}"
+                    ranked = main.rerank_candidates("budget_ms", combined, limit=limit, explain=True)
+                    self.assertEqual([(r["category"], r["id"]) for r in ranked], expected)
+                    self.assertFalse(any("_exact_name" in r for r in ranked))
+                    if limit >= 2:
+                        self.assertTrue(ranked[-1]["explanation"]["exact_name_pinned"])
+                        self.assertNotIn("exact_name_pinned", ranked[0]["explanation"])
+                    else:
+                        self.assertNotIn("exact_name_pinned", ranked[0]["explanation"])
+
+    def test_multi_category_pins_within_existing_code_slots_without_moving_non_code(self):
+        candidates = [
+            {"id": 1, "category": "agent", "document": "agent 1", "score": 0.95, "distance": 0.05, "lexical_rank": 0.8},
+            {"id": 20, "category": "code", "document": "semantic code", "score": 0.85, "distance": 0.10, "lexical_rank": 0.0},
+            {"id": 2, "category": "agent", "document": "agent 2", "score": 0.80, "distance": 0.15, "lexical_rank": 0.7},
+            {"id": 10, "category": "code", "document": "deep exact code", "score": 0.10, "distance": None, "lexical_rank": 0.2, "_exact_name": True},
+        ]
+        model = mock.Mock()
+        model.predict.return_value = [4.0, 3.0, 2.0, -3.0]
+        with mock.patch.object(main, "reranker_model", model):
+            ranked = main.rerank_candidates("budget_ms", candidates, 3, explain=True)
+
+        self.assertEqual(
+            [(r["category"], r["id"]) for r in ranked],
+            [("agent", 1), ("code", 10), ("agent", 2)],
+        )
+        self.assertNotIn("exact_name_pinned", ranked[0]["explanation"])
+        self.assertTrue(ranked[1]["explanation"]["exact_name_pinned"])
+        self.assertNotIn("exact_name_pinned", ranked[2]["explanation"])
 
     def test_build_lexical_tsquery_unchanged_by_term_refactor(self):
         self.assertEqual(
