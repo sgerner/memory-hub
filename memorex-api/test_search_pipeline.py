@@ -4451,7 +4451,8 @@ def test_search_runs_vector_and_lexical_in_parallel_and_falls_back_when_headroom
     assert not any("SAVEPOINT" in s for s in vector_trace)
     assert not any("SAVEPOINT" in s for s in lexical_trace)
     assert [s for s in lexical_trace if s.startswith("SET LOCAL")] == [
-        f"SET LOCAL statement_timeout = {main.SEARCH_LEXICAL_TIMEOUT_MS}"
+        f"SET LOCAL statement_timeout = {main.SEARCH_LEXICAL_TIMEOUT_MS}",
+        main.LEXICAL_PARALLEL_SQL,
     ]
     assert [s for s in vector_trace if s.startswith("SET LOCAL")] == [
         f"SET LOCAL hnsw.ef_search = {main.HNSW_EF_SEARCH}"
@@ -4579,8 +4580,9 @@ def test_search_multi_runs_vector_and_lexical_in_parallel_without_savepoints_or_
     assert len(vector_set_locals) == 1
     assert "SET LOCAL statement_timeout =" in vector_set_locals[0]
     assert f"SET LOCAL hnsw.ef_search = {main.HNSW_EF_SEARCH}" in vector_set_locals[0]
-    assert len(lexical_set_locals) == 1
+    assert len(lexical_set_locals) == 2
     assert lexical_set_locals[0].startswith("SET LOCAL statement_timeout = ")
+    assert lexical_set_locals[1] == main.LEXICAL_PARALLEL_SQL
     assert not any("SAVEPOINT" in s for s in vector_trace)
     assert not any("SAVEPOINT" in s for s in lexical_trace)
 
