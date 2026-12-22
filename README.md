@@ -262,6 +262,8 @@ docker compose --profile remote-update up -d memory-hub-updater
 
 The updater includes services behind `local-backend`, `local-db`, and `local-ollama` by default. Set `MEMORY_HUB_UPDATE_SERVICES` only when you intentionally want a narrower rebuild set.
 
+The updater also rebuilds [Personal Hub](docs/personal.md) when `HUB_HOME` is set in `.env`. Set `HUB_VAULT` there too if you use file proposals, and `HUB_UID`/`HUB_GID` if the service does not run as 1000.
+
 ## Runtime data layout
 
 The stack expects the following structure under `MEMORY_DATA_DIR`:

@@ -72,6 +72,20 @@ rebuild_stack() {
   fi
 }
 
+# Personal Hub is a separate Compose project. Setting HUB_HOME in .env opts in.
+rebuild_personal() {
+  [ -n "${HUB_HOME:-}" ] || return 0
+  log "Rebuilding Personal Hub."
+  set -- -f compose.personal.yml
+  if [ -n "${HUB_VAULT:-}" ]; then
+    set -- "$@" -f compose.vault.yml
+  fi
+  if ! timeout "$command_timeout" docker compose -p hub-personal "$@" up -d --build --wait; then
+    log "Personal Hub rebuild failed or timed out."
+    return 1
+  fi
+}
+
 while :; do
   remote_output="$(timeout "$command_timeout" git ls-remote "$repo_url" "refs/heads/${branch}" 2>/dev/null || true)"
   remote_sha="$(printf '%s\n' "$remote_output" | awk 'NR==1 { print $1 }')"
@@ -82,7 +96,7 @@ while :; do
   elif [ -z "$local_sha" ]; then
     log "Local checkout missing HEAD; rebuilding from origin/${branch}."
     printf '%s\n' "$remote_sha" > "$pending_file"
-    if rebuild_stack; then
+    if rebuild_stack && rebuild_personal; then
       rm -f "$pending_file"
     else
       log "Update attempt failed; retrying in ${interval}s."
@@ -91,7 +105,7 @@ while :; do
   elif [ "$remote_sha" != "$local_sha" ] || [ -f "$pending_file" ]; then
     log "Detected new commit: ${remote_sha} (local ${local_sha})."
     printf '%s\n' "$remote_sha" > "$pending_file"
-    if rebuild_stack; then
+    if rebuild_stack && rebuild_personal; then
       rm -f "$pending_file"
     else
       log "Update attempt failed; retrying in ${interval}s."

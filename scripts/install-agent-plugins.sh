@@ -415,11 +415,18 @@ def main() -> int:
         if not isinstance(existing_plugins, list):
             raise ValueError(f"cannot update {path}: 'plugins' must be an array")
 
+        # Codex only finds local plugins by a path relative to the home directory.
+        plugin_dir = Path(os.path.abspath(bundle))
+        if plugin_dir.is_relative_to(Path.home()):
+            source_path = f"./{plugin_dir.relative_to(Path.home()).as_posix()}"
+        else:
+            source_path = str(plugin_dir)
+
         entry = {
             "name": "memory-hub",
             "source": {
                 "source": "local",
-                "path": os.path.abspath(bundle),
+                "path": source_path,
             },
             "policy": {
                 "installation": "AVAILABLE",
