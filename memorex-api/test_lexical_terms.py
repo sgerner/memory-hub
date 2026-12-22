@@ -101,10 +101,10 @@ class SearchPipelineTests(unittest.TestCase):
             main.build_lexical_tsquery("東京 データベース 検索"),
             "東京:* | データベース:* | 検索:*",
         )
-        # Single-character tokens and 2-character stop words are dropped; 2-char CJK keeps prefix wildcard while 2-char ASCII uses exact lexeme.
+        # Single characters and stop words are dropped; 2-char ASCII is not searched beside longer terms.
         self.assertEqual(
             main.build_lexical_tsquery("本 東京 go to api"),
-            "東京:* | go | api:*",
+            "東京:* | api:*",
         )
 
     def test_build_lexical_tsquery_retains_two_char_technical_terms_as_exact_lexemes(self):
@@ -116,7 +116,7 @@ class SearchPipelineTests(unittest.TestCase):
             "pr 42": "pr | 42",
             "v2 db": "v2 | db",
             "ai ml": "ai | ml",
-            "deploy go v2 to s3": "deploy:* | go | v2 | s3",
+            "deploy go v2 to s3": "deploy:*",
         }
         for query, expected in cases.items():
             with self.subTest(query=query):

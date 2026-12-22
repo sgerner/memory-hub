@@ -2254,10 +2254,11 @@ def _iter_lexical_tokens(text: str) -> Iterable[str]:
         yield text[start:]
 
 def build_lexical_tsquery(query_text: str) -> str:
-    return " | ".join(
-        term if _is_short_ascii_term(term) else f"{term}:*"
-        for term in _lexical_query_terms(query_text)
-    )
+    terms = _lexical_query_terms(query_text)
+    # Short words such as "re" or "id" match much of the email table and can push
+    # the whole query past its timeout, so search them only when nothing longer exists.
+    terms = [term for term in terms if not _is_short_ascii_term(term)] or terms
+    return " | ".join(term if _is_short_ascii_term(term) else f"{term}:*" for term in terms)
 
 def _finite_float_or_none(value: Any) -> Optional[float]:
     if value is None:
