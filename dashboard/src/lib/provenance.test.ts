@@ -198,3 +198,42 @@ test('emits both supersedes and superseded by tokens with cross-category prefix 
 		'superseded by: agent/#mem-98'
 	]);
 });
+
+test('provenanceTokens includes compact related count when valid related_to entries exist and omits otherwise', () => {
+	const synthesized = formatProvenance({
+		category: 'agent',
+		metadata: {
+			memory_kind: 'synthesis',
+			source: 'reflection_worker',
+			related_to: '["mem-4102", "mem-4108", "mem-4115"]'
+		}
+	});
+	assert.equal(synthesized, 'synthesis · source: reflection_worker · related: 3');
+
+	const mixedValidAndInvalid = provenanceTokens({
+		category: 'agent',
+		metadata: {
+			source: 'codex',
+			related_to: ['mem-1', '../bad', 'emails/e-2', 'agent/mem-1']
+		}
+	});
+	assert.deepEqual(mixedValidAndInvalid, ['source: codex', 'related: 2']);
+
+	const onlyMalformed = provenanceTokens({
+		category: 'agent',
+		metadata: {
+			source: 'codex',
+			related_to: ['../bad', 'unknown/123', 'not valid']
+		}
+	});
+	assert.deepEqual(onlyMalformed, ['source: codex']);
+
+	const emptyRelated = provenanceTokens({
+		category: 'agent',
+		metadata: {
+			source: 'codex',
+			related_to: '[]'
+		}
+	});
+	assert.deepEqual(emptyRelated, ['source: codex']);
+});

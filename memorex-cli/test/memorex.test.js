@@ -456,3 +456,44 @@ test("MCP plugin scripts keep compactRecall allowlist parity with memorex-cli", 
   assert.deepEqual(memoryHubPlugin, cliAllowlist);
   assert.deepEqual(antigravityPlugin, cliAllowlist);
 });
+
+test("memorex supersede forwards --related-to as related_to array and omits it when not set", async () => {
+  const gateway = await startMockGateway();
+  try {
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "supersede",
+      "agent",
+      "mem-100",
+      "Updated deployment checklist",
+      "--related-to",
+      "mem-4102,emails/e-99",
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+
+    assert.equal(gateway.requests.length, 1);
+    assert.equal(gateway.requests[0].method, "POST");
+    assert.equal(gateway.requests[0].url, "/v1/memories/supersede");
+    assert.deepEqual(gateway.requests[0].body.related_to, ["mem-4102", "emails/e-99"]);
+
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "supersede",
+      "agent",
+      "mem-100",
+      "Updated deployment checklist without links",
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+
+    assert.equal(gateway.requests.length, 2);
+    assert.equal("related_to" in gateway.requests[1].body, false);
+  } finally {
+    await gateway.close();
+  }
+});

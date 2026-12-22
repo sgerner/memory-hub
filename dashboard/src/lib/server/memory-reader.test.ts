@@ -455,3 +455,36 @@ test('malformed raw supersession metadata falls back to plain /history without l
 	const result = await data.historyStream;
 	assert.equal(result?.history?.brokenLink, true);
 });
+
+test('loadMemoryReader exposes parsed relatedLinks and excludes related_to from provenanceDetails', async () => {
+	const extra: Record<string, unknown> = {};
+	for (let i = 1; i <= 14; i += 1) {
+		extra[`a_field_${String(i).padStart(2, '0')}`] = `v${i}`;
+	}
+	const get: GatewayGet = async <T>(): Promise<T> =>
+		({
+			category: 'agent',
+			id: 'ref-9421',
+			document: 'Synthesized rollback patterns',
+			metadata: {
+				...extra,
+				memory_kind: 'synthesis',
+				source: 'reflection_worker',
+				related_to: JSON.stringify(['mem-4102', 'emails/e-77', '../invalid'])
+			}
+		}) as T;
+
+	const data = await loadMemoryReader(get, 'agent', 'ref-9421', params());
+	assert.deepEqual(
+		data.relatedLinks.map((link) => ({ label: link.label, href: link.href })),
+		[
+			{ label: 'agent / #mem-4102', href: '/memories/agent/mem-4102' },
+			{ label: 'emails / #e-77', href: '/memories/emails/e-77' },
+			{ label: '../invalid', href: null }
+		]
+	);
+	assert.equal(
+		data.provenanceDetails.some((detail) => detail.label.toLowerCase().includes('related')),
+		false
+	);
+});

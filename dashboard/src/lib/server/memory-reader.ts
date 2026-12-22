@@ -9,10 +9,12 @@ import {
 	normalizeMemory,
 	normalizeThread,
 	originalHref,
+	parseRelatedLinks,
 	parseThreadOffset,
 	supersessionTarget,
 	type Attachment,
 	type ReaderMemory,
+	type RelatedMemoryLink,
 	type RevisionHistory,
 	type ThreadPage
 } from '../memory-reader.ts';
@@ -33,6 +35,7 @@ export type MemoryReaderData = {
 	/** ISO string for <time datetime>, when the source date parses. */
 	dateTime: string | null;
 	originalPath: string;
+	relatedLinks: RelatedMemoryLink[];
 	provenanceDetails: ReturnType<typeof buildProvenanceDetails>;
 	isEmail: boolean;
 	/** Present only for emails; null when the thread request failed. */
@@ -174,6 +177,7 @@ export async function loadMemoryReader(
 		dateLabel: formatMemoryDate(memory),
 		dateTime: dateTimeOf(memory),
 		originalPath: originalHref(memory.category, memory.id),
+		relatedLinks: parseRelatedLinks(memory),
 		provenanceDetails: buildProvenanceDetails(memory),
 		isEmail,
 		thread,

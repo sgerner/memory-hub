@@ -1,4 +1,6 @@
-import { formatMemoryDate, parseMemoryDate } from './provenance.ts';
+import { formatMemoryDate, parseMemoryDate, parseRelatedLinks, type RelatedMemoryLink } from './provenance.ts';
+
+export { parseRelatedLinks, type RelatedMemoryLink };
 
 export const MEMORY_CATEGORIES = ['agent', 'emails', 'obsidian', 'documents', 'code'] as const;
 export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number];
@@ -293,7 +295,8 @@ export function buildProvenanceDetails(memory: ReaderMemory): ProvenanceDetail[]
 		'superseded_by_id',
 		'superseded_by_category',
 		'supersedes_id',
-		'supersedes_category'
+		'supersedes_category',
+		'related_to'
 	]);
 
 	const supersededBy = supersessionTarget(memory, 'superseded_by');

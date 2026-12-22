@@ -5684,6 +5684,108 @@ def test_recall_forwards_degraded_and_embedding_fallback_across_all_paths(monkey
         assert "embedding_fallback" not in healthy_multi
 
 
+def test_fastmcp_write_tools_forward_related_to_and_enforce_limit(monkeypatch):
+    module = app(monkeypatch)
+    mcp_headers = {
+        "Authorization": "Bearer gateway-test",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    with TestClient(module.app) as client:
+        store_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_store",
+                    "arguments": {
+                        "content": "Synthesized decision",
+                        "related_to": ["mem-4102", "emails/e-99"],
+                    },
+                },
+            },
+        )
+        assert store_resp.status_code == 200
+        assert not store_resp.json()["result"].get("isError")
+
+        patch_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_patch",
+                    "arguments": {
+                        "category": "agent",
+                        "memory_id": "mem-9000",
+                        "related_to": ["mem-4102", "mem-4108"],
+                    },
+                },
+            },
+        )
+        assert patch_resp.status_code == 200
+        assert not patch_resp.json()["result"].get("isError")
+
+        supersede_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_supersede",
+                    "arguments": {
+                        "previous_category": "agent",
+                        "previous_id": "mem-9000",
+                        "content": "Updated synthesized decision",
+                        "related_to": ["mem-4102", "mem-4108", "mem-4115"],
+                    },
+                },
+            },
+        )
+        assert supersede_resp.status_code == 200
+        assert not supersede_resp.json()["result"].get("isError")
+
+        too_many_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 204,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_store",
+                    "arguments": {
+                        "content": "Too many links",
+                        "related_to": [f"mem-{i}" for i in range(51)],
+                    },
+                },
+            },
+        )
+        assert too_many_resp.status_code == 200
+        assert too_many_resp.json()["result"].get("isError") is True
+
+    assert len(module.service.backend.calls) == 3
+    path0, payload0 = module.service.backend.calls[0]
+    assert path0 == "/remember"
+    assert payload0["related_to"] == ["mem-4102", "emails/e-99"]
+
+    path1, payload1 = module.service.backend.calls[1]
+    assert path1 == "/update"
+    assert payload1["related_to"] == ["mem-4102", "mem-4108"]
+
+    path2, payload2 = module.service.backend.calls[2]
+    assert path2 == "/supersede"
+    assert payload2["related_to"] == ["mem-4102", "mem-4108", "mem-4115"]
+
+
 
 
 
