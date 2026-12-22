@@ -345,3 +345,70 @@ test("render compacts explanation metadata in two stages under tight --max-token
     /increase --max-tokens to fit result metadata/,
   );
 });
+
+test("CLI recall --personal and context --personal forward --min-score and reject invalid values locally", async t => {
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    calls.push([req.url, req.headers.authorization, JSON.parse(data)]);
+    res.end(JSON.stringify({ results: [hit], searched_categories: ["code"] }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+
+  const url = "http://127.0.0.1:" + server.address().port;
+  const env = {
+    PATH: process.env.PATH,
+    MEMOREX_CONFIG: "/nonexistent/memorex/config.json",
+    HUB_AGENT_URL: url,
+    HUB_AGENT_TOKEN: "personal",
+  };
+  const run = (...args) => promisify(execFile)(process.execPath, [cli, ...args], { env });
+
+  for (const [cmd, expectedLimit] of [["recall", 3], ["context", 10]]) {
+    const start = calls.length;
+
+    await run(cmd, "query", "--personal");
+    assert.deepEqual(calls[start], [
+      "/tools/knowledge",
+      "Bearer personal",
+      { action: "search", args: { query: "query", limit: expectedLimit } },
+    ]);
+    assert.equal("min_score" in calls[start][2].args, false);
+
+    await run(cmd, "query", "--personal", "--min-score", "0.5");
+    assert.deepEqual(calls[start + 1], [
+      "/tools/knowledge",
+      "Bearer personal",
+      { action: "search", args: { query: "query", limit: expectedLimit, min_score: 0.5 } },
+    ]);
+
+    await run(cmd, "query", "--personal", "--min-score", "0");
+    assert.deepEqual(calls[start + 2], [
+      "/tools/knowledge",
+      "Bearer personal",
+      { action: "search", args: { query: "query", limit: expectedLimit, min_score: 0 } },
+    ]);
+
+    await run(cmd, "query", "--personal", "--min-score", "1");
+    assert.deepEqual(calls[start + 3], [
+      "/tools/knowledge",
+      "Bearer personal",
+      { action: "search", args: { query: "query", limit: expectedLimit, min_score: 1 } },
+    ]);
+
+    const sentBeforeErrors = calls.length;
+    await assert.rejects(run(cmd, "query", "--personal", "--min-score", "-0.1"), /between 0 and 1/);
+    await assert.rejects(run(cmd, "query", "--personal", "--min-score", "1.1"), /between 0 and 1/);
+    await assert.rejects(run(cmd, "query", "--personal", "--min-score", "abc"), /number/);
+    await assert.rejects(run(cmd, "query", "--personal", "--min-score", ""), /number/);
+    await assert.rejects(run(cmd, "query", "--personal", "--min-score", "   "), /number/);
+    await assert.rejects(run(cmd, "query", "--personal", "--project", "app"), /does not support --project/);
+    await assert.rejects(run(cmd, "query", "--personal", "--recency-decay", "0.2"), /does not support --recency-decay/);
+    await assert.rejects(run(cmd, "query", "--personal", "--filter", "tag:=:a"), /does not support --filter/);
+    await assert.rejects(run(cmd, "query", "--personal", "--full"), /does not support --full/);
+    assert.equal(calls.length, sentBeforeErrors);
+  }
+});
