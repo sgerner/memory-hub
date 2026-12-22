@@ -317,6 +317,7 @@ services:
       MEMORY_GATEWAY_CATEGORIES: ${MEMORY_GATEWAY_CATEGORIES-${MEMORY_CATEGORIES:-agent,emails,obsidian,documents,code}}
       MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-127.0.0.1:*,localhost:*,memory-agent-gateway:*}
       MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-}
+      EPHEMERAL_RECALL_DAYS: ${EPHEMERAL_RECALL_DAYS:-7}
     ports:
       - "${GATEWAY_PORT:-3112}:3112"
     networks:
