@@ -65,6 +65,14 @@ export type RecallExplanation = {
 	focus?: FocusExplanation | null;
 };
 
+export type RecallDegradationInput = {
+	partial?: boolean | null;
+	degraded?: boolean | null;
+	embedding_fallback?: boolean | null;
+	failed_categories?: ReadonlyArray<unknown> | null;
+	timed_out_categories?: ReadonlyArray<unknown> | null;
+};
+
 export type RecallMemory = {
 	category: string;
 	id: string;
@@ -174,29 +182,57 @@ function normalizeMatchSource(value: unknown, hasVectorDistance: boolean): strin
 	return hasVectorDistance ? 'vector' : 'lexical';
 }
 
+function cleanCategoryKeys(rawCategories: ReadonlyArray<unknown> | null | undefined): string[] {
+	if (!Array.isArray(rawCategories)) return [];
+	const seen = new Set<string>();
+	const unique: string[] = [];
+	for (const raw of rawCategories) {
+		if (typeof raw !== 'string') continue;
+		const trimmed = raw.trim();
+		if (!trimmed || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		unique.push(trimmed);
+	}
+	return unique;
+}
+
+function formatCategoryLabels(keys: string[]): string {
+	return keys.map((cat) => CATEGORY_LABELS[cat] ?? cat).join(', ');
+}
+
+/** One line naming why a recall was degraded, or null when it was healthy. */
+export function formatRecallDegradation(
+	input: RecallDegradationInput | null | undefined
+): string | null {
+	if (!input) return null;
+
+	const failed = cleanCategoryKeys(input.failed_categories);
+	const timedOut = cleanCategoryKeys(input.timed_out_categories);
+	const reasons: string[] = [];
+	if (input.embedding_fallback) reasons.push('lexical fallback (embeddings unavailable)');
+	if (failed.length) reasons.push(`failed: ${formatCategoryLabels(failed)}`);
+	if (timedOut.length) reasons.push(`timed out: ${formatCategoryLabels(timedOut)}`);
+
+	if (!reasons.length && !input.partial && !input.degraded) return null;
+	return reasons.length ? `Recall degraded: ${reasons.join(' · ')}` : 'Results may be incomplete';
+}
+
 function formatScope(scope: RecallScope | null | undefined): string | undefined {
 	if (!scope || typeof scope !== 'object') return undefined;
 
 	const parts: string[] = [];
 
 	if (Array.isArray(scope.categories)) {
-		const seen = new Set<string>();
-		const unique: string[] = [];
-		for (const raw of scope.categories) {
-			if (typeof raw !== 'string') continue;
-			const trimmed = raw.trim();
-			if (!trimmed || seen.has(trimmed)) continue;
-			seen.add(trimmed);
-			unique.push(trimmed);
-		}
+		const unique = cleanCategoryKeys(scope.categories);
 		if (unique.length > 0) {
+			const seen = new Set(unique);
 			const hasAllKnown =
 				unique.length === ALL_CATEGORY_KEYS.length &&
 				ALL_CATEGORY_KEYS.every((key) => seen.has(key));
 			if (hasAllKnown) {
 				parts.push('All categories');
 			} else {
-				parts.push(unique.map((cat) => CATEGORY_LABELS[cat] ?? cat).join(', '));
+				parts.push(formatCategoryLabels(unique));
 			}
 		}
 	}

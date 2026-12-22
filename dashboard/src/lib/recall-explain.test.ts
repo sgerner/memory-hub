@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
 	formatFocusDiagnostics,
+	formatRecallDegradation,
 	formatRecallDiagnostics,
 	formatScoreBreakdown,
 	getInactiveDropHintCount,
@@ -628,4 +629,41 @@ test('formatScoreBreakdown appends Grounding metric when grounded or grounding_c
 		grounding_coverage: null
 	});
 	assert.equal(singleWordOmitted.length, 5);
+});
+
+test('formatRecallDegradation returns null for healthy responses and formats specific degradation reasons', () => {
+	assert.equal(formatRecallDegradation(null), null);
+	assert.equal(formatRecallDegradation(undefined), null);
+	assert.equal(formatRecallDegradation({}), null);
+	assert.equal(
+		formatRecallDegradation({
+			partial: false,
+			degraded: false,
+			embedding_fallback: false,
+			failed_categories: [],
+			timed_out_categories: []
+		}),
+		null
+	);
+	assert.equal(
+		formatRecallDegradation({
+			failed_categories: ['', '   ', null],
+			timed_out_categories: ['']
+		}),
+		null
+	);
+
+	assert.equal(
+		formatRecallDegradation({
+			partial: true,
+			degraded: true,
+			embedding_fallback: true,
+			failed_categories: ['emails', '', 'emails', 'custom_feed'],
+			timed_out_categories: ['documents', '  ', 'obsidian', 'documents']
+		}),
+		'Recall degraded: lexical fallback (embeddings unavailable) · failed: Email, custom_feed · timed out: Documents, Obsidian'
+	);
+	for (const input of [{ degraded: true }, { partial: true }]) {
+		assert.equal(formatRecallDegradation(input), 'Results may be incomplete');
+	}
 });

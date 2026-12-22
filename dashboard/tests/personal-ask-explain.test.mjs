@@ -96,6 +96,11 @@ globalThis.fetch = async (input, init) => {
 				],
 				bytes: 512,
 				depth: 2,
+				partial: true,
+				degraded: true,
+				embedding_fallback: true,
+				failed_categories: ['emails'],
+				timed_out_categories: ['documents'],
 				explanation: {
 					reranker_applied: false,
 					embedding_fallback: true,
@@ -364,6 +369,16 @@ test('Personal Hub Ask renders provenance by default, forwards opt-in explain, a
 		fallbackHtml,
 		/<span[^>]*class="badge preset-tonal-warning"[^>]*>Lexical fallback<\/span>/,
 		'renders Lexical fallback warning badge'
+	);
+	assert.match(
+		fallbackHtml,
+		/data-testid="ask-degradation"[^>]*>Recall degraded: lexical fallback \(embeddings unavailable\) · failed: Email · timed out: Documents</,
+		'renders specific degradation banner with lexical fallback, failed, and timed-out categories'
+	);
+	assert.doesNotMatch(
+		fallbackHtml,
+		/Some sources did not respond\./,
+		'replaces generic unresponsive sources copy with specific degradation reasons'
 	);
 	assert.match(fallbackHtml, /Grounding/, 'renders Grounding label in score breakdown');
 	assert.match(fallbackHtml, /Grounded \(67%\)/, 'renders grounded status and percentage');

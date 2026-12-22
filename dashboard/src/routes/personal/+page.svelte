@@ -17,6 +17,7 @@
 	} from '$lib/chronicle-lineage';
 	import {
 		formatFocusDiagnostics,
+		formatRecallDegradation,
 		formatRecallDiagnostics,
 		formatScoreBreakdown,
 		resolveRowScore
@@ -72,6 +73,9 @@
 			: null
 	);
 
+	const askDegradation = $derived(
+		data.view === 'Ask' && activeAnswer ? formatRecallDegradation(activeAnswer) : null
+	);
 	const askExplanation = $derived(data.view === 'Ask' ? activeAnswer?.explanation : null);
 	const recallDiagnostics = $derived(formatRecallDiagnostics(askExplanation));
 	const focusDiagnostics = $derived(formatFocusDiagnostics(askExplanation?.focus));
@@ -380,7 +384,7 @@
 				<button class="btn preset-filled-primary-500 w-full text-sm sm:w-auto">{data.view==='Ask'?'Search':'Watch topic'}</button>
 			</form>
 		{/if}
-		{#if activeAnswer?.partial}<p class="mb-4 border-l-2 border-warning-400 pl-4 text-sm text-surface-300">Some sources did not respond.</p>{/if}
+		{#if askDegradation}<p role="status" data-testid="ask-degradation" class="mb-4 border-l-2 border-warning-400 pl-4 text-sm text-surface-300">{askDegradation}</p>{/if}
 		{#if data.view==='Ask' && hasDiagnostics}
 			<div class="flex flex-wrap items-center justify-between gap-3 pb-4" data-testid="ask-diagnostics">
 				{#if diagnosticsSummaryText}
