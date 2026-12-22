@@ -413,11 +413,12 @@ class EmailIdentityTests(unittest.TestCase):
 
     def test_delete_by_uid_is_scoped_to_uidvalidity(self):
         cursor = MagicMock()
+        cursor.fetchone.return_value = {"to_regclass": "memory_emails"}
         cursor.fetchall.return_value = [{"id": 7}]
         conn = MagicMock()
         conn.cursor.return_value.__enter__.return_value = cursor
         with patch.object(api, "get_db_connection") as db, \
-             patch.object(api, "existing_columns", return_value={"uidvalidity"}), \
+             patch.object(api, "existing_columns", return_value={"account", "folder", "uid", "uidvalidity"}), \
              patch.object(api, "invalidate_search_cache"):
             db.return_value.__enter__.return_value = conn
             result = api.delete_email(api.EmailDelete(
@@ -431,6 +432,7 @@ class EmailIdentityTests(unittest.TestCase):
 
     def test_delete_legacy_rows_can_use_crossfolder_metadata_fallback(self):
         cursor = MagicMock()
+        cursor.fetchone.return_value = {"to_regclass": "memory_emails"}
         cursor.fetchall.return_value = [{"id": 7}]
         conn = MagicMock()
         conn.cursor.return_value.__enter__.return_value = cursor
