@@ -639,6 +639,10 @@ def _extract_pdf_text(handle, max_chars=None):
     return text
 
 
+class UnreadableDocumentError(Exception):
+    """The file was read, but its contents could not be parsed."""
+
+
 def extract_text(file_path, content_limit=None):
     try:
         ext = os.path.splitext(file_path)[1].lower()
@@ -659,9 +663,11 @@ def extract_text(file_path, content_limit=None):
                 return docx2txt.process(handle) or ""
         handle.close()
         return ""
-    except Exception as exc:
+    except (OSError, MemoryError) as exc:
         logger.error("Failed to extract text from %s: %s", file_path, exc)
         return None
+    except Exception as exc:
+        raise UnreadableDocumentError(str(exc) or type(exc).__name__) from exc
 
 
 def push_to_memory(file_path, content, mtime, content_limit, memory_id=None, on_before_remember=None):
@@ -753,6 +759,7 @@ def delete_from_memory(file_path, memory_id=None):
 
 # Keep failed reads out of durable ingestion state. A replacement or edit
 # bypasses the delay, and transient failures are retried within an hour.
+# Files that cannot be parsed twice are saved as unreadable until they change.
 _extraction_retries = {}
 
 
@@ -824,11 +831,14 @@ def scan_directory(settings):
     def process_doc_task(file_path, filename, ext, mtime, previous_memory_id):
         if stop_submitting.is_set() or _shutdown_requested:
             return ("cancelled", None)
-        content = (
-            f"Spreadsheet Document: {filename}"
-            if ext in {".xls", ".xlsx"}
-            else extract_text(file_path, content_limit=settings["content_limit"])
-        )
+        try:
+            content = (
+                f"Spreadsheet Document: {filename}"
+                if ext in {".xls", ".xlsx"}
+                else extract_text(file_path, content_limit=settings["content_limit"])
+            )
+        except UnreadableDocumentError as exc:
+            return ("unreadable", exc)
         if content is None:
             return ("extract_failed", None)
         if not content.strip():
@@ -851,6 +861,18 @@ def scan_directory(settings):
         nonlocal updated_count, transient_error
         kind, result = outcome
         if kind == "cancelled":
+            return
+        if kind == "unreadable" and signature == failed_signature:
+            logger.warning("Ignoring unreadable document %s until it changes: %s", file_path, result)
+            _extraction_retries.pop(file_path, None)
+            with state_lock:
+                state[file_path] = {"mtime": mtime, "id": previous_memory_id, "unreadable": list(signature[1:])}
+                checkpointer.mark_dirty()
+            return
+        if kind == "unreadable":
+            # It may still be syncing, so check once more on the next scan.
+            _extraction_retries[file_path] = (signature, 0)
+            failed_files.append({"path": file_path, "error": f"Unreadable document: {result}"})
             return
         if kind == "extract_failed":
             # Retry a transient read on the very next scan.
@@ -1029,9 +1051,17 @@ def scan_directory(settings):
                                     mtime = file_stat.st_mtime
                                     with state_lock:
                                         previous = state.get(file_path)
-                                    if previous is not None and not state_is_pending(previous) and state_mtime(previous) >= mtime:
-                                        continue
                                     signature = (file_stat.st_ino, file_stat.st_size, file_stat.st_mtime_ns)
+                                    unreadable = previous.get("unreadable") if isinstance(previous, dict) else None
+                                    if unreadable == list(signature[1:]):
+                                        continue
+                                    if (
+                                        previous is not None
+                                        and not unreadable
+                                        and not state_is_pending(previous)
+                                        and state_mtime(previous) >= mtime
+                                    ):
+                                        continue
                                     failed_signature, retry_at = _extraction_retries.get(file_path, (None, 0))
                                     if signature == failed_signature and time.monotonic() < retry_at:
                                         failed_files.append({"path": file_path, "error": "Extraction retry pending"})
@@ -1192,6 +1222,10 @@ def scan_directory(settings):
                         "skipped_roots": skipped_roots_details(),
                         "protected_files": protected_count,
                         "failed_files": failed_files,
+                        "unreadable_files": sorted(
+                            path for path, entry in state.items()
+                            if isinstance(entry, dict) and entry.get("unreadable")
+                        ),
                     },
                     "updated_at": finished_at,
                 }
