@@ -802,5 +802,145 @@ def test_mixed_query_hash_stability_and_rating_isolation(tmp_path):
         assert text not in raw_db
 
 
+def test_provenance_tokens_included_in_lexical_gate_with_prefix_stripping(tmp_path):
+    path = tmp_path / "focus.sqlite"
+
+    cases = [
+        (
+            "jwt.py",
+            {
+                "id": "code-jwt",
+                "summary": "Rotate signing keys every 30 days",
+                "provenance": "repo: acme/api:src/auth/jwt.py",
+            },
+        ),
+        (
+            "acme/api",
+            {
+                "id": "code-repo",
+                "summary": "Enforce strict bearer token audience checks",
+                "provenance": "repo: acme/api:src/auth/jwt.py",
+            },
+        ),
+        (
+            "billing-team@northwind.example",
+            {
+                "id": "email-sender",
+                "summary": "Updated Q4 invoice approval workflow",
+                "provenance": "from: billing-team@northwind.example",
+            },
+        ),
+        (
+            "failover.md",
+            {
+                "id": "doc-path",
+                "summary": "Primary region promotion checklist",
+                "provenance": "file: docs/runbooks/failover.md",
+            },
+        ),
+        (
+            "sre-oncall",
+            {
+                "id": "author-by",
+                "summary": "Raise alert threshold during maintenance windows",
+                "provenance": "decision · source: slack · by: sre-oncall",
+            },
+        ),
+    ]
+    unrelated_hit = {
+        "id": "unrelated",
+        "summary": "Weekend dinner recipe notes",
+        "provenance": "file: personal/recipes/pasta.txt",
+    }
+
+    for query, matching_hit in cases:
+        res = focus.run(
+            path,
+            "alpha",
+            "context",
+            dict(
+                query=query,
+                results=[unrelated_hit, matching_hit],
+                ms=7,
+                explain=True,
+            ),
+        )
+        assert [h["id"] for h in res["results"]] == [matching_hit["id"]], f"Failed for query={query!r}"
+        assert res["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 1
+
+    # Unrelated query and structural label-only queries must still drop with lexical_mismatch.
+    labeled_hits = [
+        {
+            "id": "lbl-1",
+            "summary": "Rotate signing keys every 30 days",
+            "provenance": "repo: acme/api:src/auth/jwt.py · supersedes: #abc123",
+        },
+        {
+            "id": "lbl-2",
+            "summary": "Primary region promotion checklist",
+            "provenance": "file: docs/runbooks/failover.md · superseded by: #def456",
+        },
+        {
+            "id": "lbl-3",
+            "summary": "Raise alert threshold during maintenance windows",
+            "provenance": "source: slack · by: sre-oncall",
+        },
+    ]
+    for non_matching_query in ("grocery list", "repo", "file", "source", "supersedes", "superseded"):
+        res = focus.run(
+            path,
+            "alpha",
+            "context",
+            dict(
+                query=non_matching_query,
+                results=labeled_hits,
+                ms=6,
+                explain=True,
+            ),
+        )
+        assert res["results"] == [], f"Unexpected match for query={non_matching_query!r}"
+        assert res["explanation"]["focus"]["dropped"]["lexical_mismatch"] == len(labeled_hits)
+
+    # Missing, None, empty, or non-string provenance values fall back cleanly to summary tokens.
+    edge_hits = [
+        {"id": "no-prov", "summary": "Fallback summary alpha"},
+        {"id": "none-prov", "summary": "Fallback summary alpha", "provenance": None},
+        {"id": "empty-prov", "summary": "Fallback summary alpha", "provenance": "   "},
+        {"id": "int-prov", "summary": "Fallback summary alpha", "provenance": 12345},
+        {"id": "list-prov", "summary": "Fallback summary alpha", "provenance": ["repo: acme/api"]},
+    ]
+    edge_res = focus.run(
+        path,
+        "alpha",
+        "context",
+        dict(query="fallback", results=edge_hits, depth=4, budget=4000, ms=5, explain=True),
+    )
+    assert [h["id"] for h in edge_res["results"]] == [h["id"] for h in edge_hits]
+    assert edge_res["explanation"]["focus"]["dropped"]["lexical_mismatch"] == 0
+
+    # Non-string provenance does not crash or falsely match on non-matching query.
+    edge_miss = focus.run(
+        path,
+        "alpha",
+        "context",
+        dict(query="acme/api", results=edge_hits, depth=4, budget=4000, ms=5, explain=True),
+    )
+    assert edge_miss["results"] == []
+    assert edge_miss["explanation"]["focus"]["dropped"]["lexical_mismatch"] == len(edge_hits)
+
+    # Privacy invariant: focus.sqlite must not store plaintext provenance strings.
+    raw_db = path.read_bytes()
+    for secret in (
+        b"acme/api",
+        b"jwt.py",
+        b"billing-team@northwind.example",
+        b"failover.md",
+        b"sre-oncall",
+        b"pasta.txt",
+    ):
+        assert secret not in raw_db
+
+
+
 
 
