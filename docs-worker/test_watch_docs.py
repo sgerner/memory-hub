@@ -92,6 +92,57 @@ class DocsWorkerTests(unittest.TestCase):
                 self.assertEqual(json.loads(status.read_text())["details"]["failed_files"], [])
 
 
+    def test_unreadable_files_are_ignored_across_restarts_until_they_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docs = Path(tmp) / "ingest"
+            docs.mkdir()
+            empty_pdf = docs / "empty.pdf"
+            empty_pdf.touch()
+            bad_docx = docs / "bad.docx"
+            bad_docx.write_bytes(b"not a zip file")
+            state = Path(tmp) / "state.json"
+            status = Path(tmp) / "status.json"
+            settings = {"content_limit": 1000, "source_paths": []}
+            paths = {str(empty_pdf), str(bad_docx)}
+
+            def details():
+                return json.loads(status.read_text())["details"]
+
+            def scan():
+                with patch.object(worker, "extract_text", wraps=extract_text) as read:
+                    worker.scan_directory(settings)
+                return read.call_count
+
+            extract_text = worker.extract_text
+            with (
+                patch.object(worker, "DOCS_DIR", str(docs)),
+                patch.object(worker, "STATE_PATH", str(state)),
+                patch.object(worker, "STATUS_PATH", str(status)),
+                patch.object(worker, "_extraction_retries", {}),
+                patch.object(worker.session, "post") as post,
+            ):
+                self.assertEqual(scan(), 2)
+                self.assertEqual({item["path"] for item in details()["failed_files"]}, paths)
+                with self.assertLogs(worker.logger, "WARNING") as logs:
+                    self.assertEqual(scan(), 2)
+                self.assertEqual(sum("Ignoring unreadable" in line for line in logs.output), 2)
+
+                worker._extraction_retries.clear()  # A restart loses in-memory state.
+                with self.assertNoLogs(worker.logger, "WARNING"):
+                    self.assertEqual(scan(), 0)
+                self.assertEqual(details()["failed_files"], [])
+                self.assertEqual(set(details()["unreadable_files"]), paths)
+                post.assert_not_called()
+
+                # A replacement is read even when its modified time is older.
+                empty_pdf.write_bytes(b"%PDF replaced")
+                os.utime(empty_pdf, (1, 1))
+                post.side_effect = lambda *args, **kwargs: _FakeResponse(200, {"memory": {"id": "mem-1"}})
+                with patch.object(worker, "_extract_pdf_text", return_value="Recovered"):
+                    self.assertEqual(scan(), 1)
+                self.assertEqual(details()["unreadable_files"], [str(bad_docx)])
+                self.assertEqual(json.loads(state.read_text())[str(empty_pdf)]["id"], "mem-1")
+
     def test_missing_required_mount_defers_scan_before_state_changes(self):
         with patch.dict(os.environ, {"DOCS_REQUIRED_MOUNTS": "/data/ingest/remote"}), \
              patch.object(worker.os.path, "ismount", return_value=False), \
@@ -839,7 +890,7 @@ class DocsWorkerTests(unittest.TestCase):
             pdf_path = docs_dir / "broken.pdf"
             pdf_path.write_bytes(b"%PDF-1.4 fake")
 
-            # Exception before limit preserves existing error handling (returns None).
+            # An exception before the limit marks the document as unreadable.
             before_limit_pages = [
                 _Page("ok"),
                 _Page(exc=RuntimeError("corrupt page")),
@@ -849,7 +900,8 @@ class DocsWorkerTests(unittest.TestCase):
                 patch.object(worker, "DOCS_DIR", str(docs_dir)),
                 patch.object(worker, "PdfReader", return_value=_FakePdfReader(before_limit_pages)),
             ):
-                self.assertIsNone(worker.extract_text(str(pdf_path), content_limit=50))
+                with self.assertRaisesRegex(worker.UnreadableDocumentError, "corrupt page"):
+                    worker.extract_text(str(pdf_path), content_limit=50)
 
             # Exception after limit is never reached; scan_directory passes settings["content_limit"].
             counter = {"calls": 0}
