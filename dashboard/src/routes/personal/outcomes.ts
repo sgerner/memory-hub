@@ -14,6 +14,7 @@ export type Finding = {
 	project?: string;
 	work_id?: string;
 	watch_id?: string | null;
+	watch_title?: string | null;
 	changed: number;
 	quiet_until: number;
 	disposition?: string;
@@ -34,10 +35,13 @@ export type Watch = {
 	evidence: string[];
 };
 
-export type Coverage = {
+export type CoverageStatus = {
 	feed: string;
 	state: string;
 	checked: number;
+};
+
+export type Coverage = CoverageStatus & {
 	verified?: number;
 	reason: string;
 	metrics: Record<string, number>;
@@ -55,6 +59,7 @@ export type OutcomePage = {
 	section: string;
 	page: { items: Finding[]; total: number } | null;
 	feed: string;
+	coverage?: CoverageStatus[] | null;
 	summary: Summary | null;
 	watches: Watch[] | null;
 	history: Signal[] | null;

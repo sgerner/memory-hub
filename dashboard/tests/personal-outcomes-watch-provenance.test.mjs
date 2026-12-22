@@ -38,10 +38,11 @@ async function waitForServer(baseUrl, proc) {
 	throw new Error('Timed out waiting for dashboard server');
 }
 
-function makeStub({ failWatches = false } = {}) {
+function makeStub({ failWatches = false, omitWatchTitles = false, staleCoverage = false } = {}) {
 	return `
 const originalFetch = globalThis.fetch;
 const now = Math.floor(Date.now() / 1000);
+const rpcCalls = [];
 const watches = [
 	{
 		id: 'watch-renewal-1',
@@ -109,6 +110,13 @@ const watches = [
 		evidence: []
 	}
 ];
+
+const watchTitleById = new Map(watches.map((w) => [w.id, w.title]));
+const enrichFinding = (finding) => {
+	if (${omitWatchTitles ? 'true' : 'false'} || !finding.watch_id) return finding;
+	const watch_title = watchTitleById.get(finding.watch_id);
+	return watch_title ? { ...finding, watch_title } : finding;
+};
 
 const findings = [
 	{
@@ -206,6 +214,12 @@ const findings = [
 	}
 ];
 
+const coverageEntries = ['renewals', 'decisions', 'opportunities', 'routines', 'accounting'].map((feed, idx) => ({
+	feed,
+	state: ${staleCoverage ? 'true' : 'false'} && idx === 0 ? 'stale' : 'ok',
+	checked: ${staleCoverage ? 'true' : 'false'} && idx === 0 ? now - 7201 : now
+}));
+
 globalThis.fetch = async (input, init) => {
 	const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 	if (url === 'http://personal-hub:3122/tools/work') {
@@ -213,6 +227,8 @@ globalThis.fetch = async (input, init) => {
 	}
 	if (url === 'http://personal-hub:3122/tools/outcomes') {
 		const body = JSON.parse(init.body);
+		rpcCalls.push({ action: body.action, args: body.args ?? {} });
+		process.stderr.write('RPC_CALL:' + JSON.stringify({ action: body.action, args: body.args ?? {} }) + '\\n');
 		if (body.action === 'watches') {
 			if (${failWatches ? 'true' : 'false'}) {
 				return new Response('unavailable', { status: 503 });
@@ -221,10 +237,8 @@ globalThis.fetch = async (input, init) => {
 		}
 		if (body.action === 'summary') {
 			return Response.json({
-				coverage: ['renewals', 'decisions', 'opportunities', 'routines', 'accounting'].map((feed) => ({
-					feed,
-					state: 'ok',
-					checked: now,
+				coverage: coverageEntries.map((entry) => ({
+					...entry,
 					verified: now,
 					reason: '',
 					metrics: {}
@@ -236,12 +250,17 @@ globalThis.fetch = async (input, init) => {
 		}
 		if (body.action === 'list') {
 			const limit = body.args?.limit ?? 100;
-			const items = findings.slice(0, limit);
-			return Response.json({ items, total: findings.length });
+			const items = findings.slice(0, limit).map(enrichFinding);
+			const payload = { items, total: findings.length };
+			if (body.args?.include_status === true) {
+				payload.coverage = coverageEntries;
+				payload.proposed_count = watches.filter((w) => w.state === 'proposed').length;
+			}
+			return Response.json(payload);
 		}
 		if (body.action === 'get') {
 			const item = findings.find((f) => f.id === body.args?.id);
-			return item ? Response.json(item) : new Response(null, { status: 404 });
+			return item ? Response.json(enrichFinding(item)) : new Response(null, { status: 404 });
 		}
 		if (body.action === 'history') {
 			return Response.json({ items: [] });
@@ -277,18 +296,40 @@ async function startDashboard(t, options = {}) {
 		if (proc.exitCode === null) proc.kill('SIGTERM');
 	});
 	await waitForServer(baseUrl, proc);
-	return { baseUrl, serverLog: () => Buffer.concat(stderr).toString() };
+	const serverLog = () => Buffer.concat(stderr).toString();
+	const rpcCalls = () =>
+		serverLog()
+			.split('\n')
+			.filter((line) => line.startsWith('RPC_CALL:'))
+			.map((line) => JSON.parse(line.slice('RPC_CALL:'.length)));
+	const resetRpcCalls = () => {
+		stderr.length = 0;
+	};
+	return { baseUrl, serverLog, rpcCalls, resetRpcCalls };
 }
 
-test('Outcomes render watch provenance links across feeds and views, and strip routine queries', async (t) => {
-	const { baseUrl, serverLog } = await startDashboard(t);
+test('Outcomes render watch provenance links across feeds and views, strip routine queries, and avoid watches/summary RPCs on today/open/all/detail', async (t) => {
+	const { baseUrl, serverLog, rpcCalls, resetRpcCalls } = await startDashboard(t);
 
-	// 1. Open view: all 5 watch-backed feeds + automatic finding
+	// 1. Open view: all 5 watch-backed feeds + automatic finding, single outcomes.list RPC
+	resetRpcCalls();
 	const openRes = await fetch(`${baseUrl}/personal?view=Outcomes&section=open`, {
 		headers: { authorization: authHeader }
 	});
 	assert.equal(openRes.status, 200, serverLog());
 	const openHtml = await openRes.text();
+	const openCalls = rpcCalls();
+	assert.deepEqual(
+		openCalls.map((c) => c.action),
+		['list'],
+		`Open view should only call outcomes.list, got: ${JSON.stringify(openCalls)}`
+	);
+	assert.equal(openCalls[0].args.include_status, true);
+
+	// Feed filter dropdown is populated from lightweight coverage, and no stale-coverage warning
+	assert.match(openHtml, /<option value="renewals">renewals<\/option>/);
+	assert.match(openHtml, /<option value="accounting">accounting<\/option>/);
+	assert.doesNotMatch(openHtml, /Some sources have limited coverage|Source coverage is unknown/);
 
 	// Routine opaque queries must never leak into SSR output
 	assert.doesNotMatch(openHtml, /OPAQUE_SECRET_ROUTINE_KEY_999/);
@@ -316,31 +357,56 @@ test('Outcomes render watch provenance links across feeds and views, and strip r
 	assert.doesNotMatch(autoSection, /section=watches#watch-/);
 	assert.doesNotMatch(autoSection, /Inspect watch/);
 
-	// 2. All updates view renders watch links
+	// 2. All updates view renders watch links with single outcomes.list RPC
+	resetRpcCalls();
 	const allRes = await fetch(`${baseUrl}/personal?view=Outcomes&section=all`, {
 		headers: { authorization: authHeader }
 	});
 	assert.equal(allRes.status, 200, serverLog());
 	const allHtml = await allRes.text();
+	const allCalls = rpcCalls();
+	assert.deepEqual(
+		allCalls.map((c) => c.action),
+		['list'],
+		`All view should only call outcomes.list, got: ${JSON.stringify(allCalls)}`
+	);
+	assert.equal(allCalls[0].args.include_status, true);
+	assert.equal(allCalls[0].args.all, true);
 	assert.match(allHtml, /href="\/personal\?view=Outcomes&amp;section=watches#watch-watch-renewal-1"[^>]*>\s*Watch: Q4 vendor renewal/);
 	assert.doesNotMatch(allHtml, /OPAQUE_SECRET_ROUTINE_KEY_999/);
 
-	// 3. Today view renders watch links and proposedCount
+	// 3. Today view renders watch links and proposedCount with single outcomes.list RPC
+	resetRpcCalls();
 	const todayRes = await fetch(`${baseUrl}/personal?view=Today`, {
 		headers: { authorization: authHeader }
 	});
 	assert.equal(todayRes.status, 200, serverLog());
 	const todayHtml = await todayRes.text();
+	const todayCalls = rpcCalls();
+	assert.deepEqual(
+		todayCalls.map((c) => c.action),
+		['list'],
+		`Today view should only call outcomes.list, got: ${JSON.stringify(todayCalls)}`
+	);
+	assert.equal(todayCalls[0].args.include_status, true);
+	assert.equal(todayCalls[0].args.limit, 3);
 	assert.match(todayHtml, /1 watch awaiting approval/);
 	assert.match(todayHtml, /href="\/personal\?view=Outcomes&amp;section=watches#watch-watch-renewal-1"[^>]*>\s*Watch: Q4 vendor renewal/);
 	assert.doesNotMatch(todayHtml, /OPAQUE_SECRET_ROUTINE_KEY_999/);
 
-	// 4. Detail view renders watch link for watch-backed finding and no watch link for automatic finding
+	// 4. Detail view renders watch link using only outcomes.get + outcomes.history (zero watches/summary)
+	resetRpcCalls();
 	const detailWatchRes = await fetch(`${baseUrl}/personal?view=Outcomes&item=f-renewal`, {
 		headers: { authorization: authHeader }
 	});
 	assert.equal(detailWatchRes.status, 200, serverLog());
 	const detailWatchHtml = await detailWatchRes.text();
+	const detailCalls = rpcCalls();
+	assert.deepEqual(
+		detailCalls.map((c) => c.action).sort(),
+		['get', 'history'],
+		`Detail view should only call outcomes.get and outcomes.history, got: ${JSON.stringify(detailCalls)}`
+	);
 	assert.match(detailWatchHtml, /href="\/personal\?view=Outcomes&amp;section=watches#watch-watch-renewal-1"[^>]*>\s*Watch: Q4 vendor renewal/);
 
 	const detailAutoRes = await fetch(`${baseUrl}/personal?view=Outcomes&item=f-automatic`, {
@@ -350,12 +416,46 @@ test('Outcomes render watch provenance links across feeds and views, and strip r
 	const detailAutoHtml = await detailAutoRes.text();
 	assert.doesNotMatch(detailAutoHtml, /section=watches#watch-/);
 
-	// 5. Watches section renders anchor ids, target highlight classes, and Proposed by <actor>
+	// 5. Verify SvelteKit __data.json payload has watches: null and summary: null on today/open/all/detail
+	for (const query of [
+		'view=Today',
+		'view=Outcomes&section=open',
+		'view=Outcomes&section=all',
+		'view=Outcomes&item=f-renewal'
+	]) {
+		resetRpcCalls();
+		const dataRes = await fetch(`${baseUrl}/personal/__data.json?${query}`, {
+			headers: { authorization: authHeader }
+		});
+		assert.equal(dataRes.status, 200, `${query}: ${serverLog()}`);
+		const jsonText = await dataRes.text();
+		assert.doesNotMatch(jsonText, /OPAQUE_SECRET_ROUTINE_KEY_999/);
+		assert.doesNotMatch(jsonText, /OPAQUE_SECRET_ACCOUNTING_KEY_888/);
+		const calls = rpcCalls();
+		assert.ok(
+			!calls.some((c) => c.action === 'watches' || c.action === 'summary'),
+			`${query} unexpectedly called watches/summary: ${JSON.stringify(calls)}`
+		);
+		const parsed = JSON.parse(jsonText);
+		const pageNode = parsed.nodes.find((n) => n?.type === 'data' && Array.isArray(n.data) && n.data[0]?.outcomes !== undefined);
+		assert.ok(pageNode, `Missing page data node for ${query}`);
+		const outcomesRef = pageNode.data[0].outcomes;
+		const outcomesObj = pageNode.data[outcomesRef];
+		assert.equal(pageNode.data[outcomesObj.watches], null, `${query}: expected outcomes.watches === null`);
+		assert.equal(pageNode.data[outcomesObj.summary], null, `${query}: expected outcomes.summary === null`);
+	}
+
+	// 6. Watches section still calls outcomes.watches, renders anchor ids, target highlight classes, and Proposed by <actor>
+	resetRpcCalls();
 	const watchesRes = await fetch(`${baseUrl}/personal?view=Outcomes&section=watches`, {
 		headers: { authorization: authHeader }
 	});
 	assert.equal(watchesRes.status, 200, serverLog());
 	const watchesHtml = await watchesRes.text();
+	assert.deepEqual(
+		rpcCalls().map((c) => c.action),
+		['watches']
+	);
 	assert.doesNotMatch(watchesHtml, /OPAQUE_SECRET_ROUTINE_KEY_999/);
 	assert.doesNotMatch(watchesHtml, /OPAQUE_SECRET_ACCOUNTING_KEY_888/);
 
@@ -372,10 +472,25 @@ test('Outcomes render watch provenance links across feeds and views, and strip r
 	assert.notEqual(noActorIdx, -1);
 	const noActorEnd = watchesHtml.indexOf('</article>', noActorIdx);
 	assert.doesNotMatch(watchesHtml.slice(noActorIdx, noActorEnd), /Proposed by/);
+
+	// 7. Coverage section still calls outcomes.summary
+	resetRpcCalls();
+	const coverageRes = await fetch(`${baseUrl}/personal?view=Outcomes&section=coverage`, {
+		headers: { authorization: authHeader }
+	});
+	assert.equal(coverageRes.status, 200, serverLog());
+	assert.deepEqual(
+		rpcCalls().map((c) => c.action),
+		['summary']
+	);
 });
 
-test('Outcomes degrade gracefully to fallback Inspect watch link when outcomes.watches fails', async (t) => {
-	const { baseUrl, serverLog } = await startDashboard(t, { failWatches: true });
+test('Outcomes degrade gracefully to fallback Inspect watch link when watch_title is absent and show stale-coverage banner from lightweight coverage', async (t) => {
+	const { baseUrl, serverLog, rpcCalls, resetRpcCalls } = await startDashboard(t, {
+		failWatches: true,
+		omitWatchTitles: true,
+		staleCoverage: true
+	});
 
 	for (const urlPath of [
 		'/personal?view=Outcomes&section=open',
@@ -383,6 +498,7 @@ test('Outcomes degrade gracefully to fallback Inspect watch link when outcomes.w
 		'/personal?view=Outcomes&item=f-renewal',
 		'/personal?view=Today'
 	]) {
+		resetRpcCalls();
 		const res = await fetch(`${baseUrl}${urlPath}`, {
 			headers: { authorization: authHeader }
 		});
@@ -393,6 +509,14 @@ test('Outcomes degrade gracefully to fallback Inspect watch link when outcomes.w
 			html,
 			/href="\/personal\?view=Outcomes&amp;section=watches#watch-watch-renewal-1"[^>]*>\s*Inspect watch/,
 			urlPath
+		);
+		if (!urlPath.includes('item=')) {
+			assert.match(html, /Some sources have limited coverage/, urlPath);
+		}
+		const calls = rpcCalls();
+		assert.ok(
+			!calls.some((c) => c.action === 'watches' || c.action === 'summary'),
+			`${urlPath} unexpectedly called watches/summary: ${JSON.stringify(calls)}`
 		);
 	}
 });

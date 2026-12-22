@@ -648,3 +648,187 @@ def test_watches_serialize_proposing_actor_across_states(call):
     assert by_id[paused["id"]]["state"] == "paused"
     assert by_id[paused["id"]]["actor"] == "dashboard"
 
+
+def test_list_and_get_enrich_watch_title_and_ignore_dismissed_or_missing_watches(
+    tmp_path, call
+):
+    active_prop = call(
+        "propose",
+        actor="routine-detector",
+        kind="routine",
+        title="Weekly invoice handoff",
+        query="OPAQUE_ROUTINE_QUERY_SECRET",
+        request_id="req-routine",
+    )
+    active = call(
+        "decide", actor="owner", id=active_prop["id"], state="active", version=1
+    )
+    dismissed_prop = call(
+        "propose",
+        actor="claude-helper",
+        kind="decision",
+        title="Soon dismissed watch",
+        query="dismissed phrase",
+        request_id="req-dismissed",
+    )
+    dismissed_active = call(
+        "decide", actor="owner", id=dismissed_prop["id"], state="active", version=1
+    )
+
+    snapshot(
+        call,
+        change("with-watch", watch_id=active["id"], watch_version=active["version"]),
+        change(
+            "will-dismiss",
+            watch_id=dismissed_active["id"],
+            watch_version=dismissed_active["version"],
+        ),
+        change("automatic"),
+    )
+
+    listed = call("list", all=True)
+    assert "coverage" not in listed
+    assert "proposed_count" not in listed
+    assert "OPAQUE_ROUTINE_QUERY_SECRET" not in json.dumps(listed)
+
+    by_title_key = {item["watch_id"]: item for item in listed["items"]}
+    assert by_title_key[active["id"]]["watch_title"] == "Weekly invoice handoff"
+    assert by_title_key[dismissed_active["id"]]["watch_title"] == "Soon dismissed watch"
+    assert "watch_title" not in by_title_key[None]
+
+    got_active = call("get", id=by_title_key[active["id"]]["id"])
+    assert got_active["watch_title"] == "Weekly invoice handoff"
+    assert "OPAQUE_ROUTINE_QUERY_SECRET" not in json.dumps(got_active)
+
+    got_auto = call("get", id=by_title_key[None]["id"])
+    assert "watch_title" not in got_auto
+
+    # Simulate a dismissed watch still referenced by an un-withdrawn finding row,
+    # plus a finding referencing a missing watch row.
+    db_path = tmp_path / "outcomes.sqlite"
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            "UPDATE watches SET state='dismissed' WHERE id=?", (dismissed_active["id"],)
+        )
+        db.execute(
+            "UPDATE findings SET watch_id='missing-watch-id' WHERE id=?",
+            (by_title_key[None]["id"],),
+        )
+
+    listed_after = call("list", all=True)
+    by_id_after = {item["id"]: item for item in listed_after["items"]}
+    assert (
+        by_id_after[by_title_key[active["id"]]["id"]]["watch_title"]
+        == "Weekly invoice handoff"
+    )
+    assert "watch_title" not in by_id_after[by_title_key[dismissed_active["id"]]["id"]]
+    assert "watch_title" not in by_id_after[by_title_key[None]["id"]]
+
+    got_dismissed = call("get", id=by_title_key[dismissed_active["id"]]["id"])
+    assert "watch_title" not in got_dismissed
+    got_missing = call("get", id=by_title_key[None]["id"])
+    assert "watch_title" not in got_missing
+
+
+def test_list_include_status_opt_in_returns_lightweight_coverage_and_proposed_count(
+    tmp_path, call
+):
+    call(
+        "propose",
+        actor="claude-helper",
+        kind="renewal",
+        title="Proposed watch 1",
+        due_date="2026-12-30",
+        request_id="p1",
+    )
+    p2 = call(
+        "propose",
+        actor="claude-helper",
+        kind="decision",
+        title="Proposed watch 2",
+        query="sign off",
+        request_id="p2",
+    )
+    p3 = call(
+        "propose",
+        actor="dashboard",
+        kind="change",
+        title="Active watch",
+        query="policy",
+        request_id="p3",
+    )
+    call("decide", actor="owner", id=p3["id"], state="active", version=1)
+
+    call(
+        "publish",
+        feed="accounting",
+        state="ok",
+        items=[change("a1")],
+        metrics={"matched": 12},
+        reason="All good",
+        t=0,
+    )
+    call(
+        "publish",
+        feed="work",
+        state="partial",
+        items=[],
+        metrics={"checked": 5},
+        reason="Upstream timeout",
+        t=10,
+    )
+    call(
+        "publish",
+        feed="routines",
+        state="ok",
+        items=[],
+        metrics={"scanned": 40},
+        t=-7201,
+    )
+
+    # Default list and brief omit status metadata
+    default_list = call("list", t=10)
+    assert set(default_list.keys()) == {"items", "total"}
+    brief_resp = call("brief", include_status=True, t=10)
+    assert set(brief_resp.keys()) == {"items", "total"}
+
+    # Opt-in include_status returns lightweight coverage and proposed_count
+    with_status = call("list", include_status=True, t=10)
+    assert with_status["proposed_count"] == 2
+    assert with_status["coverage"] == [
+        {"feed": "accounting", "state": "ok", "checked": NOW},
+        {"feed": "routines", "state": "stale", "checked": NOW - 7201},
+        {"feed": "work", "state": "partial", "checked": NOW + 10},
+    ]
+    for entry in with_status["coverage"]:
+        assert set(entry.keys()) == {"feed", "state", "checked"}
+
+    # Approving one proposed watch decrements proposed_count
+    call("decide", actor="owner", id=p2["id"], state="active", version=1, t=11)
+    assert call("list", include_status=True, t=11)["proposed_count"] == 1
+
+    # EXPLAIN QUERY PLAN verifies no 30-day signals summary scan, no findings GROUP BY state scan,
+    # and primary-key lookup into watches only for returned page rows.
+    db_path = tmp_path / "outcomes.sqlite"
+    with sqlite3.connect(db_path) as db:
+        db.row_factory = sqlite3.Row
+        traced = []
+        db.set_trace_callback(traced.append)
+        outcomes._list(db, {"limit": 3}, NOW + 11, include_status=True)
+        db.set_trace_callback(None)
+
+        assert not any("GROUP BY state" in q for q in traced)
+        assert not any("SELECT DISTINCT id,revision,event FROM signals" in q for q in traced)
+
+        main_sql = [q for q in traced if q.lstrip().startswith("WITH")][0]
+        plan_lines = [
+            row["detail"]
+            for row in db.execute("EXPLAIN QUERY PLAN " + main_sql).fetchall()
+        ]
+        plan_text = "\n".join(plan_lines)
+        assert "CO-ROUTINE page" in plan_text or "MATERIALIZE page" in plan_text
+        assert "SEARCH w USING INDEX sqlite_autoindex_watches_1 (id=?) LEFT-JOIN" in plan_text
+        # Ensure watches PK lookup happens after the limited page CTE, not inside findings scan
+        assert plan_text.index("SCAN p") < plan_text.index("SEARCH w USING INDEX")
+
+
