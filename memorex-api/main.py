@@ -3994,6 +3994,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
         if embedding_fallback:
             response["degraded"] = True
             response["embedding_fallback"] = True
+            response["fallback_score_ceiling"] = SEARCH_TEXT_WEIGHT
         if data.explain:
             response["explanation"] = {
                 "reranker_applied": bool(rerank_diag.get("reranker_applied", False)),
@@ -4331,6 +4332,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         if embedding_fallback:
             response["degraded"] = True
             response["embedding_fallback"] = True
+            response["fallback_score_ceiling"] = SEARCH_TEXT_WEIGHT
         if data.explain:
             response["explanation"] = {
                 "reranker_applied": bool(rerank_diag.get("reranker_applied", False)),
