@@ -50,10 +50,12 @@ docker compose exec agentmemory python3 /app/migrate_document_tsv.py \
 ```
 
 What `--apply` executes per table:
-1. `BEGIN; SET LOCAL lock_timeout = '5s'; ALTER TABLE ... ADD COLUMN IF NOT EXISTS document_tsv tsvector GENERATED ALWAYS AS (...) STORED; COMMIT;` (skipped if `document_tsv` already exists).
+1. `BEGIN; SET LOCAL lock_timeout = '5s'; SET LOCAL max_parallel_maintenance_workers = 0; ALTER TABLE ... ADD COLUMN IF NOT EXISTS document_tsv tsvector GENERATED ALWAYS AS (...) STORED; COMMIT;` (skipped if `document_tsv` already exists).
+   The rewrite also rebuilds every index, including HNSW, under the same lock. Indexes are built serially because a parallel HNSW build needs more shared memory than Docker's default 64 MB `/dev/shm`.
 2. `DROP INDEX CONCURRENTLY IF EXISTS {table}_document_tsv_gin_idx` (only if an invalid index exists from a prior interrupted run).
 3. `CREATE INDEX CONCURRENTLY {table}_document_tsv_gin_idx ON {table} USING gin (document_tsv)` (online, non-blocking).
 4. Verifies `pg_index.indisvalid AND pg_index.indisready` is `true` for `{table}_document_tsv_gin_idx`, while leaving `{table}_document_50k_simple_tsv_idx` intact.
+5. `ANALYZE {table}`, so the planner has statistics for the new column.
 
 ### 4. Restart/Refresh `memorex-api` & Verify (Required Before Dropping Legacy Index)
 

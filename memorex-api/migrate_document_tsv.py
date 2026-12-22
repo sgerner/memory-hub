@@ -298,6 +298,10 @@ def migrate_table(
                     cur.execute("BEGIN")
                     try:
                         cur.execute("SET LOCAL lock_timeout = %s", (validated_timeout,))
+                        # The rewrite rebuilds every index. A parallel HNSW build needs shared
+                        # memory the size of maintenance_work_mem, which exceeds the 64 MB
+                        # /dev/shm Docker gives containers by default.
+                        cur.execute("SET LOCAL max_parallel_maintenance_workers = 0")
                         cur.execute(sql)
                         cur.execute("COMMIT")
                     except Exception:
@@ -319,6 +323,8 @@ def migrate_table(
                             f"Index {tsv_index_name_for(table_name)} is {verified_state!r} after creation; "
                             f"legacy index {legacy_index_name_for(table_name)} was left untouched."
                         )
+                    # Without statistics on the new column the planner misjudges match counts.
+                    cur.execute(f"ANALYZE {table_name}")
                 elif action == "drop_legacy_index":
                     verified_state = get_index_state(cur, tsv_index_name_for(table_name))
                     if verified_state != "ready":
