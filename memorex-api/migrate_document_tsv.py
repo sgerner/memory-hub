@@ -323,6 +323,8 @@ def migrate_table(
                             f"Index {tsv_index_name_for(table_name)} is {verified_state!r} after creation; "
                             f"legacy index {legacy_index_name_for(table_name)} was left untouched."
                         )
+                    # Without statistics on the new column the planner misjudges match counts.
+                    cur.execute(f"ANALYZE {table_name}")
                 elif action == "drop_legacy_index":
                     verified_state = get_index_state(cur, tsv_index_name_for(table_name))
                     if verified_state != "ready":

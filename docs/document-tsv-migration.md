@@ -55,6 +55,7 @@ What `--apply` executes per table:
 2. `DROP INDEX CONCURRENTLY IF EXISTS {table}_document_tsv_gin_idx` (only if an invalid index exists from a prior interrupted run).
 3. `CREATE INDEX CONCURRENTLY {table}_document_tsv_gin_idx ON {table} USING gin (document_tsv)` (online, non-blocking).
 4. Verifies `pg_index.indisvalid AND pg_index.indisready` is `true` for `{table}_document_tsv_gin_idx`, while leaving `{table}_document_50k_simple_tsv_idx` intact.
+5. `ANALYZE {table}`, so the planner has statistics for the new column.
 
 ### 4. Restart/Refresh `memorex-api` & Verify (Required Before Dropping Legacy Index)
 
