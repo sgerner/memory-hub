@@ -253,35 +253,34 @@
 				>
 					{copying ? 'copying…' : 'copy link'}
 				</button>
-				{#if isSuperseded}
-					{#if replacementTarget}
-						<a
-							class="btn preset-filled-primary-500 min-h-11 font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
-							href={replacementTarget.href}
-						>
-							Open replacement <span aria-hidden="true">→</span>
-						</a>
+				{#if isSuperseded && replacementTarget}
+					<a
+						class="btn preset-filled-primary-500 min-h-11 font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+						href={replacementTarget.href}
+					>
+						Open replacement <span aria-hidden="true">→</span>
+					</a>
+				{/if}
+				{#if lifecycle === 'active' && !isSuperseded}
+					<button
+						bind:this={supersedeTriggerEl}
+						type="button"
+						class="btn min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 {supersedeOpen ? 'preset-tonal-primary ring-1 ring-primary-400/60' : 'preset-tonal-surface border border-surface-700 hover:border-surface-500'}"
+						aria-expanded={supersedeOpen}
+						aria-controls="supersede-composer"
+						onclick={toggleSupersede}
+						disabled={pendingLifecycle !== null || pendingSupersede}
+					>
+						Supersede
+					</button>
+				{/if}
+				{#if data.originals && lifecycle === 'active'}
+					<a class="btn preset-tonal-surface min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath} download>Download original ↓</a>
+					{#if data.memory.category === 'documents' && /[.]pdf$/i.test(String(data.memory.metadata.file_path))}
+						<a class="btn preset-tonal-surface min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath + '?preview=pdf'} target="_blank" rel="noopener noreferrer">View PDF</a>
 					{/if}
-				{:else}
-					{#if lifecycle === 'active'}
-						<button
-							bind:this={supersedeTriggerEl}
-							type="button"
-							class="btn min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 {supersedeOpen ? 'preset-tonal-primary ring-1 ring-primary-400/60' : 'preset-tonal-surface border border-surface-700 hover:border-surface-500'}"
-							aria-expanded={supersedeOpen}
-							aria-controls="supersede-composer"
-							onclick={toggleSupersede}
-							disabled={pendingLifecycle !== null || pendingSupersede}
-						>
-							Supersede
-						</button>
-					{/if}
-					{#if data.originals && lifecycle === 'active'}
-						<a class="btn preset-tonal-surface min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath} download>Download original ↓</a>
-						{#if data.memory.category === 'documents' && /[.]pdf$/i.test(String(data.memory.metadata.file_path))}
-							<a class="btn preset-tonal-surface min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath + '?preview=pdf'} target="_blank" rel="noopener noreferrer">View PDF</a>
-						{/if}
-					{/if}
+				{/if}
+				{#if lifecycle === 'active' || !isSuperseded}
 					<form method="POST" class="flex flex-wrap items-center gap-2" use:enhance={enhanceLifecycle} aria-busy={pendingLifecycle !== null}>
 						<label class="sr-only" for="reader-lifecycle-reason">Lifecycle reason</label>
 						<input id="reader-lifecycle-reason" class="input min-h-11 w-44" type="text" name="reason" bind:value={reasonInput} maxlength="500" placeholder="Reason (optional)" disabled={pendingLifecycle !== null || pendingSupersede}/>
@@ -312,7 +311,7 @@
 						class="mt-6 flex flex-col gap-2 rounded-r-md border border-warning-700/40 border-l-2 border-l-warning-400 bg-warning-950/35 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between"
 					>
 						<p class="text-sm text-warning-200">
-							Superseded revision: a newer {activeHeadNotice.head.lifecycleStatus === 'active' ? 'active version' : 'revision'} exists ({activeHeadNotice.count} {activeHeadNotice.count === 1 ? 'revision' : 'revisions'} in chain). Superseded memories are read-only to prevent active recall contradictions.
+							Superseded revision: a newer {activeHeadNotice.head.lifecycleStatus === 'active' ? 'active version' : 'revision'} exists ({activeHeadNotice.count} {activeHeadNotice.count === 1 ? 'revision' : 'revisions'} in chain). Superseded memories can't be restored.
 						</p>
 						<a
 							class="whitespace-nowrap text-sm font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"

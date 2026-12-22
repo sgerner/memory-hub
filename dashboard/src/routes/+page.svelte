@@ -168,7 +168,7 @@
 		<p role="alert" class="card preset-tonal-error mb-5 p-4" transition:fade={{duration}}>{data.backendError}</p>
 	{/if}
 	{#if form?.message}
-		<p role="status" class="card mb-5 p-4 {'error' in form && form.error ? 'preset-tonal-error' : 'preset-tonal'}" transition:fade={{duration}}>{form.message}</p>
+		<p role={'error' in form && form.error ? 'alert' : 'status'} class="card mb-5 p-4 {'error' in form && form.error ? 'preset-tonal-error' : 'preset-tonal'}" transition:fade={{duration}}>{form.message}</p>
 	{/if}
 
 	{#if !recording}
@@ -299,21 +299,17 @@
 					</div>
 				{/if}
 			</div>
-			{#if !result && (!isSuperseded || replacement)}
+			{#if !result && (status === 'active' || !isSuperseded)}
 				<details name="actions" class="relative shrink-0">
 					<summary class="btn preset-tonal size-11 list-none px-0 text-lg" aria-label={'Actions for memory '+memory.id}>•••</summary>
 					<div class="card preset-filled-surface-100-900 absolute right-0 z-10 mt-1 min-w-36 p-1 shadow-xl">
-						{#if replacement}
-							<a href={replacement.href} class="btn min-h-11 w-full justify-start whitespace-nowrap hover:preset-tonal">Open replacement <span aria-hidden="true">→</span></a>
-						{:else}
-							{#each status === 'active' ? ['archive','forget'] : ['restore'] as action}
-								<form method="POST" action={'?/'+action} use:enhance={makeEnhancer(action+'-'+memory.id)}>
-									<input type="hidden" name="category" value={memory.category}/>
-									<input type="hidden" name="id" value={memory.id}/>
-									<button class="btn min-h-11 w-full justify-start capitalize hover:preset-tonal {action === 'forget' ? 'text-error-300' : ''}" disabled={!!pendingAction}>{actionBusy(action+'-'+memory.id) ? 'Working…' : action}</button>
-								</form>
-							{/each}
-						{/if}
+						{#each status === 'active' ? ['archive','forget'] : ['restore'] as action}
+							<form method="POST" action={'?/'+action} use:enhance={makeEnhancer(action+'-'+memory.id)}>
+								<input type="hidden" name="category" value={memory.category}/>
+								<input type="hidden" name="id" value={memory.id}/>
+								<button class="btn min-h-11 w-full justify-start capitalize hover:preset-tonal {action === 'forget' ? 'text-error-300' : ''}" disabled={!!pendingAction}>{actionBusy(action+'-'+memory.id) ? 'Working…' : action}</button>
+							</form>
+						{/each}
 					</div>
 				</details>
 			{/if}

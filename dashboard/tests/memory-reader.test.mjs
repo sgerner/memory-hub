@@ -79,6 +79,20 @@ const archivedMemory = {
 		archive_reason: 'Temporarily paused'
 	}
 };
+// Superseded rows that are still active exist: they were restored before restore was rejected.
+const activeSupersededMemory = {
+	category: 'agent',
+	id: 'mem-live',
+	document: 'Superseded policy that was restored earlier.',
+	metadata: {
+		memory_kind: 'decision',
+		source: 'test',
+		recorded_at: '2026-12-09T18:30:00Z',
+		lifecycle_status: 'active',
+		superseded_by_category: 'agent',
+		superseded_by_id: 'mem-2'
+	}
+};
 const emailMemory = {
 	category: 'emails',
 	id: 'e1',
@@ -120,7 +134,8 @@ const historyChainMemory = {
 function startFakeGateway(port, options = {}) {
 	const agentRecords = new Map([
 		[agentMemory.id, structuredClone(agentMemory)],
-		[archivedMemory.id, structuredClone(archivedMemory)]
+		[archivedMemory.id, structuredClone(archivedMemory)],
+		[activeSupersededMemory.id, structuredClone(activeSupersededMemory)]
 	]);
 	const supersededMemories = new Map();
 	const supersedePayloads = [];
@@ -328,11 +343,12 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 
 
 		assert.ok(home.includes('href="/memories/agent/mem-2"'), 'list should link to replacement memory');
-		assert.ok(home.includes('Open replacement'), 'superseded overview menu should offer Open replacement');
-		const mem1Menu = home.match(/aria-label="Actions for memory mem-1"[\s\S]*?<\/details>/)?.[0] ?? '';
-		assert.ok(mem1Menu.includes('Open replacement'), 'superseded row menu should link to replacement');
-		assert.ok(mem1Menu.includes('href="/memories/agent/mem-2"'), 'superseded row menu should target mem-2');
-		assert.ok(!mem1Menu.includes('action="?/restore"'), 'superseded row menu must omit restore action');
+		assert.ok(home.includes('superseded by agent / #mem-2'), 'superseded row should name its replacement');
+		assert.ok(!home.includes('aria-label="Actions for memory mem-1"'), 'inactive superseded row has no action menu');
+		const liveMenu = home.match(/aria-label="Actions for memory mem-live"[\s\S]*?<\/details>/)?.[0] ?? '';
+		assert.ok(liveMenu.includes('action="?/archive"'), 'active superseded row menu should offer archive');
+		assert.ok(liveMenu.includes('action="?/forget"'), 'active superseded row menu should offer forget');
+		assert.ok(!liveMenu.includes('action="?/restore"'), 'active superseded row menu must omit restore');
 		const archivedMenu = home.match(/aria-label="Actions for memory mem-archived"[\s\S]*?<\/details>/)?.[0] ?? '';
 		assert.ok(archivedMenu.includes('action="?/restore"'), 'non-superseded archived row menu should retain restore action');
 
@@ -349,6 +365,23 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 			String(overviewSupersededRestoreBody.data).includes('agent/mem-2'),
 			'409 failure should include replacement reference'
 		);
+
+		// The rendered overview announces a failed action as an alert.
+		const overviewFailureRes = await fetch(`${baseUrl}/?/restore`, {
+			method: 'POST',
+			headers: { accept: 'text/html', 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
+			body: new URLSearchParams({ category: 'agent', id: 'mem-1' }).toString()
+		});
+		assert.match(await overviewFailureRes.text(), /<p role="alert"[^>]*>[^<]*cannot be restored/);
+
+		// Active superseded reader: archive and forget stay available; restore and Supersede do not.
+		const liveReader = await (await fetch(`${baseUrl}/memories/agent/mem-live`)).text();
+		assert.ok(liveReader.includes('Open replacement'), 'active superseded reader should link to replacement');
+		assert.ok(liveReader.includes('id="reader-lifecycle-reason"'), 'active superseded reader should expose reason input');
+		assert.ok(liveReader.includes('formaction="?/archive"'), 'active superseded reader should offer archive');
+		assert.ok(liveReader.includes('formaction="?/forget"'), 'active superseded reader should offer forget');
+		assert.ok(!liveReader.includes('formaction="?/restore"'), 'active superseded reader must hide restore');
+		assert.ok(!liveReader.includes('aria-controls="supersede-composer"'), 'active superseded reader must hide Supersede');
 
 		// Recall results link to the reader too.
 		const form = new URLSearchParams({ query: 'decision', category: '' });
