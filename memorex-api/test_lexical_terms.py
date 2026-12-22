@@ -113,6 +113,35 @@ class SearchPipelineTests(unittest.TestCase):
             "привет:* | мир:* | аутентификация:*",
         )
 
+    def test_build_identifier_tsquery_matches_code_names_as_phrases(self):
+        cases = {
+            "where is embedding_available_at set": "'embedding_available_at'",
+            "SEARCH_TOTAL_BUDGET_MS": "'search_total_budget_ms'",
+            "getUserName or getUserName in main.py": "'getusername' | 'main.py'",
+            "scripts/pilot-jobs.sh": "'scripts/pilot-jobs.sh'",
+            "main.search_multi(limit=5)": "'main.search_multi'",
+            "Retry when GPU is down.": "",
+            "x_y'); DROP TABLE memory_code; --": "'x_y' | 'memory_code'",
+            "": "",
+        }
+        for query, expected in cases.items():
+            with self.subTest(query=query):
+                self.assertEqual(main.build_identifier_tsquery(query), expected)
+
+    def test_only_code_plans_use_identifier_phrases(self):
+        def tsquery(category, query, embedding="[0.1]"):
+            plan = main._build_category_search_plan(
+                category, f"memory_{category}", {"id", "document", "created_at"}, True,
+                query, embedding, 5, None,
+            )
+            return plan.lexical_params[0]
+
+        self.assertEqual(tsquery("code", "find user_auth_token"), "'user_auth_token'")
+        self.assertEqual(tsquery("agent", "user_auth_token"), "user:* | auth:* | token:*")
+        self.assertEqual(tsquery("agent", "retry policy"), "retry:* | policy:*")
+        self.assertEqual(tsquery("code", "retry policy"), "retry:* & policy:*")
+        self.assertEqual(tsquery("code", "retry policy", embedding=""), "retry:* | policy:*")
+
     def test_build_lexical_tsquery_splits_snake_case(self):
         self.assertEqual(
             main.build_lexical_tsquery("user_auth_token café_menu"),
