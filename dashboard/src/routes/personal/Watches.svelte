@@ -3,66 +3,17 @@
 	import { fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { contextualActionLabel } from '$lib/a11y-links';
-	import { createPersonalEnhancer, restoreSubmitterFocus } from '$lib/personal-enhance';
+	import { createPersonalEnhancer } from '$lib/personal-enhance';
 	import { scopes, type Watch } from './outcomes';
 	import OutcomeSources from './OutcomeSources.svelte';
 
 	let { watches, requestId }: { watches: Watch[] | null; requestId: string } = $props();
 	const duration = $derived(prefersReducedMotion.current ? 0 : 200);
-	let watchesHeadingEl = $state<HTMLHeadingElement | undefined>();
-	let watchActionButtonEls = $state<Record<string, HTMLButtonElement | undefined>>({});
-	const pendingWatchRemovals = new Map<string, { state: Watch['state']; index: number }>();
 	const enhancePersonalForm = createPersonalEnhancer();
-	const enhanceWatchManage = createPersonalEnhancer({
-		onSubmit: ({ formData }) => {
-			const id = String(formData.get('id') ?? '').trim();
-			if (!id) return;
-			const current = (watches ?? []).find((watch) => watch.id === id);
-			if (!current) return;
-			const group = (watches ?? []).filter((watch) => watch.state === current.state);
-			pendingWatchRemovals.set(id, {
-				state: current.state,
-				index: group.findIndex((watch) => watch.id === id)
-			});
-		},
-		onAfterUpdate: ({ formData, result, submitter }) => {
-			const id = String(formData.get('id') ?? '').trim();
-			const pending = pendingWatchRemovals.get(id);
-			pendingWatchRemovals.delete(id);
-
-			if (result.type !== 'success') {
-				restoreSubmitterFocus(submitter);
-				return;
-			}
-
-			const sourceGroup = pending
-				? (watches ?? []).filter((watch) => watch.state === pending.state)
-				: [];
-			if (pending && sourceGroup.some((watch) => watch.id === id)) {
-				restoreSubmitterFocus(submitter);
-				return;
-			}
-
-			if (pending && sourceGroup.length > 0) {
-				const targetIndex =
-					pending.index >= 0 ? Math.min(pending.index, sourceGroup.length - 1) : 0;
-				const nextWatch = sourceGroup[targetIndex];
-				const nextButton = nextWatch ? watchActionButtonEls[nextWatch.id] : undefined;
-				if (nextButton?.isConnected) {
-					nextButton.focus();
-					return;
-				}
-			}
-
-			if (watchesHeadingEl?.isConnected) {
-				watchesHeadingEl.focus();
-			}
-		}
-	});
 </script>
 
 <section aria-labelledby="watches-title" class="space-y-4" in:fly={{y:8,duration}}>
-	<h2 id="watches-title" bind:this={watchesHeadingEl} tabindex="-1" class="text-xl font-semibold tracking-tight text-surface-100 focus-visible:outline-2 focus-visible:outline-primary-400">Manage watches</h2>
+	<h2 id="watches-title" class="text-xl font-semibold tracking-tight text-surface-100">Manage watches</h2>
 	{#if !watches}
 		<p role="status" class="text-sm text-warning-300">Watches are unavailable. Check the personal bridge.</p>
 	{:else}
@@ -139,11 +90,11 @@
 								{/if}
 								<OutcomeSources title={watch.title} evidence={watch.evidence} />
 							</div>
-							<form method="POST" use:enhance={enhanceWatchManage} aria-label={contextualActionLabel('Manage watch', watch.title)} class="flex max-w-64 flex-wrap items-start gap-2">
+							<form method="POST" use:enhance={enhancePersonalForm} aria-label={contextualActionLabel('Manage watch', watch.title)} class="flex max-w-64 flex-wrap items-start gap-2">
 								<input type="hidden" name="intent" value="outcomeDecide" />
 								<input type="hidden" name="id" value={watch.id} />
 								<input type="hidden" name="version" value={watch.version} />
-								<button bind:this={watchActionButtonEls[watch.id]} name="state" value={state === 'active' ? 'paused' : 'active'} aria-label={contextualActionLabel(action,watch.title)}
+								<button name="state" value={state === 'active' ? 'paused' : 'active'} aria-label={contextualActionLabel(action,watch.title)}
 									class="btn min-h-11 text-sm {state === 'proposed' ? 'preset-filled-primary-500' : 'preset-tonal-primary'}">{action}</button>
 								<details class="text-sm">
 									<summary class="cursor-pointer py-3 px-2 text-surface-300 focus-visible:outline-2 focus-visible:outline-primary-400"

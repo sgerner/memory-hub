@@ -8,7 +8,7 @@
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { toDomIdSlug } from '$lib/dom-id';
-	import { createPersonalEnhancer, restoreSubmitterFocus } from '$lib/personal-enhance';
+	import { createPersonalEnhancer } from '$lib/personal-enhance';
 	import {
 		buildTimelineHref,
 		formatChronicleEmptyMessage,
@@ -32,12 +32,7 @@
 	let detailsEl = $state<HTMLDetailsElement | null>(null);
 	let summaryEl = $state<HTMLElement | null>(null);
 	let dismissedInspectedForm = $state.raw<unknown>(null);
-	let pageHeadingEl = $state<HTMLHeadingElement | undefined>();
-	let trackedWorkSummaryEl = $state<HTMLElement | undefined>();
-	let finishButtonEls = $state<Record<string, HTMLButtonElement | undefined>>({});
 	let inspectButtonEls = $state<Record<string, HTMLButtonElement | undefined>>({});
-	let triageActionButtonEls = $state<Record<string, HTMLButtonElement | undefined>>({});
-	const pendingRemovedIndex = new Map<string, number>();
 
 	type AskAnswer = NonNullable<NonNullable<typeof form>['answer']>;
 	let preservedAsk = $state<{ answer: AskAnswer; query: string; explain: boolean } | null>(null);
@@ -46,81 +41,6 @@
 	const enhanceAskOrWatch = createPersonalEnhancer({
 		onSubmit: ({ intent }) => {
 			if (intent === 'ask') preservedAsk = null;
-		}
-	});
-	const enhanceTodayWorkForm = createPersonalEnhancer({
-		onSubmit: ({ intent, formData }) => {
-			if (intent !== 'finish') return;
-			const id = String(formData.get('id') ?? '').trim();
-			if (!id) return;
-			const index = (data.result.items ?? []).findIndex((item) => item.id === id);
-			pendingRemovedIndex.set(`today:${id}`, index);
-		},
-		onAfterUpdate: ({ intent, formData, result, submitter }) => {
-			const id = String(formData.get('id') ?? '').trim();
-			const key = `today:${id}`;
-			const removedIndex = pendingRemovedIndex.get(key) ?? -1;
-			pendingRemovedIndex.delete(key);
-
-			if (intent !== 'finish' || result.type !== 'success') {
-				restoreSubmitterFocus(submitter);
-				return;
-			}
-
-			const remaining = data.result.items ?? [];
-			if (remaining.some((item) => item.id === id)) {
-				restoreSubmitterFocus(submitter);
-				return;
-			}
-
-			const targetIndex =
-				removedIndex >= 0 ? Math.min(removedIndex, remaining.length - 1) : 0;
-			const nextItem = remaining[targetIndex];
-			const nextControl = nextItem
-				? (finishButtonEls[nextItem.id] ?? inspectButtonEls[nextItem.id])
-				: undefined;
-			if (nextControl?.isConnected) {
-				nextControl.focus();
-			} else if (trackedWorkSummaryEl?.isConnected) {
-				trackedWorkSummaryEl.focus();
-			} else if (pageHeadingEl?.isConnected) {
-				pageHeadingEl.focus();
-			}
-		}
-	});
-	const enhanceTriageForm = createPersonalEnhancer({
-		onSubmit: ({ formData }) => {
-			const id = String(formData.get('id') ?? '').trim();
-			if (!id) return;
-			const index = (data.result.items ?? []).findIndex((item) => item.id === id);
-			pendingRemovedIndex.set(`triage:${id}`, index);
-		},
-		onAfterUpdate: ({ formData, result, submitter }) => {
-			const id = String(formData.get('id') ?? '').trim();
-			const key = `triage:${id}`;
-			const removedIndex = pendingRemovedIndex.get(key) ?? -1;
-			pendingRemovedIndex.delete(key);
-
-			if (result.type !== 'success') {
-				restoreSubmitterFocus(submitter);
-				return;
-			}
-
-			const remaining = data.result.items ?? [];
-			if (remaining.some((item) => item.id === id)) {
-				restoreSubmitterFocus(submitter);
-				return;
-			}
-
-			const targetIndex =
-				removedIndex >= 0 ? Math.min(removedIndex, remaining.length - 1) : 0;
-			const nextItem = remaining[targetIndex];
-			const nextControl = nextItem ? triageActionButtonEls[nextItem.id] : undefined;
-			if (nextControl?.isConnected) {
-				nextControl.focus();
-			} else if (pageHeadingEl?.isConnected) {
-				pageHeadingEl.focus();
-			}
 		}
 	});
 
@@ -232,7 +152,7 @@
 <main id="main-content" tabindex="-1" class="mx-auto w-full max-w-5xl min-w-0">
 	<header class="border-b border-surface-800 pb-5" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
 		<small class="block text-sm font-semibold uppercase tracking-widest text-primary-300">PERSONAL HUB</small>
-		<h1 bind:this={pageHeadingEl} tabindex="-1" class="mt-3 text-3xl font-semibold tracking-tight text-surface-100 focus-visible:outline-2 focus-visible:outline-primary-400">{data.view}</h1>
+		<h1 class="mt-3 text-3xl font-semibold tracking-tight text-surface-100">{data.view}</h1>
 		<nav aria-label="Personal workspace" class="relative mt-5 flex flex-wrap items-center gap-1">
 			{#each data.views.slice(0,3) as v}
 				<a href={'/personal?view='+v} aria-current={v===data.view?'page':undefined} class="btn min-h-11 px-2 text-sm sm:px-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 {v===data.view ? 'preset-filled-primary-500' : 'preset-tonal'}">{v}</a>
@@ -506,7 +426,7 @@
 				<WorkEditor requestId={data.outcomes.requestId} draft={form?.workDraft} />
 			{/if}
 			<details id="tracked-work" open={Boolean(data.workId || inspectedWork || form?.workDraft?.id || form?.savedWorkId || form?.editWorkId || !data.outcomes?.page)} class="border-t border-surface-800">
-				<summary bind:this={trackedWorkSummaryEl} class="cursor-pointer py-5 font-semibold text-surface-100 focus-visible:outline-2 focus-visible:outline-primary-400">
+				<summary class="cursor-pointer py-5 font-semibold text-surface-100 focus-visible:outline-2 focus-visible:outline-primary-400">
 					Tracked work
 					{#if typeof data.result.unresolved === 'number'}
 						<span class="ml-2 text-sm font-normal text-surface-300" data-testid="today-unresolved">{data.result.unresolved} unresolved tracked work {data.result.unresolved === 1 ? 'item' : 'items'}</span>
@@ -519,7 +439,8 @@
 		{/if}
 		{#snippet items()}
 		<div class="divide-y divide-surface-800 border-t border-surface-800">
-			{#each (data.view==='Ask'?activeAnswer?.results:data.result.items) || [] as item, i (data.view === 'Ask' ? `Ask:${i}` : item.id ? `${data.view}:${item.id}` : `${data.view}:${i}`)}
+			<!-- Keyed so a removed item's buttons are not reused for the next one. Ids repeat across categories. -->
+			{#each (data.view==='Ask'?activeAnswer?.results:data.result.items) || [] as item, i (data.view==='Ask' || !item.id ? i : `${data.view}/${item.category}/${item.id}`)}
 				{@const href=link(item.category,item.id)}
 				{@const date=(item.recorded_at || item.occurred_at)?.slice(0,10)}
 				{@const meta=[item.category || item.kind || item.actor,date,item.status].filter(Boolean).join(' · ')}
@@ -564,14 +485,14 @@
 						{/each}
 					{/if}
 					{#if data.view==='Today' && (item.version || item.id)}
-						<form method="POST" use:enhance={enhanceTodayWorkForm} class="my-3 flex flex-wrap gap-2">
+						<form method="POST" use:enhance={enhancePersonalForm} class="my-3 flex flex-wrap gap-2">
 							<input type="hidden" name="id" value={item.id}/>
 							{#if item.version}
 								<input type="hidden" name="version" value={item.version}/>
 								<button type="button" class="btn preset-tonal" aria-label={contextualActionLabel('Draft follow-up', itemLabel)}
 									onclick={() => goto('/mail#compose', {state:{followUp:followUpMessage(item)}})}>Draft follow-up</button>
 								{#if editable}
-									<button bind:this={finishButtonEls[item.id]} name="intent" value="finish" class="btn preset-tonal-success" aria-label={contextualActionLabel('Mark complete', itemLabel)}>Mark complete</button>
+									<button name="intent" value="finish" class="btn preset-tonal-success" aria-label={contextualActionLabel('Mark complete', itemLabel)}>Mark complete</button>
 								{/if}
 							{/if}
 							{#if item.id}
@@ -685,13 +606,13 @@
 						<pre tabindex="0" role="region" aria-label={item.body.name ? `Proposed file change for ${item.body.name}` : 'Proposed file change preview'} class="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words bg-surface-900 p-5 text-sm leading-6 text-surface-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">{item.body.content}</pre>
 					{/if}
 					{#if ['Inbox','Approvals','Research'].includes(data.view)}
-						<form method="POST" use:enhance={enhanceTriageForm} aria-labelledby={itemHeadingId} class="mt-6 flex flex-wrap gap-2">
+						<form method="POST" use:enhance={enhancePersonalForm} aria-labelledby={itemHeadingId} class="mt-6 flex flex-wrap gap-2">
 							<input type="hidden" name="id" value={item.id}/>
 							{#if data.view==='Research'}
-								<button bind:this={triageActionButtonEls[item.id]} name="intent" value="stop" aria-label="Stop watching {itemLabel}" class="btn preset-tonal text-sm">Stop watching</button>
+								<button name="intent" value="stop" aria-label="Stop watching {itemLabel}" class="btn preset-tonal text-sm">Stop watching</button>
 							{:else if data.view==='Approvals'}
 								<input type="hidden" name="intent" value="change"/>
-								<button bind:this={triageActionButtonEls[item.id]} name="decision" value="approve" aria-label="Apply change for {itemLabel}" class="btn preset-filled-primary-500 text-sm">Apply change</button><button name="decision" value="reject" aria-label="Reject {itemLabel}" class="btn preset-tonal text-sm">Reject</button>
+								<button name="decision" value="approve" aria-label="Apply change for {itemLabel}" class="btn preset-filled-primary-500 text-sm">Apply change</button><button name="decision" value="reject" aria-label="Reject {itemLabel}" class="btn preset-tonal text-sm">Reject</button>
 							{:else}
 								<input type="hidden" name="intent" value="review"/>
 								{#if itemDraft}
@@ -735,7 +656,7 @@
 										{/if}
 									</div>
 								{/if}
-								<button bind:this={triageActionButtonEls[item.id]} name="decision" value="accept" aria-label="Accept as tracked work for {itemLabel}" class="btn preset-filled-primary-500 text-sm">Accept as tracked work</button><button name="decision" value="dismiss" formnovalidate aria-label="Dismiss {itemLabel}" class="btn preset-tonal text-sm">Dismiss</button>
+								<button name="decision" value="accept" aria-label="Accept as tracked work for {itemLabel}" class="btn preset-filled-primary-500 text-sm">Accept as tracked work</button><button name="decision" value="dismiss" formnovalidate aria-label="Dismiss {itemLabel}" class="btn preset-tonal text-sm">Dismiss</button>
 							{/if}
 						</form>
 					{/if}
