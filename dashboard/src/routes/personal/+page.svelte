@@ -439,7 +439,8 @@
 		{/if}
 		{#snippet items()}
 		<div class="divide-y divide-surface-800 border-t border-surface-800">
-			{#each (data.view==='Ask'?activeAnswer?.results:data.result.items) || [] as item, i}
+			<!-- Keyed so a removed item's buttons are not reused for the next one. Ids repeat across categories. -->
+			{#each (data.view==='Ask'?activeAnswer?.results:data.result.items) || [] as item, i (data.view==='Ask' || !item.id ? i : `${data.view}/${item.category}/${item.id}`)}
 				{@const href=link(item.category,item.id)}
 				{@const date=(item.recorded_at || item.occurred_at)?.slice(0,10)}
 				{@const meta=[item.category || item.kind || item.actor,date,item.status].filter(Boolean).join(' · ')}
