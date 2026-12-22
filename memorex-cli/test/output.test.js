@@ -507,3 +507,109 @@ test("CLI recall --personal and context --personal forward --min-score and rejec
     assert.equal(calls.length, sentBeforeErrors);
   }
 });
+
+test("textOutput surfaces min_score and effective_min_score in explanation footer and omits zero/null", async () => {
+  const sampleHit = {
+    category: "agent",
+    id: 42,
+    summary: "Verify rollback scripts in staging.",
+    explanation: { matched_via: "lexical", ranked_by: "hybrid", hybrid_score: 0.44 },
+  };
+
+  const withMinScore = await render({
+    results: [sampleHit],
+    explanation: {
+      reranker_applied: true,
+      scope: { min_score: 0.6 },
+      dropped: { below_min_score: 2 },
+    },
+  }, "text");
+  assert.equal(
+    withMinScore.split("\n").at(-1),
+    "[explain: reranker_applied; dropped: below_min_score=2; min_score=0.6]",
+  );
+
+  const withEffectiveFallback = await render({
+    results: [sampleHit],
+    degraded: true,
+    embedding_fallback: true,
+    explanation: {
+      reranker_applied: false,
+      embedding_fallback: true,
+      scope: {
+        min_score: 0.6,
+        effective_min_score: 0.39,
+        fallback_score_ceiling: 0.65,
+      },
+      dropped: { below_min_score: 2 },
+    },
+  }, "text");
+  assert.equal(
+    withEffectiveFallback.split("\n").at(-1),
+    "[explain: embedding_fallback; dropped: below_min_score=2; min_score=0.6 (effective=0.39)]",
+  );
+
+  const withEqualEffective = await render({
+    results: [sampleHit],
+    explanation: {
+      scope: { min_score: 0.6, effective_min_score: 0.6 },
+    },
+  }, "text");
+  assert.equal(withEqualEffective.split("\n").at(-1), "[explain: min_score=0.6]");
+
+  const withEffectiveOnly = await render({
+    results: [sampleHit],
+    explanation: {
+      scope: { min_score: null, effective_min_score: 0.39 },
+    },
+  }, "text");
+  assert.equal(withEffectiveOnly.split("\n").at(-1), "[explain: effective_min_score=0.39]");
+
+  for (const scope of [
+    { min_score: 0, effective_min_score: 0 },
+    { min_score: null, effective_min_score: undefined },
+    { min_score: -0.2, effective_min_score: Number.NaN },
+    { min_score: Number.POSITIVE_INFINITY },
+  ]) {
+    const omitted = await render({
+      results: [sampleHit],
+      explanation: { scope },
+    }, "text");
+    assert.doesNotMatch(omitted, /\[explain:/);
+  }
+});
+
+test("render stage-2 compaction drops scope thresholds from text explanation footer under tight budget", async () => {
+  const makeEnvelope = () => ({
+    results: [
+      { category: "agent", id: 1, summary: "Keep database migrations scripted and reversible." },
+      { category: "code", id: 2, summary: "Verify rollback paths in staging before deploying." },
+    ],
+    explanation: {
+      embedding_fallback: true,
+      scope: {
+        min_score: 0.6,
+        effective_min_score: 0.39,
+        fallback_score_ceiling: 0.65,
+      },
+      dropped: { below_min_score: 2 },
+    },
+  });
+
+  const fullFooterText = [
+    "[explain: embedding_fallback; dropped: below_min_score=2, token_budget=2; min_score=0.6 (effective=0.39)]",
+    "[truncated: omitted=2]",
+  ].join("\n");
+  const compactedFooterText = [
+    "[explain: embedding_fallback, compacted; dropped: below_min_score=2, token_budget=2]",
+    "[truncated: omitted=2]",
+  ].join("\n");
+  const fullTokens = countTokens(fullFooterText + "\n", { disallowedSpecial: new Set() });
+  const compactedTokens = countTokens(compactedFooterText + "\n", { disallowedSpecial: new Set() });
+  assert.ok(compactedTokens < fullTokens);
+
+  const output = await render(makeEnvelope(), "text", fullTokens - 1);
+  assert.ok(countTokens(output + "\n", { disallowedSpecial: new Set() }) <= fullTokens - 1);
+  assert.equal(output, compactedFooterText);
+});
+
