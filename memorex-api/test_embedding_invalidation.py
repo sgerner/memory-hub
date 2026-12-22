@@ -67,7 +67,7 @@ class FakeSearchCursor:
             self._last_results = matched
         elif "AS lexical_rank" in normalized and "to_tsquery" in normalized:
             tsquery = params[0]
-            terms = [part.strip().removesuffix(":*") for part in tsquery.split("|") if part.strip()]
+            terms = [part.strip().removesuffix(":*").strip("'") for part in tsquery.split("|") if part.strip()]
             matched = []
             for row in self.rows:
                 doc = (row.get("document") or "").lower()

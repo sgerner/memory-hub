@@ -3,6 +3,107 @@ export type ProvenanceMemory = {
 	metadata?: Record<string, unknown> | null;
 };
 
+export type RelatedMemoryLink = {
+	raw: string;
+	category: string | null;
+	id: string | null;
+	label: string;
+	href: string | null;
+};
+
+const VALID_MEMORY_CATEGORIES = new Set(['agent', 'emails', 'obsidian', 'documents', 'code']);
+const RELATED_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function extractRelatedEntries(value: unknown): string[] {
+	if (value === null || value === undefined) return [];
+	if (Array.isArray(value)) {
+		const entries: string[] = [];
+		for (const item of value) {
+			if (typeof item === 'string') {
+				const trimmed = item.trim();
+				if (trimmed) entries.push(trimmed);
+			} else if (typeof item === 'number' && Number.isFinite(item)) {
+				entries.push(String(item));
+			}
+		}
+		return entries;
+	}
+	if (typeof value === 'string') {
+		const trimmed = value.trim();
+		if (!trimmed) return [];
+		if (trimmed.startsWith('[')) {
+			try {
+				const parsed: unknown = JSON.parse(trimmed);
+				if (Array.isArray(parsed)) {
+					return extractRelatedEntries(parsed);
+				}
+			} catch {
+				// Malformed JSON string: fall back to rendering the raw string safely as plain text.
+			}
+		}
+		return [trimmed];
+	}
+	return [];
+}
+
+/**
+ * Parses `metadata.related_to` from a native array or JSON-encoded string array.
+ * Valid bare IDs (defaulting to the current memory category) and `category/id`
+ * tokens become clickable `/memories/<category>/<id>` links; malformed or
+ * non-navigable entries are preserved with `href: null` for safe plain-text display.
+ */
+export function parseRelatedLinks(memory: ProvenanceMemory): RelatedMemoryLink[] {
+	const metadata = memory.metadata ?? {};
+	const rawEntries = extractRelatedEntries(metadata.related_to);
+	if (rawEntries.length === 0) return [];
+
+	const fallbackCategory = cleanString(memory.category).toLowerCase();
+	const links: RelatedMemoryLink[] = [];
+	const seenValid = new Set<string>();
+	const seenInvalid = new Set<string>();
+
+	for (const raw of rawEntries) {
+		let candidateCategory = fallbackCategory;
+		let candidateId = raw;
+
+		if (raw.includes('/')) {
+			const parts = raw.split('/');
+			if (parts.length === 2) {
+				candidateCategory = parts[0].trim();
+				candidateId = parts[1].trim();
+			} else {
+				candidateCategory = '';
+				candidateId = '';
+			}
+		}
+
+		if (VALID_MEMORY_CATEGORIES.has(candidateCategory) && RELATED_ID_PATTERN.test(candidateId)) {
+			const key = `${candidateCategory}/${candidateId}`;
+			if (seenValid.has(key)) continue;
+			seenValid.add(key);
+			links.push({
+				raw,
+				category: candidateCategory,
+				id: candidateId,
+				label: `${candidateCategory} / #${candidateId}`,
+				href: `/memories/${encodeURIComponent(candidateCategory)}/${encodeURIComponent(candidateId)}`
+			});
+		} else {
+			if (seenInvalid.has(raw)) continue;
+			seenInvalid.add(raw);
+			links.push({
+				raw,
+				category: null,
+				id: null,
+				label: clipText(raw, 240) || raw.slice(0, 240),
+				href: null
+			});
+		}
+	}
+
+	return links;
+}
+
 const MAX_PATH_LEN = 48;
 const MAX_REPO_LEN = 40;
 const MAX_SENDER_LEN = 36;
@@ -203,6 +304,11 @@ export function provenanceTokens(memory: ProvenanceMemory): string[] {
 	const supersededBy = formatLinkedRef(metadata.superseded_by_id, metadata.superseded_by_category);
 	if (supersededBy) {
 		pushToken(`superseded by: ${supersededBy}`);
+	}
+
+	const validRelatedCount = parseRelatedLinks(memory).filter((link) => link.href !== null).length;
+	if (validRelatedCount > 0) {
+		pushToken(`related: ${validRelatedCount}`);
 	}
 
 	const status = cleanString(metadata.lifecycle_status).toLowerCase() || 'active';

@@ -279,7 +279,7 @@ def test_worker_health_plan_covers_default_workers_without_running(monkeypatch, 
     payload = plan_via_main(capsys, ["worker-health", "--dry-run"])
     assert fake.calls == []
     steps = payload["plan"]["steps"]
-    assert len(steps) == 9
+    assert len(steps) == 8
     assert len(steps) == len(maint.DEFAULT_WORKERS)
     assert "embedding-worker-remote" in maint.OPTIONAL_WORKERS
     assert "embedding-worker-remote" in maint.WORKERS

@@ -180,6 +180,7 @@ def _watch(row):
         id=row["id"],
         state=row["state"],
         version=row["version"],
+        actor=row["actor"],
         created=row["created"],
         updated=row["updated"],
     )

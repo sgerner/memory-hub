@@ -5684,6 +5684,358 @@ def test_recall_forwards_degraded_and_embedding_fallback_across_all_paths(monkey
         assert "embedding_fallback" not in healthy_multi
 
 
+def test_recall_fallback_min_score_scaling_default_custom_and_legacy_ceiling(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    state = {"response": {}}
+
+    class FallbackBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path in ("/search", "/search-multi"):
+                return dict(state["response"])
+            return await super().post(path, payload)
+
+    module.service.backend = FallbackBackend()
+
+    with TestClient(module.app) as client:
+        # 1. Default ceiling (0.28): min_score=0.5 -> effective cutoff 0.14; min_score=0.29 retains 0.28
+        state["response"] = {
+            "results": [
+                {"id": "exact", "category": "agent", "document": "exact hit", "metadata": {}, "score": 0.28},
+                {"id": "boundary", "category": "agent", "document": "boundary hit", "metadata": {}, "score": 0.14},
+                {"id": "weak", "category": "agent", "document": "weak hit", "metadata": {}, "score": 0.13},
+            ],
+            "partial": True,
+            "degraded": True,
+            "embedding_fallback": True,
+            "fallback_score_ceiling": 0.28,
+            "explanation": {"reranker_applied": False, "embedding_fallback": True, "latency_ms": 5.0},
+        }
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "alpha", "categories": ["agent"], "min_score": 0.5, "explain": True},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["embedding_fallback"] is True
+        assert [row["id"] for row in body["results"]] == ["exact", "boundary"]
+        assert [row["score"] for row in body["results"]] == [0.28, 0.14]
+        assert body["explanation"]["dropped"]["below_min_score"] == 1
+        assert body["explanation"]["scope"]["min_score"] == 0.5
+        assert body["explanation"]["scope"]["effective_min_score"] == 0.14
+        assert body["explanation"]["scope"]["fallback_score_ceiling"] == 0.28
+
+        resp_029 = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "alpha", "categories": ["agent", "code"], "min_score": 0.29, "explain": True},
+        )
+        assert resp_029.status_code == 200
+        body_029 = resp_029.json()
+        assert [row["id"] for row in body_029["results"]] == ["exact", "boundary", "weak"]
+        assert body_029["explanation"]["scope"]["effective_min_score"] == 0.0812
+
+        # 2. Custom SEARCH_TEXT_WEIGHT ceiling (0.4): min_score=0.5 -> effective cutoff 0.20
+        state["response"] = {
+            "results": [
+                {"id": "top", "category": "agent", "document": "top", "metadata": {}, "score": 0.4},
+                {"id": "edge", "category": "agent", "document": "edge", "metadata": {}, "score": 0.2},
+                {"id": "drop", "category": "agent", "document": "drop", "metadata": {}, "score": 0.19},
+            ],
+            "partial": True,
+            "degraded": True,
+            "embedding_fallback": True,
+            "fallback_score_ceiling": 0.4,
+            "explanation": {"reranker_applied": False, "embedding_fallback": True, "latency_ms": 4.0},
+        }
+        custom_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "alpha", "categories": ["agent", "code"], "min_score": 0.5, "explain": True},
+        )
+        assert custom_resp.status_code == 200
+        custom_body = custom_resp.json()
+        assert [row["id"] for row in custom_body["results"]] == ["top", "edge"]
+        assert custom_body["explanation"]["dropped"]["below_min_score"] == 1
+        assert custom_body["explanation"]["scope"]["min_score"] == 0.5
+        assert custom_body["explanation"]["scope"]["effective_min_score"] == 0.2
+        assert custom_body["explanation"]["scope"]["fallback_score_ceiling"] == 0.4
+
+        # 3. Legacy backend omitting fallback_score_ceiling falls back to default 0.28
+        state["response"] = {
+            "results": [
+                {"id": "legacy-exact", "category": "agent", "document": "exact", "metadata": {}, "score": 0.28},
+                {"id": "legacy-weak", "category": "agent", "document": "weak", "metadata": {}, "score": 0.13},
+            ],
+            "partial": True,
+            "degraded": True,
+            "embedding_fallback": True,
+            "explanation": {"reranker_applied": False, "embedding_fallback": True, "latency_ms": 3.0},
+        }
+        legacy_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "alpha", "categories": ["agent"], "min_score": 0.5, "explain": True},
+        )
+        assert legacy_resp.status_code == 200
+        legacy_body = legacy_resp.json()
+        assert [row["id"] for row in legacy_body["results"]] == ["legacy-exact"]
+        assert legacy_body["explanation"]["dropped"]["below_min_score"] == 1
+        assert legacy_body["explanation"]["scope"]["effective_min_score"] == 0.14
+        assert legacy_body["explanation"]["scope"]["fallback_score_ceiling"] == 0.28
+
+        # 4. Empty unreranked fallback still records effective_min_score in explanation.scope
+        state["response"] = {
+            "results": [],
+            "partial": True,
+            "degraded": True,
+            "embedding_fallback": True,
+            "fallback_score_ceiling": 0.28,
+            "explanation": {"reranker_applied": False, "embedding_fallback": True, "latency_ms": 2.0},
+        }
+        empty_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "none", "categories": ["agent"], "min_score": 0.5, "explain": True},
+        )
+        assert empty_resp.status_code == 200
+        empty_body = empty_resp.json()
+        assert empty_body["results"] == []
+        assert empty_body["explanation"]["scope"]["min_score"] == 0.5
+        assert empty_body["explanation"]["scope"]["effective_min_score"] == 0.14
+
+
+def test_recall_fallback_reranked_candidates_use_unscaled_min_score(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class RerankedFallbackBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path in ("/search", "/search-multi"):
+                return {
+                    "results": [
+                        {
+                            "id": "rerank-pass",
+                            "category": "agent",
+                            "document": "strong rerank",
+                            "metadata": {},
+                            "score": 0.28,
+                            "rerank_score": 0.75,
+                        },
+                        {
+                            "id": "rerank-mid-drop",
+                            "category": "agent",
+                            "document": "below unscaled 0.5 but above scaled 0.14",
+                            "metadata": {},
+                            "score": 0.28,
+                            "rerank_score": 0.30,
+                        },
+                        {
+                            "id": "rerank-zero-drop",
+                            "category": "agent",
+                            "document": "zero rerank overrides fallback score",
+                            "metadata": {},
+                            "score": 0.28,
+                            "rerank_score": 0.0,
+                        },
+                    ],
+                    "partial": True,
+                    "degraded": True,
+                    "embedding_fallback": True,
+                    "fallback_score_ceiling": 0.28,
+                    "explanation": {"reranker_applied": True, "embedding_fallback": True, "latency_ms": 9.0},
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = RerankedFallbackBackend()
+
+    with TestClient(module.app) as client:
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "alpha", "categories": ["agent"], "min_score": 0.5, "explain": True},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["embedding_fallback"] is True
+        assert [row["id"] for row in body["results"]] == ["rerank-pass"]
+        assert body["explanation"]["dropped"]["below_min_score"] == 2
+        assert body["explanation"]["scope"]["min_score"] == 0.5
+        assert "effective_min_score" not in body["explanation"]["scope"]
+
+
+def test_recall_legacy_fanout_mixed_fallback_applies_ceiling_only_to_fallback_categories(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class MixedFanoutBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path == "/search-multi":
+                raise HTTPException(404, "not found")
+            if path == "/search":
+                if payload["category"] == "agent":
+                    return {
+                        "results": [
+                            {"id": "agent-strong", "document": "strong hybrid", "metadata": {}, "score": 0.80},
+                            {"id": "agent-weak", "document": "weak hybrid", "metadata": {}, "score": 0.20},
+                        ],
+                        "partial": False,
+                        "explanation": {
+                            "reranker_applied": False,
+                            "lexical_timed_out": False,
+                            "budget_timed_out": False,
+                            "cache_hit": False,
+                            "embedding_fallback": False,
+                            "latency_ms": 8.0,
+                        },
+                    }
+                if payload["category"] == "code":
+                    return {
+                        "results": [
+                            {"id": "code-exact", "document": "exact lexical", "metadata": {}, "score": 0.28},
+                            {"id": "code-weak", "document": "weak lexical", "metadata": {}, "score": 0.10},
+                        ],
+                        "partial": True,
+                        "degraded": True,
+                        "embedding_fallback": True,
+                        "fallback_score_ceiling": 0.28,
+                        "explanation": {
+                            "reranker_applied": False,
+                            "lexical_timed_out": False,
+                            "budget_timed_out": False,
+                            "cache_hit": False,
+                            "embedding_fallback": True,
+                            "latency_ms": 12.0,
+                        },
+                    }
+            return await super().post(path, payload)
+
+    module.service.backend = MixedFanoutBackend()
+
+    with TestClient(module.app) as client:
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "auth", "categories": ["agent", "code"], "min_score": 0.5, "explain": True},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["embedding_fallback"] is True
+        # agent-weak (0.20) must NOT pass via code's scaled 0.14 cutoff; code-exact (0.28) MUST pass.
+        assert [row["id"] for row in body["results"]] == ["agent-strong", "code-exact"]
+        assert body["explanation"]["dropped"]["below_min_score"] == 2
+        assert body["explanation"]["scope"]["min_score"] == 0.5
+        assert body["explanation"]["scope"]["effective_min_score"] == 0.14
+        assert body["explanation"]["scope"]["fallback_score_ceiling"] == 0.28
+
+
+def test_fastmcp_write_tools_forward_related_to_and_enforce_limit(monkeypatch):
+    module = app(monkeypatch)
+    mcp_headers = {
+        "Authorization": "Bearer gateway-test",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    with TestClient(module.app) as client:
+        store_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_store",
+                    "arguments": {
+                        "content": "Synthesized decision",
+                        "related_to": ["mem-4102", "emails/e-99"],
+                    },
+                },
+            },
+        )
+        assert store_resp.status_code == 200
+        assert not store_resp.json()["result"].get("isError")
+
+        patch_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_patch",
+                    "arguments": {
+                        "category": "agent",
+                        "memory_id": "mem-9000",
+                        "related_to": ["mem-4102", "mem-4108"],
+                    },
+                },
+            },
+        )
+        assert patch_resp.status_code == 200
+        assert not patch_resp.json()["result"].get("isError")
+
+        supersede_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_supersede",
+                    "arguments": {
+                        "previous_category": "agent",
+                        "previous_id": "mem-9000",
+                        "content": "Updated synthesized decision",
+                        "related_to": ["mem-4102", "mem-4108", "mem-4115"],
+                    },
+                },
+            },
+        )
+        assert supersede_resp.status_code == 200
+        assert not supersede_resp.json()["result"].get("isError")
+
+        too_many_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 204,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_store",
+                    "arguments": {
+                        "content": "Too many links",
+                        "related_to": [f"mem-{i}" for i in range(51)],
+                    },
+                },
+            },
+        )
+        assert too_many_resp.status_code == 200
+        assert too_many_resp.json()["result"].get("isError") is True
+
+    assert len(module.service.backend.calls) == 3
+    path0, payload0 = module.service.backend.calls[0]
+    assert path0 == "/remember"
+    assert payload0["related_to"] == ["mem-4102", "emails/e-99"]
+
+    path1, payload1 = module.service.backend.calls[1]
+    assert path1 == "/update"
+    assert payload1["related_to"] == ["mem-4102", "mem-4108"]
+
+    path2, payload2 = module.service.backend.calls[2]
+    assert path2 == "/supersede"
+    assert payload2["related_to"] == ["mem-4102", "mem-4108", "mem-4115"]
+
+
 
 
 

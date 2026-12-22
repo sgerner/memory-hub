@@ -1099,3 +1099,88 @@ def test_focus_context_forwards_degraded_recall_flags(client, monkeypatch):
     assert "embedding_fallback" not in healthy_body
     assert "failed_categories" not in healthy_body
     assert "timed_out_categories" not in healthy_body
+
+
+def test_focus_context_retains_provenance_matches_from_compact_recall(client, monkeypatch):
+    p.POLICY.write_text(json.dumps({"one": dict(GRANT, allow=["knowledge.search", "focus.context"])}))
+    captured = []
+    compact_hits = [
+        {
+            "category": "code",
+            "id": "hit-jwt",
+            "summary": "Rotate signing keys every 30 days",
+            "provenance": "repo: acme/api:src/auth/jwt.py",
+        },
+        {
+            "category": "emails",
+            "id": "hit-billing",
+            "summary": "Updated Q4 invoice approval workflow",
+            "provenance": "from: billing-team@northwind.example",
+        },
+        {
+            "category": "documents",
+            "id": "hit-failover",
+            "summary": "Primary region promotion checklist",
+            "provenance": "file: docs/runbooks/failover.md",
+        },
+        {
+            "category": "agent",
+            "id": "hit-sre",
+            "summary": "Raise alert threshold during maintenance windows",
+            "provenance": "decision · source: slack · by: sre-oncall",
+        },
+    ]
+
+    async def fake_upstream(path, body):
+        assert path == "/v1/recall"
+        assert body["compact"] is True
+        captured.append(body)
+        return {
+            "results": compact_hits,
+            "searched_categories": ["agent", "code", "documents", "emails"],
+        }
+
+    monkeypatch.setattr(p, "upstream", fake_upstream)
+
+    expected_matches = [
+        ("jwt.py", ["hit-jwt"]),
+        ("acme/api", ["hit-jwt"]),
+        ("billing-team@northwind.example", ["hit-billing"]),
+        ("failover.md", ["hit-failover"]),
+        ("sre-oncall", ["hit-sre"]),
+    ]
+    for query, expected_ids in expected_matches:
+        resp = client.post(
+            "/tools/focus",
+            json={"action": "context", "args": {"query": query, "explain": True}},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert [h["id"] for h in data["results"]] == expected_ids, f"Failed for query={query!r}"
+        assert data["explanation"]["focus"]["dropped"]["lexical_mismatch"] == len(compact_hits) - len(expected_ids)
+
+    # Label-only and unrelated queries drop all compact hits as lexical_mismatch.
+    for query in ("repo", "file", "source", "grocery list"):
+        resp = client.post(
+            "/tools/focus",
+            json={"action": "context", "args": {"query": query, "explain": True}},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["results"] == [], f"Unexpected match for query={query!r}"
+        assert data["explanation"]["focus"]["dropped"]["lexical_mismatch"] == len(compact_hits)
+
+    assert len(captured) == len(expected_matches) + 4
+
+    # Privacy invariant: no plaintext provenance or query terms persisted in SQLite.
+    for db_name in ("activity.sqlite", "focus.sqlite"):
+        raw = (p.STATE / db_name).read_bytes()
+        for secret in (
+            b"acme/api",
+            b"jwt.py",
+            b"billing-team@northwind.example",
+            b"failover.md",
+            b"sre-oncall",
+        ):
+            assert secret not in raw
+

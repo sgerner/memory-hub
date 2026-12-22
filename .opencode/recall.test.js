@@ -484,3 +484,48 @@ test("OpenCode memory_recall omits categories for profile=all, accepts custom ca
   }
 });
 
+test("OpenCode write tools forward optional relatedTo and enforce 50-item limit", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  delete process.env.MEMORY_HUB_PROFILE;
+  delete process.env.MEMORY_HUB_PROJECT;
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push({ url: String(url), method: init.method, body: JSON.parse(init.body) });
+    return Response.json({ id: "mem-new", status: "ok" });
+  });
+
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+
+  await tool.memory_store.execute({
+    content: "Linked decision",
+    relatedTo: ["mem-4102", "emails/e-99"],
+  });
+  assert.deepEqual(requests.at(-1).body.related_to, ["mem-4102", "emails/e-99"]);
+
+  await tool.memory_patch.execute({
+    category: "agent",
+    memoryId: "mem-9000",
+    relatedTo: ["mem-4102", "mem-4108"],
+  });
+  assert.equal(requests.at(-1).method, "PATCH");
+  assert.deepEqual(requests.at(-1).body.related_to, ["mem-4102", "mem-4108"]);
+
+  await tool.memory_supersede.execute({
+    previousCategory: "agent",
+    previousId: "mem-9000",
+    content: "Replacement decision",
+    relatedTo: ["mem-4102", "mem-4108", "mem-4115"],
+  });
+  assert.deepEqual(requests.at(-1).body.related_to, ["mem-4102", "mem-4108", "mem-4115"]);
+
+  const countBefore = requests.length;
+  await assert.rejects(
+    tool.memory_store.execute({
+      content: "Too many links",
+      relatedTo: Array.from({ length: 51 }, (_, i) => `mem-${i}`),
+    }),
+    /at most 50/
+  );
+  assert.equal(requests.length, countBefore);
+});
+

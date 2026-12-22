@@ -187,7 +187,10 @@ class LexicalFallbackEndpointTests(unittest.TestCase):
         self.assertTrue(body["partial"])
         self.assertTrue(body["degraded"])
         self.assertTrue(body["embedding_fallback"])
+        self.assertAlmostEqual(body["fallback_score_ceiling"], main.SEARCH_TEXT_WEIGHT)
         self.assertEqual([row["id"] for row in body["results"]], [1, 2])
+        self.assertAlmostEqual(body["results"][0]["score"], main.SEARCH_TEXT_WEIGHT)
+        self.assertAlmostEqual(body["results"][1]["score"], main.SEARCH_TEXT_WEIGHT * 0.5)
         self.assertIn("alpha", body["results"][0]["document"])
         # Vector similarity query must never run in the fallback path.
         self.assertFalse(any("<=>" in sql for sql in self.executed))
@@ -252,9 +255,11 @@ class LexicalFallbackEndpointTests(unittest.TestCase):
         self.assertTrue(body["success"])
         self.assertTrue(body["degraded"])
         self.assertTrue(body["embedding_fallback"])
+        self.assertAlmostEqual(body["fallback_score_ceiling"], main.SEARCH_TEXT_WEIGHT)
         self.assertTrue(body["partial"])
         self.assertTrue(body["explanation"]["embedding_fallback"])
         self.assertTrue(body["results"])
+        self.assertLessEqual(max(row["score"] for row in body["results"]), main.SEARCH_TEXT_WEIGHT)
         put_cached.assert_not_called()
         with main.search_cache_lock:
             self.assertEqual(main.search_cache, {})
@@ -572,7 +577,42 @@ class LexicalFallbackEndpointTests(unittest.TestCase):
         self.assertFalse(body["partial"])
         self.assertNotIn("degraded", body)
         self.assertNotIn("embedding_fallback", body)
+        self.assertNotIn("fallback_score_ceiling", body)
         self.assertFalse(body["explanation"]["embedding_fallback"])
+
+    def test_fallback_reports_custom_search_text_weight_ceiling_and_preserves_weighted_scores(self):
+        patches = self._fallback_patches(
+            mock.patch.object(main, "get_cached_embedding", return_value=[])
+        )
+        with (
+            patches[0],
+            patches[1],
+            patches[2],
+            mock.patch.object(main, "SEARCH_TEXT_WEIGHT", 0.4),
+        ):
+            single_resp = self.client.post(
+                "/search",
+                headers=self.headers,
+                json={"query": "alpha beta", "category": "agent", "limit": 10},
+            )
+            multi_resp = self.client.post(
+                "/search-multi",
+                headers=self.headers,
+                json={"query": "alpha beta", "categories": ["agent", "code"], "limit": 10},
+            )
+
+        self.assertEqual(single_resp.status_code, 200)
+        single_body = single_resp.json()
+        self.assertTrue(single_body["embedding_fallback"])
+        self.assertAlmostEqual(single_body["fallback_score_ceiling"], 0.4)
+        self.assertAlmostEqual(single_body["results"][0]["score"], 0.4)
+        self.assertAlmostEqual(single_body["results"][1]["score"], 0.2)
+
+        self.assertEqual(multi_resp.status_code, 200)
+        multi_body = multi_resp.json()
+        self.assertTrue(multi_body["embedding_fallback"])
+        self.assertAlmostEqual(multi_body["fallback_score_ceiling"], 0.4)
+        self.assertAlmostEqual(max(row["score"] for row in multi_body["results"]), 0.4)
 
     def test_search_sequential_lexical_timeout_sets_partial_without_explain(self):
         class _LexicalTimeoutCursor(_FakeCursor):

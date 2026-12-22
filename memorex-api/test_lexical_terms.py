@@ -101,17 +101,76 @@ class SearchPipelineTests(unittest.TestCase):
             main.build_lexical_tsquery("東京 データベース 検索"),
             "東京:* | データベース:* | 検索:*",
         )
-        # Single-character CJK and 2-character ASCII terms are dropped, while 2-char CJK is kept.
+        # Single characters and stop words are dropped; 2-char ASCII is not searched beside longer terms.
         self.assertEqual(
             main.build_lexical_tsquery("本 東京 go to api"),
             "東京:* | api:*",
         )
+
+    def test_build_lexical_tsquery_retains_two_char_technical_terms_as_exact_lexemes(self):
+        cases = {
+            "go db": "go | db",
+            "ci cd": "ci | cd",
+            "ci/cd": "ci | cd",
+            "s3 ip": "s3 | ip",
+            "pr 42": "pr | 42",
+            "v2 db": "v2 | db",
+            "ai ml": "ai | ml",
+            "deploy go v2 to s3": "deploy:*",
+        }
+        for query, expected in cases.items():
+            with self.subTest(query=query):
+                self.assertEqual(main.build_lexical_tsquery(query), expected)
+
+    def test_build_lexical_tsquery_drops_two_char_stop_words_and_single_char_tokens(self):
+        self.assertEqual(main.build_lexical_tsquery("is it in to of"), "")
+        self.assertEqual(
+            main.build_lexical_tsquery(
+                "am an as at be by do he if in is it me my no of on or so to up us we"
+            ),
+            "",
+        )
+        self.assertEqual(
+            main.build_lexical_tsquery("How can our secret password be rotated after this?"),
+            "secret:* | password:* | rotated:*",
+        )
+        # Single-character tokens and symbol-suffixed 1-char names remain dropped.
+        self.assertEqual(main.build_lexical_tsquery("a i c++"), "")
 
     def test_build_lexical_tsquery_preserves_russian_cyrillic(self):
         self.assertEqual(
             main.build_lexical_tsquery("Привет мир аутентификация"),
             "привет:* | мир:* | аутентификация:*",
         )
+
+    def test_build_identifier_tsquery_matches_code_names_as_phrases(self):
+        cases = {
+            "where is embedding_available_at set": "'embedding_available_at'",
+            "SEARCH_TOTAL_BUDGET_MS": "'search_total_budget_ms'",
+            "getUserName or getUserName in main.py": "'getusername' | 'main.py'",
+            "scripts/pilot-jobs.sh": "'scripts/pilot-jobs.sh'",
+            "main.search_multi(limit=5)": "'main.search_multi'",
+            "Retry when GPU is down.": "",
+            "x_y'); DROP TABLE memory_code; --": "'x_y' | 'memory_code'",
+            "": "",
+        }
+        for query, expected in cases.items():
+            with self.subTest(query=query):
+                self.assertEqual(main.build_identifier_tsquery(query), expected)
+
+    def test_only_code_plans_use_identifier_phrases(self):
+        def tsquery(category, query, embedding="[0.1]"):
+            plan = main._build_category_search_plan(
+                category, f"memory_{category}", {"id", "document", "created_at"}, True,
+                query, embedding, 5, None,
+            )
+            return plan.lexical_params[0]
+
+        self.assertEqual(tsquery("code", "find user_auth_token"), "'user_auth_token'")
+        self.assertEqual(tsquery("agent", "user_auth_token"), "user:* | auth:* | token:*")
+        self.assertEqual(tsquery("agent", "retry policy"), "retry:* | policy:*")
+        self.assertEqual(tsquery("code", "retry policy"), "retry:* & policy:*")
+        self.assertEqual(tsquery("code", "retry policy", embedding=""), "retry:* | policy:*")
 
     def test_build_lexical_tsquery_splits_snake_case(self):
         self.assertEqual(
@@ -442,6 +501,136 @@ class SearchPipelineTests(unittest.TestCase):
         results = main.search_category(cur, "agent", "postgres index", "[0.1,0.2]", 5, None)
         self.assertEqual([r["id"] for r in results], [3])
         self.assertFalse(any("ts_rank_cd" in sql for sql, _ in cur.executed))
+
+    def test_prepare_category_search_plan_enables_lexical_for_short_technical_queries(self):
+        import contextlib
+
+        class _PlanCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        class _PlanConn:
+            def cursor(self):
+                return _PlanCursor()
+
+        short_queries = ["go db", "ci/cd", "s3 ip", "pr 42", "v2 db", "ai ml"]
+        with (
+            mock.patch.object(
+                main, "get_db_connection", side_effect=lambda: contextlib.nullcontext(_PlanConn())
+            ),
+            mock.patch.object(
+                main,
+                "table_search_metadata",
+                return_value=({"id", "document", "document_tsv"}, True),
+            ),
+        ):
+            for query in short_queries:
+                with self.subTest(query=query):
+                    plan = main._prepare_category_search_plan(
+                        category="agent",
+                        query_text=query,
+                        emb_str="",
+                        limit=5,
+                        metadata=None,
+                        filters=None,
+                    )
+                    self.assertFalse(plan.empty)
+                    self.assertTrue(plan.run_lexical)
+                    self.assertIsNotNone(plan.lexical_query)
+                    self.assertEqual(plan.lexical_params[0], main.build_lexical_tsquery(query))
+
+            stop_plan = main._prepare_category_search_plan(
+                category="agent",
+                query_text="is it in to of",
+                emb_str="",
+                limit=5,
+                metadata=None,
+                filters=None,
+            )
+            self.assertFalse(stop_plan.run_lexical)
+
+    def test_lexical_fallback_single_and_multi_return_rows_for_short_technical_queries(self):
+        import contextlib
+        import time
+
+        executed: list[tuple[str, object]] = []
+
+        class _FallbackCursor:
+            def __init__(self):
+                self._rows = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def execute(self, sql, params=None):
+                executed.append((sql, params))
+                if "ts_rank_cd" in sql:
+                    self._rows = [
+                        {"id": 101, "created_at": None, "distance": None, "lexical_rank": 0.75}
+                    ]
+                else:
+                    self._rows = []
+
+            def fetchall(self):
+                return list(self._rows)
+
+        class _FallbackConn:
+            def cursor(self):
+                return _FallbackCursor()
+
+        def fake_hydrate(candidates, cur=None, document_max_chars=None, **kwargs):
+            for cand in candidates:
+                cand.pop("created_at", None)
+                cand["document"] = "Go db connection pool settings for ci/cd deploys."
+                cand["metadata"] = {}
+            return candidates
+
+        with (
+            mock.patch.object(
+                main, "get_db_connection", side_effect=lambda: contextlib.nullcontext(_FallbackConn())
+            ),
+            mock.patch.object(
+                main,
+                "table_search_metadata",
+                return_value=({"id", "document", "document_tsv"}, True),
+            ),
+            mock.patch.object(main, "hydrate_candidates", side_effect=fake_hydrate),
+        ):
+            single_diag: dict = {}
+            single_query = main.SearchQuery(query="go db", category="agent", limit=5)
+            single_results = main._lexical_fallback_single(
+                single_query, result_limit=5, fetch_limit=5, search_diag=single_diag
+            )
+            self.assertEqual([row["id"] for row in single_results], [101])
+            single_lex_calls = [(sql, params) for sql, params in executed if "ts_rank_cd" in sql]
+            self.assertEqual(len(single_lex_calls), 1)
+            self.assertEqual(single_lex_calls[0][1][0], "go | db")
+
+            executed.clear()
+            multi_query = main.MultiSearchQuery(query="ci/cd", categories=["agent", "code"], limit=5)
+            combined, failed, completed, lex_timed_out, budget_timed_out = main._lexical_fallback_multi(
+                multi_query,
+                categories=["agent", "code"],
+                result_limit=5,
+                per_category_limit=5,
+                deadline=time.monotonic() + 5.0,
+            )
+            self.assertEqual(failed, set())
+            self.assertEqual(completed, {"agent", "code"})
+            self.assertFalse(lex_timed_out)
+            self.assertFalse(budget_timed_out)
+            self.assertEqual(len(combined), 2)
+            self.assertEqual({row["category"] for row in combined}, {"agent", "code"})
+            multi_lex_calls = [(sql, params) for sql, params in executed if "ts_rank_cd" in sql]
+            self.assertEqual(len(multi_lex_calls), 2)
+            # Code search matches the joined name as an exact phrase.
+            self.assertEqual({params[0] for _, params in multi_lex_calls}, {"ci | cd", "'ci/cd'"})
 
 
 if __name__ == "__main__":

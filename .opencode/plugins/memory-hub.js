@@ -192,6 +192,19 @@ function objectMetadata(value) {
   return { ...parsed };
 }
 
+function parseRelatedTo(value) {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+    throw new Error("relatedTo must be an array of strings");
+  }
+  if (value.length > 50) {
+    throw new Error("relatedTo must contain at most 50 items");
+  }
+  return value;
+}
+
 function parseMinScore(value) {
   if (value === undefined) {
     return undefined;
@@ -390,12 +403,14 @@ function memoryTools(worktree) {
         retention: tool.schema.string().optional(),
         sourceAgent: tool.schema.string().optional(),
         metadata: tool.schema.any().optional(),
+        relatedTo: tool.schema.array(tool.schema.string()).max(50).optional(),
       },
       async execute(args) {
         const metadata = objectMetadata(args.metadata);
         if ((args.category || "agent") === "agent" && defaultProfile === "coding" && project) {
           metadata.project ??= project;
         }
+        const relatedTo = parseRelatedTo(args.relatedTo);
         return memoryOutput(
           await gatewayRequest("/v1/memories", {
             method: "POST",
@@ -408,6 +423,7 @@ function memoryTools(worktree) {
               retention: args.retention || "normal",
               source_agent: args.sourceAgent || gatewayConfig().agent,
               metadata,
+              ...(relatedTo !== undefined ? { related_to: relatedTo } : {}),
             },
           })
         );
@@ -537,9 +553,11 @@ function memoryTools(worktree) {
         content: tool.schema.string().optional(),
         sourceAgent: tool.schema.string().optional(),
         metadata: tool.schema.any().optional(),
+        relatedTo: tool.schema.array(tool.schema.string()).max(50).optional(),
       },
       async execute(args) {
         const metadata = objectMetadata(args.metadata);
+        const relatedTo = parseRelatedTo(args.relatedTo);
         return memoryOutput(
           await gatewayRequest(`/v1/memories/${encodeURIComponent(args.category)}/${encodeURIComponent(args.memoryId)}`, {
             method: "PATCH",
@@ -547,6 +565,7 @@ function memoryTools(worktree) {
               content: args.content ?? null,
               source_agent: args.sourceAgent || gatewayConfig().agent,
               metadata,
+              ...(relatedTo !== undefined ? { related_to: relatedTo } : {}),
             },
           })
         );
@@ -634,9 +653,11 @@ function memoryTools(worktree) {
         reason: tool.schema.string().optional(),
         metadata: tool.schema.any().optional(),
         inheritProjectScope: tool.schema.boolean().optional(),
+        relatedTo: tool.schema.array(tool.schema.string()).max(50).optional(),
       },
       async execute(args) {
         const metadata = objectMetadata(args.metadata);
+        const relatedTo = parseRelatedTo(args.relatedTo);
         const body = {
           previous_category: args.previousCategory,
           previous_id: args.previousId,
@@ -649,6 +670,9 @@ function memoryTools(worktree) {
         };
         if (args.inheritProjectScope !== undefined) {
           body.inherit_project_scope = args.inheritProjectScope;
+        }
+        if (relatedTo !== undefined) {
+          body.related_to = relatedTo;
         }
         return memoryOutput(
           await gatewayRequest("/v1/memories/supersede", {

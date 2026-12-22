@@ -346,6 +346,101 @@ test("render compacts explanation metadata in two stages under tight --max-token
   );
 });
 
+test("textOutput surfaces lexical fallback, degraded flag, combined causes, and cleans category lists", async () => {
+  const sampleHit = { category: "code", id: 7, summary: "Rollback runbook." };
+
+  const lexicalOnly = await render({
+    results: [sampleHit],
+    embedding_fallback: true,
+    degraded: true,
+  }, "text");
+  assert.equal(
+    lexicalOnly.split("\n")[0],
+    "[degraded results: lexical fallback (embeddings unavailable)]",
+  );
+
+  const lexicalWithPartial = await render({
+    results: [sampleHit],
+    partial: true,
+    degraded: true,
+    embedding_fallback: true,
+    failed_categories: [],
+    timed_out_categories: [],
+  }, "text");
+  assert.equal(
+    lexicalWithPartial.split("\n")[0],
+    "[partial results: lexical fallback (embeddings unavailable)]",
+  );
+
+  const degradedAlone = await render({
+    results: [sampleHit],
+    degraded: true,
+  }, "text");
+  assert.equal(degradedAlone.split("\n")[0], "[degraded results]");
+
+  const degradedWithPartial = await render({
+    results: [sampleHit],
+    partial: true,
+    degraded: true,
+  }, "text");
+  assert.equal(degradedWithPartial.split("\n")[0], "[partial results: degraded]");
+
+  const combined = await render({
+    results: [sampleHit],
+    partial: true,
+    degraded: true,
+    embedding_fallback: true,
+    failed_categories: ["emails", "", "  ", "emails", null, " code "],
+    timed_out_categories: ["documents", "documents", "custom_source"],
+  }, "text");
+  assert.equal(
+    combined.split("\n")[0],
+    "[partial results: lexical fallback (embeddings unavailable); failed: emails, code; timed_out: documents, custom_source]",
+  );
+
+  const healthy = await render({
+    results: [sampleHit],
+    partial: false,
+    degraded: false,
+    embedding_fallback: false,
+    failed_categories: [],
+    timed_out_categories: [],
+  }, "text");
+  assert.equal(healthy, "[code/7] Rollback runbook.");
+});
+
+test("render enforces --max-tokens budget when degradation header is longer than [partial results]", async () => {
+  const longEnvelope = {
+    results: [
+      { category: "agent", id: 1, summary: "First memory summary about deployment rollbacks and health checks." },
+      { category: "code", id: 2, summary: "Second memory summary that is long enough to require clipping or omission under the token budget. ".repeat(3) },
+      { category: "obsidian", id: 3, summary: "Third memory summary that will be omitted by the token budget." },
+    ],
+    partial: true,
+    degraded: true,
+    embedding_fallback: true,
+    failed_categories: ["emails"],
+    timed_out_categories: ["documents"],
+  };
+
+  const budget = 65;
+  const output = await render(longEnvelope, "text", budget);
+  assert.ok(countTokens(output + "\n", { disallowedSpecial: new Set() }) <= budget);
+  const lines = output.split("\n");
+  assert.equal(
+    lines[0],
+    "[partial results: lexical fallback (embeddings unavailable); failed: emails; timed_out: documents]",
+  );
+  assert.match(output, /\[clipped\]/);
+  assert.match(output, /\[truncated: omitted=1\]/);
+
+  // Too tight to fit even the degradation header + truncated footer should reject cleanly.
+  await assert.rejects(
+    render(longEnvelope, "text", 10),
+    /increase --max-tokens to fit result metadata/,
+  );
+});
+
 test("CLI recall --personal and context --personal forward --min-score and reject invalid values locally", async t => {
   const calls = [];
   const server = createServer(async (req, res) => {

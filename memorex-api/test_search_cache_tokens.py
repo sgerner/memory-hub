@@ -443,7 +443,13 @@ class SearchCacheGenerationTokenTests(unittest.TestCase):
         self.assertEqual(self.fake_redis.store["memorex:search:gen:emails"], "emails-tok-0")
 
         # /delete-email rotates only emails.
-        del_email_conn = _SimpleConnection(_SimpleCursor(rowcount=1, fetchall_results=[[{"id": 7}]]))
+        del_email_conn = _SimpleConnection(
+            _SimpleCursor(
+                rowcount=1,
+                fetchone_results=[{"to_regclass": "memory_emails"}],
+                fetchall_results=[[{"id": 7}]],
+            )
+        )
 
         @contextlib.contextmanager
         def fake_del_email_db():

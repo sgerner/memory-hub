@@ -113,21 +113,44 @@ LEXICAL_INDEX_CATEGORIES = {
 LEXICAL_STOP_WORDS = {
     "about",
     "after",
+    "am",
+    "an",
     "and",
     "are",
+    "as",
+    "at",
+    "be",
     "but",
+    "by",
     "can",
     "did",
+    "do",
     "for",
     "from",
+    "he",
     "how",
+    "if",
+    "in",
     "into",
+    "is",
+    "it",
+    "me",
+    "my",
+    "no",
     "not",
+    "of",
+    "on",
+    "or",
     "our",
+    "so",
     "the",
     "then",
     "this",
+    "to",
+    "up",
+    "us",
     "was",
+    "we",
     "what",
     "when",
     "where",
@@ -252,13 +275,16 @@ def _candidate_recency_multiplier(cand: Dict[str, Any], recency_decay: Optional[
 _GROUNDING_MIN_QUERY_TERMS = 3
 
 
+def _is_short_ascii_term(term: str) -> bool:
+    return len(term) == 2 and term.isascii()
+
+
 def _lexical_query_terms(query_text: str) -> list[str]:
     terms: list[str] = []
     seen: set[str] = set()
     normalized = unicodedata.normalize("NFC", query_text or "").lower()
     for raw_term in _iter_lexical_tokens(normalized):
-        min_len = 3 if raw_term.isascii() else 2
-        if len(raw_term) < min_len or raw_term in LEXICAL_STOP_WORDS or raw_term in seen:
+        if len(raw_term) < 2 or raw_term in LEXICAL_STOP_WORDS or raw_term in seen:
             continue
         seen.add(raw_term)
         terms.append(raw_term)
@@ -278,6 +304,8 @@ def _stage1_reranker_document_max_chars(grounding_applies: bool) -> int:
 
 
 def _document_token_matches_term(term: str, token: str) -> bool:
+    if _is_short_ascii_term(term):
+        return token == term
     if token == term or token.startswith(term):
         return True
     if len(token) >= 4 and term.startswith(token):
@@ -314,6 +342,18 @@ def _candidate_grounding(cand: Dict[str, Any], terms: list[str]) -> tuple[bool, 
     ):
         return True, coverage
     return False, coverage
+
+
+MAX_PINNED_EXACT_NAMES = 2
+
+def _pin_exact_names(rows: list[Dict[str, Any]], limit: int) -> list[Dict[str, Any]]:
+    """Lead with a few code hits containing a name from the query.
+
+    The cross-encoder reads only the start of each file, so it cannot see most of them.
+    """
+    pinned = [row for row in rows if row.get("_exact_name")][:MAX_PINNED_EXACT_NAMES]
+    pinned_ids = {id(row) for row in pinned}
+    return (pinned + [row for row in rows if id(row) not in pinned_ids])[:limit]
 
 
 def rerank_candidates(
@@ -389,7 +429,9 @@ def rerank_candidates(
             )
             candidates = grounded
 
-    sliced = candidates[:limit]
+    sliced = _pin_exact_names(candidates, limit)
+    for cand in candidates:
+        cand.pop("_exact_name", None)
     if explain and not reranker_applied:
         for cand in sliced:
             if isinstance(cand.get("explanation"), dict):
@@ -1521,8 +1563,9 @@ def existing_columns(cur, table_name: str) -> set[str]:
         return cached[0]
     cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s", (table_name,))
     columns = {row["column_name"] for row in cur.fetchall()}
-    with schema_cache_lock:
-        schema_cache[table_name] = (columns, False)
+    if columns:
+        with schema_cache_lock:
+            schema_cache[table_name] = (columns, False)
     return columns
 
 
@@ -2226,7 +2269,24 @@ def _iter_lexical_tokens(text: str) -> Iterable[str]:
         yield text[start:]
 
 def build_lexical_tsquery(query_text: str) -> str:
-    return " | ".join(f"{term}:*" for term in _lexical_query_terms(query_text))
+    terms = _lexical_query_terms(query_text)
+    # Short words such as "re" or "id" match much of the email table and can push
+    # the whole query past its timeout, so search them only when nothing longer exists.
+    terms = [term for term in terms if not _is_short_ascii_term(term)] or terms
+    return " | ".join(term if _is_short_ascii_term(term) else f"{term}:*" for term in terms)
+
+# Names joined by punctuation (snake_case, main.py, install-plugins) or written in camelCase.
+CODE_IDENTIFIER_PATTERN = re.compile(
+    r"[A-Za-z0-9]+(?:[_./-]+[A-Za-z0-9]+)+|[A-Za-z]*[a-z][A-Z][A-Za-z0-9]*"
+)
+
+def build_identifier_tsquery(query_text: str) -> str:
+    """Match identifiers as exact phrases.
+
+    Their separate words appear in too many files to rank quickly or usefully.
+    """
+    names = dict.fromkeys(match.lower() for match in CODE_IDENTIFIER_PATTERN.findall(query_text or ""))
+    return " | ".join(f"'{name}'" for name in names)
 
 def _finite_float_or_none(value: Any) -> Optional[float]:
     if value is None:
@@ -2286,9 +2346,11 @@ def combine_candidates(
                 "lexical_rank": lexical_rank,
                 "category": row_category,
                 "created_at": row.get("created_at"),
+                "_exact_name": bool(row.get("_exact_name")),
             }
             by_id[memory_id] = current
             continue
+        current["_exact_name"] = current["_exact_name"] or bool(row.get("_exact_name"))
         if distance is not None and (
             current["distance"] is None or distance < current["distance"]
         ):
@@ -2353,7 +2415,7 @@ def combine_candidates(
         )
 
     results.sort(key=_combine_sort_key)
-    selected = results[:limit]
+    selected = _pin_exact_names(results, limit)
     # Retain at least one exact-term candidate for reranking while allowing
     # strong semantic hits to compete with weak keyword matches.
     if selected and not any(row.get("lexical_rank") for row in selected):
@@ -2525,6 +2587,14 @@ def _build_category_search_plan(
     vector_params = [emb_str] + where_vals + [emb_str, vector_limit]
 
     resolved_tsquery = build_lexical_tsquery(query_text) if lexical_tsquery is None else lexical_tsquery
+    exact_name_sql = ""
+    if category == "code":
+        if identifier_tsquery := build_identifier_tsquery(query_text):
+            resolved_tsquery = identifier_tsquery
+            exact_name_sql = ", TRUE AS _exact_name"
+        elif emb_str:
+            # Any-word matches cover much of the code table and add little to vector results.
+            resolved_tsquery = resolved_tsquery.replace(" | ", " & ")
     run_lexical = bool(lexical_ready and resolved_tsquery)
     lexical_query: Optional[str] = None
     lexical_params: list[Any] = []
@@ -2533,7 +2603,7 @@ def _build_category_search_plan(
             lexical_query = f"""
                 SELECT t.id, t.created_at,
                        NULL::double precision AS distance,
-                       ts_rank_cd(t.document_tsv, q) AS lexical_rank
+                       ts_rank_cd(t.document_tsv, q) AS lexical_rank{exact_name_sql}
                 FROM {table_name} t
                 CROSS JOIN to_tsquery('simple', %s) AS q
                 {where_sql}
@@ -2546,7 +2616,7 @@ def _build_category_search_plan(
             lexical_query = f"""
                 SELECT id, created_at,
                        NULL::double precision AS distance,
-                       ts_rank_cd(to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})), to_tsquery('simple', %s)) AS lexical_rank
+                       ts_rank_cd(to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})), to_tsquery('simple', %s)) AS lexical_rank{exact_name_sql}
                 FROM {table_name} t
                 {where_sql}
                 {"AND" if where_sql else "WHERE"} to_tsquery('simple', %s) @@ to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS}))
@@ -3957,6 +4027,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
         if embedding_fallback:
             response["degraded"] = True
             response["embedding_fallback"] = True
+            response["fallback_score_ceiling"] = SEARCH_TEXT_WEIGHT
         if data.explain:
             response["explanation"] = {
                 "reranker_applied": bool(rerank_diag.get("reranker_applied", False)),
@@ -4294,6 +4365,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         if embedding_fallback:
             response["degraded"] = True
             response["embedding_fallback"] = True
+            response["fallback_score_ceiling"] = SEARCH_TEXT_WEIGHT
         if data.explain:
             response["explanation"] = {
                 "reranker_applied": bool(rerank_diag.get("reranker_applied", False)),
@@ -5076,54 +5148,62 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
         if not account:
             raise HTTPException(status_code=422, detail="Account is required")
 
+        message_key = _mail_message_key(data.message_id)
+        folder = sanitize(data.folder)
+        uid = sanitize(data.uid)
+        uidvalidity = sanitize(data.uidvalidity)
+        fallback_fields = [
+            ("subject", sanitize(data.subject)),
+            ("sender", sanitize(data.sender)),
+            ("receiver", sanitize(data.receiver)),
+            ("date", sanitize(data.date)),
+        ]
+        matched = [(field, value) for field, value in fallback_fields if value]
+
+        if not message_key and not (folder and uid) and len(matched) < 2:
+            raise HTTPException(status_code=422, detail="Need message_id or folder+uid or at least two fallback fields")
+
+        table_name = table_for("emails")
         with get_db_connection() as conn:
-            table_name = table_for("emails")
             with conn.cursor() as cur:
-                existing_cols = existing_columns(cur, table_name)
+                existing_cols = _mail_columns(cur, table_name)
+                if "account" not in existing_cols:
+                    return {"success": True, "deleted_count": 0, "deleted_ids": []}
 
-            message_key = _mail_message_key(data.message_id)
-            fallback_fields = [
-                ("subject", sanitize(data.subject)),
-                ("sender", sanitize(data.sender)),
-                ("receiver", sanitize(data.receiver)),
-                ("date", sanitize(data.date)),
-            ]
-            matched = [(field, value) for field, value in fallback_fields if value]
-
-            exact_attempts: list[tuple[str, list[Any]]] = []
-            if message_key and "message_id" in existing_cols:
-                exact_attempts.append((
-                    "account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s",
-                    [account, message_key],
-                ))
-
-            if data.folder and data.uid:
-                if data.uidvalidity and "uidvalidity" in existing_cols:
+                exact_attempts: list[tuple[str, list[Any]]] = []
+                if message_key and "message_id" in existing_cols:
                     exact_attempts.append((
-                        "account = %s AND folder = %s AND uid = %s AND uidvalidity = %s",
-                        [account, sanitize(data.folder), sanitize(data.uid), sanitize(data.uidvalidity)],
-                    ))
-                elif not data.uidvalidity:
-                    # Legacy clients do not know the mailbox epoch.
-                    exact_attempts.append((
-                        "account = %s AND folder = %s AND uid = %s",
-                        [account, sanitize(data.folder), sanitize(data.uid)],
+                        "account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s",
+                        [account, message_key],
                     ))
 
-            fallback_attempt: Optional[tuple[str, list[Any]]] = None
-            if len(matched) >= 2:
-                fallback_clauses = ["account = %s", *[f"{field} = %s" for field, _ in matched]]
-                if "message_id" in existing_cols:
-                    fallback_clauses.append("btrim(coalesce(message_id, ''), ' <>') = ''")
-                fallback_attempt = (
-                    " AND ".join(fallback_clauses),
-                    [account, *[value for _, value in matched]],
-                )
+                if folder and uid and {"folder", "uid"}.issubset(existing_cols):
+                    if uidvalidity and "uidvalidity" in existing_cols:
+                        exact_attempts.append((
+                            "account = %s AND folder = %s AND uid = %s AND uidvalidity = %s",
+                            [account, folder, uid, uidvalidity],
+                        ))
+                    elif not uidvalidity:
+                        # Legacy clients do not know the mailbox epoch.
+                        exact_attempts.append((
+                            "account = %s AND folder = %s AND uid = %s",
+                            [account, folder, uid],
+                        ))
 
-            if not exact_attempts and fallback_attempt is None:
-                raise HTTPException(status_code=422, detail="Need message_id or folder+uid or at least two fallback fields")
+                fallback_attempt: Optional[tuple[str, list[Any]]] = None
+                # Never drop a supplied field to fit the schema: that would delete more than was asked.
+                if len(matched) >= 2 and all(field in existing_cols for field, _ in matched):
+                    fallback_clauses = ["account = %s", *[f"{field} = %s" for field, _ in matched]]
+                    if "message_id" in existing_cols:
+                        fallback_clauses.append("btrim(coalesce(message_id, ''), ' <>') = ''")
+                    fallback_attempt = (
+                        " AND ".join(fallback_clauses),
+                        [account, *[value for _, value in matched]],
+                    )
 
-            with conn.cursor() as cur:
+                if not exact_attempts and fallback_attempt is None:
+                    return {"success": True, "deleted_count": 0, "deleted_ids": []}
+
                 deleted_ids: list[int] = []
                 for where_sql, values in exact_attempts:
                     cur.execute(f"DELETE FROM {table_name} WHERE {where_sql} RETURNING id", values)

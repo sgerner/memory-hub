@@ -13,6 +13,7 @@ import {
 	normalizeMemory,
 	normalizeThread,
 	originalHref,
+	parseRelatedLinks,
 	parseThreadOffset,
 	supersessionTarget,
 	threadSnippet
@@ -473,4 +474,112 @@ test('normalizeHistory splices startMemory when omitted by gateway and stays ide
 		['mem_v1', 'mem_v2']
 	);
 	assert.equal(alreadyIncluded.items[1].summary, 'server v2');
+});
+
+test('parseRelatedLinks parses JSON string arrays, native arrays, bare IDs, cross-category tokens, and deduplicates', () => {
+	const fromJson = parseRelatedLinks({
+		category: 'agent',
+		metadata: {
+			related_to: '["mem-4102", "emails/e-99", "agent/mem-4102", "obsidian/note_12"]'
+		}
+	});
+	assert.deepEqual(fromJson, [
+		{
+			raw: 'mem-4102',
+			category: 'agent',
+			id: 'mem-4102',
+			label: 'agent / #mem-4102',
+			href: '/memories/agent/mem-4102'
+		},
+		{
+			raw: 'emails/e-99',
+			category: 'emails',
+			id: 'e-99',
+			label: 'emails / #e-99',
+			href: '/memories/emails/e-99'
+		},
+		{
+			raw: 'obsidian/note_12',
+			category: 'obsidian',
+			id: 'note_12',
+			label: 'obsidian / #note_12',
+			href: '/memories/obsidian/note_12'
+		}
+	]);
+
+	const fromArray = parseRelatedLinks({
+		category: 'documents',
+		metadata: {
+			related_to: ['doc-1', 42, 'code/src_9']
+		}
+	});
+	assert.deepEqual(
+		fromArray.map((link) => ({ label: link.label, href: link.href })),
+		[
+			{ label: 'documents / #doc-1', href: '/memories/documents/doc-1' },
+			{ label: 'documents / #42', href: '/memories/documents/42' },
+			{ label: 'code / #src_9', href: '/memories/code/src_9' }
+		]
+	);
+
+	assert.deepEqual(parseRelatedLinks({ category: 'agent', metadata: {} }), []);
+	assert.deepEqual(parseRelatedLinks({ category: 'agent', metadata: { related_to: '[]' } }), []);
+});
+
+test('parseRelatedLinks renders malformed or non-navigable entries safely as plain text without throwing', () => {
+	const mixed = parseRelatedLinks({
+		category: 'agent',
+		metadata: {
+			related_to: ['mem-1', '../etc/passwd', 'unknown/123', 'javascript:alert(1)', 'a/b/c', 'emails/valid-2']
+		}
+	});
+	assert.deepEqual(
+		mixed.map((link) => ({ label: link.label, href: link.href })),
+		[
+			{ label: 'agent / #mem-1', href: '/memories/agent/mem-1' },
+			{ label: '../etc/passwd', href: null },
+			{ label: 'unknown/123', href: null },
+			{ label: 'javascript:alert(1)', href: null },
+			{ label: 'a/b/c', href: null },
+			{ label: 'emails / #valid-2', href: '/memories/emails/valid-2' }
+		]
+	);
+
+	const brokenJson = parseRelatedLinks({
+		category: 'agent',
+		metadata: {
+			related_to: '["unterminated'
+		}
+	});
+	assert.deepEqual(brokenJson, [
+		{
+			raw: '["unterminated',
+			category: null,
+			id: null,
+			label: '["unterminated',
+			href: null
+		}
+	]);
+});
+
+test('buildProvenanceDetails excludes related_to even when >12 alphabetically earlier metadata keys exist', () => {
+	const extraMetadata: Record<string, unknown> = {};
+	for (let i = 1; i <= 15; i += 1) {
+		extraMetadata[`a_meta_${String(i).padStart(2, '0')}`] = `value-${i}`;
+	}
+	extraMetadata.related_to = JSON.stringify(['mem-4102', 'mem-4108', 'mem-4115']);
+
+	const memory = {
+		category: 'agent',
+		id: 'ref-9421',
+		document: 'Synthesis body',
+		metadata: extraMetadata
+	};
+
+	const details = buildProvenanceDetails(memory);
+	assert.equal(
+		details.some((detail) => detail.label.toLowerCase().includes('related')),
+		false
+	);
+	assert.equal(parseRelatedLinks(memory).length, 3);
 });

@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from fastapi import HTTPException
+
 os.environ.setdefault("POSTGRES_PASSWORD", "test")
 os.environ.setdefault("AGENTMEMORY_TOKEN", "test")
 os.environ["RERANKER_ENABLED"] = "false"
@@ -22,6 +24,9 @@ class PurgeTests(unittest.TestCase):
         ]
         cursor = MagicMock()
         def execute(sql, values):
+            if "to_regclass" in sql:
+                cursor.fetchone.return_value = {"to_regclass": "memory_emails"}
+                return
             fields = [part.split(" = ")[0] for part in sql.split(" WHERE ")[1].split(" RETURNING")[0].split(" AND ")]
             deleted = [row for row in rows if all(row.get(key) == value for key, value in zip(fields, values))]
             cursor.fetchall.return_value = [{"id": row["id"]} for row in deleted]
@@ -38,13 +43,15 @@ class PurgeTests(unittest.TestCase):
 
     def test_one_fallback_field_is_not_enough(self):
         cursor = MagicMock()
+        cursor.fetchone.return_value = {"to_regclass": "memory_emails"}
         cursor.fetchall.return_value = []
         conn = MagicMock()
         conn.cursor.return_value.__enter__.return_value = cursor
         with patch.object(api, "get_db_connection") as db, patch.object(api, "existing_columns", return_value={"account", "folder", "uid", "subject"}), patch.object(api, "invalidate_search_cache"):
             db.return_value.__enter__.return_value = conn
             api.delete_email(api.EmailDelete(account="mine", folder="Trash", uid="312", subject="Letter"))
-        self.assertEqual(cursor.execute.call_count, 1)
+        delete_calls = [call for call in cursor.execute.call_args_list if call.args[0].startswith("DELETE FROM ")]
+        self.assertEqual(len(delete_calls), 1)
 
     def test_delete_email_matches_bracketed_and_mixed_case_message_id_in_target_account(self):
         for query_message_id in ("<abc-123@example.com>", "abc-123@example.com", "ABC-123@EXAMPLE.COM"):
@@ -58,6 +65,9 @@ class PurgeTests(unittest.TestCase):
                 cursor = MagicMock()
 
                 def execute(sql, values):
+                    if "to_regclass" in sql:
+                        cursor.fetchone.return_value = {"to_regclass": "memory_emails"}
+                        return
                     executed_sql.append((sql, list(values)))
                     self.assertIn("account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s", sql)
                     target_account, target_key = values
@@ -108,6 +118,9 @@ class PurgeTests(unittest.TestCase):
             return True
 
         def execute(sql, values):
+            if "to_regclass" in sql:
+                cursor.fetchone.return_value = {"to_regclass": "memory_emails"}
+                return
             executed_sql.append((sql, list(values)))
             where_sql = sql.split(" WHERE ", 1)[1].split(" RETURNING", 1)[0]
             deleted = [row for row in rows if row_matches(row, where_sql, values)]
@@ -318,6 +331,7 @@ class PurgeTests(unittest.TestCase):
 
     def test_delete_email_single_identifier_runs_one_indexed_delete(self):
         cursor = MagicMock()
+        cursor.fetchone.return_value = {"to_regclass": "memory_emails"}
         cursor.fetchall.return_value = [{"id": 10}]
         conn = MagicMock()
         conn.cursor.return_value.__enter__.return_value = cursor
@@ -333,8 +347,9 @@ class PurgeTests(unittest.TestCase):
 
         self.assertEqual(result["deleted_ids"], [10])
         self.assertEqual(result["deleted_count"], 1)
-        self.assertEqual(cursor.execute.call_count, 1)
-        sql, values = cursor.execute.call_args_list[0].args
+        delete_calls = [call for call in cursor.execute.call_args_list if call.args[0].startswith("DELETE FROM ")]
+        self.assertEqual(len(delete_calls), 1)
+        sql, values = delete_calls[0].args
         self.assertIn("account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s", sql)
         self.assertEqual(values, ["mine", "hit@example.com"])
 
@@ -461,6 +476,147 @@ class PurgeTests(unittest.TestCase):
             if "memory_emails_account_date_idx" in sql
         ]
         self.assertEqual(skipped, [])
+
+    def test_delete_email_absent_table_returns_zero_deletes_for_normal_and_sparse_payloads(self):
+        payloads = [
+            (
+                "normal_quarantine",
+                api.EmailDelete(
+                    account="mine",
+                    folder="Spam",
+                    uid="42",
+                    uidvalidity="12",
+                    message_id="<spam@example.com>",
+                    subject="Spam Offer",
+                    sender="spam@example.com",
+                    receiver="me@example.com",
+                    date="2026-03-01",
+                ),
+            ),
+            (
+                "sparse_quarantine",
+                api.EmailDelete(
+                    account="mine",
+                    folder="Trash",
+                    uid="7",
+                    uidvalidity="12",
+                    subject="Only Subject",
+                ),
+            ),
+        ]
+        for label, payload in payloads:
+            with self.subTest(payload=label):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                cursor = MagicMock()
+                cursor.fetchone.return_value = {"to_regclass": None}
+                conn = MagicMock()
+                conn.cursor.return_value.__enter__.return_value = cursor
+                with patch.object(api, "get_db_connection") as db, \
+                     patch.object(api, "invalidate_search_cache") as inv:
+                    db.return_value.__enter__.return_value = conn
+                    result = api.delete_email(payload)
+
+                self.assertEqual(result, {"success": True, "deleted_count": 0, "deleted_ids": []})
+                self.assertEqual(cursor.execute.call_count, 1)
+                self.assertIn("to_regclass", cursor.execute.call_args.args[0])
+                inv.assert_not_called()
+                with api.schema_cache_lock:
+                    self.assertNotIn("memory_emails", api.schema_cache)
+
+    def test_delete_email_partial_schema_guards_missing_columns_without_422(self):
+        # Missing account column -> immediate zero-delete.
+        cursor = MagicMock()
+        cursor.fetchone.return_value = {"to_regclass": "memory_emails"}
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "existing_columns", return_value={"id", "document", "message_id"}), \
+             patch.object(api, "invalidate_search_cache") as inv:
+            db.return_value.__enter__.return_value = conn
+            res = api.delete_email(api.EmailDelete(account="mine", message_id="<m@example.com>"))
+        self.assertEqual(res, {"success": True, "deleted_count": 0, "deleted_ids": []})
+        self.assertEqual(cursor.execute.call_count, 1)
+        inv.assert_not_called()
+
+        # Legacy table without uidvalidity: request with folder+uid+uidvalidity and no fallback
+        # must skip folder+uid exact delete and return zero-delete HTTP 200 (not 422).
+        cursor = MagicMock()
+        cursor.fetchone.return_value = {"to_regclass": "memory_emails"}
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "existing_columns", return_value={"account", "folder", "uid"}), \
+             patch.object(api, "invalidate_search_cache") as inv:
+            db.return_value.__enter__.return_value = conn
+            res = api.delete_email(api.EmailDelete(account="mine", folder="Trash", uid="5", uidvalidity="99"))
+        self.assertEqual(res, {"success": True, "deleted_count": 0, "deleted_ids": []})
+        self.assertEqual(cursor.execute.call_count, 1)
+        inv.assert_not_called()
+
+        # Partial schema missing folder/uid and with fewer than two fallback columns present
+        # returns zero-delete HTTP 200 (not 422).
+        cursor = MagicMock()
+        cursor.fetchone.return_value = {"to_regclass": "memory_emails"}
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "existing_columns", return_value={"account", "subject"}), \
+             patch.object(api, "invalidate_search_cache") as inv:
+            db.return_value.__enter__.return_value = conn
+            res = api.delete_email(
+                api.EmailDelete(account="mine", folder="Trash", uid="5", subject="Hello", sender="a@example.com")
+            )
+        self.assertEqual(res, {"success": True, "deleted_count": 0, "deleted_ids": []})
+        self.assertEqual(cursor.execute.call_count, 1)
+        inv.assert_not_called()
+
+        # A supplied fallback field with no column must not widen the delete to the other fields.
+        rows = [dict(id=11, account="mine", subject="Alert", sender="alerts@example.com")]
+        result, executed_sql = self._run_synthetic_delete(
+            rows,
+            {"account", "subject", "sender"},
+            api.EmailDelete(account="mine", subject="Alert", sender="alerts@example.com", date="2026-03-03"),
+        )
+        self.assertEqual(result, {"success": True, "deleted_count": 0, "deleted_ids": []})
+        self.assertEqual(executed_sql, [])
+        self.assertEqual([r["id"] for r in rows], [11])
+
+    def test_delete_email_invalid_payloads_raise_422_before_db_access(self):
+        invalid_cases = [
+            ("empty_account", api.EmailDelete(account="", message_id="<m@example.com>")),
+            ("nul_only_account", api.EmailDelete(account="\x00", message_id="<m@example.com>")),
+            ("no_identifiers", api.EmailDelete(account="mine")),
+            ("folder_without_uid", api.EmailDelete(account="mine", folder="Trash")),
+            ("uid_without_folder", api.EmailDelete(account="mine", uid="42")),
+            ("single_fallback_only", api.EmailDelete(account="mine", subject="Only One")),
+        ]
+        for label, payload in invalid_cases:
+            with self.subTest(case=label):
+                with patch.object(api, "get_db_connection") as db:
+                    with self.assertRaises(HTTPException) as ctx:
+                        api.delete_email(payload)
+                self.assertEqual(ctx.exception.status_code, 422)
+                db.assert_not_called()
+
+    def test_existing_columns_does_not_cache_empty_result(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
+        try:
+            empty_cursor = MagicMock()
+            empty_cursor.fetchall.return_value = []
+            self.assertEqual(api.existing_columns(empty_cursor, "memory_emails"), set())
+            with api.schema_cache_lock:
+                self.assertNotIn("memory_emails", api.schema_cache)
+
+            populated_cursor = MagicMock()
+            populated_cursor.fetchall.return_value = [{"column_name": "id"}, {"column_name": "account"}]
+            self.assertEqual(api.existing_columns(populated_cursor, "memory_emails"), {"id", "account"})
+            with api.schema_cache_lock:
+                self.assertEqual(api.schema_cache.get("memory_emails"), ({"id", "account"}, False))
+        finally:
+            with api.schema_cache_lock:
+                api.schema_cache.clear()
 
 if __name__ == "__main__":
     unittest.main()

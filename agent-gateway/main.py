@@ -62,6 +62,7 @@ METADATA_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 OVERVIEW_CONCURRENCY_LIMIT = 8
 COMPACT_DOCUMENT_MAX_CHARS = 1024
 OVERVIEW_DOCUMENT_MAX_CHARS = 260
+DEFAULT_FALLBACK_SCORE_CEILING = 0.28
 logger = logging.getLogger(__name__)
 
 MANAGED_METADATA = {
@@ -722,10 +723,7 @@ def matches_project(row: dict[str, Any], project: str) -> bool:
     return False
 
 
-def effective_recall_score(row: dict[str, Any]) -> float | None:
-    raw = row.get("rerank_score")
-    if raw is None:
-        raw = row.get("score")
+def _finite_score_value(raw: Any) -> float | None:
     if raw is None or isinstance(raw, bool):
         return None
     try:
@@ -733,6 +731,24 @@ def effective_recall_score(row: dict[str, Any]) -> float | None:
     except (TypeError, ValueError):
         return None
     return value if math.isfinite(value) else None
+
+
+def _has_finite_rerank_score(row: dict[str, Any]) -> bool:
+    return _finite_score_value(row.get("rerank_score")) is not None
+
+
+def _parse_fallback_score_ceiling(result: dict[str, Any]) -> float:
+    value = _finite_score_value(result.get("fallback_score_ceiling"))
+    if value is None or value <= 0.0 or value > 1.0:
+        return DEFAULT_FALLBACK_SCORE_CEILING
+    return value
+
+
+def effective_recall_score(row: dict[str, Any]) -> float | None:
+    raw = row.get("rerank_score")
+    if raw is None:
+        raw = row.get("score")
+    return _finite_score_value(raw)
 
 
 class MemoryRecall(BaseModel):
@@ -933,19 +949,22 @@ class MemoryService:
 
         async def single(
             category: str,
-        ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, bool, bool, bool]:
+        ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, bool, bool, bool, float | None]:
             result = await self.backend.post("/search", {**payload, "category": category})
             explanation = (
                 dict(result["explanation"])
                 if request.explain and isinstance(result.get("explanation"), dict)
                 else None
             )
+            embedding_fallback = bool(result.get("embedding_fallback", False))
+            fallback_ceiling = _parse_fallback_score_ceiling(result) if embedding_fallback else None
             return (
                 [{**row, "category": category} for row in result["results"]],
                 explanation,
                 bool(result.get("partial", False)),
                 bool(result.get("degraded", False)),
-                bool(result.get("embedding_fallback", False)),
+                embedding_fallback,
+                fallback_ceiling,
             )
 
         failed = []
@@ -953,6 +972,9 @@ class MemoryService:
         backend_partial = False
         backend_degraded = False
         backend_embedding_fallback = False
+        backend_fallback_ceiling: float | None = None
+        used_legacy_fanout = False
+        category_fallback_ceilings: dict[str, float] = {}
         top_explanation: dict[str, Any] | None = None
         try:
             if len(categories) == 1:
@@ -962,6 +984,7 @@ class MemoryService:
                     backend_partial,
                     backend_degraded,
                     backend_embedding_fallback,
+                    backend_fallback_ceiling,
                 ) = await single(categories[0])
             else:
                 result = await self.backend.post("/search-multi", {**payload, "categories": categories})
@@ -971,6 +994,8 @@ class MemoryService:
                 backend_partial = bool(result.get("partial", False))
                 backend_degraded = bool(result.get("degraded", False))
                 backend_embedding_fallback = bool(result.get("embedding_fallback", False))
+                if backend_embedding_fallback:
+                    backend_fallback_ceiling = _parse_fallback_score_ceiling(result)
                 if request.explain and isinstance(result.get("explanation"), dict):
                     top_explanation = dict(result["explanation"])
         except (HTTPException, httpx.HTTPError, KeyError, ValueError) as exc:
@@ -980,6 +1005,7 @@ class MemoryService:
                 raise
             if len(categories) == 1 or code != 404:
                 raise HTTPException(503, "Memory search unavailable") from exc
+            used_legacy_fanout = True
             batches = await asyncio.gather(*(single(c) for c in categories), return_exceptions=True)
             rows = []
             fallback_explanations: list[dict[str, Any]] = []
@@ -995,13 +1021,18 @@ class MemoryService:
                         batch_partial,
                         batch_degraded,
                         batch_embedding_fallback,
+                        batch_fallback_ceiling,
                     ) = batch
                     rows.extend(batch_rows)
                     backend_partial = backend_partial or batch_partial
                     backend_degraded = backend_degraded or batch_degraded
                     backend_embedding_fallback = backend_embedding_fallback or batch_embedding_fallback
+                    if batch_embedding_fallback and batch_fallback_ceiling is not None:
+                        category_fallback_ceilings[category] = batch_fallback_ceiling
                     if request.explain and batch_explanation is not None:
                         fallback_explanations.append(batch_explanation)
+            if category_fallback_ceilings:
+                backend_fallback_ceiling = min(category_fallback_ceilings.values())
             if request.explain and fallback_explanations:
                 top_explanation = {
                     "reranker_applied": any(bool(exp.get("reranker_applied")) for exp in fallback_explanations),
@@ -1052,6 +1083,8 @@ class MemoryService:
             if request.explain
             else None
         )
+        applied_fallback_ceilings: list[float] = []
+        saw_reranked_row = False
         for row in rows:
             if row.get("category") not in searched:
                 if dropped is not None:
@@ -1067,7 +1100,20 @@ class MemoryService:
                 continue
             if score_cutoff is not None:
                 effective_score = effective_recall_score(row)
-                if effective_score is None or effective_score < score_cutoff:
+                has_rerank = _has_finite_rerank_score(row)
+                if has_rerank:
+                    saw_reranked_row = True
+                row_ceiling = (
+                    category_fallback_ceilings.get(row.get("category"))
+                    if used_legacy_fanout
+                    else backend_fallback_ceiling
+                )
+                if row_ceiling is not None and not has_rerank:
+                    row_cutoff = score_cutoff * row_ceiling
+                    applied_fallback_ceilings.append(row_ceiling)
+                else:
+                    row_cutoff = score_cutoff
+                if effective_score is None or effective_score < row_cutoff:
                     if dropped is not None:
                         dropped["below_min_score"] += 1
                     continue
@@ -1120,7 +1166,7 @@ class MemoryService:
             response["embedding_fallback"] = True
         if request.explain:
             explanation = dict(top_explanation) if top_explanation is not None else {}
-            explanation["scope"] = {
+            scope: dict[str, Any] = {
                 "profile": request.profile,
                 "categories": list(categories),
                 "project": request.project,
@@ -1133,6 +1179,21 @@ class MemoryService:
                 "recency_decay": request.recency_decay,
                 "min_score": request.min_score,
             }
+            if score_cutoff is not None:
+                effective_fallback_ceiling: float | None = None
+                if applied_fallback_ceilings:
+                    effective_fallback_ceiling = min(applied_fallback_ceilings)
+                elif (
+                    backend_embedding_fallback
+                    and backend_fallback_ceiling is not None
+                    and not bool(explanation.get("reranker_applied"))
+                    and not saw_reranked_row
+                ):
+                    effective_fallback_ceiling = backend_fallback_ceiling
+                if effective_fallback_ceiling is not None:
+                    scope["effective_min_score"] = round(score_cutoff * effective_fallback_ceiling, 6)
+                    scope["fallback_score_ceiling"] = effective_fallback_ceiling
+            explanation["scope"] = scope
             explanation["dropped"] = dropped
             response["explanation"] = explanation
         if logger.isEnabledFor(logging.INFO):
@@ -1651,6 +1712,7 @@ async def memory_store(
     retention: str = "normal",
     source_agent: str = "unknown",
     metadata: dict[str, Any] | None = None,
+    related_to: list[str] | None = None,
 ) -> dict[str, Any]:
     """Store a durable agent memory with lifecycle and provenance metadata."""
     return await service.store(
@@ -1663,6 +1725,7 @@ async def memory_store(
             retention=retention,
             source_agent=source_agent,
             metadata=metadata or {},
+            related_to=related_to,
         )
     )
 
@@ -1674,6 +1737,7 @@ async def memory_patch(
     content: str | None = None,
     source_agent: str = "unknown",
     metadata: dict[str, Any] | None = None,
+    related_to: list[str] | None = None,
 ) -> dict[str, Any]:
     """Amend memory content or non-lifecycle metadata without replacing its identity."""
     require_category(category)
@@ -1681,7 +1745,12 @@ async def memory_patch(
     return await service.patch(
         category,
         memory_id,
-        MemoryPatch(content=content, source_agent=source_agent, metadata=metadata or {}),
+        MemoryPatch(
+            content=content,
+            source_agent=source_agent,
+            metadata=metadata or {},
+            related_to=related_to,
+        ),
     )
 
 
@@ -1856,6 +1925,7 @@ async def memory_supersede(
     reason: str = "Superseded by a corrected or newer memory",
     metadata: dict[str, Any] | None = None,
     inherit_project_scope: bool = True,
+    related_to: list[str] | None = None,
 ) -> dict[str, Any]:
     """Replace an obsolete memory while preserving history and linking the new version."""
     return await service.supersede(
@@ -1869,6 +1939,7 @@ async def memory_supersede(
             reason=reason,
             metadata=metadata or {},
             inherit_project_scope=inherit_project_scope,
+            related_to=related_to,
         )
     )
 
