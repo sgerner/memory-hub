@@ -941,6 +941,22 @@ def test_provenance_tokens_included_in_lexical_gate_with_prefix_stripping(tmp_pa
         assert secret not in raw_db
 
 
-
-
-
+def test_generic_provenance_words_do_not_open_the_lexical_gate(tmp_path):
+    path = tmp_path / "focus.sqlite"
+    hits = [
+        {"id": "code", "summary": "Rotate signing keys",
+         "provenance": "decision · repo: acme/api:src/auth/jwt.py · source: agent · by: claude"},
+        {"id": "mail", "summary": "Invoice workflow",
+         "provenance": "from: billing-team@northwind.example"},
+        {"id": "doc", "summary": "Promotion checklist",
+         "provenance": "file: docs/runbooks/failover.md · superseded by codex: outdated notes"},
+    ]
+    for query in ("decision", "agent", "claude", "codex", "outdated", "py", "api", "src",
+                  "auth", "com", "example", "docs", "runbooks", "md", "billing"):
+        res = focus.run(path, "alpha", "context",
+                        dict(query=query, results=hits, depth=4, budget=4000, ms=1))
+        assert res["results"] == [], query
+    for query, expected in (("src/auth/jwt.py", "code"), ("docs/runbooks/failover.md", "doc")):
+        res = focus.run(path, "alpha", "context",
+                        dict(query=query, results=hits, depth=4, budget=4000, ms=1))
+        assert [h["id"] for h in res["results"]] == [expected], query
