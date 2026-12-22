@@ -268,6 +268,18 @@ function optionInteger(options, key, fallback, { min = 1, max = Number.MAX_SAFE_
   return value;
 }
 
+function optionMinScore(options) {
+  if (options["min-score"] === undefined) return undefined;
+  if (!String(options["min-score"]).trim()) {
+    throw new Error("--min-score must be a number");
+  }
+  const minScore = optionNumber(options, "min-score");
+  if (minScore < 0 || minScore > 1) {
+    throw new Error("--min-score must be between 0 and 1");
+  }
+  return minScore;
+}
+
 const READ_DEFAULT_LIMIT = 4000;
 const READ_MAX_LIMIT = 16000;
 const THREAD_DEFAULT_LIMIT = 10;
@@ -658,7 +670,7 @@ async function runMemory(args, { positional, options, filterArgs }) {
   };
   if (options.personal) {
     if (!["context", "recall"].includes(command)) throw new Error("--personal requires context or recall");
-    const allowed = ["personal", "category", "limit", "max-tokens", "explain"];
+    const allowed = ["personal", "category", "limit", "max-tokens", "explain", "min-score"];
     for (const key of Object.keys(options)) {
       if (!allowed.includes(key)) throw new Error(`--personal does not support --${key}`);
     }
@@ -668,6 +680,7 @@ async function runMemory(args, { positional, options, filterArgs }) {
       query: validateQuery(positional.join(" ")),
       category: categories[0],
       limit: optionInteger(options, "limit", command === "context" ? 10 : 3, { max: 10 }),
+      min_score: optionMinScore(options),
       explain: options.explain,
     };
     const response = await runExtra("agent", ["knowledge", "search"], { "args-json": JSON.stringify(input) });
@@ -713,16 +726,7 @@ async function runMemory(args, { positional, options, filterArgs }) {
         const profile = profileOption(options.profile ?? process.env.MEMORY_HUB_PROFILE);
         const explicitCategories = validateCategories(categoryOption(options));
         const categories = explicitCategories.length ? explicitCategories : PROFILE_CATEGORIES[profile];
-        let minScore;
-        if (options["min-score"] !== undefined) {
-          if (!String(options["min-score"]).trim()) {
-            throw new Error("--min-score must be a number");
-          }
-          minScore = optionNumber(options, "min-score");
-          if (minScore < 0 || minScore > 1) {
-            throw new Error("--min-score must be between 0 and 1");
-          }
-        }
+        const minScore = optionMinScore(options);
         const requestBody = {
           query,
           profile,
