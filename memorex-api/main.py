@@ -5119,15 +5119,15 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
                             [account, folder, uid],
                         ))
 
-                available_matched = [(field, value) for field, value in matched if field in existing_cols]
                 fallback_attempt: Optional[tuple[str, list[Any]]] = None
-                if len(available_matched) >= 2:
-                    fallback_clauses = ["account = %s", *[f"{field} = %s" for field, _ in available_matched]]
+                # Never drop a supplied field to fit the schema: that would delete more than was asked.
+                if len(matched) >= 2 and all(field in existing_cols for field, _ in matched):
+                    fallback_clauses = ["account = %s", *[f"{field} = %s" for field, _ in matched]]
                     if "message_id" in existing_cols:
                         fallback_clauses.append("btrim(coalesce(message_id, ''), ' <>') = ''")
                     fallback_attempt = (
                         " AND ".join(fallback_clauses),
-                        [account, *[value for _, value in available_matched]],
+                        [account, *[value for _, value in matched]],
                     )
 
                 if not exact_attempts and fallback_attempt is None:

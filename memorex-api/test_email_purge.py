@@ -571,32 +571,16 @@ class PurgeTests(unittest.TestCase):
         self.assertEqual(cursor.execute.call_count, 1)
         inv.assert_not_called()
 
-        # Partial schema with subset of fallback columns (>=2 present) only filters on existing columns.
-        rows = [
-            dict(id=11, account="mine", subject="Alert", sender="alerts@example.com"),
-            dict(id=12, account="other", subject="Alert", sender="alerts@example.com"),
-        ]
+        # A supplied fallback field with no column must not widen the delete to the other fields.
+        rows = [dict(id=11, account="mine", subject="Alert", sender="alerts@example.com")]
         result, executed_sql = self._run_synthetic_delete(
             rows,
             {"account", "subject", "sender"},
-            api.EmailDelete(
-                account="mine",
-                folder="Trash",
-                uid="5",
-                subject="Alert",
-                sender="alerts@example.com",
-                receiver="me@example.com",
-                date="2026-03-03",
-            ),
+            api.EmailDelete(account="mine", subject="Alert", sender="alerts@example.com", date="2026-03-03"),
         )
-        self.assertEqual(result, {"success": True, "deleted_count": 1, "deleted_ids": [11]})
-        self.assertEqual([r["id"] for r in rows], [12])
-        self.assertEqual(len(executed_sql), 1)
-        self.assertEqual(
-            executed_sql[0][0],
-            "DELETE FROM memory_emails WHERE account = %s AND subject = %s AND sender = %s RETURNING id",
-        )
-        self.assertEqual(executed_sql[0][1], ["mine", "Alert", "alerts@example.com"])
+        self.assertEqual(result, {"success": True, "deleted_count": 0, "deleted_ids": []})
+        self.assertEqual(executed_sql, [])
+        self.assertEqual([r["id"] for r in rows], [11])
 
     def test_delete_email_invalid_payloads_raise_422_before_db_access(self):
         invalid_cases = [
