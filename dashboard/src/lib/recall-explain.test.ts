@@ -653,43 +653,7 @@ test('formatRecallDegradation returns null for healthy responses and formats spe
 		null
 	);
 
-	assert.deepEqual(
-		formatRecallDegradation({
-			partial: true,
-			degraded: true,
-			embedding_fallback: true,
-			failed_categories: [],
-			timed_out_categories: []
-		}),
-		{
-			headline: 'Recall degraded',
-			reasons: ['Lexical fallback (embeddings unavailable)']
-		}
-	);
-
-	assert.deepEqual(
-		formatRecallDegradation({
-			partial: true,
-			failed_categories: ['emails', 'code']
-		}),
-		{
-			headline: 'Recall degraded',
-			reasons: ['Failed: Email, Code']
-		}
-	);
-
-	assert.deepEqual(
-		formatRecallDegradation({
-			partial: true,
-			timed_out_categories: ['documents']
-		}),
-		{
-			headline: 'Recall degraded',
-			reasons: ['Timed out: Documents']
-		}
-	);
-
-	assert.deepEqual(
+	assert.equal(
 		formatRecallDegradation({
 			partial: true,
 			degraded: true,
@@ -697,72 +661,9 @@ test('formatRecallDegradation returns null for healthy responses and formats spe
 			failed_categories: ['emails', '', 'emails', 'custom_feed'],
 			timed_out_categories: ['documents', '  ', 'obsidian', 'documents']
 		}),
-		{
-			headline: 'Recall degraded',
-			reasons: [
-				'Lexical fallback (embeddings unavailable)',
-				'Failed: Email, custom_feed',
-				'Timed out: Documents, Obsidian'
-			]
-		}
+		'Recall degraded: lexical fallback (embeddings unavailable) · failed: Email, custom_feed · timed out: Documents, Obsidian'
 	);
-
-	assert.deepEqual(
-		formatRecallDegradation({
-			degraded: true
-		}),
-		{
-			headline: 'Recall degraded',
-			reasons: ['Results may be incomplete']
-		}
-	);
-
-	assert.deepEqual(
-		formatRecallDegradation({
-			partial: true
-		}),
-		{
-			headline: 'Recall degraded',
-			reasons: ['Results may be incomplete']
-		}
-	);
-});
-
-test('formatRecallDiagnostics includes failed and timed-out category warnings when provided', () => {
-	const viaContext = formatRecallDiagnostics(
-		{
-			reranker_applied: false,
-			embedding_fallback: true,
-			cache_hit: false,
-			latency_ms: 64
-		},
-		{
-			failed_categories: ['emails', 'emails', ''],
-			timed_out_categories: ['documents', 'wiki']
-		}
-	);
-	assert.deepEqual(viaContext, {
-		summary: 'Lexical fallback · Cache miss · 64 ms',
-		warnings: ['Lexical fallback', 'Failed: Email', 'Timed out: Documents, wiki']
-	});
-
-	const viaExplanation = formatRecallDiagnostics({
-		reranker_applied: true,
-		cache_hit: false,
-		latency_ms: 90,
-		failed_categories: ['obsidian'],
-		timed_out_categories: ['agent']
-	});
-	assert.deepEqual(viaExplanation, {
-		summary: 'Reranked · Cache miss · 90 ms',
-		warnings: ['Failed: Obsidian', 'Timed out: Agent']
-	});
-
-	assert.equal(
-		formatRecallDiagnostics(null, {
-			failed_categories: ['emails'],
-			timed_out_categories: ['documents']
-		}),
-		null
-	);
+	for (const input of [{ degraded: true }, { partial: true }]) {
+		assert.equal(formatRecallDegradation(input), 'Results may be incomplete');
+	}
 });

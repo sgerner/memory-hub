@@ -24,22 +24,9 @@
 	const loadingRows = [0, 1, 2];
 
 	const recallDegradation = $derived(
-		form?.operation === 'recall'
-			? formatRecallDegradation({
-					partial: form.partial,
-					degraded: form.degraded,
-					embedding_fallback: form.embedding_fallback,
-					failed_categories: form.failed_categories,
-					timed_out_categories: form.timed_out_categories
-				})
-			: null
+		form?.operation === 'recall' ? formatRecallDegradation(form) : null
 	);
-	const recallDiagnostics = $derived(
-		formatRecallDiagnostics(form?.recallExplanation, {
-			failed_categories: form?.operation === 'recall' ? form.failed_categories : undefined,
-			timed_out_categories: form?.operation === 'recall' ? form.timed_out_categories : undefined
-		})
-	);
+	const recallDiagnostics = $derived(formatRecallDiagnostics(form?.recallExplanation));
 	const inactiveDropHintCount = $derived(
 		getInactiveDropHintCount(
 			form?.recallExplanation,
@@ -352,23 +339,7 @@
 				{#each loadingRows as _}<div class="placeholder mt-4 h-14 motion-safe:animate-pulse"></div>{/each}
 			{:else}
 				{#if recallDegradation}
-					<div
-						role="status"
-						data-testid="recall-degradation"
-						class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-warning-500/25 border-l-2 border-l-warning-400 bg-warning-500/10 px-4 py-3 text-sm"
-					>
-						<div class="flex items-center gap-2 font-medium text-warning-300">
-							<Icon name="warning" size={18} />
-							<span>{recallDegradation.headline}</span>
-						</div>
-						<div class="flex flex-wrap items-center gap-2">
-							{#each recallDegradation.reasons as reason}
-								<span class="badge border border-warning-500/30 bg-surface-900/70 text-surface-200">
-									{reason}
-								</span>
-							{/each}
-						</div>
-					</div>
+					<p role="status" data-testid="recall-degradation" class="mt-3 text-sm text-warning-300">{recallDegradation}</p>
 				{/if}
 				<div class="divide-y divide-surface-800">
 					{#each form?.recallResults ?? [] as memory (memory.category+':'+memory.id)}

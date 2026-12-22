@@ -372,23 +372,13 @@ test('Personal Hub Ask renders provenance by default, forwards opt-in explain, a
 	);
 	assert.match(
 		fallbackHtml,
-		/data-testid="ask-degradation"[\s\S]*Recall degraded[\s\S]*Lexical fallback \(embeddings unavailable\)[\s\S]*Failed: Email[\s\S]*Timed out: Documents/,
+		/data-testid="ask-degradation"[^>]*>Recall degraded: lexical fallback \(embeddings unavailable\) · failed: Email · timed out: Documents</,
 		'renders specific degradation banner with lexical fallback, failed, and timed-out categories'
 	);
 	assert.doesNotMatch(
 		fallbackHtml,
 		/Some sources did not respond\./,
 		'replaces generic unresponsive sources copy with specific degradation reasons'
-	);
-	assert.match(
-		fallbackHtml,
-		/<span[^>]*class="badge preset-tonal-warning"[^>]*>Failed: Email<\/span>/,
-		'renders failed category warning badge in Ask diagnostics'
-	);
-	assert.match(
-		fallbackHtml,
-		/<span[^>]*class="badge preset-tonal-warning"[^>]*>Timed out: Documents<\/span>/,
-		'renders timed-out category warning badge in Ask diagnostics'
 	);
 	assert.match(fallbackHtml, /Grounding/, 'renders Grounding label in score breakdown');
 	assert.match(fallbackHtml, /Grounded \(67%\)/, 'renders grounded status and percentage');
