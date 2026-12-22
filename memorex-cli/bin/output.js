@@ -107,6 +107,28 @@ function formatPartialLine(value) {
   return `[${label}]`;
 }
 
+function isPositiveFinite(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function formatScopeThresholds(scope) {
+  if (!isRecord(scope)) return "";
+  const minScore = isPositiveFinite(scope.min_score) ? formatScore(scope.min_score) : null;
+  const effectiveMinScore = isPositiveFinite(scope.effective_min_score)
+    ? formatScore(scope.effective_min_score)
+    : null;
+  if (minScore !== null) {
+    if (effectiveMinScore !== null && effectiveMinScore !== minScore) {
+      return `min_score=${minScore} (effective=${effectiveMinScore})`;
+    }
+    return `min_score=${minScore}`;
+  }
+  if (effectiveMinScore !== null) {
+    return `effective_min_score=${effectiveMinScore}`;
+  }
+  return "";
+}
+
 function formatExplanationFooter(explanation) {
   if (!isRecord(explanation)) return "";
   const flags = Object.entries(explanation)
@@ -117,9 +139,11 @@ function formatExplanationFooter(explanation) {
       .filter(([, count]) => typeof count === "number" && Number.isFinite(count) && count > 0)
       .map(([key, count]) => `${key}=${count}`)
     : [];
+  const thresholds = formatScopeThresholds(explanation.scope);
   const sections = [];
   if (flags.length) sections.push(flags.join(", "));
   if (dropped.length) sections.push(`dropped: ${dropped.join(", ")}`);
+  if (thresholds) sections.push(thresholds);
   return sections.length ? `[explain: ${sections.join("; ")}]` : "";
 }
 

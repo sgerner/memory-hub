@@ -335,7 +335,7 @@ test('formatRecallDiagnostics includes below_min_score when present and stays co
 	assert.deepEqual(withBelowMinScore, {
 		summary: 'Reranked · Cache miss · 64 ms',
 		warnings: [],
-		scope: 'Agent · Active only',
+		scope: 'Agent · Active only · Min score 0.6',
 		drops: [
 			{ key: 'inactive', count: 1, label: '1 inactive dropped', tone: 'warning' },
 			{ key: 'below_min_score', count: 3, label: '3 below min score', tone: 'neutral' },
@@ -364,7 +364,7 @@ test('formatRecallDiagnostics includes below_min_score when present and stays co
 	assert.deepEqual(zeroBelowMinScore, {
 		summary: 'Reranked · Cache hit · 12 ms',
 		warnings: [],
-		scope: 'Agent · Active only'
+		scope: 'Agent · Active only · Min score 0.6'
 	});
 
 	const legacyWithoutBelowMinScore = formatRecallDiagnostics({
@@ -667,3 +667,69 @@ test('formatRecallDegradation returns null for healthy responses and formats spe
 		assert.equal(formatRecallDegradation(input), 'Results may be incomplete');
 	}
 });
+
+test('formatRecallDiagnostics formats min_score and effective_min_score in scope and omits zero or non-finite thresholds', () => {
+	const fallbackScaled = formatRecallDiagnostics({
+		reranker_applied: false,
+		embedding_fallback: true,
+		cache_hit: false,
+		latency_ms: 48,
+		scope: {
+			categories: ['agent'],
+			include_inactive: false,
+			min_score: 0.6,
+			effective_min_score: 0.39,
+			fallback_score_ceiling: 0.65
+		},
+		dropped: {
+			below_min_score: 2
+		}
+	});
+	assert.deepEqual(fallbackScaled, {
+		summary: 'Lexical fallback · Cache miss · 48 ms',
+		warnings: ['Lexical fallback'],
+		scope: 'Agent · Active only · Min score 0.6 (effective 0.39)',
+		drops: [{ key: 'below_min_score', count: 2, label: '2 below min score', tone: 'neutral' }]
+	});
+
+	const equalThreshold = formatRecallDiagnostics({
+		scope: {
+			categories: ['agent'],
+			include_inactive: false,
+			min_score: 0.6,
+			effective_min_score: 0.6
+		}
+	});
+	assert.equal(equalThreshold?.scope, 'Agent · Active only · Min score 0.6');
+
+	const effectiveOnly = formatRecallDiagnostics({
+		scope: {
+			categories: ['agent'],
+			include_inactive: false,
+			min_score: null,
+			effective_min_score: 0.39
+		}
+	});
+	assert.equal(effectiveOnly?.scope, 'Agent · Active only · Effective min score 0.39');
+
+	const omittedOrZero = formatRecallDiagnostics({
+		scope: {
+			categories: ['agent'],
+			include_inactive: false,
+			min_score: 0,
+			effective_min_score: 0
+		}
+	});
+	assert.equal(omittedOrZero?.scope, 'Agent · Active only');
+
+	const nonFinite = formatRecallDiagnostics({
+		scope: {
+			categories: ['agent'],
+			include_inactive: false,
+			min_score: Number.NaN,
+			effective_min_score: Number.POSITIVE_INFINITY
+		}
+	});
+	assert.equal(nonFinite?.scope, 'Agent · Active only');
+});
+

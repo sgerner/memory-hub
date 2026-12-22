@@ -23,6 +23,8 @@ export type RecallScope = {
 	filters?: Record<string, unknown> | null;
 	recency_decay?: unknown;
 	min_score?: number | null;
+	effective_min_score?: number | null;
+	fallback_score_ceiling?: number | null;
 };
 
 export type RecallDroppedCounts = {
@@ -168,6 +170,14 @@ function isFiniteNumber(value: unknown): value is number {
 	return typeof value === 'number' && Number.isFinite(value);
 }
 
+function isPositiveFiniteNumber(value: unknown): value is number {
+	return isFiniteNumber(value) && value > 0;
+}
+
+function formatScoreThreshold(value: number): string {
+	return String(Number(value.toFixed(3)));
+}
+
 function clampBarWidth(ratio: number): number {
 	return Math.max(0, Math.min(100, ratio * 100));
 }
@@ -243,6 +253,22 @@ function formatScope(scope: RecallScope | null | undefined): string | undefined 
 
 	if (typeof scope.project === 'string' && scope.project.trim()) {
 		parts.push(`Project ${scope.project.trim()}`);
+	}
+
+	const minScore = isPositiveFiniteNumber(scope.min_score)
+		? formatScoreThreshold(scope.min_score)
+		: null;
+	const effectiveMinScore = isPositiveFiniteNumber(scope.effective_min_score)
+		? formatScoreThreshold(scope.effective_min_score)
+		: null;
+	if (minScore !== null) {
+		if (effectiveMinScore !== null && effectiveMinScore !== minScore) {
+			parts.push(`Min score ${minScore} (effective ${effectiveMinScore})`);
+		} else {
+			parts.push(`Min score ${minScore}`);
+		}
+	} else if (effectiveMinScore !== null) {
+		parts.push(`Effective min score ${effectiveMinScore}`);
 	}
 
 	return parts.length > 0 ? parts.join(' · ') : undefined;
