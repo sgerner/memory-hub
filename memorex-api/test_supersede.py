@@ -287,6 +287,235 @@ class UpdateRowCountTests(unittest.TestCase):
         invalidate.assert_called_once()
 
 
+class UpdateSupersessionGuardTests(unittest.TestCase):
+    def setUp(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
+
+    def tearDown(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
+
+    def test_update_rejects_reactivating_superseded_memory_with_409(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    7: {
+                        "id": 7,
+                        "document": "old fact",
+                        "lifecycle_status": "archived",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "42",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.update(
+                    api.MemoryUpdate(
+                        id="7",
+                        category="agent",
+                        metadata={"lifecycle_status": "active", "restore_reason": "retry"},
+                    ),
+                    token="test",
+                )
+
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertIn("agent/42", str(ctx.exception.detail))
+        conn = db.connections[0]
+        self.assertEqual(conn.rollback_count, 1)
+        self.assertTrue(any("FOR UPDATE" in sql for sql, _ in conn.statements))
+        self.assertFalse(any(sql.startswith("UPDATE ") for sql, _ in conn.statements))
+        self.assertEqual(db.committed_tables["memory_agent"][7]["lifecycle_status"], "archived")
+        self.assertNotIn("restore_reason", db.committed_tables["memory_agent"][7])
+        invalidate.assert_not_called()
+
+    def test_update_rejects_clearing_lifecycle_status_on_superseded_memory(self):
+        for cleared in (None, "", "   "):
+            with self.subTest(cleared=cleared):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                db = FakeTransactionalDB(
+                    tables={
+                        "memory_documents": {
+                            5: {
+                                "id": 5,
+                                "document": "old doc",
+                                "lifecycle_status": "archived",
+                                "superseded_by_category": "agent",
+                                "superseded_by_id": "99",
+                            }
+                        }
+                    }
+                )
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+                    patch.object(api, "invalidate_search_cache") as invalidate,
+                ):
+                    with self.assertRaises(api.HTTPException) as ctx:
+                        api.update(
+                            api.MemoryUpdate(
+                                id="5",
+                                category="documents",
+                                metadata={"lifecycle_status": cleared},
+                            ),
+                            token="test",
+                        )
+                self.assertEqual(ctx.exception.status_code, 409)
+                self.assertIn("agent/99", str(ctx.exception.detail))
+                self.assertEqual(db.committed_tables["memory_documents"][5]["lifecycle_status"], "archived")
+                invalidate.assert_not_called()
+
+    def test_update_allows_restoring_non_superseded_archived_or_forgotten_memory(self):
+        for initial_status in ("archived", "forgotten"):
+            for superseded_val in (None, "", "   "):
+                with self.subTest(initial_status=initial_status, superseded_val=superseded_val):
+                    with api.schema_cache_lock:
+                        api.schema_cache.clear()
+                    row = {
+                        "id": 11,
+                        "document": "non-superseded",
+                        "lifecycle_status": initial_status,
+                    }
+                    if superseded_val is not None:
+                        row["superseded_by_id"] = superseded_val
+                        row["superseded_by_category"] = ""
+                    db = FakeTransactionalDB(tables={"memory_agent": {11: row}})
+                    with (
+                        patch.object(api, "get_db_connection", side_effect=db.connection),
+                        patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+                        patch.object(api, "invalidate_search_cache") as invalidate,
+                    ):
+                        result = api.update(
+                            api.MemoryUpdate(
+                                id="11",
+                                category="agent",
+                                metadata={"lifecycle_status": "active", "restore_reason": "needed"},
+                            ),
+                            token="test",
+                        )
+                    self.assertEqual(result, {"success": True, "embedding_queued": False})
+                    self.assertEqual(db.committed_tables["memory_agent"][11]["lifecycle_status"], "active")
+                    self.assertEqual(db.committed_tables["memory_agent"][11]["restore_reason"], "needed")
+                    invalidate.assert_called_once()
+
+    def test_update_allows_non_reactivating_metadata_on_superseded_memory(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    7: {
+                        "id": 7,
+                        "document": "old fact",
+                        "lifecycle_status": "archived",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "42",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.update(
+                api.MemoryUpdate(
+                    id="7",
+                    category="agent",
+                    metadata={"lifecycle_status": "forgotten", "forget_reason": "cleanup"},
+                ),
+                token="test",
+            )
+        self.assertEqual(result, {"success": True, "embedding_queued": False})
+        self.assertEqual(db.committed_tables["memory_agent"][7]["lifecycle_status"], "forgotten")
+        invalidate.assert_called_once()
+
+    def test_concurrent_supersede_and_restore_rejects_restore_with_409(self):
+        supersede_locked = threading.Event()
+        release_supersede = threading.Event()
+        lock_calls = 0
+
+        def on_row_locked(table_name, row_id):
+            nonlocal lock_calls
+            lock_calls += 1
+            if lock_calls == 1:
+                supersede_locked.set()
+                release_supersede.wait(timeout=5)
+
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    7: {
+                        "id": 7,
+                        "document": "active fact",
+                        "lifecycle_status": "archived",
+                        "superseded_by_category": "",
+                        "superseded_by_id": "",
+                    }
+                }
+            },
+            on_row_locked=on_row_locked,
+        )
+        restore_outcome: list[tuple[str, object]] = []
+
+        def run_supersede():
+            api.supersede(
+                api.MemorySupersede(
+                    previous_category="agent",
+                    previous_id="7",
+                    content="new head",
+                    category="agent",
+                    metadata={"lifecycle_status": "active"},
+                    previous_metadata={"lifecycle_status": "archived"},
+                ),
+                token="test",
+            )
+
+        def run_restore():
+            try:
+                res = api.update(
+                    api.MemoryUpdate(
+                        id="7",
+                        category="agent",
+                        metadata={"lifecycle_status": "active"},
+                    ),
+                    token="test",
+                )
+                restore_outcome.append(("ok", res))
+            except api.HTTPException as exc:
+                restore_outcome.append(("err", exc))
+
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            t1 = threading.Thread(target=run_supersede)
+            t2 = threading.Thread(target=run_restore)
+            t1.start()
+            self.assertTrue(supersede_locked.wait(timeout=5))
+            t2.start()
+            t2.join(timeout=0.05)
+            self.assertTrue(t2.is_alive())
+            release_supersede.set()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+        self.assertEqual(len(restore_outcome), 1)
+        self.assertEqual(restore_outcome[0][0], "err")
+        exc = restore_outcome[0][1]
+        self.assertEqual(exc.status_code, 409)
+        self.assertIn("agent/100", str(exc.detail))
+        self.assertEqual(db.committed_tables["memory_agent"][7]["lifecycle_status"], "archived")
+        self.assertEqual(db.committed_tables["memory_agent"][7]["superseded_by_id"], "100")
+
+
 class SupersedeTests(unittest.TestCase):
     def setUp(self):
         with api.schema_cache_lock:

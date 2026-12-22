@@ -2009,7 +2009,7 @@ async def memory_forget(
 async def memory_restore(
     category: str, memory_id: str, reason: str, source_agent: str = "unknown"
 ) -> dict[str, Any]:
-    """Restore an archived or forgotten memory back to active recall while retaining its audit history."""
+    """Restore an archived or forgotten memory back to active recall while retaining its audit history. Superseded memories cannot be restored in place; inspect or supersede the active replacement instead."""
     require_category(category)
     require_memory_id(memory_id)
     return await service.restore(

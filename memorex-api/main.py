@@ -4945,6 +4945,16 @@ def get_email_thread_endpoint(
         raise HTTPException(500, "Thread lookup failed") from exc
 
 
+def _is_reactivating_lifecycle_status(sanitized_metadata: Dict[str, Any]) -> bool:
+    if "lifecycle_status" not in sanitized_metadata:
+        return False
+    val = sanitized_metadata["lifecycle_status"]
+    if val is None:
+        return True
+    cleaned = str(val).strip().lower()
+    return cleaned == "" or cleaned == "active"
+
+
 @app.post("/update")
 @app.post("/cascade-update")
 def update(data: MemoryUpdate, token: str = Depends(verify_token)):
@@ -4997,7 +5007,9 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                 )
                 set_vals.extend(["pending", embedding_source_override, now_str, None, None, now_str, 0, None])
                 
-            for safe_key, val in sanitize_metadata_columns(metadata, category=data.category).items():
+            sanitized_metadata = sanitize_metadata_columns(metadata, category=data.category)
+            is_reactivating = _is_reactivating_lifecycle_status(sanitized_metadata)
+            for safe_key, val in sanitized_metadata.items():
                 set_clauses.append(f"{safe_key} = %s")
                 set_vals.append(val)
                 
@@ -5022,6 +5034,49 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
             for attempt in range(2):
                 try:
                     with conn.cursor() as cur:
+                        if is_reactivating:
+                            cols = existing_columns(cur, table_name)
+                            if "superseded_by_id" not in cols:
+                                cur.execute(
+                                    "SELECT column_name FROM information_schema.columns WHERE table_name=%s",
+                                    (table_name,),
+                                )
+                                refreshed_cols = {row["column_name"] for row in cur.fetchall()}
+                                if refreshed_cols:
+                                    cols = refreshed_cols
+                                    with schema_cache_lock:
+                                        prior = schema_cache.get(table_name)
+                                        lexical_ready = prior[1] if prior else False
+                                        schema_cache[table_name] = (set(cols), lexical_ready)
+                            if "superseded_by_id" in cols:
+                                select_cols = (
+                                    "superseded_by_category, superseded_by_id"
+                                    if "superseded_by_category" in cols
+                                    else "superseded_by_id"
+                                )
+                                cur.execute(
+                                    f"SELECT {select_cols} FROM {table_name} WHERE id = %s FOR UPDATE",
+                                    (memory_id,),
+                                )
+                                lock_row = cur.fetchone()
+                                if not lock_row:
+                                    if data.expected_mail is not None:
+                                        raise HTTPException(409, "Mailbox identity changed")
+                                    raise HTTPException(status_code=404, detail="Memory not found")
+                                existing_superseded_by_id = str(lock_row.get("superseded_by_id") or "").strip()
+                                if existing_superseded_by_id:
+                                    existing_superseded_by_category = (
+                                        str(lock_row.get("superseded_by_category") or "").strip()
+                                        or data.category
+                                    )
+                                    raise HTTPException(
+                                        status_code=409,
+                                        detail=(
+                                            f"Memory {data.category}/{data.id} has already been superseded by "
+                                            f"{existing_superseded_by_category}/{existing_superseded_by_id} "
+                                            f"and cannot be restored"
+                                        ),
+                                    )
                         cur.execute(f"UPDATE {table_name} SET {set_sql} WHERE id = %s{guard}", set_vals)
                         if cur.rowcount == 0 and data.expected_mail is not None:
                             raise HTTPException(409, "Mailbox identity changed")

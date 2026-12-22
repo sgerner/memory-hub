@@ -282,6 +282,7 @@ describe('home route +page.server.ts load', () => {
 				assert.equal(result.status, 400, `expected 400 for ${action} category=${category} id=${id}`);
 				assert.deepEqual(result.data, {
 					operation: action,
+					error: true,
 					message: 'Invalid memory reference.'
 				});
 			}

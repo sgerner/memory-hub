@@ -4041,6 +4041,47 @@ def test_supersede_forwards_backend_409_conflict_detail(monkeypatch):
     assert exc_info.value.detail == conflict_detail
 
 
+def test_restore_forwards_backend_409_conflict_detail(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    conflict_detail = "Memory agent/7 has already been superseded by agent/42 and cannot be restored"
+
+    class ConflictBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/update":
+                response = httpx.Response(
+                    status_code=409,
+                    json={"detail": conflict_detail},
+                    request=httpx.Request("POST", "http://backend/update"),
+                )
+                return module.Backend._response(response)
+            return await super().post(path, payload)
+
+    module.service.backend = ConflictBackend()
+
+    with TestClient(module.app) as client:
+        resp = client.post(
+            "/v1/memories/agent/7/restore",
+            headers=headers,
+            json={"reason": "attempt restore", "source_agent": "dashboard"},
+        )
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == conflict_detail
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(
+            module.memory_restore(
+                category="agent",
+                memory_id="7",
+                reason="attempt restore",
+            )
+        )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == conflict_detail
+    assert "superseded" in (module.memory_restore.__doc__ or "").lower()
+
+
 def test_compact_hit_provenance_includes_superseded_by_and_cross_category_prefixes(monkeypatch):
     module = app(monkeypatch)
 
