@@ -344,6 +344,18 @@ def _candidate_grounding(cand: Dict[str, Any], terms: list[str]) -> tuple[bool, 
     return False, coverage
 
 
+MAX_PINNED_EXACT_NAMES = 2
+
+def _pin_exact_names(rows: list[Dict[str, Any]], limit: int) -> list[Dict[str, Any]]:
+    """Lead with a few code hits containing a name from the query.
+
+    The cross-encoder reads only the start of each file, so it cannot see most of them.
+    """
+    pinned = [row for row in rows if row.get("_exact_name")][:MAX_PINNED_EXACT_NAMES]
+    pinned_ids = {id(row) for row in pinned}
+    return (pinned + [row for row in rows if id(row) not in pinned_ids])[:limit]
+
+
 def rerank_candidates(
     query_text: str,
     candidates: list[Dict[str, Any]],
@@ -417,7 +429,9 @@ def rerank_candidates(
             )
             candidates = grounded
 
-    sliced = candidates[:limit]
+    sliced = _pin_exact_names(candidates, limit)
+    for cand in candidates:
+        cand.pop("_exact_name", None)
     if explain and not reranker_applied:
         for cand in sliced:
             if isinstance(cand.get("explanation"), dict):
@@ -2260,6 +2274,19 @@ def build_lexical_tsquery(query_text: str) -> str:
     terms = [term for term in terms if not _is_short_ascii_term(term)] or terms
     return " | ".join(term if _is_short_ascii_term(term) else f"{term}:*" for term in terms)
 
+# Names joined by punctuation (snake_case, main.py, install-plugins) or written in camelCase.
+CODE_IDENTIFIER_PATTERN = re.compile(
+    r"[A-Za-z0-9]+(?:[_./-]+[A-Za-z0-9]+)+|[A-Za-z]*[a-z][A-Z][A-Za-z0-9]*"
+)
+
+def build_identifier_tsquery(query_text: str) -> str:
+    """Match identifiers as exact phrases.
+
+    Their separate words appear in too many files to rank quickly or usefully.
+    """
+    names = dict.fromkeys(match.lower() for match in CODE_IDENTIFIER_PATTERN.findall(query_text or ""))
+    return " | ".join(f"'{name}'" for name in names)
+
 def _finite_float_or_none(value: Any) -> Optional[float]:
     if value is None:
         return None
@@ -2318,9 +2345,11 @@ def combine_candidates(
                 "lexical_rank": lexical_rank,
                 "category": row_category,
                 "created_at": row.get("created_at"),
+                "_exact_name": bool(row.get("_exact_name")),
             }
             by_id[memory_id] = current
             continue
+        current["_exact_name"] = current["_exact_name"] or bool(row.get("_exact_name"))
         if distance is not None and (
             current["distance"] is None or distance < current["distance"]
         ):
@@ -2385,7 +2414,7 @@ def combine_candidates(
         )
 
     results.sort(key=_combine_sort_key)
-    selected = results[:limit]
+    selected = _pin_exact_names(results, limit)
     # Retain at least one exact-term candidate for reranking while allowing
     # strong semantic hits to compete with weak keyword matches.
     if selected and not any(row.get("lexical_rank") for row in selected):
@@ -2557,6 +2586,14 @@ def _build_category_search_plan(
     vector_params = [emb_str] + where_vals + [emb_str, vector_limit]
 
     resolved_tsquery = build_lexical_tsquery(query_text) if lexical_tsquery is None else lexical_tsquery
+    exact_name_sql = ""
+    if category == "code":
+        if identifier_tsquery := build_identifier_tsquery(query_text):
+            resolved_tsquery = identifier_tsquery
+            exact_name_sql = ", TRUE AS _exact_name"
+        elif emb_str:
+            # Any-word matches cover much of the code table and add little to vector results.
+            resolved_tsquery = resolved_tsquery.replace(" | ", " & ")
     run_lexical = bool(lexical_ready and resolved_tsquery)
     lexical_query: Optional[str] = None
     lexical_params: list[Any] = []
@@ -2565,7 +2602,7 @@ def _build_category_search_plan(
             lexical_query = f"""
                 SELECT t.id, t.created_at,
                        NULL::double precision AS distance,
-                       ts_rank_cd(t.document_tsv, q) AS lexical_rank
+                       ts_rank_cd(t.document_tsv, q) AS lexical_rank{exact_name_sql}
                 FROM {table_name} t
                 CROSS JOIN to_tsquery('simple', %s) AS q
                 {where_sql}
@@ -2578,7 +2615,7 @@ def _build_category_search_plan(
             lexical_query = f"""
                 SELECT id, created_at,
                        NULL::double precision AS distance,
-                       ts_rank_cd(to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})), to_tsquery('simple', %s)) AS lexical_rank
+                       ts_rank_cd(to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})), to_tsquery('simple', %s)) AS lexical_rank{exact_name_sql}
                 FROM {table_name} t
                 {where_sql}
                 {"AND" if where_sql else "WHERE"} to_tsquery('simple', %s) @@ to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS}))

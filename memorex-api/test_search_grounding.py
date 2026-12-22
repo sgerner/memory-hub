@@ -220,6 +220,21 @@ class GroundingMatcherTests(unittest.TestCase):
         self.assertEqual(main._grounding_coverage(terms, ""), 0.0)
         self.assertEqual(main._grounding_coverage(terms, None), 0.0)
 
+    def test_exact_code_names_lead_but_leave_room_for_other_results(self):
+        rows = [{"id": n, "distance": 0.1 * n, "lexical_rank": 0.0} for n in range(1, 6)]
+        rows += [{"id": n, "distance": None, "lexical_rank": 0.1, "_exact_name": True} for n in range(10, 14)]
+        combined = main.combine_candidates("multi", main.combine_candidates("code", rows, 5), 5)
+        self.assertEqual([row["id"] for row in combined], [10, 11, 1, 2, 3])
+
+        for row in combined:
+            row["document"] = "start of file"
+        model = mock.Mock()
+        model.predict.return_value = [-9.0, -9.0, 3.0, 2.0, 1.0]
+        with mock.patch.object(main, "reranker_model", model):
+            ranked = main.rerank_candidates("budget_ms", combined, 4)
+        self.assertEqual([row["id"] for row in ranked], [10, 11, 1, 2])
+        self.assertFalse(any("_exact_name" in row for row in ranked))
+
     def test_build_lexical_tsquery_unchanged_by_term_refactor(self):
         self.assertEqual(
             main.build_lexical_tsquery("API key rotation and token config"),

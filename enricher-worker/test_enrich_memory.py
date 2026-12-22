@@ -178,14 +178,6 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
             "nvidia_max_tokens": 512,
             "nvidia_temperature": 0.2,
             "nvidia_enable_thinking": False,
-            "remote_ollama_host": "",
-            "remote_ollama_model": "qwen3.5:9b",
-            "remote_ollama_timeout_seconds": 30,
-            "remote_ollama_text_limit": 4000,
-            "remote_ollama_num_predict": 384,
-            "remote_ollama_temperature": 0.1,
-            "remote_ollama_concurrency": 2,
-            "remote_ollama_think": False,
             "enrich_categories": ["emails"],
             "email_strategy": "all",
             "email_max_chars": 4000,
@@ -240,7 +232,6 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
             nvidia_limiter,
             primary_cooldown,
             fallback_cooldown,
-            remote_ollama_semaphore,
         ):
             recorded_before = (limiter._last_call, nvidia_limiter._last_call)
             if len(process_records) == 0:
@@ -314,7 +305,6 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
             nvidia_limiter,
             primary_cooldown,
             fallback_cooldown,
-            remote_ollama_semaphore,
         ):
             if not observed:
                 limiter._last_call = 555.0
