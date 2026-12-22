@@ -1,4 +1,4 @@
-import { fail } from '@sveltejs/kit';
+import { fail, isHttpError } from '@sveltejs/kit';
 import { MEMORY_CATEGORIES, MEMORY_ID_PATTERN, gateway } from '$lib/server/gateway';
 import type { HitExplanation, RecallExplanation } from '$lib/recall-explain';
 import type { Actions, PageServerLoad } from './$types';
@@ -125,17 +125,33 @@ async function changeLifecycle(request: Request, action: 'archive' | 'forget' | 
 	const category = String(input.get('category') ?? '');
 	const id = String(input.get('id') ?? '');
 	if (!categories.includes(category) || !MEMORY_ID_PATTERN.test(id)) {
-		return fail(400, { operation: action, message: 'Invalid memory reference.' });
+		return fail(400, { operation: action, error: true, message: 'Invalid memory reference.' });
 	}
-	await gateway(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(id)}/${action}`, {
-		method: 'POST',
-		body: JSON.stringify({
-			reason: action === 'restore' ? 'Restored from dashboard' : `Marked ${action} from dashboard`,
-			source_agent: 'dashboard'
-		})
-	});
+	try {
+		await gateway(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(id)}/${action}`, {
+			method: 'POST',
+			body: JSON.stringify({
+				reason: action === 'restore' ? 'Restored from dashboard' : `Marked ${action} from dashboard`,
+				source_agent: 'dashboard'
+			})
+		});
+	} catch (cause) {
+		if (isHttpError(cause)) {
+			return fail(cause.status, {
+				operation: action,
+				error: true,
+				message: cause.body.message || 'Lifecycle update failed.'
+			});
+		}
+		return fail(502, {
+			operation: action,
+			error: true,
+			message: 'Lifecycle update failed. Please try again in a moment.'
+		});
+	}
 	return {
 		operation: action,
+		error: false,
 		message: action === 'restore' ? 'Memory restored.' : `Memory marked ${action}d.`
 	};
 }

@@ -66,6 +66,19 @@ const agentMemory = {
 		supersedes_id: 'mem-0'
 	}
 };
+const archivedMemory = {
+	category: 'agent',
+	id: 'mem-archived',
+	document: '# Archived Policy\n\nNon-superseded archived memory ready for restore.',
+	metadata: {
+		memory_kind: 'decision',
+		source: 'test',
+		recorded_at: '2026-12-09T18:30:00Z',
+		lifecycle_status: 'archived',
+		archived_at: '2026-12-11T14:14:00Z',
+		archive_reason: 'Temporarily paused'
+	}
+};
 const emailMemory = {
 	category: 'emails',
 	id: 'e1',
@@ -105,6 +118,10 @@ const historyChainMemory = {
 };
 
 function startFakeGateway(port, options = {}) {
+	const agentRecords = new Map([
+		[agentMemory.id, structuredClone(agentMemory)],
+		[archivedMemory.id, structuredClone(archivedMemory)]
+	]);
 	const supersededMemories = new Map();
 	const supersedePayloads = [];
 	const historyRequests = [];
@@ -125,13 +142,22 @@ function startFakeGateway(port, options = {}) {
 				generated_at: '2026-12-12T00:00:00Z'
 			});
 		}
-		if (pathname === '/v1/recall') return send(200, { results: [agentMemory] });
+		if (pathname === '/v1/recall') return send(200, { results: [agentRecords.get('mem-1')] });
 		if (pathname === '/v1/memories/supersede' && req.method === 'POST') {
 			const chunks = [];
 			req.on('data', (chunk) => chunks.push(chunk));
 			req.on('end', () => {
 				const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
 				supersedePayloads.push(payload);
+				const prev = agentRecords.get(payload.previous_id);
+				if (!prev) return send(404, { detail: 'Memory not found' });
+				const existingSupersededById = String(prev.metadata?.superseded_by_id ?? '').trim();
+				if (existingSupersededById) {
+					const existingSupersededByCat = String(prev.metadata?.superseded_by_category ?? payload.previous_category).trim();
+					return send(409, {
+						detail: `Memory ${payload.previous_category}/${payload.previous_id} has already been superseded by ${existingSupersededByCat}/${existingSupersededById}`
+					});
+				}
 				const newId = 'mem-3';
 				const replacement = {
 					category: payload.category,
@@ -149,10 +175,10 @@ function startFakeGateway(port, options = {}) {
 					}
 				};
 				supersededMemories.set(newId, replacement);
-				agentMemory.metadata.lifecycle_status = 'archived';
-				agentMemory.metadata.archive_reason = payload.reason ?? 'Superseded by a corrected or newer memory';
-				agentMemory.metadata.superseded_by_category = payload.category;
-				agentMemory.metadata.superseded_by_id = newId;
+				prev.metadata.lifecycle_status = 'archived';
+				prev.metadata.archive_reason = payload.reason ?? 'Superseded by a corrected or newer memory';
+				prev.metadata.superseded_by_category = payload.category;
+				prev.metadata.superseded_by_id = newId;
 				send(200, {
 					memory: replacement,
 					previous: { category: payload.previous_category, id: payload.previous_id, status: 'archived' }
@@ -160,24 +186,38 @@ function startFakeGateway(port, options = {}) {
 			});
 			return;
 		}
-		if (pathname === '/v1/memories/agent/mem-1/restore' && req.method === 'POST') {
-			agentMemory.metadata.lifecycle_status = 'active';
-			agentMemory.metadata.restored_at = '2026-12-12T10:00:00Z';
-			agentMemory.metadata.restore_reason = 'Audit restore';
-			return send(200, { success: true, memory: agentMemory });
+		const restoreMatch = pathname.match(/^\/v1\/memories\/agent\/([^/]+)\/restore$/);
+		if (restoreMatch && req.method === 'POST') {
+			const record = agentRecords.get(restoreMatch[1]);
+			if (!record) return send(404, { detail: 'Memory not found' });
+			const existingSupersededById = String(record.metadata?.superseded_by_id ?? '').trim();
+			if (existingSupersededById) {
+				const existingSupersededByCat = String(record.metadata?.superseded_by_category ?? 'agent').trim();
+				return send(409, {
+					detail: `Memory agent/${record.id} has already been superseded by ${existingSupersededByCat}/${existingSupersededById} and cannot be restored`
+				});
+			}
+			record.metadata.lifecycle_status = 'active';
+			record.metadata.restored_at = '2026-12-12T10:00:00Z';
+			record.metadata.restore_reason = 'Audit restore';
+			return send(200, { success: true, memory: record });
 		}
-		if (pathname === '/v1/memories/agent/mem-1') return send(200, agentMemory);
+		const getAgentMatch = pathname.match(/^\/v1\/memories\/agent\/([^/]+)$/);
+		if (getAgentMatch && agentRecords.has(getAgentMatch[1])) {
+			return send(200, agentRecords.get(getAgentMatch[1]));
+		}
 		if (pathname === '/v1/memories/agent/mem-3' && supersededMemories.has('mem-3')) {
 			return send(200, supersededMemories.get('mem-3'));
 		}
 		if (pathname === '/v1/memories/agent') {
 			const maxCharsRaw = url.searchParams.get('document_max_chars');
 			const maxChars = maxCharsRaw ? Number.parseInt(maxCharsRaw, 10) : null;
-			const previewMemory =
+			const memories = [...agentRecords.values()].map((record) =>
 				maxChars && Number.isFinite(maxChars)
-					? { ...agentMemory, document: agentMemory.document.slice(0, maxChars) }
-					: agentMemory;
-			return send(200, { memories: [previewMemory] });
+					? { ...record, document: record.document.slice(0, maxChars) }
+					: record
+			);
+			return send(200, { memories });
 		}
 		if (pathname === '/v1/memories/emails/e1/thread') {
 			return send(200, {
@@ -288,6 +328,27 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 
 
 		assert.ok(home.includes('href="/memories/agent/mem-2"'), 'list should link to replacement memory');
+		assert.ok(home.includes('Open replacement'), 'superseded overview menu should offer Open replacement');
+		const mem1Menu = home.match(/aria-label="Actions for memory mem-1"[\s\S]*?<\/details>/)?.[0] ?? '';
+		assert.ok(mem1Menu.includes('Open replacement'), 'superseded row menu should link to replacement');
+		assert.ok(mem1Menu.includes('href="/memories/agent/mem-2"'), 'superseded row menu should target mem-2');
+		assert.ok(!mem1Menu.includes('action="?/restore"'), 'superseded row menu must omit restore action');
+		const archivedMenu = home.match(/aria-label="Actions for memory mem-archived"[\s\S]*?<\/details>/)?.[0] ?? '';
+		assert.ok(archivedMenu.includes('action="?/restore"'), 'non-superseded archived row menu should retain restore action');
+
+		// Overview restore action on a superseded memory catches HTTP 409 and returns an inline failure message.
+		const overviewSupersededRestoreRes = await fetch(`${baseUrl}/?/restore`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
+			body: new URLSearchParams({ category: 'agent', id: 'mem-1' }).toString()
+		});
+		const overviewSupersededRestoreBody = await overviewSupersededRestoreRes.json();
+		assert.equal(overviewSupersededRestoreBody.type, 'failure', `expected failure action result; stderr=${stderr}`);
+		assert.equal(overviewSupersededRestoreBody.status, 409, `expected 409 action failure for superseded restore; stderr=${stderr}`);
+		assert.ok(
+			String(overviewSupersededRestoreBody.data).includes('agent/mem-2'),
+			'409 failure should include replacement reference'
+		);
 
 		// Recall results link to the reader too.
 		const form = new URLSearchParams({ query: 'decision', category: '' });
@@ -330,21 +391,41 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		);
 		assert.ok(reader.includes('decision'), 'provenance shown');
 		assert.ok(reader.includes('copy link'), 'copy link action shown');
-		assert.ok(reader.includes('href="/memories/agent/mem-2"'), 'sidebar should link to Superseded by target');
+		assert.ok(reader.includes('href="/memories/agent/mem-2"'), 'sidebar and header should link to Superseded by target');
+		assert.ok(reader.includes('Open replacement'), 'superseded reader header should display direct replacement link');
 		assert.ok(reader.includes('href="/memories/agent/mem-0"'), 'sidebar should link to Supersedes target');
 		assert.ok(reader.includes('Superseded by updated policy'), 'sidebar should include archive reason');
-		assert.ok(reader.includes('formaction="?/restore"'), 'archived reader should expose restore action');
-		assert.ok(!reader.includes('aria-controls="supersede-composer"'), 'archived reader must hide Supersede button');
+		assert.ok(!reader.includes('formaction="?/restore"'), 'superseded reader must hide restore action');
+		assert.ok(!reader.includes('id="reader-lifecycle-reason"'), 'superseded reader must hide lifecycle reason form');
+		assert.ok(!reader.includes('aria-controls="supersede-composer"'), 'superseded reader must hide Supersede button');
 		assert.ok(!reader.includes('href="/memories/agent/mem-1/original"'), 'no original for agent notes');
 
+		// Directly posting restore to a superseded memory returns HTTP 409 with replacement detail.
+		const supersededRestoreRes = await fetch(`${baseUrl}/memories/agent/mem-1?/restore`, {
+			method: 'POST',
+			headers: { accept: 'text/html', 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
+			body: new URLSearchParams({ reason: 'Should fail' }).toString()
+		});
+		assert.equal(supersededRestoreRes.status, 409, `expected 409 restoring superseded memory; stderr=${stderr}`);
+		const supersededRestoreHtml = await supersededRestoreRes.text();
+		assert.ok(supersededRestoreHtml.includes('agent/mem-2'), '409 inline error should name replacement memory');
+
+		// Non-superseded archived reader exposes restore, restores to active, and allows supersede.
+		const archivedReaderRes = await fetch(`${baseUrl}/memories/agent/mem-archived`);
+		assert.equal(archivedReaderRes.status, 200, stderr);
+		const archivedReader = await archivedReaderRes.text();
+		assert.ok(archivedReader.includes('formaction="?/restore"'), 'non-superseded archived reader should expose restore action');
+		assert.ok(archivedReader.includes('id="reader-lifecycle-reason"'), 'non-superseded archived reader should expose lifecycle reason input');
+		assert.ok(!archivedReader.includes('aria-controls="supersede-composer"'), 'archived reader must hide Supersede button');
+
 		// Submitting restore updates lifecycle status and reflects active on reload.
-		const restoreRes = await fetch(`${baseUrl}/memories/agent/mem-1?/restore`, {
+		const restoreRes = await fetch(`${baseUrl}/memories/agent/mem-archived?/restore`, {
 			method: 'POST',
 			headers: { 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
 			body: new URLSearchParams({ reason: 'Audit restore' }).toString()
 		});
 		assert.equal(restoreRes.status, 200, `restore action failed; stderr=${stderr}`);
-		const reloadedRes = await fetch(`${baseUrl}/memories/agent/mem-1`);
+		const reloadedRes = await fetch(`${baseUrl}/memories/agent/mem-archived`);
 		assert.equal(reloadedRes.status, 200, stderr);
 		const reloaded = await reloadedRes.text();
 		assert.ok(reloaded.includes('formaction="?/archive"'), 'reloaded active reader should expose archive action');
@@ -353,7 +434,7 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(reloaded.includes('Audit restore'), 'reloaded reader should show restore reason');
 
 		// Submitting an empty supersede form returns 400 and keeps the error banner.
-		const badSupersedeRes = await fetch(`${baseUrl}/memories/agent/mem-1?/supersede`, {
+		const badSupersedeRes = await fetch(`${baseUrl}/memories/agent/mem-archived?/supersede`, {
 			method: 'POST',
 			headers: { accept: 'text/html', 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
 			body: new URLSearchParams({ content: '   ', kind: 'decision', retention: 'durable', reason: 'Empty check' }).toString()
@@ -364,7 +445,7 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(badSupersedeHtml.includes('Empty check'), 'empty supersede should preserve draft reason');
 
 		// Submitting a valid supersede form redirects 303 to the new memory with linked provenance.
-		const supersedeRes = await fetch(`${baseUrl}/memories/agent/mem-1?/supersede`, {
+		const supersedeRes = await fetch(`${baseUrl}/memories/agent/mem-archived?/supersede`, {
 			method: 'POST',
 			redirect: 'manual',
 			headers: { accept: 'text/html', 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
@@ -382,14 +463,15 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.equal(replacementRes.status, 200, stderr);
 		const replacementHtml = await replacementRes.text();
 		assert.ok(replacementHtml.includes('Updated policy decision text'), 'replacement page renders new content');
-		assert.ok(replacementHtml.includes('href="/memories/agent/mem-1"'), 'replacement sidebar links to Supersedes predecessor');
+		assert.ok(replacementHtml.includes('href="/memories/agent/mem-archived"'), 'replacement sidebar links to Supersedes predecessor');
 
-		const archivedPrevRes = await fetch(`${baseUrl}/memories/agent/mem-1`);
+		const archivedPrevRes = await fetch(`${baseUrl}/memories/agent/mem-archived`);
 		assert.equal(archivedPrevRes.status, 200, stderr);
 		const archivedPrevHtml = await archivedPrevRes.text();
 		assert.ok(archivedPrevHtml.includes('href="/memories/agent/mem-3"'), 'archived predecessor links to Superseded by replacement');
 		assert.ok(archivedPrevHtml.includes('Updated guidance'), 'archived predecessor shows recorded reason');
 		assert.ok(!archivedPrevHtml.includes('aria-controls="supersede-composer"'), 'archived predecessor hides Supersede button');
+		assert.ok(!archivedPrevHtml.includes('formaction="?/restore"'), 'superseded predecessor hides restore button');
 
 		// Email reader: thread preview + pagination survive attachments failure.
 		const emailRes = await fetch(`${baseUrl}/memories/emails/e1`);

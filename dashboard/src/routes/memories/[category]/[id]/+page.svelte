@@ -7,6 +7,7 @@
 		RETENTION_TIERS,
 		isValidMemoryKind,
 		isValidRetentionTier,
+		supersessionTarget,
 		type MemoryKind,
 		type RetentionTier,
 		type RevisionHistory
@@ -24,6 +25,10 @@
 	const relatedLinks = $derived(data.relatedLinks ?? []);
 	const linkedRelatedCount = $derived(relatedLinks.filter((link) => link.href !== null).length);
 	const lifecycle = $derived(String(data.memory.metadata.lifecycle_status ?? 'active'));
+	const isSuperseded = $derived(
+		Boolean(String(data.memory.metadata.superseded_by_id ?? '').trim())
+	);
+	const replacementTarget = $derived(supersessionTarget(data.memory, 'superseded_by'));
 	const badgeClassForStatus = (status: string) =>
 		status === 'active'
 			? 'badge preset-tonal-success'
@@ -110,7 +115,7 @@
 	let trackedMemoryKey = '';
 
 	const supersedeOpen = $derived(
-		lifecycle === 'active' && (supersedeOpenOverride ?? Boolean(supersedeError))
+		lifecycle === 'active' && !isSuperseded && (supersedeOpenOverride ?? Boolean(supersedeError))
 	);
 
 	$effect(() => {
@@ -239,38 +244,55 @@
 			</div>
 
 			<div class="flex flex-wrap items-center gap-2 lg:shrink-0 lg:justify-end">
-				<button type="button" class="btn preset-filled-primary-500 min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" onclick={copyLink} disabled={copying} aria-describedby="copy-status">
+				<button
+					type="button"
+					class="btn min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 {isSuperseded ? 'preset-tonal-surface border border-surface-700 hover:border-surface-500' : 'preset-filled-primary-500'}"
+					onclick={copyLink}
+					disabled={copying}
+					aria-describedby="copy-status"
+				>
 					{copying ? 'copying…' : 'copy link'}
 				</button>
-				{#if lifecycle === 'active'}
-					<button
-						bind:this={supersedeTriggerEl}
-						type="button"
-						class="btn min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 {supersedeOpen ? 'preset-tonal-primary ring-1 ring-primary-400/60' : 'preset-tonal-surface border border-surface-700 hover:border-surface-500'}"
-						aria-expanded={supersedeOpen}
-						aria-controls="supersede-composer"
-						onclick={toggleSupersede}
-						disabled={pendingLifecycle !== null || pendingSupersede}
-					>
-						Supersede
-					</button>
-				{/if}
-				{#if data.originals && lifecycle === 'active'}
-					<a class="btn preset-tonal-surface min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath} download>Download original ↓</a>
-					{#if data.memory.category === 'documents' && /[.]pdf$/i.test(String(data.memory.metadata.file_path))}
-						<a class="btn preset-tonal-surface min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath + '?preview=pdf'} target="_blank" rel="noopener noreferrer">View PDF</a>
+				{#if isSuperseded}
+					{#if replacementTarget}
+						<a
+							class="btn preset-filled-primary-500 min-h-11 font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+							href={replacementTarget.href}
+						>
+							Open replacement <span aria-hidden="true">→</span>
+						</a>
 					{/if}
-				{/if}
-				<form method="POST" class="flex flex-wrap items-center gap-2" use:enhance={enhanceLifecycle} aria-busy={pendingLifecycle !== null}>
-					<label class="sr-only" for="reader-lifecycle-reason">Lifecycle reason</label>
-					<input id="reader-lifecycle-reason" class="input min-h-11 w-44" type="text" name="reason" bind:value={reasonInput} maxlength="500" placeholder="Reason (optional)" disabled={pendingLifecycle !== null || pendingSupersede}/>
+				{:else}
 					{#if lifecycle === 'active'}
-						<button type="submit" formaction="?/archive" class="btn preset-tonal-warning min-h-11" disabled={pendingLifecycle !== null || pendingSupersede}>{pendingLifecycle === 'archive' ? 'archiving…' : 'archive'}</button>
-						<button type="submit" formaction="?/forget" class="btn preset-tonal-error min-h-11" disabled={pendingLifecycle !== null || pendingSupersede}>{pendingLifecycle === 'forget' ? 'forgetting…' : 'forget'}</button>
-					{:else}
-						<button type="submit" formaction="?/restore" class="btn preset-tonal-success min-h-11" disabled={pendingLifecycle !== null}>{pendingLifecycle === 'restore' ? 'restoring…' : 'restore'}</button>
+						<button
+							bind:this={supersedeTriggerEl}
+							type="button"
+							class="btn min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 {supersedeOpen ? 'preset-tonal-primary ring-1 ring-primary-400/60' : 'preset-tonal-surface border border-surface-700 hover:border-surface-500'}"
+							aria-expanded={supersedeOpen}
+							aria-controls="supersede-composer"
+							onclick={toggleSupersede}
+							disabled={pendingLifecycle !== null || pendingSupersede}
+						>
+							Supersede
+						</button>
 					{/if}
-				</form>
+					{#if data.originals && lifecycle === 'active'}
+						<a class="btn preset-tonal-surface min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath} download>Download original ↓</a>
+						{#if data.memory.category === 'documents' && /[.]pdf$/i.test(String(data.memory.metadata.file_path))}
+							<a class="btn preset-tonal-surface min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath + '?preview=pdf'} target="_blank" rel="noopener noreferrer">View PDF</a>
+						{/if}
+					{/if}
+					<form method="POST" class="flex flex-wrap items-center gap-2" use:enhance={enhanceLifecycle} aria-busy={pendingLifecycle !== null}>
+						<label class="sr-only" for="reader-lifecycle-reason">Lifecycle reason</label>
+						<input id="reader-lifecycle-reason" class="input min-h-11 w-44" type="text" name="reason" bind:value={reasonInput} maxlength="500" placeholder="Reason (optional)" disabled={pendingLifecycle !== null || pendingSupersede}/>
+						{#if lifecycle === 'active'}
+							<button type="submit" formaction="?/archive" class="btn preset-tonal-warning min-h-11" disabled={pendingLifecycle !== null || pendingSupersede}>{pendingLifecycle === 'archive' ? 'archiving…' : 'archive'}</button>
+							<button type="submit" formaction="?/forget" class="btn preset-tonal-error min-h-11" disabled={pendingLifecycle !== null || pendingSupersede}>{pendingLifecycle === 'forget' ? 'forgetting…' : 'forget'}</button>
+						{:else}
+							<button type="submit" formaction="?/restore" class="btn preset-tonal-success min-h-11" disabled={pendingLifecycle !== null}>{pendingLifecycle === 'restore' ? 'restoring…' : 'restore'}</button>
+						{/if}
+					</form>
+				{/if}
 				<span id="copy-status" role="status" aria-live="polite" class="min-h-5 w-full text-sm text-primary-300 lg:text-right">
 					{#if copyStatus}{copyStatus}{/if}
 				</span>
@@ -290,7 +312,7 @@
 						class="mt-6 flex flex-col gap-2 rounded-r-md border border-warning-700/40 border-l-2 border-l-warning-400 bg-warning-950/35 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between"
 					>
 						<p class="text-sm text-warning-200">
-							Superseded revision: a newer {activeHeadNotice.head.lifecycleStatus === 'active' ? 'active version' : 'revision'} exists ({activeHeadNotice.count} {activeHeadNotice.count === 1 ? 'revision' : 'revisions'} in chain).
+							Superseded revision: a newer {activeHeadNotice.head.lifecycleStatus === 'active' ? 'active version' : 'revision'} exists ({activeHeadNotice.count} {activeHeadNotice.count === 1 ? 'revision' : 'revisions'} in chain). Superseded memories are read-only to prevent active recall contradictions.
 						</p>
 						<a
 							class="whitespace-nowrap text-sm font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
