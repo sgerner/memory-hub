@@ -120,6 +120,112 @@ class GetMemoriesEndpointTests(unittest.TestCase):
             self.assertNotIn("Demo", sql)
             self.assertEqual(params, (["Demo"] if "project" in cols else []) + [10, 0])
 
+    def test_ephemeral_expiry_applied_when_include_inactive_false_scoped_and_unscoped(self):
+        cols = {"id", "document", "project", "retention", "created_at", "lifecycle_status"}
+        for project, expected_prefix in ((None, []), ("Demo", ["Demo"])):
+            with self.subTest(project=project):
+                conn, cursor = self._mock_db(rows=[])
+                with patch.object(api, "get_db_connection") as db, patch.object(
+                    api, "existing_columns", return_value=cols
+                ), patch.object(api, "EPHEMERAL_RECALL_DAYS", 5):
+                    db.return_value.__enter__.return_value = conn
+                    api.get_memories_endpoint(
+                        category="agent",
+                        limit=15,
+                        offset=5,
+                        project=project,
+                        include_inactive=False,
+                        token="test",
+                    )
+                sql, params = cursor.execute.call_args_list[-1].args
+                self.assertIn("t.retention IS DISTINCT FROM 'ephemeral'", sql)
+                self.assertIn("t.created_at::double precision >= extract(epoch from now()) - %s", sql)
+                self.assertIn("(t.lifecycle_status IS NULL OR t.lifecycle_status = 'active')", sql)
+                if project is not None:
+                    self.assertIn("translate(", sql)
+                self.assertEqual(params, expected_prefix + [5 * 86400, 15, 5])
+
+    def test_ephemeral_expiry_skipped_when_include_inactive_true_or_zero_days_or_missing_columns(self):
+        full_cols = {"id", "document", "project", "retention", "created_at", "lifecycle_status"}
+
+        # include_inactive=True (explicit and default) omits expiry and lifecycle clauses
+        for kwargs in ({"include_inactive": True}, {}):
+            with self.subTest(case="include_inactive_true", kwargs=kwargs):
+                conn, cursor = self._mock_db(rows=[])
+                with patch.object(api, "get_db_connection") as db, patch.object(
+                    api, "existing_columns", return_value=full_cols
+                ), patch.object(api, "EPHEMERAL_RECALL_DAYS", 7):
+                    db.return_value.__enter__.return_value = conn
+                    api.get_memories_endpoint(
+                        category="agent",
+                        limit=10,
+                        project="Demo",
+                        token="test",
+                        **kwargs,
+                    )
+                sql, params = cursor.execute.call_args_list[-1].args
+                self.assertNotIn("IS DISTINCT FROM 'ephemeral'", sql)
+                self.assertNotIn("t.lifecycle_status = 'active'", sql)
+                self.assertIn("translate(", sql)
+                self.assertEqual(params, ["Demo", 10, 0])
+
+        # EPHEMERAL_RECALL_DAYS=0 disables expiry even when include_inactive=False
+        conn_zero, cursor_zero = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value=full_cols
+        ), patch.object(api, "EPHEMERAL_RECALL_DAYS", 0):
+            db.return_value.__enter__.return_value = conn_zero
+            api.get_memories_endpoint(
+                category="agent",
+                limit=10,
+                project="Demo",
+                include_inactive=False,
+                token="test",
+            )
+        sql_zero, params_zero = cursor_zero.execute.call_args_list[-1].args
+        self.assertNotIn("IS DISTINCT FROM 'ephemeral'", sql_zero)
+        self.assertIn("lifecycle_status", sql_zero)
+        self.assertEqual(params_zero, ["Demo", 10, 0])
+
+        # Missing retention or created_at column skips expiry while preserving lifecycle filter
+        for missing_cols in (
+            {"id", "document", "retention", "lifecycle_status"},
+            {"id", "document", "created_at", "lifecycle_status"},
+        ):
+            with self.subTest(case="missing_columns", cols=sorted(missing_cols)):
+                conn_missing, cursor_missing = self._mock_db(rows=[])
+                with patch.object(api, "get_db_connection") as db, patch.object(
+                    api, "existing_columns", return_value=missing_cols
+                ), patch.object(api, "EPHEMERAL_RECALL_DAYS", 7):
+                    db.return_value.__enter__.return_value = conn_missing
+                    api.get_memories_endpoint(
+                        category="agent",
+                        limit=10,
+                        include_inactive=False,
+                        token="test",
+                    )
+                sql_missing, params_missing = cursor_missing.execute.call_args_list[-1].args
+                self.assertNotIn("IS DISTINCT FROM 'ephemeral'", sql_missing)
+                self.assertIn("lifecycle_status", sql_missing)
+                self.assertEqual(params_missing, [10, 0])
+
+        # Unsatisfiable project filter still emits WHERE FALSE even when retention/created_at exist
+        conn_unsat, cursor_unsat = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document", "retention", "created_at", "lifecycle_status"}
+        ), patch.object(api, "EPHEMERAL_RECALL_DAYS", 7):
+            db.return_value.__enter__.return_value = conn_unsat
+            api.get_memories_endpoint(
+                category="agent",
+                limit=10,
+                project="Demo",
+                include_inactive=False,
+                token="test",
+            )
+        sql_unsat, params_unsat = cursor_unsat.execute.call_args_list[-1].args
+        self.assertIn("WHERE FALSE", sql_unsat)
+        self.assertEqual(params_unsat, [10, 0])
+
     def test_uses_existing_columns_instead_of_information_schema_query(self):
         conn, cursor = self._mock_db(rows=[])
         with patch.object(api, "get_db_connection") as db, patch.object(

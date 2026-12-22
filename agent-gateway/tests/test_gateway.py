@@ -6036,6 +6036,107 @@ def test_fastmcp_write_tools_forward_related_to_and_enforce_limit(monkeypatch):
     assert payload2["related_to"] == ["mem-4102", "mem-4108", "mem-4115"]
 
 
+def test_ephemeral_recall_days_env_parsing_and_helper(monkeypatch):
+    monkeypatch.delenv("EPHEMERAL_RECALL_DAYS", raising=False)
+    module = app(monkeypatch)
+    assert module.EPHEMERAL_RECALL_DAYS == 7
+
+    now = 1_750_000_000.0
+    expired_ts = str(int(now - 8 * 86400))
+    fresh_ts = str(int(now - 2 * 86400))
+    boundary_ts = str(int(now - 7 * 86400))
+
+    assert module.is_expired_ephemeral({"metadata": {"retention": "ephemeral", "created_at": expired_ts}}, now=now)
+    assert module.is_expired_ephemeral({"metadata": {"retention": "ephemeral", "created_at": now - 8 * 86400}}, now=now)
+    assert not module.is_expired_ephemeral({"metadata": {"retention": "ephemeral", "created_at": fresh_ts}}, now=now)
+    assert not module.is_expired_ephemeral({"metadata": {"retention": "ephemeral", "created_at": boundary_ts}}, now=now)
+    assert not module.is_expired_ephemeral({"metadata": {"retention": "normal", "created_at": expired_ts}}, now=now)
+    assert not module.is_expired_ephemeral({"metadata": {"created_at": expired_ts}}, now=now)
+    for undated in (None, "", "2026-01-01T00:00:00Z", "not-a-number", True, -10, float("nan")):
+        assert not module.is_expired_ephemeral(
+            {"metadata": {"retention": "ephemeral", "created_at": undated}},
+            now=now,
+        )
+
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "0")
+    module_zero = app(monkeypatch)
+    assert module_zero.EPHEMERAL_RECALL_DAYS == 0
+    assert not module_zero.is_expired_ephemeral(
+        {"metadata": {"retention": "ephemeral", "created_at": expired_ts}},
+        now=now,
+    )
+
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "-5")
+    module_neg = app(monkeypatch)
+    assert module_neg.EPHEMERAL_RECALL_DAYS == 0
+
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "14")
+    module_custom = app(monkeypatch)
+    assert module_custom.EPHEMERAL_RECALL_DAYS == 14
+
+
+def test_list_memories_filters_expired_ephemeral_when_active_only(monkeypatch):
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "7")
+    module = app(monkeypatch)
+    now = module.time.time()
+    expired_ts = str(int(now - 30 * 86400))
+    fresh_ts = str(int(now - 2 * 86400))
+
+    async def get(path, params=None):
+        return {
+            "memories": [
+                {"id": 1, "document": "expired ephemeral", "metadata": {"retention": "ephemeral", "created_at": expired_ts}},
+                {"id": 2, "document": "fresh ephemeral", "metadata": {"retention": "ephemeral", "created_at": fresh_ts}},
+                {"id": 3, "document": "undated ephemeral", "metadata": {"retention": "ephemeral"}},
+                {"id": 4, "document": "legacy iso ephemeral", "metadata": {"retention": "ephemeral", "created_at": "2020-01-01T00:00:00Z"}},
+                {"id": 5, "document": "old normal", "metadata": {"retention": "normal", "created_at": expired_ts}},
+                {"id": 6, "document": "archived", "metadata": {"lifecycle_status": "archived", "created_at": fresh_ts}},
+            ]
+        }
+
+    monkeypatch.setattr(module.service.backend, "get", get, raising=False)
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app) as client:
+        active_body = client.get("/v1/memories/agent?limit=10", headers=headers).json()
+        inactive_body = client.get("/v1/memories/agent?limit=10&include_inactive=true", headers=headers).json()
+        monkeypatch.setattr(module, "EPHEMERAL_RECALL_DAYS", 0)
+        disabled_body = client.get("/v1/memories/agent?limit=10", headers=headers).json()
+
+    assert [item["id"] for item in active_body["memories"]] == [2, 3, 4, 5]
+    assert [item["id"] for item in inactive_body["memories"]] == [1, 2, 3, 4, 5, 6]
+    assert [item["id"] for item in disabled_body["memories"]] == [1, 2, 3, 4, 5]
+
+
+def test_recent_filters_expired_ephemeral_and_preserves_fresh_and_undated(monkeypatch):
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "7")
+    module = app(monkeypatch)
+    now = module.time.time()
+    expired_ts = str(int(now - 30 * 86400))
+    fresh_ts = str(int(now - 1 * 86400))
+
+    async def get(path, params=None):
+        return {
+            "memories": [
+                {"id": 10, "document": "expired ephemeral", "metadata": {"project": "demo-app", "retention": "ephemeral", "created_at": expired_ts}},
+                {"id": 11, "document": "fresh ephemeral", "metadata": {"project": "Demo App", "retention": "ephemeral", "created_at": fresh_ts}},
+                {"id": 12, "document": "undated ephemeral", "metadata": {"project": "demo-app", "retention": "ephemeral"}},
+                {"id": 13, "document": "normal old", "metadata": {"project": "demo-app", "retention": "normal", "created_at": expired_ts}},
+                {"id": 14, "document": "archived", "metadata": {"project": "demo-app", "lifecycle_status": "archived", "created_at": fresh_ts}},
+            ]
+        }
+
+    monkeypatch.setattr(module.service.backend, "get", get, raising=False)
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app) as client:
+        active_body = client.get("/v1/recent?project=demo-app&limit=10", headers=headers).json()
+        monkeypatch.setattr(module, "EPHEMERAL_RECALL_DAYS", 0)
+        disabled_body = client.get("/v1/recent?project=demo-app&limit=10", headers=headers).json()
+
+    assert [hit["id"] for hit in active_body["results"]] == [11, 12, 13]
+    assert [hit["id"] for hit in disabled_body["results"]] == [10, 11, 12, 13]
+
+
+
 
 
 

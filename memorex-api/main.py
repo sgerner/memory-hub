@@ -4634,13 +4634,17 @@ def get_memories_endpoint(
                 if exclude_retention is not None and "retention" in existing_cols:
                     where_clauses.append("(t.retention IS NULL OR t.retention != %s)")
                     where_vals.append(exclude_retention)
-                if project is not None:
-                    project_sql, project_vals = build_metadata_where(None, None, existing_cols, project=project)
-                    where_clauses.append(project_sql.removeprefix("WHERE "))
-                    where_vals.extend(project_vals)
-                lifecycle_clause = active_lifecycle_clause(existing_cols, include_inactive, alias="t")
-                if lifecycle_clause:
-                    where_clauses.append(lifecycle_clause)
+                metadata_where_sql, metadata_where_vals = build_metadata_where(
+                    None,
+                    None,
+                    existing_cols,
+                    alias="t",
+                    include_inactive=include_inactive,
+                    project=project,
+                )
+                if metadata_where_sql:
+                    where_clauses.append(metadata_where_sql.removeprefix("WHERE "))
+                    where_vals.extend(metadata_where_vals)
 
                 if before_id is not None:
                     where_clauses.append("t.id < %s")

@@ -63,6 +63,17 @@ OVERVIEW_CONCURRENCY_LIMIT = 8
 COMPACT_DOCUMENT_MAX_CHARS = 1024
 OVERVIEW_DOCUMENT_MAX_CHARS = 260
 DEFAULT_FALLBACK_SCORE_CEILING = 0.28
+
+
+def _parse_non_negative_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return max(0, int(raw.strip()))
+
+
+EPHEMERAL_RECALL_DAYS = _parse_non_negative_int_env("EPHEMERAL_RECALL_DAYS", 7)
+EPHEMERAL_CREATED_AT_PATTERN = re.compile(r"^[0-9]{1,12}(?:[.][0-9]+)?$")
 logger = logging.getLogger(__name__)
 
 MANAGED_METADATA = {
@@ -883,6 +894,30 @@ def lifecycle_status_for(memory: dict[str, Any]) -> str:
     return (memory.get("metadata") or {}).get("lifecycle_status") or "active"
 
 
+def is_expired_ephemeral(memory: dict[str, Any], *, now: float | None = None) -> bool:
+    if EPHEMERAL_RECALL_DAYS <= 0:
+        return False
+    metadata = memory.get("metadata") or {}
+    if metadata.get("retention") != "ephemeral":
+        return False
+    raw_created_at = metadata.get("created_at")
+    if isinstance(raw_created_at, bool):
+        return False
+    if isinstance(raw_created_at, (int, float)):
+        if not math.isfinite(raw_created_at) or raw_created_at < 0:
+            return False
+        created_at = float(raw_created_at)
+    elif isinstance(raw_created_at, str):
+        trimmed = raw_created_at.strip()
+        if not EPHEMERAL_CREATED_AT_PATTERN.fullmatch(trimmed):
+            return False
+        created_at = float(trimmed)
+    else:
+        return False
+    current_time = time.time() if now is None else now
+    return created_at < current_time - (EPHEMERAL_RECALL_DAYS * 86400)
+
+
 def protect_mail_identity(category: str, metadata: dict[str, Any]) -> None:
     # Only the trusted ingestion backend may bind a record to an IMAP message.
     identity = {"account", "folder", "uid", "uidvalidity", "message_id"}
@@ -1225,7 +1260,7 @@ class MemoryService:
         memories = []
         for memory in result.get("memories", []):
             lifecycle = lifecycle_status_for(memory)
-            if include_inactive or lifecycle == "active":
+            if include_inactive or (lifecycle == "active" and not is_expired_ephemeral(memory)):
                 memories.append({"category": category, **memory})
         return {
             "memories": memories,
@@ -1256,7 +1291,9 @@ class MemoryService:
         hits = [
             compact_hit(row)
             for row in rows
-            if lifecycle_status_for(row) == "active" and matches_project(row, project)
+            if lifecycle_status_for(row) == "active"
+            and not is_expired_ephemeral(row)
+            and matches_project(row, project)
         ]
         return {"project": project, "results": hits}
 
