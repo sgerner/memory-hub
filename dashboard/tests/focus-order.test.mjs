@@ -812,3 +812,123 @@ test('Today evidence panel and Settings deletions restore keyboard focus without
 		await rm(tempRoot, { recursive: true, force: true });
 	}
 });
+
+const statefulHubStub = `
+const origFetch = globalThis.fetch;
+let work = [1, 2, 3].map((n) => ({ id: 'work-' + n, version: 1, title: 'Work ' + n, status: 'open' }));
+let findings = [1, 2].map((n) => ({ id: 'f' + n, revision: 'r' + n, feed: 'decisions', state: 'ready', title: 'Finding ' + n, reason: 'Matched.' }));
+globalThis.fetch = async (input, init) => {
+	const url = String(input.url ?? input);
+	if (!url.startsWith('http://personal-hub:3122/')) return origFetch(input, init);
+	const { action, args } = JSON.parse(String(init.body));
+	if (url.endsWith('/work')) {
+		if (action === 'update') work = work.filter((item) => item.id !== args.id);
+		return Response.json({ items: work });
+	}
+	if (url.endsWith('/outcomes')) {
+		if (action === 'list') return Response.json({ items: findings, total: findings.length });
+		if (action === 'mark') {
+			if (args.event === 'done') findings = findings.filter((item) => item.id !== args.id);
+			return Response.json({ recorded: true });
+		}
+		return new Response(null, { status: 404 });
+	}
+	// Timeline ids repeat across categories.
+	return Response.json({ items: ['emails', 'code'].map((category) => ({ category, id: '7', title: category + ' seven' })) });
+};
+`;
+
+test('Personal Hub actions keep keyboard focus when buttons survive or their item is removed', async (t) => {
+	const chromePath = await findChromeBinary();
+	if (!chromePath) {
+		t.skip('Headless Chrome is not installed in this environment');
+		return;
+	}
+
+	const profile = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-personal-focus-'));
+	const port = await getFreePort();
+	const debugPort = await getFreePort();
+	const baseUrl = `http://127.0.0.1:${port}`;
+	const password = 'focus-order-test-password';
+	const server = spawn(
+		process.execPath,
+		['--import', `data:text/javascript,${encodeURIComponent(statefulHubStub)}`, serverEntry],
+		{
+			cwd: dashboardDir,
+			env: {
+				...process.env,
+				HOST: '127.0.0.1',
+				PORT: String(port),
+				ORIGIN: baseUrl,
+				MEMORY_DASHBOARD_PASSWORD: password,
+				HUB_DASHBOARD_TOKEN: 'test-hub-token'
+			},
+			stdio: 'ignore'
+		}
+	);
+	const chrome = spawn(
+		chromePath,
+		['--headless=new', '--no-sandbox', '--disable-gpu', `--remote-debugging-port=${debugPort}`, `--user-data-dir=${profile}`, 'about:blank'],
+		{ stdio: 'ignore' }
+	);
+	let cdp;
+	t.after(async () => {
+		cdp?.close();
+		for (const proc of [chrome, server]) {
+			if (proc.exitCode === null) {
+				proc.kill('SIGTERM');
+				await new Promise((resolve) => proc.once('exit', resolve));
+			}
+		}
+		await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+	});
+
+	await waitForServer(`${baseUrl}/personal`, server);
+	cdp = createCdpClient(await waitForDevToolsWebSocket(debugPort, chrome));
+	await cdp.ready();
+	await cdp.send('Network.enable');
+	await cdp.send('Network.setExtraHTTPHeaders', {
+		headers: { Authorization: 'Basic ' + Buffer.from(`memory:${password}`).toString('base64') }
+	});
+
+	const open = async (query) => {
+		await cdp.send('Page.navigate', { url: `${baseUrl}/personal?${query}` });
+		await cdp.waitForCondition(`location.search === ${JSON.stringify('?' + query)} && document.readyState === 'complete'`);
+		await new Promise((resolve) => setTimeout(resolve, 500)); // hydration
+	};
+	const press = async (label) => {
+		await cdp.evaluate(`{
+			const button = document.querySelector('button[aria-label="${label}"]');
+			button.closest('details')?.setAttribute('open', '');
+			button.focus();
+		}`);
+		await cdp.pressEnter();
+	};
+	const expectFocus = (text) =>
+		cdp.waitForCondition(
+			`document.activeElement !== document.body && (document.activeElement.getAttribute('aria-label') ?? document.activeElement.textContent).trim().startsWith(${JSON.stringify(text)})`
+		);
+
+	await open('view=Today');
+	await press('Mark complete: Work 2');
+	await expectFocus('Work 3');
+	await press('Mark complete: Work 3');
+	await expectFocus('Work 1');
+	await press('Mark complete: Work 1');
+	await expectFocus('Tracked work');
+
+	await open('view=Outcomes');
+	await press('Helpful: Finding 1');
+	await cdp.waitForCondition(`document.body.textContent.includes('Feedback recorded.')`);
+	await expectFocus('Helpful: Finding 1');
+	await press('Done with update: Finding 1');
+	await expectFocus('Finding 2');
+	await press('Done with update: Finding 2');
+	await expectFocus('Open updates');
+
+	const errors = [];
+	cdp.on('Runtime.exceptionThrown', ({ exceptionDetails }) => errors.push(exceptionDetails.exception?.description));
+	await cdp.send('Runtime.enable');
+	await open('view=Timeline');
+	assert.deepEqual(errors, []);
+});

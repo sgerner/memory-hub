@@ -47,7 +47,7 @@ type Row = {
 	body?: {name:string; root:string; operation:string; content:string; expectedSha256?:string};
 };
 type ReviewResult = {item?: Row; accept_result?: unknown};
-type Result = {outcomes?: Record<string,number>; subscriptions?: Row[]; items?: Row[]; results?: Row[]; id?: string; partial?: boolean; status?: string; unresolved?: number; as_of_utc?: string; total?: number; expired?: number;
+type Result = {outcomes?: Record<string,number>; subscriptions?: Row[]; items?: Row[]; results?: Row[]; id?: string; partial?: boolean; degraded?: boolean; embedding_fallback?: boolean; failed_categories?: string[]; timed_out_categories?: string[]; status?: string; unresolved?: number; as_of_utc?: string; total?: number; expired?: number;
 	explanation?: RecallExplanation | null;
 	calls?: number; abstained?: number; p95_ms?: number; bytes?: number; ratings?: Record<string,number>};
 type ChronicleResult = { items?: ChronicleVersion[] };
@@ -135,6 +135,12 @@ async function saveWork(form:FormData, get:(field:string) => string):Promise<Wor
 	}
 }
 
+function sanitizeWatches(watches: {items:Watch[]} | null): Watch[] | null {
+	if (!Array.isArray(watches?.items)) return null;
+	// A discovered routine's query is an opaque routing key.
+	return watches.items.map(w => w.kind === 'routine' ? {...w,query:undefined} : w);
+}
+
 async function loadOutcomes(params:URLSearchParams, today:boolean, workId:string):Promise<OutcomePage> {
 	const id = params.get('item') || '';
 	const requested = params.get('section') || '';
@@ -146,16 +152,12 @@ async function loadOutcomes(params:URLSearchParams, today:boolean, workId:string
 		now:Math.floor(Date.now()/1000), requestId:randomUUID()
 	};
 	if (section === 'watches') {
-		const watches = await call<{items:Watch[]}>('outcomes','watches').catch(() => null);
-		if (Array.isArray(watches?.items)) {
-			// A discovered routine's query is an opaque routing key.
-			result.watches = watches.items.map(w => w.kind === 'routine' ? {...w,query:undefined} : w);
-		}
+		result.watches = sanitizeWatches(await call<{items:Watch[]}>('outcomes','watches').catch(() => null));
 		return result;
 	}
 
-	// Missing coverage or history must not make work or individual updates unavailable.
-	const proposals = today ? call<{items:Watch[]}>('outcomes','watches').catch(() => null) : null;
+	// Missing coverage, watches, or history must not make work or individual updates unavailable.
+	const watchesRequest = section !== 'coverage' ? call<{items:Watch[]}>('outcomes','watches').catch(() => null) : null;
 	const summary = section === 'detail' ? null : call<Summary>('outcomes','summary').catch(() => null);
 	if (section === 'detail' && validId(id)) {
 		const [item, history] = await Promise.all([
@@ -171,8 +173,12 @@ async function loadOutcomes(params:URLSearchParams, today:boolean, workId:string
 		}).catch(() => null);
 		if (Array.isArray(page?.items)) result.page = {items:page.items.slice(0,limit),total:page.total};
 	}
-	const [overview, watches] = await Promise.all([summary,proposals]);
-	if (Array.isArray(watches?.items)) result.proposedCount = watches.items.filter(w => w.state === 'proposed').length;
+	const [overview, watches] = await Promise.all([summary,watchesRequest]);
+	const sanitizedWatches = sanitizeWatches(watches);
+	if (sanitizedWatches) {
+		result.watches = sanitizedWatches;
+		if (today) result.proposedCount = sanitizedWatches.filter(w => w.state === 'proposed').length;
+	}
 	if (Array.isArray(overview?.coverage)) result.summary = overview;
 	return result;
 }

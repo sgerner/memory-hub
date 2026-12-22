@@ -44,7 +44,6 @@ DEFAULT_WORKERS = (
     "email-worker",
     "embedding-worker",
     "enricher-worker",
-    "enricher-worker-email-remote",
     "enricher-worker-opencode",
     "github-worker",
     "obsidian-worker",

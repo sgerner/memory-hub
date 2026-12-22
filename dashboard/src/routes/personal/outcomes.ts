@@ -13,6 +13,7 @@ export type Finding = {
 	prepared?: string;
 	project?: string;
 	work_id?: string;
+	watch_id?: string | null;
 	changed: number;
 	quiet_until: number;
 	disposition?: string;
@@ -23,6 +24,7 @@ export type Watch = {
 	version: number;
 	kind: string;
 	state: string;
+	actor?: string;
 	title: string;
 	query?: string;
 	scope?: string;
@@ -64,6 +66,7 @@ export type OutcomePage = {
 export const scopes = ['all', 'emails', 'documents', 'code', 'obsidian', 'agent', 'calendar', 'contacts'];
 export const outcomeUrl = '/personal?view=Outcomes';
 export const findingUrl = (id: string) => outcomeUrl + '&item=' + encodeURIComponent(id);
+export const watchUrl = (id: string) => outcomeUrl + '&section=watches#watch-' + encodeURIComponent(id);
 
 export function timestamp(seconds?: number) {
 	if (!seconds) return 'Never';

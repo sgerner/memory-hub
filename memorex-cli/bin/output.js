@@ -66,17 +66,45 @@ function formatHitExplanation(explanation) {
   return parts.length ? `(${parts.join(" ")})` : "";
 }
 
+function cleanCategories(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const cleaned = [];
+  for (const raw of list) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    cleaned.push(trimmed);
+  }
+  return cleaned;
+}
+
 function formatPartialLine(value) {
-  const failed = Array.isArray(value.failed_categories)
-    ? value.failed_categories.filter(Boolean)
-    : [];
-  const timedOut = Array.isArray(value.timed_out_categories)
-    ? value.timed_out_categories.filter(Boolean)
-    : [];
+  if (!isRecord(value)) return "";
+  const failed = cleanCategories(value.failed_categories);
+  const timedOut = cleanCategories(value.timed_out_categories);
+  const embeddingFallback = Boolean(value.embedding_fallback);
+  const degraded = Boolean(value.degraded);
+  const partial = Boolean(value.partial);
+
+  if (!partial && !degraded && !embeddingFallback && !failed.length && !timedOut.length) {
+    return "";
+  }
+
   const parts = [];
+  if (embeddingFallback) parts.push("lexical fallback (embeddings unavailable)");
   if (failed.length) parts.push(`failed: ${failed.join(", ")}`);
   if (timedOut.length) parts.push(`timed_out: ${timedOut.join(", ")}`);
-  return parts.length ? `[partial results: ${parts.join("; ")}]` : "[partial results]";
+
+  const label = partial || failed.length || timedOut.length ? "partial results" : "degraded results";
+  if (parts.length) {
+    return `[${label}: ${parts.join("; ")}]`;
+  }
+  if (degraded && partial) {
+    return "[partial results: degraded]";
+  }
+  return `[${label}]`;
 }
 
 function formatExplanationFooter(explanation) {
@@ -113,7 +141,8 @@ function textOutput(value) {
       row.provenance,
       formatHitExplanation(row.explanation),
     ].filter(Boolean).join(" "));
-    if (value?.partial) lines.unshift(formatPartialLine(value));
+    const partialLine = formatPartialLine(value);
+    if (partialLine) lines.unshift(partialLine);
     const explainFooter = formatExplanationFooter(value?.explanation);
     if (explainFooter) lines.push(explainFooter);
     if (value?.truncated) lines.push(formatTruncatedLine(value));

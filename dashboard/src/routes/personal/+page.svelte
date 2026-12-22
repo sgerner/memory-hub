@@ -17,6 +17,7 @@
 	} from '$lib/chronicle-lineage';
 	import {
 		formatFocusDiagnostics,
+		formatRecallDegradation,
 		formatRecallDiagnostics,
 		formatScoreBreakdown,
 		resolveRowScore
@@ -72,6 +73,9 @@
 			: null
 	);
 
+	const askDegradation = $derived(
+		data.view === 'Ask' && activeAnswer ? formatRecallDegradation(activeAnswer) : null
+	);
 	const askExplanation = $derived(data.view === 'Ask' ? activeAnswer?.explanation : null);
 	const recallDiagnostics = $derived(formatRecallDiagnostics(askExplanation));
 	const focusDiagnostics = $derived(formatFocusDiagnostics(askExplanation?.focus));
@@ -380,7 +384,7 @@
 				<button class="btn preset-filled-primary-500 w-full text-sm sm:w-auto">{data.view==='Ask'?'Search':'Watch topic'}</button>
 			</form>
 		{/if}
-		{#if activeAnswer?.partial}<p class="mb-4 border-l-2 border-warning-400 pl-4 text-sm text-surface-300">Some sources did not respond.</p>{/if}
+		{#if askDegradation}<p role="status" data-testid="ask-degradation" class="mb-4 border-l-2 border-warning-400 pl-4 text-sm text-surface-300">{askDegradation}</p>{/if}
 		{#if data.view==='Ask' && hasDiagnostics}
 			<div class="flex flex-wrap items-center justify-between gap-3 pb-4" data-testid="ask-diagnostics">
 				{#if diagnosticsSummaryText}
@@ -439,7 +443,8 @@
 		{/if}
 		{#snippet items()}
 		<div class="divide-y divide-surface-800 border-t border-surface-800">
-			{#each (data.view==='Ask'?activeAnswer?.results:data.result.items) || [] as item, i}
+			<!-- Keyed so a removed item's buttons are not reused for the next one. Ids repeat across categories. -->
+			{#each (data.view==='Ask'?activeAnswer?.results:data.result.items) || [] as item, i (data.view==='Ask' || !item.id ? i : `${data.view}/${item.category}/${item.id}`)}
 				{@const href=link(item.category,item.id)}
 				{@const date=(item.recorded_at || item.occurred_at)?.slice(0,10)}
 				{@const meta=[item.category || item.kind || item.actor,date,item.status].filter(Boolean).join(' · ')}

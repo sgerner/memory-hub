@@ -1,9 +1,10 @@
 <script lang="ts">
 	import { contextualActionLabel } from '$lib/a11y-links';
 	import { parseEvidencePointers } from '$lib/radar-work';
+	import { watchUrl } from './outcomes';
 
-	let { evidence = [], title, feed, workId }: {
-		evidence?: string[]; title: string; feed?: string; workId?: string
+	let { evidence = [], title, feed, workId, watchId, watchTitle }: {
+		evidence?: string[]; title: string; feed?: string; workId?: string; watchId?: string | null; watchTitle?: string
 	} = $props();
 	const labels: Record<string,string> = {
 		emails:'Email', documents:'Document', code:'Code', obsidian:'Note', agent:'Memory'
@@ -18,6 +19,12 @@
 		const sources = parseEvidencePointers(evidence).map(({href,category}, i, all) => ({
 			href, label: labels[category] + (all.length > 1 ? ' ' + (i + 1) : '')
 		}));
+		if (watchId) {
+			sources.push({
+				label: watchTitle?.trim() ? 'Watch: ' + watchTitle.trim() : 'Inspect watch',
+				href: watchUrl(watchId)
+			});
+		}
 		const refs = evidence.filter(ref => /^(work|radar|draft):[a-zA-Z0-9_.-]{1,128}$/.test(ref));
 		const work = workId || refs.find(ref => ref.startsWith('work:'))?.slice(5);
 		const radar = refs.find(ref => ref.startsWith('radar:'))?.slice(6);

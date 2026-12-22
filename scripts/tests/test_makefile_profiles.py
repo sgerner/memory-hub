@@ -29,7 +29,6 @@ UNPROFILED_SERVICES = {
     "github-worker",
     "enricher-worker",
     "enricher-worker-opencode",
-    "enricher-worker-email-remote",
 }
 
 LOCAL_BACKEND_SERVICES = {

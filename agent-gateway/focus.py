@@ -202,6 +202,37 @@ def _lexical_tokens(text):
     return _expand_tokens(short_tokens(text))
 
 
+def _names_provenance(query, provenance):
+    """True when the query holds every word of a file, repo, sender or author name.
+
+    Kind, source, status and link segments, directories, and single words of a
+    name ("py", "com", "docs") are too common to open the gate.
+    """
+    if not isinstance(provenance, str):
+        return False
+    for segment in provenance.split(" · "):
+        label, _, value = segment.partition(": ")
+        if label == "repo":
+            repo, _, path = value.partition(":")
+            short_name = short_tokens(repo.rsplit("/", 1)[-1])
+            names = [short_tokens(repo), short_tokens(path.rsplit("/", 1)[-1])]
+            if len(short_name) > 1:
+                names.append(short_name)
+        elif label == "file":
+            names = [short_tokens(value.rsplit("/", 1)[-1])]
+        elif label == "from":
+            names = [short_tokens(part) for part in re.split("[<>]", value)]
+        elif label == "by":
+            # One-word authors are agent names such as "claude".
+            author = short_tokens(value)
+            names = [author] if len(author) > 1 else []
+        else:
+            continue
+        if any(name and name <= query for name in names):
+            return True
+    return False
+
+
 def _query_plan(raw_query):
     normalized = " ".join(raw_query.casefold().split())
     tokens = short_tokens(raw_query)
@@ -290,7 +321,8 @@ def run(path, actor, action, args):
                     if dropped is not None:
                         dropped["depth_cap"] += len(results) - idx
                     break
-                if not semantic and query and not query.intersection(tokenizer(hit["summary"])):
+                if (not semantic and query and not query.intersection(tokenizer(hit["summary"]))
+                        and not _names_provenance(query, hit.get("provenance"))):
                     if dropped is not None:
                         dropped["lexical_mismatch"] += 1
                     continue
