@@ -113,21 +113,44 @@ LEXICAL_INDEX_CATEGORIES = {
 LEXICAL_STOP_WORDS = {
     "about",
     "after",
+    "am",
+    "an",
     "and",
     "are",
+    "as",
+    "at",
+    "be",
     "but",
+    "by",
     "can",
     "did",
+    "do",
     "for",
     "from",
+    "he",
     "how",
+    "if",
+    "in",
     "into",
+    "is",
+    "it",
+    "me",
+    "my",
+    "no",
     "not",
+    "of",
+    "on",
+    "or",
     "our",
+    "so",
     "the",
     "then",
     "this",
+    "to",
+    "up",
+    "us",
     "was",
+    "we",
     "what",
     "when",
     "where",
@@ -252,13 +275,16 @@ def _candidate_recency_multiplier(cand: Dict[str, Any], recency_decay: Optional[
 _GROUNDING_MIN_QUERY_TERMS = 3
 
 
+def _is_short_ascii_term(term: str) -> bool:
+    return len(term) == 2 and term.isascii()
+
+
 def _lexical_query_terms(query_text: str) -> list[str]:
     terms: list[str] = []
     seen: set[str] = set()
     normalized = unicodedata.normalize("NFC", query_text or "").lower()
     for raw_term in _iter_lexical_tokens(normalized):
-        min_len = 3 if raw_term.isascii() else 2
-        if len(raw_term) < min_len or raw_term in LEXICAL_STOP_WORDS or raw_term in seen:
+        if len(raw_term) < 2 or raw_term in LEXICAL_STOP_WORDS or raw_term in seen:
             continue
         seen.add(raw_term)
         terms.append(raw_term)
@@ -278,6 +304,8 @@ def _stage1_reranker_document_max_chars(grounding_applies: bool) -> int:
 
 
 def _document_token_matches_term(term: str, token: str) -> bool:
+    if _is_short_ascii_term(term):
+        return token == term
     if token == term or token.startswith(term):
         return True
     if len(token) >= 4 and term.startswith(token):
@@ -2226,7 +2254,10 @@ def _iter_lexical_tokens(text: str) -> Iterable[str]:
         yield text[start:]
 
 def build_lexical_tsquery(query_text: str) -> str:
-    return " | ".join(f"{term}:*" for term in _lexical_query_terms(query_text))
+    return " | ".join(
+        term if _is_short_ascii_term(term) else f"{term}:*"
+        for term in _lexical_query_terms(query_text)
+    )
 
 def _finite_float_or_none(value: Any) -> Optional[float]:
     if value is None:

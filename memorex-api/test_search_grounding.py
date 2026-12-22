@@ -134,6 +134,30 @@ class RerankGroundingFallbackTests(unittest.TestCase):
         self.assertTrue(ranked[0]["explanation"]["grounded"])
         self.assertEqual(ranked[0]["explanation"]["grounding_coverage"], 0.0)
 
+    def test_mixed_short_technical_query_ranks_grounded_hit_above_ungrounded_distractor(self):
+        query = "deploy go v2 to s3"
+        candidates = [
+            _candidate(
+                1,
+                "Google cloud newsletter about weekend recipes and gardening.",
+                score=0.72,
+                distance=0.05,
+            ),
+            _candidate(
+                2,
+                "Runbook to deploy go v2 service artifacts to s3 storage.",
+                score=0.45,
+                distance=0.35,
+            ),
+        ]
+        with mock.patch.object(main, "reranker_model", None):
+            ranked = main.rerank_candidates(query, candidates, 10, explain=True)
+
+        # Distractor containing "google" must not falsely match exact 2-char token "go".
+        self.assertEqual([cand["id"] for cand in ranked], [2])
+        self.assertTrue(ranked[0]["explanation"]["grounded"])
+        self.assertEqual(ranked[0]["explanation"]["grounding_coverage"], 1.0)
+
 
 class RerankGroundingCrossEncoderTests(unittest.TestCase):
     def test_grounded_hit_outranks_ungrounded_despite_cross_encoder(self):
@@ -200,6 +224,41 @@ class GroundingMatcherTests(unittest.TestCase):
         self.assertEqual(
             main.build_lexical_tsquery("API key rotation and token config"),
             "api:* | key:* | rotation:* | token:* | config:*",
+        )
+
+    def test_short_technical_terms_enable_grounding_and_use_exact_matching(self):
+        self.assertEqual(
+            main._lexical_query_terms("deploy go v2 to s3"),
+            ["deploy", "go", "v2", "s3"],
+        )
+        self.assertTrue(main._grounding_applies_for_query("deploy go v2 to s3"))
+        # 1-2 term grounding exemption remains intact for pure short queries.
+        self.assertFalse(main._grounding_applies_for_query("go db"))
+
+        # 2-character ASCII terms require exact token matches (no prefix matching).
+        self.assertTrue(main._document_token_matches_term("go", "go"))
+        self.assertFalse(main._document_token_matches_term("go", "google"))
+        self.assertFalse(main._document_token_matches_term("pr", "production"))
+        self.assertFalse(main._document_token_matches_term("s3", "s3bucket"))
+        # 2-character non-ASCII and 3+ character ASCII terms keep prefix matching.
+        self.assertTrue(main._document_token_matches_term("東京", "東京都"))
+        self.assertTrue(main._document_token_matches_term("api", "apis"))
+
+    def test_grounding_coverage_for_mixed_short_technical_query(self):
+        terms = main._lexical_query_terms("migrate production db to s3 bucket")
+        self.assertEqual(terms, ["migrate", "production", "db", "s3", "bucket"])
+        self.assertAlmostEqual(
+            main._grounding_coverage(terms, "Migrate production bucket to a new region."),
+            0.6,
+        )
+        # Prefix-only lookalikes for 2-char ASCII terms must not count as matches.
+        self.assertAlmostEqual(
+            main._grounding_coverage(terms, "Migrate production dbname to s3bucket bucket."),
+            0.6,
+        )
+        self.assertAlmostEqual(
+            main._grounding_coverage(terms, "Migrate production db to s3 bucket."),
+            1.0,
         )
 
 
