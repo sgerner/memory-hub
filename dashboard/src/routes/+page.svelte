@@ -145,20 +145,22 @@
 }} onclick={(event) => closeMenu(event.target as Node)} />
 
 <main id="main-content" tabindex="-1" class="mx-auto w-full max-w-5xl min-w-0 outline-none">
-	<header class="relative isolate flex min-h-28 items-center justify-between gap-4 overflow-hidden sm:min-h-36">
-		<svg aria-hidden="true" viewBox="0 0 660 150" class="pointer-events-none absolute right-0 -z-10 h-full w-3/4 opacity-35 sm:opacity-80" preserveAspectRatio="none">
-			<defs>
-				<linearGradient id="wave">
-					<stop stop-color="currentColor" stop-opacity="0"/>
-					<stop offset=".32" class="text-secondary-300" stop-color="currentColor"/>
-					<stop offset=".6" class="text-primary-400" stop-color="currentColor"/>
-					<stop offset="1" class="text-tertiary-400" stop-color="currentColor" stop-opacity="0"/>
-				</linearGradient>
-			</defs>
-			{#each Array(33) as _, i}
-				<path fill="none" stroke="url(#wave)" stroke-width="1" d={`M0 ${100-i} C180 ${100-i*3.2} 184 ${-35+i*7} 308 ${64+i*1.7} S450 ${-48+i*6} 660 ${71+i*1.2}`}/>
-			{/each}
-		</svg>
+	<header class="relative isolate flex min-h-28 flex-wrap items-center justify-between gap-4 py-4 sm:min-h-36">
+		<div aria-hidden="true" class="pointer-events-none absolute inset-0 -z-10 overflow-hidden">
+			<svg aria-hidden="true" viewBox="0 0 660 150" class="absolute right-0 h-full w-3/4 opacity-35 sm:opacity-80" preserveAspectRatio="none">
+				<defs>
+					<linearGradient id="wave">
+						<stop stop-color="currentColor" stop-opacity="0"/>
+						<stop offset=".32" class="text-secondary-300" stop-color="currentColor"/>
+						<stop offset=".6" class="text-primary-400" stop-color="currentColor"/>
+						<stop offset="1" class="text-tertiary-400" stop-color="currentColor" stop-opacity="0"/>
+					</linearGradient>
+				</defs>
+				{#each Array(33) as _, i}
+					<path fill="none" stroke="url(#wave)" stroke-width="1" d={`M0 ${100-i} C180 ${100-i*3.2} 184 ${-35+i*7} 308 ${64+i*1.7} S450 ${-48+i*6} 660 ${71+i*1.2}`}/>
+				{/each}
+			</svg>
+		</div>
 		<h1 class="text-3xl font-semibold tracking-tight sm:text-5xl">Memory</h1>
 		<button class="btn min-h-11 preset-tonal-surface text-sm font-medium" onclick={() => recording = !recording}>
 			<Icon name={recording ? 'search' : 'add'} size={18}/>{recording ? 'Search' : 'New memory'}
