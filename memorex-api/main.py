@@ -2446,6 +2446,11 @@ class _CategorySearchPlan:
         self.empty = empty
 
 
+# Ranking reads every matching document's tsvector, which PostgreSQL costs as almost
+# free, so it picks a serial plan for broad matches that run about twice as fast in parallel.
+LEXICAL_PARALLEL_SQL = "SET LOCAL parallel_setup_cost = 100; SET LOCAL parallel_tuple_cost = 0.01"
+
+
 def _apply_local_search_settings(
     cur,
     statement_timeout_ms: Optional[int] = None,
@@ -2669,6 +2674,7 @@ def _execute_plan_on_cursor(
     cur.execute("SAVEPOINT lexical_search")
     try:
         cur.execute(f"SET LOCAL statement_timeout = {lexical_timeout_ms}")
+        cur.execute(LEXICAL_PARALLEL_SQL)
         cur.execute(plan.lexical_query, plan.lexical_params)
         rows.extend(cur.fetchall())
         if deadline is None:
@@ -2763,6 +2769,7 @@ def _execute_lexical_query_task(
                             return [], task_diag
                         lexical_timeout_ms = min(SEARCH_LEXICAL_TIMEOUT_MS, remaining_ms)
                     _apply_local_search_settings(cur, statement_timeout_ms=lexical_timeout_ms)
+                    cur.execute(LEXICAL_PARALLEL_SQL)
                     cur.execute(plan.lexical_query, plan.lexical_params)
                     rows = list(cur.fetchall())
         except psycopg2.errors.QueryCanceled:
