@@ -451,6 +451,8 @@ services:
       MEMORY_HUB_UPDATE_REPO_URL: ${MEMORY_HUB_UPDATE_REPO_URL:-https://github.com/sgerner/memory-hub.git}
       MEMORY_HUB_UPDATE_SERVICES: ${MEMORY_HUB_UPDATE_SERVICES:-}
       MEMORY_HUB_UPDATE_PROFILES: ${MEMORY_HUB_UPDATE_PROFILES:-local-backend local-db local-ollama}
+      HUB_HOME: ${HUB_HOME:-}
+      HUB_VAULT: ${HUB_VAULT:-}
     command: ["/bin/sh", "/app/scripts/watch-stack-updates.sh"]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

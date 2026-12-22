@@ -193,9 +193,7 @@ def test_piped_execution_clones_installs_and_cleans_temp_dir(tmp_path):
     )
     memory_entries = [p for p in marketplace["plugins"] if p["name"] == "memory-hub"]
     assert len(memory_entries) == 1
-    assert memory_entries[0]["source"]["path"] == str(
-        (home_dir / "plugins" / "memory-hub").resolve()
-    )
+    assert memory_entries[0]["source"]["path"] == "./plugins/memory-hub"
 
     opencode_cfg = json.loads(
         (xdg_dir / "opencode" / "opencode.jsonc").read_text(encoding="utf-8")
