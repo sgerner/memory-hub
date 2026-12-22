@@ -3,7 +3,7 @@
 	import { fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { contextualActionLabel } from '$lib/a11y-links';
-	import { createPersonalEnhancer } from '$lib/personal-enhance';
+	import { createPersonalEnhancer, restoreSubmitterFocus } from '$lib/personal-enhance';
 	import Icon from '$lib/Icon.svelte';
 	import Watches from './Watches.svelte';
 	import OutcomeSources from './OutcomeSources.svelte';
@@ -11,7 +11,57 @@
 	import { outcomeUrl, timestamp, type Coverage, type OutcomePage } from './outcomes';
 
 	let { data }: { data: OutcomePage } = $props();
+	let outcomeHeadingEl = $state<HTMLHeadingElement | undefined>();
+	let outcomeDoneButtonEls = $state<Record<string, HTMLButtonElement | undefined>>({});
+	let outcomeDismissButtonEls = $state<Record<string, HTMLButtonElement | undefined>>({});
+	let outcomeReopenButtonEls = $state<Record<string, HTMLButtonElement | undefined>>({});
+	const pendingRemovedIndex = new Map<string, number>();
+
+	const getOutcomeFocusTarget = (id: string) =>
+		outcomeDoneButtonEls[id] ?? outcomeDismissButtonEls[id] ?? outcomeReopenButtonEls[id];
+
 	const enhancePersonalForm = createPersonalEnhancer();
+	const enhanceOutcomeReview = createPersonalEnhancer({
+		onSubmit: ({ event, formData }) => {
+			if (!['done', 'snooze', 'dismiss', 'reopen'].includes(event)) return;
+			const id = String(formData.get('id') ?? '').trim();
+			if (!id) return;
+			const index = (data.page?.items ?? []).findIndex((item) => item.id === id);
+			pendingRemovedIndex.set(id, index);
+		},
+		onAfterUpdate: ({ event, formData, result, submitter }) => {
+			const id = String(formData.get('id') ?? '').trim();
+			const removedIndex = pendingRemovedIndex.get(id) ?? -1;
+			pendingRemovedIndex.delete(id);
+
+			if (!['done', 'snooze', 'dismiss', 'reopen'].includes(event) || result.type !== 'success') {
+				restoreSubmitterFocus(submitter);
+				return;
+			}
+
+			const remaining = data.page?.items ?? [];
+			if (remaining.some((item) => item.id === id)) {
+				if (restoreSubmitterFocus(submitter)) return;
+				const survivingControl = getOutcomeFocusTarget(id);
+				if (survivingControl?.isConnected) {
+					survivingControl.focus();
+				} else if (outcomeHeadingEl?.isConnected) {
+					outcomeHeadingEl.focus();
+				}
+				return;
+			}
+
+			const targetIndex =
+				removedIndex >= 0 ? Math.min(removedIndex, remaining.length - 1) : 0;
+			const nextItem = remaining[targetIndex];
+			const nextControl = nextItem ? getOutcomeFocusTarget(nextItem.id) : undefined;
+			if (nextControl?.isConnected) {
+				nextControl.focus();
+			} else if (outcomeHeadingEl?.isConnected) {
+				outcomeHeadingEl.focus();
+			}
+		}
+	});
 	const duration = $derived(prefersReducedMotion.current ? 0 : 180);
 	const today = $derived(data.section === 'today');
 	const detail = $derived(data.section === 'detail');
@@ -77,7 +127,7 @@
 	{:else}
 		<section aria-labelledby="outcome-heading">
 			<div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-				<h2 id="outcome-heading" class="text-xl font-semibold tracking-tight text-surface-100">{heading}</h2>
+				<h2 id="outcome-heading" bind:this={outcomeHeadingEl} tabindex="-1" class="text-xl font-semibold tracking-tight text-surface-100 focus-visible:outline-2 focus-visible:outline-primary-400">{heading}</h2>
 				{#if today}
 					<div class="flex flex-wrap items-center gap-x-5">
 						<a href={outcomeUrl + '&section=watches'} class={link}>
@@ -152,12 +202,12 @@
 								{/if}
 							</div>
 							{#if !item.disposition}
-								<form method="POST" use:enhance={enhancePersonalForm} aria-label={contextualActionLabel('Review update',item.title)} class="flex flex-wrap items-center gap-2">
+								<form method="POST" use:enhance={enhanceOutcomeReview} aria-label={contextualActionLabel('Review update',item.title)} class="flex flex-wrap items-center gap-2">
 									<input type="hidden" name="intent" value="outcomeMark" />
 									<input type="hidden" name="id" value={item.id} />
 									<input type="hidden" name="revision" value={item.revision} />
 									{#if item.state === 'ready'}
-										<button name="event" value="done" class="btn preset-tonal-success min-h-10 text-sm" aria-label={contextualActionLabel('Done with update',item.title)}>Done with update</button>
+										<button bind:this={outcomeDoneButtonEls[item.id]} name="event" value="done" class="btn preset-tonal-success min-h-10 text-sm" aria-label={contextualActionLabel('Done with update',item.title)}>Done with update</button>
 										<div class="flex items-center rounded-lg bg-surface-800/70">
 											<button name="event" value="snooze" class="btn min-h-10 px-3 text-sm hover:preset-tonal" aria-label={contextualActionLabel('Snooze',item.title)}>Snooze</button>
 											<select name="hours" aria-label={contextualActionLabel('Snooze duration',item.title)} class="select min-h-10 w-auto text-sm">
@@ -167,7 +217,7 @@
 											</select>
 										</div>
 									{/if}
-									<button name="event" value="dismiss" class="btn preset-tonal min-h-10 text-sm" aria-label={contextualActionLabel('Dismiss',item.title)}>Dismiss</button>
+									<button bind:this={outcomeDismissButtonEls[item.id]} name="event" value="dismiss" class="btn preset-tonal min-h-10 text-sm" aria-label={contextualActionLabel('Dismiss',item.title)}>Dismiss</button>
 									{#if snoozed}
 										<button name="event" value="reopen" class="btn preset-tonal-primary min-h-10 text-sm" aria-label={contextualActionLabel('Reopen',item.title)}>Reopen</button>
 									{/if}
@@ -178,11 +228,11 @@
 									</div>
 								</form>
 							{:else}
-								<form method="POST" use:enhance={enhancePersonalForm} aria-label={contextualActionLabel('Review update',item.title)} class="flex flex-wrap items-center gap-2">
+								<form method="POST" use:enhance={enhanceOutcomeReview} aria-label={contextualActionLabel('Review update',item.title)} class="flex flex-wrap items-center gap-2">
 									<input type="hidden" name="intent" value="outcomeMark" />
 									<input type="hidden" name="id" value={item.id} />
 									<input type="hidden" name="revision" value={item.revision} />
-									<button name="event" value="reopen" class="btn preset-tonal-primary min-h-10 text-sm" aria-label={contextualActionLabel('Reopen',item.title)}>Reopen</button>
+									<button bind:this={outcomeReopenButtonEls[item.id]} name="event" value="reopen" class="btn preset-tonal-primary min-h-10 text-sm" aria-label={contextualActionLabel('Reopen',item.title)}>Reopen</button>
 								</form>
 							{/if}
 						</article>

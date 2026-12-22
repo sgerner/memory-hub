@@ -812,3 +812,532 @@ test('Today evidence panel and Settings deletions restore keyboard focus without
 		await rm(tempRoot, { recursive: true, force: true });
 	}
 });
+
+test('Personal Hub enhanced forms restore focus on non-invalidating actions and triage deletions', async (t) => {
+	const chromePath = await findChromeBinary();
+	if (!chromePath) {
+		t.skip('Headless Chrome is not installed in this environment');
+		return;
+	}
+
+	const nowSec = Math.floor(Date.now() / 1000);
+	const state = {
+		failWorkUpdate: false,
+		works: [
+			{
+				id: 'work-1',
+				version: 1,
+				title: 'Prepare board packet',
+				kind: 'commitment',
+				status: 'open',
+				owner: 'Me',
+				next_step: 'Draft executive summary'
+			},
+			{
+				id: 'work-2',
+				version: 1,
+				title: 'Review vendor renewal',
+				kind: 'task',
+				status: 'open',
+				owner: 'Me',
+				next_step: 'Confirm pricing'
+			},
+			{
+				id: 'work-3',
+				version: 1,
+				title: 'Schedule design critique',
+				kind: 'task',
+				status: 'open',
+				owner: 'Me',
+				next_step: 'Send calendar invite'
+			}
+		],
+		outcomes: [
+			{
+				id: 'out-1',
+				revision: 'rev-1',
+				feed: 'mail',
+				state: 'ready',
+				priority: 3,
+				title: 'First outcome update',
+				reason: 'Needs review.',
+				evidence: [],
+				changed: nowSec,
+				quiet_until: 0
+			},
+			{
+				id: 'out-2',
+				revision: 'rev-2',
+				feed: 'mail',
+				state: 'ready',
+				priority: 3,
+				title: 'Second outcome update',
+				reason: 'Needs review.',
+				evidence: [],
+				changed: nowSec,
+				quiet_until: 0
+			},
+			{
+				id: 'out-3',
+				revision: 'rev-3',
+				feed: 'mail',
+				state: 'ready',
+				priority: 3,
+				title: 'Third outcome update',
+				reason: 'Needs review.',
+				evidence: [],
+				changed: nowSec,
+				quiet_until: 0
+			}
+		],
+		inbox: [
+			{
+				id: 'rad-1',
+				revision: 'r1',
+				kind: 'commitment',
+				title: 'First inbox suggestion',
+				evidence: { signals: ['mail_followup'] }
+			},
+			{
+				id: 'rad-2',
+				revision: 'r2',
+				kind: 'commitment',
+				title: 'Second inbox suggestion',
+				evidence: { signals: ['mail_followup'] }
+			},
+			{
+				id: 'rad-3',
+				revision: 'r3',
+				kind: 'commitment',
+				title: 'Third inbox suggestion',
+				evidence: { signals: ['mail_followup'] }
+			}
+		],
+		watches: [
+			{
+				id: 'watch-1',
+				version: 1,
+				state: 'proposed',
+				kind: 'deadline',
+				title: 'First proposed watch',
+				due_date: '2027-05-01',
+				evidence: []
+			},
+			{
+				id: 'watch-2',
+				version: 1,
+				state: 'proposed',
+				kind: 'deadline',
+				title: 'Second proposed watch',
+				due_date: '2027-05-02',
+				evidence: []
+			},
+			{
+				id: 'watch-3',
+				version: 1,
+				state: 'proposed',
+				kind: 'deadline',
+				title: 'Third proposed watch',
+				due_date: '2027-05-03',
+				evidence: []
+			}
+		]
+	};
+
+	const hubPort = await getFreePort();
+	const hubServer = createServer((req, res) => {
+		const chunks = [];
+		req.on('data', (c) => chunks.push(c));
+		req.on('end', () => {
+			const tool = (req.url ?? '').replace(/^\/tools\//, '');
+			const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
+			const action = body.action;
+			const args = body.args ?? {};
+			const send = (status, payload) => {
+				res.writeHead(status, { 'Content-Type': 'application/json' });
+				res.end(JSON.stringify(payload));
+			};
+
+			if (tool === 'work') {
+				if (action === 'brief') {
+					return send(200, {
+						as_of_utc: '2026-12-21',
+						unresolved: state.works.length,
+						items: state.works
+					});
+				}
+				if (action === 'get') {
+					const found = state.works.find((w) => w.id === args.id) ?? state.works[0];
+					return send(200, {
+						...found,
+						version: state.failWorkUpdate ? (found?.version ?? 1) + 1 : found?.version ?? 1,
+						description: 'Supporting notes for focus verification.',
+						evidence_pointers: [{ category: 'documents', id: 'doc-1', title: 'Summary Doc' }]
+					});
+				}
+				if (action === 'update') {
+					if (args.status === 'done') {
+						state.works = state.works.filter((w) => w.id !== args.id);
+					}
+					return send(200, { id: args.id, version: (args.expected_version ?? 1) + 1 });
+				}
+			}
+
+			if (tool === 'outcomes') {
+				if (action === 'summary') {
+					return send(200, {
+						days: 7,
+						events: {},
+						counts: {},
+						coverage: [{ feed: 'mail', state: 'ok', checked: nowSec, reason: '', metrics: {} }]
+					});
+				}
+				if (action === 'list') {
+					return send(200, { total: state.outcomes.length, items: state.outcomes });
+				}
+				if (action === 'mark') {
+					if (['done', 'dismiss', 'snooze'].includes(args.event)) {
+						state.outcomes = state.outcomes.filter((o) => o.id !== args.id);
+					}
+					return send(200, { recorded: true });
+				}
+				if (action === 'watches') {
+					return send(200, { items: state.watches });
+				}
+				if (action === 'decide') {
+					if (args.state === 'dismissed') {
+						state.watches = state.watches.filter((w) => w.id !== args.id);
+					} else {
+						state.watches = state.watches.map((w) =>
+							w.id === args.id ? { ...w, state: args.state, version: w.version + 1 } : w
+						);
+					}
+					return send(200, { ok: true });
+				}
+			}
+
+			if (tool === 'radar') {
+				if (action === 'inbox') {
+					return send(200, { items: state.inbox, expired: 0 });
+				}
+				if (action === 'review') {
+					state.inbox = state.inbox.filter((item) => item.id !== args.id);
+					return send(200, { item: { id: args.id } });
+				}
+			}
+
+			if (tool === 'focus') {
+				if (action === 'context') {
+					return send(200, {
+						id: 'ans-focus-1',
+						results: [
+							{
+								category: 'documents',
+								id: 'doc-focus-1',
+								title: 'Focus Verification Memo',
+								text: 'Notes on keyboard focus order.'
+							}
+						]
+					});
+				}
+				if (action === 'rate') {
+					return send(200, { ok: true });
+				}
+			}
+
+			return send(404, { error: `Unhandled ${tool}.${action}` });
+		});
+	});
+	await new Promise((resolve, reject) => {
+		hubServer.on('error', reject);
+		hubServer.listen(hubPort, '127.0.0.1', resolve);
+	});
+
+	const fetchRedirectStub = `
+		const origFetch = globalThis.fetch;
+		globalThis.fetch = (input, init) => {
+			const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+			if (url.startsWith('http://personal-hub:3122/')) {
+				return origFetch(url.replace('http://personal-hub:3122/', 'http://127.0.0.1:${hubPort}/'), init);
+			}
+			return origFetch(input, init);
+		};
+	`;
+
+	const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-personal-focus-test-'));
+	const chromeProfile = path.join(tempRoot, 'chrome-profile');
+	await mkdir(chromeProfile, { recursive: true });
+
+	const port = await getFreePort();
+	const debugPort = await getFreePort();
+	const baseUrl = `http://127.0.0.1:${port}`;
+	const password = 'personal-focus-test-password';
+	const authHeader = 'Basic ' + Buffer.from(`memory:${password}`).toString('base64');
+	const stubImport = `data:text/javascript;base64,${Buffer.from(fetchRedirectStub).toString('base64')}`;
+
+	const serverProc = spawn(process.execPath, ['--import', stubImport, serverEntry], {
+		cwd: dashboardDir,
+		env: {
+			...process.env,
+			HOST: '127.0.0.1',
+			PORT: String(port),
+			ORIGIN: baseUrl,
+			MEMORY_DASHBOARD_PASSWORD: password,
+			HUB_DASHBOARD_TOKEN: 'test-hub-token'
+		},
+		stdio: ['ignore', 'pipe', 'pipe']
+	});
+
+	const chromeProc = spawn(
+		chromePath,
+		[
+			'--headless=new',
+			'--no-sandbox',
+			'--disable-gpu',
+			'--disable-dev-shm-usage',
+			`--remote-debugging-port=${debugPort}`,
+			`--user-data-dir=${chromeProfile}`,
+			'about:blank'
+		],
+		{ stdio: ['ignore', 'pipe', 'pipe'] }
+	);
+
+	let cdp = null;
+	try {
+		await waitForServer(`${baseUrl}/personal?view=Today`, serverProc);
+		const wsUrl = await waitForDevToolsWebSocket(debugPort, chromeProc);
+		cdp = createCdpClient(wsUrl);
+		await cdp.ready();
+		await cdp.send('Page.enable');
+		await cdp.send('Network.enable');
+		await cdp.send('Network.setExtraHTTPHeaders', {
+			headers: {
+				Authorization: authHeader,
+				Origin: baseUrl
+			}
+		});
+		await cdp.send('Runtime.enable');
+
+		const activeElementSummary = () =>
+			cdp.evaluate(`({
+				tag: document.activeElement?.tagName ?? null,
+				id: document.activeElement?.getAttribute?.('id') ?? null,
+				text: document.activeElement?.textContent?.trim() ?? null,
+				ariaLabel: document.activeElement?.getAttribute?.('aria-label') ?? null,
+				tabindex: document.activeElement?.getAttribute?.('tabindex') ?? null,
+				disabled: document.activeElement?.disabled ?? null
+			})`);
+
+		const navigateTo = async (url, readySelector) => {
+			await cdp.send('Page.navigate', { url });
+			await cdp.waitForCondition(
+				`document.readyState === 'complete' && !!document.querySelector(${JSON.stringify(readySelector)})`
+			);
+			await new Promise((r) => setTimeout(r, 250));
+		};
+
+		// A. Non-invalidating actions return focus to the submit button rather than BODY.
+		await navigateTo(`${baseUrl}/personal?view=Today`, 'button[aria-label="Helpful: First outcome update"]');
+
+		// A1. Outcomes Helpful rating keeps focus on Helpful button.
+		await cdp.evaluate(`document.querySelector('button[aria-label="Helpful: First outcome update"]').focus()`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(
+			`document.querySelector('[role="status"]')?.textContent?.includes('Feedback recorded.') && !document.querySelector('button[aria-label="Helpful: First outcome update"]').disabled`
+		);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterHelpful = await activeElementSummary();
+		assert.notEqual(afterHelpful.tag, 'BODY', 'Helpful rating must not leave focus on BODY');
+		assert.equal(afterHelpful.ariaLabel, 'Helpful: First outcome update');
+
+		// A2. Today Inspect evidence keeps focus on Inspect evidence button.
+		await cdp.evaluate(`
+			const tracked = document.getElementById('tracked-work');
+			if (tracked) tracked.open = true;
+			document.querySelector('button[aria-label="Inspect evidence: Prepare board packet"]').focus();
+		`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!!document.querySelector('[data-testid="today-evidence-panel"]')`);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterInspect = await activeElementSummary();
+		assert.notEqual(afterInspect.tag, 'BODY', 'Inspect evidence must not leave focus on BODY');
+		assert.equal(afterInspect.ariaLabel, 'Inspect evidence: Prepare board packet');
+
+		// A3. Failing WorkEditor edit returns focus to Save changes button.
+		state.failWorkUpdate = true;
+		await cdp.evaluate(`
+			const editForm = document.querySelector('form[aria-label="Edit tracked work: Prepare board packet"]');
+			editForm.closest('details').open = true;
+			editForm.querySelector('button').focus();
+		`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(
+			`document.querySelector('[role="status"]')?.textContent?.includes('This item changed.') && !document.querySelector('form[aria-label="Edit tracked work: Prepare board packet"] button').disabled`
+		);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterFailedEdit = await activeElementSummary();
+		assert.notEqual(afterFailedEdit.tag, 'BODY', 'Failing WorkEditor submit must not leave focus on BODY');
+		assert.equal(afterFailedEdit.ariaLabel, 'Save changes: Prepare board packet');
+		state.failWorkUpdate = false;
+
+		// A4. Ask search and Rate keep focus on submit buttons.
+		await navigateTo(`${baseUrl}/personal?view=Ask`, 'input[name="query"]');
+		await cdp.evaluate(`
+			const input = document.querySelector('input[name="query"]');
+			input.value = 'focus order';
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			document.querySelector('form button').focus();
+		`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!!document.querySelector('button[name="rating"][value="helpful"]')`);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterAsk = await activeElementSummary();
+		assert.notEqual(afterAsk.tag, 'BODY', 'Ask submit must not leave focus on BODY');
+		assert.equal(afterAsk.tag, 'BUTTON');
+		assert.equal(afterAsk.text, 'Search');
+
+		await cdp.evaluate(`document.querySelector('button[name="rating"][value="helpful"]').focus()`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(
+			`document.querySelector('[role="status"]')?.textContent?.includes('Feedback recorded.') && !document.querySelector('button[name="rating"][value="helpful"]').disabled`
+		);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterRate = await activeElementSummary();
+		assert.notEqual(afterRate.tag, 'BODY', 'Ask rate submit must not leave focus on BODY');
+		assert.equal(afterRate.tag, 'BUTTON');
+		assert.equal(afterRate.text, 'helpful');
+
+		// B. Triage deletions in Outcomes (next, previous, fallback heading with tabindex="-1").
+		await navigateTo(`${baseUrl}/personal?view=Outcomes`, 'button[aria-label="Done with update: First outcome update"]');
+
+		// Delete first outcome -> focus moves to second outcome.
+		await cdp.evaluate(`document.querySelector('button[aria-label="Done with update: First outcome update"]').focus()`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!document.querySelector('button[aria-label="Done with update: First outcome update"]')`);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterOutcomeFirst = await activeElementSummary();
+		assert.equal(afterOutcomeFirst.ariaLabel, 'Done with update: Second outcome update');
+
+		// Delete last outcome (third) -> focus moves to previous surviving outcome (second).
+		await cdp.evaluate(`document.querySelector('button[aria-label="Dismiss: Third outcome update"]').focus()`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!document.querySelector('button[aria-label="Dismiss: Third outcome update"]')`);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterOutcomeLast = await activeElementSummary();
+		assert.equal(afterOutcomeLast.ariaLabel, 'Done with update: Second outcome update');
+
+		// Delete final outcome (second) -> focus moves to #outcome-heading with tabindex="-1".
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!document.querySelector('button[aria-label="Done with update: Second outcome update"]')`);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterOutcomeEmpty = await activeElementSummary();
+		assert.equal(afterOutcomeEmpty.tag, 'H2');
+		assert.equal(afterOutcomeEmpty.id, 'outcome-heading');
+		assert.equal(afterOutcomeEmpty.tabindex, '-1');
+
+		// C. Triage deletions in Today tracked work (next, previous, fallback to Tracked work summary).
+		await navigateTo(`${baseUrl}/personal?view=Today`, '#tracked-work');
+		await cdp.evaluate(`
+			const tracked = document.getElementById('tracked-work');
+			if (tracked) tracked.open = true;
+			document.querySelector('button[aria-label="Mark complete: Prepare board packet"]').focus();
+		`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!document.querySelector('button[aria-label="Mark complete: Prepare board packet"]')`);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterTodayFirst = await activeElementSummary();
+		assert.equal(afterTodayFirst.ariaLabel, 'Mark complete: Review vendor renewal');
+
+		await cdp.evaluate(`document.querySelector('button[aria-label="Mark complete: Schedule design critique"]').focus()`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!document.querySelector('button[aria-label="Mark complete: Schedule design critique"]')`);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterTodayLast = await activeElementSummary();
+		assert.equal(afterTodayLast.ariaLabel, 'Mark complete: Review vendor renewal');
+
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!document.querySelector('button[aria-label="Mark complete: Review vendor renewal"]')`);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterTodayEmpty = await activeElementSummary();
+		assert.equal(afterTodayEmpty.tag, 'SUMMARY');
+		assert.ok(afterTodayEmpty.text.includes('Tracked work'), `Expected Tracked work summary, got: ${afterTodayEmpty.text}`);
+
+		// D. Triage deletions in Inbox (next, previous, fallback h1 with tabindex="-1").
+		await navigateTo(`${baseUrl}/personal?view=Inbox`, 'button[aria-label="Dismiss First inbox suggestion"]');
+
+		await cdp.evaluate(`document.querySelector('button[aria-label="Dismiss First inbox suggestion"]').focus()`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!document.querySelector('button[aria-label="Dismiss First inbox suggestion"]')`);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterInboxFirst = await activeElementSummary();
+		assert.equal(afterInboxFirst.ariaLabel, 'Accept as tracked work for Second inbox suggestion');
+
+		await cdp.evaluate(`document.querySelector('button[aria-label="Dismiss Third inbox suggestion"]').focus()`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!document.querySelector('button[aria-label="Dismiss Third inbox suggestion"]')`);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterInboxLast = await activeElementSummary();
+		assert.equal(afterInboxLast.ariaLabel, 'Accept as tracked work for Second inbox suggestion');
+
+		await cdp.evaluate(`document.querySelector('button[aria-label="Dismiss Second inbox suggestion"]').focus()`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!document.querySelector('button[aria-label="Dismiss Second inbox suggestion"]')`);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterInboxEmpty = await activeElementSummary();
+		assert.equal(afterInboxEmpty.tag, 'H1');
+		assert.equal(afterInboxEmpty.text, 'Inbox');
+		assert.equal(afterInboxEmpty.tabindex, '-1');
+
+		// E. Triage deletions in Watches (next, previous, fallback h2#watches-title with tabindex="-1").
+		await navigateTo(`${baseUrl}/personal?view=Outcomes&section=watches`, 'button[aria-label="Approve watch: First proposed watch"]');
+
+		await cdp.evaluate(`(() => {
+			const btn = document.querySelector('button[aria-label="Confirm dismissal: First proposed watch"]');
+			btn.closest('details').open = true;
+			btn.focus();
+		})()`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!document.querySelector('button[aria-label="Approve watch: First proposed watch"]')`);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterWatchFirst = await activeElementSummary();
+		assert.equal(afterWatchFirst.ariaLabel, 'Approve watch: Second proposed watch');
+
+		await cdp.evaluate(`(() => {
+			const btn = document.querySelector('button[aria-label="Confirm dismissal: Third proposed watch"]');
+			btn.closest('details').open = true;
+			btn.focus();
+		})()`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!document.querySelector('button[aria-label="Approve watch: Third proposed watch"]')`);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterWatchLast = await activeElementSummary();
+		assert.equal(afterWatchLast.ariaLabel, 'Approve watch: Second proposed watch');
+
+		await cdp.evaluate(`(() => {
+			const btn = document.querySelector('button[aria-label="Confirm dismissal: Second proposed watch"]');
+			btn.closest('details').open = true;
+			btn.focus();
+		})()`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!document.querySelector('button[aria-label="Approve watch: Second proposed watch"]')`);
+		await new Promise((r) => setTimeout(r, 100));
+		const afterWatchEmpty = await activeElementSummary();
+		assert.equal(afterWatchEmpty.tag, 'H2');
+		assert.equal(afterWatchEmpty.id, 'watches-title');
+		assert.equal(afterWatchEmpty.tabindex, '-1');
+	} finally {
+		if (cdp) {
+			cdp.close();
+		}
+		if (chromeProc.exitCode === null) {
+			chromeProc.kill('SIGTERM');
+			await new Promise((resolve) => chromeProc.once('exit', resolve));
+		}
+		if (serverProc.exitCode === null) {
+			serverProc.kill('SIGTERM');
+			await new Promise((resolve) => serverProc.once('exit', resolve));
+		}
+		await new Promise((resolve) => hubServer.close(resolve));
+		await rm(tempRoot, { recursive: true, force: true });
+	}
+});

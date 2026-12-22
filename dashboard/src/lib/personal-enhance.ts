@@ -1,4 +1,5 @@
 import type { ActionResult, SubmitFunction } from '@sveltejs/kit';
+import { tick } from 'svelte';
 
 export type PersonalUpdateOptions = {
 	invalidateAll: boolean;
@@ -11,9 +12,31 @@ export type PersonalSubmitContext = {
 	formData: FormData;
 };
 
+export type PersonalAfterUpdateContext = {
+	intent: string;
+	event: string;
+	formData: FormData;
+	result: ActionResult;
+	submitter: HTMLElement | null;
+	formElement: HTMLFormElement;
+};
+
 export type PersonalEnhancerOptions = {
 	onSubmit?: (context: PersonalSubmitContext) => void;
+	onAfterUpdate?: (context: PersonalAfterUpdateContext) => void | Promise<void>;
 };
+
+export function restoreSubmitterFocus(submitter: HTMLElement | null): boolean {
+	if (
+		submitter?.isConnected &&
+		typeof document !== 'undefined' &&
+		document.activeElement === document.body
+	) {
+		submitter.focus();
+		return true;
+	}
+	return false;
+}
 
 const NO_INVALIDATE_INTENTS = new Set(['inspect', 'ask', 'rate']);
 const NO_INVALIDATE_OUTCOME_EVENTS = new Set(['helpful', 'irrelevant', 'missed']);
@@ -44,7 +67,7 @@ export function resolvePersonalUpdateOptions(
 export function createPersonalEnhancer(options?: PersonalEnhancerOptions): SubmitFunction {
 	const inFlight = new WeakSet<HTMLFormElement>();
 
-	return ({ formElement, formData, cancel }) => {
+	return ({ formElement, formData, cancel, submitter }) => {
 		if (inFlight.has(formElement)) {
 			cancel();
 			return;
@@ -52,6 +75,14 @@ export function createPersonalEnhancer(options?: PersonalEnhancerOptions): Submi
 
 		const intent = String(formData.get('intent') ?? '').trim();
 		const event = String(formData.get('event') ?? '').trim();
+		const capturedSubmitter: HTMLElement | null =
+			submitter ??
+			(typeof document !== 'undefined' &&
+			document.activeElement &&
+			formElement.contains?.(document.activeElement)
+				? (document.activeElement as HTMLElement)
+				: null);
+
 		inFlight.add(formElement);
 		formElement.setAttribute?.('aria-busy', 'true');
 
@@ -83,6 +114,25 @@ export function createPersonalEnhancer(options?: PersonalEnhancerOptions): Submi
 				for (const button of disabledButtons) {
 					button.disabled = false;
 				}
+			}
+
+			if (result.type === 'redirect') {
+				return;
+			}
+
+			await tick();
+
+			if (options?.onAfterUpdate) {
+				await options.onAfterUpdate({
+					intent,
+					event,
+					formData,
+					result,
+					submitter: capturedSubmitter,
+					formElement
+				});
+			} else {
+				restoreSubmitterFocus(capturedSubmitter);
 			}
 		};
 	};

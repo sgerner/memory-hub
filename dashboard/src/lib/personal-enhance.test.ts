@@ -214,3 +214,245 @@ test('createPersonalEnhancer delegates redirect results to default update() and 
 	assert.equal(formElement.attrs.has('aria-busy'), false);
 	assert.equal(formElement.buttons[0].disabled, false);
 });
+
+test('createPersonalEnhancer restores focus to a connected submitter when focus dropped to document.body', async () => {
+	const prevDocument = globalThis.document;
+	const fakeBody = { tagName: 'BODY' };
+	let activeElement: unknown = fakeBody;
+	let focusCalls = 0;
+
+	const fakeButton = {
+		disabled: false,
+		isConnected: true,
+		focus() {
+			assert.equal(this.disabled, false, 'button must be re-enabled before focus() is called');
+			focusCalls += 1;
+			activeElement = this;
+		}
+	};
+
+	const formElement = makeFakeForm([fakeButton]);
+	(formElement as unknown as { contains: (node: unknown) => boolean }).contains = (node) =>
+		node === fakeButton;
+
+	globalThis.document = {
+		body: fakeBody,
+		get activeElement() {
+			return activeElement;
+		}
+	} as unknown as Document;
+
+	try {
+		const enhanceFn = createPersonalEnhancer();
+		activeElement = fakeButton;
+
+		// Simulate native browser behavior: disabling the focused button drops activeElement to body.
+		const origButtons = formElement.buttons;
+		let disabledState = false;
+		Object.defineProperty(fakeButton, 'disabled', {
+			get() {
+				return disabledState;
+			},
+			set(val: boolean) {
+				disabledState = val;
+				if (val && activeElement === fakeButton) {
+					activeElement = fakeBody;
+				}
+			}
+		});
+		assert.equal(origButtons[0], fakeButton);
+
+		// Case 1: explicit submitter
+		const callback = enhanceFn({
+			action: new URL('http://localhost/personal'),
+			cancel: () => {},
+			controller: new AbortController(),
+			formData: toFormData({ intent: 'inspect', id: 'work-1' }),
+			formElement,
+			submitter: fakeButton as unknown as HTMLElement
+		});
+		assert.equal(fakeButton.disabled, true);
+		assert.equal(activeElement, fakeBody);
+
+		await (callback as Function)({
+			action: new URL('http://localhost/personal'),
+			formData: toFormData({ intent: 'inspect', id: 'work-1' }),
+			formElement,
+			result: { type: 'success', status: 200, data: {} },
+			update: async () => {}
+		});
+
+		assert.equal(fakeButton.disabled, false);
+		assert.equal(focusCalls, 1);
+		assert.equal(activeElement, fakeButton);
+
+		// Case 2: submitter is null, falls back to document.activeElement inside formElement
+		focusCalls = 0;
+		const fallbackCallback = enhanceFn({
+			action: new URL('http://localhost/personal'),
+			cancel: () => {},
+			controller: new AbortController(),
+			formData: toFormData({ intent: 'rate', id: 'ans-1' }),
+			formElement,
+			submitter: null
+		});
+		assert.equal(activeElement, fakeBody);
+
+		await (fallbackCallback as Function)({
+			action: new URL('http://localhost/personal'),
+			formData: toFormData({ intent: 'rate', id: 'ans-1' }),
+			formElement,
+			result: { type: 'success', status: 200, data: {} },
+			update: async () => {}
+		});
+
+		assert.equal(focusCalls, 1);
+		assert.equal(activeElement, fakeButton);
+
+		// Case 3: user moved focus elsewhere while in flight — must not steal focus
+		focusCalls = 0;
+		const otherControl = { tagName: 'A' };
+		const noStealCallback = enhanceFn({
+			action: new URL('http://localhost/personal'),
+			cancel: () => {},
+			controller: new AbortController(),
+			formData: toFormData({ intent: 'ask', query: 'roadmap' }),
+			formElement,
+			submitter: fakeButton as unknown as HTMLElement
+		});
+		activeElement = otherControl;
+
+		await (noStealCallback as Function)({
+			action: new URL('http://localhost/personal'),
+			formData: toFormData({ intent: 'ask', query: 'roadmap' }),
+			formElement,
+			result: { type: 'success', status: 200, data: {} },
+			update: async () => {}
+		});
+
+		assert.equal(focusCalls, 0);
+		assert.equal(activeElement, otherControl);
+
+		// Case 4: submitter disconnected during update — must not call focus()
+		focusCalls = 0;
+		activeElement = fakeButton;
+		const disconnectedCallback = enhanceFn({
+			action: new URL('http://localhost/personal'),
+			cancel: () => {},
+			controller: new AbortController(),
+			formData: toFormData({ intent: 'finish', id: 'work-1' }),
+			formElement,
+			submitter: fakeButton as unknown as HTMLElement
+		});
+		fakeButton.isConnected = false;
+
+		await (disconnectedCallback as Function)({
+			action: new URL('http://localhost/personal'),
+			formData: toFormData({ intent: 'finish', id: 'work-1' }),
+			formElement,
+			result: { type: 'success', status: 200, data: {} },
+			update: async () => {}
+		});
+
+		assert.equal(focusCalls, 0);
+	} finally {
+		globalThis.document = prevDocument;
+	}
+});
+
+test('createPersonalEnhancer invokes onAfterUpdate after re-enabling buttons and skips it on redirect', async () => {
+	const prevDocument = globalThis.document;
+	const fakeBody = { tagName: 'BODY' };
+	let defaultFocusCalls = 0;
+	const fakeButton = {
+		disabled: false,
+		isConnected: true,
+		focus() {
+			defaultFocusCalls += 1;
+		}
+	};
+	const formElement = makeFakeForm([fakeButton]);
+
+	globalThis.document = {
+		body: fakeBody,
+		activeElement: fakeBody
+	} as unknown as Document;
+
+	const calls: Array<{
+		intent: string;
+		event: string;
+		resultType: string;
+		buttonDisabledAtCall: boolean;
+		sameSubmitter: boolean;
+		sameForm: boolean;
+	}> = [];
+
+	try {
+		const enhanceFn = createPersonalEnhancer({
+			onAfterUpdate: ({ intent, event, result, submitter, formElement: receivedForm }) => {
+				calls.push({
+					intent,
+					event,
+					resultType: result.type,
+					buttonDisabledAtCall: fakeButton.disabled,
+					sameSubmitter: submitter === (fakeButton as unknown as HTMLElement),
+					sameForm: receivedForm === formElement
+				});
+			}
+		});
+
+		const callback = enhanceFn({
+			action: new URL('http://localhost/personal'),
+			cancel: () => {},
+			controller: new AbortController(),
+			formData: toFormData({ intent: 'outcomeMark', event: 'done', id: 'out-1' }),
+			formElement,
+			submitter: fakeButton as unknown as HTMLElement
+		});
+		assert.equal(fakeButton.disabled, true);
+
+		await (callback as Function)({
+			action: new URL('http://localhost/personal'),
+			formData: toFormData({ intent: 'outcomeMark', event: 'done', id: 'out-1' }),
+			formElement,
+			result: { type: 'success', status: 200, data: {} },
+			update: async () => {}
+		});
+
+		assert.equal(calls.length, 1);
+		assert.deepEqual(calls[0], {
+			intent: 'outcomeMark',
+			event: 'done',
+			resultType: 'success',
+			buttonDisabledAtCall: false,
+			sameSubmitter: true,
+			sameForm: true
+		});
+		assert.equal(
+			defaultFocusCalls,
+			0,
+			'default submitter.focus() must not run when onAfterUpdate is provided'
+		);
+
+		// Redirect should skip onAfterUpdate
+		const redirectCallback = enhanceFn({
+			action: new URL('http://localhost/personal'),
+			cancel: () => {},
+			controller: new AbortController(),
+			formData: toFormData({ intent: 'outcomeMark', event: 'opened', id: 'out-1' }),
+			formElement,
+			submitter: fakeButton as unknown as HTMLElement
+		});
+		await (redirectCallback as Function)({
+			action: new URL('http://localhost/personal'),
+			formData: toFormData({ intent: 'outcomeMark', event: 'opened', id: 'out-1' }),
+			formElement,
+			result: { type: 'redirect', status: 303, location: '/personal?view=Outcomes&item=out-1' },
+			update: async () => {}
+		});
+
+		assert.equal(calls.length, 1, 'redirect must not invoke onAfterUpdate');
+	} finally {
+		globalThis.document = prevDocument;
+	}
+});

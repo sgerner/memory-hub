@@ -2,7 +2,7 @@
 	import { enhance } from '$app/forms';
 	import type { WorkDraft } from '$lib/radar-work';
 	import { contextualActionLabel } from '$lib/a11y-links';
-	import { createPersonalEnhancer } from '$lib/personal-enhance';
+	import { createPersonalEnhancer, restoreSubmitterFocus } from '$lib/personal-enhance';
 
 	type Item = {
 		id:string; title?:string; version?:number; owner?:string; next_step?:string;
@@ -15,11 +15,29 @@
 		? draft : undefined);
 	const label = $derived(item ? 'Edit tracked work' : 'Add goal');
 	const time = $derived(item?.due_date?.slice(11));
-	const enhanceEditor = createPersonalEnhancer();
+	let detailsEl = $state<HTMLDetailsElement | undefined>();
+	let summaryEl = $state<HTMLElement | undefined>();
+	const enhanceEditor = createPersonalEnhancer({
+		onAfterUpdate: ({ submitter }) => {
+			if (detailsEl && !detailsEl.open) {
+				if (summaryEl?.isConnected && document.activeElement === document.body) {
+					summaryEl.focus();
+				}
+				return;
+			}
+			if (
+				!restoreSubmitterFocus(submitter) &&
+				summaryEl?.isConnected &&
+				document.activeElement === document.body
+			) {
+				summaryEl.focus();
+			}
+		}
+	});
 </script>
 
-<details open={Boolean(previous)} class="my-3 text-sm">
-	<summary class="w-fit cursor-pointer py-3 font-medium text-primary-300 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+<details bind:this={detailsEl} open={Boolean(previous)} class="my-3 text-sm">
+	<summary bind:this={summaryEl} class="w-fit cursor-pointer py-3 font-medium text-primary-300 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
 		aria-label={contextualActionLabel(label,item?.title)}>{label}</summary>
 	<form method="POST" use:enhance={enhanceEditor} aria-label={contextualActionLabel(label,item?.title) ?? label}
 		class="grid gap-4 rounded-xl border border-surface-800 bg-surface-900/50 p-4 sm:grid-cols-2 sm:p-5">
