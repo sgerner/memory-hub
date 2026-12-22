@@ -21,14 +21,6 @@ SECRETS_PATH = os.getenv("SECRETS_PATH", "/app/shared-settings/secrets.json")
 STATUS_PATH = os.getenv("STATUS_PATH", "/app/status/enricher-worker.json")
 WORKER_NAME = os.getenv("WORKER_NAME", "enricher-worker").strip() or "enricher-worker"
 ENRICH_PROVIDER = os.getenv("ENRICH_PROVIDER", "opencode").strip().lower()
-REMOTE_OLLAMA_HOST = os.getenv("REMOTE_OLLAMA_HOST", "").strip()
-REMOTE_OLLAMA_MODEL = os.getenv("REMOTE_OLLAMA_MODEL", "qwen3.5:9b").strip()
-REMOTE_OLLAMA_TIMEOUT_SECONDS = int(os.getenv("REMOTE_OLLAMA_TIMEOUT_SECONDS", "180"))
-REMOTE_OLLAMA_TEXT_LIMIT = int(os.getenv("REMOTE_OLLAMA_TEXT_LIMIT", "4000"))
-REMOTE_OLLAMA_NUM_PREDICT = int(os.getenv("REMOTE_OLLAMA_NUM_PREDICT", "384"))
-REMOTE_OLLAMA_TEMPERATURE = float(os.getenv("REMOTE_OLLAMA_TEMPERATURE", "0.1"))
-REMOTE_OLLAMA_CONCURRENCY = int(os.getenv("REMOTE_OLLAMA_CONCURRENCY", "2"))
-REMOTE_OLLAMA_THINK = os.getenv("REMOTE_OLLAMA_THINK", "false").strip().lower() in {"1", "true", "yes", "on"}
 ENRICH_CATEGORIES = [
     item.strip()
     for item in os.getenv("ENRICH_CATEGORIES", "emails,obsidian,documents,code").split(",")
@@ -146,14 +138,6 @@ def load_settings():
         "nvidia_max_tokens": NVIDIA_MAX_TOKENS,
         "nvidia_temperature": NVIDIA_TEMPERATURE,
         "nvidia_enable_thinking": NVIDIA_ENABLE_THINKING,
-        "remote_ollama_host": REMOTE_OLLAMA_HOST,
-        "remote_ollama_model": REMOTE_OLLAMA_MODEL,
-        "remote_ollama_timeout_seconds": REMOTE_OLLAMA_TIMEOUT_SECONDS,
-        "remote_ollama_text_limit": REMOTE_OLLAMA_TEXT_LIMIT,
-        "remote_ollama_num_predict": REMOTE_OLLAMA_NUM_PREDICT,
-        "remote_ollama_temperature": REMOTE_OLLAMA_TEMPERATURE,
-        "remote_ollama_concurrency": REMOTE_OLLAMA_CONCURRENCY,
-        "remote_ollama_think": REMOTE_OLLAMA_THINK,
         "enrich_categories": ENRICH_CATEGORIES,
         "email_strategy": ENRICH_EMAIL_STRATEGY,
         "email_max_chars": ENRICH_EMAIL_MAX_CHARS,
@@ -169,13 +153,13 @@ def load_settings():
         "fallback_requests_per_minute": 4,
     }
     configured = load_json(SETTINGS_PATH, {})
-    for key in ("batch_size", "sleep_interval", "concurrency", "gemini_concurrency", "text_limit", "fallback_requests_per_minute", "remote_ollama_timeout_seconds", "remote_ollama_text_limit", "remote_ollama_num_predict", "remote_ollama_temperature", "remote_ollama_concurrency", "email_max_chars", "nvidia_request_timeout_seconds", "nvidia_requests_per_minute", "nvidia_concurrency", "nvidia_max_tokens", "nvidia_temperature"):
+    for key in ("batch_size", "sleep_interval", "concurrency", "gemini_concurrency", "text_limit", "fallback_requests_per_minute", "email_max_chars", "nvidia_request_timeout_seconds", "nvidia_requests_per_minute", "nvidia_concurrency", "nvidia_max_tokens", "nvidia_temperature"):
         if key in configured:
-            settings[key] = float(configured[key]) if key in {"remote_ollama_temperature", "nvidia_temperature"} else int(configured[key])
-    for key in ("remote_ollama_host", "remote_ollama_model", "email_primary_provider", "email_model", "email_fallback_provider", "email_fallback_model", "knowledge_model", "knowledge_fallback_model", "knowledge_primary_provider", "knowledge_fallback_provider", "email_strategy", "nvidia_base_url", "nvidia_model"):
+            settings[key] = float(configured[key]) if key == "nvidia_temperature" else int(configured[key])
+    for key in ("email_primary_provider", "email_model", "email_fallback_provider", "email_fallback_model", "knowledge_model", "knowledge_fallback_model", "knowledge_primary_provider", "knowledge_fallback_provider", "email_strategy", "nvidia_base_url", "nvidia_model"):
         if key in configured:
             settings[key] = str(configured[key])
-    for key in ("remote_ollama_think", "email_require_no_attachments", "nvidia_enable_thinking"):
+    for key in ("email_require_no_attachments", "nvidia_enable_thinking"):
         if key in configured:
             settings[key] = normalize_bool(configured[key])
     if "enrich_categories" in configured:
@@ -191,14 +175,6 @@ def load_settings():
         "concurrency": os.getenv("ENRICH_CONCURRENCY"),
         "gemini_concurrency": os.getenv("GEMINI_CONCURRENCY"),
         "text_limit": os.getenv("ENRICH_TEXT_LIMIT"),
-        "remote_ollama_host": os.getenv("REMOTE_OLLAMA_HOST"),
-        "remote_ollama_model": os.getenv("REMOTE_OLLAMA_MODEL"),
-        "remote_ollama_timeout_seconds": os.getenv("REMOTE_OLLAMA_TIMEOUT_SECONDS"),
-        "remote_ollama_text_limit": os.getenv("REMOTE_OLLAMA_TEXT_LIMIT"),
-        "remote_ollama_num_predict": os.getenv("REMOTE_OLLAMA_NUM_PREDICT"),
-        "remote_ollama_temperature": os.getenv("REMOTE_OLLAMA_TEMPERATURE"),
-        "remote_ollama_concurrency": os.getenv("REMOTE_OLLAMA_CONCURRENCY"),
-        "remote_ollama_think": os.getenv("REMOTE_OLLAMA_THINK"),
         "enrich_categories": os.getenv("ENRICH_CATEGORIES"),
         "email_strategy": os.getenv("ENRICH_EMAIL_STRATEGY"),
         "email_max_chars": os.getenv("ENRICH_EMAIL_MAX_CHARS"),
@@ -224,12 +200,12 @@ def load_settings():
     for key, value in env_overrides.items():
         if value is None or value == "":
             continue
-        if key in {"remote_ollama_think", "email_require_no_attachments", "nvidia_enable_thinking"}:
+        if key in {"email_require_no_attachments", "nvidia_enable_thinking"}:
             settings[key] = normalize_bool(value)
             continue
-        if key in {"remote_ollama_host", "remote_ollama_model", "email_primary_provider", "email_fallback_provider", "email_model", "email_fallback_model", "knowledge_model", "knowledge_fallback_model", "knowledge_primary_provider", "knowledge_fallback_provider", "email_strategy", "nvidia_base_url", "nvidia_model"}:
+        if key in {"email_primary_provider", "email_fallback_provider", "email_model", "email_fallback_model", "knowledge_model", "knowledge_fallback_model", "knowledge_primary_provider", "knowledge_fallback_provider", "email_strategy", "nvidia_base_url", "nvidia_model"}:
             settings[key] = str(value)
-        elif key in {"remote_ollama_temperature", "nvidia_temperature"}:
+        elif key == "nvidia_temperature":
             settings[key] = float(value)
         elif key == "enrich_categories":
             settings[key] = [item.strip() for item in str(value).split(",") if item.strip()]
@@ -255,8 +231,6 @@ def load_secrets():
 
 
 def effective_concurrency(settings, secrets):
-    if ENRICH_PROVIDER == "remote_ollama":
-        return max(1, settings["remote_ollama_concurrency"])
     if ENRICH_PROVIDER == "gemini":
         return max(1, settings["gemini_concurrency"])
     if secrets["llm_api_key"]:
@@ -365,29 +339,12 @@ def provider_status_fields(
     primary_cooldown: PrimaryCooldownState,
     fallback_cooldown: FallbackCooldownState | None = None,
 ) -> dict:
-    remote_email_active = ENRICH_PROVIDER == "remote_ollama" and bool(settings.get("remote_ollama_host")) and bool(settings.get("remote_ollama_model"))
-    remote_email_fields = {
-        "remote_email_provider": f"ollama:{settings['remote_ollama_model']}" if remote_email_active else "none",
-        "remote_email_enabled": remote_email_active,
-        "remote_email_max_chars": settings.get("email_max_chars", ENRICH_EMAIL_MAX_CHARS),
-        "remote_email_concurrency": settings.get("remote_ollama_concurrency", REMOTE_OLLAMA_CONCURRENCY),
+    common_fields = {
         "email_strategy": settings.get("email_strategy", ENRICH_EMAIL_STRATEGY),
         "enrich_categories": settings.get("enrich_categories", ENRICH_CATEGORIES),
     }
     email_primary_provider = resolve_provider_name(settings.get("email_primary_provider", "auto"), settings.get("email_model", ""))
     email_fallback_provider = resolve_provider_name(settings.get("email_fallback_provider", "auto"), settings.get("email_fallback_model", ""))
-    if ENRICH_PROVIDER == "remote_ollama":
-        return {
-            "primary_provider": f"ollama:{settings['remote_ollama_model']}" if remote_email_active else "none",
-            "fallback_provider": "none",
-            "primary_cooldown_active": False,
-            "primary_cooldown_until": "",
-            "primary_cooldown_remaining_seconds": 0,
-            "fallback_cooldown_active": False,
-            "fallback_cooldown_until": "",
-            "fallback_cooldown_remaining_seconds": 0,
-            **remote_email_fields,
-        }
     if ENRICH_PROVIDER == "gemini":
         gemini_active = bool(secrets["gemini_api_key"])
         return {
@@ -399,7 +356,7 @@ def provider_status_fields(
             "fallback_cooldown_active": False,
             "fallback_cooldown_until": "",
             "fallback_cooldown_remaining_seconds": 0,
-            **remote_email_fields,
+            **common_fields,
         }
 
     primary_active = bool(secrets["llm_api_key"])
@@ -425,7 +382,7 @@ def provider_status_fields(
         "fallback_cooldown_active": fallback_cooldown.is_active() if fallback_cooldown else False,
         "fallback_cooldown_until": fallback_cooldown.until_iso() if fallback_cooldown else "",
         "fallback_cooldown_remaining_seconds": fallback_cooldown.remaining_seconds() if fallback_cooldown else 0,
-        **remote_email_fields,
+        **common_fields,
     }
 
 
@@ -1014,64 +971,6 @@ Category-specific keys:
 """
 
 
-def build_remote_email_system_prompt():
-    return """You enrich an email message for a personal memory hub.
-
-Return ONLY valid JSON. No markdown fences. No explanation text.
-
-Prefer compact, retrieval-friendly fields. Keep the summary to 2-3 sentences.
-If a field is unknown, use an empty string, empty array, or false.
-Prefer canonical names and semantic labels over raw wording.
-Use the source metadata when it helps identify titles, people, senders, recipients, and due dates.
-
-JSON keys:
-  title
-  summary
-  topics
-  people
-  organizations
-  dates
-  action_items
-  importance
-  sender
-  recipients
-  reply_needed
-  thread_focus
-"""
-
-
-def build_remote_email_source_context(metadata: dict, limit: int = 6) -> str:
-    if not metadata:
-        return ""
-
-    ordered_keys = []
-    for key in ["subject", "from", "sender", "to", "cc", "bcc", "date", "account", "folder"]:
-        if key in metadata and key not in ordered_keys:
-            ordered_keys.append(key)
-
-    for key in sorted(metadata.keys()):
-        if key in ordered_keys or key in EXCLUDED_METADATA_KEYS or key.startswith("enrichment_"):
-            continue
-        ordered_keys.append(key)
-
-    lines = []
-    for key in ordered_keys:
-        if len(lines) >= limit:
-            break
-        text = normalize_metadata_value(metadata.get(key))
-        if text:
-            lines.append(f"{display_name(key)}: {text}")
-    return "\n".join(lines)
-
-
-def build_remote_email_user_prompt(text, text_limit, source_context=""):
-    prompt = ["Category: email message"]
-    if source_context:
-        prompt.append(f"Source metadata:\n{source_context}")
-    prompt.append(f"Source text:\n{normalize_text(text)[:text_limit]}")
-    return "\n\n".join(prompt)
-
-
 def build_user_prompt(category, text, text_limit, source_context=""):
     label = CATEGORY_LABELS.get(category, category)
     prompt = [f"Category: {label}"]
@@ -1140,19 +1039,6 @@ class WorkerRuntime:
         self.connector_limit = None
         if session is not None and not session.closed:
             await session.close()
-
-
-def should_use_remote_email_ollama(category: str, text: str, source_metadata: dict, settings: dict) -> bool:
-    if category != "emails":
-        return False
-
-    if ENRICH_PROVIDER != "remote_ollama":
-        return False
-    host = normalize_text(settings.get("remote_ollama_host"))
-    model = normalize_text(settings.get("remote_ollama_model"))
-    if not host or not model:
-        return False
-    return email_matches_strategy(text, source_metadata, settings)
 
 
 def _build_pending_memories_params(category, settings, page_size, before_id=None):
@@ -1429,37 +1315,6 @@ async def call_nvidia_nim(
         return None
 
 
-async def call_ollama(session, base_url, model, text, text_limit, source_context="", temperature=0.1, num_predict=384, think=False):
-    try:
-        payload = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": build_remote_email_system_prompt()},
-                {"role": "user", "content": build_remote_email_user_prompt(text, text_limit, source_context)},
-            ],
-            "stream": False,
-            "format": "json",
-            "think": think,
-            "options": {
-                "temperature": temperature,
-                "num_predict": num_predict,
-            },
-        }
-        url = f"{base_url.rstrip('/')}/api/chat"
-
-        async with session.post(url, json=payload, timeout=REMOTE_OLLAMA_TIMEOUT_SECONDS) as response:
-            if response.status == 429:
-                return "RATE_LIMIT"
-            response.raise_for_status()
-            data = await response.json()
-            message = data.get("message") or {}
-            content = message.get("content") or ""
-            return content.strip()
-    except Exception as exc:
-        logger.error("Ollama call to %s failed: %s", model, exc)
-        return None
-
-
 async def enrich_with_fallback(
     session,
     text,
@@ -1471,31 +1326,7 @@ async def enrich_with_fallback(
     nvidia_limiter,
     primary_cooldown,
     fallback_cooldown,
-    remote_ollama_semaphore,
 ):
-    if should_use_remote_email_ollama(category, text, source_metadata, settings):
-        source_context = build_remote_email_source_context(source_metadata)
-        async with remote_ollama_semaphore:
-            response = await call_ollama(
-                session,
-                settings["remote_ollama_host"],
-                settings["remote_ollama_model"],
-                text,
-                settings["remote_ollama_text_limit"],
-                source_context,
-                temperature=float(settings.get("remote_ollama_temperature", REMOTE_OLLAMA_TEMPERATURE)),
-                num_predict=int(settings.get("remote_ollama_num_predict", REMOTE_OLLAMA_NUM_PREDICT)),
-                think=bool(settings.get("remote_ollama_think", REMOTE_OLLAMA_THINK)),
-            )
-        if response == "RATE_LIMIT":
-            logger.warning("Remote Ollama provider rate limited for %s.", settings["remote_ollama_model"])
-            return "RATE_LIMIT"
-        if response and extract_json_object(response):
-            return normalize_enrichment(response, category)
-        if response:
-            logger.warning("Remote Ollama response for %s was not valid JSON.", settings["remote_ollama_model"])
-        return None
-
     if ENRICH_PROVIDER == "gemini":
         if secrets["gemini_api_key"]:
             response = await call_gemini(
@@ -1689,7 +1520,6 @@ async def process_item(
     nvidia_limiter,
     primary_cooldown,
     fallback_cooldown,
-    remote_ollama_semaphore,
 ):
     async with semaphore:
         memory_id = item["id"]
@@ -1708,7 +1538,6 @@ async def process_item(
             nvidia_limiter,
             primary_cooldown,
             fallback_cooldown,
-            remote_ollama_semaphore,
         )
         if enrichment == "RATE_LIMIT":
             return "RATE_LIMIT"
@@ -1737,7 +1566,6 @@ async def enrich_batch(runtime: WorkerRuntime | None = None):
         nvidia_requests_per_minute = max(1, int(settings.get("nvidia_requests_per_minute", NVIDIA_REQUESTS_PER_MINUTE)))
         primary_cooldown = PrimaryCooldownState()
         fallback_cooldown = FallbackCooldownState()
-        remote_ollama_semaphore = asyncio.Semaphore(max(1, int(settings.get("remote_ollama_concurrency", REMOTE_OLLAMA_CONCURRENCY))))
         session = await runtime.ensure_session(concurrency)
         limiter, nvidia_limiter = runtime.configure_limiters(
             fallback_requests_per_minute,
@@ -1795,7 +1623,7 @@ async def enrich_batch(runtime: WorkerRuntime | None = None):
 
         tasks = [
             asyncio.create_task(
-                process_item(session, semaphore, item, settings, secrets, limiter, nvidia_limiter, primary_cooldown, fallback_cooldown, remote_ollama_semaphore)
+                process_item(session, semaphore, item, settings, secrets, limiter, nvidia_limiter, primary_cooldown, fallback_cooldown)
             )
             for item in pending
         ]
