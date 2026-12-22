@@ -77,9 +77,15 @@
 				<div class="divide-y divide-surface-800 border-t border-surface-800">
 					{#each group as watch (watch.id)}
 						{@const action = state === 'active' ? 'Pause' : state === 'paused' ? 'Resume' : 'Approve watch'}
-						<article class="grid items-start gap-3 py-5 [overflow-wrap:anywhere] md:grid-cols-[1fr_auto]">
+						<article id={`watch-${watch.id}`}
+							class="grid scroll-mt-4 items-start gap-3 py-5 [overflow-wrap:anywhere] target:border-l-2 target:border-primary-400 target:pl-4 md:grid-cols-[1fr_auto]">
 							<div class="min-w-0 space-y-2 text-sm text-surface-300">
-								<span class="badge preset-tonal-primary capitalize">{watch.kind}</span>
+								<div class="flex flex-wrap items-center gap-2 text-xs text-surface-300">
+									<span class="badge preset-tonal-primary capitalize">{watch.kind}</span>
+									{#if watch.actor?.trim()}
+										<span class="badge preset-tonal">Proposed by {watch.actor.trim()}</span>
+									{/if}
+								</div>
 								<h4 class="text-base font-semibold text-surface-100">{watch.title}</h4>
 								{#if watch.query && watch.kind !== 'routine'}<p>“{watch.query}” · {watch.scope === 'all' ? 'All sources' : watch.scope}</p>{/if}
 								{#if watch.due_date}<p>Due <time datetime={watch.due_date}>{watch.due_date}</time></p>{/if}

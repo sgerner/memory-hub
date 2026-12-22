@@ -16,6 +16,7 @@
 	const today = $derived(data.section === 'today');
 	const detail = $derived(data.section === 'detail');
 	const feeds = $derived(data.summary?.coverage ?? []);
+	const watchTitles = $derived(new Map((data.watches ?? []).map(watch => [watch.id, watch.title])));
 	const sections = [['open','Open'], ['all','All updates'], ['watches','Watches'], ['coverage','Coverage']];
 	const heading = $derived(today ? 'Needs attention' : detail ? 'Review update' : data.section === 'all' ? 'All updates' : 'Open updates');
 	const link = 'inline-flex min-h-10 items-center gap-1 text-sm font-medium text-primary-300 underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-primary-400';
@@ -138,7 +139,8 @@
 								</details>
 							{/if}
 							<div class="flex flex-wrap items-center gap-x-5 gap-y-1">
-								<OutcomeSources title={item.title} evidence={item.evidence} feed={item.feed} workId={item.work_id} />
+								<OutcomeSources title={item.title} evidence={item.evidence} feed={item.feed} workId={item.work_id}
+									watchId={item.watch_id} watchTitle={item.watch_id ? watchTitles.get(item.watch_id) : undefined} />
 								{#if !detail}
 									<form method="POST" use:enhance={enhancePersonalForm}>
 										<input type="hidden" name="intent" value="outcomeMark" />
