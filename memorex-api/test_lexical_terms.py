@@ -224,6 +224,7 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertNotIn("TRUE AS _exact_name", fallback_tsv.lexical_query)
         self.assertIn("CROSS JOIN to_tsquery('simple', %s) AS exact_q", fallback_tsv.lexical_query)
         self.assertIn("(t.document_tsv @@ exact_q) AS _exact_name", fallback_tsv.lexical_query)
+        self.assertIn("ORDER BY _exact_name DESC, lexical_rank DESC", fallback_tsv.lexical_query)
 
         fallback_inline = plan_for(
             "code",
@@ -238,6 +239,7 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertEqual(fallback_inline.lexical_params[3], "'main.py' | retry:* | policy:*")
         self.assertNotIn("TRUE AS _exact_name", fallback_inline.lexical_query)
         self.assertIn("@@ to_tsquery('simple', %s)) AS _exact_name", fallback_inline.lexical_query)
+        self.assertIn("ORDER BY _exact_name DESC, lexical_rank DESC", fallback_inline.lexical_query)
 
         # Identifier-only fallback without extra terms keeps identifier_tsquery and TRUE AS _exact_name.
         id_only_fallback = plan_for(

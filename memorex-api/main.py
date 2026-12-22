@@ -2677,7 +2677,7 @@ def _build_category_search_plan(
                     CROSS JOIN to_tsquery('simple', %s) AS exact_q
                     {where_sql}
                     {"AND" if where_sql else "WHERE"} t.document_tsv @@ q
-                    ORDER BY lexical_rank DESC
+                    ORDER BY _exact_name DESC, lexical_rank DESC
                     LIMIT %s
                 """
                 lexical_params = [resolved_tsquery, exact_name_tsquery] + where_vals + [lexical_limit]
@@ -2704,7 +2704,7 @@ def _build_category_search_plan(
                     FROM {table_name} t
                     {where_sql}
                     {"AND" if where_sql else "WHERE"} to_tsquery('simple', %s) @@ to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS}))
-                    ORDER BY lexical_rank DESC
+                    ORDER BY _exact_name DESC, lexical_rank DESC
                     LIMIT %s
                 """
                 lexical_params = (
