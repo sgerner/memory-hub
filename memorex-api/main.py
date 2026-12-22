@@ -1521,8 +1521,9 @@ def existing_columns(cur, table_name: str) -> set[str]:
         return cached[0]
     cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s", (table_name,))
     columns = {row["column_name"] for row in cur.fetchall()}
-    with schema_cache_lock:
-        schema_cache[table_name] = (columns, False)
+    if columns:
+        with schema_cache_lock:
+            schema_cache[table_name] = (columns, False)
     return columns
 
 
@@ -5076,54 +5077,62 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
         if not account:
             raise HTTPException(status_code=422, detail="Account is required")
 
+        message_key = _mail_message_key(data.message_id)
+        folder = sanitize(data.folder)
+        uid = sanitize(data.uid)
+        uidvalidity = sanitize(data.uidvalidity)
+        fallback_fields = [
+            ("subject", sanitize(data.subject)),
+            ("sender", sanitize(data.sender)),
+            ("receiver", sanitize(data.receiver)),
+            ("date", sanitize(data.date)),
+        ]
+        matched = [(field, value) for field, value in fallback_fields if value]
+
+        if not message_key and not (folder and uid) and len(matched) < 2:
+            raise HTTPException(status_code=422, detail="Need message_id or folder+uid or at least two fallback fields")
+
+        table_name = table_for("emails")
         with get_db_connection() as conn:
-            table_name = table_for("emails")
             with conn.cursor() as cur:
-                existing_cols = existing_columns(cur, table_name)
+                existing_cols = _mail_columns(cur, table_name)
+                if "account" not in existing_cols:
+                    return {"success": True, "deleted_count": 0, "deleted_ids": []}
 
-            message_key = _mail_message_key(data.message_id)
-            fallback_fields = [
-                ("subject", sanitize(data.subject)),
-                ("sender", sanitize(data.sender)),
-                ("receiver", sanitize(data.receiver)),
-                ("date", sanitize(data.date)),
-            ]
-            matched = [(field, value) for field, value in fallback_fields if value]
-
-            exact_attempts: list[tuple[str, list[Any]]] = []
-            if message_key and "message_id" in existing_cols:
-                exact_attempts.append((
-                    "account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s",
-                    [account, message_key],
-                ))
-
-            if data.folder and data.uid:
-                if data.uidvalidity and "uidvalidity" in existing_cols:
+                exact_attempts: list[tuple[str, list[Any]]] = []
+                if message_key and "message_id" in existing_cols:
                     exact_attempts.append((
-                        "account = %s AND folder = %s AND uid = %s AND uidvalidity = %s",
-                        [account, sanitize(data.folder), sanitize(data.uid), sanitize(data.uidvalidity)],
-                    ))
-                elif not data.uidvalidity:
-                    # Legacy clients do not know the mailbox epoch.
-                    exact_attempts.append((
-                        "account = %s AND folder = %s AND uid = %s",
-                        [account, sanitize(data.folder), sanitize(data.uid)],
+                        "account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s",
+                        [account, message_key],
                     ))
 
-            fallback_attempt: Optional[tuple[str, list[Any]]] = None
-            if len(matched) >= 2:
-                fallback_clauses = ["account = %s", *[f"{field} = %s" for field, _ in matched]]
-                if "message_id" in existing_cols:
-                    fallback_clauses.append("btrim(coalesce(message_id, ''), ' <>') = ''")
-                fallback_attempt = (
-                    " AND ".join(fallback_clauses),
-                    [account, *[value for _, value in matched]],
-                )
+                if folder and uid and {"folder", "uid"}.issubset(existing_cols):
+                    if uidvalidity and "uidvalidity" in existing_cols:
+                        exact_attempts.append((
+                            "account = %s AND folder = %s AND uid = %s AND uidvalidity = %s",
+                            [account, folder, uid, uidvalidity],
+                        ))
+                    elif not uidvalidity:
+                        # Legacy clients do not know the mailbox epoch.
+                        exact_attempts.append((
+                            "account = %s AND folder = %s AND uid = %s",
+                            [account, folder, uid],
+                        ))
 
-            if not exact_attempts and fallback_attempt is None:
-                raise HTTPException(status_code=422, detail="Need message_id or folder+uid or at least two fallback fields")
+                available_matched = [(field, value) for field, value in matched if field in existing_cols]
+                fallback_attempt: Optional[tuple[str, list[Any]]] = None
+                if len(available_matched) >= 2:
+                    fallback_clauses = ["account = %s", *[f"{field} = %s" for field, _ in available_matched]]
+                    if "message_id" in existing_cols:
+                        fallback_clauses.append("btrim(coalesce(message_id, ''), ' <>') = ''")
+                    fallback_attempt = (
+                        " AND ".join(fallback_clauses),
+                        [account, *[value for _, value in available_matched]],
+                    )
 
-            with conn.cursor() as cur:
+                if not exact_attempts and fallback_attempt is None:
+                    return {"success": True, "deleted_count": 0, "deleted_ids": []}
+
                 deleted_ids: list[int] = []
                 for where_sql, values in exact_attempts:
                     cur.execute(f"DELETE FROM {table_name} WHERE {where_sql} RETURNING id", values)
