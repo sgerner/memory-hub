@@ -16,6 +16,7 @@
 	const today = $derived(data.section === 'today');
 	const detail = $derived(data.section === 'detail');
 	const feeds = $derived(data.summary?.coverage ?? []);
+	const watchTitles = $derived(new Map((data.watches ?? []).map(watch => [watch.id, watch.title])));
 	const sections = [['open','Open'], ['all','All updates'], ['watches','Watches'], ['coverage','Coverage']];
 	const heading = $derived(today ? 'Needs attention' : detail ? 'Review update' : data.section === 'all' ? 'All updates' : 'Open updates');
 	const link = 'inline-flex min-h-10 items-center gap-1 text-sm font-medium text-primary-300 underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-primary-400';
@@ -116,6 +117,7 @@
 						<article class="min-w-0 space-y-2.5 p-4 sm:px-6 sm:py-5" in:fly={{y:8,duration,delay:duration ? Math.min(i,3)*40 : 0}}>
 							<div class="flex flex-wrap items-center gap-2 text-xs text-surface-300">
 								<span class="badge preset-tonal-primary capitalize">{item.feed}</span>
+								<span class="badge preset-tonal">{item.watch_id ? 'Watch' : 'Automatic'}</span>
 								{#if item.priority === 5}<span class="badge preset-tonal-warning">High priority</span>{/if}
 								{#if coverage !== 'Current'}<span class="badge preset-tonal-warning">Coverage · {coverage}</span>{/if}
 								{#if item.state !== 'ready'}<span class="badge preset-tonal capitalize">{item.state}</span>{/if}
@@ -138,7 +140,8 @@
 								</details>
 							{/if}
 							<div class="flex flex-wrap items-center gap-x-5 gap-y-1">
-								<OutcomeSources title={item.title} evidence={item.evidence} feed={item.feed} workId={item.work_id} />
+								<OutcomeSources title={item.title} evidence={item.evidence} feed={item.feed} workId={item.work_id}
+									watchId={item.watch_id} watchTitle={item.watch_id ? watchTitles.get(item.watch_id) : undefined} />
 								{#if !detail}
 									<form method="POST" use:enhance={enhancePersonalForm}>
 										<input type="hidden" name="intent" value="outcomeMark" />

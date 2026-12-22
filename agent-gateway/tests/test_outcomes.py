@@ -605,3 +605,46 @@ def test_reopen_preserves_briefing_dedup_and_ranking_weights(call):
     feeds = [row["feed"] for row in ordered]
     # routines has -1 adjustment from irrelevant (unaffected by reopen), so work ranks ahead of routines
     assert feeds.index("work") < feeds.index("routines")
+
+
+def test_watches_serialize_proposing_actor_across_states(call):
+    proposed = call(
+        "propose",
+        actor="claude-helper",
+        kind="renewal",
+        title="Q4 vendor renewal",
+        due_date="2026-12-30",
+        request_id="req-proposed",
+    )
+    active_prop = call(
+        "propose",
+        actor="routine-detector",
+        kind="routine",
+        title="Weekly receipt handoff",
+        query="opaque-route-key",
+        request_id="req-active",
+    )
+    paused_prop = call(
+        "propose",
+        actor="dashboard",
+        kind="decision",
+        title="API rate limit policy",
+        query="rate limit",
+        request_id="req-paused",
+    )
+
+    assert proposed["actor"] == "claude-helper"
+    active = call("decide", actor="owner", id=active_prop["id"], state="active", version=1)
+    assert active["actor"] == "routine-detector"
+    call("decide", actor="owner", id=paused_prop["id"], state="active", version=1)
+    paused = call("decide", actor="owner", id=paused_prop["id"], state="paused", version=2)
+    assert paused["actor"] == "dashboard"
+
+    by_id = {w["id"]: w for w in call("watches", actor="dashboard")["items"]}
+    assert by_id[proposed["id"]]["state"] == "proposed"
+    assert by_id[proposed["id"]]["actor"] == "claude-helper"
+    assert by_id[active["id"]]["state"] == "active"
+    assert by_id[active["id"]]["actor"] == "routine-detector"
+    assert by_id[paused["id"]]["state"] == "paused"
+    assert by_id[paused["id"]]["actor"] == "dashboard"
+
