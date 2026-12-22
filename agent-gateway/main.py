@@ -1712,6 +1712,7 @@ async def memory_store(
     retention: str = "normal",
     source_agent: str = "unknown",
     metadata: dict[str, Any] | None = None,
+    related_to: list[str] | None = None,
 ) -> dict[str, Any]:
     """Store a durable agent memory with lifecycle and provenance metadata."""
     return await service.store(
@@ -1724,6 +1725,7 @@ async def memory_store(
             retention=retention,
             source_agent=source_agent,
             metadata=metadata or {},
+            related_to=related_to,
         )
     )
 
@@ -1735,6 +1737,7 @@ async def memory_patch(
     content: str | None = None,
     source_agent: str = "unknown",
     metadata: dict[str, Any] | None = None,
+    related_to: list[str] | None = None,
 ) -> dict[str, Any]:
     """Amend memory content or non-lifecycle metadata without replacing its identity."""
     require_category(category)
@@ -1742,7 +1745,12 @@ async def memory_patch(
     return await service.patch(
         category,
         memory_id,
-        MemoryPatch(content=content, source_agent=source_agent, metadata=metadata or {}),
+        MemoryPatch(
+            content=content,
+            source_agent=source_agent,
+            metadata=metadata or {},
+            related_to=related_to,
+        ),
     )
 
 
@@ -1917,6 +1925,7 @@ async def memory_supersede(
     reason: str = "Superseded by a corrected or newer memory",
     metadata: dict[str, Any] | None = None,
     inherit_project_scope: bool = True,
+    related_to: list[str] | None = None,
 ) -> dict[str, Any]:
     """Replace an obsolete memory while preserving history and linking the new version."""
     return await service.supersede(
@@ -1930,6 +1939,7 @@ async def memory_supersede(
             reason=reason,
             metadata=metadata or {},
             inherit_project_scope=inherit_project_scope,
+            related_to=related_to,
         )
     )
 

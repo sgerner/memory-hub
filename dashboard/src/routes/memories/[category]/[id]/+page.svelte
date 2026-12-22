@@ -21,6 +21,8 @@
 	const isPlainText = $derived(data.isEmail || data.memory.category === 'documents');
 	const blocks = $derived(isPlainText ? [] : parseMarkdown(data.memory.document));
 	const provenance = $derived(formatProvenance(data.memory));
+	const relatedLinks = $derived(data.relatedLinks ?? []);
+	const linkedRelatedCount = $derived(relatedLinks.filter((link) => link.href !== null).length);
 	const lifecycle = $derived(String(data.memory.metadata.lifecycle_status ?? 'active'));
 	const badgeClassForStatus = (status: string) =>
 		status === 'active'
@@ -561,6 +563,34 @@
 							</section>
 						{/if}
 					{/await}
+				{/if}
+
+				{#if relatedLinks.length > 0}
+					<section class="border-b border-surface-800 pb-6" aria-labelledby="related-memories-heading">
+						<div class="mb-3 flex items-baseline justify-between gap-2">
+							<h2 id="related-memories-heading" class="text-base font-semibold text-surface-100">Related memories</h2>
+							{#if linkedRelatedCount > 0}
+								<span class="text-xs text-surface-400">{linkedRelatedCount} linked</span>
+							{/if}
+						</div>
+						<ul class="divide-y divide-surface-800 border-t border-surface-800">
+							{#each relatedLinks as link (`${link.href ?? 'raw'}:${link.raw}`)}
+								<li class="py-2.5 last:pb-0">
+									{#if link.href}
+										<a
+											class="flex items-center justify-between gap-2 font-mono text-sm text-primary-300 transition-colors hover:text-primary-200 wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+											href={link.href}
+										>
+											<span>{link.label}</span>
+											<span aria-hidden="true">→</span>
+										</a>
+									{:else}
+										<span class="block font-mono text-sm text-surface-400 wrap-anywhere">{link.label}</span>
+									{/if}
+								</li>
+							{/each}
+						</ul>
+					</section>
 				{/if}
 
 				<section aria-labelledby="provenance-heading">

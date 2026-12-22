@@ -887,3 +887,48 @@ test("CLI and both MCP adapters omit categories for profile=all and validate unc
     }
   }
 });
+
+for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
+  test(plugin + " MCP forwards optional relatedTo on store, patch, and supersede", async (t) => {
+    const { calls, env } = await fixture(t);
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    t.after(() => client.close());
+
+    const call = (name, args) => client.callTool({ name, arguments: args });
+
+    const storeRes = await call("memory_store", {
+      content: "Linked decision",
+      relatedTo: ["mem-4102", "emails/e-99"],
+    });
+    assert.ok(!storeRes.isError, storeRes.content[0].text);
+    assert.deepEqual(calls.at(-1).related_to, ["mem-4102", "emails/e-99"]);
+
+    const patchRes = await call("memory_patch", {
+      category: "agent",
+      memoryId: "mem-9000",
+      relatedTo: ["mem-4102", "mem-4108"],
+    });
+    assert.ok(!patchRes.isError, patchRes.content[0].text);
+    assert.deepEqual(calls.at(-1).related_to, ["mem-4102", "mem-4108"]);
+
+    const supersedeRes = await call("memory_supersede", {
+      previousCategory: "agent",
+      previousId: "mem-9000",
+      content: "Replaced linked decision",
+      relatedTo: ["mem-4102", "mem-4108", "mem-4115"],
+    });
+    assert.ok(!supersedeRes.isError, supersedeRes.content[0].text);
+    assert.deepEqual(calls.at(-1).related_to, ["mem-4102", "mem-4108", "mem-4115"]);
+
+    const tooManyRes = await call("memory_store", {
+      content: "Over limit",
+      relatedTo: Array.from({ length: 51 }, (_, i) => `mem-${i}`),
+    });
+    assert.ok(tooManyRes.isError, `${plugin} should reject >50 relatedTo items`);
+  });
+}

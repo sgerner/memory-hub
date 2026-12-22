@@ -484,9 +484,10 @@ server.registerTool(
       retention: z.string().default("normal"),
       sourceAgent: z.string().default(DEFAULT_AGENT),
       metadata: z.any().optional(),
+      relatedTo: z.array(z.string()).max(50).optional(),
     }),
   },
-  async ({ content, category, kind, importance, confidence, retention, sourceAgent, metadata }) =>
+  async ({ content, category, kind, importance, confidence, retention, sourceAgent, metadata, relatedTo }) =>
     textResult(
       await gatewayRequest("/v1/memories", {
         method: "POST",
@@ -499,6 +500,7 @@ server.registerTool(
           retention,
           source_agent: sourceAgent,
           metadata: storeMetadata(category, metadata),
+          ...(relatedTo !== undefined ? { related_to: relatedTo } : {}),
         },
       })
     )
@@ -666,9 +668,10 @@ server.registerTool(
       content: z.string().optional(),
       sourceAgent: z.string().default(DEFAULT_AGENT),
       metadata: z.any().optional(),
+      relatedTo: z.array(z.string()).max(50).optional(),
     }),
   },
-  async ({ category, memoryId, content, sourceAgent, metadata }) =>
+  async ({ category, memoryId, content, sourceAgent, metadata, relatedTo }) =>
     textResult(
       await gatewayRequest(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}`, {
         method: "PATCH",
@@ -676,6 +679,7 @@ server.registerTool(
           content: content ?? null,
           source_agent: sourceAgent,
           metadata: objectMetadata(metadata),
+          ...(relatedTo !== undefined ? { related_to: relatedTo } : {}),
         },
       })
     )
@@ -776,9 +780,10 @@ server.registerTool(
       importance: z.number().min(0).max(1).optional(),
       confidence: z.number().min(0).max(1).optional(),
       retention: z.string().default("normal"),
+      relatedTo: z.array(z.string()).max(50).optional(),
     }),
   },
-  async ({ previousCategory, previousId, content, category, kind, sourceAgent, reason, metadata, inheritProjectScope, importance, confidence, retention }) => {
+  async ({ previousCategory, previousId, content, category, kind, sourceAgent, reason, metadata, inheritProjectScope, importance, confidence, retention, relatedTo }) => {
     const body = {
       previous_category: previousCategory,
       previous_id: previousId,
@@ -794,6 +799,9 @@ server.registerTool(
     };
     if (inheritProjectScope !== undefined) {
       body.inherit_project_scope = inheritProjectScope;
+    }
+    if (relatedTo !== undefined) {
+      body.related_to = relatedTo;
     }
     return textResult(
       await gatewayRequest("/v1/memories/supersede", {
