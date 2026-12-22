@@ -195,7 +195,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_HOST: ${POSTGRES_HOST:-memory-db}
       POSTGRES_PORT: ${POSTGRES_PORT:-5432}
-      OLLAMA_HOST: ${REMOTE_OLLAMA_HOST:-http://192.168.29.159:11434}
+      OLLAMA_HOST: ${REMOTE_OLLAMA_HOST:-}
       DEFAULT_MODEL: ${DEFAULT_MODEL:-qwen3-embedding:4b}
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-ollama}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
@@ -552,42 +552,6 @@ services:
       FALLBACK_COOLDOWN_STATE_PATH: /app/status/enricher-worker-opencode-fallback-cooldown.json
       STATUS_PATH: /app/status/enricher-worker-opencode.json
       WORKER_NAME: enricher-worker-opencode
-      SECRETS_PATH: /app/shared-settings/secrets.json
-    volumes:
-      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings/enrichment.json:/app/config/settings.json:ro
-      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings:/app/shared-settings:ro
-      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
-    networks:
-      - memory-internal
-    labels:
-      - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
-      - "diun.enable=false"
-  enricher-worker-email-remote:
-    build: ./enricher-worker
-    container_name: enricher-worker-email-remote
-    restart: unless-stopped
-    environment:
-      AGENTMEMORY_URL: ${AGENTMEMORY_URL:-http://agentmemory:3111}
-      AGENTMEMORY_TOKEN: ${AGENTMEMORY_TOKEN:?Set AGENTMEMORY_TOKEN in .env}
-      ENRICH_PROVIDER: remote_ollama
-      ENRICH_CATEGORIES: emails
-      ENRICH_EMAIL_STRATEGY: small_only
-      ENRICH_EMAIL_MAX_CHARS: 8000
-      ENRICH_EMAIL_REQUIRE_NO_ATTACHMENTS: "true"
-      WORKER_NAME: enricher-worker-email-remote
-      ENRICH_BATCH_SIZE: ${ENRICH_REMOTE_BATCH_SIZE:-50}
-      ENRICH_CONCURRENCY: ${ENRICH_REMOTE_CONCURRENCY:-2}
-      REMOTE_OLLAMA_HOST: ${REMOTE_OLLAMA_HOST:-http://192.168.29.159:11434}
-      REMOTE_OLLAMA_MODEL: ${REMOTE_OLLAMA_MODEL:-qwen3.5:9b}
-      REMOTE_OLLAMA_TIMEOUT_SECONDS: ${REMOTE_OLLAMA_TIMEOUT_SECONDS:-180}
-      REMOTE_OLLAMA_TEXT_LIMIT: ${REMOTE_OLLAMA_TEXT_LIMIT:-4000}
-      REMOTE_OLLAMA_NUM_PREDICT: ${REMOTE_OLLAMA_NUM_PREDICT:-384}
-      REMOTE_OLLAMA_TEMPERATURE: ${REMOTE_OLLAMA_TEMPERATURE:-0.1}
-      REMOTE_OLLAMA_CONCURRENCY: ${REMOTE_OLLAMA_CONCURRENCY:-2}
-      REMOTE_OLLAMA_THINK: ${REMOTE_OLLAMA_THINK:-false}
-      PRIMARY_COOLDOWN_STATE_PATH: /app/status/enricher-worker-email-remote-primary-cooldown.json
-      FALLBACK_COOLDOWN_STATE_PATH: /app/status/enricher-worker-email-remote-fallback-cooldown.json
-      STATUS_PATH: /app/status/enricher-worker-email-remote.json
       SECRETS_PATH: /app/shared-settings/secrets.json
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings/enrichment.json:/app/config/settings.json:ro
