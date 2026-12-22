@@ -629,7 +629,8 @@ class SearchPipelineTests(unittest.TestCase):
             self.assertEqual({row["category"] for row in combined}, {"agent", "code"})
             multi_lex_calls = [(sql, params) for sql, params in executed if "ts_rank_cd" in sql]
             self.assertEqual(len(multi_lex_calls), 2)
-            self.assertTrue(all(params[0] == "ci | cd" for _, params in multi_lex_calls))
+            # Code search matches the joined name as an exact phrase.
+            self.assertEqual({params[0] for _, params in multi_lex_calls}, {"ci | cd", "'ci/cd'"})
 
 
 if __name__ == "__main__":
