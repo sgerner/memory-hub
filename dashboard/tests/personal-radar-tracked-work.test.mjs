@@ -398,12 +398,23 @@ globalThis.fetch = async (input, init) => {
 			{feed:'learning',state:'ok',metrics:{batches_delivered:2,batches_failed:1,batches_suppressed:4}}
 		]});
 		case 'list': {
-			if (args.work_id === 'work-1') return Response.json({items:[],total:0});
+			const status = args.include_status === true ? {
+				coverage: [
+					{feed:'replies',checked:Math.floor(Date.now()/1000),state:'ok'},
+					{feed:'calendar',checked:0,state:'stale'},
+					{feed:'accounting',checked:0,state:'partial'},
+					{feed:'routines',checked:Math.floor(Date.now()/1000),state:'ok'},
+					{feed:'operations',checked:Math.floor(Date.now()/1000),state:'ok'},
+					{feed:'learning',checked:Math.floor(Date.now()/1000),state:'ok'}
+				],
+				proposed_count: 1
+			} : {};
+			if (args.work_id === 'work-1') return Response.json({items:[],total:0,...status});
 			const items = [sample, {...sample,id:'second',feed:'radar',title:'Confirm next steps',evidence:['radar:radar-1','emails:812']},
 				{...sample,id:'third',title:'Check agreement'}, {...sample,id:'fourth',title:'Outside Today',work_id:null,evidence:['work:work-1','draft:opaque','radar:../bad']}];
 			if (args.all === true) items.push({...sample,id:'old',state:'waiting',coverage:'offline',title:'Awaiting response'});
 			if (![3,100].includes(args.limit)) return reject();
-			return Response.json({items,total:items.length});
+			return Response.json({items,total:items.length,...status});
 		}
 		case 'get': return Response.json(sample);
 		case 'history': return Response.json({items:[{actor:'Reviewer',event:'helpful',at:1234567890},

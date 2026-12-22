@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { findingUrl, scopes, type OutcomePage, type Finding, type Summary, type Signal, type Watch } from './outcomes';
+import { findingUrl, scopes, type CoverageStatus, type OutcomePage, type Finding, type Summary, type Signal, type Watch } from './outcomes';
 import { env } from '$env/dynamic/private';
 import { fail, isRedirect, redirect, type ActionFailure } from '@sveltejs/kit';
 import {
@@ -148,38 +148,38 @@ async function loadOutcomes(params:URLSearchParams, today:boolean, workId:string
 		: ['all','watches','coverage'].includes(requested) ? requested : 'open';
 	const feed = ['open','all'].includes(section) ? params.get('feed') || '' : '';
 	const result:OutcomePage = {
-		section, feed, page:null, watches:null, history:null, summary:null,
+		section, feed, page:null, coverage:null, watches:null, history:null, summary:null,
 		now:Math.floor(Date.now()/1000), requestId:randomUUID()
 	};
 	if (section === 'watches') {
 		result.watches = sanitizeWatches(await call<{items:Watch[]}>('outcomes','watches').catch(() => null));
 		return result;
 	}
+	if (section === 'coverage') {
+		const overview = await call<Summary>('outcomes','summary').catch(() => null);
+		if (Array.isArray(overview?.coverage)) result.summary = overview;
+		return result;
+	}
+	if (section === 'detail') {
+		if (validId(id)) {
+			// Missing history must not make individual updates unavailable.
+			const [item, history] = await Promise.all([
+				call<Finding>('outcomes','get',{id}).catch(() => null),
+				call<{items:Signal[]}>('outcomes','history',{id}).catch(() => null)
+			]);
+			if (item?.id === id) result.page = {items:[item],total:1};
+			if (Array.isArray(history?.items)) result.history = history.items;
+		}
+		return result;
+	}
 
-	// Missing coverage, watches, or history must not make work or individual updates unavailable.
-	const watchesRequest = section !== 'coverage' ? call<{items:Watch[]}>('outcomes','watches').catch(() => null) : null;
-	const summary = section === 'detail' ? null : call<Summary>('outcomes','summary').catch(() => null);
-	if (section === 'detail' && validId(id)) {
-		const [item, history] = await Promise.all([
-			call<Finding>('outcomes','get',{id}).catch(() => null),
-			call<{items:Signal[]}>('outcomes','history',{id}).catch(() => null)
-		]);
-		if (item?.id === id) result.page = {items:[item],total:1};
-		if (Array.isArray(history?.items)) result.history = history.items;
-	} else if (section !== 'detail' && section !== 'coverage') {
-		const limit = today ? 3 : 100;
-		const page = await call<{items:Finding[];total:number}>('outcomes','list',{
-			limit, ...(workId ? {work_id:workId} : {}), ...(section === 'all' ? {all:true} : {}), ...(feed ? {feed} : {})
-		}).catch(() => null);
-		if (Array.isArray(page?.items)) result.page = {items:page.items.slice(0,limit),total:page.total};
-	}
-	const [overview, watches] = await Promise.all([summary,watchesRequest]);
-	const sanitizedWatches = sanitizeWatches(watches);
-	if (sanitizedWatches) {
-		result.watches = sanitizedWatches;
-		if (today) result.proposedCount = sanitizedWatches.filter(w => w.state === 'proposed').length;
-	}
-	if (Array.isArray(overview?.coverage)) result.summary = overview;
+	const limit = today ? 3 : 100;
+	const page = await call<{items:Finding[];total:number;coverage?:CoverageStatus[];proposed_count?:number}>('outcomes','list',{
+		limit, include_status:true, ...(workId ? {work_id:workId} : {}), ...(section === 'all' ? {all:true} : {}), ...(feed ? {feed} : {})
+	}).catch(() => null);
+	if (Array.isArray(page?.items)) result.page = {items:page.items.slice(0,limit),total:page.total};
+	if (Array.isArray(page?.coverage)) result.coverage = page.coverage;
+	if (today && typeof page?.proposed_count === 'number') result.proposedCount = page.proposed_count;
 	return result;
 }
 

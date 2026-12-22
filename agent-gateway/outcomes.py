@@ -392,6 +392,8 @@ def _public(row, compact=False):
     body = json.loads(row["body"])
     if "coverage" in row.keys():
         body["coverage"] = row["coverage"]
+    if "watch_title" in row.keys() and row["watch_title"] is not None:
+        body["watch_title"] = row["watch_title"]
     if compact:
         body.pop("prepared", None)
         body["reason"] = body["reason"][:240]
@@ -451,7 +453,7 @@ def _mark(db, actor, args, now, *, receipt=False):
     return True
 
 
-def _list(db, args, now, *, brief=False, compact=False):
+def _list(db, args, now, *, brief=False, compact=False, include_status=False):
     limit = _count(args.get("limit", 3 if brief else 30), 3 if brief else 100)
     where = ["f.state!='withdrawn'", "(f.expires IS NULL OR f.expires>?)"]
     bind = [now]
@@ -502,21 +504,48 @@ def _list(db, args, now, *, brief=False, compact=False):
         where.append("lower(json_extract(f.body,'$.project'))=lower(?)")
         bind.append(_text(args["project"], 150, True))
     # Only explicit preference signals influence ranking. No inferred dislike from silence.
+    ctes.append(
+        f"""page AS (
+        SELECT f.*, CASE WHEN c.state='ok' AND c.checked<=? THEN 'stale' ELSE c.state END AS coverage,
+        count(*) OVER () AS n,
+        (f.priority=5) AS _p5,
+        f.priority+coalesce(t.adjustment,0) AS _score
+        FROM findings f
+        JOIN coverage c ON c.feed=f.feed LEFT JOIN feedback t ON t.feed=f.feed
+        WHERE {" AND ".join(where)}
+        ORDER BY (f.priority=5) DESC, f.priority+coalesce(t.adjustment,0) DESC, f.changed DESC, f.id LIMIT ?)"""
+    )
     rows = db.execute(
         f"""
         WITH {", ".join(ctes)}
-        SELECT f.*, CASE WHEN c.state='ok' AND c.checked<=? THEN 'stale' ELSE c.state END AS coverage,
-        count(*) OVER () AS n FROM findings f
-        JOIN coverage c ON c.feed=f.feed LEFT JOIN feedback t ON t.feed=f.feed
-        WHERE {" AND ".join(where)}
-        ORDER BY (f.priority=5) DESC, f.priority+coalesce(t.adjustment,0) DESC, f.changed DESC, f.id LIMIT ?
+        SELECT p.*, json_extract(w.spec, '$.title') AS watch_title
+        FROM page p
+        LEFT JOIN watches w ON w.id=p.watch_id AND w.state!='dismissed'
+        ORDER BY p._p5 DESC, p._score DESC, p.changed DESC, p.id
     """,
         (*cte_bind, now - 7200, *bind, limit),
     ).fetchall()
-    return {
+    result = {
         "items": [_public(row, compact or brief) for row in rows],
         "total": rows[0]["n"] if rows else 0,
     }
+    if include_status and not brief:
+        result["coverage"] = [
+            {
+                "feed": row["feed"],
+                "state": "stale"
+                if row["state"] == "ok" and row["checked"] <= now - 7200
+                else row["state"],
+                "checked": row["checked"],
+            }
+            for row in db.execute(
+                "SELECT feed, state, checked FROM coverage ORDER BY feed"
+            )
+        ]
+        result["proposed_count"] = db.execute(
+            "SELECT count(*) FROM watches WHERE state='proposed'"
+        ).fetchone()[0]
+    return result
 
 
 def _reserve(db, actor, args, now):
@@ -632,12 +661,17 @@ def run(path, actor, action, args, *, now=None):
                 now,
                 brief=action == "brief",
                 compact=args.get("compact") is True,
+                include_status=action == "list" and args.get("include_status") is True,
             )
         if action == "get":
             row = db.execute(
-                """SELECT f.*, CASE WHEN c.state='ok' AND c.checked<=? THEN 'stale' ELSE c.state END AS coverage
-                  FROM findings f JOIN coverage c ON f.feed=c.feed WHERE id=? AND f.state!='withdrawn'
-                  AND (expires IS NULL OR expires>?)""",
+                """SELECT f.*, CASE WHEN c.state='ok' AND c.checked<=? THEN 'stale' ELSE c.state END AS coverage,
+                          json_extract(w.spec, '$.title') AS watch_title
+                   FROM findings f
+                   JOIN coverage c ON f.feed=c.feed
+                   LEFT JOIN watches w ON w.id=f.watch_id AND w.state!='dismissed'
+                   WHERE f.id=? AND f.state!='withdrawn'
+                   AND (f.expires IS NULL OR f.expires>?)""",
                 (now - 7200, _id(args["id"]), now),
             ).fetchone()
             if not row:

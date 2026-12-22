@@ -8,20 +8,20 @@
 	import Watches from './Watches.svelte';
 	import OutcomeSources from './OutcomeSources.svelte';
 	import CoverageMetrics from './CoverageMetrics.svelte';
-	import { outcomeUrl, timestamp, type Coverage, type OutcomePage } from './outcomes';
+	import { outcomeUrl, timestamp, type CoverageStatus, type OutcomePage } from './outcomes';
 
 	let { data }: { data: OutcomePage } = $props();
 	const enhancePersonalForm = createPersonalEnhancer();
 	const duration = $derived(prefersReducedMotion.current ? 0 : 180);
 	const today = $derived(data.section === 'today');
 	const detail = $derived(data.section === 'detail');
-	const feeds = $derived(data.summary?.coverage ?? []);
-	const watchTitles = $derived(new Map((data.watches ?? []).map(watch => [watch.id, watch.title])));
+	const coverageFeeds = $derived(data.summary?.coverage ?? []);
+	const feeds = $derived(data.coverage ?? data.summary?.coverage ?? []);
 	const sections = [['open','Open'], ['all','All updates'], ['watches','Watches'], ['coverage','Coverage']];
 	const heading = $derived(today ? 'Needs attention' : detail ? 'Review update' : data.section === 'all' ? 'All updates' : 'Open updates');
 	const link = 'inline-flex min-h-10 items-center gap-1 text-sm font-medium text-primary-300 underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-primary-400';
 
-	function status(feed?: Coverage) {
+	function status(feed?: CoverageStatus) {
 		if (!feed) return 'Unknown';
 		if (feed.state !== 'ok') return feed.state;
 		return feed.checked > data.now - 7200 ? 'Current' : 'Stale';
@@ -48,7 +48,7 @@
 				<p role="status" class="my-5 text-sm text-warning-300">Coverage is unavailable.</p>
 			{:else}
 				<div class="mt-5 divide-y divide-surface-800 border-y border-surface-800">
-					{#each feeds as feed}
+					{#each coverageFeeds as feed}
 						<article class="py-4 text-sm text-surface-300">
 							<div class="flex flex-wrap items-center justify-between gap-2">
 								<h3 class="text-base font-semibold text-surface-100 capitalize">{feed.feed === 'accounting' ? 'Farin accounting' : feed.feed}</h3>
@@ -140,7 +140,7 @@
 							{/if}
 							<div class="flex flex-wrap items-center gap-x-5 gap-y-1">
 								<OutcomeSources title={item.title} evidence={item.evidence} feed={item.feed} workId={item.work_id}
-									watchId={item.watch_id} watchTitle={item.watch_id ? watchTitles.get(item.watch_id) : undefined} />
+									watchId={item.watch_id} watchTitle={item.watch_title ?? undefined} />
 								{#if !detail}
 									<form method="POST" use:enhance={enhancePersonalForm}>
 										<input type="hidden" name="intent" value="outcomeMark" />
