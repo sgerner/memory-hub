@@ -117,7 +117,6 @@
 						<article class="min-w-0 space-y-2.5 p-4 sm:px-6 sm:py-5" in:fly={{y:8,duration,delay:duration ? Math.min(i,3)*40 : 0}}>
 							<div class="flex flex-wrap items-center gap-2 text-xs text-surface-300">
 								<span class="badge preset-tonal-primary capitalize">{item.feed}</span>
-								<span class="badge preset-tonal">{item.watch_id ? 'Watch' : 'Automatic'}</span>
 								{#if item.priority === 5}<span class="badge preset-tonal-warning">High priority</span>{/if}
 								{#if coverage !== 'Current'}<span class="badge preset-tonal-warning">Coverage · {coverage}</span>{/if}
 								{#if item.state !== 'ready'}<span class="badge preset-tonal capitalize">{item.state}</span>{/if}

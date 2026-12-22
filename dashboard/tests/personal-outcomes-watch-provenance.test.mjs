@@ -280,7 +280,7 @@ async function startDashboard(t, options = {}) {
 	return { baseUrl, serverLog: () => Buffer.concat(stderr).toString() };
 }
 
-test('Outcomes render Watch/Automatic badges, watch provenance links across feeds and views, and strip routine queries', async (t) => {
+test('Outcomes render watch provenance links across feeds and views, and strip routine queries', async (t) => {
 	const { baseUrl, serverLog } = await startDashboard(t);
 
 	// 1. Open view: all 5 watch-backed feeds + automatic finding
@@ -294,7 +294,7 @@ test('Outcomes render Watch/Automatic badges, watch provenance links across feed
 	assert.doesNotMatch(openHtml, /OPAQUE_SECRET_ROUTINE_KEY_999/);
 	assert.doesNotMatch(openHtml, /OPAQUE_SECRET_ACCOUNTING_KEY_888/);
 
-	// Watch-backed findings across all 5 feeds render Watch badge and anchor link to #watch-<id>
+	// Watch-backed findings across all 5 feeds render an anchor link to #watch-<id>
 	for (const [watchId, watchTitle] of [
 		['watch-renewal-1', 'Q4 vendor renewal'],
 		['watch-decision-1', 'API gateway migration sign-off'],
@@ -307,8 +307,6 @@ test('Outcomes render Watch/Automatic badges, watch provenance links across feed
 			new RegExp(`href="/personal\\?view=Outcomes&amp;section=watches#watch-${watchId}"[^>]*>\\s*Watch: ${watchTitle}`)
 		);
 	}
-	assert.match(openHtml, /<span class="badge preset-tonal">Watch<\/span>/);
-	assert.match(openHtml, /<span class="badge preset-tonal">Automatic<\/span>/);
 
 	// Automatic finding omits any watch link
 	const autoIdx = openHtml.indexOf('API rate limit policy moved to approved');
@@ -337,13 +335,12 @@ test('Outcomes render Watch/Automatic badges, watch provenance links across feed
 	assert.match(todayHtml, /href="\/personal\?view=Outcomes&amp;section=watches#watch-watch-renewal-1"[^>]*>\s*Watch: Q4 vendor renewal/);
 	assert.doesNotMatch(todayHtml, /OPAQUE_SECRET_ROUTINE_KEY_999/);
 
-	// 4. Detail view renders watch link for watch-backed finding and Automatic with no watch link for automatic finding
+	// 4. Detail view renders watch link for watch-backed finding and no watch link for automatic finding
 	const detailWatchRes = await fetch(`${baseUrl}/personal?view=Outcomes&item=f-renewal`, {
 		headers: { authorization: authHeader }
 	});
 	assert.equal(detailWatchRes.status, 200, serverLog());
 	const detailWatchHtml = await detailWatchRes.text();
-	assert.match(detailWatchHtml, /<span class="badge preset-tonal">Watch<\/span>/);
 	assert.match(detailWatchHtml, /href="\/personal\?view=Outcomes&amp;section=watches#watch-watch-renewal-1"[^>]*>\s*Watch: Q4 vendor renewal/);
 
 	const detailAutoRes = await fetch(`${baseUrl}/personal?view=Outcomes&item=f-automatic`, {
@@ -351,7 +348,6 @@ test('Outcomes render Watch/Automatic badges, watch provenance links across feed
 	});
 	assert.equal(detailAutoRes.status, 200, serverLog());
 	const detailAutoHtml = await detailAutoRes.text();
-	assert.match(detailAutoHtml, /<span class="badge preset-tonal">Automatic<\/span>/);
 	assert.doesNotMatch(detailAutoHtml, /section=watches#watch-/);
 
 	// 5. Watches section renders anchor ids, target highlight classes, and Proposed by <actor>
@@ -393,7 +389,6 @@ test('Outcomes degrade gracefully to fallback Inspect watch link when outcomes.w
 		assert.equal(res.status, 200, `${urlPath}: ${serverLog()}`);
 		const html = await res.text();
 		assert.match(html, /Cloudflare enterprise contract renewal window opens/, urlPath);
-		assert.match(html, /<span class="badge preset-tonal">Watch<\/span>/, urlPath);
 		assert.match(
 			html,
 			/href="\/personal\?view=Outcomes&amp;section=watches#watch-watch-renewal-1"[^>]*>\s*Inspect watch/,
