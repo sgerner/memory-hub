@@ -47,7 +47,7 @@ type Row = {
 	body?: {name:string; root:string; operation:string; content:string; expectedSha256?:string};
 };
 type ReviewResult = {item?: Row; accept_result?: unknown};
-type Result = {outcomes?: Record<string,number>; subscriptions?: Row[]; items?: Row[]; results?: Row[]; id?: string; partial?: boolean; status?: string; unresolved?: number; as_of_utc?: string; total?: number; expired?: number;
+type Result = {outcomes?: Record<string,number>; subscriptions?: Row[]; items?: Row[]; results?: Row[]; id?: string; partial?: boolean; degraded?: boolean; embedding_fallback?: boolean; failed_categories?: string[]; timed_out_categories?: string[]; status?: string; unresolved?: number; as_of_utc?: string; total?: number; expired?: number;
 	explanation?: RecallExplanation | null;
 	calls?: number; abstained?: number; p95_ms?: number; bytes?: number; ratings?: Record<string,number>};
 type ChronicleResult = { items?: ChronicleVersion[] };

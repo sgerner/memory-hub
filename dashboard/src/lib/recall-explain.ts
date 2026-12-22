@@ -63,6 +63,21 @@ export type RecallExplanation = {
 	scope?: RecallScope | null;
 	dropped?: RecallDroppedCounts | null;
 	focus?: FocusExplanation | null;
+	failed_categories?: ReadonlyArray<unknown> | null;
+	timed_out_categories?: ReadonlyArray<unknown> | null;
+};
+
+export type RecallDegradationInput = {
+	partial?: boolean | null;
+	degraded?: boolean | null;
+	embedding_fallback?: boolean | null;
+	failed_categories?: ReadonlyArray<unknown> | null;
+	timed_out_categories?: ReadonlyArray<unknown> | null;
+};
+
+export type RecallDegradationSummary = {
+	headline: string;
+	reasons: string[];
 };
 
 export type RecallMemory = {
@@ -174,29 +189,75 @@ function normalizeMatchSource(value: unknown, hasVectorDistance: boolean): strin
 	return hasVectorDistance ? 'vector' : 'lexical';
 }
 
+function cleanCategoryKeys(rawCategories: ReadonlyArray<unknown> | null | undefined): string[] {
+	if (!Array.isArray(rawCategories)) return [];
+	const seen = new Set<string>();
+	const unique: string[] = [];
+	for (const raw of rawCategories) {
+		if (typeof raw !== 'string') continue;
+		const trimmed = raw.trim();
+		if (!trimmed || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		unique.push(trimmed);
+	}
+	return unique;
+}
+
+function formatCategoryLabels(keys: string[]): string {
+	return keys.map((cat) => CATEGORY_LABELS[cat] ?? cat).join(', ');
+}
+
+export function formatRecallDegradation(
+	input: RecallDegradationInput | null | undefined
+): RecallDegradationSummary | null {
+	if (!input || typeof input !== 'object') return null;
+
+	const failed = cleanCategoryKeys(input.failed_categories);
+	const timedOut = cleanCategoryKeys(input.timed_out_categories);
+	const embeddingFallback = Boolean(input.embedding_fallback);
+	const degraded = Boolean(input.degraded);
+	const partial = Boolean(input.partial);
+
+	if (!partial && !degraded && !embeddingFallback && failed.length === 0 && timedOut.length === 0) {
+		return null;
+	}
+
+	const reasons: string[] = [];
+	if (embeddingFallback) {
+		reasons.push('Lexical fallback (embeddings unavailable)');
+	}
+	if (failed.length > 0) {
+		reasons.push(`Failed: ${formatCategoryLabels(failed)}`);
+	}
+	if (timedOut.length > 0) {
+		reasons.push(`Timed out: ${formatCategoryLabels(timedOut)}`);
+	}
+	if (reasons.length === 0) {
+		reasons.push('Results may be incomplete');
+	}
+
+	return {
+		headline: 'Recall degraded',
+		reasons
+	};
+}
+
 function formatScope(scope: RecallScope | null | undefined): string | undefined {
 	if (!scope || typeof scope !== 'object') return undefined;
 
 	const parts: string[] = [];
 
 	if (Array.isArray(scope.categories)) {
-		const seen = new Set<string>();
-		const unique: string[] = [];
-		for (const raw of scope.categories) {
-			if (typeof raw !== 'string') continue;
-			const trimmed = raw.trim();
-			if (!trimmed || seen.has(trimmed)) continue;
-			seen.add(trimmed);
-			unique.push(trimmed);
-		}
+		const unique = cleanCategoryKeys(scope.categories);
 		if (unique.length > 0) {
+			const seen = new Set(unique);
 			const hasAllKnown =
 				unique.length === ALL_CATEGORY_KEYS.length &&
 				ALL_CATEGORY_KEYS.every((key) => seen.has(key));
 			if (hasAllKnown) {
 				parts.push('All categories');
 			} else {
-				parts.push(unique.map((cat) => CATEGORY_LABELS[cat] ?? cat).join(', '));
+				parts.push(formatCategoryLabels(unique));
 			}
 		}
 	}
@@ -233,7 +294,8 @@ function formatDrops(dropped: RecallDroppedCounts | null | undefined): DropDiagn
 }
 
 export function formatRecallDiagnostics(
-	explanation: RecallExplanation | null | undefined
+	explanation: RecallExplanation | null | undefined,
+	context?: Pick<RecallDegradationInput, 'failed_categories' | 'timed_out_categories'> | null
 ): DiagnosticsSummary | null {
 	if (!explanation || typeof explanation !== 'object') return null;
 
@@ -263,6 +325,18 @@ export function formatRecallDiagnostics(
 	if (explanation.embedding_fallback) warnings.push('Lexical fallback');
 	if (explanation.lexical_timed_out) warnings.push('Lexical timeout');
 	if (explanation.budget_timed_out) warnings.push('Budget timeout');
+	const failedCategories = cleanCategoryKeys(
+		context?.failed_categories ?? explanation.failed_categories
+	);
+	const timedOutCategories = cleanCategoryKeys(
+		context?.timed_out_categories ?? explanation.timed_out_categories
+	);
+	if (failedCategories.length > 0) {
+		warnings.push(`Failed: ${formatCategoryLabels(failedCategories)}`);
+	}
+	if (timedOutCategories.length > 0) {
+		warnings.push(`Timed out: ${formatCategoryLabels(timedOutCategories)}`);
+	}
 
 	const scope = formatScope(explanation.scope);
 	const drops = formatDrops(explanation.dropped);

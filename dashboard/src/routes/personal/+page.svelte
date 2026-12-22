@@ -15,8 +15,10 @@
 		formatChronicleSubtitle,
 		normalizeChronicleItems
 	} from '$lib/chronicle-lineage';
+	import Icon from '$lib/Icon.svelte';
 	import {
 		formatFocusDiagnostics,
+		formatRecallDegradation,
 		formatRecallDiagnostics,
 		formatScoreBreakdown,
 		resolveRowScore
@@ -72,8 +74,11 @@
 			: null
 	);
 
+	const askDegradation = $derived(
+		data.view === 'Ask' && activeAnswer ? formatRecallDegradation(activeAnswer) : null
+	);
 	const askExplanation = $derived(data.view === 'Ask' ? activeAnswer?.explanation : null);
-	const recallDiagnostics = $derived(formatRecallDiagnostics(askExplanation));
+	const recallDiagnostics = $derived(formatRecallDiagnostics(askExplanation, activeAnswer));
 	const focusDiagnostics = $derived(formatFocusDiagnostics(askExplanation?.focus));
 	const diagnosticsSummaryText = $derived(
 		[recallDiagnostics?.summary, recallDiagnostics?.scope, focusDiagnostics?.summary]
@@ -380,7 +385,25 @@
 				<button class="btn preset-filled-primary-500 w-full text-sm sm:w-auto">{data.view==='Ask'?'Search':'Watch topic'}</button>
 			</form>
 		{/if}
-		{#if activeAnswer?.partial}<p class="mb-4 border-l-2 border-warning-400 pl-4 text-sm text-surface-300">Some sources did not respond.</p>{/if}
+		{#if askDegradation}
+			<div
+				role="status"
+				data-testid="ask-degradation"
+				class="mb-4 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-warning-500/25 border-l-2 border-l-warning-400 bg-warning-500/10 px-4 py-3 text-sm"
+			>
+				<div class="flex items-center gap-2 font-medium text-warning-300">
+					<Icon name="warning" size={18} />
+					<span>{askDegradation.headline}</span>
+				</div>
+				<div class="flex flex-wrap items-center gap-2">
+					{#each askDegradation.reasons as reason}
+						<span class="badge border border-warning-500/30 bg-surface-900/70 text-surface-200">
+							{reason}
+						</span>
+					{/each}
+				</div>
+			</div>
+		{/if}
 		{#if data.view==='Ask' && hasDiagnostics}
 			<div class="flex flex-wrap items-center justify-between gap-3 pb-4" data-testid="ask-diagnostics">
 				{#if diagnosticsSummaryText}
