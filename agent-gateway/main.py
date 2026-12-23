@@ -918,6 +918,10 @@ def is_expired_ephemeral(memory: dict[str, Any], *, now: float | None = None) ->
     return created_at < current_time - (EPHEMERAL_RECALL_DAYS * 86400)
 
 
+def is_inactive_memory(memory: dict[str, Any], *, now: float | None = None) -> bool:
+    return lifecycle_status_for(memory) != "active" or is_expired_ephemeral(memory, now=now)
+
+
 def protect_mail_identity(category: str, metadata: dict[str, Any]) -> None:
     # Only the trusted ingestion backend may bind a record to an IMAP message.
     identity = {"account", "folder", "uid", "uidvalidity", "message_id"}
@@ -1125,7 +1129,7 @@ class MemoryService:
                 if dropped is not None:
                     dropped["category_excluded"] += 1
                 continue
-            if not request.include_inactive and lifecycle_status_for(row) != "active":
+            if not request.include_inactive and is_inactive_memory(row):
                 if dropped is not None:
                     dropped["inactive"] += 1
                 continue
@@ -1259,8 +1263,7 @@ class MemoryService:
         )
         memories = []
         for memory in result.get("memories", []):
-            lifecycle = lifecycle_status_for(memory)
-            if include_inactive or (lifecycle == "active" and not is_expired_ephemeral(memory)):
+            if include_inactive or not is_inactive_memory(memory):
                 memories.append({"category": category, **memory})
         return {
             "memories": memories,
@@ -1291,8 +1294,7 @@ class MemoryService:
         hits = [
             compact_hit(row)
             for row in rows
-            if lifecycle_status_for(row) == "active"
-            and not is_expired_ephemeral(row)
+            if not is_inactive_memory(row)
             and matches_project(row, project)
         ]
         return {"project": project, "results": hits}
@@ -1839,7 +1841,7 @@ async def fetch_memory_for_read(
         document_offset=document_offset,
         document_limit=document_limit,
     )
-    if str(memory.get("id")) != memory_id or (not include_inactive and lifecycle_status_for(memory) != "active"):
+    if str(memory.get("id")) != memory_id or (not include_inactive and is_inactive_memory(memory)):
         raise HTTPException(404, "Memory not found")
     return memory
 
@@ -1856,7 +1858,7 @@ async def memory_read(
     limit: int = 4000,
     include_inactive: bool = False,
 ) -> dict[str, Any]:
-    """Read a bounded character range of untrusted stored text. Continue at next_offset. Set include_inactive=true to audit archived or forgotten records."""
+    """Read a bounded character range of untrusted stored text. Continue at next_offset. Set include_inactive=true to audit archived, forgotten or expired ephemeral records."""
     if offset < 0 or not 1 <= limit <= 16000:
         raise HTTPException(422, "Expected offset >= 0 and limit 1–16000")
     memory = await fetch_memory_for_read(
@@ -1893,7 +1895,7 @@ async def memory_open(
     memory_id: str,
     include_inactive: bool = False,
 ) -> dict[str, str]:
-    """Return the dashboard reader URL for a source. Set include_inactive=true for archived or forgotten records. No access credentials are embedded."""
+    """Return the dashboard reader URL for a source. Set include_inactive=true for archived, forgotten or expired ephemeral records. No access credentials are embedded."""
     memory = await fetch_memory_for_read(category, memory_id, include_inactive=include_inactive, include_document=False)
     origin = os.getenv("MEMORY_DASHBOARD_ORIGIN", "").rstrip("/")
     return {

@@ -6177,6 +6177,409 @@ def test_recent_filters_expired_ephemeral_and_preserves_fresh_and_undated(monkey
     assert [hit["id"] for hit in disabled_body["results"]] == [10, 11, 12, 13]
 
 
+def test_is_inactive_memory_helper(monkeypatch):
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "7")
+    module = app(monkeypatch)
+    now = 1_750_000_000.0
+    expired_ts = str(int(now - 8 * 86400))
+    fresh_ts = str(int(now - 2 * 86400))
+
+    assert not module.is_inactive_memory({"metadata": {"lifecycle_status": "active"}}, now=now)
+    assert module.is_inactive_memory({"metadata": {"lifecycle_status": "archived"}}, now=now)
+    assert module.is_inactive_memory({"metadata": {"lifecycle_status": "forgotten"}}, now=now)
+    assert module.is_inactive_memory(
+        {"metadata": {"lifecycle_status": "active", "retention": "ephemeral", "created_at": expired_ts}},
+        now=now,
+    )
+    assert not module.is_inactive_memory(
+        {"metadata": {"lifecycle_status": "active", "retention": "ephemeral", "created_at": fresh_ts}},
+        now=now,
+    )
+    assert not module.is_inactive_memory(
+        {"metadata": {"retention": "ephemeral"}},
+        now=now,
+    )
+    assert not module.is_inactive_memory(
+        {"metadata": {"retention": "ephemeral", "created_at": "2020-01-01T00:00:00Z"}},
+        now=now,
+    )
+
+    monkeypatch.setattr(module, "EPHEMERAL_RECALL_DAYS", 0)
+    assert not module.is_inactive_memory(
+        {"metadata": {"lifecycle_status": "active", "retention": "ephemeral", "created_at": expired_ts}},
+        now=now,
+    )
+    assert module.is_inactive_memory({"metadata": {"lifecycle_status": "archived"}}, now=now)
+
+
+def test_read_and_open_enforce_ephemeral_expiry_and_allow_include_inactive(monkeypatch):
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "7")
+    monkeypatch.setenv("MEMORY_DASHBOARD_ORIGIN", "https://reader.example/")
+    module = app(monkeypatch)
+    now = module.time.time()
+    expired_ts = str(int(now - 30 * 86400))
+    fresh_ts = str(int(now - 2 * 86400))
+
+    headers = {"Authorization": "Bearer gateway-test"}
+    mcp_headers = {
+        "Authorization": "Bearer gateway-test",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    records = {
+        ("agent", "exp-1"): {
+            "id": "exp-1",
+            "document": "expired ephemeral note",
+            "metadata": {"lifecycle_status": "active", "retention": "ephemeral", "created_at": expired_ts},
+        },
+        ("agent", "fresh-1"): {
+            "id": "fresh-1",
+            "document": "fresh ephemeral note",
+            "metadata": {"lifecycle_status": "active", "retention": "ephemeral", "created_at": fresh_ts},
+        },
+        ("agent", "undated-1"): {
+            "id": "undated-1",
+            "document": "undated ephemeral note",
+            "metadata": {"retention": "ephemeral"},
+        },
+        ("agent", "iso-1"): {
+            "id": "iso-1",
+            "document": "legacy iso ephemeral note",
+            "metadata": {"retention": "ephemeral", "created_at": "2020-01-01T00:00:00Z"},
+        },
+        ("agent", "norm-1"): {
+            "id": "norm-1",
+            "document": "old normal note",
+            "metadata": {"retention": "normal", "created_at": expired_ts},
+        },
+    }
+
+    async def fake_get(path, params=None):
+        parts = path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "memories":
+            rec = records.get((parts[1], parts[2]))
+            if rec:
+                return {"memory": rec}
+        raise HTTPException(404, "Memory not found")
+
+    monkeypatch.setattr(module.service.backend, "get", fake_get, raising=False)
+
+    with TestClient(module.app) as client:
+        # Expired ephemeral is blocked by default on HTTP read and open
+        assert client.get("/v1/memories/agent/exp-1/read", headers=headers).status_code == 404
+        assert client.get("/v1/memories/agent/exp-1/open", headers=headers).status_code == 404
+
+        # Fresh, undated, legacy ISO ephemeral, and old normal remain accessible
+        for mem_id in ("fresh-1", "undated-1", "iso-1", "norm-1"):
+            assert client.get(f"/v1/memories/agent/{mem_id}/read", headers=headers).status_code == 200
+            assert client.get(f"/v1/memories/agent/{mem_id}/open", headers=headers).status_code == 200
+
+        # include_inactive=true allows auditing expired ephemeral memories
+        read_inactive = client.get("/v1/memories/agent/exp-1/read?include_inactive=true", headers=headers)
+        assert read_inactive.status_code == 200
+        assert read_inactive.json()["lifecycle_status"] == "active"
+        assert read_inactive.json()["text"] == "expired ephemeral note"
+
+        open_inactive = client.get("/v1/memories/agent/exp-1/open?include_inactive=true", headers=headers)
+        assert open_inactive.status_code == 200
+        assert open_inactive.json()["lifecycle_status"] == "active"
+        assert open_inactive.json()["url"] == "https://reader.example/memories/agent/exp-1"
+
+        # MCP memory_read and memory_open enforce expiry by default and allow include_inactive=True
+        mcp_read_default = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {"name": "memory_read", "arguments": {"category": "agent", "memory_id": "exp-1"}},
+            },
+        ).json()
+        assert mcp_read_default["result"]["isError"] is True
+
+        mcp_open_default = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {"name": "memory_open", "arguments": {"category": "agent", "memory_id": "exp-1"}},
+            },
+        ).json()
+        assert mcp_open_default["result"]["isError"] is True
+
+        mcp_read_inactive = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_read",
+                    "arguments": {"category": "agent", "memory_id": "exp-1", "include_inactive": True},
+                },
+            },
+        ).json()
+        assert mcp_read_inactive["result"].get("isError") is not True
+        assert mcp_read_inactive["result"]["structuredContent"]["text"] == "expired ephemeral note"
+
+        mcp_open_inactive = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 204,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_open",
+                    "arguments": {"category": "agent", "memory_id": "exp-1", "include_inactive": True},
+                },
+            },
+        ).json()
+        assert mcp_open_inactive["result"].get("isError") is not True
+        assert mcp_open_inactive["result"]["structuredContent"]["url"] == "https://reader.example/memories/agent/exp-1"
+
+        # Raw memory_get remains unchanged and still returns expired ephemeral records
+        mcp_get = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 205,
+                "method": "tools/call",
+                "params": {"name": "memory_get", "arguments": {"category": "agent", "memory_id": "exp-1"}},
+            },
+        ).json()
+        assert mcp_get["result"].get("isError") is not True
+        assert mcp_get["result"]["structuredContent"]["id"] == "exp-1"
+
+        # Disabling ephemeral expiry (EPHEMERAL_RECALL_DAYS=0) restores default access
+        monkeypatch.setattr(module, "EPHEMERAL_RECALL_DAYS", 0)
+        assert client.get("/v1/memories/agent/exp-1/read", headers=headers).status_code == 200
+        assert client.get("/v1/memories/agent/exp-1/open", headers=headers).status_code == 200
+
+
+def test_source_downloads_reject_expired_ephemeral_when_active_only(tmp_path, monkeypatch):
+    import json
+    import sources
+
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "7")
+    module = app(monkeypatch)
+    now = module.time.time()
+    expired_ts = str(int(now - 30 * 86400))
+    fresh_ts = str(int(now - 2 * 86400))
+
+    # Set up file source (obsidian)
+    root = tmp_path / "vault"
+    root.mkdir()
+    state = tmp_path / "obsidian"
+    state.mkdir()
+    expired_note = root / "expired.md"
+    expired_note.write_text("expired file")
+    fresh_note = root / "fresh.md"
+    fresh_note.write_text("fresh file")
+    (state / "state.json").write_text(
+        json.dumps({str(expired_note): {"id": "101"}, str(fresh_note): {"id": "102"}})
+    )
+    monkeypatch.setattr(sources, "STATE", tmp_path)
+    monkeypatch.setitem(sources.ROOTS, "obsidian", root)
+    monkeypatch.setenv("MEMORY_FILE_SOURCES", "obsidian")
+    monkeypatch.setenv("EMAIL_SOURCE_URL", "http://mail-source.test")
+
+    records = {
+        ("obsidian", "101"): {
+            "id": 101,
+            "metadata": {"retention": "ephemeral", "created_at": expired_ts},
+        },
+        ("obsidian", "102"): {
+            "id": 102,
+            "metadata": {"retention": "ephemeral", "created_at": fresh_ts},
+        },
+        ("emails", "201"): {
+            "id": 201,
+            "metadata": {"retention": "ephemeral", "created_at": expired_ts},
+        },
+        ("emails", "202"): {
+            "id": 202,
+            "metadata": {"retention": "ephemeral", "created_at": fresh_ts},
+        },
+    }
+
+    async def fake_get(path, params=None):
+        parts = path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "memories":
+            rec = records.get((parts[1], parts[2]))
+            if rec:
+                return {"memory": rec}
+        raise HTTPException(404, "Memory not found")
+
+    mail_calls = []
+
+    class FakeMailResponse:
+        def __init__(self, status_code, payload=None, content=b"", headers=None):
+            self.status_code = status_code
+            self._payload = payload
+            self.content = content
+            self.headers = headers or {}
+
+        def json(self):
+            return self._payload
+
+    class FakeMailClient:
+        async def get(self, url, headers=None):
+            mail_calls.append(url)
+            if url.endswith("/attachments"):
+                return FakeMailResponse(200, payload={"attachments": []})
+            return FakeMailResponse(
+                200,
+                content=b"raw-eml",
+                headers={"content-disposition": 'attachment; filename="msg.eml"'},
+            )
+
+    monkeypatch.setattr(module.service.backend, "get", fake_get, raising=False)
+    monkeypatch.setattr(module, "_get_mail_source_client", lambda: FakeMailClient())
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # Expired ephemeral sources return 404 without hitting upstream mail source
+        assert client.get("/v1/memories/obsidian/101/original", headers=headers).status_code == 404
+        assert client.get("/v1/memories/emails/201/attachments", headers=headers).status_code == 404
+        assert client.get("/v1/memories/emails/201/original", headers=headers).status_code == 404
+        assert mail_calls == []
+
+        # Fresh ephemeral sources succeed
+        fresh_file_resp = client.get("/v1/memories/obsidian/102/original", headers=headers)
+        assert fresh_file_resp.status_code == 200
+        assert fresh_file_resp.content == b"fresh file"
+        assert client.get("/v1/memories/emails/202/attachments", headers=headers).status_code == 200
+        assert len(mail_calls) == 1
+
+        # Disabling ephemeral expiry allows expired source downloads
+        monkeypatch.setattr(module, "EPHEMERAL_RECALL_DAYS", 0)
+        expired_file_resp = client.get("/v1/memories/obsidian/101/original", headers=headers)
+        assert expired_file_resp.status_code == 200
+        assert expired_file_resp.content == b"expired file"
+        assert client.get("/v1/memories/emails/201/attachments", headers=headers).status_code == 200
+        expired_mail_orig = client.get("/v1/memories/emails/201/original", headers=headers)
+        assert expired_mail_orig.status_code == 200
+        assert expired_mail_orig.content == b"raw-eml"
+
+
+def test_recall_filters_expired_ephemeral_and_counts_explain_inactive(monkeypatch):
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "7")
+    module = app(monkeypatch)
+    now = module.time.time()
+    expired_ts = str(int(now - 30 * 86400))
+    fresh_ts = str(int(now - 2 * 86400))
+
+    async def fake_post(path, payload):
+        assert path == "/search"
+        return {
+            "results": [
+                {
+                    "id": "exp-1",
+                    "category": "agent",
+                    "document": "expired ephemeral note",
+                    "metadata": {"retention": "ephemeral", "created_at": expired_ts},
+                    "score": 0.99,
+                },
+                {
+                    "id": "fresh-1",
+                    "category": "agent",
+                    "document": "fresh ephemeral note",
+                    "metadata": {"retention": "ephemeral", "created_at": fresh_ts},
+                    "score": 0.98,
+                },
+                {
+                    "id": "undated-1",
+                    "category": "agent",
+                    "document": "undated ephemeral note",
+                    "metadata": {"retention": "ephemeral"},
+                    "score": 0.97,
+                },
+                {
+                    "id": "iso-1",
+                    "category": "agent",
+                    "document": "legacy iso ephemeral note",
+                    "metadata": {"retention": "ephemeral", "created_at": "2020-01-01T00:00:00Z"},
+                    "score": 0.96,
+                },
+                {
+                    "id": "norm-1",
+                    "category": "agent",
+                    "document": "old normal note",
+                    "metadata": {"retention": "normal", "created_at": expired_ts},
+                    "score": 0.95,
+                },
+                {
+                    "id": "arch-1",
+                    "category": "agent",
+                    "document": "archived note",
+                    "metadata": {"lifecycle_status": "archived", "created_at": fresh_ts},
+                    "score": 0.94,
+                },
+            ]
+        }
+
+    monkeypatch.setattr(module.service.backend, "post", fake_post, raising=False)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        active_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "ephemeral note", "categories": ["agent"], "limit": 10, "explain": True},
+        )
+        assert active_resp.status_code == 200
+        active_body = active_resp.json()
+        assert [hit["id"] for hit in active_body["results"]] == ["fresh-1", "undated-1", "iso-1", "norm-1"]
+        assert active_body["explanation"]["dropped"]["inactive"] == 2
+
+        inactive_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "ephemeral note",
+                "categories": ["agent"],
+                "limit": 10,
+                "include_inactive": True,
+                "explain": True,
+            },
+        )
+        assert inactive_resp.status_code == 200
+        inactive_body = inactive_resp.json()
+        assert [hit["id"] for hit in inactive_body["results"]] == [
+            "exp-1",
+            "fresh-1",
+            "undated-1",
+            "iso-1",
+            "norm-1",
+            "arch-1",
+        ]
+        assert inactive_body["explanation"]["dropped"]["inactive"] == 0
+
+        monkeypatch.setattr(module, "EPHEMERAL_RECALL_DAYS", 0)
+        disabled_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "ephemeral note", "categories": ["agent"], "limit": 10, "explain": True},
+        )
+        assert disabled_resp.status_code == 200
+        disabled_body = disabled_resp.json()
+        assert [hit["id"] for hit in disabled_body["results"]] == [
+            "exp-1",
+            "fresh-1",
+            "undated-1",
+            "iso-1",
+            "norm-1",
+        ]
+        assert disabled_body["explanation"]["dropped"]["inactive"] == 1
+
+
 
 
 

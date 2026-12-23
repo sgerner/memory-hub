@@ -531,7 +531,7 @@ Pass `project` to require matching project metadata before ranking. The first no
 
 Profiles guide retrieval. Anyone with a shared gateway credential can request other enabled categories. For separate trust boundaries, use separate gateways with distinct credentials and restricted categories, or separate stores for isolation within a category. Deploy the backend before the gateway and clients. Recall metrics include response size in characters and latency, without queries or results.
 
-Mark temporary handoffs with `retention=ephemeral`. Normal recall hides them after seven days by default. Set `EPHEMERAL_RECALL_DAYS=0` to disable expiry. This is a search filter on backend creation timestamps. History remains available through explicit inactive searches and direct reads. Legacy rows without a numeric timestamp remain visible. Normal and durable memories have no time limit.
+Mark temporary handoffs with `retention=ephemeral`. Normal recall hides them after seven days by default. Set `EPHEMERAL_RECALL_DAYS=0` to disable expiry. This is a search filter on backend creation timestamps. History remains available through explicit inactive searches and through reads with `include_inactive=true`. Legacy rows without a numeric timestamp remain visible. Normal and durable memories have no time limit.
 
 The optional reflection worker only synthesizes active, non-ephemeral agent notes with explicit project or repository metadata, separately per project. It sends source text to the configured synthesis provider. Keep sensitive content out of that worker unless the provider is approved for it.
 
