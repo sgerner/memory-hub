@@ -5117,8 +5117,11 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
 
         now_str = str(time.time())
         metadata = dict(data.metadata or {})
-        if data.related_to:
-            metadata["related_to"] = json.dumps(data.related_to)
+        if data.related_to is not None:
+            for existing_key in [k for k in list(metadata.keys()) if safe_metadata_key(k) == "related_to"]:
+                del metadata[existing_key]
+            if data.related_to:
+                metadata["related_to"] = json.dumps(data.related_to)
         previous_metadata = dict(data.previous_metadata or {})
         resolved_lifecycle_status = ""
         for existing_key in [k for k in list(previous_metadata.keys()) if safe_metadata_key(k) == "lifecycle_status"]:
@@ -5138,6 +5141,12 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             safe_metadata_key(k) in explicit_scope_keys and v is not None and str(v).strip() != ""
             for k, v in metadata.items()
         )
+        has_explicit_related_to = any(
+            safe_metadata_key(k) == "related_to" and v is not None and str(v).strip() != ""
+            for k, v in metadata.items()
+        )
+        need_project_scope = data.inherit_project_scope and not has_explicit_scope
+        need_related_to = data.related_to is None and not has_explicit_related_to
 
         # Ensure schema columns before the write transaction because _ensure_table commits.
         with get_db_connection() as ddl_conn:
@@ -5145,30 +5154,53 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
                 cur.execute("SELECT to_regclass(%s)", (prev_table_name,))
                 if not cur.fetchone()['to_regclass']:
                     raise HTTPException(status_code=404, detail="Memory not found")
-                if data.inherit_project_scope and not has_explicit_scope:
+                if need_project_scope or need_related_to:
                     prev_cols = existing_columns(cur, prev_table_name)
-                    scope_cols = [col for col in all_scope_keys if col in prev_cols]
-                    if scope_cols:
+                    select_cols: list[str] = []
+                    if need_project_scope:
+                        select_cols.extend(col for col in all_scope_keys if col in prev_cols)
+                    if need_related_to and "related_to" in prev_cols:
+                        select_cols.append("related_to")
+                    if select_cols:
                         cur.execute(
-                            f"SELECT {', '.join(scope_cols)} FROM {prev_table_name} WHERE id = %s",
+                            f"SELECT {', '.join(select_cols)} FROM {prev_table_name} WHERE id = %s",
                             (previous_id,),
                         )
                         prev_row = cur.fetchone()
                         if prev_row:
-                            inherited_scope: dict[str, str] = {}
-                            for key in explicit_scope_keys:
-                                if key in prev_row and prev_row[key] is not None:
-                                    cleaned = sanitize(str(prev_row[key])).strip()
+                            if need_project_scope:
+                                inherited_scope: dict[str, str] = {}
+                                for key in explicit_scope_keys:
+                                    if key in prev_row and prev_row[key] is not None:
+                                        cleaned = sanitize(str(prev_row[key])).strip()
+                                        if cleaned:
+                                            inherited_scope[key] = cleaned
+                                if not inherited_scope and "enrichment_project" in prev_row and prev_row["enrichment_project"] is not None:
+                                    cleaned = sanitize(str(prev_row["enrichment_project"])).strip()
                                     if cleaned:
-                                        inherited_scope[key] = cleaned
-                            if not inherited_scope and "enrichment_project" in prev_row and prev_row["enrichment_project"] is not None:
-                                cleaned = sanitize(str(prev_row["enrichment_project"])).strip()
-                                if cleaned:
-                                    inherited_scope["project"] = cleaned
-                            for scope_key, scope_val in inherited_scope.items():
-                                for existing_key in [k for k in list(metadata.keys()) if safe_metadata_key(k) == scope_key]:
-                                    del metadata[existing_key]
-                                metadata[scope_key] = scope_val
+                                        inherited_scope["project"] = cleaned
+                                for scope_key, scope_val in inherited_scope.items():
+                                    for existing_key in [k for k in list(metadata.keys()) if safe_metadata_key(k) == scope_key]:
+                                        del metadata[existing_key]
+                                    metadata[scope_key] = scope_val
+                            if need_related_to and "related_to" in prev_row:
+                                prev_related = prev_row["related_to"]
+                                if isinstance(prev_related, list):
+                                    if prev_related:
+                                        for existing_key in [k for k in list(metadata.keys()) if safe_metadata_key(k) == "related_to"]:
+                                            del metadata[existing_key]
+                                        metadata["related_to"] = json.dumps(prev_related)
+                                elif prev_related is not None:
+                                    cleaned_related = sanitize(str(prev_related)).strip()
+                                    if cleaned_related:
+                                        try:
+                                            parsed_prev = json.loads(cleaned_related)
+                                        except (ValueError, TypeError):
+                                            parsed_prev = None
+                                        if parsed_prev != []:
+                                            for existing_key in [k for k in list(metadata.keys()) if safe_metadata_key(k) == "related_to"]:
+                                                del metadata[existing_key]
+                                            metadata["related_to"] = cleaned_related
             if data.previous_category == data.category:
                 _ensure_table(ddl_conn, data.category, {**previous_metadata, **metadata})
             else:

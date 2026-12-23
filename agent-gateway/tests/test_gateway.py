@@ -6177,6 +6177,235 @@ def test_recent_filters_expired_ephemeral_and_preserves_fresh_and_undated(monkey
     assert [hit["id"] for hit in disabled_body["results"]] == [10, 11, 12, 13]
 
 
+def test_provenance_tokens_and_compact_hit_include_related_count_and_ordering(monkeypatch):
+    module = app(monkeypatch)
+
+    # JSON-encoded string array emits related: N in compact_hit provenance.
+    synth_hit = module.compact_hit({
+        "category": "agent",
+        "id": 201,
+        "document": "Synthesized decision",
+        "metadata": {
+            "memory_kind": "synthesis",
+            "source": "reflection_worker",
+            "related_to": '["mem-4102", "mem-4108", "mem-4115"]',
+        },
+    })
+    assert synth_hit["provenance"] == "synthesis · source: reflection_worker · related: 3"
+
+    # Native array deduplicates bare vs explicit category, accepts finite ints, ignores bools/invalid entries.
+    mixed_tokens = module.provenance_tokens(
+        "agent",
+        {
+            "source": "codex",
+            "related_to": ["mem-1", "../bad", "emails/e-2", "agent/mem-1", 42, True, "unknown/99", "a/b/c"],
+        },
+    )
+    assert mixed_tokens == ["source: codex", "related: 3"]
+
+    # Token order: after supersedes / superseded by, before inactive lifecycle tokens.
+    ordered_tokens = module.provenance_tokens(
+        "agent",
+        {
+            "memory_kind": "decision",
+            "source": "opencode",
+            "supersedes_id": "4610",
+            "superseded_by_id": "4905",
+            "related_to": ["mem-1", "emails/e-2"],
+            "lifecycle_status": "archived",
+            "modified_by": "dashboard",
+            "archive_reason": "Superseded",
+        },
+    )
+    assert ordered_tokens == [
+        "decision",
+        "source: opencode",
+        "supersedes: #4610",
+        "superseded by: #4905",
+        "related: 2",
+        "archived by dashboard: Superseded",
+    ]
+
+    # Malformed JSON strings, invalid entries, and empty lists omit related token safely.
+    for bad_related in (
+        '["unterminated',
+        ["../bad", "unknown/123", "not valid"],
+        "[]",
+        [],
+        "",
+        None,
+        12345,
+    ):
+        tokens = module.provenance_tokens("agent", {"source": "codex", "related_to": bad_related})
+        assert tokens == ["source: codex"]
+
+
+def test_memory_read_returns_compact_provenance_and_links_on_offset_zero_only(monkeypatch):
+    module = app(monkeypatch)
+    doc = "hello world"
+
+    async def get(path: str, params: dict | None = None):
+        offset = (params or {}).get("document_offset", 0)
+        limit = (params or {}).get("document_limit", len(doc))
+        if path.endswith("/active-1"):
+            return {
+                "memory": {
+                    "id": "active-1",
+                    "document": doc[offset : offset + limit],
+                    "document_length": len(doc),
+                    "metadata": {
+                        "lifecycle_status": "active",
+                        "memory_kind": "synthesis",
+                        "source": "reflection_worker",
+                        "recorded_at": "2026-12-09T18:30:00Z",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "41",
+                        "related_to": '["mem-4102", "emails/e-99", "agent/mem-4102", "../bad"]',
+                    },
+                }
+            }
+        return {
+            "memory": {
+                "id": "arch-1",
+                "document": doc[offset : offset + limit],
+                "document_length": len(doc),
+                "metadata": {
+                    "lifecycle_status": "archived",
+                    "source": "dashboard",
+                    "modified_by": "dashboard",
+                    "archive_reason": "Updated",
+                    "superseded_by_category": "documents",
+                    "superseded_by_id": "88",
+                    "related_to": '["unterminated',
+                },
+            }
+        }
+
+    monkeypatch.setattr(module.service.backend, "get", get)
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app) as client:
+        first = client.get("/v1/memories/agent/active-1/read?offset=0&limit=5", headers=headers).json()
+        assert first == {
+            "category": "agent",
+            "id": "active-1",
+            "lifecycle_status": "active",
+            "offset": 0,
+            "total": 11,
+            "text": "hello",
+            "next_offset": 5,
+            "provenance": "synthesis · source: reflection_worker · supersedes: #41 · related: 2",
+            "recorded_at": "2026-12-09",
+            "supersedes": {"category": "agent", "id": "41"},
+            "related_to": [
+                {"category": "agent", "id": "mem-4102"},
+                {"category": "emails", "id": "e-99"},
+            ],
+        }
+
+        cont = client.get("/v1/memories/agent/active-1/read?offset=5&limit=6", headers=headers).json()
+        assert cont == {
+            "category": "agent",
+            "id": "active-1",
+            "lifecycle_status": "active",
+            "offset": 5,
+            "total": 11,
+            "text": " world",
+            "next_offset": None,
+        }
+
+        archived = client.get(
+            "/v1/memories/agent/arch-1/read?offset=0&limit=11&include_inactive=true",
+            headers=headers,
+        ).json()
+        assert archived == {
+            "category": "agent",
+            "id": "arch-1",
+            "lifecycle_status": "archived",
+            "offset": 0,
+            "total": 11,
+            "text": "hello world",
+            "next_offset": None,
+            "provenance": "source: dashboard · superseded by: documents/#88 · archived by dashboard: Updated",
+            "superseded_by": {"category": "documents", "id": "88"},
+        }
+
+
+def test_supersede_forwards_explicit_empty_related_to_and_omits_when_none(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    mcp_headers = {
+        "Authorization": "Bearer gateway-test",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    with TestClient(module.app) as client:
+        # HTTP endpoint with explicit empty related_to
+        clear_resp = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "agent",
+                "previous_id": "10",
+                "content": "Cleared links replacement",
+                "category": "agent",
+                "related_to": [],
+            },
+        )
+        assert clear_resp.status_code == 200
+
+        # HTTP endpoint omitting related_to (Dashboard-style)
+        inherit_resp = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "agent",
+                "previous_id": "11",
+                "content": "Inherited links replacement",
+                "category": "agent",
+            },
+        )
+        assert inherit_resp.status_code == 200
+
+        # MCP tool with explicit empty related_to
+        mcp_clear_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 301,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_supersede",
+                    "arguments": {
+                        "previous_category": "agent",
+                        "previous_id": "12",
+                        "content": "MCP cleared links replacement",
+                        "related_to": [],
+                    },
+                },
+            },
+        )
+        assert mcp_clear_resp.status_code == 200
+        assert not mcp_clear_resp.json()["result"].get("isError")
+
+    assert len(module.service.backend.calls) == 3
+    path0, payload0 = module.service.backend.calls[0]
+    assert path0 == "/supersede"
+    assert "related_to" in payload0
+    assert payload0["related_to"] == []
+
+    path1, payload1 = module.service.backend.calls[1]
+    assert path1 == "/supersede"
+    assert "related_to" not in payload1
+
+    path2, payload2 = module.service.backend.calls[2]
+    assert path2 == "/supersede"
+    assert "related_to" in payload2
+    assert payload2["related_to"] == []
+
+
+
 
 
 

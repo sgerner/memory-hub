@@ -1467,6 +1467,186 @@ class SupersedeTests(unittest.TestCase):
             "22",
         )
 
+    def test_supersede_inherits_related_to_when_omitted(self):
+        for inherit_project_scope in (True, False):
+            with self.subTest(inherit_project_scope=inherit_project_scope):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                db = FakeTransactionalDB(
+                    tables={
+                        "memory_agent": {
+                            31: {
+                                "id": 31,
+                                "document": "linked fact",
+                                "lifecycle_status": "active",
+                                "project": "memory-hub",
+                                "related_to": '["mem-4102", "emails/e-99"]',
+                            }
+                        }
+                    }
+                )
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+                    patch.object(api, "invalidate_search_cache"),
+                ):
+                    result = api.supersede(
+                        api.MemorySupersede(
+                            previous_category="agent",
+                            previous_id="31",
+                            content="updated linked fact",
+                            category="agent",
+                            metadata={"lifecycle_status": "active"},
+                            inherit_project_scope=inherit_project_scope,
+                        ),
+                        token="test",
+                    )
+
+                new_row = db.committed_tables["memory_agent"][100]
+                self.assertEqual(new_row["related_to"], '["mem-4102", "emails/e-99"]')
+                self.assertEqual(result["memory"]["metadata"]["related_to"], '["mem-4102", "emails/e-99"]')
+                if inherit_project_scope:
+                    self.assertEqual(new_row["project"], "memory-hub")
+                else:
+                    self.assertNotIn("project", new_row)
+
+    def test_supersede_cross_category_inherits_related_to_and_ensures_target_column(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_documents": {
+                    32: {
+                        "id": 32,
+                        "document": "linked doc",
+                        "lifecycle_status": "active",
+                        "related_to": '["doc-1", "agent/7"]',
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            result = api.supersede(
+                api.MemorySupersede(
+                    previous_category="documents",
+                    previous_id="32",
+                    content="agent summary with inherited links",
+                    category="agent",
+                    metadata={"lifecycle_status": "active"},
+                ),
+                token="test",
+            )
+
+        ensured_by_cat = dict(db.ensured_tables)
+        self.assertEqual(ensured_by_cat["agent"]["related_to"], '["doc-1", "agent/7"]')
+        self.assertEqual(db.committed_tables["memory_agent"][100]["related_to"], '["doc-1", "agent/7"]')
+        self.assertEqual(result["memory"]["metadata"]["related_to"], '["doc-1", "agent/7"]')
+
+    def test_supersede_overrides_related_to_when_non_empty_and_clears_when_empty_list(self):
+        # Override with non-empty list
+        db_override = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    33: {
+                        "id": 33,
+                        "document": "old linked fact",
+                        "lifecycle_status": "active",
+                        "related_to": '["mem-1", "mem-2"]',
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_override.connection),
+            patch.object(api, "_ensure_table", side_effect=db_override.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            override_result = api.supersede(
+                api.MemorySupersede(
+                    previous_category="agent",
+                    previous_id="33",
+                    content="replaced links fact",
+                    category="agent",
+                    metadata={"lifecycle_status": "active"},
+                    related_to=["emails/e-55"],
+                ),
+                token="test",
+            )
+        self.assertEqual(db_override.committed_tables["memory_agent"][100]["related_to"], '["emails/e-55"]')
+        self.assertEqual(override_result["memory"]["metadata"]["related_to"], '["emails/e-55"]')
+
+        # Clear with explicit empty list (also clears any stale related_to in metadata)
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
+        db_clear = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    34: {
+                        "id": 34,
+                        "document": "old linked fact",
+                        "lifecycle_status": "active",
+                        "related_to": '["mem-1", "mem-2"]',
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_clear.connection),
+            patch.object(api, "_ensure_table", side_effect=db_clear.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            clear_result = api.supersede(
+                api.MemorySupersede(
+                    previous_category="agent",
+                    previous_id="34",
+                    content="cleared links fact",
+                    category="agent",
+                    metadata={"lifecycle_status": "active", "related_to": '["stale"]'},
+                    related_to=[],
+                ),
+                token="test",
+            )
+        new_row = db_clear.committed_tables["memory_agent"][100]
+        self.assertNotIn("related_to", new_row)
+        self.assertNotIn("related_to", clear_result["memory"]["metadata"])
+
+    def test_supersede_skips_empty_or_absent_predecessor_related_to(self):
+        for label, prev_related in (
+            ("missing_column", None),
+            ("none_value", "NONE"),
+            ("blank_string", "   "),
+            ("empty_json_array", "[]"),
+        ):
+            with self.subTest(case=label):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                row = {"id": 35, "document": "plain fact", "lifecycle_status": "active"}
+                if prev_related == "NONE":
+                    row["related_to"] = None
+                elif prev_related is not None:
+                    row["related_to"] = prev_related
+                db = FakeTransactionalDB(tables={"memory_agent": {35: row}})
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+                    patch.object(api, "invalidate_search_cache"),
+                ):
+                    result = api.supersede(
+                        api.MemorySupersede(
+                            previous_category="agent",
+                            previous_id="35",
+                            content="replacement plain fact",
+                            category="agent",
+                            metadata={"lifecycle_status": "active"},
+                        ),
+                        token="test",
+                    )
+                new_row = db.committed_tables["memory_agent"][100]
+                self.assertNotIn("related_to", new_row)
+                self.assertNotIn("related_to", result["memory"]["metadata"])
+
 
 if __name__ == "__main__":
     unittest.main()

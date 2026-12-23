@@ -399,7 +399,72 @@ PROVENANCE_CATEGORY_SOURCE_ALIASES: dict[str, set[str]] = {
     "documents": {"document", "documents"},
     "code": {"code"},
 }
+VALID_RELATED_CATEGORIES = frozenset({"agent", "emails", "obsidian", "documents", "code"})
+RELATED_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _extract_related_entries(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        entries: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                trimmed = item.strip()
+                if trimmed:
+                    entries.append(trimmed)
+            elif isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item):
+                entries.append(str(item))
+        return entries
+    if isinstance(value, str):
+        trimmed = value.strip()
+        if not trimmed:
+            return []
+        if trimmed.startswith("["):
+            try:
+                parsed = json.loads(trimmed)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, list):
+                return _extract_related_entries(parsed)
+        return [trimmed]
+    return []
+
+
+def parse_related_links(category: Any, metadata: dict[str, Any] | None) -> list[dict[str, str]]:
+    if not isinstance(metadata, dict):
+        return []
+    raw_entries = _extract_related_entries(metadata.get("related_to"))
+    if not raw_entries:
+        return []
+
+    raw_category = _clean_provenance_string(category).lower()
+    fallback_category = "emails" if raw_category == "email" else raw_category
+    links: list[dict[str, str]] = []
+    seen_valid: set[str] = set()
+
+    for raw in raw_entries:
+        candidate_category = fallback_category
+        candidate_id = raw
+
+        if "/" in raw:
+            parts = raw.split("/")
+            if len(parts) == 2:
+                candidate_category = parts[0].strip()
+                candidate_id = parts[1].strip()
+            else:
+                candidate_category = ""
+                candidate_id = ""
+
+        if candidate_category in VALID_RELATED_CATEGORIES and RELATED_ID_RE.fullmatch(candidate_id):
+            key = f"{candidate_category}/{candidate_id}"
+            if key in seen_valid:
+                continue
+            seen_valid.add(key)
+            links.append({"category": candidate_category, "id": candidate_id})
+
+    return links
 
 
 def _clean_provenance_string(value: Any) -> str:
@@ -632,6 +697,10 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
     )
     if superseded_by:
         push_token(f"superseded by: {superseded_by}")
+
+    related_links = parse_related_links(normalized_category, metadata)
+    if related_links:
+        push_token(f"related: {len(related_links)}")
 
     raw_status = _clean_provenance_string(metadata.get("lifecycle_status")).lower() or "active"
     status = _clip_text(raw_status, PROVENANCE_MAX_TOKEN_LEN)
@@ -1682,7 +1751,7 @@ class MemoryService:
             "previous_metadata": previous_metadata,
             "inherit_project_scope": item.inherit_project_scope,
         }
-        if item.related_to:
+        if item.related_to is not None:
             payload["related_to"] = item.related_to
         result = await self.backend.post("/supersede", payload)
         new_memory = {"category": item.category, **result["memory"]}
@@ -1876,7 +1945,7 @@ async def memory_read(
         total = len(document)
         end = min(offset + limit, total)
         text = document[offset:end]
-    return {
+    result: dict[str, Any] = {
         "category": category,
         "id": memory_id,
         "lifecycle_status": lifecycle_status_for(memory),
@@ -1885,6 +1954,24 @@ async def memory_read(
         "text": text,
         "next_offset": end if end < total else None,
     }
+    if offset == 0:
+        meta = memory.get("metadata") if isinstance(memory.get("metadata"), dict) else {}
+        provenance = format_provenance(category, meta)
+        if provenance:
+            result["provenance"] = provenance
+        recorded_at = format_memory_date(meta)
+        if recorded_at:
+            result["recorded_at"] = recorded_at
+        supersedes = _linked_memory_ref(category, meta, "supersedes_category", "supersedes_id")
+        if supersedes:
+            result["supersedes"] = supersedes
+        superseded_by = _linked_memory_ref(category, meta, "superseded_by_category", "superseded_by_id")
+        if superseded_by:
+            result["superseded_by"] = superseded_by
+        related_to = parse_related_links(category, meta)
+        if related_to:
+            result["related_to"] = related_to
+    return result
 
 
 @mcp.tool()
