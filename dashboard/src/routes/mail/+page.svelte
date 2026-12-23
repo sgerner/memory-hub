@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { enhance } from '$app/forms';
 	import { fade, fly } from 'svelte/transition';
@@ -43,8 +43,31 @@
 	const result = $derived((form ?? null) as FormResult | null);
 
 	let pendingAction = $state<string | null>(null);
+	let inboxHeadingEl = $state<HTMLHeadingElement | undefined>();
+	let previewHeadingEl = $state<HTMLHeadingElement | undefined>();
+	let historyHeadingEl = $state<HTMLHeadingElement | undefined>();
+	let messageLinkEls = $state<Record<number, HTMLAnchorElement | undefined>>({});
+	let messageArticleEls = $state<Record<number, HTMLElement | undefined>>({});
+	let historyItemEls = $state<Record<string, HTMLLIElement | undefined>>({});
+
 	const makeEnhancer = (action: string, options?: { invalidateAll?: boolean | (() => boolean) }) => {
-		return () => {
+		return ({
+			formElement,
+			submitter
+		}: {
+			formElement: HTMLFormElement;
+			submitter: HTMLElement | null;
+		}) => {
+			const memoryIdControl = formElement.elements.namedItem('memory_id');
+			const memoryId = memoryIdControl instanceof HTMLInputElement ? memoryIdControl.value : '';
+			const messageIndex = memoryId
+				? data.messages.findIndex((message) => String(message.memory_id ?? message.uid) === memoryId)
+				: -1;
+			const actionIdControl = formElement.elements.namedItem('action_id');
+			const historyActionId = actionIdControl instanceof HTMLInputElement ? actionIdControl.value : '';
+			const historyIndex = historyActionId
+				? displayedHistory.findIndex((item) => item.action_id === historyActionId)
+				: -1;
 			pendingAction = action;
 			return async ({
 				update
@@ -59,6 +82,77 @@
 					await update({ reset: action !== 'draft', invalidateAll: shouldInvalidateAll });
 				} finally {
 					pendingAction = null;
+				}
+				await tick();
+				if (document.activeElement !== document.body) return;
+
+				if (action.startsWith('archive-') || action.startsWith('move-')) {
+					const stillPresent = Boolean(
+						memoryId && data.messages.some((message) => String(message.memory_id ?? message.uid) === memoryId)
+					);
+					if (!stillPresent) {
+						const remaining = data.messages;
+						if (remaining.length > 0) {
+							const targetIndex =
+								messageIndex >= 0 ? Math.min(messageIndex, remaining.length - 1) : 0;
+							const nextLink = messageLinkEls[targetIndex];
+							const nextArticle = messageArticleEls[targetIndex];
+							if (nextLink?.isConnected) {
+								nextLink.focus();
+							} else if (nextArticle?.isConnected) {
+								nextArticle.focus();
+							} else if (inboxHeadingEl?.isConnected) {
+								inboxHeadingEl.focus();
+							}
+						} else if (inboxHeadingEl?.isConnected) {
+							inboxHeadingEl.focus();
+						}
+						return;
+					}
+					if (submitter instanceof HTMLElement && submitter.isConnected) {
+						submitter.focus();
+					} else if (inboxHeadingEl?.isConnected) {
+						inboxHeadingEl.focus();
+					}
+					return;
+				}
+
+				if (action === 'send') {
+					if (!preview) {
+						previewHeadingEl?.focus();
+					} else if (submitter instanceof HTMLElement && submitter.isConnected) {
+						submitter.focus();
+					} else if (previewHeadingEl?.isConnected) {
+						previewHeadingEl.focus();
+					}
+					return;
+				}
+
+				if (action.startsWith('undo-')) {
+					if (submitter instanceof HTMLElement && submitter.isConnected) {
+						submitter.focus();
+						return;
+					}
+					const sameItem = historyActionId ? historyItemEls[historyActionId] : undefined;
+					if (sameItem?.isConnected) {
+						sameItem.focus();
+						return;
+					}
+					const remaining = displayedHistory;
+					const targetIndex =
+						historyIndex >= 0 ? Math.min(historyIndex, remaining.length - 1) : 0;
+					const nextItem = remaining[targetIndex];
+					const nextEl = nextItem ? historyItemEls[nextItem.action_id] : undefined;
+					if (nextEl?.isConnected) {
+						nextEl.focus();
+					} else if (historyHeadingEl?.isConnected) {
+						historyHeadingEl.focus();
+					}
+					return;
+				}
+
+				if (submitter instanceof HTMLElement && submitter.isConnected) {
+					submitter.focus();
 				}
 			};
 		};
@@ -262,7 +356,7 @@
 	<!-- Inbox -->
 	<section aria-labelledby="inbox-heading" class="mt-14 border-t border-surface-800 pt-10">
 		<div class="flex flex-wrap items-baseline justify-between gap-2">
-			<h2 id="inbox-heading" class="text-xl font-semibold tracking-tight text-surface-100">
+			<h2 id="inbox-heading" bind:this={inboxHeadingEl} tabindex="-1" class="text-xl font-semibold tracking-tight text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">
 				{data.folder}{#if data.account}<span class="font-normal text-surface-300"> · {data.account}</span>{/if}
 			</h2>
 			<p class="text-sm text-surface-300" aria-live="polite">
@@ -287,13 +381,16 @@
 				{#each data.messages as message, index (index)}
 					{@const key = String(message.memory_id ?? message.uid)}
 					<article
-						class="py-6"
+						bind:this={messageArticleEls[index]}
+						tabindex="-1"
+						class="py-6 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
 						transition:fly={{ y: prefersReducedMotion.current ? 0 : 12, duration: prefersReducedMotion.current ? 0 : 240 }}
 						aria-label={message.subject}
 					>
 						<div class="flex flex-wrap items-center gap-x-3 gap-y-2">
 							{#if message.href}
 								<a
+									bind:this={messageLinkEls[index]}
 									class="break-words text-base font-semibold text-surface-100 underline-offset-4 hover:text-primary-300 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
 									href={message.href}>{message.subject}</a
 								>
@@ -517,7 +614,7 @@
 
 	<!-- Preview + explicitly confirmed send -->
 	<section aria-labelledby="preview-heading" class="mt-14 border-t border-surface-800 pt-10">
-		<h2 id="preview-heading" class="text-xl font-semibold tracking-tight text-surface-100">Preview &amp; send</h2>
+		<h2 id="preview-heading" bind:this={previewHeadingEl} tabindex="-1" class="text-xl font-semibold tracking-tight text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Preview &amp; send</h2>
 		<p class="mt-3 max-w-2xl text-sm leading-relaxed text-surface-300">
 			Preview shows the exact saved draft and its version. Sending requires ticking the confirmation
 			below — a draft is never sent by saving or previewing it.
@@ -603,7 +700,7 @@
 
 	<!-- History / undo -->
 	<section aria-labelledby="history-heading" class="mt-14 border-t border-surface-800 pt-10">
-		<h2 id="history-heading" class="text-xl font-semibold tracking-tight text-surface-100">
+		<h2 id="history-heading" bind:this={historyHeadingEl} tabindex="-1" class="text-xl font-semibold tracking-tight text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">
 			History{#if data.account}<span class="font-normal text-surface-300"> · {data.account}</span>{/if}
 		</h2>
 
@@ -612,7 +709,7 @@
 		{:else}
 			<ol class="mt-2 divide-y divide-surface-800">
 				{#each displayedHistory as item (item.action_id)}
-					<li class="flex items-start justify-between gap-4 py-4">
+					<li bind:this={historyItemEls[item.action_id]} tabindex="-1" class="flex items-start justify-between gap-4 py-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">
 						<div class="min-w-0">
 							<div class="flex flex-wrap items-center gap-2">
 								<span class="{historyBadgeClass(item.status)} inline-flex items-center rounded-md px-2 py-0.5 text-sm font-medium">{item.status}</span>
