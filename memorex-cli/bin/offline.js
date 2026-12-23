@@ -177,7 +177,7 @@ function summarizeEntry(entry) {
     last_error: data.last_error ?? null,
     memory_id: data.memory_id ?? null,
     category: data.category ?? data.body?.category ?? null,
-    content_preview: data.content_preview ?? contentPreview(data.body?.content),
+    content_preview: contentPreview(data.body?.content),
     recall_filter: recallFilterHint(id),
   };
 }
@@ -205,7 +205,7 @@ function inspectEntry(entry) {
     last_error: data.last_error ?? null,
     memory_id: data.memory_id ?? null,
     category: data.category ?? data.body?.category ?? null,
-    content_preview: data.content_preview ?? contentPreview(data.body?.content),
+    content_preview: contentPreview(data.body?.content),
     recall_filter: recallFilterHint(id),
   };
   const project = data.project ?? data.body?.metadata?.project;
@@ -419,7 +419,6 @@ export async function handleOfflineCommand(args, config, request) {
           queued_at: replayBody.metadata?.queued_at ?? item.created_at ?? null,
           category: result?.category ?? replayBody.category ?? null,
           memory_id: result?.id ?? null,
-          content_preview: contentPreview(replayBody.content),
         };
         if (replayBody.metadata?.project !== undefined) {
           completedReceipt.project = replayBody.metadata.project;

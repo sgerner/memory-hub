@@ -330,14 +330,14 @@ test("requeue --confirm moves quarantined item back to queued preserving timesta
   assert.equal(completedInspect.result.queued_at, originalFile.created_at);
   assert.equal(completedInspect.result.category, "agent");
   assert.equal(completedInspect.result.memory_id, 123);
-  assert.equal(completedInspect.result.content_preview, "retryable note");
+  assert.equal(completedInspect.result.content_preview, null);
   assert.equal(completedInspect.result.project, "gamma");
   assert.equal(completedInspect.result.recall_filter, `offline_queue_id:=:${queued.id}`);
   assert.equal(completedInspect.result.body, undefined);
   assert.equal(JSON.stringify(completedInspect.result).includes("token_hash"), false);
 });
 
-test("completed replay receipt persists provenance metadata with 0600 mode, omits token_hash and full content, and surfaces in status --verbose and inspect", async (t) => {
+test("completed replay receipt persists provenance metadata with 0600 mode, omits token_hash and content, and surfaces in status --verbose and inspect", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "memorex-sent-receipt-test-"));
   const env = { ...process.env };
   t.after(async () => {
@@ -392,8 +392,7 @@ test("completed replay receipt persists provenance metadata with 0600 mode, omit
   assert.equal(receipt1.category, "agent");
   assert.equal(receipt1.memory_id, "mem-42");
   assert.equal(receipt1.project, "delta");
-  assert.equal(receipt1.content_preview.length, 120);
-  assert.ok(receipt1.content_preview.endsWith("…"));
+  assert.equal(receipt1Raw.includes("Line one"), false);
   assert.equal(receipt1Raw.includes(longTail), false);
   assert.equal(receipt1Raw.includes("token_hash"), false);
   assert.equal(receipt1Raw.includes(queuedWithProject.token_hash), false);
@@ -403,14 +402,15 @@ test("completed replay receipt persists provenance metadata with 0600 mode, omit
   const sentPath2 = path.join(dir, `${withoutProject.id}.sent.json`);
   const sentInfo2 = await stat(sentPath2);
   assert.equal(sentInfo2.mode & 0o777, 0o600);
-  const receipt2 = JSON.parse(await readFile(sentPath2, "utf8"));
+  const receipt2Raw = await readFile(sentPath2, "utf8");
+  const receipt2 = JSON.parse(receipt2Raw);
   assert.equal(receipt2.id, withoutProject.id);
   assert.ok(receipt2.completed_at);
   assert.equal(receipt2.created_at, queuedWithoutProject.created_at);
   assert.equal(receipt2.queued_at, queuedWithoutProject.created_at);
   assert.equal(receipt2.category, "code");
   assert.equal(receipt2.memory_id, null);
-  assert.equal(receipt2.content_preview, "plain note without project");
+  assert.equal(receipt2Raw.includes("plain note"), false);
   assert.equal(Object.hasOwn(receipt2, "project"), false);
 
   // Verify status --verbose surfaces provenance fields
@@ -423,12 +423,12 @@ test("completed replay receipt persists provenance metadata with 0600 mode, omit
   assert.equal(byId[withProject.id].completed_at, receipt1.completed_at);
   assert.equal(byId[withProject.id].category, "agent");
   assert.equal(byId[withProject.id].memory_id, "mem-42");
-  assert.equal(byId[withProject.id].content_preview, receipt1.content_preview);
+  assert.equal(byId[withProject.id].content_preview, null);
   assert.equal(byId[withProject.id].recall_filter, `offline_queue_id:=:${withProject.id}`);
 
   assert.equal(byId[withoutProject.id].category, "code");
   assert.equal(byId[withoutProject.id].memory_id, null);
-  assert.equal(byId[withoutProject.id].content_preview, "plain note without project");
+  assert.equal(byId[withoutProject.id].content_preview, null);
   assert.equal(JSON.stringify(verbose.result).includes("token_hash"), false);
 
   // Verify inspect surfaces provenance fields and optional project
@@ -440,7 +440,7 @@ test("completed replay receipt persists provenance metadata with 0600 mode, omit
   assert.equal(inspected1.result.completed_at, receipt1.completed_at);
   assert.equal(inspected1.result.category, "agent");
   assert.equal(inspected1.result.memory_id, "mem-42");
-  assert.equal(inspected1.result.content_preview, receipt1.content_preview);
+  assert.equal(inspected1.result.content_preview, null);
   assert.equal(inspected1.result.project, "delta");
   assert.equal(Object.hasOwn(inspected1.result, "body"), false);
   assert.equal(JSON.stringify(inspected1.result).includes("token_hash"), false);
@@ -450,7 +450,7 @@ test("completed replay receipt persists provenance metadata with 0600 mode, omit
   assert.equal(inspected2.result.state, "completed");
   assert.equal(inspected2.result.category, "code");
   assert.equal(inspected2.result.memory_id, null);
-  assert.equal(inspected2.result.content_preview, "plain note without project");
+  assert.equal(inspected2.result.content_preview, null);
   assert.equal(Object.hasOwn(inspected2.result, "project"), false);
 });
 
