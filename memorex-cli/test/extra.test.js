@@ -1,7 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
 import { runExtra, EXTRA_READ_ONLY } from "../bin/extra.js";
+import { inferredProject, resetInferredProjectCache } from "../bin/memorex.js";
+
+const execFileAsync = promisify(execFile);
 
 async function fixture(t) {
   const calls = [];
@@ -100,4 +108,212 @@ test("offline mode rejects personal calls and does not reach the gateway", async
     delete process.env.HUB_AGENT_URL;
     delete process.env.HUB_AGENT_TOKEN;
   }
+});
+
+test("batch executes read-only calls concurrently with bounded concurrency and preserves input order", async (t) => {
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  const delays = [90, 20, 70, 10, 80, 60, 15, 50, 5, 30];
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : {};
+    const id = body.args?.id ?? 0;
+    inFlight += 1;
+    if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+    await new Promise((resolve) => setTimeout(resolve, delays[id] ?? 10));
+    inFlight -= 1;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ id, ok: true }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  process.env.HUB_AGENT_URL = url;
+  process.env.HUB_AGENT_TOKEN = "actor-token";
+  delete process.env.HUB_AGENT_TRUSTED_ORIGIN;
+  delete process.env.MEMOREX_OFFLINE;
+  t.after(() => {
+    server.close();
+    delete process.env.HUB_AGENT_URL;
+    delete process.env.HUB_AGENT_TOKEN;
+  });
+
+  const input = Array.from({ length: 10 }, (_, i) => (
+    i % 2 === 0
+      ? { tool: "knowledge", action: "search", args: { id: i } }
+      : ["recall", `query-${i}`]
+  ));
+
+  const output = await runExtra("batch", [], {
+    "input-json": JSON.stringify(input),
+  }, async (argv) => {
+    const id = Number(argv[1].split("-")[1]);
+    inFlight += 1;
+    if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+    await new Promise((resolve) => setTimeout(resolve, delays[id]));
+    inFlight -= 1;
+    return { id, memory: true };
+  });
+
+  assert.equal(output.result.count, 10);
+  assert.ok(maxConcurrent > 1, `expected concurrent execution, got maxConcurrent=${maxConcurrent}`);
+  assert.ok(maxConcurrent <= 5, `expected bounded concurrency <= 5, got maxConcurrent=${maxConcurrent}`);
+  assert.deepEqual(
+    output.result.results.map((entry) => ({ index: entry.index, id: entry.result.id })),
+    Array.from({ length: 10 }, (_, i) => ({ index: i + 1, id: i })),
+  );
+});
+
+test("batch validates all items upfront before starting any call", async (t) => {
+  const { calls, url } = await fixture(t);
+  process.env.HUB_AGENT_URL = url;
+  process.env.HUB_AGENT_TOKEN = "actor-token";
+  delete process.env.HUB_AGENT_TRUSTED_ORIGIN;
+  delete process.env.MEMOREX_OFFLINE;
+  t.after(() => {
+    delete process.env.HUB_AGENT_URL;
+    delete process.env.HUB_AGENT_TOKEN;
+    delete process.env.MEMOREX_OFFLINE;
+  });
+
+  let memoryInvocations = 0;
+  const runMemory = async () => {
+    memoryInvocations += 1;
+    return { ok: true };
+  };
+
+  // Invalid later memory command prevents earlier valid items from running.
+  await assert.rejects(
+    runExtra("batch", [], {
+      "input-json": JSON.stringify([
+        ["recall", "first"],
+        { tool: "knowledge", action: "search", args: { query: "second" } },
+        ["store", "not allowed"],
+      ]),
+    }, runMemory),
+    /not read-only/,
+  );
+  assert.equal(memoryInvocations, 0);
+  assert.equal(calls.length, 0);
+
+  // Blocked credential flag in later item prevents earlier items from running.
+  await assert.rejects(
+    runExtra("batch", [], {
+      "input-json": JSON.stringify([
+        ["recall", "first"],
+        ["recall", "second", "--token", "override"],
+      ]),
+    }, runMemory),
+    /cannot override gateway credentials/,
+  );
+  assert.equal(memoryInvocations, 0);
+
+  // Oversized personal args in later item prevents earlier items from running.
+  await assert.rejects(
+    runExtra("batch", [], {
+      "input-json": JSON.stringify([
+        ["recall", "first"],
+        { tool: "knowledge", action: "search", args: { query: "x".repeat(512 * 1024) } },
+      ]),
+    }, runMemory),
+    /exceeded 512 KiB/,
+  );
+  assert.equal(memoryInvocations, 0);
+  assert.equal(calls.length, 0);
+
+  // Offline mode with personal item rejects before earlier memory items execute.
+  process.env.MEMOREX_OFFLINE = "1";
+  await assert.rejects(
+    runExtra("batch", [], {
+      "input-json": JSON.stringify([
+        ["recall", "first"],
+        { tool: "knowledge", action: "search", args: { query: "second" } },
+      ]),
+    }, runMemory),
+    /offline mode/,
+  );
+  assert.equal(memoryInvocations, 0);
+  assert.equal(calls.length, 0);
+});
+
+test("batch fails fast on rejection, stops claiming queued items, and avoids unhandled rejections", async () => {
+  const started = [];
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const input = Array.from({ length: 10 }, (_, i) => ["recall", `item-${i}`]);
+    await assert.rejects(
+      runExtra("batch", [], { "input-json": JSON.stringify(input) }, async (argv) => {
+        const id = Number(argv[1].split("-")[1]);
+        started.push(id);
+        if (id === 1) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          throw new Error("item 1 boom");
+        }
+        if (id === 2) {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          throw new Error("item 2 secondary boom");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return { id };
+      }),
+      /item 1 boom/,
+    );
+    // Allow a tick to confirm no stray unhandled rejections escape after rejection.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(unhandled.length, 0);
+    assert.ok(started.length <= 5, `expected queued items not to start after failure, started=${started.length}`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("batch enforces MAX_BATCH_RESULT_BYTES across concurrent items and stops claiming queued items", async () => {
+  const started = [];
+  const chunk = "a".repeat(700 * 1024);
+  const input = Array.from({ length: 10 }, (_, i) => ["recall", `big-${i}`]);
+  await assert.rejects(
+    runExtra("batch", [], { "input-json": JSON.stringify(input) }, async (argv) => {
+      const id = Number(argv[1].split("-")[1]);
+      started.push(id);
+      await new Promise((resolve) => setTimeout(resolve, 15 + id * 5));
+      return { id, data: chunk };
+    }),
+    /batch results exceeded 2 MiB/,
+  );
+  assert.ok(started.length < 10, `expected worker pool to stop before starting all 10 items, started=${started.length}`);
+});
+
+test("inferredProject caches git project lookups and negative null results by cwd", async (t) => {
+  const dirA = await mkdtemp(path.join(os.tmpdir(), "memorex-proj-a-"));
+  const dirB = await mkdtemp(path.join(os.tmpdir(), "memorex-proj-b-"));
+  t.after(async () => {
+    resetInferredProjectCache();
+    await rm(dirA, { recursive: true, force: true });
+    await rm(dirB, { recursive: true, force: true });
+  });
+
+  resetInferredProjectCache();
+
+  // Outside a Git repo: caches negative null result.
+  assert.equal(inferredProject(dirA), null);
+  await execFileAsync("git", ["init", "-q", dirA]);
+  // Still returns cached null without re-running git.
+  assert.equal(inferredProject(dirA), null);
+
+  // Resetting cache picks up the newly initialized repository.
+  resetInferredProjectCache();
+  assert.equal(inferredProject(dirA), path.basename(dirA));
+
+  // Positive lookup is also cached even if .git is removed.
+  await rm(path.join(dirA, ".git"), { recursive: true, force: true });
+  assert.equal(inferredProject(dirA), path.basename(dirA));
+
+  // Distinct cwd is isolated in the cache.
+  assert.equal(inferredProject(dirB), null);
+  await execFileAsync("git", ["init", "-q", dirB]);
+  resetInferredProjectCache();
+  assert.equal(inferredProject(dirA), null);
+  assert.equal(inferredProject(dirB), path.basename(dirB));
 });

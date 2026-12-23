@@ -13,6 +13,7 @@ const MEMORY_READ_COMMANDS = new Set([
 ]);
 const NAME_PATTERN = /^[a-z][a-z0-9_-]{0,62}$/;
 const MAX_BATCH_ITEMS = 10;
+const BATCH_CONCURRENCY = 5;
 const MAX_BATCH_RESULT_BYTES = 2 * 1024 * 1024;
 const MAX_ARGS_BYTES = 512 * 1024;
 
@@ -138,7 +139,7 @@ async function capabilities(options) {
   return result;
 }
 
-async function personalCall(tool, action, args, config) {
+function preparePersonalCall(tool, action, args) {
   if (process.env.MEMOREX_OFFLINE === "1") throw new Error("personal gateway calls are unavailable in offline mode");
   validName(tool, "tool");
   validName(action, "action");
@@ -147,17 +148,22 @@ async function personalCall(tool, action, args, config) {
   if (Buffer.byteLength(JSON.stringify(body)) > MAX_ARGS_BYTES) {
     throw new Error("personal tool request exceeded 512 KiB");
   }
-  return request(`/tools/${encodeURIComponent(tool)}`, "POST", body, config);
+  return { path: `/tools/${encodeURIComponent(tool)}`, body };
+}
+
+async function personalCall(tool, action, args, config) {
+  const prepared = preparePersonalCall(tool, action, args);
+  return request(prepared.path, "POST", prepared.body, config);
 }
 
 async function batch(inputValue, runMemory) {
   if (!Array.isArray(inputValue) || inputValue.length < 1 || inputValue.length > MAX_BATCH_ITEMS) {
     throw new Error(`batch input must be an array containing 1 to ${MAX_BATCH_ITEMS} calls`);
   }
-  const results = [];
-  let totalBytes = 0;
+
+  let personalConfig;
+  const tasks = [];
   for (const [index, item] of inputValue.entries()) {
-    let result;
     if (Array.isArray(item)) {
       if (!item.length || item.some((part) => typeof part !== "string")) {
         throw new Error(`batch item ${index + 1} must be a string command array`);
@@ -169,22 +175,57 @@ async function batch(inputValue, runMemory) {
         throw new Error(`batch item ${index + 1} uses a command that is not read-only`);
       }
       if (typeof runMemory !== "function") throw new Error("memory batch execution is unavailable");
-      result = await runMemory(item);
+      tasks.push({ index, run: () => runMemory(item) });
     } else if (isObject(item)) {
       const tool = validName(item.tool, "tool");
       const action = validName(item.action, "action");
       if (!PERSONAL_READ_ACTIONS.has(`${tool}.${action}`)) {
         throw new Error(`batch item ${index + 1} is not an approved read-only personal action`);
       }
-      result = await personalCall(tool, action, item.args ?? {}, hubConfig());
+      const prepared = preparePersonalCall(tool, action, item.args ?? {});
+      personalConfig ??= hubConfig();
+      const config = personalConfig;
+      tasks.push({ index, run: () => request(prepared.path, "POST", prepared.body, config) });
     } else {
       throw new Error(`batch item ${index + 1} must be a memory command array or personal tool object`);
     }
-    const encoded = JSON.stringify(result);
-    totalBytes += Buffer.byteLength(encoded);
-    if (totalBytes > MAX_BATCH_RESULT_BYTES) throw new Error("batch results exceeded 2 MiB");
-    results.push({ index: index + 1, result });
   }
+
+  const results = new Array(tasks.length);
+  let nextIndex = 0;
+  let totalBytes = 0;
+  let failed = false;
+  let firstError;
+
+  async function worker() {
+    while (!failed && nextIndex < tasks.length) {
+      const task = tasks[nextIndex];
+      nextIndex += 1;
+      try {
+        const result = await task.run();
+        if (failed) return;
+        const encoded = JSON.stringify(result);
+        const size = encoded === undefined ? 0 : Buffer.byteLength(encoded);
+        if (totalBytes + size > MAX_BATCH_RESULT_BYTES) {
+          failed = true;
+          firstError = new Error("batch results exceeded 2 MiB");
+          return;
+        }
+        totalBytes += size;
+        results[task.index] = { index: task.index + 1, result };
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  }
+
+  const workerCount = Math.min(BATCH_CONCURRENCY, tasks.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  if (failed) throw firstError;
   return { results, count: results.length };
 }
 
