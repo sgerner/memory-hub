@@ -204,6 +204,15 @@ function isRedundantSource(source: string, category: string, hasSpecificLocator:
 	return Boolean(aliases?.has(source.toLowerCase()));
 }
 
+function isDuplicateProject(project: string, repo: string): boolean {
+	if (!project || !repo) return false;
+	const projectLower = project.toLowerCase();
+	const repoLower = repo.replace(/\/+$/, '').toLowerCase();
+	if (projectLower === repoLower) return true;
+	const slashIndex = repoLower.lastIndexOf('/');
+	return slashIndex !== -1 && projectLower === repoLower.slice(slashIndex + 1);
+}
+
 export function provenanceTokens(memory: ProvenanceMemory): string[] {
 	const metadata = memory.metadata ?? {};
 	const category = cleanString(memory.category).toLowerCase();
@@ -225,7 +234,8 @@ export function provenanceTokens(memory: ProvenanceMemory): string[] {
 		pushToken(kind);
 	}
 
-	const repo = cleanString(metadata.repo);
+	const repo = cleanString(metadata.repo) || cleanString(metadata.repository);
+	const project = cleanString(metadata.project);
 	const repoPath = cleanString(metadata.path);
 	const filePath = cleanString(metadata.file_path);
 	const sender = cleanString(metadata.sender);
@@ -233,10 +243,12 @@ export function provenanceTokens(memory: ProvenanceMemory): string[] {
 	const createdBy = cleanString(metadata.created_by);
 
 	let hasSpecificLocator = false;
+	let emittedRepo = '';
 
 	if (category === 'code') {
 		if (repo) {
 			hasSpecificLocator = true;
+			emittedRepo = repo;
 			seenOrigins.add(repo.toLowerCase());
 			pushToken(`repo: ${formatRepoLocation(repo, repoPath)}`);
 		} else if (filePath) {
@@ -257,6 +269,7 @@ export function provenanceTokens(memory: ProvenanceMemory): string[] {
 	} else {
 		if (repo) {
 			hasSpecificLocator = true;
+			emittedRepo = repo;
 			seenOrigins.add(repo.toLowerCase());
 			pushToken(`repo: ${formatRepoLocation(repo, repoPath)}`);
 		}
@@ -269,6 +282,11 @@ export function provenanceTokens(memory: ProvenanceMemory): string[] {
 			seenOrigins.add(sender.toLowerCase());
 			pushToken(`from: ${clipText(sender, MAX_SENDER_LEN)}`);
 		}
+	}
+
+	if (project && !seenOrigins.has(project.toLowerCase()) && !isDuplicateProject(project, emittedRepo)) {
+		seenOrigins.add(project.toLowerCase());
+		pushToken(`project: ${clipText(project, MAX_TOKEN_LEN)}`);
 	}
 
 	if (source && !seenOrigins.has(source.toLowerCase()) && !isRedundantSource(source, category, hasSpecificLocator)) {

@@ -3981,6 +3981,62 @@ def test_format_provenance_omits_unset_or_none_locator_fields(monkeypatch):
     assert prov_empty == ""
 
 
+def test_provenance_tokens_repository_fallback_and_project_deduplication(monkeypatch):
+    module = app(monkeypatch)
+
+    assert module.format_provenance(
+        "code",
+        {
+            "repository": "sgerner/memory-hub",
+            "path": "agent-gateway/main.py",
+            "source": "code",
+        },
+    ) == "repo: sgerner/memory-hub:agent-gateway/main.py"
+
+    assert module.format_provenance(
+        "agent",
+        {
+            "memory_kind": "decision",
+            "project": "memory-hub",
+            "source": "codex-hook",
+            "created_by": "codex",
+        },
+    ) == "decision · project: memory-hub · source: codex-hook · by: codex"
+
+    assert module.format_provenance(
+        "agent",
+        {
+            "repository": "sgerner/infra-core",
+            "project": "memory-hub",
+            "source": "codex-hook",
+        },
+    ) == "repo: sgerner/infra-core · project: memory-hub · source: codex-hook"
+
+    # Omit project when it matches repo or the trailing repository name after "/"
+    assert module.provenance_tokens(
+        "code",
+        {"repo": "sgerner/memory-hub", "project": "memory-hub"},
+    ) == ["repo: sgerner/memory-hub"]
+    assert module.provenance_tokens(
+        "agent",
+        {"repository": "sgerner/memory-hub", "project": "Sgerner/Memory-Hub"},
+    ) == ["repo: sgerner/memory-hub"]
+
+    # Emitted project is recorded in seen_origins so source: and by: do not repeat it
+    assert module.provenance_tokens(
+        "agent",
+        {"project": "memory-hub", "source": "memory-hub", "created_by": "Memory-Hub"},
+    ) == ["project: memory-hub"]
+
+    # Long project values are clipped to PROVENANCE_MAX_TOKEN_LEN
+    long_project = "extremely-long-cross-project-workspace-identifier-2026"
+    tokens = module.provenance_tokens("agent", {"project": long_project})
+    assert len(tokens) == 1
+    assert tokens[0].startswith("project: ")
+    assert tokens[0].endswith("…")
+    assert len(tokens[0]) <= len("project: ") + module.PROVENANCE_MAX_TOKEN_LEN
+
+
 def test_validate_metadata_preserves_none_values(monkeypatch):
     module = app(monkeypatch)
 

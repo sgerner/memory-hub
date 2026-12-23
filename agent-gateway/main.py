@@ -601,6 +601,18 @@ def _is_redundant_source(source: str, category: str, has_specific_locator: bool)
     return bool(aliases and source.lower() in aliases)
 
 
+def _is_duplicate_project(project: str, repo: str) -> bool:
+    if not project or not repo:
+        return False
+    project_lower = project.lower()
+    repo_lower = repo.rstrip("/").lower()
+    if project_lower == repo_lower:
+        return True
+    if "/" in repo_lower and project_lower == repo_lower.rsplit("/", 1)[-1]:
+        return True
+    return False
+
+
 def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[str]:
     if not isinstance(metadata, dict):
         return []
@@ -627,7 +639,10 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
     if kind:
         push_token(kind)
 
-    repo = _clean_provenance_string(metadata.get("repo"))
+    repo = _clean_provenance_string(metadata.get("repo")) or _clean_provenance_string(
+        metadata.get("repository")
+    )
+    project = _clean_provenance_string(metadata.get("project"))
     repo_path = _clean_provenance_string(metadata.get("path"))
     file_path = _clean_provenance_string(metadata.get("file_path"))
     sender = _clean_provenance_string(metadata.get("sender"))
@@ -638,10 +653,12 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
     created_by = _clean_provenance_string(metadata.get("created_by"))
 
     has_specific_locator = False
+    emitted_repo = ""
 
     if normalized_category == "code":
         if repo:
             has_specific_locator = True
+            emitted_repo = repo
             seen_origins.add(repo.lower())
             push_token(f"repo: {_format_repo_location(repo, repo_path)}")
         elif file_path:
@@ -662,6 +679,7 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
     else:
         if repo:
             has_specific_locator = True
+            emitted_repo = repo
             seen_origins.add(repo.lower())
             push_token(f"repo: {_format_repo_location(repo, repo_path)}")
         if file_path:
@@ -671,6 +689,14 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
             has_specific_locator = True
             seen_origins.add(sender.lower())
             push_token(f"from: {_clip_text(sender, PROVENANCE_MAX_SENDER_LEN)}")
+
+    if (
+        project
+        and project.lower() not in seen_origins
+        and not _is_duplicate_project(project, emitted_repo)
+    ):
+        seen_origins.add(project.lower())
+        push_token(f"project: {_clip_text(project, PROVENANCE_MAX_TOKEN_LEN)}")
 
     if source and source.lower() not in seen_origins and not _is_redundant_source(
         source, normalized_category, has_specific_locator

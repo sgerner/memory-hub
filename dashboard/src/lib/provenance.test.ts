@@ -237,3 +237,88 @@ test('provenanceTokens includes compact related count when valid related_to entr
 	});
 	assert.deepEqual(emptyRelated, ['source: codex']);
 });
+
+test('uses repository as a fallback for repo and emits distinct clipped project tokens', () => {
+	assert.equal(
+		formatProvenance({
+			category: 'code',
+			metadata: {
+				repository: 'sgerner/memory-hub',
+				path: 'agent-gateway/main.py',
+				source: 'code'
+			}
+		}),
+		'repo: sgerner/memory-hub:agent-gateway/main.py'
+	);
+
+	assert.equal(
+		formatProvenance({
+			category: 'agent',
+			metadata: {
+				memory_kind: 'decision',
+				project: 'memory-hub',
+				source: 'codex-hook',
+				created_by: 'codex'
+			}
+		}),
+		'decision · project: memory-hub · source: codex-hook · by: codex'
+	);
+
+	assert.equal(
+		formatProvenance({
+			category: 'agent',
+			metadata: {
+				repository: 'sgerner/infra-core',
+				project: 'memory-hub',
+				source: 'codex-hook'
+			}
+		}),
+		'repo: sgerner/infra-core · project: memory-hub · source: codex-hook'
+	);
+
+	const longProject = 'extremely-long-cross-project-workspace-identifier-2026';
+	const tokens = provenanceTokens({
+		category: 'agent',
+		metadata: { project: longProject }
+	});
+	assert.equal(tokens.length, 1);
+	assert.ok(tokens[0].startsWith('project: '));
+	assert.ok(tokens[0].endsWith('…'));
+	assert.ok(tokens[0].length <= 'project: '.length + 32);
+});
+
+test('omits project token when duplicating repo or trailing repo name and deduplicates source/by via seenOrigins', () => {
+	assert.deepEqual(
+		provenanceTokens({
+			category: 'code',
+			metadata: {
+				repo: 'sgerner/memory-hub',
+				project: 'memory-hub'
+			}
+		}),
+		['repo: sgerner/memory-hub']
+	);
+
+	assert.deepEqual(
+		provenanceTokens({
+			category: 'agent',
+			metadata: {
+				repository: 'sgerner/memory-hub',
+				project: 'Sgerner/Memory-Hub'
+			}
+		}),
+		['repo: sgerner/memory-hub']
+	);
+
+	assert.deepEqual(
+		provenanceTokens({
+			category: 'agent',
+			metadata: {
+				project: 'memory-hub',
+				source: 'memory-hub',
+				created_by: 'Memory-Hub'
+			}
+		}),
+		['project: memory-hub']
+	);
+});

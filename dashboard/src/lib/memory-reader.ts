@@ -253,11 +253,16 @@ const KNOWN_FIELDS: Array<{ keys: string[]; label: string; date?: boolean }> = [
 	{ keys: ['subject'], label: 'Subject' },
 	{ keys: ['sender', 'from'], label: 'Sender' },
 	{ keys: ['recipients', 'to', 'cc'], label: 'Recipients' },
+	{ keys: ['project'], label: 'Project' },
 	{ keys: ['source', 'plugin'], label: 'Source' },
+	{ keys: ['url'], label: 'URL' },
 	{ keys: ['file_path', 'filepath'], label: 'File path' },
 	{ keys: ['repo', 'repository'], label: 'Repository' },
 	{ keys: ['path'], label: 'Path' },
 	{ keys: ['memory_kind', 'kind'], label: 'Kind' },
+	{ keys: ['retention'], label: 'Retention' },
+	{ keys: ['queued_at'], label: 'Queued', date: true },
+	{ keys: ['offline_queue_id'], label: 'Offline queue ID' },
 	{ keys: ['created_by'], label: 'Created by' },
 	{ keys: ['modified_by'], label: 'Modified by' },
 	{ keys: ['recorded_at', 'created_at', 'date', 'timestamp'], label: 'Recorded', date: true },
@@ -270,6 +275,18 @@ const KNOWN_FIELDS: Array<{ keys: string[]; label: string; date?: boolean }> = [
 	{ keys: ['restored_at'], label: 'Restored', date: true },
 	{ keys: ['restore_reason'], label: 'Restore reason' }
 ];
+
+function isEnrichmentKey(key: string): boolean {
+	const lower = key.toLowerCase();
+	return lower === 'needs_enrichment' || lower.startsWith('enrichment_');
+}
+
+function compareExtraKeys(a: string, b: string): number {
+	const aEnrichment = isEnrichmentKey(a);
+	const bEnrichment = isEnrichmentKey(b);
+	if (aEnrichment !== bEnrichment) return aEnrichment ? 1 : -1;
+	return a < b ? -1 : a > b ? 1 : 0;
+}
 
 function formatDateValue(value: unknown): string | null {
 	const date = parseMemoryDate(value);
@@ -328,15 +345,21 @@ export function buildProvenanceDetails(memory: ReaderMemory): ProvenanceDetail[]
 		details.push({ label: 'Supersedes', value: supersedes.label, href: supersedes.href });
 	}
 
-	const extras = Object.keys(metadata)
+	const seenLabels = new Set(details.map((detail) => detail.label));
+	const extras: ProvenanceDetail[] = [];
+	const candidateKeys = Object.keys(metadata)
 		.filter((key) => !usedKeys.has(key) && !SENSITIVE_KEY.test(key))
-		.sort()
-		.slice(0, 12);
-	for (const key of extras) {
+		.sort(compareExtraKeys);
+	for (const key of candidateKeys) {
 		const value = scalarText(metadata[key]);
 		if (!value) continue;
-		details.push({ label: key.replace(/_/g, ' '), value: clip(value, 240) });
+		const label = key.replace(/_/g, ' ');
+		if (seenLabels.has(label)) continue;
+		seenLabels.add(label);
+		extras.push({ label, value: clip(value, 240) });
+		if (extras.length >= 12) break;
 	}
+	details.push(...extras);
 	return details;
 }
 

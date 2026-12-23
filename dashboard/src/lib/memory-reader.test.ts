@@ -272,6 +272,79 @@ test('buildProvenanceDetails links supersession targets and promotes audit field
 	assert.ok(!details.some((d) => d.label === 'supersedes category'));
 });
 
+test('buildProvenanceDetails promotes project, url, retention, queued_at, and offline_queue_id past 21 enrichment keys', () => {
+	const enrichmentMeta: Record<string, unknown> = {
+		needs_enrichment: false
+	};
+	for (let i = 1; i <= 21; i += 1) {
+		enrichmentMeta[`enrichment_field_${String(i).padStart(2, '0')}`] = `enriched-${i}`;
+	}
+	const details = buildProvenanceDetails({
+		category: 'agent',
+		id: '4821',
+		document: 'Enriched agent memory',
+		metadata: {
+			...enrichmentMeta,
+			project: 'memory-hub',
+			source: 'codex-hook',
+			url: 'https://docs.example.com/memory-hub/recall',
+			retention: 'durable',
+			queued_at: '2026-12-18T14:15:00Z',
+			offline_queue_id: 'oq-9182',
+			created_by: 'codex',
+			lifecycle_status: 'active',
+			workspace: 'primary-dev'
+		}
+	});
+
+	assert.ok(details.some((d) => d.label === 'Project' && d.value === 'memory-hub'));
+	assert.ok(details.some((d) => d.label === 'URL' && d.value === 'https://docs.example.com/memory-hub/recall'));
+	assert.ok(details.some((d) => d.label === 'Retention' && d.value === 'durable'));
+	assert.ok(details.some((d) => d.label === 'Queued' && d.value.includes('Dec 18, 2026')));
+	assert.ok(details.some((d) => d.label === 'Offline queue ID' && d.value === 'oq-9182'));
+
+	const workspaceIdx = details.findIndex((d) => d.label === 'workspace');
+	const firstEnrichmentIdx = details.findIndex((d) => d.label.startsWith('enrichment '));
+	assert.ok(workspaceIdx !== -1, 'expected custom unlisted key workspace to render');
+	assert.ok(firstEnrichmentIdx !== -1, 'expected enrichment rows to still render after custom keys');
+	assert.ok(workspaceIdx < firstEnrichmentIdx, 'expected workspace to sort before enrichment_* keys');
+
+	const labels = details.map((d) => d.label);
+	assert.equal(new Set(labels).size, labels.length, 'expected all provenance detail labels to be unique');
+});
+
+test('buildProvenanceDetails filters empty unlisted values before capping at 12 entries and keeps custom keys ahead of enrichment keys', () => {
+	const metadata: Record<string, unknown> = {
+		needs_enrichment: false,
+		enrichment_source_type: 'Agent Memory',
+		enrichment_topics: ['recall', 'provenance']
+	};
+	for (let i = 1; i <= 15; i += 1) {
+		metadata[`aaa_empty_${String(i).padStart(2, '0')}`] = i % 3 === 0 ? null : i % 3 === 1 ? '   ' : [];
+	}
+	for (let i = 1; i <= 10; i += 1) {
+		metadata[`zzz_custom_${String(i).padStart(2, '0')}`] = `custom-${i}`;
+	}
+
+	const details = buildProvenanceDetails({
+		category: 'agent',
+		id: '4822',
+		document: 'Sparse metadata memory',
+		metadata
+	});
+
+	const extraRows = details.filter((d) => d.label !== 'Category' && d.label !== 'ID');
+	assert.equal(extraRows.length, 12);
+	assert.deepEqual(
+		extraRows.slice(0, 10).map((d) => d.label),
+		Array.from({ length: 10 }, (_, idx) => `zzz custom ${String(idx + 1).padStart(2, '0')}`)
+	);
+	assert.deepEqual(
+		extraRows.slice(10).map((d) => d.label),
+		['enrichment source type', 'enrichment topics']
+	);
+});
+
 test('invalid metadata cannot produce a supersession link', () => {
 	for (const [category, id] of [['agent', '..'], ['..', 'm1'], ['emails', 'x/y']]) {
 		assert.equal(supersessionTarget({ category, metadata: { supersedes_id: id } }, 'supersedes'), null);
