@@ -932,3 +932,647 @@ test('Personal Hub actions keep keyboard focus when buttons survive or their ite
 	await open('view=Timeline');
 	assert.deepEqual(errors, []);
 });
+
+function startStatefulRouteFocusGateway(port) {
+	const memories = [
+		{
+			category: 'agent',
+			id: 'mem-1',
+			document: 'First focus test memory',
+			metadata: {
+				title: 'First Memory',
+				memory_kind: 'fact',
+				retention: 'normal',
+				recorded_at: '2026-12-10T10:00:00Z',
+				lifecycle_status: 'active'
+			}
+		},
+		{
+			category: 'agent',
+			id: 'mem-2',
+			document: 'Second focus test memory',
+			metadata: {
+				title: 'Second Memory',
+				memory_kind: 'fact',
+				retention: 'normal',
+				recorded_at: '2026-12-11T10:00:00Z',
+				lifecycle_status: 'active'
+			}
+		},
+		{
+			category: 'agent',
+			id: 'mem-3',
+			document: 'Third focus test memory',
+			metadata: {
+				title: 'Third Memory',
+				memory_kind: 'fact',
+				retention: 'normal',
+				recorded_at: '2026-12-12T10:00:00Z',
+				lifecycle_status: 'active'
+			}
+		}
+	];
+
+	let failNextReaderRestore = false;
+
+	let mailMessages = [
+		{
+			memory_id: 'mail-1',
+			uid: 101,
+			subject: 'Message One',
+			sender: 'alice@example.com',
+			date: '2026-12-12T08:00:00Z',
+			flags: ['seen']
+		},
+		{
+			memory_id: 'mail-2',
+			uid: 102,
+			subject: 'Message Two',
+			sender: 'bob@example.com',
+			date: '2026-12-12T09:00:00Z',
+			flags: []
+		},
+		{
+			memory_id: 'mail-3',
+			uid: 103,
+			subject: 'Message Three',
+			sender: 'carol@example.com',
+			date: '2026-12-12T10:00:00Z',
+			flags: []
+		}
+	];
+
+	let mailHistory = [
+		{
+			action_id: 'act-1',
+			action: 'archive',
+			account: 'primary',
+			status: 'completed',
+			created_at: '2026-12-12T10:05:00Z',
+			undoable: true,
+			actor: 'dashboard',
+			memory_id: 'mail-9'
+		},
+		{
+			action_id: 'act-2',
+			action: 'move',
+			account: 'primary',
+			status: 'completed',
+			created_at: '2026-12-12T10:00:00Z',
+			undoable: true,
+			actor: 'dashboard',
+			memory_id: 'mail-8'
+		}
+	];
+
+	let savedDraft = {
+		draft_id: 'draft-1',
+		version: 'v1',
+		to: 'team@example.com',
+		subject: 'Focus update',
+		body: 'Draft body text'
+	};
+
+	const readJson = (req) =>
+		new Promise((resolve, reject) => {
+			let raw = '';
+			req.on('data', (chunk) => {
+				raw += chunk;
+			});
+			req.on('end', () => {
+				try {
+					resolve(raw ? JSON.parse(raw) : {});
+				} catch (err) {
+					reject(err);
+				}
+			});
+			req.on('error', reject);
+		});
+
+	const server = createServer(async (req, res) => {
+		const url = new URL(req.url ?? '/', 'http://gateway.test');
+		const send = (status, body) => {
+			res.writeHead(status, { 'Content-Type': 'application/json' });
+			res.end(JSON.stringify(body));
+		};
+
+		if (url.pathname === '/v1/queue-status') {
+			return send(200, {
+				totals: { embedding_pending: 0, enrichment_pending: 0 },
+				categories: {},
+				generated_at: '2026-12-12T10:00:00Z'
+			});
+		}
+
+		if (url.pathname === '/v1/test-control/fail-next-restore' && req.method === 'POST') {
+			failNextReaderRestore = true;
+			return send(200, { ok: true });
+		}
+
+		// List memories for /
+		if (url.pathname === '/v1/memories/agent' && req.method === 'GET') {
+			const includeInactive = url.searchParams.get('include_inactive') === 'true';
+			const filtered = includeInactive
+				? memories
+				: memories.filter((m) => m.metadata.lifecycle_status === 'active');
+			return send(200, { memories: filtered });
+		}
+
+		// Store memory
+		if (url.pathname === '/v1/memories' && req.method === 'POST') {
+			const body = await readJson(req);
+			const nextId = `mem-${memories.length + 1}`;
+			memories.unshift({
+				category: body.category || 'agent',
+				id: nextId,
+				document: body.content,
+				metadata: {
+					title: 'Stored Memory',
+					memory_kind: body.kind || 'fact',
+					retention: body.retention || 'normal',
+					recorded_at: '2026-12-13T10:00:00Z',
+					lifecycle_status: 'active'
+				}
+			});
+			return send(200, { id: nextId, status: 'stored' });
+		}
+
+		// Recall memories
+		if (url.pathname === '/v1/recall' && req.method === 'POST') {
+			const body = await readJson(req);
+			const q = String(body.query ?? '').toLowerCase();
+			const results = memories.filter(
+				(m) => m.metadata.lifecycle_status === 'active' && m.document.toLowerCase().includes(q)
+			);
+			return send(200, { results });
+		}
+
+		// Memory reader GET & history
+		const memMatch = url.pathname.match(/^\/v1\/memories\/agent\/([^/]+)$/);
+		if (memMatch && req.method === 'GET') {
+			const found = memories.find((m) => m.id === memMatch[1]);
+			return found ? send(200, found) : send(404, { detail: 'not found' });
+		}
+
+		const histMatch = url.pathname.match(/^\/v1\/memories\/agent\/([^/]+)\/history$/);
+		if (histMatch && req.method === 'GET') {
+			const found = memories.find((m) => m.id === histMatch[1]);
+			if (!found) return send(404, { detail: 'not found' });
+			return send(200, {
+				items: [
+					{
+						category: found.category,
+						id: found.id,
+						lifecycle_status: found.metadata.lifecycle_status,
+						recorded_at: '2026-12-12',
+						summary: found.document
+					}
+				],
+				requested_index: 0,
+				head: { category: found.category, id: found.id, lifecycle_status: found.metadata.lifecycle_status },
+				count: 1,
+				max_hops: 20,
+				truncated: false,
+				broken_link: false
+			});
+		}
+
+		// Memory lifecycle POST
+		const lifeMatch = url.pathname.match(/^\/v1\/memories\/agent\/([^/]+)\/(archive|forget|restore)$/);
+		if (lifeMatch && req.method === 'POST') {
+			const [, id, op] = lifeMatch;
+			const found = memories.find((m) => m.id === id);
+			if (!found) return send(404, { detail: 'not found' });
+			if (op === 'restore' && failNextReaderRestore) {
+				failNextReaderRestore = false;
+				return send(500, { detail: 'Simulated restore failure' });
+			}
+			found.metadata.lifecycle_status = op === 'restore' ? 'active' : op === 'archive' ? 'archived' : 'forgotten';
+			return send(200, { status: found.metadata.lifecycle_status });
+		}
+
+		// Mail endpoints
+		if (url.pathname === '/v1/mail/accounts' && req.method === 'POST') {
+			return send(200, { accounts: ['primary'] });
+		}
+		if (url.pathname === '/v1/mail/list' && req.method === 'POST') {
+			return send(200, { messages: mailMessages, next_before_uid: null });
+		}
+		if (url.pathname === '/v1/mail/history' && req.method === 'POST') {
+			return send(200, { actions: mailHistory });
+		}
+		if (url.pathname === '/v1/mail/flag' && req.method === 'POST') {
+			const body = await readJson(req);
+			const msg = mailMessages.find((m) => m.memory_id === body.memory_id);
+			if (msg) {
+				if (body.enabled) {
+					if (!msg.flags.includes(body.flag)) msg.flags.push(body.flag);
+				} else {
+					msg.flags = msg.flags.filter((f) => f !== body.flag);
+				}
+			}
+			return send(200, { status: 'completed', action_id: 'act-flag' });
+		}
+		if (url.pathname === '/v1/mail/archive' && req.method === 'POST') {
+			const body = await readJson(req);
+			mailMessages = mailMessages.filter((m) => m.memory_id !== body.memory_id);
+			return send(200, { status: 'completed', action_id: `act-arch-${body.memory_id}` });
+		}
+		if (url.pathname === '/v1/mail/move' && req.method === 'POST') {
+			const body = await readJson(req);
+			mailMessages = mailMessages.filter((m) => m.memory_id !== body.memory_id);
+			return send(200, { status: 'completed', action_id: `act-move-${body.memory_id}` });
+		}
+		if (url.pathname === '/v1/mail/draft' && req.method === 'POST') {
+			const body = await readJson(req);
+			savedDraft = {
+				draft_id: body.draft_id || 'draft-1',
+				version: 'v2',
+				to: body.to,
+				subject: body.subject,
+				body: body.body
+			};
+			return send(200, {
+				status: 'completed',
+				action_id: 'act-draft-1',
+				draft_id: savedDraft.draft_id,
+				version: savedDraft.version
+			});
+		}
+		if (url.pathname === '/v1/mail/preview' && req.method === 'POST') {
+			return send(200, savedDraft);
+		}
+		if (url.pathname === '/v1/mail/send' && req.method === 'POST') {
+			return send(200, { status: 'sent', action_id: 'act-send-1' });
+		}
+		if (url.pathname === '/v1/mail/undo' && req.method === 'POST') {
+			const body = await readJson(req);
+			if (body.action_id === 'act-1') {
+				const item = mailHistory.find((h) => h.action_id === 'act-1');
+				if (item) item.undoable = false;
+			} else if (body.action_id === 'act-2') {
+				mailHistory = [];
+			}
+			return send(200, { status: 'completed', action_id: `undo-${body.action_id}` });
+		}
+
+		return send(404, { detail: 'not found' });
+	});
+
+	return new Promise((resolve, reject) => {
+		server.on('error', reject);
+		server.listen(port, '127.0.0.1', () => resolve(server));
+	});
+}
+
+test('Enhanced form actions on /, /mail, and /memories/[category]/[id] restore keyboard focus without dropping to document.body', async (t) => {
+	const chromePath = await findChromeBinary();
+	if (!chromePath) {
+		t.skip('Headless Chrome is not installed in this environment');
+		return;
+	}
+
+	const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-route-focus-test-'));
+	const chromeProfile = path.join(tempRoot, 'chrome-profile');
+	await mkdir(chromeProfile, { recursive: true });
+
+	const gatewayPort = await getFreePort();
+	const gatewayServer = await startStatefulRouteFocusGateway(gatewayPort);
+	const port = await getFreePort();
+	const debugPort = await getFreePort();
+	const baseUrl = `http://127.0.0.1:${port}`;
+	const password = 'route-focus-test-password';
+	const authHeader = 'Basic ' + Buffer.from(`memory:${password}`).toString('base64');
+
+	const serverProc = spawn(process.execPath, [serverEntry], {
+		cwd: dashboardDir,
+		env: {
+			...process.env,
+			HOST: '127.0.0.1',
+			PORT: String(port),
+			ORIGIN: baseUrl,
+			MEMORY_DASHBOARD_PASSWORD: password,
+			MEMORY_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}`,
+			MEMORY_GATEWAY_TOKEN: 'test-gateway-token',
+			MEMORY_MAIL_ADMIN_TOKEN: 'test-mail-admin-token'
+		},
+		stdio: ['ignore', 'pipe', 'pipe']
+	});
+
+	const chromeProc = spawn(
+		chromePath,
+		[
+			'--headless=new',
+			'--no-sandbox',
+			'--disable-gpu',
+			'--disable-dev-shm-usage',
+			`--remote-debugging-port=${debugPort}`,
+			`--user-data-dir=${chromeProfile}`,
+			'about:blank'
+		],
+		{ stdio: ['ignore', 'pipe', 'pipe'] }
+	);
+
+	let cdp = null;
+	t.after(async () => {
+		cdp?.close();
+		for (const proc of [chromeProc, serverProc]) {
+			if (proc.exitCode === null) {
+				proc.kill('SIGTERM');
+				await new Promise((resolve) => proc.once('exit', resolve));
+			}
+		}
+		await new Promise((resolve) => gatewayServer.close(resolve));
+		await rm(tempRoot, { recursive: true, force: true, maxRetries: 5 });
+	});
+
+	await waitForServer(`${baseUrl}/`, serverProc);
+	cdp = createCdpClient(await waitForDevToolsWebSocket(debugPort, chromeProc));
+	await cdp.ready();
+	await cdp.send('Page.enable');
+	await cdp.send('Network.enable');
+	await cdp.send('Network.setExtraHTTPHeaders', {
+		headers: {
+			Authorization: authHeader,
+			Origin: baseUrl
+		}
+	});
+	await cdp.send('Runtime.enable');
+
+	const activeSummary = () =>
+		cdp.evaluate(`({
+			tag: document.activeElement?.tagName ?? null,
+			id: document.activeElement?.id ?? null,
+			text: document.activeElement?.textContent?.trim() ?? null,
+			ariaLabel: document.activeElement?.getAttribute?.('aria-label') ?? null,
+			href: document.activeElement?.getAttribute?.('href') ?? null,
+			formAction: document.activeElement?.getAttribute?.('formaction') ?? null,
+			tabindex: document.activeElement?.getAttribute?.('tabindex') ?? null
+		})`);
+
+	// =========================================================================
+	// 1. Route: / (recall, store, archive, forget, empty fallback, restore)
+	// =========================================================================
+	await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+	await cdp.waitForCondition(
+		`document.readyState === 'complete' && !!document.querySelector('summary[aria-label="Actions for memory mem-1"]')`
+	);
+	await new Promise((r) => setTimeout(r, 400));
+
+	// ?/recall -> focus returns to Search submit button
+	await cdp.evaluate(`(() => {
+		const q = document.querySelector('#query-input');
+		q.value = 'focus test';
+		q.dispatchEvent(new Event('input', { bubbles: true }));
+		document.querySelector('form[action="?/recall"] button[type="submit"]').focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!!document.querySelector('#recall-results-heading')`);
+	await new Promise((r) => setTimeout(r, 100));
+	const afterRecall = await activeSummary();
+	assert.notEqual(afterRecall.tag, 'BODY', '/ ?/recall must not drop focus to BODY');
+	assert.equal(afterRecall.tag, 'BUTTON');
+	assert.ok(afterRecall.text.includes('Search'), `Expected Search button, got: ${afterRecall.text}`);
+
+	// ?/store -> toggle New memory, submit, focus returns to Save memory button
+	await cdp.evaluate(`(() => {
+		const toggle = Array.from(document.querySelectorAll('header button')).find((b) => b.textContent.includes('New memory'));
+		toggle.click();
+	})()`);
+	await cdp.waitForCondition(`!!document.querySelector('#record-content')`);
+	await cdp.evaluate(`(() => {
+		const ta = document.querySelector('#record-content');
+		ta.value = 'Newly stored focus memory';
+		ta.dispatchEvent(new Event('input', { bubbles: true }));
+		document.querySelector('form[action="?/store"] button').focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.body.innerText.includes('Memory stored.')`);
+	await new Promise((r) => setTimeout(r, 100));
+	const afterStore = await activeSummary();
+	assert.notEqual(afterStore.tag, 'BODY', '/ ?/store must not drop focus to BODY');
+	assert.equal(afterStore.tag, 'BUTTON');
+	assert.ok(afterStore.text.includes('Save memory'), `Expected Save memory button, got: ${afterStore.text}`);
+
+	// ?/archive on first item (mem-4, just stored) -> focus moves to next surviving row link (mem-1)
+	await cdp.evaluate(`(() => {
+		const summary = document.querySelector('summary[aria-label="Actions for memory mem-4"]');
+		summary.parentElement.open = true;
+		summary.parentElement.querySelector('form[action="?/archive"] button').focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!document.querySelector('summary[aria-label="Actions for memory mem-4"]')`);
+	await new Promise((r) => setTimeout(r, 100));
+	const afterArchiveFirst = await activeSummary();
+	assert.notEqual(afterArchiveFirst.tag, 'BODY', '/ ?/archive (first row) must not drop focus to BODY');
+	assert.equal(afterArchiveFirst.tag, 'A');
+	assert.ok(afterArchiveFirst.text.includes('First focus test memory'), `Expected next row link, got: ${afterArchiveFirst.text}`);
+
+	// ?/forget on last item (mem-3) -> focus moves to previous surviving row link (mem-2)
+	await cdp.evaluate(`(() => {
+		const summary = document.querySelector('summary[aria-label="Actions for memory mem-3"]');
+		summary.parentElement.open = true;
+		summary.parentElement.querySelector('form[action="?/forget"] button').focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!document.querySelector('summary[aria-label="Actions for memory mem-3"]')`);
+	await new Promise((r) => setTimeout(r, 100));
+	const afterForgetLast = await activeSummary();
+	assert.notEqual(afterForgetLast.tag, 'BODY', '/ ?/forget (last row) must not drop focus to BODY');
+	assert.equal(afterForgetLast.tag, 'A');
+	assert.ok(afterForgetLast.text.includes('Second focus test memory'), `Expected previous row link, got: ${afterForgetLast.text}`);
+
+	// Archive remaining mem-1 and mem-2 -> empty list falls back to #records-heading
+	for (const id of ['mem-1', 'mem-2']) {
+		await cdp.evaluate(`(() => {
+			const summary = document.querySelector('summary[aria-label="Actions for memory ${id}"]');
+			summary.parentElement.open = true;
+			summary.parentElement.querySelector('form[action="?/archive"] button').focus();
+		})()`);
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!document.querySelector('summary[aria-label="Actions for memory ${id}"]')`);
+	}
+	await new Promise((r) => setTimeout(r, 100));
+	const afterEmptyRecords = await activeSummary();
+	assert.notEqual(afterEmptyRecords.tag, 'BODY', '/ ?/archive (last remaining row) must not drop focus to BODY');
+	assert.equal(afterEmptyRecords.id, 'records-heading');
+	assert.equal(afterEmptyRecords.tabindex, '-1');
+
+	// ?/restore with inactive=true and #records fragment -> row survives, focus stays on its action summary
+	await cdp.send('Page.navigate', { url: `${baseUrl}/?category=agent&inactive=true#records` });
+	await cdp.waitForCondition(
+		`document.readyState === 'complete' && !!document.querySelector('summary[aria-label="Actions for memory mem-1"]')`
+	);
+	await new Promise((r) => setTimeout(r, 400));
+	await cdp.evaluate(`(() => {
+		const summary = document.querySelector('summary[aria-label="Actions for memory mem-1"]');
+		summary.parentElement.open = true;
+		summary.parentElement.querySelector('form[action="?/restore"] button').focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.body.innerText.includes('Memory restored.')`);
+	await new Promise((r) => setTimeout(r, 100));
+	const afterRestoreRow = await activeSummary();
+	assert.notEqual(afterRestoreRow.tag, 'BODY', '/ ?/restore must not drop focus to BODY');
+	assert.equal(afterRestoreRow.tag, 'SUMMARY');
+	assert.equal(afterRestoreRow.ariaLabel, 'Actions for memory mem-1');
+
+	// =========================================================================
+	// 2. Route: /memories/[category]/[id] (archive, restore, forget, failure)
+	// =========================================================================
+	await cdp.send('Page.navigate', { url: `${baseUrl}/memories/agent/mem-1` });
+	await cdp.waitForCondition(
+		`document.readyState === 'complete' && !!document.querySelector('button[formaction="?/archive"]')`
+	);
+	await new Promise((r) => setTimeout(r, 400));
+
+	// ?/archive -> swaps to restore button and focuses it
+	await cdp.evaluate(`document.querySelector('button[formaction="?/archive"]').focus()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!!document.querySelector('button[formaction="?/restore"]')`);
+	const afterReaderArchive = await activeSummary();
+	assert.notEqual(afterReaderArchive.tag, 'BODY', 'Reader ?/archive must not drop focus to BODY');
+	assert.equal(afterReaderArchive.tag, 'BUTTON');
+	assert.equal(afterReaderArchive.formAction, '?/restore');
+
+	// ?/restore -> swaps to archive button and focuses it
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!!document.querySelector('button[formaction="?/archive"]')`);
+	const afterReaderRestore = await activeSummary();
+	assert.notEqual(afterReaderRestore.tag, 'BODY', 'Reader ?/restore must not drop focus to BODY');
+	assert.equal(afterReaderRestore.tag, 'BUTTON');
+	assert.equal(afterReaderRestore.formAction, '?/archive');
+
+	// ?/forget -> swaps to restore button and focuses it
+	await cdp.evaluate(`document.querySelector('button[formaction="?/forget"]').focus()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!!document.querySelector('button[formaction="?/restore"]')`);
+	const afterReaderForget = await activeSummary();
+	assert.notEqual(afterReaderForget.tag, 'BODY', 'Reader ?/forget must not drop focus to BODY');
+	assert.equal(afterReaderForget.tag, 'BUTTON');
+	assert.equal(afterReaderForget.formAction, '?/restore');
+
+	// Failed ?/restore -> keeps focus on submitter (restore button)
+	await fetch(`http://127.0.0.1:${gatewayPort}/v1/test-control/fail-next-restore`, { method: 'POST' });
+	await cdp.evaluate(`document.querySelector('button[formaction="?/restore"]').focus()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.body.innerText.includes('Simulated restore failure')`);
+	const afterReaderFail = await activeSummary();
+	assert.notEqual(afterReaderFail.tag, 'BODY', 'Failed reader lifecycle action must not drop focus to BODY');
+	assert.equal(afterReaderFail.tag, 'BUTTON');
+	assert.equal(afterReaderFail.formAction, '?/restore');
+
+	// =========================================================================
+	// 3. Route: /mail (flag, archive, move, draft, preview, send, undo)
+	// =========================================================================
+	await cdp.send('Page.navigate', { url: `${baseUrl}/mail` });
+	await cdp.waitForCondition(
+		`document.readyState === 'complete' && !!document.querySelector('button[aria-label="Flag: Message One"]')`
+	);
+	await new Promise((r) => setTimeout(r, 400));
+
+	// ?/flag -> in-place toggle restores focus to submitter
+	await cdp.evaluate(`document.querySelector('button[aria-label="Flag: Message One"]').focus()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!!document.querySelector('button[aria-label="Unflag: Message One"]')`);
+	const afterMailFlag = await activeSummary();
+	assert.notEqual(afterMailFlag.tag, 'BODY', '/mail ?/flag must not drop focus to BODY');
+	assert.equal(afterMailFlag.tag, 'BUTTON');
+	assert.equal(afterMailFlag.ariaLabel, 'Unflag: Message One');
+
+	// ?/archive first message (Message One) -> focus moves to next surviving row (Message Two)
+	await cdp.evaluate(`document.querySelector('button[aria-label="Archive: Message One"]').focus()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!document.querySelector('button[aria-label="Archive: Message One"]')`);
+	await new Promise((r) => setTimeout(r, 300)); // Wait past 240ms transition:fly
+	const afterMailArchiveFirst = await activeSummary();
+	assert.notEqual(afterMailArchiveFirst.tag, 'BODY', '/mail ?/archive (first) must not drop focus to BODY');
+	assert.equal(afterMailArchiveFirst.tag, 'A');
+	assert.equal(afterMailArchiveFirst.text, 'Message Two');
+
+	// ?/archive last message (Message Three) -> focus moves to previous surviving row (Message Two)
+	await cdp.evaluate(`document.querySelector('button[aria-label="Archive: Message Three"]').focus()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!document.querySelector('button[aria-label="Archive: Message Three"]')`);
+	await new Promise((r) => setTimeout(r, 300));
+	const afterMailArchiveLast = await activeSummary();
+	assert.notEqual(afterMailArchiveLast.tag, 'BODY', '/mail ?/archive (last) must not drop focus to BODY');
+	assert.equal(afterMailArchiveLast.tag, 'A');
+	assert.equal(afterMailArchiveLast.text, 'Message Two');
+
+	// ?/move final remaining message (Message Two) -> empty inbox focuses #inbox-heading
+	await cdp.evaluate(`(() => {
+		const input = document.querySelector('#move-folder-mail-2');
+		input.value = 'Archive';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		document.querySelector('button[aria-label="Move to another folder: Message Two"]').focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!document.querySelector('button[aria-label="Move to another folder: Message Two"]')`);
+	await new Promise((r) => setTimeout(r, 300));
+	const afterMailMoveEmpty = await activeSummary();
+	assert.notEqual(afterMailMoveEmpty.tag, 'BODY', '/mail ?/move (empty inbox) must not drop focus to BODY');
+	assert.equal(afterMailMoveEmpty.id, 'inbox-heading');
+	assert.equal(afterMailMoveEmpty.tabindex, '-1');
+
+	// ?/draft -> focus returns to save draft button
+	await cdp.evaluate(`(() => {
+		const setVal = (sel, val) => {
+			const el = document.querySelector(sel);
+			el.value = val;
+			el.dispatchEvent(new Event('input', { bubbles: true }));
+		};
+		setVal('#draft-to', 'team@example.com');
+		setVal('#draft-subject', 'Focus update');
+		setVal('#draft-body', 'Draft body text');
+		document.querySelector('form[action="?/draft"] button[type="submit"]').focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.body.innerText.includes('Draft saved.')`);
+	const afterMailDraft = await activeSummary();
+	assert.notEqual(afterMailDraft.tag, 'BODY', '/mail ?/draft must not drop focus to BODY');
+	assert.equal(afterMailDraft.tag, 'BUTTON');
+	assert.equal(afterMailDraft.text, 'save draft');
+
+	// ?/preview -> focus returns to preview draft button
+	await cdp.evaluate(`document.querySelector('form[action="?/preview"] button[type="submit"]').focus()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!!document.querySelector('#preview-card-heading')`);
+	const afterMailPreview = await activeSummary();
+	assert.notEqual(afterMailPreview.tag, 'BODY', '/mail ?/preview must not drop focus to BODY');
+	assert.equal(afterMailPreview.tag, 'BUTTON');
+	assert.equal(afterMailPreview.text, 'preview draft');
+
+	// ?/send -> preview panel unmounts, focus moves to #preview-heading
+	await cdp.evaluate(`(() => {
+		const cb = document.querySelector('#confirm-send');
+		cb.checked = true;
+		cb.dispatchEvent(new Event('change', { bubbles: true }));
+		document.querySelector('form[action="?/send"] button[type="submit"]').focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!document.querySelector('#preview-card-heading')`);
+	await new Promise((r) => setTimeout(r, 250)); // Wait past 200ms transition:fade
+	const afterMailSend = await activeSummary();
+	assert.notEqual(afterMailSend.tag, 'BODY', '/mail ?/send must not drop focus to BODY');
+	assert.equal(afterMailSend.id, 'preview-heading');
+	assert.equal(afterMailSend.tabindex, '-1');
+
+	// ?/undo on act-1 (button unmounts, item survives) -> focus moves to surviving history item <li>
+	await cdp.evaluate(`document.querySelector('button[aria-label="Undo archive action act-1"]').focus()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!document.querySelector('button[aria-label="Undo archive action act-1"]')`);
+	const afterMailUndoSurviving = await activeSummary();
+	assert.notEqual(afterMailUndoSurviving.tag, 'BODY', '/mail ?/undo (surviving item) must not drop focus to BODY');
+	assert.equal(afterMailUndoSurviving.tag, 'LI');
+	assert.ok(afterMailUndoSurviving.text.includes('act-1'), `Expected act-1 history item, got: ${afterMailUndoSurviving.text}`);
+
+	// ?/undo on act-2 (history empties) -> focus moves to #history-heading
+	await cdp.evaluate(`document.querySelector('button[aria-label="Undo move action act-2"]').focus()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!document.querySelector('button[aria-label="Undo move action act-2"]')`);
+	const afterMailUndoEmpty = await activeSummary();
+	assert.notEqual(afterMailUndoEmpty.tag, 'BODY', '/mail ?/undo (empty history) must not drop focus to BODY');
+	assert.equal(afterMailUndoEmpty.id, 'history-heading');
+	assert.equal(afterMailUndoEmpty.tabindex, '-1');
+});

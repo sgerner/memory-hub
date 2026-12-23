@@ -104,6 +104,8 @@
 	let copyTimer: ReturnType<typeof setTimeout> | undefined;
 	let pendingLifecycle = $state<string | null>(null);
 	let reasonInput = $state('');
+	let archiveButtonEl = $state<HTMLButtonElement | undefined>();
+	let restoreButtonEl = $state<HTMLButtonElement | undefined>();
 
 	let supersedeOpenOverride = $state<boolean | null>(null);
 	let supersedeTriggerEl = $state<HTMLButtonElement | undefined>();
@@ -168,7 +170,7 @@
 		};
 	};
 
-	const enhanceLifecycle = ({ action }: { action: URL }) => {
+	const enhanceLifecycle = ({ action, submitter }: { action: URL; submitter: HTMLElement | null }) => {
 		pendingLifecycle = action.search.replace(/^\?\//, '') || 'lifecycle';
 		return async ({ update, result }: { update: () => Promise<void>; result: { type: string } }) => {
 			try {
@@ -176,6 +178,17 @@
 				if (result.type === 'success') reasonInput = '';
 			} finally {
 				pendingLifecycle = null;
+			}
+			await tick();
+			if (result.type === 'success') {
+				const nextButton = lifecycle === 'active' ? archiveButtonEl : restoreButtonEl;
+				if (nextButton?.isConnected) {
+					nextButton.focus();
+				} else if (submitter instanceof HTMLElement && submitter.isConnected) {
+					submitter.focus();
+				}
+			} else if (submitter instanceof HTMLElement && submitter.isConnected) {
+				submitter.focus();
 			}
 		};
 	};
@@ -285,10 +298,10 @@
 						<label class="sr-only" for="reader-lifecycle-reason">Lifecycle reason</label>
 						<input id="reader-lifecycle-reason" class="input min-h-11 w-44" type="text" name="reason" bind:value={reasonInput} maxlength="500" placeholder="Reason (optional)" disabled={pendingLifecycle !== null || pendingSupersede}/>
 						{#if lifecycle === 'active'}
-							<button type="submit" formaction="?/archive" class="btn preset-tonal-warning min-h-11" disabled={pendingLifecycle !== null || pendingSupersede}>{pendingLifecycle === 'archive' ? 'archiving…' : 'archive'}</button>
+							<button bind:this={archiveButtonEl} type="submit" formaction="?/archive" class="btn preset-tonal-warning min-h-11" disabled={pendingLifecycle !== null || pendingSupersede}>{pendingLifecycle === 'archive' ? 'archiving…' : 'archive'}</button>
 							<button type="submit" formaction="?/forget" class="btn preset-tonal-error min-h-11" disabled={pendingLifecycle !== null || pendingSupersede}>{pendingLifecycle === 'forget' ? 'forgetting…' : 'forget'}</button>
 						{:else}
-							<button type="submit" formaction="?/restore" class="btn preset-tonal-success min-h-11" disabled={pendingLifecycle !== null}>{pendingLifecycle === 'restore' ? 'restoring…' : 'restore'}</button>
+							<button bind:this={restoreButtonEl} type="submit" formaction="?/restore" class="btn preset-tonal-success min-h-11" disabled={pendingLifecycle !== null}>{pendingLifecycle === 'restore' ? 'restoring…' : 'restore'}</button>
 						{/if}
 					</form>
 				{/if}

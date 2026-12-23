@@ -2,7 +2,7 @@
 	import { enhance } from '$app/forms';
 	import { goto, invalidate } from '$app/navigation';
 	import Icon from '$lib/Icon.svelte';
-	import { onMount, untrack } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade, fly } from 'svelte/transition';
 	import { contextualActionLabel } from '$lib/a11y-links';
@@ -21,6 +21,9 @@
 
 	let pendingAction = $state<string | null>(null);
 	let expandedBreakdowns = $state<Record<string, boolean>>({});
+	let recordsHeadingEl = $state<HTMLHeadingElement | undefined>();
+	let memoryRowLinkEls = $state<Record<string, HTMLAnchorElement | undefined>>({});
+	let memoryActionSummaryEls = $state<Record<string, HTMLElement | undefined>>({});
 	const loadingRows = [0, 1, 2];
 
 	const recallDegradation = $derived(
@@ -46,7 +49,18 @@
 	}
 
 	const makeEnhancer = (action: string, options?: { invalidate?: string | false }) => {
-		return () => {
+		return ({
+			formElement,
+			submitter
+		}: {
+			formElement: HTMLFormElement;
+			submitter: HTMLElement | null;
+		}) => {
+			const idControl = formElement.elements.namedItem('id');
+			const memoryId = idControl instanceof HTMLInputElement ? idControl.value : '';
+			const rowIndex = memoryId
+				? data.memories.findIndex((memory) => String(memory.id) === memoryId)
+				: -1;
 			pendingAction = action;
 			if (action === 'recall') expandedBreakdowns = {};
 			closeMenu();
@@ -65,6 +79,44 @@
 					}
 				} finally {
 					pendingAction = null;
+				}
+				await tick();
+				if (document.activeElement !== document.body) return;
+				if (memoryId) {
+					const survived = data.memories.some((memory) => String(memory.id) === memoryId);
+					if (survived) {
+						const summaryEl = memoryActionSummaryEls[memoryId];
+						const linkEl = memoryRowLinkEls[memoryId];
+						if (summaryEl?.isConnected) {
+							summaryEl.focus();
+						} else if (linkEl?.isConnected) {
+							linkEl.focus();
+						} else if (recordsHeadingEl?.isConnected) {
+							recordsHeadingEl.focus();
+						}
+						return;
+					}
+					const remaining = data.memories;
+					const targetIndex = rowIndex >= 0 ? Math.min(rowIndex, remaining.length - 1) : 0;
+					const nextMemory = remaining[targetIndex];
+					const nextId = nextMemory ? String(nextMemory.id) : '';
+					const nextLink = nextId ? memoryRowLinkEls[nextId] : undefined;
+					const nextSummary = nextId ? memoryActionSummaryEls[nextId] : undefined;
+					if (nextLink?.isConnected) {
+						nextLink.focus();
+					} else if (nextSummary?.isConnected) {
+						nextSummary.focus();
+					} else if (recordsHeadingEl?.isConnected) {
+						recordsHeadingEl.focus();
+					}
+					return;
+				}
+				if (submitter instanceof HTMLElement && submitter.isConnected) {
+					submitter.focus();
+				} else if (action === 'store' && recordInput?.isConnected) {
+					recordInput.focus();
+				} else if (action === 'recall' && queryInput?.isConnected) {
+					queryInput.focus();
 				}
 			};
 		};
@@ -268,7 +320,7 @@
 						{/if}
 					{/if}
 				</div>
-				<a href={memoryHref(memory.category,memory.id)} class="line-clamp-3 leading-relaxed wrap-anywhere text-surface-100 transition-colors hover:text-primary-200 focus-visible:underline">{memory.document}</a>
+				<a bind:this={memoryRowLinkEls[result ? `recall:${memory.id}` : String(memory.id)]} href={memoryHref(memory.category,memory.id)} class="line-clamp-3 leading-relaxed wrap-anywhere text-surface-100 transition-colors hover:text-primary-200 focus-visible:underline">{memory.document}</a>
 				{#if audit || replacement}
 					<p class="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm wrap-anywhere text-surface-300">
 						{#if audit}<span>{audit}</span>{/if}
@@ -303,7 +355,7 @@
 			</div>
 			{#if !result && (status === 'active' || !isSuperseded)}
 				<details name="actions" class="relative shrink-0">
-					<summary class="btn preset-tonal size-11 list-none px-0 text-lg" aria-label={'Actions for memory '+memory.id}>•••</summary>
+					<summary bind:this={memoryActionSummaryEls[String(memory.id)]} class="btn preset-tonal size-11 list-none px-0 text-lg" aria-label={'Actions for memory '+memory.id}>•••</summary>
 					<div class="card preset-filled-surface-100-900 absolute right-0 z-10 mt-1 min-w-36 p-1 shadow-xl">
 						{#each status === 'active' ? ['archive','forget'] : ['restore'] as action}
 							<form method="POST" action={'?/'+action} use:enhance={makeEnhancer(action+'-'+memory.id)}>
@@ -364,7 +416,7 @@
 
 	<section id="records" class="mt-10 scroll-mt-6 sm:mt-14" aria-labelledby="records-heading">
 		<div class="flex flex-wrap items-center justify-between gap-2">
-			<h2 id="records-heading" class="text-lg font-semibold tracking-tight sm:text-2xl">Recent memories</h2>
+			<h2 id="records-heading" bind:this={recordsHeadingEl} tabindex="-1" class="text-lg font-semibold tracking-tight sm:text-2xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Recent memories</h2>
 			<label class="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-surface-200">
 				<input type="checkbox" class="checkbox" checked={data.includeInactive}
 					onchange={() => goto(`/?category=${data.category}&inactive=${!data.includeInactive}#records`, {noScroll:true})}/>
