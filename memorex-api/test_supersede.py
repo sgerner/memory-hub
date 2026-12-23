@@ -1540,9 +1540,22 @@ class SupersedeTests(unittest.TestCase):
             )
 
         ensured_by_cat = dict(db.ensured_tables)
-        self.assertEqual(ensured_by_cat["agent"]["related_to"], '["doc-1", "agent/7"]')
-        self.assertEqual(db.committed_tables["memory_agent"][100]["related_to"], '["doc-1", "agent/7"]')
-        self.assertEqual(result["memory"]["metadata"]["related_to"], '["doc-1", "agent/7"]')
+        self.assertEqual(ensured_by_cat["agent"]["related_to"], '["documents/doc-1", "agent/7"]')
+        self.assertEqual(db.committed_tables["memory_agent"][100]["related_to"], '["documents/doc-1", "agent/7"]')
+        self.assertEqual(result["memory"]["metadata"]["related_to"], '["documents/doc-1", "agent/7"]')
+
+    def test_inherited_related_to_qualifies_bare_ids_only_across_categories(self):
+        cases = [
+            ('["5", 7, "agent/9"]', "code", "agent", '["code/5", "code/7", "agent/9"]'),
+            ("5", "code", "agent", '["code/5"]'),
+            ('["5", "agent/9"]', "agent", "agent", '["5", "agent/9"]'),
+            ("[]", "code", "agent", None),
+            (None, "code", "agent", None),
+            ("  ", "agent", "agent", None),
+        ]
+        for value, previous, target, expected in cases:
+            with self.subTest(value=value, previous=previous):
+                self.assertEqual(api._inherited_related_to(value, previous, target), expected)
 
     def test_supersede_overrides_related_to_when_non_empty_and_clears_when_empty_list(self):
         # Override with non-empty list

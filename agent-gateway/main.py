@@ -424,7 +424,7 @@ def _extract_related_entries(value: Any) -> list[str]:
         if trimmed.startswith("["):
             try:
                 parsed = json.loads(trimmed)
-            except (ValueError, TypeError):
+            except (ValueError, RecursionError):
                 parsed = None
             if isinstance(parsed, list):
                 return _extract_related_entries(parsed)

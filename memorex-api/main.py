@@ -5100,6 +5100,26 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _inherited_related_to(value: Any, previous_category: str, category: str) -> Optional[str]:
+    """Return stored links for a successor. Bare IDs are relative to the record's own category."""
+    cleaned = sanitize(str(value if value is not None else "")).strip()
+    try:
+        links = json.loads(cleaned)
+    except (ValueError, RecursionError):
+        links = None
+    if cleaned == "" or links == []:
+        return None
+    if previous_category == category:
+        return cleaned
+    if not isinstance(links, list):
+        links = [cleaned]
+    return json.dumps([
+        link if "/" in link else f"{previous_category}/{link}"
+        for link in (str(item).strip() for item in links)
+        if link
+    ])
+
+
 @app.post("/supersede")
 def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
     try:
@@ -5183,24 +5203,14 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
                                     for existing_key in [k for k in list(metadata.keys()) if safe_metadata_key(k) == scope_key]:
                                         del metadata[existing_key]
                                     metadata[scope_key] = scope_val
-                            if need_related_to and "related_to" in prev_row:
-                                prev_related = prev_row["related_to"]
-                                if isinstance(prev_related, list):
-                                    if prev_related:
-                                        for existing_key in [k for k in list(metadata.keys()) if safe_metadata_key(k) == "related_to"]:
-                                            del metadata[existing_key]
-                                        metadata["related_to"] = json.dumps(prev_related)
-                                elif prev_related is not None:
-                                    cleaned_related = sanitize(str(prev_related)).strip()
-                                    if cleaned_related:
-                                        try:
-                                            parsed_prev = json.loads(cleaned_related)
-                                        except (ValueError, TypeError):
-                                            parsed_prev = None
-                                        if parsed_prev != []:
-                                            for existing_key in [k for k in list(metadata.keys()) if safe_metadata_key(k) == "related_to"]:
-                                                del metadata[existing_key]
-                                            metadata["related_to"] = cleaned_related
+                            if need_related_to:
+                                inherited_related = _inherited_related_to(
+                                    prev_row.get("related_to"), data.previous_category, data.category
+                                )
+                                if inherited_related:
+                                    for existing_key in [k for k in list(metadata.keys()) if safe_metadata_key(k) == "related_to"]:
+                                        del metadata[existing_key]
+                                    metadata["related_to"] = inherited_related
             if data.previous_category == data.category:
                 _ensure_table(ddl_conn, data.category, {**previous_metadata, **metadata})
             else:
