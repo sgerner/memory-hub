@@ -133,6 +133,174 @@ test("textOutput renders row.explanation, top-level explanation, and incomplete 
   assert.equal(emptyPartial.split("\n")[0], "[partial results]");
 });
 
+test("textOutput renders exact_name_pinned and grounding tokens with clamping and validation", async () => {
+  const envelope = {
+    results: [
+      {
+        category: "code",
+        id: 4821,
+        summary: "Exports formatScoreBreakdown.",
+        explanation: {
+          matched_via: "lexical",
+          ranked_by: "hybrid",
+          hybrid_score: 0.412,
+          exact_name_pinned: true,
+          grounded: true,
+          grounding_coverage: 2 / 3,
+        },
+      },
+      {
+        category: "agent",
+        id: 1094,
+        summary: "Ungrounded hit.",
+        explanation: {
+          matched_via: "hybrid",
+          ranked_by: "cross_encoder",
+          rerank_score: 0.884,
+          exact_name_pinned: false,
+          grounded: false,
+          grounding_coverage: 0,
+        },
+      },
+      {
+        category: "documents",
+        id: 5,
+        summary: "Grounded without coverage.",
+        explanation: {
+          matched_via: "vector",
+          ranked_by: "hybrid",
+          hybrid_score: 0.72,
+          exact_name_pinned: null,
+          grounded: true,
+          grounding_coverage: null,
+        },
+      },
+      {
+        category: "obsidian",
+        id: 6,
+        summary: "Coverage without grounded boolean.",
+        explanation: {
+          matched_via: "lexical",
+          ranked_by: "hybrid",
+          hybrid_score: 0.5,
+          grounded: null,
+          grounding_coverage: 0.5,
+        },
+      },
+      {
+        category: "code",
+        id: 7,
+        summary: "Clamped coverage values.",
+        explanation: {
+          matched_via: "lexical",
+          ranked_by: "hybrid",
+          hybrid_score: 0.4,
+          grounded: true,
+          grounding_coverage: 1.5,
+        },
+      },
+      {
+        category: "code",
+        id: 8,
+        summary: "Negative coverage clamped to zero.",
+        explanation: {
+          matched_via: "lexical",
+          ranked_by: "hybrid",
+          hybrid_score: 0.3,
+          grounded: false,
+          grounding_coverage: -0.25,
+        },
+      },
+      {
+        category: "code",
+        id: 9,
+        summary: "Invalid types ignored.",
+        explanation: {
+          matched_via: "vector",
+          ranked_by: "hybrid",
+          hybrid_score: 0.65,
+          exact_name_pinned: "true",
+          grounded: "yes",
+          grounding_coverage: Number.NaN,
+        },
+      },
+    ],
+  };
+
+  const text = await render(envelope, "text");
+  const lines = text.split("\n");
+  assert.equal(
+    lines[0],
+    "[code/4821] Exports formatScoreBreakdown. (via=lexical rank=hybrid score=0.412 pinned=exact_name grounded=true(67%))",
+  );
+  assert.equal(
+    lines[1],
+    "[agent/1094] Ungrounded hit. (via=hybrid rank=cross_encoder score=0.884 grounded=false(0%))",
+  );
+  assert.equal(
+    lines[2],
+    "[documents/5] Grounded without coverage. (via=vector rank=hybrid score=0.72 grounded=true)",
+  );
+  assert.equal(
+    lines[3],
+    "[obsidian/6] Coverage without grounded boolean. (via=lexical rank=hybrid score=0.5 grounding=50%)",
+  );
+  assert.equal(
+    lines[4],
+    "[code/7] Clamped coverage values. (via=lexical rank=hybrid score=0.4 grounded=true(100%))",
+  );
+  assert.equal(
+    lines[5],
+    "[code/8] Negative coverage clamped to zero. (via=lexical rank=hybrid score=0.3 grounded=false(0%))",
+  );
+  assert.equal(
+    lines[6],
+    "[code/9] Invalid types ignored. (via=vector rank=hybrid score=0.65)",
+  );
+
+  // Token-budget rendering stays within budget with pinned + grounded explanations.
+  const budgetedEnvelope = {
+    results: [
+      {
+        category: "code",
+        id: 4821,
+        summary: "Exports formatScoreBreakdown for pinned recall hits.",
+        explanation: {
+          matched_via: "lexical",
+          ranked_by: "hybrid",
+          hybrid_score: 0.412,
+          exact_name_pinned: true,
+          grounded: true,
+          grounding_coverage: 2 / 3,
+        },
+      },
+      {
+        category: "agent",
+        id: 1094,
+        summary: "Longer second hit that must be clipped to fit the remaining token budget cleanly. ".repeat(3),
+        explanation: {
+          matched_via: "hybrid",
+          ranked_by: "cross_encoder",
+          rerank_score: 0.884,
+          grounded: false,
+          grounding_coverage: 0,
+        },
+      },
+    ],
+  };
+  const budget = 80;
+  const budgetedText = await render(budgetedEnvelope, "text", budget);
+  assert.ok(countTokens(budgetedText + "\n", { disallowedSpecial: new Set() }) <= budget);
+  assert.match(
+    budgetedText,
+    /\[code\/4821\] Exports formatScoreBreakdown for pinned recall hits\. \(via=lexical rank=hybrid score=0\.412 pinned=exact_name grounded=true\(67%\)\)/,
+  );
+  assert.match(
+    budgetedText,
+    /\[agent\/1094\].*… \[clipped\] \(via=hybrid rank=cross_encoder score=0\.884 grounded=false\(0%\)\)/,
+  );
+});
+
 test("contextBundle records context_dedup in cloned explanation.dropped without mutating input", () => {
   const originalDropped = { inactive: 1, duplicate_summary: 0 };
   const input = {
