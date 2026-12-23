@@ -346,6 +346,35 @@ class GroundingMatcherTests(unittest.TestCase):
         self.assertTrue(ranked[1]["explanation"]["exact_name_pinned"])
         self.assertNotIn("exact_name_pinned", ranked[2]["explanation"])
 
+    def test_rerank_candidates_emits_top_level_exact_name_pinned_regardless_of_explain(self):
+        def make_multi_candidates():
+            return [
+                {"id": 1, "category": "agent", "document": "top agent decision 1", "score": 0.95, "distance": 0.05, "lexical_rank": 0.8},
+                {"id": 2, "category": "agent", "document": "top agent decision 2", "score": 0.90, "distance": 0.10, "lexical_rank": 0.7},
+                {"id": 3, "category": "agent", "document": "top agent decision 3", "score": 0.85, "distance": 0.15, "lexical_rank": 0.6},
+                {"id": 10, "category": "code", "document": "exact code file", "score": 0.20, "distance": None, "lexical_rank": 0.2, "_exact_name": True},
+            ]
+
+        model = mock.Mock()
+        model.predict.return_value = [4.0, 3.5, 3.0, -3.0]
+        with mock.patch.object(main, "reranker_model", model):
+            ranked_no_explain = main.rerank_candidates("budget_ms", make_multi_candidates(), 3, explain=False)
+            ranked_explain = main.rerank_candidates("budget_ms", make_multi_candidates(), 3, explain=True)
+
+        self.assertEqual([(r["category"], r["id"]) for r in ranked_no_explain], [("agent", 1), ("agent", 2), ("code", 10)])
+        self.assertNotIn("exact_name_pinned", ranked_no_explain[0])
+        self.assertNotIn("exact_name_pinned", ranked_no_explain[1])
+        self.assertIs(ranked_no_explain[2].get("exact_name_pinned"), True)
+        self.assertNotIn("explanation", ranked_no_explain[2])
+        self.assertFalse(any("_exact_name" in r for r in ranked_no_explain))
+
+        self.assertEqual([(r["category"], r["id"]) for r in ranked_explain], [("agent", 1), ("agent", 2), ("code", 10)])
+        self.assertNotIn("exact_name_pinned", ranked_explain[0])
+        self.assertNotIn("exact_name_pinned", ranked_explain[1])
+        self.assertIs(ranked_explain[2].get("exact_name_pinned"), True)
+        self.assertIs(ranked_explain[2]["explanation"].get("exact_name_pinned"), True)
+        self.assertFalse(any("_exact_name" in r for r in ranked_explain))
+
     def test_build_lexical_tsquery_unchanged_by_term_refactor(self):
         self.assertEqual(
             main.build_lexical_tsquery("API key rotation and token config"),
