@@ -389,6 +389,49 @@ class NullMetadataTests(unittest.TestCase):
         self.assertEqual(non_null_ids, [id3])
         conn.close()
 
+    def test_build_metadata_where_project_semantics_and_shared_helper_parity(self):
+        full_cols = {"project", "repo", "repository", "enrichment_project"}
+        basename_expr, full_expr = api.project_key_expressions_sql(full_cols, alias="t")
+        rhs = f"md5({api._project_key_sql('lower(%s)')})"
+
+        # Slashless input uses basename expression with regexp_replace and separator/& folding
+        for raw_project in ("my-app", "My App", "Feed & Go", "  My_App.v2  "):
+            sql, vals = api.build_metadata_where(None, None, full_cols, project=raw_project)
+            self.assertEqual(sql, f"WHERE {basename_expr} = {rhs}")
+            self.assertEqual(vals, [raw_project])
+            self.assertIn("regexp_replace(", sql)
+            self.assertIn("replace(", sql)
+            self.assertIn("translate(", sql)
+
+        # Qualified owner/repo input uses full-path expression without regexp_replace
+        for qualified in ("sgerner/memory-hub", "Acme/Feed & Go", "Owner/My_Repo.Name"):
+            sql, vals = api.build_metadata_where(None, None, full_cols, project=qualified)
+            self.assertEqual(sql, f"WHERE {full_expr} = {rhs}")
+            self.assertEqual(vals, [qualified])
+            self.assertNotIn("regexp_replace(", sql)
+
+        # Fallback column subsets preserve precedence order: project -> repo -> repository -> enrichment_project
+        subset_cols = {"enrichment_project", "repository"}
+        sub_basename, sub_full = api.project_key_expressions_sql(subset_cols, alias="t")
+        self.assertIn(
+            "coalesce(NULLIF(btrim(t.repository), ''), NULLIF(btrim(t.enrichment_project), ''))",
+            sub_basename,
+        )
+        self.assertEqual(
+            api.build_metadata_where(None, None, subset_cols, project="demo"),
+            (f"WHERE {sub_basename} = {rhs}", ["demo"]),
+        )
+        self.assertEqual(
+            api.build_metadata_where(None, None, subset_cols, project="org/demo"),
+            (f"WHERE {sub_full} = {rhs}", ["org/demo"]),
+        )
+
+        # Empty scope column set fails closed
+        self.assertEqual(
+            api.build_metadata_where(None, None, {"id", "document"}, project="demo"),
+            ("WHERE FALSE", []),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
