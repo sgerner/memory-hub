@@ -1858,7 +1858,7 @@ async def memory_read(
     limit: int = 4000,
     include_inactive: bool = False,
 ) -> dict[str, Any]:
-    """Read a bounded character range of untrusted stored text. Continue at next_offset. Set include_inactive=true to audit archived or forgotten records."""
+    """Read a bounded character range of untrusted stored text. Continue at next_offset. Set include_inactive=true to audit archived, forgotten or expired ephemeral records."""
     if offset < 0 or not 1 <= limit <= 16000:
         raise HTTPException(422, "Expected offset >= 0 and limit 1–16000")
     memory = await fetch_memory_for_read(
@@ -1895,7 +1895,7 @@ async def memory_open(
     memory_id: str,
     include_inactive: bool = False,
 ) -> dict[str, str]:
-    """Return the dashboard reader URL for a source. Set include_inactive=true for archived or forgotten records. No access credentials are embedded."""
+    """Return the dashboard reader URL for a source. Set include_inactive=true for archived, forgotten or expired ephemeral records. No access credentials are embedded."""
     memory = await fetch_memory_for_read(category, memory_id, include_inactive=include_inactive, include_document=False)
     origin = os.getenv("MEMORY_DASHBOARD_ORIGIN", "").rstrip("/")
     return {
