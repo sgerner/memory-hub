@@ -631,6 +631,134 @@ test('formatScoreBreakdown appends Grounding metric when grounded or grounding_c
 	assert.equal(singleWordOmitted.length, 5);
 });
 
+test('resolveRowScore and formatScoreBreakdown surface exact_name_pinned and keep non-pinned hits unchanged', () => {
+	const pinnedLexical = resolveRowScore({
+		category: 'code',
+		id: 'code-4821',
+		document: 'export function formatScoreBreakdown() {}',
+		distance: null,
+		explanation: {
+			matched_via: 'lexical',
+			vector_score: 0,
+			text_score: 0.412,
+			recency_multiplier: 1,
+			hybrid_score: 0.412,
+			cross_encoder_score: null,
+			ranked_by: 'hybrid',
+			grounded: true,
+			grounding_coverage: 2 / 3,
+			exact_name_pinned: true
+		}
+	});
+	assert.equal(pinnedLexical.badge, 'LEXICAL');
+	assert.equal(pinnedLexical.label, 'score 0.412 · pinned');
+	assert.equal(pinnedLexical.barTone, 'muted');
+
+	const pinnedReranked = resolveRowScore({
+		category: 'code',
+		id: 'code-2',
+		document: 'export function resolveRowScore() {}',
+		distance: 0.2,
+		explanation: {
+			matched_via: 'hybrid',
+			hybrid_score: 0.61,
+			rerank_score: 0.845,
+			exact_name_pinned: true
+		}
+	});
+	assert.equal(pinnedReranked.label, 'rerank 0.845 · pinned');
+
+	const pinnedDistanceOnly = resolveRowScore({
+		category: 'code',
+		id: 'code-3',
+		document: 'distance hit',
+		distance: 0.25,
+		explanation: {
+			matched_via: 'vector',
+			exact_name_pinned: true
+		}
+	});
+	assert.equal(pinnedDistanceOnly.label, 'sim 0.750 · pinned');
+
+	const pinnedFallbackMatch = resolveRowScore({
+		category: 'code',
+		id: 'code-4',
+		document: 'fallback hit',
+		distance: null,
+		explanation: {
+			matched_via: 'lexical',
+			exact_name_pinned: true
+		}
+	});
+	assert.equal(pinnedFallbackMatch.label, 'lexical match · pinned');
+
+	for (const flag of [false, null, undefined, 'true' as unknown as boolean, 1 as unknown as boolean]) {
+		const nonPinned = resolveRowScore({
+			category: 'code',
+			id: 'code-non-pinned',
+			document: 'non-pinned hit',
+			distance: null,
+			explanation: {
+				matched_via: 'lexical',
+				hybrid_score: 0.412,
+				exact_name_pinned: flag
+			}
+		});
+		assert.equal(nonPinned.label, 'score 0.412');
+
+		const breakdown = formatScoreBreakdown({
+			matched_via: 'lexical',
+			vector_score: 0,
+			text_score: 0.412,
+			recency_multiplier: 1,
+			hybrid_score: 0.412,
+			cross_encoder_score: null,
+			exact_name_pinned: flag
+		});
+		assert.equal(breakdown.length, 5);
+		assert.equal(breakdown.some((metric) => metric.label === 'Pinning'), false);
+	}
+
+	const pinnedOnlyBreakdown = formatScoreBreakdown({
+		matched_via: 'lexical',
+		vector_score: 0,
+		text_score: 0.412,
+		recency_multiplier: 1,
+		hybrid_score: 0.412,
+		cross_encoder_score: null,
+		exact_name_pinned: true
+	});
+	assert.deepEqual(pinnedOnlyBreakdown, [
+		{ label: 'Vector', value: '0.000', highlight: false },
+		{ label: 'Lexical', value: '0.412', highlight: false },
+		{ label: 'Recency', value: '1.00', highlight: false },
+		{ label: 'Hybrid', value: '0.412', highlight: false },
+		{ label: 'Cross-encoder', value: '—', highlight: false },
+		{ label: 'Pinning', value: 'Exact name', highlight: true }
+	]);
+
+	const pinnedAndGroundedBreakdown = formatScoreBreakdown({
+		matched_via: 'lexical',
+		vector_score: 0,
+		text_score: 0.412,
+		recency_multiplier: 1,
+		hybrid_score: 0.412,
+		cross_encoder_score: null,
+		grounded: true,
+		grounding_coverage: 2 / 3,
+		exact_name_pinned: true
+	});
+	assert.deepEqual(pinnedAndGroundedBreakdown, [
+		{ label: 'Vector', value: '0.000', highlight: false },
+		{ label: 'Lexical', value: '0.412', highlight: false },
+		{ label: 'Recency', value: '1.00', highlight: false },
+		{ label: 'Hybrid', value: '0.412', highlight: false },
+		{ label: 'Cross-encoder', value: '—', highlight: false },
+		{ label: 'Grounding', value: 'Grounded (67%)', highlight: true },
+		{ label: 'Pinning', value: 'Exact name', highlight: true }
+	]);
+});
+
 test('formatRecallDegradation returns null for healthy responses and formats specific degradation reasons', () => {
 	assert.equal(formatRecallDegradation(null), null);
 	assert.equal(formatRecallDegradation(undefined), null);

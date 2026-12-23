@@ -9,6 +9,7 @@ export type HitExplanation = {
 	ranked_by?: string;
 	grounded?: boolean | null;
 	grounding_coverage?: number | null;
+	exact_name_pinned?: boolean | null;
 };
 
 export type RecallScope = {
@@ -433,13 +434,14 @@ export function resolveRowScore(memory: RecallMemory): RowScoreSummary {
 		const badge = matchedVia.toUpperCase();
 		const badgeTone = matchedVia === 'hybrid' ? 'hybrid' : 'neutral';
 		const barTone = matchedVia === 'lexical' ? 'muted' : 'primary';
+		const pinnedSuffix = explanation.exact_name_pinned === true ? ' · pinned' : '';
 
 		const rerank = isFiniteNumber(explanation.rerank_score) ? explanation.rerank_score : explanation.cross_encoder_score;
 		if (isFiniteNumber(rerank)) {
 			return {
 				badge,
 				badgeTone,
-				label: `rerank ${rerank.toFixed(3)}`,
+				label: `rerank ${rerank.toFixed(3)}${pinnedSuffix}`,
 				barWidth: clampBarWidth(rerank),
 				barTone
 			};
@@ -448,7 +450,7 @@ export function resolveRowScore(memory: RecallMemory): RowScoreSummary {
 			return {
 				badge,
 				badgeTone,
-				label: `score ${explanation.hybrid_score.toFixed(3)}`,
+				label: `score ${explanation.hybrid_score.toFixed(3)}${pinnedSuffix}`,
 				barWidth: clampBarWidth(explanation.hybrid_score),
 				barTone
 			};
@@ -458,7 +460,7 @@ export function resolveRowScore(memory: RecallMemory): RowScoreSummary {
 			return {
 				badge,
 				badgeTone,
-				label: `sim ${sim.toFixed(3)}`,
+				label: `sim ${sim.toFixed(3)}${pinnedSuffix}`,
 				barWidth: clampBarWidth(sim),
 				barTone
 			};
@@ -466,7 +468,7 @@ export function resolveRowScore(memory: RecallMemory): RowScoreSummary {
 		return {
 			badge,
 			badgeTone,
-			label: `${matchedVia} match`,
+			label: `${matchedVia} match${pinnedSuffix}`,
 			barWidth: null,
 			barTone: 'muted'
 		};
@@ -551,6 +553,14 @@ export function formatScoreBreakdown(explanation: HitExplanation): BreakdownMetr
 			groundingMetric.tone = 'warning';
 		}
 		metrics.push(groundingMetric);
+	}
+
+	if (explanation.exact_name_pinned === true) {
+		metrics.push({
+			label: 'Pinning',
+			value: 'Exact name',
+			highlight: true
+		});
 	}
 
 	return metrics;

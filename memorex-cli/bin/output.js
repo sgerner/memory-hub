@@ -63,6 +63,25 @@ function formatHitExplanation(explanation) {
   if (score !== null) {
     parts.push(`score=${formatScore(score)}`);
   }
+  if (explanation.exact_name_pinned === true) {
+    parts.push("pinned=exact_name");
+  }
+  const hasGrounded = typeof explanation.grounded === "boolean";
+  const hasCoverage =
+    typeof explanation.grounding_coverage === "number" &&
+    Number.isFinite(explanation.grounding_coverage);
+  if (hasGrounded || hasCoverage) {
+    const pct = hasCoverage
+      ? `${Math.round(Math.max(0, Math.min(1, explanation.grounding_coverage)) * 100)}%`
+      : null;
+    if (hasGrounded && pct !== null) {
+      parts.push(`grounded=${explanation.grounded}(${pct})`);
+    } else if (hasGrounded) {
+      parts.push(`grounded=${explanation.grounded}`);
+    } else {
+      parts.push(`grounding=${pct}`);
+    }
+  }
   return parts.length ? `(${parts.join(" ")})` : "";
 }
 
