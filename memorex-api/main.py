@@ -500,6 +500,40 @@ def rerank_candidates(
     return sliced
 
 
+def _ensure_project_indexes(cur, table_name: str, existing_cols: set[str]) -> None:
+    exprs = project_key_expressions_sql(existing_cols)
+    if exprs is None:
+        return
+    for kind, expr in zip(("basename", "full"), exprs):
+        index_name = f"{table_name}_project_{kind}_id_idx"
+        create_sql = f"CREATE INDEX CONCURRENTLY {index_name} ON {table_name} (({expr}), id DESC)"
+        # The index comment records which SQL built it. A missing comment (crash
+        # before COMMENT) or a different one means rebuild.
+        digest = hashlib.sha256(create_sql.encode()).hexdigest()
+        try:
+            cur.execute(
+                """
+                SELECT indisvalid AND indisready AS ready,
+                       obj_description(indexrelid, 'pg_class') AS digest
+                FROM pg_index
+                WHERE indexrelid = to_regclass(%s)
+                """,
+                (f"public.{index_name}",),
+            )
+            status = cur.fetchone()
+            if status and status["ready"] and status["digest"] == digest:
+                continue
+            if status:
+                logger.info("Dropping invalid or stale project index %s on %s", index_name, table_name)
+                cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
+            logger.info("Creating project index %s on %s", index_name, table_name)
+            cur.execute(create_sql)
+            cur.execute(f"COMMENT ON INDEX {index_name} IS '{digest}'")
+            logger.info("Project index ready: %s", index_name)
+        except Exception as exc:
+            logger.warning("Failed to ensure project index %s on %s: %s", index_name, table_name, exc)
+
+
 def ensure_vector_indexes():
     try:
         with get_db_connection() as conn:
@@ -655,56 +689,6 @@ def ensure_vector_indexes():
                             cur.execute(create_sql.format(name=index_name))
                             logger.info("Proactive index ready: %s", index_name)
 
-                    scope_cols = project_scope_columns(existing_cols)
-                    project_exprs = project_key_expressions_sql(scope_cols)
-                    if project_exprs is not None:
-                        basename_expr, full_expr = project_exprs
-                        project_indexes = (
-                            (
-                                f"{table_name}_project_basename_id_idx",
-                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (({basename_expr}), id DESC)",
-                                True,
-                            ),
-                            (
-                                f"{table_name}_project_full_id_idx",
-                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (({full_expr}), id DESC)",
-                                False,
-                            ),
-                        )
-                        for index_name, create_sql, is_basename in project_indexes:
-                            cur.execute(
-                                """
-                                SELECT i.indisvalid AND i.indisready AS ready,
-                                       pg_get_indexdef(i.indexrelid) AS indexdef
-                                FROM pg_index i
-                                JOIN pg_class c ON c.oid = i.indexrelid
-                                WHERE c.relname = %s
-                                """,
-                                (index_name,),
-                            )
-                            index_status = cur.fetchone()
-                            if index_status:
-                                indexdef = index_status.get("indexdef") or ""
-                                is_ready = bool(index_status.get("ready"))
-                                matches_scope = (
-                                    _indexdef_project_scope_columns(indexdef) == scope_cols
-                                    and ("regexp_replace(" in indexdef) == is_basename
-                                )
-                                if not is_ready or not matches_scope:
-                                    reason = "invalid" if not is_ready else "stale"
-                                    logger.info(
-                                        "Dropping %s project index %s on %s",
-                                        reason,
-                                        index_name,
-                                        table_name,
-                                    )
-                                    cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
-                                    index_status = None
-                            if not index_status:
-                                logger.info("Creating project index %s on %s", index_name, table_name)
-                                cur.execute(create_sql.format(name=index_name))
-                                logger.info("Project index ready: %s", index_name)
-
                     if category == "emails" and {"in_reply_to", "references_ids"}.issubset(existing_cols):
                         thread_parents_index_name = f"{table_name}_thread_parents_gin_idx"
                         cur.execute(
@@ -753,39 +737,41 @@ def ensure_vector_indexes():
                     except Exception as pwe:
                         logger.warning("Failed to prewarm index %s: %s", index_name, pwe)
 
-                    if category not in LEXICAL_INDEX_CATEGORIES:
-                        continue
-                    if "document_tsv" in existing_cols:
-                        lexical_index_name = f"{table_name}_document_tsv_gin_idx"
-                        lexical_index_sql = (
-                            f"CREATE INDEX CONCURRENTLY {lexical_index_name} "
-                            f"ON {table_name} USING gin (document_tsv)"
+                    if category in LEXICAL_INDEX_CATEGORIES:
+                        if "document_tsv" in existing_cols:
+                            lexical_index_name = f"{table_name}_document_tsv_gin_idx"
+                            lexical_index_sql = (
+                                f"CREATE INDEX CONCURRENTLY {lexical_index_name} "
+                                f"ON {table_name} USING gin (document_tsv)"
+                            )
+                        else:
+                            lexical_index_name = f"{table_name}_document_50k_simple_tsv_idx"
+                            lexical_index_sql = (
+                                f"CREATE INDEX CONCURRENTLY {lexical_index_name} "
+                                f"ON {table_name} USING gin (to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})))"
+                            )
+                        cur.execute(
+                            """
+                            SELECT i.indisvalid AND i.indisready AS ready
+                            FROM pg_index i
+                            JOIN pg_class c ON c.oid = i.indexrelid
+                            WHERE c.relname = %s
+                            """,
+                            (lexical_index_name,),
                         )
-                    else:
-                        lexical_index_name = f"{table_name}_document_50k_simple_tsv_idx"
-                        lexical_index_sql = (
-                            f"CREATE INDEX CONCURRENTLY {lexical_index_name} "
-                            f"ON {table_name} USING gin (to_tsvector('simple', left(coalesce(document, ''), {SEARCH_LEXICAL_MAX_CHARS})))"
-                        )
-                    cur.execute(
-                        """
-                        SELECT i.indisvalid AND i.indisready AS ready
-                        FROM pg_index i
-                        JOIN pg_class c ON c.oid = i.indexrelid
-                        WHERE c.relname = %s
-                        """,
-                        (lexical_index_name,),
-                    )
-                    lexical_status = cur.fetchone()
-                    if lexical_status and not lexical_status["ready"]:
-                        logger.info("Dropping invalid lexical index %s on %s", lexical_index_name, table_name)
-                        cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {lexical_index_name}")
-                        lexical_status = None
-                    if not lexical_status:
-                        logger.info("Creating lexical index %s on %s", lexical_index_name, table_name)
-                        cur.execute(lexical_index_sql)
-                        logger.info("Lexical index ready: %s", lexical_index_name)
-                        _invalidate_schema_cache(table_name)
+                        lexical_status = cur.fetchone()
+                        if lexical_status and not lexical_status["ready"]:
+                            logger.info("Dropping invalid lexical index %s on %s", lexical_index_name, table_name)
+                            cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {lexical_index_name}")
+                            lexical_status = None
+                        if not lexical_status:
+                            logger.info("Creating lexical index %s on %s", lexical_index_name, table_name)
+                            cur.execute(lexical_index_sql)
+                            logger.info("Lexical index ready: %s", lexical_index_name)
+                            _invalidate_schema_cache(table_name)
+
+                    # Last, so these optional indexes never block the ones above.
+                    _ensure_project_indexes(cur, table_name, existing_cols)
     except Exception as exc:
         logger.error("Vector index bootstrap failed: %s", exc)
 
@@ -2202,43 +2188,25 @@ def _expand_mixed_boolean_in_values(in_vals: list[str], bool_in_vals: list[Optio
 def _escape_like_pattern(value: Any) -> str:
     return str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-PROJECT_SCOPE_COLUMNS: tuple[str, ...] = ("project", "repo", "repository", "enrichment_project")
-
-
 def _project_key_sql(lowered: str) -> str:
     # Agents write the same project as "feed-me-maybe" or "Feed Me Maybe".
     # Keep in step with project_key() in agent-gateway/main.py.
     return f"translate(replace({lowered}, '&', 'and'), ' ._-', '')"
 
 
-def project_scope_columns(existing_cols: set[str] | tuple[str, ...] | list[str]) -> tuple[str, ...]:
-    col_set = existing_cols if isinstance(existing_cols, set) else set(existing_cols)
-    return tuple(col for col in PROJECT_SCOPE_COLUMNS if col in col_set)
+def project_key_expressions_sql(existing_cols: set[str], alias: str = "") -> Optional[tuple[str, str]]:
+    """(basename, full) project-key hashes, shared by the filter and its indexes.
 
-
-def project_key_expressions_sql(
-    existing_cols: set[str] | tuple[str, ...] | list[str],
-    alias: str = "",
-) -> Optional[tuple[str, str]]:
-    """Build (basename_expr, full_expr) for project-scoped filtering and functional indexes."""
-    cols = project_scope_columns(existing_cols)
-    if not cols:
-        return None
+    md5 keeps btree entries small: project values are unbounded text.
+    """
     prefix = f"{alias}." if alias else ""
-    fields = [f"NULLIF(btrim({prefix}{key}), '')" for key in cols]
+    fields = [f"NULLIF(btrim({prefix}{key}), '')" for key in
+              ("project", "repo", "repository", "enrichment_project") if key in existing_cols]
+    if not fields:
+        return None
     full_scope = f"lower(coalesce({', '.join(fields)}))"
     basename_scope = f"regexp_replace({full_scope}, '^.*/', '')"
-    return _project_key_sql(basename_scope), _project_key_sql(full_scope)
-
-
-def _indexdef_project_scope_columns(indexdef: Optional[str]) -> tuple[str, ...]:
-    if not indexdef:
-        return ()
-    return tuple(
-        col
-        for col in re.findall(r'\bbtrim\(\s*\(?"?([a-z_]+)"?', indexdef)
-        if col in PROJECT_SCOPE_COLUMNS
-    )
+    return f"md5({_project_key_sql(basename_scope)})", f"md5({_project_key_sql(full_scope)})"
 
 
 def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t", include_inactive: bool = True, project: Optional[str] = None) -> tuple[str, list[Any]]:
@@ -2254,7 +2222,7 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
         else:
             basename_expr, full_expr = project_exprs
             project_expr = full_expr if "/" in project else basename_expr
-            where_clauses.append(f"{project_expr} = {_project_key_sql('lower(%s)')}")
+            where_clauses.append(f"{project_expr} = md5({_project_key_sql('lower(%s)')})")
             where_vals.append(project)
     if metadata:
         for key, value in metadata.items():

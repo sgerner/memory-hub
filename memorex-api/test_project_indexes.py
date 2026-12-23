@@ -1,3 +1,4 @@
+import hashlib
 import os
 import unittest
 from unittest.mock import MagicMock, patch
@@ -8,12 +9,17 @@ os.environ.setdefault("AGENTMEMORY_TOKEN", "test")
 import main as api
 
 
-def _fake_pg_indexdef(table_name: str, index_name: str, expr: str) -> str:
-    return f"CREATE INDEX {index_name} ON public.{table_name} USING btree (({expr}), id DESC)"
+def _digest(create_sql: str) -> str:
+    return hashlib.sha256(create_sql.encode()).hexdigest()
+
+
+def _create_sql(table_name: str, kind: str, cols: set[str]) -> str:
+    expr = dict(zip(("basename", "full"), api.project_key_expressions_sql(cols)))[kind]
+    return f"CREATE INDEX CONCURRENTLY {table_name}_project_{kind}_id_idx ON {table_name} (({expr}), id DESC)"
 
 
 class ProjectIndexBootstrapTests(unittest.TestCase):
-    def _run_bootstrap(self, schema_map, index_state_map=None):
+    def _run_bootstrap(self, schema_map, index_state_map=None, fail_on=()):
         index_state_map = index_state_map or {}
         executed_sql = []
 
@@ -24,6 +30,8 @@ class ProjectIndexBootstrapTests(unittest.TestCase):
 
             def execute(self, query, params=None):
                 executed_sql.append((query, params))
+                if any(fragment in query for fragment in fail_on):
+                    raise RuntimeError("boom")
                 normalized = " ".join(query.split())
                 if "SELECT to_regclass(%s)" in normalized and params:
                     rel = params[0].split(".", 1)[-1]
@@ -31,8 +39,8 @@ class ProjectIndexBootstrapTests(unittest.TestCase):
                 elif "FROM information_schema.columns" in normalized and params:
                     cols = sorted(schema_map.get(params[0], set()))
                     self._all = [{"column_name": col} for col in cols]
-                elif "FROM pg_index i" in normalized and params:
-                    name = params[0]
+                elif "FROM pg_index" in normalized and params:
+                    name = params[0].split(".", 1)[-1]
                     state = index_state_map.get(name)
                     if state is not None:
                         self._one = dict(state)
@@ -60,38 +68,25 @@ class ProjectIndexBootstrapTests(unittest.TestCase):
         api.schema_cache.clear()
         return executed_sql
 
-    def test_creates_both_functional_indexes_for_any_scope_column_subset(self):
+    def test_creates_and_stamps_both_indexes_for_any_scope_column_subset(self):
         schema_map = {
             "memory_agent": {"id", "document", "project", "repo", "repository", "enrichment_project"},
             "memory_code": {"id", "document", "repo"},
             "memory_documents": {"id", "document", "enrichment_project"},
             "memory_obsidian": {"id", "document", "repository", "project"},
         }
-        executed = self._run_bootstrap(schema_map)
+        executed = [sql for sql, _ in self._run_bootstrap(schema_map)]
 
         for table_name, cols in schema_map.items():
-            basename_expr, full_expr = api.project_key_expressions_sql(cols)
-            expected = {
-                f"{table_name}_project_basename_id_idx": (
-                    f"CREATE INDEX CONCURRENTLY {table_name}_project_basename_id_idx "
-                    f"ON {table_name} (({basename_expr}), id DESC)"
-                ),
-                f"{table_name}_project_full_id_idx": (
-                    f"CREATE INDEX CONCURRENTLY {table_name}_project_full_id_idx "
-                    f"ON {table_name} (({full_expr}), id DESC)"
-                ),
-            }
-            for index_name, expected_sql in expected.items():
-                creates = [sql for sql, _ in executed if f"CREATE INDEX CONCURRENTLY {index_name} " in sql]
-                self.assertEqual(creates, [expected_sql])
-                checks = [
-                    (sql, params)
-                    for sql, params in executed
-                    if "indisvalid AND i.indisready" in sql
-                    and "pg_get_indexdef(i.indexrelid)" in sql
-                    and params == (index_name,)
-                ]
-                self.assertEqual(len(checks), 1)
+            for kind in ("basename", "full"):
+                index_name = f"{table_name}_project_{kind}_id_idx"
+                expected = _create_sql(table_name, kind, cols)
+                self.assertIn("((md5(", expected)
+                position = executed.index(expected)
+                self.assertEqual(
+                    executed[position + 1],
+                    f"COMMENT ON INDEX {index_name} IS '{_digest(expected)}'",
+                )
 
     def test_skips_project_indexes_when_no_scope_columns_exist(self):
         schema_map = {
@@ -104,93 +99,49 @@ class ProjectIndexBootstrapTests(unittest.TestCase):
                 index_name = f"{table_name}_{suffix}"
                 self.assertEqual([sql for sql, _ in executed if index_name in sql], [])
 
-    def test_recovers_invalid_and_drifted_indexes_and_preserves_ready_matching_indexes(self):
+    def test_rebuilds_invalid_stale_or_unstamped_indexes_and_keeps_matching_ones(self):
         table_name = "memory_agent"
-        full_cols = {"id", "document", "project", "repo", "enrichment_project"}
-        basename_expr, full_expr = api.project_key_expressions_sql(full_cols)
-        stale_basename_expr, stale_full_expr = api.project_key_expressions_sql({"project"})
+        cols = {"id", "document", "project", "repo", "enrichment_project"}
+        current = {kind: _digest(_create_sql(table_name, kind, cols)) for kind in ("basename", "full")}
+        stale = _digest(_create_sql(table_name, "full", {"project"}))
 
-        basename_idx = f"{table_name}_project_basename_id_idx"
-        full_idx = f"{table_name}_project_full_id_idx"
+        cases = (
+            ({"ready": False, "digest": current["full"]}, True),
+            ({"ready": True, "digest": stale}, True),
+            ({"ready": True, "digest": None}, True),
+            ({"ready": True, "digest": current["full"]}, False),
+        )
+        index_name = f"{table_name}_project_full_id_idx"
+        for state, rebuild in cases:
+            executed = [sql for sql, _ in self._run_bootstrap({table_name: cols}, {index_name: state})]
+            drop = f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}"
+            self.assertEqual(executed.count(drop), int(rebuild), state)
+            self.assertEqual(executed.count(_create_sql(table_name, "full", cols)), int(rebuild), state)
 
-        # 1. Invalid (not ready) indexes are dropped concurrently and recreated
-        invalid_executed = self._run_bootstrap(
-            {table_name: full_cols},
-            index_state_map={
-                basename_idx: {
-                    "ready": False,
-                    "indexdef": _fake_pg_indexdef(table_name, basename_idx, basename_expr),
-                },
-                full_idx: {
-                    "ready": False,
-                    "indexdef": _fake_pg_indexdef(table_name, full_idx, full_expr),
-                },
-            },
-        )
-        for index_name, expr in ((basename_idx, basename_expr), (full_idx, full_expr)):
-            drops = [sql for sql, _ in invalid_executed if f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}" in sql]
-            creates = [sql for sql, _ in invalid_executed if f"CREATE INDEX CONCURRENTLY {index_name} " in sql]
-            self.assertEqual(len(drops), 1)
-            self.assertEqual(
-                creates,
-                [f"CREATE INDEX CONCURRENTLY {index_name} ON {table_name} (({expr}), id DESC)"],
-            )
+    def test_project_index_failure_does_not_block_other_indexes(self):
+        cols = {"id", "document", "project"}
+        schema_map = {"memory_agent": cols, "memory_code": cols}
+        basename_idx = "memory_agent_project_basename_id_idx"
 
-        # 2. Ready indexes with stale/drifted scope column set are dropped concurrently and recreated
-        drifted_executed = self._run_bootstrap(
-            {table_name: full_cols},
-            index_state_map={
-                basename_idx: {
-                    "ready": True,
-                    "indexdef": _fake_pg_indexdef(table_name, basename_idx, stale_basename_expr),
-                },
-                full_idx: {
-                    "ready": True,
-                    "indexdef": _fake_pg_indexdef(table_name, full_idx, stale_full_expr),
-                },
-            },
-        )
-        for index_name, expr in ((basename_idx, basename_expr), (full_idx, full_expr)):
-            drops = [sql for sql, _ in drifted_executed if f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}" in sql]
-            creates = [sql for sql, _ in drifted_executed if f"CREATE INDEX CONCURRENTLY {index_name} " in sql]
-            self.assertEqual(len(drops), 1)
-            self.assertEqual(
-                creates,
-                [f"CREATE INDEX CONCURRENTLY {index_name} ON {table_name} (({expr}), id DESC)"],
-            )
+        for fail_on, state in (
+            (f"CREATE INDEX CONCURRENTLY {basename_idx} ", {}),
+            (f"DROP INDEX CONCURRENTLY IF EXISTS {basename_idx}", {basename_idx: {"ready": False, "digest": None}}),
+        ):
+            with self.assertLogs(api.logger, level="WARNING") as logs:
+                executed = [sql for sql, _ in self._run_bootstrap(schema_map, state, fail_on=(fail_on,))]
+            self.assertTrue(any(basename_idx in line for line in logs.output))
+            self.assertIn(_create_sql("memory_agent", "full", cols), executed)
+            self.assertIn(_create_sql("memory_code", "basename", cols), executed)
 
-        # 3. Ready indexes matching the current scope columns are preserved untouched
-        ready_executed = self._run_bootstrap(
-            {table_name: full_cols},
-            index_state_map={
-                basename_idx: {
-                    "ready": True,
-                    "indexdef": _fake_pg_indexdef(table_name, basename_idx, basename_expr),
-                },
-                full_idx: {
-                    "ready": True,
-                    "indexdef": _fake_pg_indexdef(table_name, full_idx, full_expr),
-                },
-            },
-        )
-        for index_name in (basename_idx, full_idx):
-            self.assertFalse(
-                any(index_name in sql and ("CREATE INDEX" in sql or "DROP INDEX" in sql) for sql, _ in ready_executed)
-            )
-
-    def test_indexdef_parser_handles_postgres_canonical_formatting(self):
-        pg_basename = (
-            "CREATE INDEX memory_agent_project_basename_id_idx ON public.memory_agent USING btree "
-            "(translate(replace(regexp_replace(lower(COALESCE(NULLIF(btrim(project), ''::text), "
-            "NULLIF(btrim(repo), ''::text), NULLIF(btrim(enrichment_project), ''::text))), "
-            "'^.*/'::text, ''::text), '&'::text, 'and'::text), ' ._-'::text, ''::text), id DESC)"
-        )
-        self.assertEqual(
-            api._indexdef_project_scope_columns(pg_basename),
-            ("project", "repo", "enrichment_project"),
-        )
-        self.assertEqual(api._indexdef_project_scope_columns(None), ())
-        self.assertEqual(api._indexdef_project_scope_columns(""), ())
+    def test_project_indexes_follow_vector_and_lexical_indexes(self):
+        cols = {"id", "document", "project"}
+        for table_name in ("memory_agent", "memory_code"):
+            executed = [sql for sql, _ in self._run_bootstrap({table_name: cols})]
+            first_project = executed.index(_create_sql(table_name, "basename", cols))
+            earlier = "\n".join(executed[:first_project])
+            self.assertIn(f"{table_name}_embedding_halfvec_hnsw_idx ON", earlier)
+            if table_name.removeprefix("memory_") in api.LEXICAL_INDEX_CATEGORIES:
+                self.assertIn(f"{table_name}_document_50k_simple_tsv_idx ON", earlier)
 
 
 if __name__ == "__main__":

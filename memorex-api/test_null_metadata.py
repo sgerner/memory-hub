@@ -392,7 +392,7 @@ class NullMetadataTests(unittest.TestCase):
     def test_build_metadata_where_project_semantics_and_shared_helper_parity(self):
         full_cols = {"project", "repo", "repository", "enrichment_project"}
         basename_expr, full_expr = api.project_key_expressions_sql(full_cols, alias="t")
-        rhs = api._project_key_sql("lower(%s)")
+        rhs = f"md5({api._project_key_sql('lower(%s)')})"
 
         # Slashless input uses basename expression with regexp_replace and separator/& folding
         for raw_project in ("my-app", "My App", "Feed & Go", "  My_App.v2  "):

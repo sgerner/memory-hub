@@ -2888,8 +2888,9 @@ def test_project_filter_is_bound_before_both_candidate_limits():
     sql, args = main.build_metadata_where(None, None, {"repo"}, project="owner/demo")
     assert "regexp_replace" not in sql and args == ["owner/demo"]
     # Both sides fold separators, so "Feed Me Maybe" matches "feed-me-maybe".
-    folded = main._project_key_sql("lower(%s)")
+    folded = f"md5({main._project_key_sql('lower(%s)')})"
     assert sql.endswith(f"= {folded}") and "translate(" in sql.split(" = ")[0]
+    assert sql.startswith("WHERE md5(")
     basename_expr, full_expr = main.project_key_expressions_sql({"project", "repo", "enrichment_project"}, alias="t")
     assert main.build_metadata_where(
         None, None, {"project", "repo", "enrichment_project"}, project="  Feed & Me_Maybe  "
