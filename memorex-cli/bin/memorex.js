@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { prepare } from "./profiles.js";
 import { contextBundle, render } from "./output.js";
@@ -343,17 +345,29 @@ function configuredProject(project = process.env.MEMORY_HUB_PROJECT) {
   return trimmed;
 }
 
-function inferredProject() {
+const inferredProjectCache = new Map();
+
+export function resetInferredProjectCache() {
+  inferredProjectCache.clear();
+}
+
+export function inferredProject(cwd = process.cwd()) {
+  if (inferredProjectCache.has(cwd)) {
+    return inferredProjectCache.get(cwd);
+  }
+  let project = null;
   try {
     const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
-      cwd: process.cwd(),
+      cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    return root ? path.basename(root) : null;
+    project = root ? path.basename(root) : null;
   } catch {
-    return null;
+    project = null;
   }
+  inferredProjectCache.set(cwd, project);
+  return project;
 }
 
 function recallProject(profile, hasExplicitCategories, override) {
@@ -941,4 +955,15 @@ async function runMemory(args, { positional, options, filterArgs }) {
   return result;
 }
 
-main().catch((error) => fail(error.message));
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+})();
+
+if (isMain) {
+  main().catch((error) => fail(error.message));
+}
