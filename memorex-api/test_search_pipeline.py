@@ -2890,6 +2890,18 @@ def test_project_filter_is_bound_before_both_candidate_limits():
     # Both sides fold separators, so "Feed Me Maybe" matches "feed-me-maybe".
     folded = main._project_key_sql("lower(%s)")
     assert sql.endswith(f"= {folded}") and "translate(" in sql.split(" = ")[0]
+    basename_expr, full_expr = main.project_key_expressions_sql({"project", "repo", "enrichment_project"}, alias="t")
+    assert main.build_metadata_where(
+        None, None, {"project", "repo", "enrichment_project"}, project="  Feed & Me_Maybe  "
+    ) == (f"WHERE {basename_expr} = {folded}", ["  Feed & Me_Maybe  "])
+    assert main.build_metadata_where(
+        None, None, {"project", "repo", "enrichment_project"}, project="Owner/Feed-Me.Maybe"
+    ) == (f"WHERE {full_expr} = {folded}", ["Owner/Feed-Me.Maybe"])
+    fallback_base, _ = main.project_key_expressions_sql({"enrichment_project"}, alias="t")
+    assert main.build_metadata_where(None, None, {"enrichment_project"}, project="Fallback") == (
+        f"WHERE {fallback_base} = {folded}",
+        ["Fallback"],
+    )
     keys = [main.search_cache_key(main.MultiSearchQuery(query="same", project=name), ["code"], 3)
             for name in (None, "demo", "other")]
     assert len(set(keys)) == 3
