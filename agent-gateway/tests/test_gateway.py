@@ -6864,6 +6864,305 @@ def test_recall_filters_expired_ephemeral_and_counts_explain_inactive(monkeypatc
         assert disabled_body["explanation"]["dropped"]["inactive"] == 1
 
 
+def test_recall_preserves_pinned_code_hits_for_tail_and_slot_pins(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    tail_pin_rows = [
+        {
+            "id": f"agent-{i}",
+            "category": "agent",
+            "document": f"agent memory {i}",
+            "metadata": {"lifecycle_status": "active", "project": "memory-hub"},
+            "score": 0.95 - (i * 0.02),
+            "rerank_score": 0.95 - (i * 0.02),
+        }
+        for i in range(1, 8)
+    ] + [
+        {
+            "id": "code-exact-1",
+            "category": "code",
+            "document": "def budget_ms(): return 1234567890",
+            "metadata": {"lifecycle_status": "active", "project": "memory-hub", "file_path": "src/budget.py"},
+            "score": 0.40,
+            "rerank_score": 0.40,
+            "exact_name_pinned": True,
+        }
+    ]
+
+    slot_pin_rows = [
+        {
+            "id": f"agent-{i}",
+            "category": "agent",
+            "document": f"agent memory {i}",
+            "metadata": {"lifecycle_status": "active", "project": "memory-hub"},
+            "score": 0.95 - (i * 0.02),
+            "rerank_score": 0.95 - (i * 0.02),
+        }
+        for i in range(1, 5)
+    ] + [
+        {
+            "id": "code-exact-1",
+            "category": "code",
+            "document": "def budget_ms(): return 1234567890",
+            "metadata": {"lifecycle_status": "active", "project": "memory-hub", "file_path": "src/budget.py"},
+            "score": 0.55,
+            "rerank_score": 0.55,
+            "exact_name_pinned": True,
+        },
+        {
+            "id": "code-exact-2",
+            "category": "code",
+            "document": "def budget_ms_helper(): pass",
+            "metadata": {"lifecycle_status": "active", "project": "memory-hub", "file_path": "src/helper.py"},
+            "score": 0.50,
+            "rerank_score": 0.50,
+            "exact_name_pinned": True,
+        },
+    ]
+
+    current_rows = tail_pin_rows
+
+    async def fake_post(path, payload):
+        assert path == "/search-multi"
+        return {"results": [dict(row) for row in current_rows]}
+
+    monkeypatch.setattr(module.service.backend, "post", fake_post, raising=False)
+
+    with TestClient(module.app) as client:
+        # Case A: tail pin at index 7 of 8 with limit=3, profile="coding", include_inactive=False, explain=False.
+        resp_tail = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "budget_ms", "profile": "coding", "limit": 3, "include_inactive": False, "explain": False},
+        )
+        assert resp_tail.status_code == 200
+        body_tail = resp_tail.json()
+        assert [(hit["category"], hit["id"]) for hit in body_tail["results"]] == [
+            ("agent", "agent-1"),
+            ("agent", "agent-2"),
+            ("code", "code-exact-1"),
+        ]
+        assert all("exact_name_pinned" not in hit for hit in body_tail["results"])
+
+        # Compact mode and document_max_chars formatting on preserved pinned code hit.
+        resp_compact = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "budget_ms",
+                "profile": "coding",
+                "limit": 3,
+                "compact": True,
+                "include_inactive": False,
+                "explain": False,
+            },
+        )
+        assert resp_compact.status_code == 200
+        body_compact = resp_compact.json()
+        assert [(hit["category"], hit["id"]) for hit in body_compact["results"]] == [
+            ("agent", "agent-1"),
+            ("agent", "agent-2"),
+            ("code", "code-exact-1"),
+        ]
+        assert "summary" in body_compact["results"][2]
+        assert all("exact_name_pinned" not in hit for hit in body_compact["results"])
+
+        resp_truncated = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "budget_ms",
+                "profile": "coding",
+                "limit": 3,
+                "document_max_chars": 12,
+                "include_inactive": False,
+                "explain": False,
+            },
+        )
+        assert resp_truncated.status_code == 200
+        body_truncated = resp_truncated.json()
+        assert body_truncated["results"][2]["id"] == "code-exact-1"
+        assert body_truncated["results"][2]["document"] == "def budget_m"
+        assert all("exact_name_pinned" not in hit for hit in body_truncated["results"])
+
+        # Case B: slot pin at index 4 of 6 with limit=3, profile="coding", include_inactive=False, explain=False.
+        current_rows = slot_pin_rows
+        resp_slot = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "budget_ms", "profile": "coding", "limit": 3, "include_inactive": False, "explain": False},
+        )
+        assert resp_slot.status_code == 200
+        body_slot = resp_slot.json()
+        assert [(hit["category"], hit["id"]) for hit in body_slot["results"]] == [
+            ("agent", "agent-1"),
+            ("agent", "agent-2"),
+            ("code", "code-exact-1"),
+        ]
+        assert all("exact_name_pinned" not in hit for hit in body_slot["results"])
+
+
+def test_recall_pinned_code_respects_limit_one_post_filters_and_explain(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    def make_rows(*, code_project="memory-hub", code_score=0.45, code_status="active", include_marker=True):
+        rows = [
+            {
+                "id": f"agent-{i}",
+                "category": "agent",
+                "document": f"agent memory {i}",
+                "metadata": {"lifecycle_status": "active", "project": "memory-hub"},
+                "score": 0.95 - (i * 0.02),
+                "rerank_score": 0.95 - (i * 0.02),
+                "explanation": {"ranked_by": "cross_encoder"},
+            }
+            for i in range(1, 6)
+        ]
+        code_row = {
+            "id": "code-exact-1",
+            "category": "code",
+            "document": "def budget_ms(): pass",
+            "metadata": {"lifecycle_status": code_status, "project": code_project, "file_path": "src/budget.py"},
+            "score": code_score,
+            "rerank_score": code_score,
+            "explanation": {"ranked_by": "cross_encoder", "exact_name_pinned": True},
+        }
+        if include_marker:
+            code_row["exact_name_pinned"] = True
+        rows.append(code_row)
+        return rows
+
+    backend_rows = make_rows()
+
+    async def fake_post(path, payload):
+        if path == "/search":
+            return {
+                "results": [
+                    {
+                        "id": "code-exact-1",
+                        "document": "def budget_ms(): pass",
+                        "metadata": {"lifecycle_status": "active", "project": "memory-hub"},
+                        "score": 0.8,
+                        "exact_name_pinned": True,
+                    }
+                ]
+            }
+        assert path == "/search-multi"
+        return {"results": [dict(row) for row in backend_rows]}
+
+    monkeypatch.setattr(module.service.backend, "post", fake_post, raising=False)
+
+    with TestClient(module.app) as client:
+        # limit=1 never displaces the top agent hit.
+        resp_limit_one = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "budget_ms", "profile": "coding", "limit": 1, "explain": False},
+        )
+        assert resp_limit_one.status_code == 200
+        body_limit_one = resp_limit_one.json()
+        assert [(hit["category"], hit["id"]) for hit in body_limit_one["results"]] == [("agent", "agent-1")]
+        assert all("exact_name_pinned" not in hit for hit in body_limit_one["results"])
+
+        # explain=True preserves explanation.exact_name_pinned, strips top-level exact_name_pinned,
+        # and counts all trimmed rows including the displaced tail hit.
+        resp_explain = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "budget_ms", "profile": "coding", "limit": 3, "explain": True},
+        )
+        assert resp_explain.status_code == 200
+        body_explain = resp_explain.json()
+        assert [(hit["category"], hit["id"]) for hit in body_explain["results"]] == [
+            ("agent", "agent-1"),
+            ("agent", "agent-2"),
+            ("code", "code-exact-1"),
+        ]
+        assert all("exact_name_pinned" not in hit for hit in body_explain["results"])
+        assert body_explain["results"][2]["explanation"]["exact_name_pinned"] is True
+        # 6 surviving rows - 3 returned = 3 trimmed (agent-4, agent-5, and displaced agent-3).
+        assert body_explain["explanation"]["dropped"]["limit_trimmed"] == 3
+
+        # Pinned code hit failing project filter is dropped.
+        backend_rows = make_rows(code_project="other-repo")
+        resp_project = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "budget_ms", "profile": "coding", "project": "memory-hub", "limit": 3, "explain": True},
+        )
+        assert resp_project.status_code == 200
+        body_project = resp_project.json()
+        assert [(hit["category"], hit["id"]) for hit in body_project["results"]] == [
+            ("agent", "agent-1"),
+            ("agent", "agent-2"),
+            ("agent", "agent-3"),
+        ]
+        assert body_project["explanation"]["dropped"]["project_mismatch"] == 1
+        assert body_project["explanation"]["dropped"]["limit_trimmed"] == 2
+
+        # Pinned code hit failing min_score filter is dropped.
+        backend_rows = make_rows(code_score=0.20)
+        resp_score = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "budget_ms", "profile": "coding", "min_score": 0.50, "limit": 3, "explain": True},
+        )
+        assert resp_score.status_code == 200
+        body_score = resp_score.json()
+        assert [(hit["category"], hit["id"]) for hit in body_score["results"]] == [
+            ("agent", "agent-1"),
+            ("agent", "agent-2"),
+            ("agent", "agent-3"),
+        ]
+        assert body_score["explanation"]["dropped"]["below_min_score"] == 1
+        assert body_score["explanation"]["dropped"]["limit_trimmed"] == 2
+
+        # Inactive pinned code hit is dropped when include_inactive=False.
+        backend_rows = make_rows(code_status="archived")
+        resp_inactive = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "budget_ms", "profile": "coding", "include_inactive": False, "limit": 3, "explain": True},
+        )
+        assert resp_inactive.status_code == 200
+        body_inactive = resp_inactive.json()
+        assert [(hit["category"], hit["id"]) for hit in body_inactive["results"]] == [
+            ("agent", "agent-1"),
+            ("agent", "agent-2"),
+            ("agent", "agent-3"),
+        ]
+        assert body_inactive["explanation"]["dropped"]["inactive"] == 1
+        assert body_inactive["explanation"]["dropped"]["limit_trimmed"] == 2
+
+        # Graceful degradation when an older backend omits exact_name_pinned.
+        backend_rows = make_rows(include_marker=False)
+        resp_legacy = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "budget_ms", "profile": "coding", "limit": 3, "explain": False},
+        )
+        assert resp_legacy.status_code == 200
+        body_legacy = resp_legacy.json()
+        assert [(hit["category"], hit["id"]) for hit in body_legacy["results"]] == [
+            ("agent", "agent-1"),
+            ("agent", "agent-2"),
+            ("agent", "agent-3"),
+        ]
+
+        # Single-category code recall also strips top-level exact_name_pinned.
+        resp_single = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "budget_ms", "categories": ["code"], "limit": 3, "explain": False},
+        )
+        assert resp_single.status_code == 200
+        body_single = resp_single.json()
+        assert [(hit["category"], hit["id"]) for hit in body_single["results"]] == [("code", "code-exact-1")]
+        assert "exact_name_pinned" not in body_single["results"][0]
+
+
 
 
 

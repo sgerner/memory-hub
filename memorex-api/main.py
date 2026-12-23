@@ -479,10 +479,12 @@ def rerank_candidates(
 
     pinned_ids: set[int] = set()
     sliced = _pin_exact_names(candidates, limit, pinned_ids=pinned_ids)
-    if explain and pinned_ids:
+    if pinned_ids:
         for cand in sliced:
             if id(cand) in pinned_ids:
-                cand.setdefault("explanation", {})["exact_name_pinned"] = True
+                cand["exact_name_pinned"] = True
+                if explain:
+                    cand.setdefault("explanation", {})["exact_name_pinned"] = True
     for cand in candidates:
         cand.pop("_exact_name", None)
     if explain and not reranker_applied:

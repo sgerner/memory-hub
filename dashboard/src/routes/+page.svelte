@@ -419,7 +419,7 @@
 			<h2 id="records-heading" bind:this={recordsHeadingEl} tabindex="-1" class="text-lg font-semibold tracking-tight sm:text-2xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Recent memories</h2>
 			<label class="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-surface-200">
 				<input type="checkbox" class="checkbox" checked={data.includeInactive}
-					onchange={() => goto(`/?category=${data.category}&inactive=${!data.includeInactive}#records`, {noScroll:true})}/>
+					onchange={() => goto(`/?category=${data.category}&inactive=${!data.includeInactive}#records`, {noScroll:true, keepFocus:true})}/>
 				Show inactive
 			</label>
 		</div>

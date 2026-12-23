@@ -1219,6 +1219,31 @@ class MemoryService:
         )
         applied_fallback_ceilings: list[float] = []
         saw_reranked_row = False
+        can_preserve_pinned_code = (
+            not used_legacy_fanout
+            and len(categories) > 1
+            and "code" in searched
+            and request.limit >= 2
+        )
+        has_code_hit = False
+
+        def format_hit(candidate: dict[str, Any]) -> dict[str, Any]:
+            if request.compact:
+                return compact_hit(candidate, include_explanation=request.explain)
+            formatted = candidate
+            if (not request.explain and "explanation" in formatted) or "exact_name_pinned" in formatted:
+                formatted = dict(formatted)
+                if not request.explain:
+                    formatted.pop("explanation", None)
+                formatted.pop("exact_name_pinned", None)
+            if request.document_max_chars is not None:
+                doc = formatted.get("document")
+                if isinstance(doc, str) and len(doc) > request.document_max_chars:
+                    if formatted is candidate:
+                        formatted = dict(formatted)
+                    formatted["document"] = doc[:request.document_max_chars]
+            return formatted
+
         for row in rows:
             if row.get("category") not in searched:
                 if dropped is not None:
@@ -1268,26 +1293,27 @@ class MemoryService:
                                 dropped["duplicate_summary"] += 1
                             continue
                         seen.add(key)
-                if len(hits) >= request.limit:
+            if len(hits) >= request.limit:
+                if (
+                    can_preserve_pinned_code
+                    and not has_code_hit
+                    and row.get("category") == "code"
+                    and row.get("exact_name_pinned") is True
+                ):
+                    hits[-1] = format_hit(row)
+                    has_code_hit = True
                     if dropped is not None:
                         dropped["limit_trimmed"] += 1
+                    if not request.explain:
+                        break
                     continue
-                row = compact_hit(row, include_explanation=request.explain)
-            elif len(hits) >= request.limit:
                 if dropped is not None:
                     dropped["limit_trimmed"] += 1
                 continue
-            else:
-                if not request.explain and "explanation" in row:
-                    row = dict(row)
-                    row.pop("explanation", None)
-                if request.document_max_chars is not None:
-                    doc = row.get("document")
-                    if isinstance(doc, str) and len(doc) > request.document_max_chars:
-                        row = dict(row)
-                        row["document"] = doc[:request.document_max_chars]
-            hits.append(row)
-            if not request.explain and len(hits) == request.limit:
+            hits.append(format_hit(row))
+            if row.get("category") == "code":
+                has_code_hit = True
+            if not request.explain and len(hits) == request.limit and (not can_preserve_pinned_code or has_code_hit):
                 break
         degraded = bool(backend_degraded or backend_embedding_fallback)
         partial = bool(backend_partial or degraded or failed or timed_out)
