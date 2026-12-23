@@ -170,13 +170,14 @@ function summarizeEntry(entry) {
     id,
     state,
     created_at: data.created_at ?? null,
-    queued_at: data.body?.metadata?.queued_at ?? data.created_at ?? null,
+    queued_at: data.queued_at ?? data.body?.metadata?.queued_at ?? data.created_at ?? null,
     claimed_at: data.claimed_at ?? null,
     failed_at: data.failed_at ?? null,
     completed_at: data.completed_at ?? null,
     last_error: data.last_error ?? null,
-    category: data.body?.category ?? null,
-    content_preview: contentPreview(data.body?.content),
+    memory_id: data.memory_id ?? null,
+    category: data.category ?? data.body?.category ?? null,
+    content_preview: data.content_preview ?? contentPreview(data.body?.content),
     recall_filter: recallFilterHint(id),
   };
 }
@@ -197,13 +198,18 @@ function inspectEntry(entry) {
     id,
     state,
     created_at: data.created_at ?? null,
-    queued_at: data.body?.metadata?.queued_at ?? data.created_at ?? null,
+    queued_at: data.queued_at ?? data.body?.metadata?.queued_at ?? data.created_at ?? null,
     claimed_at: data.claimed_at ?? null,
     failed_at: data.failed_at ?? null,
     completed_at: data.completed_at ?? null,
     last_error: data.last_error ?? null,
+    memory_id: data.memory_id ?? null,
+    category: data.category ?? data.body?.category ?? null,
+    content_preview: data.content_preview ?? contentPreview(data.body?.content),
     recall_filter: recallFilterHint(id),
   };
+  const project = data.project ?? data.body?.metadata?.project;
+  if (project !== undefined) inspected.project = project;
   if (data.requeued_at !== undefined) inspected.requeued_at = data.requeued_at;
   if (data.url !== undefined) inspected.url = data.url;
   if (data.agent !== undefined) inspected.agent = data.agent;
@@ -406,7 +412,19 @@ export async function handleOfflineCommand(args, config, request) {
         });
         const result = await request(item.path, item.method, replayBody, config);
         const sent = claimed.replace(/\.claimed\.json$/, ".sent.json");
-        await writeFile(sent, JSON.stringify({ id: item.id, completed_at: new Date().toISOString() }), { mode: 0o600, flag: "wx" });
+        const completedReceipt = {
+          id: item.id,
+          completed_at: new Date().toISOString(),
+          created_at: item.created_at ?? null,
+          queued_at: replayBody.metadata?.queued_at ?? item.created_at ?? null,
+          category: result?.category ?? replayBody.category ?? null,
+          memory_id: result?.id ?? null,
+          content_preview: contentPreview(replayBody.content),
+        };
+        if (replayBody.metadata?.project !== undefined) {
+          completedReceipt.project = replayBody.metadata.project;
+        }
+        await writeJsonExclusiveAtomic(sent, completedReceipt);
         await rm(claimed);
         outcomes.push({ id: item.id, status: "sent", result });
       } catch (error) {

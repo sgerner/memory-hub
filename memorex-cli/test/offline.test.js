@@ -326,8 +326,185 @@ test("requeue --confirm moves quarantined item back to queued preserving timesta
   const completedInspect = await handleOfflineCommand(["offline", "inspect", queued.id], config);
   assert.equal(completedInspect.result.state, "completed");
   assert.ok(completedInspect.result.completed_at);
+  assert.equal(completedInspect.result.created_at, originalFile.created_at);
+  assert.equal(completedInspect.result.queued_at, originalFile.created_at);
+  assert.equal(completedInspect.result.category, "agent");
+  assert.equal(completedInspect.result.memory_id, 123);
+  assert.equal(completedInspect.result.content_preview, "retryable note");
+  assert.equal(completedInspect.result.project, "gamma");
   assert.equal(completedInspect.result.recall_filter, `offline_queue_id:=:${queued.id}`);
+  assert.equal(completedInspect.result.body, undefined);
   assert.equal(JSON.stringify(completedInspect.result).includes("token_hash"), false);
+});
+
+test("completed replay receipt persists provenance metadata with 0600 mode, omits token_hash and full content, and surfaces in status --verbose and inspect", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-sent-receipt-test-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_QUEUE_DIR = root;
+  process.env.MEMOREX_OFFLINE = "1";
+  const config = { url: "https://hub.example", token: "secret-receipt-token" };
+  const longTail = "SENSITIVE_TAIL_BEYOND_PREVIEW_LIMIT";
+  const longContent = `Line one\n\n${"a".repeat(120)} ${longTail}`;
+  const withProject = await createOfflineRequest(assert.fail)(
+    "/v1/memories",
+    "POST",
+    { content: longContent, category: "agent", metadata: { project: "delta", extra: "keep" } },
+    config,
+  );
+  const withoutProject = await createOfflineRequest(assert.fail)(
+    "/v1/memories",
+    "POST",
+    { content: "plain note without project", category: "code" },
+    config,
+  );
+  delete process.env.MEMOREX_OFFLINE;
+
+  const dir = scopedQueueDir(root, config);
+  const queuedWithProject = JSON.parse(await readFile(path.join(dir, `${withProject.id}.queued.json`), "utf8"));
+  const queuedWithoutProject = JSON.parse(await readFile(path.join(dir, `${withoutProject.id}.queued.json`), "utf8"));
+
+  const replay = await handleOfflineCommand(["offline", "replay", "--confirm"], config, async (_p, _m, body) => {
+    if (body.metadata.offline_queue_id === withProject.id) {
+      return { id: "mem-42", category: "agent" };
+    }
+    // Simulate gateway response omitting id and category
+    return { ok: true };
+  });
+  assert.equal(replay.result.outcomes.length, 2);
+  assert.ok(replay.result.outcomes.every((o) => o.status === "sent"));
+
+  // Verify on-disk receipt with project
+  const sentPath1 = path.join(dir, `${withProject.id}.sent.json`);
+  const sentInfo1 = await stat(sentPath1);
+  assert.equal(sentInfo1.mode & 0o777, 0o600);
+  const receipt1Raw = await readFile(sentPath1, "utf8");
+  const receipt1 = JSON.parse(receipt1Raw);
+  assert.equal(receipt1.id, withProject.id);
+  assert.ok(receipt1.completed_at);
+  assert.equal(receipt1.created_at, queuedWithProject.created_at);
+  assert.equal(receipt1.queued_at, queuedWithProject.created_at);
+  assert.equal(receipt1.category, "agent");
+  assert.equal(receipt1.memory_id, "mem-42");
+  assert.equal(receipt1.project, "delta");
+  assert.equal(receipt1.content_preview.length, 120);
+  assert.ok(receipt1.content_preview.endsWith("…"));
+  assert.equal(receipt1Raw.includes(longTail), false);
+  assert.equal(receipt1Raw.includes("token_hash"), false);
+  assert.equal(receipt1Raw.includes(queuedWithProject.token_hash), false);
+  assert.equal(Object.hasOwn(receipt1, "body"), false);
+
+  // Verify on-disk receipt without project and with missing gateway id/category
+  const sentPath2 = path.join(dir, `${withoutProject.id}.sent.json`);
+  const sentInfo2 = await stat(sentPath2);
+  assert.equal(sentInfo2.mode & 0o777, 0o600);
+  const receipt2 = JSON.parse(await readFile(sentPath2, "utf8"));
+  assert.equal(receipt2.id, withoutProject.id);
+  assert.ok(receipt2.completed_at);
+  assert.equal(receipt2.created_at, queuedWithoutProject.created_at);
+  assert.equal(receipt2.queued_at, queuedWithoutProject.created_at);
+  assert.equal(receipt2.category, "code");
+  assert.equal(receipt2.memory_id, null);
+  assert.equal(receipt2.content_preview, "plain note without project");
+  assert.equal(Object.hasOwn(receipt2, "project"), false);
+
+  // Verify status --verbose surfaces provenance fields
+  const verbose = await handleOfflineCommand(["offline", "status", "--verbose"], config);
+  assert.equal(verbose.result.completed.length, 2);
+  const byId = Object.fromEntries(verbose.result.completed.map((entry) => [entry.id, entry]));
+  assert.equal(byId[withProject.id].state, "completed");
+  assert.equal(byId[withProject.id].created_at, queuedWithProject.created_at);
+  assert.equal(byId[withProject.id].queued_at, queuedWithProject.created_at);
+  assert.equal(byId[withProject.id].completed_at, receipt1.completed_at);
+  assert.equal(byId[withProject.id].category, "agent");
+  assert.equal(byId[withProject.id].memory_id, "mem-42");
+  assert.equal(byId[withProject.id].content_preview, receipt1.content_preview);
+  assert.equal(byId[withProject.id].recall_filter, `offline_queue_id:=:${withProject.id}`);
+
+  assert.equal(byId[withoutProject.id].category, "code");
+  assert.equal(byId[withoutProject.id].memory_id, null);
+  assert.equal(byId[withoutProject.id].content_preview, "plain note without project");
+  assert.equal(JSON.stringify(verbose.result).includes("token_hash"), false);
+
+  // Verify inspect surfaces provenance fields and optional project
+  const inspected1 = await handleOfflineCommand(["offline", "inspect", withProject.id], config);
+  assert.equal(inspected1.result.id, withProject.id);
+  assert.equal(inspected1.result.state, "completed");
+  assert.equal(inspected1.result.created_at, queuedWithProject.created_at);
+  assert.equal(inspected1.result.queued_at, queuedWithProject.created_at);
+  assert.equal(inspected1.result.completed_at, receipt1.completed_at);
+  assert.equal(inspected1.result.category, "agent");
+  assert.equal(inspected1.result.memory_id, "mem-42");
+  assert.equal(inspected1.result.content_preview, receipt1.content_preview);
+  assert.equal(inspected1.result.project, "delta");
+  assert.equal(Object.hasOwn(inspected1.result, "body"), false);
+  assert.equal(JSON.stringify(inspected1.result).includes("token_hash"), false);
+
+  const inspected2 = await handleOfflineCommand(["offline", "inspect", withoutProject.id], config);
+  assert.equal(inspected2.result.id, withoutProject.id);
+  assert.equal(inspected2.result.state, "completed");
+  assert.equal(inspected2.result.category, "code");
+  assert.equal(inspected2.result.memory_id, null);
+  assert.equal(inspected2.result.content_preview, "plain note without project");
+  assert.equal(Object.hasOwn(inspected2.result, "project"), false);
+});
+
+test("legacy .sent.json receipts with only id and completed_at remain compatible in status --verbose and inspect", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-legacy-sent-test-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_QUEUE_DIR = root;
+  const config = { url: "https://hub.example", token: "token-legacy-sent" };
+  const dir = scopedQueueDir(root, config);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+
+  const id = randomUUID();
+  const completedAt = "2026-02-01T12:00:00.000Z";
+  await writeFile(path.join(dir, `${id}.sent.json`), JSON.stringify({ id, completed_at: completedAt }), { mode: 0o600 });
+
+  const verbose = await handleOfflineCommand(["offline", "status", "--verbose"], config);
+  assert.equal(verbose.result.completed.length, 1);
+  assert.deepEqual(verbose.result.completed[0], {
+    id,
+    state: "completed",
+    created_at: null,
+    queued_at: null,
+    claimed_at: null,
+    failed_at: null,
+    completed_at: completedAt,
+    last_error: null,
+    memory_id: null,
+    category: null,
+    content_preview: null,
+    recall_filter: `offline_queue_id:=:${id}`,
+  });
+
+  const inspected = await handleOfflineCommand(["offline", "inspect", id], config);
+  assert.deepEqual(inspected.result, {
+    id,
+    state: "completed",
+    created_at: null,
+    queued_at: null,
+    claimed_at: null,
+    failed_at: null,
+    completed_at: completedAt,
+    last_error: null,
+    memory_id: null,
+    category: null,
+    content_preview: null,
+    recall_filter: `offline_queue_id:=:${id}`,
+  });
+  assert.equal(Object.hasOwn(inspected.result, "project"), false);
 });
 
 test("corrupt JSON in .claimed.json does not crash status --verbose or inspect, and requeue rejects it", async (t) => {
