@@ -187,6 +187,26 @@ function createCdpClient(wsUrl) {
 				nativeVirtualKeyCode: 13
 			});
 		},
+		async pressSpace() {
+			await this.send('Input.dispatchKeyEvent', {
+				type: 'rawKeyDown',
+				key: ' ',
+				code: 'Space',
+				windowsVirtualKeyCode: 32,
+				nativeVirtualKeyCode: 32
+			});
+			await this.send('Input.dispatchKeyEvent', {
+				type: 'char',
+				text: ' '
+			});
+			await this.send('Input.dispatchKeyEvent', {
+				type: 'keyUp',
+				key: ' ',
+				code: 'Space',
+				windowsVirtualKeyCode: 32,
+				nativeVirtualKeyCode: 32
+			});
+		},
 		close() {
 			ws.close();
 		}
@@ -207,6 +227,19 @@ function startFakeGateway(port) {
 			lifecycle_status: 'active'
 		}
 	};
+	const inactiveMemory = {
+		category: 'agent',
+		id: 'mem-focus-inactive-1',
+		document: 'Archived memory shown only when Show inactive is enabled.',
+		metadata: {
+			title: 'Archived Focus Memory',
+			memory_kind: 'decision',
+			retention: 'normal',
+			source: 'test',
+			recorded_at: '2026-12-11T10:00:00Z',
+			lifecycle_status: 'archived'
+		}
+	};
 	const server = createServer((req, res) => {
 		const url = new URL(req.url ?? '/', 'http://gateway.test');
 		const send = (status, body) => {
@@ -218,6 +251,12 @@ function startFakeGateway(port) {
 				totals: { embedding_pending: 0, enrichment_pending: 0 },
 				categories: {},
 				generated_at: '2026-12-12T10:00:00Z'
+			});
+		}
+		if (url.pathname === '/v1/memories/agent') {
+			const includeInactive = url.searchParams.get('include_inactive') === 'true';
+			return send(200, {
+				memories: includeInactive ? [activeMemory, inactiveMemory] : [activeMemory]
 			});
 		}
 		if (url.pathname === '/v1/memories/agent/mem-focus-1') {
@@ -931,4 +970,122 @@ test('Personal Hub actions keep keyboard focus when buttons survive or their ite
 	await cdp.send('Runtime.enable');
 	await open('view=Timeline');
 	assert.deepEqual(errors, []);
+});
+
+test('Home Show inactive checkbox preserves keyboard focus across Space toggles', async (t) => {
+	const chromePath = await findChromeBinary();
+	if (!chromePath) {
+		t.skip('Headless Chrome is not installed in this environment');
+		return;
+	}
+
+	const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-show-inactive-focus-'));
+	const chromeProfile = path.join(tempRoot, 'chrome-profile');
+	await mkdir(chromeProfile, { recursive: true });
+
+	const gatewayPort = await getFreePort();
+	const gatewayServer = await startFakeGateway(gatewayPort);
+	const port = await getFreePort();
+	const debugPort = await getFreePort();
+	const baseUrl = `http://127.0.0.1:${port}`;
+
+	const serverProc = spawn(process.execPath, [serverEntry], {
+		cwd: dashboardDir,
+		env: {
+			...process.env,
+			HOST: '127.0.0.1',
+			PORT: String(port),
+			ORIGIN: baseUrl,
+			MEMORY_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}`,
+			MEMORY_GATEWAY_TOKEN: 'test-gateway-token',
+			MEMORY_READER_TRUST_PROXY: 'true'
+		},
+		stdio: ['ignore', 'pipe', 'pipe']
+	});
+
+	const chromeProc = spawn(
+		chromePath,
+		[
+			'--headless=new',
+			'--no-sandbox',
+			'--disable-gpu',
+			'--disable-dev-shm-usage',
+			`--remote-debugging-port=${debugPort}`,
+			`--user-data-dir=${chromeProfile}`,
+			'about:blank'
+		],
+		{ stdio: ['ignore', 'pipe', 'pipe'] }
+	);
+
+	let cdp = null;
+	t.after(async () => {
+		cdp?.close();
+		for (const proc of [chromeProc, serverProc]) {
+			if (proc.exitCode === null) {
+				proc.kill('SIGTERM');
+				await new Promise((resolve) => proc.once('exit', resolve));
+			}
+		}
+		await new Promise((resolve) => gatewayServer.close(resolve));
+		await rm(tempRoot, { recursive: true, force: true, maxRetries: 5 });
+	});
+
+	await waitForServer(`${baseUrl}/`, serverProc);
+	cdp = createCdpClient(await waitForDevToolsWebSocket(debugPort, chromeProc));
+	await cdp.ready();
+	await cdp.send('Page.enable');
+	await cdp.send('Runtime.enable');
+
+	await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+	await cdp.waitForCondition(
+		`document.readyState === 'complete' && !!document.querySelector('#records input[type="checkbox"]') && document.body.innerText.includes('Keyboard focus preservation test memory.')`
+	);
+	await new Promise((r) => setTimeout(r, 300));
+
+	const checkboxState = () =>
+		cdp.evaluate(`(() => {
+			const checkbox = document.querySelector('#records input[type="checkbox"]');
+			const active = document.activeElement;
+			return {
+				isSameElement: active === checkbox,
+				activeTag: active?.tagName ?? null,
+				activeType: active?.getAttribute?.('type') ?? null,
+				checked: checkbox?.checked ?? null,
+				search: location.search,
+				hash: location.hash,
+				hasInactiveMemory: document.body.innerText.includes('Archived memory shown only when Show inactive is enabled.')
+			};
+		})()`);
+
+	// Focus the Show inactive checkbox and toggle it on via Space.
+	await cdp.evaluate(`document.querySelector('#records input[type="checkbox"]').focus()`);
+	const beforeToggle = await checkboxState();
+	assert.equal(beforeToggle.isSameElement, true);
+	assert.equal(beforeToggle.checked, false);
+	assert.equal(beforeToggle.hasInactiveMemory, false);
+
+	await cdp.pressSpace();
+	await cdp.waitForCondition(
+		`location.search.includes('inactive=true') && document.body.innerText.includes('Archived memory shown only when Show inactive is enabled.')`
+	);
+	const afterFirstToggle = await checkboxState();
+	assert.notEqual(afterFirstToggle.activeTag, 'BODY', 'Toggling Show inactive on must not drop focus to BODY');
+	assert.equal(afterFirstToggle.activeTag, 'INPUT');
+	assert.equal(afterFirstToggle.activeType, 'checkbox');
+	assert.equal(afterFirstToggle.isSameElement, true, 'Focus must remain on the Show inactive checkbox after enabling');
+	assert.equal(afterFirstToggle.checked, true);
+	assert.equal(afterFirstToggle.hash, '#records');
+
+	// Press Space again without re-focusing to toggle Show inactive back off.
+	await cdp.pressSpace();
+	await cdp.waitForCondition(
+		`location.search.includes('inactive=false') && !document.body.innerText.includes('Archived memory shown only when Show inactive is enabled.')`
+	);
+	const afterSecondToggle = await checkboxState();
+	assert.notEqual(afterSecondToggle.activeTag, 'BODY', 'Toggling Show inactive off must not drop focus to BODY');
+	assert.equal(afterSecondToggle.activeTag, 'INPUT');
+	assert.equal(afterSecondToggle.activeType, 'checkbox');
+	assert.equal(afterSecondToggle.isSameElement, true, 'Focus must remain on the Show inactive checkbox after disabling');
+	assert.equal(afterSecondToggle.checked, false);
+	assert.equal(afterSecondToggle.hash, '#records');
 });
