@@ -613,6 +613,23 @@ def _is_duplicate_project(project: str, repo: str) -> bool:
     return False
 
 
+def _resolve_lifecycle_reason(raw_status: str, metadata: dict[str, Any] | None) -> str:
+    if not isinstance(metadata, dict):
+        return ""
+    status = _clean_provenance_string(raw_status).lower() or "active"
+    if status == "active":
+        return _clean_provenance_string(metadata.get("restore_reason"))
+    if status == "forgotten":
+        return (
+            _clean_provenance_string(metadata.get("forget_reason"))
+            or _clean_provenance_string(metadata.get("archive_reason"))
+        )
+    return (
+        _clean_provenance_string(metadata.get("archive_reason"))
+        or _clean_provenance_string(metadata.get("forget_reason"))
+    )
+
+
 def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[str]:
     if not isinstance(metadata, dict):
         return []
@@ -730,18 +747,15 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
 
     raw_status = _clean_provenance_string(metadata.get("lifecycle_status")).lower() or "active"
     status = _clip_text(raw_status, PROVENANCE_MAX_TOKEN_LEN)
-    if raw_status != "active":
-        modified_by = _clip_text(metadata.get("modified_by"), PROVENANCE_MAX_TOKEN_LEN)
-        if raw_status == "forgotten":
-            raw_reason = metadata.get("forget_reason")
-            if raw_reason is None:
-                raw_reason = metadata.get("archive_reason")
-        else:
-            raw_reason = metadata.get("archive_reason")
-            if raw_reason is None:
-                raw_reason = metadata.get("forget_reason")
-        reason = _clip_text(raw_reason, PROVENANCE_MAX_REASON_LEN)
-
+    modified_by = _clip_text(metadata.get("modified_by"), PROVENANCE_MAX_TOKEN_LEN)
+    reason = _clip_text(_resolve_lifecycle_reason(raw_status, metadata), PROVENANCE_MAX_REASON_LEN)
+    if raw_status == "active":
+        if reason:
+            if modified_by:
+                push_token(f"restored by {modified_by}: {reason}")
+            else:
+                push_token(f"restored: {reason}")
+    else:
         if modified_by and reason:
             push_token(f"{status} by {modified_by}: {reason}")
         elif reason:
@@ -781,16 +795,27 @@ def _compact_history_item(row: dict[str, Any]) -> dict[str, Any]:
     title, body = summary_parts(row)
     text = f"{str(title)[:90]}: {body}" if title and title != body else str(body)
     summary = " ".join(text.split())
-    return {
+    lifecycle_status = lifecycle_status_for(row)
+    item: dict[str, Any] = {
         "category": category,
         "id": memory_id,
-        "lifecycle_status": lifecycle_status_for(row),
+        "lifecycle_status": lifecycle_status,
         "recorded_at": format_memory_date(meta),
         "summary": summary if len(summary) <= 260 else summary[:259] + "…",
         "provenance": format_provenance(category, meta),
         "supersedes": _linked_memory_ref(category, meta, "supersedes_category", "supersedes_id"),
         "superseded_by": _linked_memory_ref(category, meta, "superseded_by_category", "superseded_by_id"),
     }
+    created_by = _clean_provenance_string(meta.get("created_by"))
+    if created_by:
+        item["created_by"] = created_by
+    modified_by = _clean_provenance_string(meta.get("modified_by"))
+    if modified_by:
+        item["modified_by"] = modified_by
+    lifecycle_reason = _resolve_lifecycle_reason(lifecycle_status, meta)
+    if lifecycle_reason:
+        item["lifecycle_reason"] = lifecycle_reason
+    return item
 
 
 def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[str, Any]:

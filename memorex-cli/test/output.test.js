@@ -781,3 +781,66 @@ test("render stage-2 compaction drops scope thresholds from text explanation foo
   assert.equal(output, compactedFooterText);
 });
 
+test("textOutput formats history value.items with lifecycle status, actor, reason, and legacy fallbacks", async () => {
+  const historyPayload = {
+    items: [
+      {
+        category: "agent",
+        id: "mem_v0",
+        lifecycle_status: "archived",
+        recorded_at: "2026-10-12",
+        summary: "Legacy revision without actor or reason",
+      },
+      {
+        category: "agent",
+        id: "mem_v1",
+        lifecycle_status: "forgotten",
+        recorded_at: "2026-11-01",
+        summary: "Forgotten revision",
+        created_by: "codex",
+        modified_by: "sgerner",
+        lifecycle_reason: "Outdated credential reference",
+      },
+      {
+        category: "agent",
+        id: "mem_v2",
+        lifecycle_status: "archived",
+        recorded_at: "2026-11-29",
+        summary: "Superseded revision with reason only",
+        lifecycle_reason: "Superseded by shorter TTL policy",
+      },
+      {
+        category: "agent",
+        id: "mem_v3",
+        lifecycle_status: "active",
+        recorded_at: "2026-12-10",
+        summary: "Active revision with created_by only",
+        created_by: "codex",
+      },
+      {
+        category: "agent",
+        id: "mem_v4",
+        lifecycle_status: "active",
+        recorded_at: "2026-12-18",
+        summary: "Restored active revision",
+        created_by: "codex",
+        modified_by: "dashboard",
+        lifecycle_reason: "Restored after confirming rotation support",
+      },
+    ],
+    truncated: true,
+  };
+
+  const text = await render(historyPayload, "text");
+  assert.deepEqual(text.split("\n"), [
+    "[agent/mem_v0] 2026-10-12 [archived] Legacy revision without actor or reason",
+    "[agent/mem_v1] 2026-11-01 [forgotten] Forgotten revision (by sgerner: Outdated credential reference)",
+    "[agent/mem_v2] 2026-11-29 [archived] Superseded revision with reason only (Superseded by shorter TTL policy)",
+    "[agent/mem_v3] 2026-12-10 [active] Active revision with created_by only (by codex)",
+    "[agent/mem_v4] 2026-12-18 [active] Restored active revision (by dashboard: Restored after confirming rotation support)",
+    "[truncated]",
+  ]);
+
+  assert.equal(await render({ items: [] }, "text"), "No results");
+});
+

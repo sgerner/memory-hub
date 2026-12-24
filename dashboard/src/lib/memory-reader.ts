@@ -94,6 +94,9 @@ export type RevisionHistoryItem = {
 	lifecycleStatus: string;
 	dateLabel: string | null;
 	summary: string;
+	provenance?: string;
+	actor?: string;
+	lifecycleReason?: string;
 	href: string | null;
 	isCurrent: boolean;
 	isHead: boolean;
@@ -469,18 +472,49 @@ function safeMemoryHref(category: string, id: string): string | null {
 	return isValidMemoryCategory(category) && isValidMemoryId(id) ? memoryHref(category, id) : null;
 }
 
+function resolveHistoryLifecycleReason(
+	lifecycleStatus: string,
+	metadata: Record<string, unknown>
+): string | null {
+	const normalized = lifecycleStatus.trim().toLowerCase() || 'active';
+	if (normalized === 'active') {
+		return metaText(metadata, 'restore_reason');
+	}
+	if (normalized === 'forgotten') {
+		return metaText(metadata, 'forget_reason', 'archive_reason');
+	}
+	return metaText(metadata, 'archive_reason', 'forget_reason');
+}
+
+export function formatHistoryAuditLine(
+	item: Pick<RevisionHistoryItem, 'actor' | 'lifecycleReason' | 'provenance'>
+): string | null {
+	const actor = scalarText(item.actor);
+	const reason = scalarText(item.lifecycleReason);
+	if (actor && reason) return `by ${actor} · ${reason}`;
+	if (actor) return `by ${actor}`;
+	if (reason) return reason;
+	return scalarText(item.provenance);
+}
+
 function buildStartHistoryItem(memory: ReaderMemory): Omit<RevisionHistoryItem, 'isHead'> {
 	const metadata = asRecord(memory.metadata);
 	const lifecycleStatus = scalarText(metadata.lifecycle_status ?? metadata.status)?.toLowerCase() ?? 'active';
 	const title = metaText(metadata, 'subject', 'title');
 	const body = scalarText(metadata.summary) ?? memory.document;
 	const rawSummary = title && title !== body ? `${title.slice(0, 90)}: ${body}` : body;
+	const actor = metaText(metadata, 'modified_by', 'created_by');
+	const lifecycleReason = resolveHistoryLifecycleReason(lifecycleStatus, metadata);
+	const provenance = metaText(metadata, 'provenance');
 	return {
 		category: memory.category,
 		id: memory.id,
 		lifecycleStatus,
 		dateLabel: formatMemoryDate(memory),
 		summary: clip(rawSummary, 160),
+		...(provenance ? { provenance } : {}),
+		...(actor ? { actor } : {}),
+		...(lifecycleReason ? { lifecycleReason } : {}),
 		href: safeMemoryHref(memory.category, memory.id),
 		isCurrent: true
 	};
@@ -503,12 +537,18 @@ export function normalizeHistory(
 			if (!category || !id) return null;
 			const lifecycleStatus = scalarText(entry.lifecycle_status)?.toLowerCase() ?? 'active';
 			const summary = clip(asString(entry.summary), 160);
+			const provenance = scalarText(entry.provenance);
+			const actor = scalarText(entry.modified_by) ?? scalarText(entry.created_by);
+			const lifecycleReason = scalarText(entry.lifecycle_reason);
 			return {
 				category,
 				id,
 				lifecycleStatus,
 				dateLabel: formatHistoryDate(entry.recorded_at),
 				summary,
+				...(provenance ? { provenance } : {}),
+				...(actor ? { actor } : {}),
+				...(lifecycleReason ? { lifecycleReason } : {}),
 				href: safeMemoryHref(category, id),
 				isCurrent: category === currentCategory && id === currentId
 			};

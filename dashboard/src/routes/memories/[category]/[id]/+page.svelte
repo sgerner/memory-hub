@@ -5,6 +5,7 @@
 	import {
 		MEMORY_KINDS,
 		RETENTION_TIERS,
+		formatHistoryAuditLine,
 		isValidMemoryKind,
 		isValidRetentionTier,
 		supersessionTarget,
@@ -561,6 +562,7 @@
 									{:else}
 										<ol class="divide-y divide-surface-800 border-t border-surface-800">
 											{#each history.items as item (`${item.category}:${item.id}`)}
+												{@const auditLine = formatHistoryAuditLine(item)}
 												<li class="py-3 last:pb-0" aria-current={item.isCurrent ? 'page' : undefined}>
 													<div class="mb-1 flex flex-wrap items-center gap-1.5">
 														{#if item.dateLabel}
@@ -588,6 +590,14 @@
 													{/if}
 													{#if item.summary}
 														<p class="truncate text-xs text-surface-400" title={item.summary}>{item.summary}</p>
+													{/if}
+													{#if auditLine}
+														<p
+															class="mt-1 line-clamp-2 font-mono text-[11px] leading-relaxed text-surface-400 wrap-anywhere"
+															title={auditLine}
+														>
+															{auditLine}
+														</p>
 													{/if}
 												</li>
 											{/each}

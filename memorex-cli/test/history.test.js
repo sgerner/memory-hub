@@ -100,3 +100,71 @@ test("memorex --help documents history command", async () => {
   const { stdout } = await execFileAsync(process.execPath, [cliPath, "--help"]);
   assert.match(stdout, /memorex history <category> <id> \[--max-hops <number>\]/);
 });
+
+test("memorex history --format text formats lifecycle status, actor, and reason without raw JSON fallback", async () => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        items: [
+          {
+            category: "agent",
+            id: "v0",
+            lifecycle_status: "archived",
+            recorded_at: "2026-10-12",
+            summary: "Legacy static token policy",
+          },
+          {
+            category: "agent",
+            id: "v1",
+            lifecycle_status: "forgotten",
+            recorded_at: "2026-11-01",
+            summary: "Temporary bypass",
+            created_by: "codex",
+            modified_by: "sgerner",
+            lifecycle_reason: "Contained staging credential",
+          },
+          {
+            category: "agent",
+            id: "v2",
+            lifecycle_status: "active",
+            recorded_at: "2026-12-18",
+            summary: "Short-lived OAuth refresh tokens",
+            created_by: "codex",
+            modified_by: "dashboard",
+            lifecycle_reason: "Restored after confirming rotation support",
+          },
+        ],
+        requested: { category: "agent", id: "v2" },
+        requested_index: 2,
+        head: { category: "agent", id: "v2", lifecycle_status: "active" },
+        count: 3,
+        max_hops: 20,
+        truncated: false,
+        broken_link: false,
+      }),
+    );
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const run = (...args) =>
+      execFileAsync(process.execPath, [cliPath, ...args, "--url", url, "--token", "test-token"]);
+
+    const textRes = await run("history", "agent", "v2", "--format", "text");
+    const lines = textRes.stdout.trim().split("\n");
+    assert.deepEqual(lines, [
+      "[agent/v0] 2026-10-12 [archived] Legacy static token policy",
+      "[agent/v1] 2026-11-01 [forgotten] Temporary bypass (by sgerner: Contained staging credential)",
+      "[agent/v2] 2026-12-18 [active] Short-lived OAuth refresh tokens (by dashboard: Restored after confirming rotation support)",
+    ]);
+
+    // --format json and --format compact remain structured JSON payloads
+    const jsonRes = JSON.parse((await run("history", "agent", "v2", "--format", "json")).stdout);
+    assert.equal(jsonRes.items[2].lifecycle_reason, "Restored after confirming rotation support");
+    const compactRes = JSON.parse((await run("history", "agent", "v2", "--format", "compact")).stdout);
+    assert.equal(compactRes.items[1].modified_by, "sgerner");
+  } finally {
+    await new Promise((done) => server.close(done));
+  }
+});

@@ -173,17 +173,35 @@ function formatTruncatedLine(value) {
   return omitted > 0 ? `[truncated: omitted=${omitted}]` : "[truncated]";
 }
 
+function cleanText(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function formatHistoryAudit(row) {
+  const actor = cleanText(row.modified_by) || cleanText(row.created_by);
+  const reason = cleanText(row.lifecycle_reason);
+  if (actor && reason) return `(by ${actor}: ${reason})`;
+  if (actor) return `(by ${actor})`;
+  if (reason) return `(${reason})`;
+  return "";
+}
+
 function textOutput(value) {
-  const rows = Array.isArray(value) ? value : value?.results;
+  const rows = Array.isArray(value) ? value : (value?.results ?? value?.items);
   if (Array.isArray(rows) && rows.every(row => typeof row?.summary === "string" && row.category && row.id != null)) {
-    const lines = rows.map(row => [
-      `[${row.category}/${row.id}]`,
-      row.recorded_at,
-      row.summary,
-      row.clipped ? "[clipped]" : "",
-      row.provenance,
-      formatHitExplanation(row.explanation),
-    ].filter(Boolean).join(" "));
+    const lines = rows.map(row => {
+      const status = cleanText(row.lifecycle_status);
+      const audit = formatHistoryAudit(row);
+      return [
+        `[${row.category}/${row.id}]`,
+        row.recorded_at,
+        status ? `[${status}]` : "",
+        row.summary,
+        row.clipped ? "[clipped]" : "",
+        audit || row.provenance,
+        formatHitExplanation(row.explanation),
+      ].filter(Boolean).join(" ");
+    });
     const partialLine = formatPartialLine(value);
     if (partialLine) lines.unshift(partialLine);
     const explainFooter = formatExplanationFooter(value?.explanation);

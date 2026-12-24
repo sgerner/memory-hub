@@ -7282,6 +7282,144 @@ def test_recall_pinned_code_respects_limit_one_post_filters_and_explain(monkeypa
         assert "exact_name_pinned" not in body_single["results"][0]
 
 
+def test_provenance_tokens_and_compact_history_item_expose_actor_and_lifecycle_reasons(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    long_reason = (
+        "Superseded after security architecture review required 15-minute single-use "
+        "refresh token rotation with strict session fingerprint binding and audit logging"
+    )
+    records = {
+        ("agent", "v0_legacy"): {
+            "id": "v0_legacy",
+            "document": "Legacy static bearer token configuration.",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "recorded_at": "2026-09-01T00:00:00Z",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "v1_forgotten",
+            },
+        },
+        ("agent", "v1_forgotten"): {
+            "id": "v1_forgotten",
+            "document": "Temporary debug token bypass.",
+            "metadata": {
+                "memory_kind": "decision",
+                "lifecycle_status": "forgotten",
+                "recorded_at": "2026-10-01T00:00:00Z",
+                "created_by": "codex",
+                "modified_by": "sgerner",
+                "forget_reason": "Contained staging secret reference",
+                "archive_reason": "Older archive note should not override forget_reason",
+                "supersedes_category": "agent",
+                "supersedes_id": "v0_legacy",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "v2_superseded",
+            },
+        },
+        ("agent", "v2_superseded"): {
+            "id": "v2_superseded",
+            "document": "Use 24-hour OAuth refresh tokens for gateway sessions.",
+            "metadata": {
+                "memory_kind": "decision",
+                "repo": "sgerner/memory-hub",
+                "path": "agent-gateway/auth/refresh_tokens.py",
+                "lifecycle_status": "archived",
+                "recorded_at": "2026-11-01T00:00:00Z",
+                "created_by": "codex",
+                "modified_by": "claude-code",
+                "archive_reason": long_reason,
+                "supersedes_category": "agent",
+                "supersedes_id": "v1_forgotten",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "v3_restored",
+            },
+        },
+        ("agent", "v3_restored"): {
+            "id": "v3_restored",
+            "document": "Use 15-minute OAuth refresh tokens with rotation on every use.",
+            "metadata": {
+                "memory_kind": "decision",
+                "lifecycle_status": "active",
+                "recorded_at": "2026-12-01T00:00:00Z",
+                "created_by": "codex",
+                "modified_by": "dashboard",
+                "archive_reason": "Temporarily archived during incident",
+                "restore_reason": "Restored after confirming rotation support",
+                "supersedes_category": "agent",
+                "supersedes_id": "v2_superseded",
+            },
+        },
+    }
+
+    # provenance_tokens emits restore_reason for restored active revisions without colliding with archive_reason
+    restored_tokens = module.provenance_tokens("agent", records[("agent", "v3_restored")]["metadata"])
+    assert any(t == "restored by dashboard: Restored after confirming rotation support" for t in restored_tokens)
+    assert not any("Temporarily archived during incident" in t for t in restored_tokens)
+
+    # Active revision with modified_by (e.g. patched) but no restore_reason emits no restored token
+    patched_active_tokens = module.provenance_tokens(
+        "agent",
+        {"lifecycle_status": "active", "created_by": "codex", "modified_by": "sgerner", "archive_reason": "Stale"},
+    )
+    assert not any("restored" in t or "Stale" in t for t in patched_active_tokens)
+
+    # Active revision with restore_reason and no modified_by
+    restore_only_tokens = module.provenance_tokens(
+        "agent",
+        {"lifecycle_status": "active", "restore_reason": "Re-enabled for audit"},
+    )
+    assert "restored: Re-enabled for audit" in restore_only_tokens
+
+    class AuditChainBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            if path.startswith("/memories/"):
+                parts = path.split("/")
+                if len(parts) == 4:
+                    key = (parts[2], parts[3])
+                    if key in records:
+                        return {"memory": records[key]}
+                    raise HTTPException(status_code=404, detail="Memory not found")
+            return await super().get(path, params)
+
+    module.service.backend = AuditChainBackend()
+
+    with TestClient(module.app) as client:
+        resp = client.get("/v1/memories/agent/v3_restored/history", headers=headers)
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert [item["id"] for item in items] == ["v0_legacy", "v1_forgotten", "v2_superseded", "v3_restored"]
+
+        # Legacy revision omits empty actor and lifecycle_reason keys
+        legacy = items[0]
+        assert "created_by" not in legacy
+        assert "modified_by" not in legacy
+        assert "lifecycle_reason" not in legacy
+
+        # Forgotten revision resolves forget_reason over archive_reason
+        forgotten = items[1]
+        assert forgotten["created_by"] == "codex"
+        assert forgotten["modified_by"] == "sgerner"
+        assert forgotten["lifecycle_reason"] == "Contained staging secret reference"
+
+        # Superseded revision preserves full lifecycle_reason even when provenance clips at 140 chars
+        superseded = items[2]
+        assert len(superseded["provenance"]) <= module.PROVENANCE_MAX_LEN
+        assert superseded["created_by"] == "codex"
+        assert superseded["modified_by"] == "claude-code"
+        assert superseded["lifecycle_reason"] == long_reason
+
+        # Restored active revision resolves restore_reason without colliding with older archive_reason
+        restored = items[3]
+        assert restored["lifecycle_status"] == "active"
+        assert restored["created_by"] == "codex"
+        assert restored["modified_by"] == "dashboard"
+        assert restored["lifecycle_reason"] == "Restored after confirming rotation support"
+        assert "restored by dashboard: Restored after confirming rotation support" in restored["provenance"]
+
+
+
 
 
 
