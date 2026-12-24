@@ -151,11 +151,25 @@ class SearchPipelineTests(unittest.TestCase):
             "scripts/pilot-jobs.sh": "'scripts/pilot-jobs.sh'",
             "pilot-jobs.sh in memorex-api/main.py": "'pilot-jobs.sh' | 'memorex-api/main.py'",
             "main.search_multi(limit=5)": "'main.search_multi'",
+            "x.y": "'x.y'",
             "Retry when GPU is down.": "",
             "read-only multi-category cross-encoder": "",
             "This mode is read-only.": "",
             "release on 2026-12-21 with python 3.12 and 3.12.1": "",
             "date 2026/12/21 and count 1_000": "",
+            "e.g. retry logic": "",
+            "i.e. fallback path": "",
+            "read/write permissions": "",
+            "CI/CD pipeline": "",
+            "PostgreSQL connection pool": "",
+            "FastAPI dependency injection": "",
+            "GitHub Actions workflow": "",
+            "GitLab JavaScript TypeScript GraphQL MySQL SQLite MongoDB PyTorch OpenAI macOS iOS DevOps gRPC": "",
+            "src/auth": "'src/auth'",
+            "PostgreSQL embedding_available_at": "'embedding_available_at'",
+            "src/getUserName and src/auth/login and v1/users and main.c": (
+                "'src/getusername' | 'src/auth/login' | 'v1/users' | 'main.c'"
+            ),
             "x_y'); DROP TABLE memory_code; --": "'x_y' | 'memory_code'",
             "": "",
         }
@@ -199,6 +213,52 @@ class SearchPipelineTests(unittest.TestCase):
             "read:* | only:* | multi:* | category:* | 2026:* | python:*",
         )
         self.assertNotIn("_exact_name", prose_fallback.lexical_query)
+
+        # Known dotted abbreviations, common prose slash pairs, and mixed-case brand names keep
+        # normal lexical terms and never trigger _exact_name.
+        for query, expected_emb, expected_fallback in (
+            ("e.g. retry policy", "retry:* & policy:*", "retry:* | policy:*"),
+            ("i.e. fallback queue", "fallback:* & queue:*", "fallback:* | queue:*"),
+            ("read/write lock", "read:* & write:* & lock:*", "read:* | write:* | lock:*"),
+            ("and/or fallback", "fallback:*", "fallback:*"),
+            ("CI/CD deploy", "deploy:*", "deploy:*"),
+            ("PostgreSQL pool", "postgresql:* & pool:*", "postgresql:* | pool:*"),
+            ("FastAPI router", "fastapi:* & router:*", "fastapi:* | router:*"),
+            ("GitHub webhook", "github:* & webhook:*", "github:* | webhook:*"),
+        ):
+            with self.subTest(prose_query=query):
+                emb_prose_plan = plan_for("code", query, embedding="[0.1]")
+                self.assertEqual(emb_prose_plan.lexical_params[0], expected_emb)
+                self.assertNotIn("_exact_name", emb_prose_plan.lexical_query)
+
+                fb_prose_plan = plan_for("code", query, embedding="")
+                self.assertEqual(fb_prose_plan.lexical_params[0], expected_fallback)
+                self.assertNotIn("_exact_name", fb_prose_plan.lexical_query)
+
+        # Mixed brand + real symbol keeps the real symbol as exact phrase and retains the brand in
+        # lexical-only fallback.
+        mixed_emb_plan = plan_for(
+            "code",
+            "PostgreSQL embedding_available_at",
+            embedding="[0.1]",
+            cols={"id", "document", "document_tsv", "created_at"},
+        )
+        self.assertEqual(mixed_emb_plan.lexical_params[0], "'embedding_available_at'")
+        self.assertIn("TRUE AS _exact_name", mixed_emb_plan.lexical_query)
+
+        mixed_fallback_plan = plan_for(
+            "code",
+            "PostgreSQL embedding_available_at",
+            embedding="",
+            cols={"id", "document", "document_tsv", "created_at"},
+        )
+        self.assertEqual(
+            mixed_fallback_plan.lexical_params[0],
+            "'embedding_available_at' | postgresql:*",
+        )
+        self.assertEqual(mixed_fallback_plan.lexical_params[1], "'embedding_available_at'")
+        self.assertNotIn("TRUE AS _exact_name", mixed_fallback_plan.lexical_query)
+        self.assertIn("(t.document_tsv @@ exact_q) AS _exact_name", mixed_fallback_plan.lexical_query)
 
         # With embeddings present, identifier queries keep narrow identifier-only scan and TRUE AS _exact_name.
         emb_id_plan = plan_for(
@@ -708,8 +768,8 @@ class SearchPipelineTests(unittest.TestCase):
             self.assertEqual({row["category"] for row in combined}, {"agent", "code"})
             multi_lex_calls = [(sql, params) for sql, params in executed if "ts_rank_cd" in sql]
             self.assertEqual(len(multi_lex_calls), 2)
-            # Code search matches the joined name as an exact phrase.
-            self.assertEqual({params[0] for _, params in multi_lex_calls}, {"ci | cd", "'ci/cd'"})
+            # Plain slash pairs like ci/cd use normal lexical terms in both agent and code search.
+            self.assertEqual([params[0] for _, params in multi_lex_calls], ["ci | cd", "ci | cd"])
 
 
 if __name__ == "__main__":
