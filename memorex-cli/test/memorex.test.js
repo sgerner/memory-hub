@@ -498,6 +498,112 @@ test("memorex supersede forwards --related-to as related_to array and omits it w
 
     assert.equal(gateway.requests.length, 2);
     assert.equal("related_to" in gateway.requests[1].body, false);
+
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "supersede",
+      "agent",
+      "mem-100",
+      "Updated deployment checklist clearing links",
+      "--related-to",
+      "",
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+
+    assert.equal(gateway.requests.length, 3);
+    assert.equal(gateway.requests[2].method, "POST");
+    assert.equal(gateway.requests[2].url, "/v1/memories/supersede");
+    assert.deepEqual(gateway.requests[2].body.related_to, []);
+  } finally {
+    await gateway.close();
+  }
+});
+
+test("memorex patch and store parse --related-to empty, trimmed, and omitted values", async () => {
+  const gateway = await startMockGateway();
+  try {
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "patch",
+      "agent",
+      "mem-100",
+      "--related-to",
+      "",
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+
+    assert.equal(gateway.requests.length, 1);
+    assert.equal(gateway.requests[0].method, "PATCH");
+    assert.equal(gateway.requests[0].url, "/v1/memories/agent/mem-100");
+    assert.deepEqual(gateway.requests[0].body.related_to, []);
+
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "patch",
+      "agent",
+      "mem-100",
+      "--related-to",
+      " mem-4102 , , emails/e-99 , ",
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+
+    assert.equal(gateway.requests.length, 2);
+    assert.deepEqual(gateway.requests[1].body.related_to, ["mem-4102", "emails/e-99"]);
+
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "patch",
+      "agent",
+      "mem-100",
+      "--content",
+      "Updated body only",
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+
+    assert.equal(gateway.requests.length, 3);
+    assert.equal("related_to" in gateway.requests[2].body, false);
+
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "store",
+      "Note with trimmed links",
+      "--related-to",
+      " mem-1 , , emails/e-2 ",
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+
+    assert.equal(gateway.requests.length, 4);
+    assert.equal(gateway.requests[3].method, "POST");
+    assert.equal(gateway.requests[3].url, "/v1/memories");
+    assert.deepEqual(gateway.requests[3].body.related_to, ["mem-1", "emails/e-2"]);
+
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "store",
+      "Note without links",
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+
+    assert.equal(gateway.requests.length, 5);
+    assert.equal("related_to" in gateway.requests[4].body, false);
   } finally {
     await gateway.close();
   }

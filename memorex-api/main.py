@@ -5079,8 +5079,10 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                         raise HTTPException(status_code=404, detail="Memory not found")
 
             metadata = dict(data.metadata or {})
-            if data.related_to:
-                metadata["related_to"] = json.dumps(data.related_to)
+            if data.related_to is not None:
+                for existing_key in [k for k in list(metadata.keys()) if safe_metadata_key(k) == "related_to"]:
+                    del metadata[existing_key]
+                metadata["related_to"] = json.dumps(data.related_to) if data.related_to else None
             _ensure_table(conn, data.category, metadata)
             
             set_clauses = ["updated_at = %s"]

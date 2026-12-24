@@ -255,6 +255,11 @@ function metadata(values = []) {
   }));
 }
 
+function parseRelatedTo(value) {
+  if (value === undefined) return undefined;
+  return value.split(",").map((item) => item.trim()).filter(Boolean);
+}
+
 function parseFilter(token) {
   const firstColon = token.indexOf(":");
   const secondColon = firstColon === -1 ? -1 : token.indexOf(":", firstColon + 1);
@@ -1009,7 +1014,7 @@ async function runMemory(args, { positional, options, filterArgs }) {
           retention: options.retention,
           source_agent: options.agent ?? process.env.MEMOREX_AGENT,
           metadata: storeMetadata(targetCategory, options.meta, options.project),
-          related_to: options["related-to"] ? options["related-to"].split(",") : undefined,
+          related_to: parseRelatedTo(options["related-to"]),
         }, config);
       }
       break;
@@ -1019,7 +1024,7 @@ async function runMemory(args, { positional, options, filterArgs }) {
         content: options.content,
         source_agent: options.agent ?? process.env.MEMOREX_AGENT,
         metadata: metadata(options.meta),
-        related_to: options["related-to"] ? options["related-to"].split(",") : undefined,
+        related_to: parseRelatedTo(options["related-to"]),
       }, config);
       break;
     case "supersede":
@@ -1037,7 +1042,7 @@ async function runMemory(args, { positional, options, filterArgs }) {
           reason: options.reason,
           source_agent: options.agent ?? process.env.MEMOREX_AGENT,
           metadata: supersedeMetadata(options.meta, options.project),
-          related_to: options["related-to"] ? options["related-to"].split(",") : undefined,
+          related_to: parseRelatedTo(options["related-to"]),
         }, config);
       }
       break;

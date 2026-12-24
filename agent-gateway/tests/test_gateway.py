@@ -6551,6 +6551,81 @@ def test_supersede_forwards_explicit_empty_related_to_and_omits_when_none(monkey
     assert payload2["related_to"] == []
 
 
+def test_patch_forwards_explicit_empty_related_to_and_omits_when_none(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    mcp_headers = {
+        "Authorization": "Bearer gateway-test",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    with TestClient(module.app) as client:
+        # HTTP PATCH with explicit empty related_to
+        clear_resp = client.patch(
+            "/v1/memories/agent/10",
+            headers=headers,
+            json={"related_to": []},
+        )
+        assert clear_resp.status_code == 200
+
+        # HTTP PATCH with non-empty related_to
+        set_resp = client.patch(
+            "/v1/memories/agent/11",
+            headers=headers,
+            json={"related_to": ["mem-4102", "emails/e-99"]},
+        )
+        assert set_resp.status_code == 200
+
+        # HTTP PATCH omitting related_to
+        omit_resp = client.patch(
+            "/v1/memories/agent/12",
+            headers=headers,
+            json={"content": "Updated body only"},
+        )
+        assert omit_resp.status_code == 200
+
+        # MCP memory_patch with explicit empty related_to
+        mcp_clear_resp = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 302,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_patch",
+                    "arguments": {
+                        "category": "agent",
+                        "memory_id": "13",
+                        "related_to": [],
+                    },
+                },
+            },
+        )
+        assert mcp_clear_resp.status_code == 200
+        assert not mcp_clear_resp.json()["result"].get("isError")
+
+    assert len(module.service.backend.calls) == 4
+    path0, payload0 = module.service.backend.calls[0]
+    assert path0 == "/update"
+    assert "related_to" in payload0
+    assert payload0["related_to"] == []
+
+    path1, payload1 = module.service.backend.calls[1]
+    assert path1 == "/update"
+    assert payload1["related_to"] == ["mem-4102", "emails/e-99"]
+
+    path2, payload2 = module.service.backend.calls[2]
+    assert path2 == "/update"
+    assert "related_to" not in payload2
+
+    path3, payload3 = module.service.backend.calls[3]
+    assert path3 == "/update"
+    assert "related_to" in payload3
+    assert payload3["related_to"] == []
+
+
 def test_recent_filters_expired_ephemeral_and_preserves_fresh_and_undated(monkeypatch):
     monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "7")
     module = app(monkeypatch)

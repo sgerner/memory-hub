@@ -253,6 +253,67 @@ class NullMetadataTests(unittest.TestCase):
         self.assertEqual(row["tag"], "cleaned")
         self.assertEqual(row["repo"], "owner/my-app")
 
+    def test_update_related_to_clears_sets_and_preserves_links(self):
+        db = FakeNullMetadataDB(
+            tables={
+                "memory_agent": {
+                    10: {
+                        "id": 10,
+                        "document": "Linked note",
+                        "related_to": '["agent/1", "emails/2"]',
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            # Omitting related_to leaves existing stored links untouched.
+            omit_result = api.update(
+                api.MemoryUpdate(
+                    id="10",
+                    category="agent",
+                    metadata={"tag": "untouched"},
+                ),
+                token="test",
+            )
+            self.assertEqual(omit_result, {"success": True, "embedding_queued": False})
+            self.assertEqual(db.tables["memory_agent"][10]["related_to"], '["agent/1", "emails/2"]')
+            self.assertEqual(db.tables["memory_agent"][10]["tag"], "untouched")
+
+            # Explicit empty related_to clears stored column to SQL NULL and overrides stale metadata aliases.
+            clear_result = api.update(
+                api.MemoryUpdate(
+                    id="10",
+                    category="agent",
+                    metadata={
+                        "related_to": '["stale/1"]',
+                        "Related-To": '["stale/2"]',
+                        "tag": "cleared",
+                    },
+                    related_to=[],
+                ),
+                token="test",
+            )
+            self.assertEqual(clear_result, {"success": True, "embedding_queued": False})
+            self.assertIsNone(db.tables["memory_agent"][10]["related_to"])
+            self.assertEqual(db.tables["memory_agent"][10]["tag"], "cleared")
+
+            # Non-empty related_to stores JSON list and overrides stale metadata aliases.
+            set_result = api.update(
+                api.MemoryUpdate(
+                    id="10",
+                    category="agent",
+                    metadata={"Related-To": '["stale/3"]'},
+                    related_to=["agent/42", "emails/9"],
+                ),
+                token="test",
+            )
+            self.assertEqual(set_result, {"success": True, "embedding_queued": False})
+            self.assertEqual(db.tables["memory_agent"][10]["related_to"], '["agent/42", "emails/9"]')
+
     def test_supersede_binds_python_none_for_previous_and_new_metadata_and_omits_none_from_response(self):
         db = FakeNullMetadataDB(
             tables={
