@@ -861,3 +861,60 @@ test('formatRecallDiagnostics formats min_score and effective_min_score in scope
 	assert.equal(nonFinite?.scope, 'Agent · Active only');
 });
 
+test('formatRecallDiagnostics formats Coverage + hybrid, Reranked (grounded first), and ungrounded warning drops', () => {
+	const coverageRanked = formatRecallDiagnostics({
+		reranker_applied: false,
+		grounding_coverage_ranked: true,
+		grounding_partitioned: false,
+		cache_hit: false,
+		latency_ms: 42,
+		scope: {
+			categories: ['agent', 'emails', 'obsidian', 'documents', 'code'],
+			include_inactive: false
+		},
+		dropped: {
+			ungrounded: 1,
+			inactive: 0,
+			below_min_score: 0
+		}
+	});
+	assert.deepEqual(coverageRanked, {
+		summary: 'Coverage + hybrid · Cache miss · 42 ms',
+		warnings: [],
+		scope: 'All categories · Active only',
+		drops: [{ key: 'ungrounded', count: 1, label: '1 ungrounded dropped', tone: 'warning' }]
+	});
+
+	const rerankedGroundedFirst = formatRecallDiagnostics({
+		reranker_applied: true,
+		grounding_coverage_ranked: false,
+		grounding_partitioned: true,
+		cache_hit: false,
+		latency_ms: 85,
+		dropped: {
+			ungrounded: 0
+		}
+	});
+	assert.deepEqual(rerankedGroundedFirst, {
+		summary: 'Reranked (grounded first) · Cache miss · 85 ms',
+		warnings: []
+	});
+
+	const fallbackTakesPrecedence = formatRecallDiagnostics({
+		reranker_applied: false,
+		embedding_fallback: true,
+		grounding_coverage_ranked: true,
+		cache_hit: false,
+		latency_ms: 30,
+		dropped: {
+			ungrounded: 2
+		}
+	});
+	assert.deepEqual(fallbackTakesPrecedence, {
+		summary: 'Lexical fallback · Cache miss · 30 ms',
+		warnings: ['Lexical fallback'],
+		drops: [{ key: 'ungrounded', count: 2, label: '2 ungrounded dropped', tone: 'warning' }]
+	});
+});
+
+

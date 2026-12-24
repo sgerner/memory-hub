@@ -781,3 +781,86 @@ test("render stage-2 compaction drops scope thresholds from text explanation foo
   assert.equal(output, compactedFooterText);
 });
 
+test("textOutput renders rank=grounding_coverage and grounding explain footer with ungrounded drops", async () => {
+  const coverageEnvelope = {
+    results: [
+      {
+        category: "agent",
+        id: 3,
+        summary: "The reflection worker writes durable memory after each review cycle.",
+        explanation: {
+          matched_via: "hybrid",
+          ranked_by: "grounding_coverage",
+          hybrid_score: 0.5,
+          grounded: true,
+          grounding_coverage: 1.0,
+        },
+      },
+      {
+        category: "agent",
+        id: 2,
+        summary: "Memory care tips for a better night of sleep.",
+        explanation: {
+          matched_via: "lexical",
+          ranked_by: "grounding_coverage",
+          hybrid_score: 0.3,
+          grounded: true,
+          grounding_coverage: 1 / 3,
+        },
+      },
+    ],
+    explanation: {
+      reranker_applied: false,
+      grounding_coverage_ranked: true,
+      grounding_partitioned: false,
+      dropped: {
+        ungrounded: 1,
+        inactive: 0,
+      },
+    },
+  };
+
+  const coverageText = await render(coverageEnvelope, "text");
+  const lines = coverageText.split("\n");
+  assert.equal(
+    lines[0],
+    "[agent/3] The reflection worker writes durable memory after each review cycle. (via=hybrid rank=grounding_coverage score=0.5 grounded=true(100%))",
+  );
+  assert.equal(
+    lines[1],
+    "[agent/2] Memory care tips for a better night of sleep. (via=lexical rank=grounding_coverage score=0.3 grounded=true(33%))",
+  );
+  assert.equal(lines[2], "[explain: grounding_coverage_ranked; dropped: ungrounded=1]");
+
+  const partitionedEnvelope = {
+    results: [
+      {
+        category: "agent",
+        id: 3,
+        summary: "The reflection worker writes durable memory after each review cycle.",
+        explanation: {
+          matched_via: "hybrid",
+          ranked_by: "cross_encoder",
+          rerank_score: 0.731,
+          grounded: true,
+          grounding_coverage: 1.0,
+        },
+      },
+    ],
+    explanation: {
+      reranker_applied: true,
+      grounding_coverage_ranked: false,
+      grounding_partitioned: true,
+      dropped: {
+        ungrounded: 0,
+      },
+    },
+  };
+  const partitionedText = await render(partitionedEnvelope, "text");
+  assert.equal(
+    partitionedText.split("\n").at(-1),
+    "[explain: reranker_applied, grounding_partitioned]",
+  );
+});
+
+

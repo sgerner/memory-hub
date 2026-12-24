@@ -7282,6 +7282,159 @@ def test_recall_pinned_code_respects_limit_one_post_filters_and_explain(monkeypa
         assert "exact_name_pinned" not in body_single["results"][0]
 
 
+def test_recall_explain_forwards_grounding_flags_and_ungrounded_drops(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class GroundingExplainBackend:
+        def __init__(self, *, fail_multi: bool = False) -> None:
+            self.fail_multi = fail_multi
+
+        async def post(self, path, payload):
+            if path == "/search-multi":
+                if self.fail_multi:
+                    req = httpx.Request("POST", "http://memorex/search-multi")
+                    resp = httpx.Response(404, request=req)
+                    raise httpx.HTTPStatusError("not found", request=req, response=resp)
+                response = {
+                    "results": [
+                        {
+                            "category": "agent",
+                            "id": "a-1",
+                            "document": "The reflection worker writes durable memory.",
+                            "metadata": {},
+                            "score": 0.5,
+                            "cross_encoder_score": 1.2,
+                            "rerank_score": 0.77,
+                            **(
+                                {
+                                    "explanation": {
+                                        "matched_via": "hybrid",
+                                        "ranked_by": "cross_encoder",
+                                        "grounded": True,
+                                        "grounding_coverage": 1.0,
+                                    }
+                                }
+                                if payload.get("explain")
+                                else {}
+                            ),
+                        }
+                    ],
+                }
+                if payload.get("explain"):
+                    response["explanation"] = {
+                        "reranker_applied": True,
+                        "lexical_timed_out": False,
+                        "budget_timed_out": False,
+                        "cache_hit": False,
+                        "embedding_fallback": False,
+                        "latency_ms": 18.2,
+                        "grounding_dropped": 0,
+                        "grounding_coverage_ranked": False,
+                        "grounding_partitioned": True,
+                    }
+                return response
+
+            assert path == "/search"
+            category = payload["category"]
+            if category == "agent":
+                exp = {
+                    "reranker_applied": False,
+                    "lexical_timed_out": False,
+                    "budget_timed_out": False,
+                    "cache_hit": False,
+                    "embedding_fallback": False,
+                    "latency_ms": 14.0,
+                    "grounding_dropped": 2,
+                    "grounding_coverage_ranked": True,
+                    "grounding_partitioned": False,
+                }
+            else:
+                exp = {
+                    "reranker_applied": True,
+                    "lexical_timed_out": False,
+                    "budget_timed_out": False,
+                    "cache_hit": False,
+                    "embedding_fallback": False,
+                    "latency_ms": 21.5,
+                    "grounding_dropped": 1,
+                    "grounding_coverage_ranked": False,
+                    "grounding_partitioned": True,
+                }
+            response = {
+                "results": [
+                    {
+                        "id": f"{category}-1",
+                        "document": "The reflection worker writes durable memory.",
+                        "metadata": {},
+                        "score": 0.5,
+                        **(
+                            {
+                                "explanation": {
+                                    "matched_via": "hybrid",
+                                    "ranked_by": "grounding_coverage",
+                                    "grounded": True,
+                                    "grounding_coverage": 1.0,
+                                }
+                            }
+                            if payload.get("explain")
+                            else {}
+                        ),
+                    }
+                ],
+            }
+            if payload.get("explain"):
+                response["explanation"] = exp
+            return response
+
+    with TestClient(module.app) as client:
+        # 1. Single-category unreranked path
+        module.service.backend = GroundingExplainBackend(fail_multi=False)
+        single = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "reflection worker memory", "categories": ["agent"], "explain": True},
+        ).json()
+        assert single["explanation"]["grounding_coverage_ranked"] is True
+        assert single["explanation"]["grounding_partitioned"] is False
+        assert "grounding_dropped" not in single["explanation"]
+        assert single["explanation"]["dropped"]["ungrounded"] == 2
+        assert single["results"][0]["explanation"]["ranked_by"] == "grounding_coverage"
+
+        # 2. /search-multi reranked path
+        multi = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "reflection worker memory", "categories": ["agent", "code"], "explain": True},
+        ).json()
+        assert multi["explanation"]["reranker_applied"] is True
+        assert multi["explanation"]["grounding_partitioned"] is True
+        assert multi["explanation"]["grounding_coverage_ranked"] is False
+        assert "grounding_dropped" not in multi["explanation"]
+        assert multi["explanation"]["dropped"]["ungrounded"] == 0
+
+        # 3. Legacy fan-out sums grounding_dropped and ORs boolean flags
+        module.service.backend = GroundingExplainBackend(fail_multi=True)
+        fanout = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "reflection worker memory", "categories": ["agent", "code"], "explain": True},
+        ).json()
+        assert fanout["explanation"]["grounding_coverage_ranked"] is True
+        assert fanout["explanation"]["grounding_partitioned"] is True
+        assert "grounding_dropped" not in fanout["explanation"]
+        assert fanout["explanation"]["dropped"]["ungrounded"] == 3
+
+        # 4. explain=False emits no explanation
+        plain = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "reflection worker memory", "categories": ["agent", "code"], "explain": False},
+        ).json()
+        assert "explanation" not in plain
+
+
+
 
 
 

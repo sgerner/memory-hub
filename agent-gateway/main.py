@@ -1199,6 +1199,23 @@ class MemoryService:
                         2,
                     ),
                 }
+                if any("grounding_coverage_ranked" in exp for exp in fallback_explanations):
+                    top_explanation["grounding_coverage_ranked"] = any(
+                        bool(exp.get("grounding_coverage_ranked")) for exp in fallback_explanations
+                    )
+                if any("grounding_partitioned" in exp for exp in fallback_explanations):
+                    top_explanation["grounding_partitioned"] = any(
+                        bool(exp.get("grounding_partitioned")) for exp in fallback_explanations
+                    )
+                grounding_drop_values = [
+                    exp["grounding_dropped"]
+                    for exp in fallback_explanations
+                    if isinstance(exp.get("grounding_dropped"), int)
+                    and not isinstance(exp.get("grounding_dropped"), bool)
+                    and exp["grounding_dropped"] >= 0
+                ]
+                if grounding_drop_values:
+                    top_explanation["grounding_dropped"] = sum(grounding_drop_values)
             rows.sort(key=lambda row: (
                 row.get("rerank_score") is not None,
                 0.0 if row.get("rerank_score") is None else row["rerank_score"],
@@ -1342,6 +1359,14 @@ class MemoryService:
             response["embedding_fallback"] = True
         if request.explain:
             explanation = dict(top_explanation) if top_explanation is not None else {}
+            raw_grounding_dropped = explanation.pop("grounding_dropped", None)
+            if (
+                dropped is not None
+                and isinstance(raw_grounding_dropped, int)
+                and not isinstance(raw_grounding_dropped, bool)
+                and raw_grounding_dropped >= 0
+            ):
+                dropped["ungrounded"] = raw_grounding_dropped
             scope: dict[str, Any] = {
                 "profile": request.profile,
                 "categories": list(categories),

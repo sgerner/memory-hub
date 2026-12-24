@@ -29,6 +29,7 @@ export type RecallScope = {
 };
 
 export type RecallDroppedCounts = {
+	ungrounded?: number;
 	category_excluded?: number;
 	inactive?: number;
 	project_mismatch?: number;
@@ -59,6 +60,8 @@ export type FocusExplanation = {
 export type RecallExplanation = {
 	reranker_applied?: boolean;
 	embedding_fallback?: boolean;
+	grounding_coverage_ranked?: boolean;
+	grounding_partitioned?: boolean;
 	lexical_timed_out?: boolean;
 	budget_timed_out?: boolean;
 	cache_hit?: boolean;
@@ -129,6 +132,7 @@ const DROP_SPECS: ReadonlyArray<{
 	tone: 'warning' | 'neutral';
 	format: (count: number) => string;
 }> = [
+	{ key: 'ungrounded', tone: 'warning', format: (n) => `${n} ungrounded dropped` },
 	{ key: 'inactive', tone: 'warning', format: (n) => `${n} inactive dropped` },
 	{ key: 'below_min_score', tone: 'neutral', format: (n) => `${n} below min score` },
 	{ key: 'limit_trimmed', tone: 'neutral', format: (n) => `${n} limit trimmed` },
@@ -304,10 +308,14 @@ export function formatRecallDiagnostics(
 	if (typeof explanation.reranker_applied === 'boolean') {
 		parts.push(
 			explanation.reranker_applied
-				? 'Reranked'
+				? explanation.grounding_partitioned
+					? 'Reranked (grounded first)'
+					: 'Reranked'
 				: explanation.embedding_fallback
 					? 'Lexical fallback'
-					: 'Hybrid only'
+					: explanation.grounding_coverage_ranked
+						? 'Coverage + hybrid'
+						: 'Hybrid only'
 		);
 	}
 	if (typeof explanation.cache_hit === 'boolean') {
