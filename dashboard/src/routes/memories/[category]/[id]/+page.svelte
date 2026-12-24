@@ -101,6 +101,7 @@
 
 	let copyStatus = $state('');
 	let copying = $state(false);
+	let copyButtonEl = $state<HTMLButtonElement | undefined>();
 	let copyTimer: ReturnType<typeof setTimeout> | undefined;
 	let pendingLifecycle = $state<string | null>(null);
 	let reasonInput = $state('');
@@ -109,6 +110,7 @@
 
 	let supersedeOpenOverride = $state<boolean | null>(null);
 	let supersedeTriggerEl = $state<HTMLButtonElement | undefined>();
+	let supersedeContentEl = $state<HTMLTextAreaElement | undefined>();
 	let pendingSupersede = $state(false);
 	let draftContent = $state<string | null>(null);
 	let draftKind = $state<MemoryKind | null>(null);
@@ -150,7 +152,7 @@
 		supersedeTriggerEl?.focus();
 	}
 
-	const enhanceSupersede = () => {
+	const enhanceSupersede = ({ submitter }: { submitter: HTMLElement | null }) => {
 		pendingSupersede = true;
 		return async ({
 			update,
@@ -166,6 +168,13 @@
 				}
 			} finally {
 				pendingSupersede = false;
+			}
+			await tick();
+			if (document.activeElement !== document.body) return;
+			if (result.type === 'failure' && supersedeContentEl?.isConnected) {
+				supersedeContentEl.focus();
+			} else if (submitter instanceof HTMLElement && submitter.isConnected) {
+				submitter.focus();
 			}
 		};
 	};
@@ -195,6 +204,7 @@
 
 	async function copyLink() {
 		if (copying) return;
+		const shouldRestoreFocus = Boolean(copyButtonEl && document.activeElement === copyButtonEl);
 		copying = true;
 		copyStatus = '';
 		try {
@@ -223,6 +233,12 @@
 			copyTimer = setTimeout(() => {
 				copyStatus = '';
 			}, 4000);
+		}
+		if (shouldRestoreFocus) {
+			await tick();
+			if (document.activeElement === document.body && copyButtonEl?.isConnected) {
+				copyButtonEl.focus();
+			}
 		}
 	}
 </script>
@@ -258,6 +274,7 @@
 
 			<div class="flex flex-wrap items-center gap-2 lg:shrink-0 lg:justify-end">
 				<button
+					bind:this={copyButtonEl}
 					type="button"
 					class="btn min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 {isSuperseded ? 'preset-tonal-surface border border-surface-700 hover:border-surface-500' : 'preset-filled-primary-500'}"
 					onclick={copyLink}
@@ -365,6 +382,7 @@
 							<label class="label">
 								<span>Replacement content</span>
 								<textarea
+									bind:this={supersedeContentEl}
 									id="supersede-content"
 									name="content"
 									class="textarea min-h-32"

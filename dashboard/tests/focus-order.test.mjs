@@ -1733,3 +1733,452 @@ test('Enhanced form actions on /, /mail, and /memories/[category]/[id] restore k
 	assert.equal(afterMailUndoEmpty.id, 'history-heading');
 	assert.equal(afterMailUndoEmpty.tabindex, '-1');
 });
+
+test('Settings forms, IMAP account saves/renames, supersede validation failure, and copy link preserve keyboard focus', async (t) => {
+	const chromePath = await findChromeBinary();
+	if (!chromePath) {
+		t.skip('Headless Chrome is not installed in this environment');
+		return;
+	}
+
+	const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-settings-memory-focus-test-'));
+	const dataDir = path.join(tempRoot, 'data');
+	const emailWorkerDir = path.join(dataDir, 'email-worker');
+	const settingsDir = path.join(dataDir, 'settings');
+	const ingestDir = path.join(tempRoot, 'ingest');
+	const obsidianDir = path.join(tempRoot, 'obsidian');
+	const chromeProfile = path.join(tempRoot, 'chrome-profile');
+
+	await mkdir(emailWorkerDir, { recursive: true });
+	await mkdir(settingsDir, { recursive: true });
+	await mkdir(path.join(ingestDir, 'docdir-0000'), { recursive: true });
+	await mkdir(path.join(obsidianDir, 'vaultdir-0000'), { recursive: true });
+	await mkdir(chromeProfile, { recursive: true });
+
+	await writeFile(
+		path.join(emailWorkerDir, 'accounts.json'),
+		JSON.stringify([
+			{
+				name: 'Alpha Mail',
+				host: 'imap.alpha.example',
+				port: 993,
+				ssl: true,
+				user: 'alpha@example.com',
+				password: 'secret'
+			}
+		]),
+		'utf-8'
+	);
+
+	const gatewayPort = await getFreePort();
+	const gatewayServer = await startFakeGateway(gatewayPort);
+	const port = await getFreePort();
+	const debugPort = await getFreePort();
+	const baseUrl = `http://127.0.0.1:${port}`;
+	const password = 'settings-memory-focus-password';
+	const authHeader = 'Basic ' + Buffer.from(`memory:${password}`).toString('base64');
+
+	const serverProc = spawn(process.execPath, [serverEntry], {
+		cwd: dashboardDir,
+		env: {
+			...process.env,
+			HOST: '127.0.0.1',
+			PORT: String(port),
+			ORIGIN: baseUrl,
+			MEMORY_DASHBOARD_PASSWORD: password,
+			MEMORY_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}`,
+			MEMORY_GATEWAY_TOKEN: 'test-gateway-token',
+			MEMORY_HUB_DATA_DIR: dataDir,
+			MEMORY_INGEST_DIR: ingestDir,
+			MEMORY_OBSIDIAN_DIR: obsidianDir
+		},
+		stdio: ['ignore', 'pipe', 'pipe']
+	});
+
+	const chromeProc = spawn(
+		chromePath,
+		[
+			'--headless=new',
+			'--no-sandbox',
+			'--disable-gpu',
+			'--disable-dev-shm-usage',
+			`--remote-debugging-port=${debugPort}`,
+			`--user-data-dir=${chromeProfile}`,
+			'about:blank'
+		],
+		{ stdio: ['ignore', 'pipe', 'pipe'] }
+	);
+
+	let cdp = null;
+	t.after(async () => {
+		cdp?.close();
+		for (const proc of [chromeProc, serverProc]) {
+			if (proc.exitCode === null) {
+				proc.kill('SIGTERM');
+				await new Promise((resolve) => proc.once('exit', resolve));
+			}
+		}
+		await new Promise((resolve) => gatewayServer.close(resolve));
+		await chmod(emailWorkerDir, 0o700).catch(() => {});
+		await rm(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+	});
+
+	await waitForServer(`${baseUrl}/settings`, serverProc);
+	cdp = createCdpClient(await waitForDevToolsWebSocket(debugPort, chromeProc));
+	await cdp.ready();
+	await cdp.send('Page.enable');
+	await cdp.send('Network.enable');
+	await cdp.send('Network.setExtraHTTPHeaders', {
+		headers: {
+			Authorization: authHeader,
+			Origin: baseUrl
+		}
+	});
+	await cdp.send('Runtime.enable');
+
+	const activeSummary = () =>
+		cdp.evaluate(`({
+			tag: document.activeElement?.tagName ?? null,
+			id: document.activeElement?.id ?? null,
+			text: document.activeElement?.textContent?.trim() ?? null,
+			ariaLabel: document.activeElement?.getAttribute?.('aria-label') ?? null,
+			ariaInvalid: document.activeElement?.getAttribute?.('aria-invalid') ?? null,
+			ariaDescribedby: document.activeElement?.getAttribute?.('aria-describedby') ?? null
+		})`);
+
+	let obsidianResponses = 0;
+	cdp.on('Network.responseReceived', (params) => {
+		if (params.response?.url?.includes('?/obsidian_settings')) {
+			obsidianResponses += 1;
+		}
+	});
+	const waitForObsidianResponses = async (targetCount) => {
+		const deadline = Date.now() + 10000;
+		while (Date.now() < deadline) {
+			if (obsidianResponses >= targetCount) return;
+			await new Promise((r) => setTimeout(r, 50));
+		}
+		throw new Error(`Timed out waiting for ${targetCount} ?/obsidian_settings responses (got ${obsidianResponses})`);
+	};
+
+	const openAccordion = async (headingText) => {
+		await cdp.evaluate(`(() => {
+			const trigger = Array.from(document.querySelectorAll('button')).find((b) =>
+				b.textContent && b.textContent.includes(${JSON.stringify(headingText)})
+			);
+			trigger.focus();
+		})()`);
+		await cdp.pressEnter();
+	};
+
+	// =========================================================================
+	// 1. /settings: makeEnhancer forms (tokens, worker params, add mailbox, sources)
+	// =========================================================================
+	await cdp.send('Page.navigate', { url: `${baseUrl}/settings` });
+	await cdp.waitForCondition(`
+		(() => {
+			const trigger = Array.from(document.querySelectorAll('button')).find((b) =>
+				b.textContent && b.textContent.includes('Tokens & Routing')
+			);
+			return !!trigger && Object.getOwnPropertySymbols(trigger).length > 0;
+		})()
+	`);
+
+	// Expand Enrichment section
+	await openAccordion('Tokens & Routing');
+	await cdp.waitForCondition(`!!document.querySelector('form[action="?/secret"] button[type="submit"]')`);
+
+	// Enrichment secret Save
+	const enrichmentSecretLabel = await cdp.evaluate(`(() => {
+		const form = document.querySelector('form[action="?/secret"]');
+		const input = form.querySelector('input[name="value"]');
+		input.value = 'test-enrichment-secret-value';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		const saveBtn = form.querySelector('button[type="submit"]:not([name="secret_action"])');
+		saveBtn.focus();
+		return saveBtn.getAttribute('aria-label');
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.querySelector('[role="status"]')?.textContent?.includes('saved.')`);
+	const afterEnrichmentSave = await activeSummary();
+	assert.notEqual(afterEnrichmentSave.tag, 'BODY', 'Enrichment secret save must not drop focus to BODY');
+	assert.equal(afterEnrichmentSave.tag, 'BUTTON');
+	assert.equal(afterEnrichmentSave.ariaLabel, enrichmentSecretLabel);
+
+	// Enrichment secret Clear
+	const enrichmentClearLabel = await cdp.evaluate(`(() => {
+		const form = document.querySelector('form[action="?/secret"]');
+		const clearBtn = form.querySelector('button[name="secret_action"][value="delete"]');
+		clearBtn.focus();
+		return clearBtn.getAttribute('aria-label');
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.querySelector('[role="status"]')?.textContent?.includes('deleted.')`);
+	const afterEnrichmentClear = await activeSummary();
+	assert.notEqual(afterEnrichmentClear.tag, 'BODY', 'Enrichment secret clear must not drop focus to BODY');
+	assert.equal(afterEnrichmentClear.tag, 'BUTTON');
+	assert.equal(afterEnrichmentClear.ariaLabel, enrichmentClearLabel);
+
+	// Enrichment worker parameters Save
+	await cdp.evaluate(`document.querySelector('form[action="?/worker_settings"] button[type="submit"]').focus()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.querySelector('[role="status"]')?.textContent?.includes('settings saved.')`);
+	const afterWorkerParams = await activeSummary();
+	assert.notEqual(afterWorkerParams.tag, 'BODY', 'Worker parameters save must not drop focus to BODY');
+	assert.equal(afterWorkerParams.tag, 'BUTTON');
+	assert.equal(afterWorkerParams.text, 'save parameters');
+
+	// Expand Email Ingestion section
+	await openAccordion('Email Ingestion');
+	await cdp.waitForCondition(`!!document.querySelector('button[aria-label="Save account Alpha Mail"]')`);
+
+	// Add IMAP account (makeEnhancer('email-add'))
+	await cdp.evaluate(`(() => {
+		const addSummary = Array.from(document.querySelectorAll('summary')).find((s) =>
+			s.textContent.includes('Add IMAP account')
+		);
+		addSummary.parentElement.open = true;
+		const setVal = (id, val) => {
+			const el = document.querySelector(id);
+			el.value = val;
+			el.dispatchEvent(new Event('input', { bubbles: true }));
+		};
+		setVal('#new-ename', 'Beta Mail');
+		setVal('#new-ehost', 'imap.beta.example');
+		setVal('#new-euser', 'beta@example.com');
+		setVal('#new-epw', 'beta-secret');
+		addSummary.parentElement.querySelector('button[type="submit"]').focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.querySelector('[role="status"]')?.textContent?.includes('Email account Beta Mail saved.')`);
+	const afterAddMailbox = await activeSummary();
+	assert.notEqual(afterAddMailbox.tag, 'BODY', 'Add IMAP mailbox must not drop focus to BODY');
+	assert.equal(afterAddMailbox.tag, 'BUTTON');
+	assert.equal(afterAddMailbox.text, 'add mailbox');
+
+	// =========================================================================
+	// 2. /settings: enhanceEmailAccount (failed save, in-place save, rename)
+	// =========================================================================
+	// Failed IMAP save (blocked internal host) -> focus returns to Save account Alpha Mail
+	await cdp.evaluate(`(() => {
+		const summary = Array.from(document.querySelectorAll('summary')).find((s) =>
+			s.textContent.includes('Alpha Mail')
+		);
+		summary.parentElement.open = true;
+		const hostInput = summary.parentElement.querySelector('input[name="host"]');
+		hostInput.value = '127.0.0.1';
+		hostInput.dispatchEvent(new Event('input', { bubbles: true }));
+		document.querySelector('button[aria-label="Save account Alpha Mail"]').focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.querySelector('[role="status"]')?.textContent?.includes('IMAP host cannot target')`);
+	const afterImapFailedSave = await activeSummary();
+	assert.notEqual(afterImapFailedSave.tag, 'BODY', 'Failed IMAP save must not drop focus to BODY');
+	assert.equal(afterImapFailedSave.tag, 'BUTTON');
+	assert.equal(afterImapFailedSave.ariaLabel, 'Save account Alpha Mail');
+
+	// In-place IMAP save -> focus returns to Save account Alpha Mail
+	await cdp.evaluate(`(() => {
+		const summary = Array.from(document.querySelectorAll('summary')).find((s) =>
+			s.textContent.includes('Alpha Mail')
+		);
+		summary.parentElement.open = true;
+		const hostInput = summary.parentElement.querySelector('input[name="host"]');
+		hostInput.value = 'imap.alpha.example';
+		hostInput.dispatchEvent(new Event('input', { bubbles: true }));
+		document.querySelector('button[aria-label="Save account Alpha Mail"]').focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.querySelector('[role="status"]')?.textContent?.includes('Email account Alpha Mail saved.')`);
+	const afterImapInPlaceSave = await activeSummary();
+	assert.notEqual(afterImapInPlaceSave.tag, 'BODY', 'In-place IMAP save must not drop focus to BODY');
+	assert.equal(afterImapInPlaceSave.tag, 'BUTTON');
+	assert.equal(afterImapInPlaceSave.ariaLabel, 'Save account Alpha Mail');
+
+	// Rename Beta Mail -> Delta Mail -> focus moves to renamed account <summary>
+	await cdp.evaluate(`(() => {
+		const summary = Array.from(document.querySelectorAll('summary')).find((s) =>
+			s.textContent.includes('Beta Mail')
+		);
+		summary.parentElement.open = true;
+		const nameInput = summary.parentElement.querySelector('input[name="name"]');
+		nameInput.value = 'Delta Mail';
+		nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+		document.querySelector('button[aria-label="Save account Beta Mail"]').focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`
+		Array.from(document.querySelectorAll('summary')).some((s) => s.textContent.includes('Delta Mail')) &&
+		!Array.from(document.querySelectorAll('summary')).some((s) => s.textContent.includes('Beta Mail'))
+	`);
+	const afterImapRename = await activeSummary();
+	assert.notEqual(afterImapRename.tag, 'BODY', 'Renaming IMAP account must not drop focus to BODY');
+	assert.equal(afterImapRename.tag, 'SUMMARY');
+	assert.ok(afterImapRename.text.includes('Delta Mail'), `Expected Delta Mail summary, got: ${afterImapRename.text}`);
+
+	// Expand File Ingestion section (GitHub token, Documents, Obsidian makeEnhancer forms)
+	await openAccordion('File Ingestion');
+	await cdp.waitForCondition(`!!document.querySelector('#gh-token') && !!document.querySelector('button[aria-label="Add docdir-0000"]')`);
+
+	// GitHub token Save
+	const ghSaveLabel = await cdp.evaluate(`(() => {
+		const input = document.querySelector('#gh-token');
+		input.value = 'ghp_test_focus_token';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		const form = input.closest('form');
+		const saveBtn = form.querySelector('button[type="submit"]:not([name="secret_action"])');
+		saveBtn.focus();
+		return saveBtn.getAttribute('aria-label');
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.querySelector('[role="status"]')?.textContent?.includes('github_token saved.')`);
+	const afterGhSave = await activeSummary();
+	assert.notEqual(afterGhSave.tag, 'BODY', 'GitHub token save must not drop focus to BODY');
+	assert.equal(afterGhSave.tag, 'BUTTON');
+	assert.equal(afterGhSave.ariaLabel, ghSaveLabel);
+
+	// GitHub token Clear
+	const ghClearLabel = await cdp.evaluate(`(() => {
+		const form = document.querySelector('#gh-token').closest('form');
+		const clearBtn = form.querySelector('button[name="secret_action"][value="delete"]');
+		clearBtn.focus();
+		return clearBtn.getAttribute('aria-label');
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.querySelector('[role="status"]')?.textContent?.includes('github_token deleted.')`);
+	const afterGhClear = await activeSummary();
+	assert.notEqual(afterGhClear.tag, 'BODY', 'GitHub token clear must not drop focus to BODY');
+	assert.equal(afterGhClear.tag, 'BUTTON');
+	assert.equal(afterGhClear.ariaLabel, ghClearLabel);
+
+	// Documents: add entry directory + add current directory
+	await cdp.evaluate(`document.querySelector('button[aria-label="Add docdir-0000"]').focus()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!!document.querySelector('button[aria-label="Remove docdir-0000"]')`);
+	const afterAddDocDir = await activeSummary();
+	assert.notEqual(afterAddDocDir.tag, 'BODY', 'Adding document directory must not drop focus to BODY');
+	assert.equal(afterAddDocDir.tag, 'BUTTON');
+	assert.equal(afterAddDocDir.ariaLabel, 'Add docdir-0000');
+
+	await cdp.evaluate(`(() => {
+		const btn = Array.from(document.querySelectorAll('form[action="?/document_source_add"] button[type="submit"]'))
+			.find((b) => b.textContent.trim() === 'add current directory');
+		btn.focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.querySelector('[role="status"]')?.textContent?.includes('Document source . added.')`);
+	const afterAddCurrentDir = await activeSummary();
+	assert.notEqual(afterAddCurrentDir.tag, 'BODY', 'Add current directory must not drop focus to BODY');
+	assert.equal(afterAddCurrentDir.tag, 'BUTTON');
+	assert.equal(afterAddCurrentDir.text, 'add current directory');
+
+	// Obsidian: select entry, use root vault, use current directory
+	await cdp.evaluate(`document.querySelector('button[aria-label="Select vaultdir-0000"]').focus()`);
+	await cdp.pressEnter();
+	await waitForObsidianResponses(1);
+	await cdp.waitForCondition(`document.querySelector('[role="status"]')?.textContent?.includes('Obsidian settings saved.')`);
+	await new Promise((r) => setTimeout(r, 100));
+	const afterSelectVault = await activeSummary();
+	assert.notEqual(afterSelectVault.tag, 'BODY', 'Selecting Obsidian vault must not drop focus to BODY');
+	assert.equal(afterSelectVault.tag, 'BUTTON');
+	assert.equal(afterSelectVault.ariaLabel, 'Select vaultdir-0000');
+
+	await cdp.evaluate(`(() => {
+		const btn = Array.from(document.querySelectorAll('form[action="?/obsidian_settings"] button[type="submit"]'))
+			.find((b) => b.textContent.trim() === 'use root vault');
+		btn.focus();
+	})()`);
+	await cdp.pressEnter();
+	await waitForObsidianResponses(2);
+	await new Promise((r) => setTimeout(r, 100));
+	const afterRootVault = await activeSummary();
+	assert.notEqual(afterRootVault.tag, 'BODY', 'Use root vault must not drop focus to BODY');
+	assert.equal(afterRootVault.tag, 'BUTTON');
+	assert.equal(afterRootVault.text, 'use root vault');
+
+	await cdp.evaluate(`(() => {
+		const btn = Array.from(document.querySelectorAll('form[action="?/obsidian_settings"] button[type="submit"]'))
+			.find((b) => b.textContent.trim() === 'use current directory');
+		btn.focus();
+	})()`);
+	await cdp.pressEnter();
+	await waitForObsidianResponses(3);
+	await cdp.waitForCondition(`
+		Array.from(document.querySelectorAll('form[action="?/obsidian_settings"] button[type="submit"]'))
+			.find((b) => b.textContent.trim() === 'use current directory')
+			?.disabled === false
+	`);
+	await new Promise((r) => setTimeout(r, 100));
+	const afterCurrentVault = await activeSummary();
+	assert.notEqual(afterCurrentVault.tag, 'BODY', 'Use current directory for Obsidian must not drop focus to BODY');
+	assert.equal(afterCurrentVault.tag, 'BUTTON');
+	assert.equal(afterCurrentVault.text, 'use current directory');
+
+	// =========================================================================
+	// 3. /memories/[category]/[id]: enhanceSupersede failure + copyLink
+	// =========================================================================
+	await cdp.send('Page.navigate', { url: `${baseUrl}/memories/agent/mem-focus-1` });
+	await cdp.waitForCondition(
+		`document.readyState === 'complete' && !!document.querySelector('button[aria-controls="supersede-composer"]')`
+	);
+	await new Promise((r) => setTimeout(r, 300));
+
+	// Open Supersede composer, clear content, submit via Enter -> focus moves to #supersede-content
+	await cdp.evaluate(`document.querySelector('button[aria-controls="supersede-composer"]').focus()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!!document.querySelector('#supersede-content')`);
+
+	await cdp.evaluate(`(() => {
+		const ta = document.querySelector('#supersede-content');
+		ta.value = '';
+		ta.dispatchEvent(new Event('input', { bubbles: true }));
+		document.querySelector('#supersede-composer button[type="submit"]').focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`!!document.querySelector('#supersede-error')`);
+	const afterSupersedeFail = await activeSummary();
+	assert.notEqual(afterSupersedeFail.tag, 'BODY', 'Supersede validation failure must not drop focus to BODY');
+	assert.equal(afterSupersedeFail.id, 'supersede-content');
+	assert.equal(afterSupersedeFail.ariaInvalid, 'true');
+	assert.equal(afterSupersedeFail.ariaDescribedby, 'supersede-error');
+
+	// copyLink with delayed async navigator.clipboard.writeText -> focus stays on copy link button
+	await cdp.evaluate(`(() => {
+		Object.defineProperty(navigator, 'clipboard', {
+			configurable: true,
+			value: {
+				writeText: () => new Promise((resolve) => setTimeout(resolve, 60))
+			}
+		});
+		const copyBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+			b.getAttribute('aria-describedby') === 'copy-status'
+		);
+		copyBtn.focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.querySelector('#copy-status')?.textContent?.includes('Link copied to clipboard.')`);
+	const afterAsyncCopy = await activeSummary();
+	assert.notEqual(afterAsyncCopy.tag, 'BODY', 'Delayed async copy link must not drop focus to BODY');
+	assert.equal(afterAsyncCopy.tag, 'BUTTON');
+	assert.equal(afterAsyncCopy.text, 'copy link');
+
+	// copyLink with non-HTTPS <textarea> fallback (navigator.clipboard unavailable) -> focus stays on copy link button
+	await cdp.evaluate(`(() => {
+		Object.defineProperty(navigator, 'clipboard', {
+			configurable: true,
+			value: undefined
+		});
+		document.execCommand = (cmd) => cmd === 'copy';
+		const copyBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+			b.getAttribute('aria-describedby') === 'copy-status'
+		);
+		copyBtn.focus();
+	})()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`document.querySelector('#copy-status')?.textContent?.includes('Link copied to clipboard.')`);
+	const afterFallbackCopy = await activeSummary();
+	assert.notEqual(afterFallbackCopy.tag, 'BODY', 'Fallback textarea copy link must not drop focus to BODY');
+	assert.equal(afterFallbackCopy.tag, 'BUTTON');
+	assert.equal(afterFallbackCopy.text, 'copy link');
+});
+

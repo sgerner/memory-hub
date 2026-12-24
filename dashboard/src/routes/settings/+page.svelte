@@ -60,10 +60,22 @@
 		buildSettingsBrowseHref(currentUrl, root, targetPath, defaultPathForRoot(root));
 
 	const makeEnhancer = (action: string) => {
-		return () => {
+		return ({ submitter }: { submitter: HTMLElement | null }) => {
 			pendingAction = action;
 			return async ({ update }: { update: () => Promise<void> }) => {
-				try { await update(); } finally { pendingAction = null; }
+				try {
+					await update();
+				} finally {
+					pendingAction = null;
+				}
+				await tick();
+				if (
+					document.activeElement === document.body &&
+					submitter instanceof HTMLElement &&
+					submitter.isConnected
+				) {
+					submitter.focus();
+				}
 			};
 		};
 	};
@@ -83,6 +95,7 @@
 				.map((value) => String(value).trim())
 				.filter(Boolean);
 			const isDelete = (modeValues.length > 0 ? modeValues[modeValues.length - 1] : 'save') === 'delete';
+			const nextName = String(formData.get('name') ?? '').trim();
 			const removedIndex = isDelete
 				? data.emailAccounts.findIndex((account: { name: string }) => account.name === accountName)
 				: -1;
@@ -98,8 +111,21 @@
 				} finally {
 					pendingAction = null;
 				}
-				if (!isDelete) return;
 				await tick();
+				if (document.activeElement !== document.body) return;
+				if (!isDelete) {
+					if (result.type === 'success' && nextName && nextName !== accountName) {
+						const renamedSummary = emailAccountSummaryEls[nextName];
+						if (renamedSummary?.isConnected) {
+							renamedSummary.focus();
+							return;
+						}
+					}
+					if (submitter instanceof HTMLElement && submitter.isConnected) {
+						submitter.focus();
+					}
+					return;
+				}
 				if (result.type === 'success') {
 					const remaining = data.emailAccounts;
 					const targetIndex =
