@@ -545,9 +545,12 @@ class MailPostgresTests(unittest.TestCase):
             cur.execute(
                 "CREATE INDEX memory_emails_account_date_idx ON memory_emails (account, date)"
             )
+            cur.execute("SELECT * FROM memory_emails LIMIT 0")
+            columns = {column.name for column in cur.description}
         self.conn.commit()
 
-        with patch.object(api, "_ensure_table"), patch.object(api, "invalidate_search_cache"):
+        with patch.object(api, "_ensure_table"), patch.object(api, "invalidate_search_cache"), \
+             patch.object(api, "existing_columns", return_value=columns):
             other = api.remember(api.MemoryCreate(
                 content="other account body",
                 category="emails",
