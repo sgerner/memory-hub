@@ -1981,6 +1981,125 @@ def test_compact_dedup_uses_full_normalized_summary_before_truncation(monkeypatc
         assert by_id[108]["summary"] == ""
 
 
+def test_compact_dedup_normalizes_project_variants_for_unqualified_filter(monkeypatch):
+    module = app(monkeypatch)
+
+    class ProjectVariantBackend(FakeBackend):
+        async def post(self, path, payload):
+            return {"results": [
+                {"id": "1", "category": "agent", "metadata": {"project": "acme/memory-hub"}, "document": "Deploy checklist for gateway"},
+                {"id": "2", "category": "agent", "metadata": {"project": "Memory Hub"}, "document": "Deploy checklist for gateway"},
+                {"id": "3", "category": "agent", "metadata": {"project": "   ", "repo": "  other/memory_hub  "}, "document": "Deploy checklist for gateway"},
+                {"id": "4", "category": "agent", "metadata": {"project": None, "enrichment_project": "memory.hub"}, "document": "Deploy checklist for gateway"},
+                {"id": "5", "category": "agent", "metadata": {"project": "memory-hub"}, "document": "Distinct rollback checklist"},
+            ]}
+
+    module.service.backend = ProjectVariantBackend()
+    with TestClient(module.app, headers={"Authorization": "Bearer gateway-test"}) as client:
+        resp = client.post(
+            "/v1/recall",
+            json={
+                "query": "deploy checklist",
+                "project": "memory-hub",
+                "compact": True,
+                "categories": ["agent"],
+                "limit": 2,
+                "explain": True,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [row["id"] for row in body["results"]] == ["1", "5"]
+        assert body["explanation"]["dropped"]["duplicate_summary"] == 3
+        assert body["explanation"]["dropped"]["limit_trimmed"] == 0
+
+        # Non-compact recall still returns all matching rows up to limit
+        non_compact = client.post(
+            "/v1/recall",
+            json={
+                "query": "deploy checklist",
+                "project": "memory-hub",
+                "compact": False,
+                "categories": ["agent"],
+                "limit": 5,
+            },
+        )
+        assert non_compact.status_code == 200
+        assert [row["id"] for row in non_compact.json()["results"]] == ["1", "2", "3", "4", "5"]
+
+
+def test_compact_dedup_project_key_edge_cases(monkeypatch):
+    module = app(monkeypatch)
+
+    # Helper checks for qualified, unqualified, unfiltered, and blank metadata
+    assert module._compact_dedup_project_key({"project": "acme/memory-hub"}, "memory-hub") == "memoryhub"
+    assert module._compact_dedup_project_key({"project": "Memory Hub"}, "memory-hub") == "memoryhub"
+    assert module._compact_dedup_project_key({"project": "Fold & Tick"}, "fold-and-tick") == "foldandtick"
+    assert module._compact_dedup_project_key({"project": "Acme/Demo_App"}, "acme/demo-app") == "acme/demoapp"
+    assert module._compact_dedup_project_key({"project": "acme/demo"}, None) == "acme/demo"
+    assert module._compact_dedup_project_key({"project": "other/demo"}, None) == "other/demo"
+    assert module._compact_dedup_project_key({"project": "   ", "repo": "  ", "repository": "acme/demo"}, None) == "acme/demo"
+    assert module._compact_dedup_project_key({"project": "   ", "repo": None, "repository": "", "enrichment_project": "  "}, None) is None
+    assert module._compact_dedup_project_key({}, "memory-hub") is None
+    assert module._compact_dedup_project_key(None, "memory-hub") is None
+
+    class CrossProjectBackend(FakeBackend):
+        async def post(self, path, payload):
+            return {"results": [
+                # Unfiltered: distinct owners with same repo basename must NOT collide
+                {"id": "a1", "category": "agent", "metadata": {"project": "acme/demo"}, "document": "Shared summary"},
+                {"id": "a2", "category": "agent", "metadata": {"project": "other/demo"}, "document": "Shared summary"},
+                # Unfiltered: spelling/whitespace variant of acme/demo DOES collapse
+                {"id": "a3", "category": "agent", "metadata": {"project": "  Acme/Demo  "}, "document": "Shared summary"},
+                # Unfiltered: unqualified variant stays distinct from owner/demo, collapses with spelling variant
+                {"id": "a4", "category": "agent", "metadata": {"project": "demo"}, "document": "Shared summary"},
+                {"id": "a5", "category": "agent", "metadata": {"project": "Fold & Tick"}, "document": "Shared summary"},
+                {"id": "a6", "category": "agent", "metadata": {"project": "  fold-and-tick  "}, "document": "Shared summary"},
+                # Missing / blank project metadata: collapses with itself, does not collide with scoped memories
+                {"id": "p1", "category": "agent", "metadata": {"project": "   ", "repo": None}, "document": "Shared summary"},
+                {"id": "p2", "category": "agent", "metadata": {}, "document": "Shared summary"},
+                # Lifecycle separation preserved even when project normalizes identically
+                {"id": "l1", "category": "agent", "metadata": {"project": "acme/demo", "lifecycle_status": "archived"}, "document": "Shared summary"},
+            ]}
+
+    module.service.backend = CrossProjectBackend()
+    with TestClient(module.app, headers={"Authorization": "Bearer gateway-test"}) as client:
+        # Unfiltered cross-project recall
+        unfiltered = client.post(
+            "/v1/recall",
+            json={
+                "query": "shared",
+                "compact": True,
+                "categories": ["agent"],
+                "include_inactive": True,
+                "limit": 20,
+                "explain": True,
+            },
+        )
+        assert unfiltered.status_code == 200
+        body = unfiltered.json()
+        assert [row["id"] for row in body["results"]] == ["a1", "a2", "a4", "a5", "p1", "l1"]
+        assert body["explanation"]["dropped"]["duplicate_summary"] == 3
+
+        # Qualified owner/repo filter collapses variants of acme/demo and excludes other/demo
+        qualified = client.post(
+            "/v1/recall",
+            json={
+                "query": "shared",
+                "project": "acme/demo",
+                "compact": True,
+                "categories": ["agent"],
+                "include_inactive": False,
+                "limit": 20,
+                "explain": True,
+            },
+        )
+        assert qualified.status_code == 200
+        q_body = qualified.json()
+        assert [row["id"] for row in q_body["results"]] == ["a1"]
+        assert q_body["explanation"]["dropped"]["duplicate_summary"] == 1
+
+
 def test_httpx_legacy_fallback_and_memory_id_validation(monkeypatch):
     import asyncio
     import httpx
