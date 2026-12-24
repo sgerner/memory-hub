@@ -1660,6 +1660,80 @@ class SupersedeTests(unittest.TestCase):
                 self.assertNotIn("related_to", new_row)
                 self.assertNotIn("related_to", result["memory"]["metadata"])
 
+    def test_supersede_rejects_active_previous_lifecycle_status_with_422(self):
+        for raw_status in ("active", "ACTIVE", "  Active  ", "\tactive\n"):
+            with self.subTest(raw_status=raw_status):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                db = FakeTransactionalDB(
+                    tables={"memory_agent": {7: {"id": 7, "document": "old fact", "lifecycle_status": "active"}}}
+                )
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+                    patch.object(api, "invalidate_search_cache") as invalidate,
+                ):
+                    with self.assertRaises(api.HTTPException) as ctx:
+                        api.supersede(
+                            api.MemorySupersede(
+                                previous_category="agent",
+                                previous_id="7",
+                                content="replacement fact",
+                                category="agent",
+                                metadata={"lifecycle_status": "active"},
+                                previous_metadata={"lifecycle_status": raw_status},
+                            ),
+                            token="test",
+                        )
+
+                self.assertEqual(ctx.exception.status_code, 422)
+                self.assertEqual(len(db.connections), 0)
+                self.assertEqual(db.ensured_tables, [])
+                self.assertEqual(set(db.committed_tables["memory_agent"].keys()), {7})
+                self.assertEqual(db.committed_tables["memory_agent"][7]["lifecycle_status"], "active")
+                self.assertNotIn("superseded_by_id", db.committed_tables["memory_agent"][7])
+                invalidate.assert_not_called()
+
+    def test_supersede_preserves_non_active_and_defaults_omitted_previous_lifecycle_status(self):
+        cases = [
+            ("archived", {"lifecycle_status": "archived"}, "archived"),
+            ("forgotten", {"lifecycle_status": "forgotten"}, "forgotten"),
+            ("omitted", {}, "archived"),
+            ("none_metadata", None, "archived"),
+            ("empty_status", {"lifecycle_status": ""}, "archived"),
+            ("whitespace_status", {"lifecycle_status": "   "}, "archived"),
+            ("none_status", {"lifecycle_status": None}, "archived"),
+        ]
+        for label, prev_meta, expected_status in cases:
+            with self.subTest(case=label):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                db = FakeTransactionalDB(
+                    tables={"memory_agent": {7: {"id": 7, "document": "old fact", "lifecycle_status": "active"}}}
+                )
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+                    patch.object(api, "invalidate_search_cache") as invalidate,
+                ):
+                    result = api.supersede(
+                        api.MemorySupersede(
+                            previous_category="agent",
+                            previous_id="7",
+                            content="replacement fact",
+                            category="agent",
+                            metadata={"lifecycle_status": "active"},
+                            previous_metadata=prev_meta,
+                        ),
+                        token="test",
+                    )
+
+                self.assertTrue(result["success"])
+                self.assertEqual(result["previous"]["status"], expected_status)
+                self.assertEqual(db.committed_tables["memory_agent"][7]["lifecycle_status"], expected_status)
+                self.assertEqual(db.committed_tables["memory_agent"][7]["superseded_by_id"], "100")
+                invalidate.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

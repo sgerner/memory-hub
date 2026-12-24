@@ -2117,9 +2117,16 @@ def sanitize_metadata_columns(
     return sanitized
 
 def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, alias: str = "t") -> Optional[str]:
-    if include_inactive or "lifecycle_status" not in existing_cols:
+    if include_inactive:
         return None
-    return f"({alias}.lifecycle_status IS NULL OR {alias}.lifecycle_status = 'active')"
+    clauses: list[str] = []
+    if "lifecycle_status" in existing_cols:
+        clauses.append(f"({alias}.lifecycle_status IS NULL OR {alias}.lifecycle_status = 'active')")
+    if "superseded_by_id" in existing_cols:
+        clauses.append(f"({alias}.superseded_by_id IS NULL OR btrim({alias}.superseded_by_id) = '')")
+    if not clauses:
+        return None
+    return " AND ".join(clauses)
 
 NUMERIC_METADATA_REGEX = r"^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]{1,4})?$"
 NUMERIC_METADATA_PATTERN = re.compile(NUMERIC_METADATA_REGEX)
@@ -5201,6 +5208,11 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
                 cleaned_status = sanitize(str(raw_status)).strip()
                 if cleaned_status:
                     resolved_lifecycle_status = cleaned_status
+        if resolved_lifecycle_status.lower() == "active":
+            raise HTTPException(
+                status_code=422,
+                detail="Superseded memory cannot keep lifecycle_status='active'.",
+            )
         previous_metadata["lifecycle_status"] = resolved_lifecycle_status or "archived"
 
         metadata.update(supersedes_category=data.previous_category, supersedes_id=str(previous_id))

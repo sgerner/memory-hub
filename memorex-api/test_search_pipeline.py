@@ -2513,6 +2513,84 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertEqual(where_sql, "")
         self.assertEqual(where_vals, [])
 
+    def test_active_lifecycle_clause_and_build_metadata_where_exclude_superseded_rows(self):
+        both_cols = {"id", "document", "lifecycle_status", "superseded_by_id"}
+        clause = main.active_lifecycle_clause(both_cols, include_inactive=False, alias="e")
+        self.assertEqual(
+            clause,
+            "(e.lifecycle_status IS NULL OR e.lifecycle_status = 'active') "
+            "AND (e.superseded_by_id IS NULL OR btrim(e.superseded_by_id) = '')",
+        )
+        self.assertIsNone(main.active_lifecycle_clause(both_cols, include_inactive=True, alias="e"))
+
+        where_sql, where_vals = main.build_metadata_where(
+            None, None, both_cols, include_inactive=False
+        )
+        self.assertEqual(
+            where_sql,
+            "WHERE (t.lifecycle_status IS NULL OR t.lifecycle_status = 'active') "
+            "AND (t.superseded_by_id IS NULL OR btrim(t.superseded_by_id) = '')",
+        )
+        self.assertEqual(where_vals, [])
+
+        inactive_sql, inactive_vals = main.build_metadata_where(
+            None, None, both_cols, include_inactive=True
+        )
+        self.assertEqual(inactive_sql, "")
+        self.assertEqual(inactive_vals, [])
+
+        # Table with superseded_by_id only (no lifecycle_status column) still excludes superseded rows.
+        superseded_only_cols = {"id", "document", "superseded_by_id"}
+        self.assertEqual(
+            main.active_lifecycle_clause(superseded_only_cols, include_inactive=False),
+            "(t.superseded_by_id IS NULL OR btrim(t.superseded_by_id) = '')",
+        )
+        where_superseded_only, vals_superseded_only = main.build_metadata_where(
+            None, None, superseded_only_cols, include_inactive=False
+        )
+        self.assertEqual(
+            where_superseded_only,
+            "WHERE (t.superseded_by_id IS NULL OR btrim(t.superseded_by_id) = '')",
+        )
+        self.assertEqual(vals_superseded_only, [])
+
+        # Evaluate the generated SQL predicates against concrete rows.
+        import sqlite3
+
+        conn = sqlite3.connect(":memory:")
+        conn.create_function("btrim", 1, lambda s: None if s is None else s.strip(" "))
+        conn.execute(
+            "CREATE TABLE mem (id INTEGER, document TEXT, lifecycle_status TEXT, superseded_by_id TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO mem (id, document, lifecycle_status, superseded_by_id) VALUES (?, ?, ?, ?)",
+            [
+                (1, "active current", "active", None),
+                (2, "null status empty superseded", None, ""),
+                (3, "active whitespace superseded", "active", "   "),
+                (4, "active superseded", "active", "99"),
+                (5, "null status superseded", None, "99"),
+                (6, "archived unsuperseded", "archived", None),
+                (7, "archived superseded", "archived", "99"),
+            ],
+        )
+        active_ids = [
+            row[0] for row in conn.execute(f"SELECT t.id FROM mem t {where_sql} ORDER BY t.id").fetchall()
+        ]
+        self.assertEqual(active_ids, [1, 2, 3])
+        all_ids = [
+            row[0] for row in conn.execute(f"SELECT t.id FROM mem t {inactive_sql} ORDER BY t.id").fetchall()
+        ]
+        self.assertEqual(all_ids, [1, 2, 3, 4, 5, 6, 7])
+        superseded_only_ids = [
+            row[0]
+            for row in conn.execute(
+                f"SELECT t.id FROM mem t {where_superseded_only} ORDER BY t.id"
+            ).fetchall()
+        ]
+        self.assertEqual(superseded_only_ids, [1, 2, 3, 6])
+        conn.close()
+
     def test_search_cache_key_isolates_include_inactive(self):
         active_only = main.MultiSearchQuery(query="release notes", categories=["agent"], include_inactive=False)
         with_inactive = main.MultiSearchQuery(query="release notes", categories=["agent"], include_inactive=True)
