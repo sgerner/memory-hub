@@ -2381,18 +2381,77 @@ def build_lexical_tsquery(query_text: str) -> str:
 
 # Code identifiers: snake_case, slash paths, dotted names with letters (allowing hyphens inside
 # paths/filenames like scripts/pilot-jobs.sh), or camelCase. Rejects standalone hyphenated prose
-# (read-only), ISO dates (2026-12-21), and numeric versions (3.12).
+# (read-only), ISO dates (2026-12-21), numeric versions (3.12), dotted single-letter abbreviations
+# (e.g., i.e.), plain slash word pairs (read/write, CI/CD), and mixed-case tech brand names.
 CODE_IDENTIFIER_PATTERN = re.compile(
     r"(?=[0-9_./-]*[A-Za-z])[A-Za-z0-9]+(?:-+[A-Za-z0-9]+)*[_./]+[A-Za-z0-9]+(?:[_./-]+[A-Za-z0-9]+)*"
     r"|[A-Za-z]*[a-z][A-Z][A-Za-z0-9]*"
 )
+
+_CAMEL_CASE_TRANSITION = re.compile(r"[a-z][A-Z]")
+
+_PROSE_MIXED_CASE_TECH_NAMES = frozenset(
+    {
+        "postgresql",
+        "fastapi",
+        "github",
+        "gitlab",
+        "javascript",
+        "typescript",
+        "graphql",
+        "mysql",
+        "sqlite",
+        "mongodb",
+        "pytorch",
+        "openai",
+        "macos",
+        "ios",
+        "devops",
+        "grpc",
+    }
+)
+
+
+def _is_code_identifier(token: str) -> bool:
+    if not token:
+        return False
+    if "." in token and "_" not in token and "/" not in token:
+        if all(len(seg) <= 1 for seg in token.split(".")):
+            return False
+    if (
+        "/" in token
+        and token.count("/") == 1
+        and "." not in token
+        and "_" not in token
+        and "-" not in token
+    ):
+        left, right = token.split("/")
+        if (
+            left
+            and right
+            and left.isascii()
+            and left.isalpha()
+            and right.isascii()
+            and right.isalpha()
+            and not _CAMEL_CASE_TRANSITION.search(token)
+        ):
+            return False
+    if "_" not in token and "." not in token and "/" not in token:
+        if token.lower() in _PROSE_MIXED_CASE_TECH_NAMES:
+            return False
+    return True
+
 
 def build_identifier_tsquery(query_text: str) -> str:
     """Match identifiers as exact phrases.
 
     Their separate words appear in too many files to rank quickly or usefully.
     """
-    names = dict.fromkeys(match.lower() for match in CODE_IDENTIFIER_PATTERN.findall(query_text or ""))
+    names = dict.fromkeys(
+        match.lower()
+        for match in CODE_IDENTIFIER_PATTERN.findall(query_text or "")
+        if _is_code_identifier(match)
+    )
     return " | ".join(f"'{name}'" for name in names)
 
 def _finite_float_or_none(value: Any) -> Optional[float]:
@@ -2702,7 +2761,12 @@ def _build_category_search_plan(
                 resolved_tsquery = identifier_tsquery
                 exact_name_sql = ", TRUE AS _exact_name"
             else:
-                fallback_tsquery = build_lexical_tsquery(CODE_IDENTIFIER_PATTERN.sub(" ", query_text or ""))
+                fallback_tsquery = build_lexical_tsquery(
+                    CODE_IDENTIFIER_PATTERN.sub(
+                        lambda m: " " if _is_code_identifier(m.group(0)) else m.group(0),
+                        query_text or "",
+                    )
+                )
                 if fallback_tsquery:
                     resolved_tsquery = f"{identifier_tsquery} | {fallback_tsquery}"
                     exact_name_tsquery = identifier_tsquery
