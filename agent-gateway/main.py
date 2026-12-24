@@ -819,14 +819,31 @@ def project_key(name: str) -> str:
     return name.lower().replace("&", "and").translate(str.maketrans("", "", " ._-"))
 
 
-def matches_project(row: dict[str, Any], project: str) -> bool:
-    meta = row.get("metadata") or {}
+def _extract_project_value(meta: dict[str, Any] | None) -> str | None:
+    if not meta:
+        return None
     for key in ("project", "repo", "repository", "enrichment_project"):
         value = str(meta.get(key) or "").strip()
         if value:
-            name = value if "/" in project else value.rsplit("/", 1)[-1]
-            return project_key(name) == project_key(project)
-    return False
+            return value
+    return None
+
+
+def _compact_dedup_project_key(meta: dict[str, Any] | None, requested_project: str | None) -> str | None:
+    value = _extract_project_value(meta)
+    if not value:
+        return None
+    requested = (requested_project or "").strip()
+    name = value.rsplit("/", 1)[-1] if requested and "/" not in requested else value
+    return project_key(name)
+
+
+def matches_project(row: dict[str, Any], project: str) -> bool:
+    value = _extract_project_value(row.get("metadata"))
+    if not value:
+        return False
+    name = value if "/" in project else value.rsplit("/", 1)[-1]
+    return project_key(name) == project_key(project)
 
 
 def _finite_score_value(raw: Any) -> float | None:
@@ -1283,8 +1300,7 @@ class MemoryService:
                     full_summary = compact_dedup_summary(row, backend_document_max_chars)
                     if full_summary:
                         key = (
-                            meta.get("project") or meta.get("repo") or meta.get("repository")
-                            or meta.get("enrichment_project"),
+                            _compact_dedup_project_key(meta, request.project),
                             lifecycle_status_for(row),
                             hashlib.sha256(full_summary.encode("utf-8")).digest(),
                         )
