@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -132,12 +134,15 @@ test("memorex recall without --explain omits explain in request and output", asy
   }
 });
 
-test("memorex --help documents --explain and --filter-json on recall", async () => {
+test("memorex --help documents --explain, --filter-json, --project on writes, and --json", async () => {
   const { stdout } = await execFileAsync(process.execPath, [cliPath, "--help"]);
   assert.match(stdout, /memorex recall .*--explain/);
   assert.match(stdout, /memorex recall .*--filter-json <json>/);
   assert.match(stdout, /--filter\s+.*string values only/i);
+  assert.match(stdout, /memorex store .*--project <name>/);
+  assert.match(stdout, /memorex supersede .*--project <name>/);
   assert.match(stdout, /memorex supersede .*--meta key=value/);
+  assert.match(stdout, /Output:[\s\S]*--json\s+/);
 });
 
 test("memorex recall --filter-json forwards native JSON numbers, booleans, null, and typed in arrays", async () => {
@@ -493,6 +498,241 @@ test("memorex supersede forwards --related-to as related_to array and omits it w
 
     assert.equal(gateway.requests.length, 2);
     assert.equal("related_to" in gateway.requests[1].body, false);
+  } finally {
+    await gateway.close();
+  }
+});
+
+test("memorex rejects unknown or unsupported flags across memory commands before calling gateway", async () => {
+  const gateway = await startMockGateway();
+  try {
+    const invalidInvocations = [
+      [["recall", "deploy", "--min_score", "0.8"], /recall does not support --min_score/],
+      [["recall", "deploy", "--include-inactive", "rollback"], /recall does not support --include-inactive/],
+      [["recall", "deploy", "--include-inactive"], /recall does not support --include-inactive/],
+      [["context", "deploy", "--bogus", "1"], /context does not support --bogus/],
+      [["recent", "--project", "demo", "--inactive"], /recent does not support --inactive/],
+      [["list", "agent", "--project", "demo"], /list does not support --project/],
+      [["get", "agent", "1", "--limit", "5"], /get does not support --limit/],
+      [["read", "agent", "1", "--full"], /read does not support --full/],
+      [["thread", "emails", "1", "--inactive"], /thread does not support --inactive/],
+      [["open", "agent", "1", "--limit", "5"], /open does not support --limit/],
+      [["history", "agent", "1", "--inactive"], /history does not support --inactive/],
+      [["store", "note", "--unknown-flag", "val"], /store does not support --unknown-flag/],
+      [["patch", "agent", "1", "--project", "target-app"], /patch does not support --project/],
+      [["supersede", "agent", "1", "updated", "--category", "agent"], /supersede does not support --category/],
+      [["archive", "agent", "1", "--reason", "done", "--project", "x"], /archive does not support --project/],
+      [["forget", "agent", "1", "--reason", "done", "--full"], /forget does not support --full/],
+      [["restore", "agent", "1", "--reason", "undo", "--limit", "1"], /restore does not support --limit/],
+      [["overview", "--inactive"], /overview does not support --inactive/],
+      [["health", "--limit", "1"], /health does not support --limit/],
+      [["ready", "--limit", "1"], /ready does not support --limit/],
+      [["queue", "--limit", "1"], /queue does not support --limit/],
+    ];
+
+    for (const [args, expectedError] of invalidInvocations) {
+      await assert.rejects(
+        execFileAsync(process.execPath, [
+          cliPath,
+          ...args,
+          "--url",
+          gateway.url,
+          "--token",
+          "test-token",
+        ]),
+        (error) => {
+          assert.equal(error.code, 1);
+          assert.match(error.stderr, expectedError);
+          return true;
+        },
+        `expected rejection for: ${args.join(" ")}`,
+      );
+    }
+
+    assert.equal(gateway.requests.length, 0);
+  } finally {
+    await gateway.close();
+  }
+});
+
+test("memorex store and supersede support --project with precedence, validation, and conflict checks", async (t) => {
+  const gateway = await startMockGateway();
+  const repoDir = await mkdtemp(path.join(os.tmpdir(), "memorex-store-proj-"));
+  t.after(async () => {
+    await gateway.close();
+    await rm(repoDir, { recursive: true, force: true });
+  });
+  await execFileAsync("git", ["init", "-q", repoDir]);
+
+  const env = {
+    ...process.env,
+    MEMORY_HUB_PROJECT: "env-project",
+    MEMORY_HUB_PROFILE: "coding",
+  };
+  const run = (args, extraEnv = env) =>
+    execFileAsync(
+      process.execPath,
+      [cliPath, ...args, "--url", gateway.url, "--token", "test-token"],
+      { cwd: repoDir, env: extraEnv },
+    );
+
+  // store --project overrides both MEMORY_HUB_PROJECT and Git repo inference.
+  await run(["store", "note", "--project", "target-app"]);
+  assert.equal(gateway.requests.at(-1).url, "/v1/memories");
+  assert.equal(gateway.requests.at(-1).body.metadata.project, "target-app");
+
+  // store --project overrides Git repo inference even when MEMORY_HUB_PROJECT is unset.
+  const noProjectEnv = { ...env };
+  delete noProjectEnv.MEMORY_HUB_PROJECT;
+  await run(["store", "note", "--project", "  target-app  "], noProjectEnv);
+  assert.equal(gateway.requests.at(-1).body.metadata.project, "target-app");
+
+  // store --project matches identical --meta project=...
+  await run(["store", "note", "--project", "target-app", "--meta", "project=target-app"]);
+  assert.equal(gateway.requests.at(-1).body.metadata.project, "target-app");
+
+  // supersede --project sends metadata.project.
+  await run(["supersede", "agent", "1", "updated", "--project", "target-app"]);
+  assert.equal(gateway.requests.at(-1).url, "/v1/memories/supersede");
+  assert.deepEqual(gateway.requests.at(-1).body.metadata, { project: "target-app" });
+
+  // supersede --project matches identical --meta project=...
+  await run(["supersede", "agent", "1", "updated", "--project", "target-app", "--meta", "project=target-app", "--meta", "topic=ops"]);
+  assert.deepEqual(gateway.requests.at(-1).body.metadata, { project: "target-app", topic: "ops" });
+
+  const sentBeforeErrors = gateway.requests.length;
+
+  const invalidCases = [
+    [["store", "note", "--project", ""], /--project requires a nonblank name/],
+    [["store", "note", "--project", "   "], /--project requires a nonblank name/],
+    [["store", "note", "--project", "😀".repeat(201)], /at most 200 Unicode characters/],
+    [["store", "note", "--project", "target-app", "--meta", "project=other-app"], /conflicts with --meta project/],
+    [["supersede", "agent", "1", "updated", "--project", ""], /--project requires a nonblank name/],
+    [["supersede", "agent", "1", "updated", "--project", "   "], /--project requires a nonblank name/],
+    [["supersede", "agent", "1", "updated", "--project", "a".repeat(201)], /at most 200 Unicode characters/],
+    [["supersede", "agent", "1", "updated", "--project", "target-app", "--meta", "project=other-app"], /conflicts with --meta project/],
+  ];
+
+  for (const [args, expectedError] of invalidCases) {
+    await assert.rejects(
+      run(args),
+      (error) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stderr, expectedError);
+        return true;
+      },
+      `expected failure for: ${args.join(" ")}`,
+    );
+  }
+
+  assert.equal(gateway.requests.length, sentBeforeErrors);
+});
+
+test("memorex --json outputs indented JSON matching --format json and rejects conflicting --format", async () => {
+  const gateway = await startMockGateway();
+  try {
+    const run = (...args) =>
+      execFileAsync(process.execPath, [
+        cliPath,
+        ...args,
+        "--url",
+        gateway.url,
+        "--token",
+        "test-token",
+      ]);
+
+    const { stdout: compactOut } = await run("recall", "deploy");
+    const { stdout: jsonFlagOut } = await run("recall", "deploy", "--json");
+    const { stdout: formatJsonOut } = await run("recall", "deploy", "--format", "json");
+    const { stdout: bothSameOut } = await run("recall", "deploy", "--json", "--format", "json");
+
+    assert.equal(compactOut.trim().includes("\n"), false);
+    assert.equal(jsonFlagOut.trim().includes("\n"), true);
+    assert.equal(jsonFlagOut, formatJsonOut);
+    assert.equal(bothSameOut, formatJsonOut);
+
+    const sentBeforeErrors = gateway.requests.length;
+
+    for (const conflictArgs of [
+      ["recall", "deploy", "--json", "--format", "text"],
+      ["recall", "deploy", "--json", "--format", "compact"],
+      ["recall", "deploy", "--format", "text", "--json"],
+    ]) {
+      await assert.rejects(
+        run(...conflictArgs),
+        (error) => {
+          assert.equal(error.code, 1);
+          assert.match(error.stderr, /--json conflicts with --format/);
+          return true;
+        },
+      );
+    }
+
+    assert.equal(gateway.requests.length, sentBeforeErrors);
+  } finally {
+    await gateway.close();
+  }
+});
+
+test("memorex batch validates subcommand flags before calling gateway and supports outer --json", async () => {
+  const gateway = await startMockGateway();
+  try {
+    const env = {
+      ...process.env,
+      MEMOREX_URL: gateway.url,
+      MEMOREX_TOKEN: "test-token",
+    };
+    const runBatch = (items, extraArgs = []) =>
+      execFileAsync(
+        process.execPath,
+        [cliPath, "batch", "--input-json", JSON.stringify(items), ...extraArgs],
+        { env },
+      );
+
+    await assert.rejects(
+      runBatch([["recall", "deploy", "--min_score", "0.8"]]),
+      (error) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stderr, /recall does not support --min_score/);
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      runBatch([["recall", "deploy", "--include-inactive", "rollback"]]),
+      (error) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stderr, /recall does not support --include-inactive/);
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      runBatch([["recall", "deploy", "--json"]]),
+      (error) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stderr, /set format and agent profile on the batch command/);
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      runBatch([["health", "--max-tokens", "100"]]),
+      (error) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stderr, /--max-tokens is only available on memory reads/);
+        return true;
+      },
+    );
+
+    assert.equal(gateway.requests.length, 0);
+
+    // Outer --json is accepted on batch and formats indented JSON.
+    const { stdout } = await runBatch([["recall", "deploy"]], ["--json"]);
+    assert.equal(stdout.trim().includes("\n"), true);
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.count, 1);
+    assert.equal(gateway.requests.length, 1);
   } finally {
     await gateway.close();
   }

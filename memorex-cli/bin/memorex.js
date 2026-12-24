@@ -42,9 +42,9 @@ function usage() {
   memorex thread <category> <id> [--offset <number>] [--limit <number>]
   memorex open <category> <id> [--inactive]
   memorex history <category> <id> [--max-hops <number>]
-  memorex store <content> [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--related-to <id1,id2>]
+  memorex store <content> [--project <name>] [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
-  memorex supersede <category> <id> <content> [--new-category agent] [--kind fact] [--reason <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
+  memorex supersede <category> <id> <content> [--project <name>] [--new-category agent] [--kind fact] [--reason <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex archive <category> <id> --reason <text> [--agent <name>]
   memorex forget <category> <id> --reason <text> [--agent <name>]
   memorex restore <category> <id> --reason <text> [--agent <name>]
@@ -52,6 +52,7 @@ function usage() {
 
 Output:
   --format compact|json|text   Minified JSON, indented JSON, or readable text
+  --json                       Shorthand for --format json
   --max-tokens <number>        Budget for recall, context, recent, list, read, get, history or thread
   --agent-profile <name>       Use a configured agent identity
 
@@ -68,7 +69,114 @@ Recall filters:
   --filter-json     Repeatable JSON filter object or array of {key, op, value} objects with native JSON types`);
 }
 
-function parse(tokens) {
+const GLOBAL_OPTIONS = ["url", "token", "format", "json"];
+const MAX_TOKENS_COMMANDS = new Set([
+  "recall",
+  "context",
+  "recent",
+  "list",
+  "get",
+  "read",
+  "history",
+  "thread",
+]);
+const BOOLEAN_OPTIONS = new Set([
+  "inactive",
+  "json",
+  "full",
+  "explain",
+  "confirm",
+  "personal",
+  "verbose",
+]);
+const REPEATABLE_OPTIONS = new Set(["category", "meta", "filter", "filter-json"]);
+
+const RECALL_OPTIONS = [
+  ...GLOBAL_OPTIONS,
+  "max-tokens",
+  "personal",
+  "project",
+  "profile",
+  "category",
+  "limit",
+  "full",
+  "inactive",
+  "explain",
+  "min-score",
+  "recency-decay",
+  "meta",
+  "filter",
+  "filter-json",
+];
+
+const COMMAND_OPTIONS = Object.freeze({
+  capabilities: new Set(["format", "json"]),
+  agent: new Set(["format", "json", "args-json"]),
+  batch: new Set(["format", "json", "input-json"]),
+  offline: new Set([...GLOBAL_OPTIONS, "verbose", "confirm"]),
+  ready: new Set(GLOBAL_OPTIONS),
+  health: new Set(GLOBAL_OPTIONS),
+  overview: new Set([...GLOBAL_OPTIONS, "limit"]),
+  queue: new Set(GLOBAL_OPTIONS),
+  recall: new Set(RECALL_OPTIONS),
+  context: new Set(RECALL_OPTIONS),
+  recent: new Set([...GLOBAL_OPTIONS, "max-tokens", "project", "limit"]),
+  list: new Set([...GLOBAL_OPTIONS, "max-tokens", "limit", "offset", "inactive"]),
+  get: new Set([...GLOBAL_OPTIONS, "max-tokens"]),
+  read: new Set([...GLOBAL_OPTIONS, "max-tokens", "offset", "limit", "inactive"]),
+  thread: new Set([...GLOBAL_OPTIONS, "max-tokens", "offset", "limit"]),
+  open: new Set([...GLOBAL_OPTIONS, "inactive"]),
+  history: new Set([...GLOBAL_OPTIONS, "max-tokens", "max-hops"]),
+  store: new Set([
+    ...GLOBAL_OPTIONS,
+    "project",
+    "category",
+    "kind",
+    "importance",
+    "confidence",
+    "retention",
+    "agent",
+    "meta",
+    "related-to",
+  ]),
+  patch: new Set([...GLOBAL_OPTIONS, "content", "agent", "meta", "related-to"]),
+  supersede: new Set([
+    ...GLOBAL_OPTIONS,
+    "project",
+    "new-category",
+    "kind",
+    "reason",
+    "agent",
+    "meta",
+    "related-to",
+  ]),
+  archive: new Set([...GLOBAL_OPTIONS, "reason", "agent"]),
+  forget: new Set([...GLOBAL_OPTIONS, "reason", "agent"]),
+  restore: new Set([...GLOBAL_OPTIONS, "reason", "agent"]),
+  mail: new Set([
+    ...GLOBAL_OPTIONS,
+    "profile",
+    "account",
+    "request-id",
+    "folder",
+    "limit",
+    "before-uid",
+    "to",
+    "subject",
+    "body",
+    "reply-to-id",
+    "draft-id",
+    "memory-id",
+    "flag",
+    "enabled",
+    "action-id",
+  ]),
+});
+
+function parse(tokens, command, { inBatch = false } = {}) {
+  const allowedOptions = command !== undefined && Object.hasOwn(COMMAND_OPTIONS, command)
+    ? COMMAND_OPTIONS[command]
+    : null;
   const positional = [];
   const options = Object.create(null);
   const filterArgs = [];
@@ -80,7 +188,25 @@ function parse(tokens) {
     }
     if (token === "--") { positional.push(...tokens.slice(index + 1)); break; }
     const key = token.slice(2);
-    if (["inactive", "json", "full", "explain", "confirm", "personal", "verbose"].includes(key)) {
+    if (key === "mail-token") {
+      throw new Error("--mail-token is not accepted; set MEMORY_MAIL_TOKEN in the environment");
+    }
+    if (inBatch && ["format", "json", "agent-profile", "config"].includes(key)) {
+      throw new Error("set format and agent profile on the batch command");
+    }
+    if (allowedOptions && !allowedOptions.has(key)) {
+      if (key === "max-tokens" && !MAX_TOKENS_COMMANDS.has(command)) {
+        throw new Error("--max-tokens is only available on memory reads");
+      }
+      if (key === "personal" && !["context", "recall"].includes(command)) {
+        throw new Error("--personal requires context or recall");
+      }
+      const isUnsupportedMailAction = command === "mail" && positional.length > 0 && !MAIL_ACTIONS.includes(positional[0]);
+      if (!isUnsupportedMailAction) {
+        throw new Error(`${command} does not support --${key}`);
+      }
+    }
+    if (BOOLEAN_OPTIONS.has(key)) {
       options[key] = true;
       continue;
     }
@@ -89,7 +215,7 @@ function parse(tokens) {
       throw new Error(`--${key} requires a value`);
     }
     index += 1;
-    if (["category", "meta", "filter", "filter-json"].includes(key)) {
+    if (REPEATABLE_OPTIONS.has(key)) {
       options[key] ??= [];
       options[key].push(value);
       if (key === "filter" || key === "filter-json") {
@@ -370,21 +496,49 @@ export function inferredProject(cwd = process.cwd()) {
   return project;
 }
 
+function explicitProjectOption(override) {
+  if (override === undefined) return undefined;
+  const trimmed = override.trim();
+  if (!trimmed) throw new Error("--project requires a nonblank name");
+  if ([...trimmed].length > 200) {
+    throw new Error("--project must be at most 200 Unicode characters");
+  }
+  return trimmed;
+}
+
 function recallProject(profile, hasExplicitCategories, override) {
-  if (override !== undefined && !override.trim()) throw new Error("--project requires a nonblank name");
-  const project = configuredProject(override);
+  if (override !== undefined) return explicitProjectOption(override);
+  const project = configuredProject();
   if (project !== undefined) return project || undefined;
   if (profile !== "coding" || hasExplicitCategories) return undefined;
   return inferredProject() || undefined;
 }
 
-function storeMetadata(category, values) {
+function storeMetadata(category, values, projectOverride) {
+  const explicitProject = explicitProjectOption(projectOverride);
   const result = metadata(values);
   if (process.env.MEMOREX_DEVICE) result.device = process.env.MEMOREX_DEVICE;
-  if (category === "agent" && profileOption(process.env.MEMORY_HUB_PROFILE) === "coding" && result.project === undefined) {
+  if (explicitProject !== undefined) {
+    if (result.project !== undefined && result.project !== explicitProject) {
+      throw new Error("--project conflicts with --meta project");
+    }
+    result.project = explicitProject;
+  } else if (category === "agent" && profileOption(process.env.MEMORY_HUB_PROFILE) === "coding" && result.project === undefined) {
     const project = configuredProject();
     const resolved = project === undefined ? inferredProject() : project;
     if (resolved) result.project = resolved;
+  }
+  return result;
+}
+
+function supersedeMetadata(values, projectOverride) {
+  const explicitProject = explicitProjectOption(projectOverride);
+  const result = metadata(values);
+  if (explicitProject !== undefined) {
+    if (result.project !== undefined && result.project !== explicitProject) {
+      throw new Error("--project conflicts with --meta project");
+    }
+    result.project = explicitProject;
   }
   return result;
 }
@@ -644,26 +798,32 @@ async function main() {
   const args = await prepare(raw);
   if (!args) return;
   const command = args[0];
-  const parsed = parse(args.slice(1));
+  if (!Object.hasOwn(COMMAND_OPTIONS, command)) {
+    throw new Error(`unknown command: ${command}`);
+  }
+  const parsed = parse(args.slice(1), command);
   const { options, positional } = parsed;
   const compact = ["read", "thread", "open", "context", "recent"].includes(command) ||
     (command === "recall" && !options.full);
-  const format = options.format ?? (compact ? "compact" : "json");
-  if (!["text", "json", "compact"].includes(format)) throw new Error("invalid --format");
+  if (options.format !== undefined && !["text", "json", "compact"].includes(options.format)) {
+    throw new Error("invalid --format");
+  }
+  if (options.json && options.format !== undefined && options.format !== "json") {
+    throw new Error(`--json conflicts with --format ${options.format}`);
+  }
+  const format = options.json ? "json" : (options.format ?? (compact ? "compact" : "json"));
   let budget;
   if (options["max-tokens"] !== undefined || command === "context") {
-    if (!["recall", "context", "recent", "list", "get", "read", "history", "thread"].includes(command)) {
+    if (!MAX_TOKENS_COMMANDS.has(command)) {
       throw new Error("--max-tokens is only available on memory reads");
     }
     budget = optionInteger(options, "max-tokens", 1500);
   }
   delete options.format;
+  delete options.json;
   const extra = await runExtra(command, positional, options, async argv => {
-    const item = parse(argv.slice(1));
+    const item = parse(argv.slice(1), argv[0], { inBatch: true });
     const flags = item.options;
-    if (flags.format || flags["agent-profile"] || flags.config) {
-      throw new Error("set format and agent profile on the batch command");
-    }
     const bounded = flags["max-tokens"] !== undefined || argv[0] === "context";
     const limit = bounded ? optionInteger(flags, "max-tokens", 1500) : undefined;
     const value = await runMemory(argv, item);
@@ -848,7 +1008,7 @@ async function runMemory(args, { positional, options, filterArgs }) {
           confidence: options.confidence ? optionNumber(options, "confidence") : undefined,
           retention: options.retention,
           source_agent: options.agent ?? process.env.MEMOREX_AGENT,
-          metadata: storeMetadata(targetCategory, options.meta),
+          metadata: storeMetadata(targetCategory, options.meta, options.project),
           related_to: options["related-to"] ? options["related-to"].split(",") : undefined,
         }, config);
       }
@@ -876,7 +1036,7 @@ async function runMemory(args, { positional, options, filterArgs }) {
           kind: options.kind,
           reason: options.reason,
           source_agent: options.agent ?? process.env.MEMOREX_AGENT,
-          metadata: metadata(options.meta),
+          metadata: supersedeMetadata(options.meta, options.project),
           related_to: options["related-to"] ? options["related-to"].split(",") : undefined,
         }, config);
       }
