@@ -80,6 +80,8 @@ class FakeBackend:
 
     async def get(self, path: str, params: dict | None = None) -> dict:
         self.calls.append((path, params or {}))
+        if path.startswith("/memories/") and path.endswith("/history"):
+            raise HTTPException(status_code=404, detail="Not Found")
         if path == "/memories/agent/42":
             return {"memory": {"id": "42", "document": "numeric memory details", "metadata": {"lifecycle_status": "active"}}}
         if path == "/memories/agent/recent-1":
@@ -971,6 +973,12 @@ def test_backend_response_maps_404_and_502(monkeypatch):
         module.Backend._response(not_found_text)
     assert exc_info.value.status_code == 404
     assert exc_info.value.detail == "Memory not found"
+
+    route_not_found_json = httpx.Response(404, json={"detail": "Not Found"})
+    with pytest.raises(HTTPException) as exc_info:
+        module.Backend._response(route_not_found_json)
+    assert exc_info.value.status_code == 404
+    assert exc_info.value.detail == "Not Found"
 
     server_error = httpx.Response(500, json={"detail": "boom"})
     with pytest.raises(HTTPException) as exc_info:
@@ -4388,7 +4396,11 @@ def test_memory_history_rest_and_mcp_traverses_multi_hop_cross_category_chain(mo
             assert middle["superseded_by"] == {"category": "agent", "id": "3"}
 
         # Verify per-hop document fetches are bounded
-        memory_get_calls = [params for path, params in backend.calls if path.startswith("/memories/")]
+        memory_get_calls = [
+            params
+            for path, params in backend.calls
+            if path.startswith("/memories/") and not path.endswith("/history")
+        ]
         assert memory_get_calls
         for params in memory_get_calls:
             assert params.get("document_offset") == 0
@@ -4925,7 +4937,7 @@ def test_memory_history_include_start_false_skips_start_fetch_and_validates_link
         assert body["count"] == 2
         assert body["truncated"] is False
         assert body["broken_link"] is False
-        fetched_paths = [call[0] for call in backend.calls]
+        fetched_paths = [call[0] for call in backend.calls if not call[0].endswith("/history")]
         assert "/memories/code/2" not in fetched_paths
         assert set(fetched_paths) == {"/memories/agent/1", "/memories/agent/3"}
 
@@ -4957,7 +4969,9 @@ def test_memory_history_include_start_false_skips_start_fetch_and_validates_link
         assert body_broken["head"] is None
         assert body_broken["broken_link"] is True
         assert body_broken["truncated"] is False
-        assert [call[0] for call in backend.calls] == ["/memories/agent/missing"]
+        assert [call[0] for call in backend.calls if not call[0].endswith("/history")] == [
+            "/memories/agent/missing"
+        ]
 
         # Malformed link-hint parameters are rejected with 422
         assert (
@@ -5063,9 +5077,193 @@ def test_memory_history_backward_walk_stops_when_shared_budget_exhausted(monkeyp
         assert body["broken_link"] is False
         # Without shared budget, backward would fetch all 6 hops (12 total calls).
         # With shared budget, backward stops early once forward_count grows.
-        backward_calls = [c[0] for c in backend.calls if int(c[0].rsplit("/n", 1)[1]) < 8]
+        backward_calls = [
+            c[0]
+            for c in backend.calls
+            if not c[0].endswith("/history") and int(c[0].rsplit("/n", 1)[1]) < 8
+        ]
         assert len(backward_calls) < 6, f"expected backward walk to stop early, got {backward_calls}"
         assert "/memories/agent/n8" not in [c[0] for c in backend.calls]
+
+
+def test_memory_history_uses_single_backend_request_when_supported(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class SingleRequestHistoryBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            self.calls.append((path, params or {}))
+            if path == "/memories/agent/2/history":
+                return {
+                    "success": True,
+                    "items": [
+                        {
+                            "category": "documents",
+                            "id": "1",
+                            "document": "v1 initial spec",
+                            "metadata": {
+                                "lifecycle_status": "archived",
+                                "recorded_at": "2026-01-01T00:00:00Z",
+                                "superseded_by_category": "agent",
+                                "superseded_by_id": "2",
+                            },
+                        },
+                        {
+                            "category": "agent",
+                            "id": "2",
+                            "document": "v2 middle revision",
+                            "metadata": {
+                                "kind": "decision",
+                                "lifecycle_status": "forgotten",
+                                "recorded_at": "2026-02-01T00:00:00Z",
+                                "supersedes_category": "documents",
+                                "supersedes_id": "1",
+                                "superseded_by_category": "agent",
+                                "superseded_by_id": "3",
+                            },
+                        },
+                        {
+                            "category": "agent",
+                            "id": "3",
+                            "document": "v3 active head",
+                            "metadata": {
+                                "kind": "decision",
+                                "lifecycle_status": "active",
+                                "recorded_at": "2026-03-01T00:00:00Z",
+                                "supersedes_category": "agent",
+                                "supersedes_id": "2",
+                            },
+                        },
+                    ],
+                    "requested": {"category": "agent", "id": "2"},
+                    "requested_index": 1,
+                    "count": 3,
+                    "max_hops": 20,
+                    "truncated": False,
+                    "broken_link": False,
+                }
+            if path == "/memories/agent/3/history":
+                return {
+                    "success": True,
+                    "items": [
+                        {
+                            "category": "documents",
+                            "id": "1",
+                            "document": "v1 initial spec",
+                            "metadata": {"lifecycle_status": "archived"},
+                        },
+                        {
+                            "category": "agent",
+                            "id": "2",
+                            "document": "v2 middle revision",
+                            "metadata": {"lifecycle_status": "forgotten"},
+                        },
+                    ],
+                    "requested": {"category": "agent", "id": "3"},
+                    "requested_index": 2,
+                    "count": 2,
+                    "max_hops": 15,
+                    "truncated": False,
+                    "broken_link": False,
+                }
+            raise AssertionError(f"Unexpected per-hop backend call: {path}")
+
+    backend = SingleRequestHistoryBackend()
+    module.service.backend = backend
+
+    with TestClient(module.app) as client:
+        resp = client.get("/v1/memories/agent/2/history", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [(item["category"], item["id"]) for item in body["items"]] == [
+            ("documents", "1"),
+            ("agent", "2"),
+            ("agent", "3"),
+        ]
+        assert body["requested"] == {"category": "agent", "id": "2"}
+        assert body["requested_index"] == 1
+        assert body["head"] == {"category": "agent", "id": "3", "lifecycle_status": "active"}
+        assert body["count"] == 3
+        assert body["truncated"] is False
+        assert body["broken_link"] is False
+        assert len(backend.calls) == 1
+        assert backend.calls[0] == (
+            "/memories/agent/2/history",
+            {"max_hops": 20, "document_limit": 512, "include_start": True},
+        )
+
+        # include_start=false with link hints forwards hints in 1 call and sets head=None at head
+        backend.calls.clear()
+        resp_hints = client.get(
+            "/v1/memories/agent/3/history?max_hops=15&include_start=false&supersedes_category=agent&supersedes_id=2",
+            headers=headers,
+        )
+        assert resp_hints.status_code == 200
+        hints_body = resp_hints.json()
+        assert [item["id"] for item in hints_body["items"]] == ["1", "2"]
+        assert hints_body["requested_index"] == 2
+        assert hints_body["head"] is None
+        assert len(backend.calls) == 1
+        assert backend.calls[0] == (
+            "/memories/agent/3/history",
+            {
+                "max_hops": 15,
+                "document_limit": 512,
+                "include_start": False,
+                "supersedes_category": "agent",
+                "supersedes_id": "2",
+            },
+        )
+
+
+def test_memory_history_legacy_fallback_only_on_405_or_route_404(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    records = {
+        ("agent", "1"): {
+            "id": "1",
+            "document": "v1",
+            "metadata": {"lifecycle_status": "archived", "superseded_by_category": "agent", "superseded_by_id": "2"},
+        },
+        ("agent", "2"): {
+            "id": "2",
+            "document": "v2",
+            "metadata": {"lifecycle_status": "active", "supersedes_category": "agent", "supersedes_id": "1"},
+        },
+    }
+
+    with TestClient(module.app) as client:
+        for status_code, detail, should_fallback in (
+            (405, "Method Not Allowed", True),
+            (404, "Not Found", True),
+            (404, "Memory not found", False),
+        ):
+            class FallbackBackend(FakeBackend):
+                async def get(self, path: str, params: dict | None = None) -> dict:
+                    self.calls.append((path, params or {}))
+                    if path.endswith("/history"):
+                        raise HTTPException(status_code=status_code, detail=detail)
+                    parts = path.split("/")
+                    if len(parts) == 4 and parts[1] == "memories":
+                        key = (parts[2], parts[3])
+                        if key in records:
+                            return {"memory": records[key]}
+                        raise HTTPException(status_code=404, detail="Memory not found")
+                    return await super().get(path, params)
+
+            backend = FallbackBackend()
+            module.service.backend = backend
+
+            resp = client.get("/v1/memories/agent/1/history", headers=headers)
+            if should_fallback:
+                assert resp.status_code == 200
+                assert [i["id"] for i in resp.json()["items"]] == ["1", "2"]
+                assert any(p == "/memories/agent/1" for p, _ in backend.calls)
+            else:
+                assert resp.status_code == 404
+                assert resp.json()["detail"] == "Memory not found"
+                assert [p for p, _ in backend.calls] == ["/memories/agent/1/history"]
 
 
 def test_recall_min_score_validation_filtering_explain_and_cache_invariance(monkeypatch):
