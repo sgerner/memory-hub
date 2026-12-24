@@ -1,5 +1,6 @@
 export type ProvenanceMemory = {
 	category?: string | null;
+	lifecycle_status?: unknown;
 	metadata?: Record<string, unknown> | null;
 };
 
@@ -329,8 +330,13 @@ export function provenanceTokens(memory: ProvenanceMemory): string[] {
 		pushToken(`related: ${validRelatedCount}`);
 	}
 
-	const status = cleanString(metadata.lifecycle_status).toLowerCase() || 'active';
-	if (status !== 'active') {
+	const status =
+		cleanString(memory.lifecycle_status).toLowerCase() ||
+		cleanString(metadata.lifecycle_status).toLowerCase() ||
+		'active';
+	if (status === 'expired') {
+		pushToken('expired');
+	} else if (status !== 'active') {
 		const modifiedBy = clipText(metadata.modified_by, MAX_TOKEN_LEN);
 		const rawReason =
 			status === 'forgotten'

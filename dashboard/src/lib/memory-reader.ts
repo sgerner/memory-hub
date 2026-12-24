@@ -43,6 +43,7 @@ export type ReaderMemory = {
 	category: string;
 	id: string;
 	document: string;
+	lifecycle_status?: string;
 	metadata: Record<string, unknown>;
 };
 
@@ -214,6 +215,17 @@ function metaText(metadata: Record<string, unknown>, ...keys: string[]): string 
 	return null;
 }
 
+export function memoryLifecycleStatus(memory: {
+	lifecycle_status?: unknown;
+	metadata?: Record<string, unknown> | null;
+}): string {
+	const metadata = asRecord(memory.metadata);
+	return (
+		scalarText(memory.lifecycle_status ?? metadata.lifecycle_status ?? metadata.status)?.toLowerCase() ??
+		'active'
+	);
+}
+
 export function memoryTitle(memory: { category: string; id: string; metadata?: Record<string, unknown> | null }): string {
 	const metadata = asRecord(memory.metadata);
 	const subject = metaText(metadata, 'subject', 'title');
@@ -319,7 +331,22 @@ export function buildProvenanceDetails(memory: ReaderMemory): ProvenanceDetail[]
 	const supersededBy = supersessionTarget(memory, 'superseded_by');
 	const supersedes = supersessionTarget(memory, 'supersedes');
 
+	const topLevelStatus = scalarText(memory.lifecycle_status)?.toLowerCase() ?? null;
+
 	for (const field of KNOWN_FIELDS) {
+		if (field.label === 'Status' && topLevelStatus) {
+			for (const key of field.keys) {
+				usedKeys.add(key);
+			}
+			details.push({ label: field.label, value: clip(topLevelStatus, 240) });
+			if (supersededBy) {
+				details.push({ label: 'Superseded by', value: supersededBy.label, href: supersededBy.href });
+			}
+			if (supersedes) {
+				details.push({ label: 'Supersedes', value: supersedes.label, href: supersedes.href });
+			}
+			continue;
+		}
 		for (const key of field.keys) {
 			if (!(key in metadata)) continue;
 			const value = field.date ? formatDateValue(metadata[key]) : scalarText(metadata[key]);
@@ -471,7 +498,7 @@ function safeMemoryHref(category: string, id: string): string | null {
 
 function buildStartHistoryItem(memory: ReaderMemory): Omit<RevisionHistoryItem, 'isHead'> {
 	const metadata = asRecord(memory.metadata);
-	const lifecycleStatus = scalarText(metadata.lifecycle_status ?? metadata.status)?.toLowerCase() ?? 'active';
+	const lifecycleStatus = memoryLifecycleStatus(memory);
 	const title = metaText(metadata, 'subject', 'title');
 	const body = scalarText(metadata.summary) ?? memory.document;
 	const rawSummary = title && title !== body ? `${title.slice(0, 90)}: ${body}` : body;
@@ -572,10 +599,12 @@ export function normalizeHistory(
 
 export function normalizeMemory(raw: unknown, fallbackCategory: string, fallbackId: string): ReaderMemory {
 	const record = asRecord(raw);
+	const lifecycleStatus = scalarText(record.lifecycle_status)?.toLowerCase();
 	return {
 		category: asString(record.category).trim() || fallbackCategory,
 		id: asString(record.id).trim() || fallbackId,
 		document: asString(record.document),
+		...(lifecycleStatus ? { lifecycle_status: lifecycleStatus } : {}),
 		metadata: asRecord(record.metadata)
 	};
 }

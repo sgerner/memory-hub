@@ -1340,7 +1340,9 @@ def test_rank_partial_and_outage(monkeypatch):
         def recall(categories):
             return client.post("/v1/recall", headers=headers, json={"query": "test", "categories": categories})
         for categories in (["agent"], ["agent", "code"]):
-            assert recall(categories).json()["results"] == rows
+            assert recall(categories).json()["results"] == [
+                {**row, "lifecycle_status": "active"} for row in rows
+            ]
         result.update(failed_categories=["code"])
         partial = recall(["agent", "code"]).json()
         assert partial["partial"] and partial["searched_categories"] == ["agent"]
@@ -6681,12 +6683,13 @@ def test_read_and_open_enforce_ephemeral_expiry_and_allow_include_inactive(monke
         # include_inactive=true allows auditing expired ephemeral memories
         read_inactive = client.get("/v1/memories/agent/exp-1/read?include_inactive=true", headers=headers)
         assert read_inactive.status_code == 200
-        assert read_inactive.json()["lifecycle_status"] == "active"
+        assert read_inactive.json()["lifecycle_status"] == "expired"
         assert read_inactive.json()["text"] == "expired ephemeral note"
+        assert "expired" in read_inactive.json()["provenance"]
 
         open_inactive = client.get("/v1/memories/agent/exp-1/open?include_inactive=true", headers=headers)
         assert open_inactive.status_code == 200
-        assert open_inactive.json()["lifecycle_status"] == "active"
+        assert open_inactive.json()["lifecycle_status"] == "expired"
         assert open_inactive.json()["url"] == "https://reader.example/memories/agent/exp-1"
 
         # MCP memory_read and memory_open enforce expiry by default and allow include_inactive=True
@@ -7280,6 +7283,220 @@ def test_recall_pinned_code_respects_limit_one_post_filters_and_explain(monkeypa
         body_single = resp_single.json()
         assert [(hit["category"], hit["id"]) for hit in body_single["results"]] == [("code", "code-exact-1")]
         assert "exact_name_pinned" not in body_single["results"][0]
+
+
+def test_derived_expired_lifecycle_status_precedence_and_provenance(monkeypatch):
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "7")
+    module = app(monkeypatch)
+    now = module.time.time()
+    expired_ts = str(int(now - 30 * 86400))
+    fresh_ts = str(int(now - 2 * 86400))
+
+    active_ephemeral = {
+        "id": "eph-fresh",
+        "metadata": {"lifecycle_status": "active", "retention": "ephemeral", "created_at": fresh_ts},
+    }
+    expired_ephemeral = {
+        "id": "eph-expired",
+        "metadata": {
+            "lifecycle_status": "active",
+            "retention": "ephemeral",
+            "created_at": expired_ts,
+            "memory_kind": "observation",
+            "source": "agent",
+        },
+    }
+    archived_expired = {
+        "id": "eph-archived",
+        "metadata": {
+            "lifecycle_status": "archived",
+            "retention": "ephemeral",
+            "created_at": expired_ts,
+            "modified_by": "operator",
+            "archive_reason": "Reviewed and closed",
+        },
+    }
+    forgotten_expired = {
+        "id": "eph-forgotten",
+        "metadata": {
+            "lifecycle_status": "forgotten",
+            "retention": "ephemeral",
+            "created_at": expired_ts,
+            "modified_by": "operator",
+            "forget_reason": "Outdated secret",
+        },
+    }
+
+    assert module.lifecycle_status_for(active_ephemeral, now=now) == "active"
+    assert module.lifecycle_status_for(expired_ephemeral, now=now) == "expired"
+    assert module.lifecycle_status_for(archived_expired, now=now) == "archived"
+    assert module.lifecycle_status_for(forgotten_expired, now=now) == "forgotten"
+
+    # Stored metadata is never mutated
+    assert expired_ephemeral["metadata"]["lifecycle_status"] == "active"
+
+    # Provenance emits "expired" for expired ephemerals and preserves archived/forgotten precedence
+    expired_tokens = module.provenance_tokens("agent", expired_ephemeral["metadata"])
+    assert "expired" in expired_tokens
+    archived_tokens = module.provenance_tokens("agent", archived_expired["metadata"])
+    assert "expired" not in archived_tokens
+    assert "archived by operator: Reviewed and closed" in archived_tokens
+    forgotten_tokens = module.provenance_tokens("agent", forgotten_expired["metadata"])
+    assert "expired" not in forgotten_tokens
+    assert "forgotten by operator: Outdated secret" in forgotten_tokens
+
+
+def test_derived_expired_status_across_gateway_endpoints_and_restore_guard(monkeypatch):
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "7")
+    monkeypatch.setenv("MEMORY_DASHBOARD_ORIGIN", "https://reader.example")
+    module = app(monkeypatch)
+    now = module.time.time()
+    expired_ts = str(int(now - 30 * 86400))
+    fresh_ts = str(int(now - 2 * 86400))
+
+    records = {
+        ("agent", "eph-active"): {
+            "id": "eph-active",
+            "document": "Fresh ephemeral note",
+            "metadata": {"lifecycle_status": "active", "retention": "ephemeral", "created_at": fresh_ts},
+        },
+        ("agent", "eph-expired"): {
+            "id": "eph-expired",
+            "document": "Expired ephemeral note",
+            "metadata": {
+                "lifecycle_status": "active",
+                "retention": "ephemeral",
+                "created_at": expired_ts,
+                "memory_kind": "note",
+            },
+        },
+        ("agent", "eph-archived-expired"): {
+            "id": "eph-archived-expired",
+            "document": "Archived expired ephemeral note",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "retention": "ephemeral",
+                "created_at": expired_ts,
+                "archive_reason": "Manually archived",
+            },
+        },
+        ("agent", "eph-forgotten-expired"): {
+            "id": "eph-forgotten-expired",
+            "document": "Forgotten expired ephemeral note",
+            "metadata": {
+                "lifecycle_status": "forgotten",
+                "retention": "ephemeral",
+                "created_at": expired_ts,
+                "forget_reason": "Manually forgotten",
+            },
+        },
+        ("agent", "eph-archived-fresh"): {
+            "id": "eph-archived-fresh",
+            "document": "Archived fresh ephemeral note",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "retention": "ephemeral",
+                "created_at": fresh_ts,
+            },
+        },
+    }
+    post_calls: list[tuple[str, dict]] = []
+
+    class EphemeralBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            parts = path.strip("/").split("/")
+            if len(parts) == 3 and parts[0] == "memories":
+                rec = records.get((parts[1], parts[2]))
+                if rec is None:
+                    raise HTTPException(404, "Memory not found")
+                return {"memory": rec}
+            if len(parts) == 2 and parts[0] == "memories":
+                cat = parts[1]
+                return {"memories": [rec for (c, _), rec in records.items() if c == cat]}
+            return await super().get(path, params)
+
+        async def post(self, path: str, payload: dict) -> dict:
+            post_calls.append((path, payload))
+            if path == "/search":
+                cat = payload["category"]
+                return {
+                    "results": [
+                        {**rec, "category": cat, "score": 0.9}
+                        for (c, _), rec in records.items()
+                        if c == cat
+                    ]
+                }
+            if path == "/update":
+                return {"success": True}
+            return await super().post(path, payload)
+
+    module.service.backend = EphemeralBackend()
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # get_memory returns derived top-level lifecycle_status without mutating metadata
+        fetched = client.get("/v1/memories/agent/eph-expired", headers=headers).json()
+        assert fetched["lifecycle_status"] == "expired"
+        assert fetched["metadata"]["lifecycle_status"] == "active"
+
+        # list_memories with include_inactive=true reports derived statuses
+        listed = client.get("/v1/memories/agent?limit=10&include_inactive=true", headers=headers).json()
+        statuses_by_id = {m["id"]: m["lifecycle_status"] for m in listed["memories"]}
+        assert statuses_by_id["eph-active"] == "active"
+        assert statuses_by_id["eph-expired"] == "expired"
+        assert statuses_by_id["eph-archived-expired"] == "archived"
+        assert statuses_by_id["eph-forgotten-expired"] == "forgotten"
+
+        # non-compact recall with include_inactive=true reports derived statuses
+        recalled = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "ephemeral", "categories": ["agent"], "include_inactive": True, "compact": False},
+        ).json()
+        recall_statuses = {m["id"]: m["lifecycle_status"] for m in recalled["results"]}
+        assert recall_statuses["eph-active"] == "active"
+        assert recall_statuses["eph-expired"] == "expired"
+        assert recall_statuses["eph-archived-expired"] == "archived"
+        assert recall_statuses["eph-forgotten-expired"] == "forgotten"
+
+        # overview reports derived lifecycle_status on records and counts "expired"
+        overview = client.get("/v1/overview?sample_limit=10", headers=headers).json()
+        assert overview["loaded_statuses"]["expired"] == 1
+        assert overview["loaded_statuses"]["active"] == 1
+        assert overview["loaded_statuses"]["archived"] == 2
+        assert overview["loaded_statuses"]["forgotten"] == 1
+        overview_agent = {m["id"]: m["lifecycle_status"] for m in overview["categories"]["agent"]["memories"]}
+        assert overview_agent["eph-expired"] == "expired"
+
+        # history returns lifecycle_status: "expired" and expired provenance
+        history = client.get("/v1/memories/agent/eph-expired/history", headers=headers).json()
+        assert history["items"][0]["lifecycle_status"] == "expired"
+        assert "expired" in history["items"][0]["provenance"]
+        assert history["head"]["lifecycle_status"] == "expired"
+
+        # restore rejects active-expired, archived-expired, and forgotten-expired ephemerals with HTTP 409 without calling /update
+        post_calls.clear()
+        for expired_id in ("eph-expired", "eph-archived-expired", "eph-forgotten-expired"):
+            resp = client.post(
+                f"/v1/memories/agent/{expired_id}/restore",
+                headers=headers,
+                json={"reason": "try restore", "source_agent": "dashboard"},
+            )
+            assert resp.status_code == 409
+            detail = resp.json()["detail"].lower()
+            assert "expired ephemeral" in detail
+            assert "retention" in detail
+        assert [p for p, _ in post_calls if p == "/update"] == []
+
+        # restore still succeeds for a non-expired archived ephemeral
+        ok_resp = client.post(
+            "/v1/memories/agent/eph-archived-fresh/restore",
+            headers=headers,
+            json={"reason": "still within window", "source_agent": "dashboard"},
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["status"] == "active"
+        assert [p for p, _ in post_calls if p == "/update"] == ["/update"]
 
 
 

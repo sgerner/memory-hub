@@ -7,7 +7,7 @@
 	import { fade, fly } from 'svelte/transition';
 	import { contextualActionLabel } from '$lib/a11y-links';
 	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
-	import { memoryHref, supersessionTarget } from '$lib/memory-reader';
+	import { memoryHref, memoryLifecycleStatus, supersessionTarget } from '$lib/memory-reader';
 	import {
 		formatRecallDegradation,
 		formatRecallDiagnostics,
@@ -122,8 +122,8 @@
 		};
 	};
 
-	const lifecycle = (memory: { metadata?: Record<string, unknown> }) =>
-		String(memory.metadata?.lifecycle_status ?? 'active');
+	const lifecycle = (memory: { lifecycle_status?: unknown; metadata?: Record<string, unknown> }) =>
+		memoryLifecycleStatus(memory);
 
 	const dateLabel = (memory: { metadata?: Record<string, unknown> }) => formatMemoryDate(memory);
 
@@ -353,7 +353,7 @@
 					</div>
 				{/if}
 			</div>
-			{#if !result && (status === 'active' || !isSuperseded)}
+			{#if !result && status !== 'expired' && (status === 'active' || !isSuperseded)}
 				<details name="actions" class="relative shrink-0">
 					<summary bind:this={memoryActionSummaryEls[String(memory.id)]} class="btn preset-tonal size-11 list-none px-0 text-lg" aria-label={'Actions for memory '+memory.id}>•••</summary>
 					<div class="card preset-filled-surface-100-900 absolute right-0 z-10 mt-1 min-w-36 p-1 shadow-xl">

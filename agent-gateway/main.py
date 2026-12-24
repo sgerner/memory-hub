@@ -728,9 +728,12 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
     if related_links:
         push_token(f"related: {len(related_links)}")
 
-    raw_status = _clean_provenance_string(metadata.get("lifecycle_status")).lower() or "active"
+    effective_status = lifecycle_status_for({"metadata": metadata})
+    raw_status = _clean_provenance_string(effective_status).lower() or "active"
     status = _clip_text(raw_status, PROVENANCE_MAX_TOKEN_LEN)
-    if raw_status != "active":
+    if raw_status == "expired":
+        push_token("expired")
+    elif raw_status != "active":
         modified_by = _clip_text(metadata.get("modified_by"), PROVENANCE_MAX_TOKEN_LEN)
         if raw_status == "forgotten":
             raw_reason = metadata.get("forget_reason")
@@ -1002,8 +1005,17 @@ class Backend:
         return response.json()
 
 
-def lifecycle_status_for(memory: dict[str, Any]) -> str:
-    return (memory.get("metadata") or {}).get("lifecycle_status") or "active"
+def lifecycle_status_for(memory: dict[str, Any], *, now: float | None = None) -> str:
+    raw = (memory.get("metadata") or {}).get("lifecycle_status")
+    stored = raw.strip() if isinstance(raw, str) else raw
+    status_value = stored or "active"
+    if (
+        isinstance(status_value, str)
+        and status_value.lower() == "active"
+        and is_expired_ephemeral(memory, now=now)
+    ):
+        return "expired"
+    return status_value
 
 
 def is_expired_ephemeral(memory: dict[str, Any], *, now: float | None = None) -> bool:
@@ -1031,7 +1043,7 @@ def is_expired_ephemeral(memory: dict[str, Any], *, now: float | None = None) ->
 
 
 def is_inactive_memory(memory: dict[str, Any], *, now: float | None = None) -> bool:
-    return lifecycle_status_for(memory) != "active" or is_expired_ephemeral(memory, now=now)
+    return lifecycle_status_for(memory, now=now) != "active"
 
 
 def protect_mail_identity(category: str, metadata: dict[str, Any]) -> None:
@@ -1247,18 +1259,15 @@ class MemoryService:
         def format_hit(candidate: dict[str, Any]) -> dict[str, Any]:
             if request.compact:
                 return compact_hit(candidate, include_explanation=request.explain)
-            formatted = candidate
-            if (not request.explain and "explanation" in formatted) or "exact_name_pinned" in formatted:
-                formatted = dict(formatted)
-                if not request.explain:
-                    formatted.pop("explanation", None)
-                formatted.pop("exact_name_pinned", None)
+            formatted = dict(candidate)
+            if not request.explain:
+                formatted.pop("explanation", None)
+            formatted.pop("exact_name_pinned", None)
             if request.document_max_chars is not None:
                 doc = formatted.get("document")
                 if isinstance(doc, str) and len(doc) > request.document_max_chars:
-                    if formatted is candidate:
-                        formatted = dict(formatted)
                     formatted["document"] = doc[:request.document_max_chars]
+            formatted["lifecycle_status"] = lifecycle_status_for(formatted)
             return formatted
 
         for row in rows:
@@ -1401,7 +1410,9 @@ class MemoryService:
         memories = []
         for memory in result.get("memories", []):
             if include_inactive or not is_inactive_memory(memory):
-                memories.append({"category": category, **memory})
+                record = {"category": category, **memory}
+                record["lifecycle_status"] = lifecycle_status_for(record)
+                memories.append(record)
         return {
             "memories": memories,
             "category": category,
@@ -1464,7 +1475,9 @@ class MemoryService:
         else:
             result = await self.backend.get(f"/memories/{encoded_category}/{encoded_memory_id}")
         memory = result.get("memory") or {}
-        return {"category": category, **memory}
+        record = {"category": category, **memory}
+        record["lifecycle_status"] = lifecycle_status_for(record)
+        return record
 
     async def history(
         self,
@@ -1698,7 +1711,11 @@ class MemoryService:
                 except (HTTPException, httpx.HTTPError):
                     return {"memories": [], "loaded": 0, "error": "unavailable"}
 
-            memories = [{"category": category, **memory} for memory in result.get("memories", [])]
+            memories = []
+            for memory in result.get("memories", []):
+                record = {"category": category, **memory}
+                record["lifecycle_status"] = lifecycle_status_for(record)
+                memories.append(record)
             return {"memories": memories, "loaded": len(memories)}
 
         results = await asyncio.gather(
@@ -1761,6 +1778,15 @@ class MemoryService:
         )
 
     async def restore(self, category: str, memory_id: str, request: LifecycleReason) -> dict[str, Any]:
+        memory = await self.get_memory(category, memory_id, include_document=False)
+        if is_expired_ephemeral(memory):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Memory {category}/{memory_id} is an expired ephemeral memory and cannot be restored "
+                    "in place; store a new memory or supersede it with a longer retention tier"
+                ),
+            )
         return await self._set_lifecycle(
             category,
             memory_id,
@@ -2166,7 +2192,7 @@ async def memory_forget(
 async def memory_restore(
     category: str, memory_id: str, reason: str, source_agent: str = "unknown"
 ) -> dict[str, Any]:
-    """Restore an archived or forgotten memory back to active recall while retaining its audit history. Superseded memories cannot be restored in place; inspect or supersede the active replacement instead."""
+    """Restore an archived or forgotten memory back to active recall while retaining its audit history. Superseded and expired ephemeral memories cannot be restored in place; store a new memory or supersede with a longer retention tier instead."""
     require_category(category)
     require_memory_id(memory_id)
     return await service.restore(

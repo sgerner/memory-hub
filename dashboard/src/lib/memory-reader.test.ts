@@ -7,6 +7,7 @@ import {
 	formatBytes,
 	hasSupersessionLink,
 	memoryHref,
+	memoryLifecycleStatus,
 	memoryTitle,
 	normalizeAttachments,
 	normalizeHistory,
@@ -655,4 +656,51 @@ test('buildProvenanceDetails excludes related_to even when >12 alphabetically ea
 		false
 	);
 	assert.equal(parseRelatedLinks(memory).length, 3);
+});
+
+test('memoryLifecycleStatus, normalizeMemory, buildProvenanceDetails, and normalizeHistory prefer top-level lifecycle_status', () => {
+	const expiredRaw = {
+		category: 'documents',
+		id: 'doc-exp-1',
+		document: 'Expired ephemeral doc',
+		lifecycle_status: 'expired',
+		metadata: {
+			lifecycle_status: 'active',
+			retention: 'ephemeral',
+			recorded_at: '2026-12-10T09:00:00Z'
+		}
+	};
+	const normalized = normalizeMemory(expiredRaw, 'documents', 'doc-exp-1');
+	assert.equal(normalized.lifecycle_status, 'expired');
+	assert.equal(memoryLifecycleStatus(normalized), 'expired');
+	assert.equal(
+		memoryLifecycleStatus({ metadata: { lifecycle_status: 'archived', retention: 'ephemeral' } }),
+		'archived'
+	);
+	assert.equal(
+		memoryLifecycleStatus({ metadata: { lifecycle_status: 'forgotten', retention: 'ephemeral' } }),
+		'forgotten'
+	);
+	assert.equal(
+		memoryLifecycleStatus({ metadata: { retention: 'ephemeral' } }),
+		'active'
+	);
+
+	const details = buildProvenanceDetails(normalized);
+	const statusDetail = details.find((detail) => detail.label === 'Status');
+	assert.deepEqual(statusDetail, { label: 'Status', value: 'expired' });
+	assert.equal(
+		details.filter((detail) => detail.label.toLowerCase().includes('status')).length,
+		1
+	);
+
+	const history = normalizeHistory(
+		{ items: [], requested_index: 0 },
+		'documents',
+		'doc-exp-1',
+		normalized
+	);
+	assert.equal(history.items.length, 1);
+	assert.equal(history.items[0].lifecycleStatus, 'expired');
+	assert.equal(history.head?.lifecycleStatus, 'expired');
 });

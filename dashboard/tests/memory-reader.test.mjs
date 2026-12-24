@@ -766,3 +766,109 @@ test('reader SSR skips parseMarkdown for emails and documents while parsing mark
 		session.disconnect();
 	}
 });
+
+test('reader and list views render expired badge, notice, and hide download/restore/supersede controls', async () => {
+	const manifestUrl = pathToFileURL(path.join(dashboardDir, 'build', 'server', 'manifest.js')).href;
+	const { manifest } = await import(manifestUrl);
+
+	const readerRoute = manifest._.routes.find((r) => r.id === '/memories/[category]/[id]');
+	assert.ok(readerRoute, 'memory reader route should exist in built server manifest');
+	const ReaderPage = await (await manifest._.nodes[readerRoute.page.leaf]()).component();
+
+	const expiredDoc = {
+		category: 'documents',
+		id: 'doc-ephemeral-042',
+		document: 'Expired sprint triage notes.',
+		lifecycle_status: 'expired',
+		metadata: {
+			title: 'Q4 Sprint Triage Notes',
+			file_path: 'reports/sprint-triage.pdf',
+			retention: 'ephemeral',
+			lifecycle_status: 'active',
+			recorded_at: '2026-12-10T09:00:00Z'
+		}
+	};
+
+	const readerOut = render(ReaderPage, {
+		props: {
+			data: {
+				memory: expiredDoc,
+				title: 'Q4 Sprint Triage Notes',
+				dateLabel: 'Dec 10, 2026',
+				dateTime: '2026-12-10T09:00:00.000Z',
+				originalPath: '/memories/documents/doc-ephemeral-042/original',
+				originals: true,
+				relatedLinks: [],
+				provenanceDetails: [
+					{ label: 'Category', value: 'documents' },
+					{ label: 'Status', value: 'expired' }
+				],
+				isEmail: false,
+				thread: null,
+				threadUnavailable: false,
+				attachments: [],
+				attachmentsUnavailable: false,
+				historyStream: null
+			},
+			form: null
+		}
+	});
+
+	assert.ok(readerOut.body.includes('preset-tonal-warning'), 'reader renders warning badge for expired');
+	assert.ok(readerOut.body.includes('>expired<'), 'reader renders expired badge label');
+	assert.ok(readerOut.body.includes('Expired ephemeral memory:'), 'reader renders expired status notice banner');
+	assert.ok(readerOut.body.includes('Unavailable while expired'), 'reader sidebar notes original file unavailable');
+	assert.ok(readerOut.body.includes('copy link'), 'reader keeps copy link action');
+	assert.ok(!readerOut.body.includes('Download original'), 'reader hides Download original for expired');
+	assert.ok(!readerOut.body.includes('View PDF'), 'reader hides View PDF for expired');
+	assert.ok(!readerOut.body.includes('Supersede'), 'reader hides Supersede for expired');
+	assert.ok(!readerOut.body.includes('?/restore'), 'reader hides Restore for expired');
+	assert.ok(!readerOut.body.includes('?/archive'), 'reader hides Archive for expired');
+
+	const homeRoute = manifest._.routes.find((r) => r.id === '/');
+	assert.ok(homeRoute, 'home route should exist in built server manifest');
+	const HomePage = await (await manifest._.nodes[homeRoute.page.leaf]()).component();
+
+	const homeOut = render(HomePage, {
+		props: {
+			data: {
+				memories: [
+					expiredDoc,
+					{
+						category: 'documents',
+						id: 'doc-archived-expired',
+						document: 'Archived expired doc.',
+						lifecycle_status: 'archived',
+						metadata: { retention: 'ephemeral', lifecycle_status: 'archived' }
+					},
+					{
+						category: 'documents',
+						id: 'doc-forgotten-expired',
+						document: 'Forgotten expired doc.',
+						lifecycle_status: 'forgotten',
+						metadata: { retention: 'ephemeral', lifecycle_status: 'forgotten' }
+					},
+					{
+						category: 'documents',
+						id: 'doc-active-ephemeral',
+						document: 'Active fresh ephemeral doc.',
+						lifecycle_status: 'active',
+						metadata: { retention: 'ephemeral', lifecycle_status: 'active' }
+					}
+				],
+				categories: ['agent', 'emails', 'obsidian', 'documents', 'code'],
+				category: 'documents',
+				includeInactive: true,
+				backendError: null
+			},
+			form: null
+		}
+	});
+
+	assert.ok(homeOut.body.includes('>expired<'), 'list renders expired badge');
+	assert.ok(homeOut.body.includes('>archived<'), 'list renders archived badge');
+	assert.ok(homeOut.body.includes('>forgotten<'), 'list renders forgotten badge');
+	assert.ok(!homeOut.body.includes('Actions for memory doc-ephemeral-042'), 'list omits restore action menu for expired memory');
+	assert.ok(homeOut.body.includes('Actions for memory doc-archived-expired'), 'list keeps action menu for archived memory');
+	assert.ok(homeOut.body.includes('Actions for memory doc-active-ephemeral'), 'list keeps action menu for active memory');
+});

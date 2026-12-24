@@ -8,6 +8,7 @@ type Memory = {
 	category: string;
 	id: string;
 	document: string;
+	lifecycle_status?: string;
 	metadata: Metadata;
 	distance?: number | null;
 	score?: number | null;
