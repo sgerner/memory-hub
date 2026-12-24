@@ -2381,14 +2381,17 @@ def build_lexical_tsquery(query_text: str) -> str:
 
 # Code identifiers: snake_case, slash paths, dotted names with letters (allowing hyphens inside
 # paths/filenames like scripts/pilot-jobs.sh), or camelCase. Rejects standalone hyphenated prose
-# (read-only), ISO dates (2026-12-21), numeric versions (3.12), dotted single-letter abbreviations
-# (e.g., i.e.), plain slash word pairs (read/write, CI/CD), and mixed-case tech brand names.
+# (read-only), ISO dates (2026-12-21), numeric versions (3.12), known dotted abbreviations
+# (e.g., i.e.), common prose slash pairs (read/write, CI/CD), and mixed-case tech brand names.
 CODE_IDENTIFIER_PATTERN = re.compile(
     r"(?=[0-9_./-]*[A-Za-z])[A-Za-z0-9]+(?:-+[A-Za-z0-9]+)*[_./]+[A-Za-z0-9]+(?:[_./-]+[A-Za-z0-9]+)*"
     r"|[A-Za-z]*[a-z][A-Z][A-Za-z0-9]*"
 )
 
-_CAMEL_CASE_TRANSITION = re.compile(r"[a-z][A-Z]")
+_PROSE_DOTTED_ABBREVIATIONS = frozenset({"a.m", "e.g", "i.e", "n.b", "p.m", "u.k", "u.s"})
+_PROSE_SLASH_PAIRS = frozenset(
+    {"and/or", "ci/cd", "input/output", "on/off", "read/write", "true/false", "yes/no"}
+)
 
 _PROSE_MIXED_CASE_TECH_NAMES = frozenset(
     {
@@ -2415,27 +2418,10 @@ _PROSE_MIXED_CASE_TECH_NAMES = frozenset(
 def _is_code_identifier(token: str) -> bool:
     if not token:
         return False
-    if "." in token and "_" not in token and "/" not in token:
-        if all(len(seg) <= 1 for seg in token.split(".")):
-            return False
-    if (
-        "/" in token
-        and token.count("/") == 1
-        and "." not in token
-        and "_" not in token
-        and "-" not in token
-    ):
-        left, right = token.split("/")
-        if (
-            left
-            and right
-            and left.isascii()
-            and left.isalpha()
-            and right.isascii()
-            and right.isalpha()
-            and not _CAMEL_CASE_TRANSITION.search(token)
-        ):
-            return False
+    if "." in token and token.lower().rstrip(".") in _PROSE_DOTTED_ABBREVIATIONS:
+        return False
+    if token.lower() in _PROSE_SLASH_PAIRS:
+        return False
     if "_" not in token and "." not in token and "/" not in token:
         if token.lower() in _PROSE_MIXED_CASE_TECH_NAMES:
             return False

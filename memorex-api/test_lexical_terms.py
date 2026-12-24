@@ -151,6 +151,7 @@ class SearchPipelineTests(unittest.TestCase):
             "scripts/pilot-jobs.sh": "'scripts/pilot-jobs.sh'",
             "pilot-jobs.sh in memorex-api/main.py": "'pilot-jobs.sh' | 'memorex-api/main.py'",
             "main.search_multi(limit=5)": "'main.search_multi'",
+            "x.y": "'x.y'",
             "Retry when GPU is down.": "",
             "read-only multi-category cross-encoder": "",
             "This mode is read-only.": "",
@@ -164,7 +165,7 @@ class SearchPipelineTests(unittest.TestCase):
             "FastAPI dependency injection": "",
             "GitHub Actions workflow": "",
             "GitLab JavaScript TypeScript GraphQL MySQL SQLite MongoDB PyTorch OpenAI macOS iOS DevOps gRPC": "",
-            "src/auth": "",
+            "src/auth": "'src/auth'",
             "PostgreSQL embedding_available_at": "'embedding_available_at'",
             "src/getUserName and src/auth/login and v1/users and main.c": (
                 "'src/getusername' | 'src/auth/login' | 'v1/users' | 'main.c'"
@@ -213,12 +214,13 @@ class SearchPipelineTests(unittest.TestCase):
         )
         self.assertNotIn("_exact_name", prose_fallback.lexical_query)
 
-        # Dotted abbreviations, plain slash pairs, and mixed-case brand names keep normal lexical terms
-        # and never trigger _exact_name.
+        # Known dotted abbreviations, common prose slash pairs, and mixed-case brand names keep
+        # normal lexical terms and never trigger _exact_name.
         for query, expected_emb, expected_fallback in (
             ("e.g. retry policy", "retry:* & policy:*", "retry:* | policy:*"),
             ("i.e. fallback queue", "fallback:* & queue:*", "fallback:* | queue:*"),
             ("read/write lock", "read:* & write:* & lock:*", "read:* | write:* | lock:*"),
+            ("and/or fallback", "fallback:*", "fallback:*"),
             ("CI/CD deploy", "deploy:*", "deploy:*"),
             ("PostgreSQL pool", "postgresql:* & pool:*", "postgresql:* | pool:*"),
             ("FastAPI router", "fastapi:* & router:*", "fastapi:* | router:*"),
