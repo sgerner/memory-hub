@@ -1762,7 +1762,7 @@ class MemoryService:
         if patch.content is not None:
             metadata["needs_enrichment"] = True
             payload["content"] = patch.content
-        if patch.related_to:
+        if patch.related_to is not None:
             payload["related_to"] = patch.related_to
         result = await self.backend.post("/update", payload)
         return {"category": category, "id": memory_id, **result}
