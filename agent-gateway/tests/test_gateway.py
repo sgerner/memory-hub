@@ -8062,6 +8062,117 @@ def test_derived_expired_status_across_gateway_endpoints_and_restore_guard(monke
         assert [p for p, _ in post_calls if p == "/update"] == ["/update"]
 
 
+def test_supersede_expired_ephemeral_memory_archives_previous_and_creates_active_replacement(monkeypatch):
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "7")
+    module = app(monkeypatch)
+    now = module.time.time()
+    expired_ts = str(int(now - 30 * 86400))
+
+    records: dict[tuple[str, str], dict] = {
+        ("documents", "doc-ephemeral-042"): {
+            "id": "doc-ephemeral-042",
+            "document": "Expired sprint triage notes.",
+            "metadata": {
+                "title": "Q4 Sprint Triage Notes",
+                "lifecycle_status": "active",
+                "retention": "ephemeral",
+                "created_at": expired_ts,
+                "project": "memory-hub",
+            },
+        }
+    }
+    supersede_payloads: list[dict] = []
+
+    class SupersedeExpiredBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            parts = path.strip("/").split("/")
+            if len(parts) == 3 and parts[0] == "memories":
+                rec = records.get((parts[1], parts[2]))
+                if rec is None:
+                    raise HTTPException(404, "Memory not found")
+                return {"memory": rec}
+            return await super().get(path, params)
+
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/supersede":
+                supersede_payloads.append(payload)
+                prev_key = (payload["previous_category"], payload["previous_id"])
+                prev = records.get(prev_key)
+                if prev is None:
+                    raise HTTPException(404, "Memory not found")
+                new_id = "mem-promoted-001"
+                new_cat = payload["category"]
+                new_meta = {**payload["metadata"]}
+                if payload.get("inherit_project_scope") and "project" in prev["metadata"]:
+                    new_meta.setdefault("project", prev["metadata"]["project"])
+                prev["metadata"] = {
+                    **prev["metadata"],
+                    **payload["previous_metadata"],
+                    "superseded_by_id": new_id,
+                    "superseded_by_category": new_cat,
+                }
+                records[(new_cat, new_id)] = {
+                    "id": new_id,
+                    "document": payload["content"],
+                    "metadata": new_meta,
+                }
+                return {
+                    "memory": {"id": new_id, "document": payload["content"], "metadata": new_meta},
+                    "previous": {"id": payload["previous_id"], "status": "archived"},
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = SupersedeExpiredBackend()
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        before = client.get("/v1/memories/documents/doc-ephemeral-042", headers=headers)
+        assert before.status_code == 200
+        assert before.json()["lifecycle_status"] == "expired"
+
+        resp = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "documents",
+                "previous_id": "doc-ephemeral-042",
+                "category": "agent",
+                "content": "Promoted sprint triage notes.",
+                "kind": "fact",
+                "retention": "normal",
+                "reason": "Promote expired triage notes",
+                "source_agent": "dashboard",
+                "inherit_project_scope": True,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["memory"]["category"] == "agent"
+        assert body["memory"]["id"] == "mem-promoted-001"
+        assert body["previous"]["category"] == "documents"
+        assert body["previous"]["id"] == "doc-ephemeral-042"
+        assert body["previous"]["status"] == "archived"
+
+        assert len(supersede_payloads) == 1
+        sent = supersede_payloads[0]
+        assert sent["previous_metadata"]["lifecycle_status"] == "archived"
+        assert sent["previous_metadata"]["archive_reason"] == "Promote expired triage notes"
+        assert sent["metadata"]["lifecycle_status"] == "active"
+        assert sent["metadata"]["retention"] == "normal"
+        assert sent["metadata"]["supersedes_id"] == "doc-ephemeral-042"
+        assert sent["inherit_project_scope"] is True
+
+        archived_prev = client.get("/v1/memories/documents/doc-ephemeral-042", headers=headers).json()
+        assert archived_prev["lifecycle_status"] == "archived"
+        assert archived_prev["metadata"]["superseded_by_id"] == "mem-promoted-001"
+
+        replacement = client.get("/v1/memories/agent/mem-promoted-001", headers=headers).json()
+        assert replacement["lifecycle_status"] == "active"
+        assert replacement["metadata"]["retention"] == "normal"
+        assert replacement["metadata"]["project"] == "memory-hub"
+
+
+
 
 
 

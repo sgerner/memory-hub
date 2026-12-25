@@ -68,11 +68,17 @@
 			? (String(data.memory.metadata.memory_kind) as MemoryKind)
 			: 'fact'
 	);
-	const defaultRetention = $derived<RetentionTier>(
-		isValidRetentionTier(String(data.memory.metadata.retention ?? ''))
-			? (String(data.memory.metadata.retention) as RetentionTier)
-			: 'normal'
+	const canSupersede = $derived(
+		(lifecycle === 'active' || lifecycle === 'expired') && !isSuperseded
 	);
+	const defaultRetention = $derived.by<RetentionTier>(() => {
+		const raw = String(data.memory.metadata.retention ?? '');
+		if (isValidRetentionTier(raw)) {
+			if (lifecycle === 'expired' && raw === 'ephemeral') return 'normal';
+			return raw;
+		}
+		return 'normal';
+	});
 
 	const supersedeError = $derived(
 		form?.operation === 'supersede' && Boolean(form.error) ? form : null
@@ -121,7 +127,7 @@
 	let trackedMemoryKey = '';
 
 	const supersedeOpen = $derived(
-		lifecycle === 'active' && !isSuperseded && (supersedeOpenOverride ?? Boolean(supersedeError))
+		canSupersede && (supersedeOpenOverride ?? Boolean(supersedeError))
 	);
 
 	$effect(() => {
@@ -293,7 +299,7 @@
 						Open replacement <span aria-hidden="true">→</span>
 					</a>
 				{/if}
-				{#if lifecycle === 'active' && !isSuperseded}
+				{#if canSupersede}
 					<button
 						bind:this={supersedeTriggerEl}
 						type="button"
@@ -340,7 +346,11 @@
 				class="mt-6 flex items-start gap-3 rounded-r-md border border-warning-700/40 border-l-4 border-l-warning-400 bg-warning-950/35 px-4 py-3"
 			>
 				<p class="text-sm text-warning-200">
-					Expired ephemeral memory: this record passed its ephemeral recall window and is read-only. Original file downloads and in-place restore are unavailable.
+					{#if isSuperseded}
+						Expired ephemeral memory: this record passed its ephemeral recall window and has already been superseded. Original file downloads and in-place restore are unavailable.
+					{:else}
+						Expired ephemeral memory: this record passed its ephemeral recall window. Original file downloads and in-place restore are unavailable, but you can supersede it into an active memory with a longer retention tier.
+					{/if}
 				</p>
 			</div>
 		{/if}
@@ -434,7 +444,7 @@
 										bind:value={() => draftRetention ?? initialRetention, (v) => (draftRetention = v)}
 									>
 										{#each RETENTION_TIERS as option}
-											<option value={option}>{option}</option>
+											<option value={option} selected={option === (draftRetention ?? initialRetention)}>{option}</option>
 										{/each}
 									</select>
 								</label>
