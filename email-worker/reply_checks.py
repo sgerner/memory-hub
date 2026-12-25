@@ -1,7 +1,9 @@
 """Read-only checks for a proposed reply. Never return other mailbox contents."""
+from datetime import date, datetime, timedelta, timezone
 import email
 from email import policy
 from email.message import EmailMessage
+from email.utils import parsedate_to_datetime
 import re
 from urllib.parse import quote
 
@@ -12,6 +14,54 @@ INDIRECT = ("Cc", "Bcc", "Auto-Submitted", "Precedence", "List-Id", "List-Unsubs
             "Resent-From", "Resent-To", "Mail-Followup-To", "Mail-Reply-To", "Feedback-ID")
 HEADERS = ("Message-ID", "Subject", "From", "Date", "References", "In-Reply-To",
            "To", "Reply-To", "Sender", *INDIRECT)
+_IMAP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _fetch_field(data, key):
+    bkey = key.encode("ascii")
+    if bkey in data:
+        return data[bkey]
+    return data.get(key)
+
+
+def _since_date(internaldate):
+    """Return RFC 3501 DD-Mon-YYYY string for one day before internaldate, or None."""
+    if internaldate is None:
+        return None
+    parsed_date = None
+    if isinstance(internaldate, datetime):
+        dt = internaldate.astimezone(timezone.utc) if internaldate.tzinfo else internaldate
+        parsed_date = dt.date()
+    elif isinstance(internaldate, date):
+        parsed_date = internaldate
+    elif isinstance(internaldate, (str, bytes)):
+        text = internaldate.decode("utf-8", "ignore") if isinstance(internaldate, bytes) else internaldate
+        text = text.strip()
+        if text:
+            try:
+                dt = datetime.fromisoformat(text)
+            except ValueError:
+                try:
+                    dt = parsedate_to_datetime(text)
+                except (TypeError, ValueError):
+                    dt = None
+            if dt is not None:
+                dt = dt.astimezone(timezone.utc) if dt.tzinfo else dt
+                parsed_date = dt.date()
+    if parsed_date is None:
+        return None
+    target = parsed_date - timedelta(days=1)
+    return f"{target.day:02d}-{_IMAP_MONTHS[target.month - 1]}-{target.year}"
+
+
+def _matching_folders(entries, flag, names, configured):
+    return [
+        e["name"] for e in entries
+        if flag in e["flags_norm"]
+        or e["name"].rsplit(e["delimiter"] or "/", 1)[-1].lower() in names
+        or e["name"] == configured
+    ]
 
 
 def mailbox(msg, field):
@@ -89,27 +139,44 @@ def imap_reply(provider, identity, aliases):
     token = normalized["message_id"]
     with provider._connect() as client:
         client.normalise_times = False  # Retain the UTC offset on INTERNALDATE.
-        entries = provider._folder_entries(client)
+        entries, entries_from_cache = provider._folder_entries_with_source(client)
         try:
-            source = provider._resolve_folder(entries, normalized["folder"])
-            if source["name"].lower() != "inbox" and not worker.is_all_mail_folder(
+            try:
+                source = provider._resolve_folder(entries, normalized["folder"])
+            except FolderNotFoundError:
+                if not entries_from_cache:
+                    raise
+                entries = provider._folder_entries(client, force_refresh=True)
+                entries_from_cache = False
+                source = provider._resolve_folder(entries, normalized["folder"])
+            all_mail = source["name"].lower() != "inbox"
+            if all_mail and not worker.is_all_mail_folder(
                     source["flags_raw"], source["name"]):
                 return {"blocked": "not_inbox"}
-            _, original_flags = provider._verify_message(client, normalized, source["name"], readonly=True)
+            want_gmail_thrid = all_mail and client.has_capability("X-GM-EXT-1")
+            extra_items = ["X-GM-THRID"] if want_gmail_thrid else None
+            _, original_flags, source_data = provider._verify_message(
+                client, normalized, source["name"], readonly=True,
+                extra_items=extra_items, include_raw=True,
+            )
         except (IdentityMismatchError, MessageNotFoundError, FolderNotFoundError):
             return {"blocked": "identity"}
 
         if original_flags is None:
             return {"blocked": "partial"}
+        since = _since_date(_fetch_field(source_data, "INTERNALDATE"))
         criteria = ["OR", "HEADER", "In-Reply-To", token, "HEADER", "References", token]
-        all_mail = source["name"].lower() != "inbox"
+        if since:
+            criteria = ["SINCE", since, *criteria]
         gmail_thread = None
-        if all_mail and client.has_capability("X-GM-EXT-1"):
+        if want_gmail_thrid:
             # Gmail may group messages even when a sibling reply doesn't cite
             # this specific Message-ID. Compare UIDs only within All Mail.
             canonical_uid = normalized["uid"]
-            info = client.fetch([canonical_uid], ["X-GM-THRID"])[canonical_uid]
-            gmail_thread = ["X-GM-THRID", int(info[b"X-GM-THRID"])]
+            thrid_value = _fetch_field(source_data, "X-GM-THRID")
+            if thrid_value is None:
+                return {"blocked": "partial"}
+            gmail_thread = ["X-GM-THRID", int(thrid_value)]
             related = client.search(gmail_thread)
             if canonical_uid not in related:
                 return {"blocked": "partial"}
@@ -117,21 +184,32 @@ def imap_reply(provider, identity, aliases):
                 return {"blocked": "superseded"}
         elif all_mail and client.search(criteria):
             return {"blocked": "superseded"}
-        # Canonical All Mail and INBOX have different UIDs. Verify both by RFC ID.
-        provider._select(client, "INBOX", readonly=True)
-        matches = client.search(["HEADER", "Message-ID", token])
-        if len(matches) != 1:
-            return {"blocked": "not_inbox"}
-        uid = matches[0]
-        if source["name"].lower() == "inbox" and uid != normalized["uid"]:
-            return {"blocked": "identity"}
-        data = client.fetch([uid], ["RFC822.HEADER", "FLAGS", "INTERNALDATE"])[uid]
-        msg = email.message_from_bytes(data[b"RFC822.HEADER"], policy=policy.default)
-        flags = [f.decode() if isinstance(f, bytes) else f for f in data[b"FLAGS"]]
+
+        if all_mail:
+            # Canonical All Mail and INBOX have different UIDs. Verify both by RFC ID.
+            provider._select(client, "INBOX", readonly=True)
+            id_criteria = ["HEADER", "Message-ID", token]
+            if since:
+                id_criteria = ["SINCE", since, *id_criteria]
+            matches = client.search(id_criteria)
+            if len(matches) != 1:
+                return {"blocked": "not_inbox"}
+            uid = matches[0]
+            data = client.fetch([uid], ["RFC822.HEADER", "FLAGS", "INTERNALDATE"])[uid]
+        else:
+            data = source_data
+
+        raw_header = _fetch_field(data, "RFC822.HEADER")
+        raw_flags = _fetch_field(data, "FLAGS")
+        internaldate = _fetch_field(data, "INTERNALDATE")
+        if raw_header is None or raw_flags is None or internaldate is None:
+            return {"blocked": "partial"}
+        msg = email.message_from_bytes(raw_header, policy=policy.default)
+        flags = [f.decode() if isinstance(f, bytes) else f for f in raw_flags]
         try:
             own = [provider._account["user"], *aliases]
             result = inspect_headers(msg, identity, own, sorted(set(flags + original_flags)),
-                                     str(data[b"INTERNALDATE"]))
+                                     str(internaldate))
         except (ValueError, IndexError):
             return {"blocked": "headers"}
         if "blocked" in result:
@@ -146,13 +224,17 @@ def imap_reply(provider, identity, aliases):
             configured = provider._account.get(setting)
             if setting == "drafts_folder" and not configured:
                 configured = provider._account.get("draft_folder")
-            folders = [e["name"] for e in entries if flag in e["flags_norm"] or
-                       e["name"].rsplit(e["delimiter"] or "/", 1)[-1].lower() in names
-                       or e["name"] == configured]
+            folders = _matching_folders(entries, flag, names, configured)
+            if (not folders or (configured and configured not in folders)) and entries_from_cache:
+                entries = provider._folder_entries(client, force_refresh=True)
+                entries_from_cache = False
+                folders = _matching_folders(entries, flag, names, configured)
             if not folders or len(folders) > 4 or (configured and configured not in folders):
                 return {"blocked": "partial"}
             for folder in folders:
-                provider._select(client, folder, readonly=True)
+                _validity, _uidnext, exists = provider._select_metadata(client, folder, readonly=True)
+                if exists == 0:
+                    continue
                 hits = client.search(gmail_thread or criteria)
                 if not hits:
                     continue
@@ -161,7 +243,7 @@ def imap_reply(provider, identity, aliases):
                     if len(hits) > 30:
                         return {"blocked": "partial"}
                     sent = client.fetch(hits, ["INTERNALDATE"])
-                    if all(sent[u][b"INTERNALDATE"] < data[b"INTERNALDATE"] for u in hits):
+                    if all(_fetch_field(sent[u], "INTERNALDATE") < internaldate for u in hits):
                         continue
                 return {"blocked": reason}
         return result
