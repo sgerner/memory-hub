@@ -1066,16 +1066,30 @@ def _estimate_json_chars(value: Any) -> int:
     return len(str(value)) + 2
 
 
+def is_superseded_memory(memory: dict[str, Any]) -> bool:
+    metadata = memory.get("metadata")
+    if not isinstance(metadata, dict):
+        return False
+    raw = metadata.get("superseded_by_id")
+    if raw is None or isinstance(raw, bool):
+        return False
+    if isinstance(raw, str):
+        return bool(raw.strip())
+    if isinstance(raw, (int, float)):
+        return math.isfinite(raw)
+    return False
+
+
 def lifecycle_status_for(memory: dict[str, Any], *, now: float | None = None) -> str:
-    raw = (memory.get("metadata") or {}).get("lifecycle_status")
+    metadata = memory.get("metadata")
+    raw = metadata.get("lifecycle_status") if isinstance(metadata, dict) else None
     stored = raw.strip() if isinstance(raw, str) else raw
     status_value = stored or "active"
-    if (
-        isinstance(status_value, str)
-        and status_value.lower() == "active"
-        and is_expired_ephemeral(memory, now=now)
-    ):
-        return "expired"
+    if isinstance(status_value, str) and status_value.lower() == "active":
+        if is_superseded_memory(memory):
+            return "superseded"
+        if is_expired_ephemeral(memory, now=now):
+            return "expired"
     return status_value
 
 

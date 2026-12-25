@@ -8062,6 +8062,321 @@ def test_derived_expired_status_across_gateway_endpoints_and_restore_guard(monke
         assert [p for p, _ in post_calls if p == "/update"] == ["/update"]
 
 
+def test_derived_superseded_lifecycle_status_precedence_and_provenance(monkeypatch):
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "7")
+    module = app(monkeypatch)
+    now = module.time.time()
+    expired_ts = str(int(now - 30 * 86400))
+
+    # is_superseded_memory edge cases
+    assert module.is_superseded_memory({"metadata": {"superseded_by_id": "mem-2"}}) is True
+    assert module.is_superseded_memory({"metadata": {"superseded_by_id": "  mem-2  "}}) is True
+    assert module.is_superseded_memory({"metadata": {"superseded_by_id": 42}}) is True
+    assert module.is_superseded_memory({"metadata": {"superseded_by_id": ""}}) is False
+    assert module.is_superseded_memory({"metadata": {"superseded_by_id": "   "}}) is False
+    assert module.is_superseded_memory({"metadata": {"superseded_by_id": None}}) is False
+    assert module.is_superseded_memory({"metadata": {"superseded_by_id": True}}) is False
+    assert module.is_superseded_memory({"metadata": {"superseded_by_id": False}}) is False
+    assert module.is_superseded_memory({"metadata": {"superseded_by_id": float("nan")}}) is False
+    assert module.is_superseded_memory({"metadata": None}) is False
+    assert module.is_superseded_memory({}) is False
+
+    superseded_active = {
+        "id": "sup-active",
+        "metadata": {
+            "lifecycle_status": "active",
+            "superseded_by_id": "mem-new",
+            "modified_by": "operator",
+            "restore_reason": "Earlier restore",
+        },
+    }
+    superseded_missing = {
+        "id": "sup-missing",
+        "metadata": {
+            "superseded_by_id": "mem-new",
+            "modified_by": "operator",
+            "archive_reason": "Replaced by mem-new",
+            "restore_reason": "Earlier restore",
+        },
+    }
+    superseded_blank = {
+        "id": "sup-blank",
+        "metadata": {
+            "lifecycle_status": "   ",
+            "superseded_by_id": "mem-new",
+            "forget_reason": "Superseded stale fact",
+            "restore_reason": "Earlier restore",
+        },
+    }
+    superseded_expired_ephemeral = {
+        "id": "sup-ephemeral",
+        "metadata": {
+            "lifecycle_status": "active",
+            "retention": "ephemeral",
+            "created_at": expired_ts,
+            "superseded_by_id": "mem-new",
+        },
+    }
+    superseded_archived = {
+        "id": "sup-archived",
+        "metadata": {
+            "lifecycle_status": "archived",
+            "superseded_by_id": "mem-new",
+            "modified_by": "operator",
+            "archive_reason": "Explicitly archived",
+        },
+    }
+    superseded_forgotten = {
+        "id": "sup-forgotten",
+        "metadata": {
+            "lifecycle_status": "forgotten",
+            "superseded_by_id": "mem-new",
+            "modified_by": "operator",
+            "forget_reason": "Explicitly forgotten",
+        },
+    }
+    active_with_blank_link = {
+        "id": "active-blank-link",
+        "metadata": {"lifecycle_status": "active", "superseded_by_id": "   "},
+    }
+    active_with_bool_link = {
+        "id": "active-bool-link",
+        "metadata": {"lifecycle_status": "active", "superseded_by_id": True},
+    }
+
+    assert module.lifecycle_status_for(superseded_active, now=now) == "superseded"
+    assert module.is_inactive_memory(superseded_active, now=now) is True
+    assert module.lifecycle_status_for(superseded_missing, now=now) == "superseded"
+    assert module.is_inactive_memory(superseded_missing, now=now) is True
+    assert module.lifecycle_status_for(superseded_blank, now=now) == "superseded"
+    assert module.is_inactive_memory(superseded_blank, now=now) is True
+    # Supersession takes precedence over ephemeral expiration
+    assert module.lifecycle_status_for(superseded_expired_ephemeral, now=now) == "superseded"
+    assert module.is_inactive_memory(superseded_expired_ephemeral, now=now) is True
+    # Explicit archived/forgotten statuses are preserved
+    assert module.lifecycle_status_for(superseded_archived, now=now) == "archived"
+    assert module.lifecycle_status_for(superseded_forgotten, now=now) == "forgotten"
+    # Blank or boolean superseded_by_id does not trigger superseded
+    assert module.lifecycle_status_for(active_with_blank_link, now=now) == "active"
+    assert module.is_inactive_memory(active_with_blank_link, now=now) is False
+    assert module.lifecycle_status_for(active_with_bool_link, now=now) == "active"
+    assert module.is_inactive_memory(active_with_bool_link, now=now) is False
+
+    # Stored metadata is never mutated
+    assert superseded_active["metadata"]["lifecycle_status"] == "active"
+    assert "lifecycle_status" not in superseded_missing["metadata"]
+    assert superseded_expired_ephemeral["metadata"]["lifecycle_status"] == "active"
+
+    # _resolve_lifecycle_reason and provenance_tokens ignore restore_reason for derived superseded
+    assert module._resolve_lifecycle_reason("superseded", superseded_active["metadata"]) == ""
+    assert module._resolve_lifecycle_reason("superseded", superseded_missing["metadata"]) == "Replaced by mem-new"
+    assert module._resolve_lifecycle_reason("superseded", superseded_blank["metadata"]) == "Superseded stale fact"
+
+    active_sup_tokens = module.provenance_tokens("agent", superseded_active["metadata"])
+    assert "superseded by: #mem-ne" in active_sup_tokens
+    assert "superseded by operator" in active_sup_tokens
+    assert not any("restored" in t.lower() for t in active_sup_tokens)
+
+    missing_sup_tokens = module.provenance_tokens("agent", superseded_missing["metadata"])
+    assert "superseded by operator: Replaced by mem-new" in missing_sup_tokens
+    assert not any("restored" in t.lower() for t in missing_sup_tokens)
+
+    blank_sup_tokens = module.provenance_tokens("agent", superseded_blank["metadata"])
+    assert "superseded: Superseded stale fact" in blank_sup_tokens
+    assert not any("restored" in t.lower() for t in blank_sup_tokens)
+
+    archived_tokens = module.provenance_tokens("agent", superseded_archived["metadata"])
+    assert "archived by operator: Explicitly archived" in archived_tokens
+    forgotten_tokens = module.provenance_tokens("agent", superseded_forgotten["metadata"])
+    assert "forgotten by operator: Explicitly forgotten" in forgotten_tokens
+
+
+def test_derived_superseded_status_across_gateway_endpoints(monkeypatch):
+    monkeypatch.setenv("MEMORY_DASHBOARD_ORIGIN", "https://reader.example")
+    module = app(monkeypatch)
+
+    records = {
+        ("agent", "sup-current"): {
+            "id": "sup-current",
+            "document": "Current authoritative fact",
+            "metadata": {
+                "lifecycle_status": "active",
+                "project": "alpha",
+                "supersedes_id": "sup-active-stored",
+            },
+        },
+        ("agent", "sup-active-stored"): {
+            "id": "sup-active-stored",
+            "document": "Legacy superseded fact with active stored status",
+            "metadata": {
+                "lifecycle_status": "active",
+                "project": "alpha",
+                "superseded_by_id": "sup-current",
+                "modified_by": "operator",
+                "restore_reason": "Stale restore reason",
+            },
+        },
+        ("agent", "sup-missing-stored"): {
+            "id": "sup-missing-stored",
+            "document": "Legacy superseded fact with missing stored status",
+            "metadata": {
+                "project": "alpha",
+                "superseded_by_id": "sup-current",
+                "modified_by": "operator",
+                "archive_reason": "Replaced by sup-current",
+                "restore_reason": "Stale restore reason",
+            },
+        },
+        ("agent", "sup-archived"): {
+            "id": "sup-archived",
+            "document": "Archived superseded fact",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "project": "alpha",
+                "superseded_by_id": "sup-current",
+                "archive_reason": "Archived on supersede",
+            },
+        },
+        ("agent", "sup-forgotten"): {
+            "id": "sup-forgotten",
+            "document": "Forgotten superseded fact",
+            "metadata": {
+                "lifecycle_status": "forgotten",
+                "project": "alpha",
+                "superseded_by_id": "sup-current",
+                "forget_reason": "Forgotten on supersede",
+            },
+        },
+    }
+
+    class SupersededBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            parts = path.strip("/").split("/")
+            if len(parts) == 3 and parts[0] == "memories":
+                rec = records.get((parts[1], parts[2]))
+                if rec is None:
+                    raise HTTPException(404, "Memory not found")
+                return {"memory": rec}
+            if len(parts) == 2 and parts[0] == "memories":
+                cat = parts[1]
+                return {"memories": [rec for (c, _), rec in records.items() if c == cat]}
+            return await super().get(path, params)
+
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/search":
+                cat = payload["category"]
+                return {
+                    "results": [
+                        {**rec, "category": cat, "score": 0.9}
+                        for (c, _), rec in records.items()
+                        if c == cat
+                    ]
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = SupersededBackend()
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    # memory_read and memory_open return 404 by default for superseded rows and lifecycle_status: "superseded" when include_inactive=True
+    for sup_id in ("sup-active-stored", "sup-missing-stored"):
+        with pytest.raises(HTTPException) as read_exc:
+            asyncio.run(module.memory_read("agent", sup_id))
+        assert read_exc.value.status_code == 404
+
+        with pytest.raises(HTTPException) as open_exc:
+            asyncio.run(module.memory_open("agent", sup_id))
+        assert open_exc.value.status_code == 404
+
+        read_audit = asyncio.run(module.memory_read("agent", sup_id, include_inactive=True))
+        assert read_audit["lifecycle_status"] == "superseded"
+        assert read_audit["superseded_by"] == {"category": "agent", "id": "sup-current"}
+        assert "restored" not in read_audit.get("provenance", "").lower()
+
+        open_audit = asyncio.run(module.memory_open("agent", sup_id, include_inactive=True))
+        assert open_audit["lifecycle_status"] == "superseded"
+        assert open_audit["url"] == f"https://reader.example/memories/agent/{sup_id}"
+
+    with TestClient(module.app) as client:
+        # get_memory returns derived top-level lifecycle_status without mutating stored metadata
+        fetched_active = client.get("/v1/memories/agent/sup-active-stored", headers=headers).json()
+        assert fetched_active["lifecycle_status"] == "superseded"
+        assert fetched_active["metadata"]["lifecycle_status"] == "active"
+
+        fetched_missing = client.get("/v1/memories/agent/sup-missing-stored", headers=headers).json()
+        assert fetched_missing["lifecycle_status"] == "superseded"
+        assert "lifecycle_status" not in fetched_missing["metadata"]
+
+        # recall excludes superseded rows when include_inactive=false
+        recalled_active = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "fact", "categories": ["agent"], "include_inactive": False, "compact": False},
+        ).json()
+        assert [m["id"] for m in recalled_active["results"]] == ["sup-current"]
+
+        # recall with include_inactive=true reports derived "superseded" and preserves archived/forgotten
+        recalled_all = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "fact", "categories": ["agent"], "include_inactive": True, "compact": False},
+        ).json()
+        recall_statuses = {m["id"]: m["lifecycle_status"] for m in recalled_all["results"]}
+        assert recall_statuses == {
+            "sup-current": "active",
+            "sup-active-stored": "superseded",
+            "sup-missing-stored": "superseded",
+            "sup-archived": "archived",
+            "sup-forgotten": "forgotten",
+        }
+
+        # list_memories excludes superseded rows by default and reports derived status with include_inactive=true
+        listed_active = client.get("/v1/memories/agent?limit=10", headers=headers).json()
+        assert [m["id"] for m in listed_active["memories"]] == ["sup-current"]
+
+        listed_all = client.get("/v1/memories/agent?limit=10&include_inactive=true", headers=headers).json()
+        listed_statuses = {m["id"]: m["lifecycle_status"] for m in listed_all["memories"]}
+        assert listed_statuses == {
+            "sup-current": "active",
+            "sup-active-stored": "superseded",
+            "sup-missing-stored": "superseded",
+            "sup-archived": "archived",
+            "sup-forgotten": "forgotten",
+        }
+
+        # recent excludes superseded rows
+        recent = client.get("/v1/recent?project=alpha&limit=10", headers=headers).json()
+        assert [m["id"] for m in recent["results"]] == ["sup-current"]
+
+        # overview reports derived lifecycle_status and counts "superseded"
+        overview = client.get("/v1/overview?sample_limit=10", headers=headers).json()
+        assert overview["loaded_statuses"]["active"] == 1
+        assert overview["loaded_statuses"]["superseded"] == 2
+        assert overview["loaded_statuses"]["archived"] == 1
+        assert overview["loaded_statuses"]["forgotten"] == 1
+        overview_agent = {m["id"]: m["lifecycle_status"] for m in overview["categories"]["agent"]["memories"]}
+        assert overview_agent["sup-active-stored"] == "superseded"
+        assert overview_agent["sup-missing-stored"] == "superseded"
+
+        # history reports derived "superseded" without emitting restore_reason
+        history_active = client.get("/v1/memories/agent/sup-active-stored/history", headers=headers).json()
+        assert history_active["items"][0]["id"] == "sup-active-stored"
+        assert history_active["items"][0]["lifecycle_status"] == "superseded"
+        assert "lifecycle_reason" not in history_active["items"][0]
+        assert "restored" not in history_active["items"][0]["provenance"].lower()
+        assert history_active["head"] == {
+            "category": "agent",
+            "id": "sup-current",
+            "lifecycle_status": "active",
+        }
+
+        history_missing = client.get("/v1/memories/agent/sup-missing-stored/history", headers=headers).json()
+        assert history_missing["items"][0]["id"] == "sup-missing-stored"
+        assert history_missing["items"][0]["lifecycle_status"] == "superseded"
+        assert history_missing["items"][0]["lifecycle_reason"] == "Replaced by sup-current"
+        assert "restored" not in history_missing["items"][0]["provenance"].lower()
+
+
+
 
 
 
