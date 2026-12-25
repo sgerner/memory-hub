@@ -21,12 +21,14 @@ import type { Actions, PageServerLoad } from './$types';
 const post: MailPost = async (action, payload) =>
 	mailGateway<unknown>(`/v1/mail/${action}`, {
 		method: 'POST',
+		timeoutMs: 25_000,
 		body: JSON.stringify(payload)
 	});
 
 let lastDefaultAccount: string | null = null;
 
 export const load: PageServerLoad = async (event) => {
+	event.depends?.('app:mail');
 	// Defense in depth alongside the hook: mail pages/data are never cached.
 	event.setHeaders?.({
 		'cache-control': 'private, no-store',
