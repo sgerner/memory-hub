@@ -69,6 +69,69 @@ try {
 """
 
 
+STAT_SCRIPT = (
+    'set -- cloud_data/*.json; '
+    '[ "$#" -eq 1 ] && [ -f "$1" ] && [ ! -L "$1" ] || exit 1; '
+    'stat -c "%y:%s" "$1" 2>/dev/null || stat -c "%Y:%s" "$1"'
+)
+
+
+def _stat_snapshot():
+    cloud_dir = os.getenv("MINDWTR_CLOUD_DATA_DIR", "").strip()
+    if cloud_dir:
+        try:
+            root = Path(cloud_dir)
+            files = [p for p in root.iterdir() if p.name.lower().endswith(".json")]
+            if len(files) != 1 or files[0].is_symlink() or not re.fullmatch(r"[a-f0-9]{64}\.json", files[0].name):
+                return None
+            st = files[0].stat()
+            if not files[0].is_file() or st.st_size > 8 * 1024 * 1024:
+                return None
+            return f"{st.st_mtime_ns}:{st.st_size}"
+        except OSError:
+            return None
+    try:
+        raw = subprocess.run(
+            ["docker", "exec", "mindwtr-cloud", "sh", "-ec", STAT_SCRIPT],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            check=True, timeout=5,
+        ).stdout
+        value = raw.decode("ascii", errors="strict").strip()
+        if not value or len(value) > 128 or ":" not in value:
+            return None
+        return value
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _load_cache(cache_path: Path, stat_key: str):
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (
+        isinstance(payload, dict)
+        and payload.get("stat") == stat_key
+        and isinstance(payload.get("rows"), list)
+    ):
+        return payload["rows"]
+    return None
+
+
+def _save_cache(cache_path: Path, stat_key: str, rows) -> None:
+    tmp_path = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"stat": stat_key, "rows": rows}, handle)
+        os.replace(tmp_path, cache_path)
+    except OSError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _read():
     raw = subprocess.run(
         ["docker", "exec", "mindwtr-cloud", "bun", "-e", READER],
@@ -80,6 +143,19 @@ def _read():
     rows = json.loads(raw)
     if not isinstance(rows, list):
         raise ValueError
+    return rows
+
+
+def _read_cached(home: Path):
+    cache_path = home / ".mindwtr-cache.json"
+    stat_key = _stat_snapshot()
+    if stat_key is not None:
+        cached = _load_cache(cache_path, stat_key)
+        if cached is not None:
+            return cached
+    rows = _read()
+    if stat_key is not None:
+        _save_cache(cache_path, stat_key, rows)
     return rows
 
 
@@ -184,7 +260,7 @@ def collect(home: Path, *, now: datetime):
         return snapshot("unconfigured", "Local Mindwtr review is disabled.")
     try:
         now = now.astimezone(ZoneInfo(os.getenv("HUB_CALENDAR_TZ") or "America/Phoenix"))
-        rows = _read()
+        rows = _read_cached(home)
     except (OSError, subprocess.SubprocessError, *INVALID):
         return snapshot("offline", "A single readable Mindwtr snapshot could not be verified.")
     metrics["candidates"] = len(rows)

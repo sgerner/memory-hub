@@ -1,33 +1,214 @@
 """Scheduled reviews. No mail body, sending or work-edit access."""
 
+import atexit
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
+import queue
 import re
+import select
+import ssl
+import threading
 import time
-import urllib.request
+import urllib.parse
 from email.utils import parsedate_to_datetime
 
 os.umask(0o077)
 home = Path(__file__).resolve().parent.parent
 token = (home / ".watch-token").read_text().strip()
+HUB_URL = "http://personal-hub:3122"
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+DEFAULT_POOL_SIZE = 8
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
+
+
+def _is_connection_stale(conn):
+    """Return True if an idle pooled socket is closed, errored, or has unread data."""
+    sock = conn.sock
+    if sock is None:
+        return True
+    try:
+        if hasattr(sock, "pending") and sock.pending() > 0:
+            return True
+        fd = sock.fileno()
+        if fd < 0:
+            return True
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+            return bool(poller.poll(0))
+        readable, _, errored = select.select([sock], [], [sock], 0.0)
+        return bool(readable or errored)
+    except Exception:
+        return True
+
+
+class _HTTPConnectionPool:
+    """Thread-safe pool of stdlib http.client keep-alive connections."""
+
+    def __init__(self, max_size=DEFAULT_POOL_SIZE):
+        self._max_size = max(1, int(max_size))
+        self._pool = queue.LifoQueue(maxsize=self._max_size)
+        self._ssl_context = None
+        self._ssl_lock = threading.Lock()
+
+    def _get_ssl_context(self):
+        with self._ssl_lock:
+            if self._ssl_context is None:
+                self._ssl_context = ssl.create_default_context()
+            return self._ssl_context
+
+    def _new_connection(self, scheme, host, port, timeout):
+        if scheme == "https":
+            return http.client.HTTPSConnection(
+                host, port, timeout=timeout, context=self._get_ssl_context()
+            )
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _acquire(self, origin, timeout):
+        scheme, host, port = origin
+        while True:
+            try:
+                pooled_origin, conn = self._pool.get_nowait()
+            except queue.Empty:
+                return self._new_connection(scheme, host, port, timeout), False
+            if pooled_origin != origin or _is_connection_stale(conn):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            conn.timeout = timeout
+            try:
+                conn.sock.settimeout(timeout)
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            return conn, True
+
+    def _release(self, origin, conn):
+        try:
+            self._pool.put_nowait((origin, conn))
+        except queue.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self):
+        while True:
+            try:
+                _origin, conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def request(self, method, url, headers, body, timeout):
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if scheme not in ("http", "https") or not host:
+            raise OSError("Upstream unavailable")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        origin = (scheme, host, port)
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+
+        method_upper = method.upper()
+        is_safe = method_upper in _SAFE_METHODS
+        conn, reused = self._acquire(origin, timeout)
+        while True:
+            try:
+                conn.request(method_upper, target, body=body, headers=headers)
+                response = conn.getresponse()
+            except _STALE_CONN_ERRORS:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and is_safe:
+                    conn = self._new_connection(scheme, host, port, timeout)
+                    reused = False
+                    continue
+                raise OSError("Upstream unavailable") from None
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise OSError("Upstream unavailable") from None
+
+            try:
+                data = response.read(MAX_RESPONSE_BYTES + 1)
+                status = response.status
+                reusable = (
+                    len(data) <= MAX_RESPONSE_BYTES
+                    and not response.will_close
+                    and response.isclosed()
+                    and conn.sock is not None
+                )
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise OSError("Upstream unavailable") from None
+
+            if reusable:
+                self._release(origin, conn)
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if len(data) > MAX_RESPONSE_BYTES:
+                raise OSError("Upstream unavailable")
+            return status, data
+
+
+_HTTP_POOL = _HTTPConnectionPool(max_size=DEFAULT_POOL_SIZE)
+atexit.register(_HTTP_POOL.close)
 
 
 def call(tool, action, **args):
-    request = urllib.request.Request(
-        "http://personal-hub:3122/tools/" + tool,
-        data=json.dumps(dict(action=action, args=args)).encode(),
-        headers={
-            "Authorization": "Bearer " + token,
-            "Content-Type": "application/json",
-        },
+    body = json.dumps(dict(action=action, args=args)).encode()
+    headers = {
+        "Authorization": "Bearer " + token,
+        "Content-Type": "application/json",
+        "Connection": "keep-alive",
+    }
+    status, data = _HTTP_POOL.request(
+        "POST",
+        HUB_URL.rstrip("/") + "/tools/" + tool,
+        headers,
+        body,
+        timeout=18,
     )
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
-        request, timeout=18
-    ) as res:
-        return json.load(res)
+    if status < 200 or status >= 300:
+        raise OSError("Upstream unavailable")
+    try:
+        return json.loads(data)
+    except ValueError:
+        raise ValueError("Invalid upstream response") from None
 
 
 def clean(value):

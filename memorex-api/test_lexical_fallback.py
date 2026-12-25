@@ -669,6 +669,54 @@ class LexicalFallbackEndpointTests(unittest.TestCase):
         self.assertNotIn("explanation", body)
         self.assertEqual([row["id"] for row in body["results"]], [1])
 
+    def test_request_timeout_threaded_and_singleflight_coalesces_misses(self):
+        import threading
+
+        seen_timeouts = []
+        started = threading.Event()
+        release = threading.Event()
+        calls = 0
+        calls_lock = threading.Lock()
+
+        fake_session = mock.MagicMock()
+
+        def fake_post(url, json=None, timeout=None, headers=None):
+            nonlocal calls
+            with calls_lock:
+                calls += 1
+            seen_timeouts.append(timeout)
+            started.set()
+            release.wait(timeout=2.0)
+            resp = mock.MagicMock(status_code=200)
+            resp.json.return_value = {"embeddings": [[0.25, 0.75]]}
+            return resp
+
+        fake_session.post.side_effect = fake_post
+        with (
+            mock.patch.object(main, "_get_embed_session", return_value=fake_session),
+            mock.patch.object(main, "VERCEL_API_KEY", ""),
+            mock.patch.object(main, "split_embedding_text", return_value=["coalesce me"]),
+        ):
+            results = {}
+
+            def run(name):
+                results[name] = main.get_cached_embedding_with_timeout("coalesce me", timeout_seconds=1.2)
+
+            t1 = threading.Thread(target=run, args=("a",))
+            t1.start()
+            self.assertTrue(started.wait(timeout=2.0))
+            t2 = threading.Thread(target=run, args=("b",))
+            t2.start()
+            time.sleep(0.05)
+            release.set()
+            t1.join(timeout=2.0)
+            t2.join(timeout=2.0)
+
+        self.assertEqual(calls, 1)
+        self.assertEqual(seen_timeouts, [(2.0, 2.0)])
+        self.assertEqual(results["a"], [0.25, 0.75])
+        self.assertEqual(results["b"], [0.25, 0.75])
+
 
 if __name__ == "__main__":
     unittest.main()

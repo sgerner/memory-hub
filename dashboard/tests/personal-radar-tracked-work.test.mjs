@@ -413,7 +413,7 @@ globalThis.fetch = async (input, init) => {
 			const items = [sample, {...sample,id:'second',feed:'radar',title:'Confirm next steps',evidence:['radar:radar-1','emails:812']},
 				{...sample,id:'third',title:'Check agreement'}, {...sample,id:'fourth',title:'Outside Today',work_id:null,evidence:['work:work-1','draft:opaque','radar:../bad']}];
 			if (args.all === true) items.push({...sample,id:'old',state:'waiting',coverage:'offline',title:'Awaiting response'});
-			if (![3,100].includes(args.limit)) return reject();
+			if (![3,30,100].includes(args.limit)) return reject();
 			return Response.json({items,total:items.length,...status});
 		}
 		case 'get': return Response.json(sample);

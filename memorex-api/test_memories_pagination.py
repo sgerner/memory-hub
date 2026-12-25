@@ -80,7 +80,8 @@ class GetMemoriesEndpointTests(unittest.TestCase):
         self.assertIn("id < %s", sql)
         self.assertNotIn("OFFSET", sql.upper())
         self.assertIn("ORDER BY t.id DESC LIMIT %s", sql)
-        self.assertEqual(params, ["true", 100, 50])
+        self.assertIn("LOWER(COALESCE(t.needs_enrichment, 'false')) IN ('true', '1', 'yes')", sql)
+        self.assertEqual(params, [100, 50])
 
     def test_without_before_id_preserves_offset_pagination(self):
         conn, cursor = self._mock_db(rows=[])
@@ -325,7 +326,8 @@ class GetMemoriesEndpointTests(unittest.TestCase):
         self.assertEqual(len(select_calls), 1)
         sql, params = select_calls[0].args
         self.assertNotIn("LATERAL", sql.upper())
-        self.assertEqual(params, ["true", 50, 0])
+        self.assertIn("LOWER(COALESCE(t.needs_enrichment, 'false')) IN ('true', '1', 'yes')", sql)
+        self.assertEqual(params, [50, 0])
 
     def test_filtered_strategies_do_not_duplicate_lower_and_short_circuit_length(self):
         for strategy in ("small_only", "large_only", "no_attachments"):
@@ -405,7 +407,8 @@ class GetMemoriesEndpointTests(unittest.TestCase):
         sql2, params2 = select_calls2[0].args
         self.assertIn("LEFT(t.document::text, %s) AS document", sql2)
         self.assertIn("t.id < %s", sql2)
-        self.assertEqual(params2, [500000, "true", 100, 25])
+        self.assertIn("LOWER(COALESCE(t.needs_enrichment, 'false')) IN ('true', '1', 'yes')", sql2)
+        self.assertEqual(params2, [500000, 100, 25])
 
     def test_document_max_chars_omitted_selects_full_document(self):
         conn, cursor = self._mock_db(rows=[])

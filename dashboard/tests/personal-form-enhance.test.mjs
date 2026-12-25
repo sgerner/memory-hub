@@ -429,7 +429,7 @@ test('personal forms enhance in place with intent-based invalidation and expecte
 	assert.equal(await cdp.evaluate(`window.__noReloadToken`), 'today-1', 'Inspect must not reload document');
 	assert.deepEqual(rpcCalls, ['work.get'], `Inspect must trigger only work.get; stderr=${serverStderr}`);
 
-	// 3. Today outcome Helpful & Irrelevant ratings: 1 RPC each, 0 load() RPCs, no reload
+	// 3. Today outcome Helpful rating: 1 RPC, 0 load() RPCs, no reload
 	rpcCalls.length = 0;
 	await cdp.evaluate(`document.querySelector('button[name="event"][value="helpful"]').click();`);
 	await cdp.waitFor(
@@ -438,15 +438,6 @@ test('personal forms enhance in place with intent-based invalidation and expecte
 	);
 	assert.equal(await cdp.evaluate(`window.__noReloadToken`), 'today-1', 'Helpful must not reload document');
 	assert.deepEqual(rpcCalls, ['outcomes.mark:helpful'], 'Helpful must trigger only 1 outcomes.mark RPC');
-
-	rpcCalls.length = 0;
-	await cdp.evaluate(`document.querySelector('button[name="event"][value="irrelevant"]').click();`);
-	await cdp.waitFor(
-		`!document.querySelector('button[name="event"][value="irrelevant"]').disabled`,
-		'Irrelevant submit completion'
-	);
-	assert.equal(await cdp.evaluate(`window.__noReloadToken`), 'today-1', 'Irrelevant must not reload document');
-	assert.deepEqual(rpcCalls, ['outcomes.mark:irrelevant'], 'Irrelevant must trigger only 1 outcomes.mark RPC');
 
 	// 4. Details and history (event=opened) follows 303 redirect via client navigation
 	rpcCalls.length = 0;
@@ -467,6 +458,18 @@ test('personal forms enhance in place with intent-based invalidation and expecte
 	);
 	assert.equal(await cdp.evaluate(`window.__noReloadToken`), 'today-1', 'Missed must not reload document');
 	assert.deepEqual(rpcCalls, ['outcomes.mark:missed'], 'Missed must trigger only 1 outcomes.mark RPC');
+
+	// 5b. Irrelevant optimistically hides the item on Today with 1 RPC and no reload
+	await navigateAndWait(`${baseUrl}/personal?view=Today`, 'button[name="event"][value="irrelevant"]');
+	await cdp.evaluate(`window.__noReloadToken = 'today-irr';`);
+	rpcCalls.length = 0;
+	await cdp.evaluate(`document.querySelector('button[name="event"][value="irrelevant"]').click();`);
+	await cdp.waitFor(
+		`document.querySelector('button[name="event"][value="irrelevant"]') === null && document.querySelector('[role="status"]')?.textContent?.includes('Marked irrelevant')`,
+		'Irrelevant optimistic hide and status message'
+	);
+	assert.equal(await cdp.evaluate(`window.__noReloadToken`), 'today-irr', 'Irrelevant must not reload document');
+	assert.deepEqual(rpcCalls, ['outcomes.mark:irrelevant'], 'Irrelevant must trigger only 1 outcomes.mark RPC');
 
 	// 6. Ask: submit ask, then rate — preserves query input and rendered answer with 1 RPC each
 	await navigateAndWait(`${baseUrl}/personal?view=Ask`, 'input[name="query"]');

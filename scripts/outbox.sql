@@ -11,6 +11,14 @@ CREATE TABLE IF NOT EXISTS hub_pending (
 CREATE UNIQUE INDEX IF NOT EXISTS hub_revision ON hub_pending(revision);
 CREATE INDEX IF NOT EXISTS hub_due ON hub_pending(due,revision);
 CREATE INDEX IF NOT EXISTS hub_historical_cat_rev ON hub_pending(category, revision) WHERE historical;
+CREATE INDEX IF NOT EXISTS hub_historical_ready_cat_rev ON hub_pending(category, due, revision) WHERE historical AND attempts = 0;
+CREATE INDEX IF NOT EXISTS hub_live_pending_due ON hub_pending(due, attempts) WHERE NOT historical;
+ALTER TABLE hub_pending SET (
+    autovacuum_vacuum_threshold = 50,
+    autovacuum_vacuum_scale_factor = 0.01,
+    autovacuum_analyze_threshold = 50,
+    autovacuum_analyze_scale_factor = 0.01
+);
 CREATE OR REPLACE FUNCTION hub_notify() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO hub_pending(category,source_id) VALUES (TG_ARGV[0],COALESCE(NEW.id, OLD.id))

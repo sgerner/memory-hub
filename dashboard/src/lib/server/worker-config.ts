@@ -74,8 +74,7 @@ export async function saveEmailAccounts(accounts: EmailAccount[]): Promise<void>
 	await writeJson(emailAccountsPath, accounts);
 }
 
-export async function loadDocumentSettings(): Promise<DocumentSettings> {
-	const configured = await readJson<Record<string, unknown>>(documentSettingsPath, {});
+export function normalizeDocumentSettings(configured: Record<string, unknown>): DocumentSettings {
 	return {
 		sleep_interval: Number(configured.sleep_interval ?? 300),
 		content_limit: Number(configured.content_limit ?? 100000),
@@ -88,17 +87,26 @@ export async function loadDocumentSettings(): Promise<DocumentSettings> {
 	};
 }
 
+export async function loadDocumentSettings(): Promise<DocumentSettings> {
+	const configured = await readJson<Record<string, unknown>>(documentSettingsPath, {});
+	return normalizeDocumentSettings(configured);
+}
+
 export async function saveDocumentSettings(settings: DocumentSettings): Promise<void> {
 	await writeJson(documentSettingsPath, settings);
 }
 
-export async function loadObsidianSettings(): Promise<ObsidianSettings> {
-	const configured = await readJson<Record<string, unknown>>(obsidianSettingsPath, {});
+export function normalizeObsidianSettings(configured: Record<string, unknown>): ObsidianSettings {
 	return {
 		sleep_interval: Number(configured.sleep_interval ?? 60),
 		content_limit: Number(configured.content_limit ?? 100000),
 		vault_path: String(configured.vault_path ?? '').trim()
 	};
+}
+
+export async function loadObsidianSettings(): Promise<ObsidianSettings> {
+	const configured = await readJson<Record<string, unknown>>(obsidianSettingsPath, {});
+	return normalizeObsidianSettings(configured);
 }
 
 export async function saveObsidianSettings(settings: ObsidianSettings): Promise<void> {

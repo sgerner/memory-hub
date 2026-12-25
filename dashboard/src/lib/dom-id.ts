@@ -4,8 +4,16 @@
  * colliding slugs (e.g. "Work Mailbox" and "Work-Mailbox") or empty/non-ASCII names
  * always receive unique, deterministic IDs.
  */
-export function toDomIdSlug(value: string | null | undefined, index?: number): string {
-	const normalized = (value ?? '')
+export function toDomIdSlug(value: string | number | null | undefined, index?: number): string {
+	const raw =
+		value == null
+			? ''
+			: typeof value === 'number'
+				? Number.isFinite(value)
+					? String(value)
+					: ''
+				: String(value);
+	const normalized = raw
 		.normalize('NFKD')
 		.replace(/[\u0300-\u036f]/g, '')
 		.toLowerCase()
