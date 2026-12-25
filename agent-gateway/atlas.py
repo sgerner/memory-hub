@@ -42,7 +42,7 @@ def _norm(value: str) -> str:
 
 _SQL_CHUNK = 400
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 
 _SCHEMA_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS sources(
@@ -72,6 +72,7 @@ _SCHEMA_STATEMENTS = (
         type TEXT NOT NULL, entity_id INTEGER NOT NULL REFERENCES entities(id),
         PRIMARY KEY(record_id,type,entity_id))""",
     "CREATE INDEX IF NOT EXISTS alias_entity ON aliases(entity_id)",
+    "CREATE INDEX IF NOT EXISTS alias_type_entity ON aliases(type, entity_id, alias COLLATE NOCASE, normalized)",
     "CREATE INDEX IF NOT EXISTS linked_entity ON source_entities(entity_id,type)",
     "CREATE INDEX IF NOT EXISTS sources_time ON sources(occurred_at)",
     "CREATE INDEX IF NOT EXISTS records_time ON records(occurred_at)",
@@ -654,7 +655,7 @@ def _list_entities(db, kind, limit):
             if normalized != norm_by_id[entity_id]:
                 aliases_by_id[entity_id].append(alias)
         for entity_id, count in db.execute(
-            "SELECT entity_id,count(DISTINCT category||':'||source_id) "
+            "SELECT entity_id,COUNT(*) "
             "FROM source_entities "
             f"WHERE type=? AND entity_id IN ({marks}) "
             "GROUP BY entity_id",
@@ -1095,12 +1096,11 @@ def run(path, actor, action, args):
                 for term in focus_terms & candidate["words"]:
                     term_counts[term] = term_counts.get(term, 0) + 1
                     term_examples.setdefault(term, []).append(candidate["key"])
-            reference_row = db.execute(
-                "SELECT MAX(occurred_at) FROM ("
-                "SELECT occurred_at FROM records UNION ALL "
-                "SELECT occurred_at FROM sources)"
-            ).fetchone()
-            reference_raw = reference_row[0] if reference_row else None
+            rec_max = db.execute("SELECT MAX(occurred_at) FROM records").fetchone()[0]
+            src_max = db.execute("SELECT MAX(occurred_at) FROM sources").fetchone()[0]
+            reference_raw = max(
+                (v for v in (rec_max, src_max) if v is not None), default=None
+            )
             reference = _stored_time(reference_raw) or datetime.now(timezone.utc)
             scored = []
             for candidate in candidates:
