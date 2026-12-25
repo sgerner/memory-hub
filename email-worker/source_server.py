@@ -610,15 +610,35 @@ class SourceHandler(BaseHTTPRequestHandler):
         logger.debug("%s - %s", self.address_string(), format % args)
 
     # -- helpers ---------------------------------------------------------
-    def _send_json(self, status, payload, extra_headers=None):
+    def _has_unconsumed_body(self):
+        if self.headers.get_all("Transfer-Encoding"):
+            return True
+        content_lengths = self.headers.get_all("Content-Length") or []
+        if not content_lengths:
+            return False
+        if len(content_lengths) != 1:
+            return True
+        raw = content_lengths[0].strip()
+        if not raw.isdigit():
+            return True
+        return int(raw) != 0
+
+    def _send_json(self, status, payload, extra_headers=None, close=False):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
         self.send_header("Content-Length", str(len(body)))
+        has_connection_header = False
         for key, value in (extra_headers or {}).items():
+            if key.lower() == "connection":
+                has_connection_header = True
             self.send_header(key, value)
+        if close or self._has_unconsumed_body():
+            self.close_connection = True
+            if not has_connection_header:
+                self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             try:
@@ -626,15 +646,22 @@ class SourceHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-    def _send_bytes(self, status, body, content_type, extra_headers=None):
+    def _send_bytes(self, status, body, content_type, extra_headers=None, close=False):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        has_connection_header = False
         for key, value in (extra_headers or {}).items():
+            if key.lower() == "connection":
+                has_connection_header = True
             self.send_header(key, value)
+        if close or self._has_unconsumed_body():
+            self.close_connection = True
+            if not has_connection_header:
+                self.send_header("Connection", "close")
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -644,7 +671,12 @@ class SourceHandler(BaseHTTPRequestHandler):
     def _authorized(self):
         if is_authorized(self.headers.get("Authorization")):
             return True
-        self._send_json(401, {"error": "unauthorized"}, {"WWW-Authenticate": "Bearer"})
+        self._send_json(
+            401,
+            {"error": "unauthorized"},
+            {"WWW-Authenticate": "Bearer"},
+            close=True,
+        )
         return False
 
     def _resolve_active(self, raw_memory_id):
@@ -693,7 +725,12 @@ class SourceHandler(BaseHTTPRequestHandler):
     def _reject_method(self):
         if not self._authorized():
             return
-        self._send_json(405, {"error": "method not allowed"}, {"Allow": "GET"})
+        self._send_json(
+            405,
+            {"error": "method not allowed"},
+            {"Allow": "GET"},
+            close=True,
+        )
 
     do_POST = _reject_method
     do_PUT = _reject_method
