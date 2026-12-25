@@ -30,10 +30,12 @@ def row(sid="1", **fields):
 def setup(home, monkeypatch, rows):
     (home / "mindwtr.enabled").touch()
     monkeypatch.setenv("HUB_CALENDAR_TZ", "America/Phoenix")
+    monkeypatch.setattr(tasks, "_stat_snapshot", lambda: None)
     monkeypatch.setattr(tasks, "_read", lambda: rows)
 
 
 def test_disabled_never_executes(tmp_path, monkeypatch):
+    monkeypatch.setattr(tasks, "_stat_snapshot", lambda: pytest.fail("should be disabled"))
     monkeypatch.setattr(tasks, "_read", lambda: pytest.fail("should be disabled"))
     assert tasks.collect(tmp_path, now=NOW)["state"] == "unconfigured"
     (tmp_path / "mindwtr.enabled").symlink_to(__file__)
@@ -42,16 +44,60 @@ def test_disabled_never_executes(tmp_path, monkeypatch):
 
 def test_empty_is_success_and_reader_uses_fixed_command(tmp_path, monkeypatch):
     (tmp_path / "mindwtr.enabled").touch()
+    calls = []
 
     def invoke(args, **options):
-        assert args == ["docker", "exec", "mindwtr-cloud", "bun", "-e", tasks.READER]
+        calls.append(args)
         assert options["check"] and options["timeout"] <= 15
         assert options["stdin"] == options["stderr"] == subprocess.DEVNULL
+        if args == ["docker", "exec", "mindwtr-cloud", "sh", "-ec", tasks.STAT_SCRIPT]:
+            return subprocess.CompletedProcess(args, 0, stdout=b"1700000000:2\n")
+        assert args == ["docker", "exec", "mindwtr-cloud", "bun", "-e", tasks.READER]
         return subprocess.CompletedProcess(args, 0, stdout=b"[]")
     monkeypatch.setattr(tasks.subprocess, "run", invoke)
     snapshot = tasks.collect(tmp_path, now=NOW)
     assert snapshot["state"] == "ok" and not snapshot["items"]
     assert not (tmp_path / "state").exists()
+    assert ["docker", "exec", "mindwtr-cloud", "bun", "-e", tasks.READER] in calls
+
+    # Second collect with unchanged stat skips bun reader completely
+    calls.clear()
+    snapshot2 = tasks.collect(tmp_path, now=NOW)
+    assert snapshot2["state"] == "ok" and not snapshot2["items"]
+    assert calls == [["docker", "exec", "mindwtr-cloud", "sh", "-ec", tasks.STAT_SCRIPT]]
+
+
+def test_stat_cache_host_path_hit_miss_and_fallback(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "mindwtr.enabled").touch()
+    cloud = tmp_path / "cloud_data"
+    cloud.mkdir()
+    target = cloud / NAME
+    target.write_text('{"tasks":[],"projects":[]}')
+    monkeypatch.setenv("MINDWTR_CLOUD_DATA_DIR", str(cloud))
+    monkeypatch.setenv("HUB_CALENDAR_TZ", "America/Phoenix")
+    monkeypatch.setattr(tasks.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected subprocess"))
+
+    reads = []
+    monkeypatch.setattr(tasks, "_read", lambda: reads.append(1) or [row("1")])
+
+    snap1 = tasks.collect(home, now=NOW)
+    assert len(reads) == 1 and [i["key"] for i in snap1["items"]] == ["1"]
+
+    # Unchanged mtime/size hits cache without calling _read()
+    snap2 = tasks.collect(home, now=NOW)
+    assert len(reads) == 1 and [i["key"] for i in snap2["items"]] == ["1"]
+
+    # Changing size invalidates cache and calls _read() again
+    target.write_text('{"tasks":[1],"projects":[]}')
+    snap3 = tasks.collect(home, now=NOW)
+    assert len(reads) == 2 and [i["key"] for i in snap3["items"]] == ["1"]
+
+    # Invalid/missing cloud dir safely falls back to _read() instead of returning stale cache
+    target.unlink()
+    snap4 = tasks.collect(home, now=NOW)
+    assert len(reads) == 3 and [i["key"] for i in snap4["items"]] == ["1"]
 
 
 @pytest.mark.parametrize("payload", [None, b"bad data", b"{}", b" " * 1048576 + b"[]"],

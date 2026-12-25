@@ -18,7 +18,7 @@ def test_delivery(monkeypatch):
         if "hub_pending p" in statement:
             return list(map(json.dumps, events))
         if "pg_attribute" in statement:
-            return ["created_at", "lifecycle_status"]
+            return ["agent|created_at", "agent|lifecycle_status"]
         if "FROM memory_agent" in statement:
             selects.append(statement)
             assert "WHERE id IN (1,2,3,4)" in statement
@@ -135,10 +135,15 @@ def test_columns_uses_to_regclass_for_missing_table(monkeypatch):
 
     monkeypatch.setitem(env, "sql", fake_sql)
     cols = pump["columns"]("code")
+    assert len(queries) == 1
     assert "to_regclass('memory_code')" in queries[0]
     assert "::regclass" not in queries[0]
     assert "NULL AS date" in cols
     assert "NULL AS lifecycle_status" in cols
+    # Subsequent lookups across all categories reuse the single batched query.
+    for cat in pump["CATEGORIES"]:
+        pump["columns"](cat)
+    assert len(queries) == 1
 
 
 def test_install_seed_partial_schema(tmp_path, monkeypatch):
@@ -153,9 +158,12 @@ def test_install_seed_partial_schema(tmp_path, monkeypatch):
         if "to_regclass('memory_" in statement and "IS NOT NULL" in statement:
             return []
         if "pg_attribute" in statement:
-            if "memory_emails" in statement:
-                return ["id", "document", "created_at", "updated_at"]
-            return []
+            return [
+                "emails|id",
+                "emails|document",
+                "emails|created_at",
+                "emails|updated_at",
+            ]
         return []
 
     monkeypatch.setitem(env, "sql", fake_sql)
@@ -285,7 +293,14 @@ def test_process_batch_fallback_and_invalid_event_isolation(monkeypatch):
         if "hub_pending p" in statement:
             return list(map(json.dumps, events))
         if "pg_attribute" in statement:
-            return ["created_at", "date", "lifecycle_status"]
+            return [
+                "agent|created_at",
+                "agent|date",
+                "agent|lifecycle_status",
+                "emails|created_at",
+                "emails|date",
+                "emails|lifecycle_status",
+            ]
         if "FROM memory_agent" in statement:
             selects.append(statement)
             if "WHERE id IN (" in statement:
@@ -350,10 +365,10 @@ def test_history_batches_inactive_updates(tmp_path, monkeypatch):
     ]
 
     def sql(statement):
-        if "FROM unnest(" in statement and "hub_pending" in statement:
+        if "SELECT DISTINCT category FROM hub_pending" in statement:
             return ["agent"]
         if "pg_attribute" in statement:
-            return ["created_at", "lifecycle_status"]
+            return ["agent|created_at", "agent|lifecycle_status"]
         if "LEFT JOIN memory_agent" in statement:
             return [json.dumps(r) for r in rows]
         written.append(statement)
@@ -407,14 +422,14 @@ def test_history_defers_failed_batch_and_process_isolates_poison_row(
         return {int(r.strip()) for r in inner.split(",") if r.strip()}
 
     def sql(statement):
-        if "FROM unnest(" in statement and "hub_pending" in statement:
+        if "SELECT DISTINCT category FROM hub_pending" in statement:
             return [
                 cat
                 for cat in pump["CATEGORIES"]
                 if any(r["category"] == cat and r["historical"] for r in pending)
             ]
         if "pg_attribute" in statement:
-            return ["created_at", "lifecycle_status"]
+            return ["agent|created_at", "agent|lifecycle_status"]
         if "LEFT JOIN memory_agent" in statement:
             limit = int(statement.rsplit("LIMIT ", 1)[1])
             window = sorted(
@@ -519,8 +534,8 @@ def test_history_subprocess_budget_and_category_order(tmp_path, monkeypatch):
     monkeypatch.setitem(env, "sql", empty_sql)
     assert pump["history"](tmp_path, 1000) == 0
     assert len(empty_queries) == 1
-    assert "FROM unnest(" in empty_queries[0]
-    assert "EXISTS" in empty_queries[0]
+    assert "SELECT DISTINCT category FROM hub_pending" in empty_queries[0]
+    assert "EXISTS" not in empty_queries[0]
     assert "due <= now()" in empty_queries[0]
     assert not any("pg_attribute" in q or "LEFT JOIN" in q for q in empty_queries)
 
@@ -535,11 +550,15 @@ def test_history_subprocess_budget_and_category_order(tmp_path, monkeypatch):
 
     def active_sql(statement):
         active_queries.append(statement)
-        if "FROM unnest(" in statement and "hub_pending" in statement:
+        if "SELECT DISTINCT category FROM hub_pending" in statement:
             # Return categories in reverse order to verify CATEGORIES ordering is preserved.
             return list(reversed(pump["CATEGORIES"]))
         if "pg_attribute" in statement:
-            return ["created_at", "lifecycle_status"]
+            return [
+                line
+                for cat in pump["CATEGORIES"]
+                for line in (f"{cat}|created_at", f"{cat}|lifecycle_status")
+            ]
         if "LEFT JOIN memory_" in statement:
             cat = statement.split("LEFT JOIN memory_", 1)[1].split()[0]
             fetched_cats.append(cat)
@@ -560,29 +579,29 @@ def test_history_subprocess_budget_and_category_order(tmp_path, monkeypatch):
         return []
 
     monkeypatch.setitem(env, "sql", active_sql)
-    # Warm columns cache (steady-state behavior across rounds).
+    # Warm columns cache (single batched pg_attribute query across all 5 categories).
     for cat in pump["CATEGORIES"]:
         pump["columns"](cat)
+    assert sum(1 for q in active_queries if "pg_attribute" in q) == 1
     active_queries.clear()
 
     assert pump["history"](tmp_path, 1000) == len(pump["CATEGORIES"])
     assert len(active_queries) == 1 + 2 * len(pump["CATEGORIES"])
     assert fetched_cats == list(pump["CATEGORIES"])
-    assert sum(1 for q in active_queries if "FROM unnest(" in q) == 1
+    assert sum(1 for q in active_queries if "SELECT DISTINCT category FROM hub_pending" in q) == 1
     assert not any(q.lstrip().startswith("SELECT 1 FROM hub_pending") for q in active_queries)
 
-    # 3. Partial backlog skips absent categories without calling columns(cat) or LEFT JOIN.
+    # 3. Partial backlog skips absent categories' LEFT JOIN fetches.
     pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
     env = pump["history"].__globals__
     partial_queries = []
 
     def partial_sql(statement):
         partial_queries.append(statement)
-        if "FROM unnest(" in statement and "hub_pending" in statement:
+        if "SELECT DISTINCT category FROM hub_pending" in statement:
             return ["emails"]
         if "pg_attribute" in statement:
-            assert "memory_emails" in statement
-            return ["created_at", "lifecycle_status"]
+            return ["emails|created_at", "emails|lifecycle_status"]
         if "LEFT JOIN memory_emails" in statement:
             return [
                 json.dumps(
@@ -601,8 +620,9 @@ def test_history_subprocess_budget_and_category_order(tmp_path, monkeypatch):
 
     monkeypatch.setitem(env, "sql", partial_sql)
     assert pump["history"](tmp_path, 1000) == 1
+    assert sum(1 for q in partial_queries if "pg_attribute" in q) == 1
     assert not any(
-        f"memory_{cat}" in q
+        f"LEFT JOIN memory_{cat}" in q
         for q in partial_queries
         for cat in pump["CATEGORIES"]
         if cat != "emails"
@@ -644,7 +664,14 @@ def test_process_100_events_subprocess_budget(monkeypatch):
             )
         if "pg_attribute" in stmt:
             return subprocess.CompletedProcess(
-                cmd, 0, "created_at\ndate\nlifecycle_status\ntitle\n"
+                cmd,
+                0,
+                "\n".join(
+                    f"{c}|{col}"
+                    for c in categories
+                    for col in ("created_at", "date", "lifecycle_status", "title")
+                )
+                + "\n",
             )
         if "FROM memory_" in stmt:
             cat = stmt.split("FROM memory_")[1].split()[0]
@@ -857,9 +884,14 @@ def test_reconcile_triggers_attaches_and_backfills_missing_table(monkeypatch, ca
         if "FROM unnest(" in statement:
             return ["code", "documents"]
         if "pg_attribute" in statement:
-            if "memory_code" in statement:
-                return ["id", "document", "lifecycle_status"]
-            return ["id", "document", "created_at"]
+            return [
+                "code|id",
+                "code|document",
+                "code|lifecycle_status",
+                "documents|id",
+                "documents|document",
+                "documents|created_at",
+            ]
         return []
 
     monkeypatch.setitem(env, "sql", fake_sql)
@@ -903,7 +935,7 @@ def test_main_reconciles_triggers_before_draining(tmp_path, monkeypatch, capsys)
             order.append("reconcile_check")
             return ["code"]
         if "pg_attribute" in statement:
-            return ["id", "document", "lifecycle_status"]
+            return ["code|id", "code|document", "code|lifecycle_status"]
         if "CREATE OR REPLACE TRIGGER hub_change_event" in statement:
             order.append("reconcile_apply_code")
             return []
@@ -948,7 +980,14 @@ def test_reconcile_triggers_isolates_per_table_lock_timeout(monkeypatch, capsys)
         if "FROM unnest(" in statement:
             return ["code", "documents"]
         if "pg_attribute" in statement:
-            return ["id", "document", "lifecycle_status"]
+            return [
+                "code|id",
+                "code|document",
+                "code|lifecycle_status",
+                "documents|id",
+                "documents|document",
+                "documents|lifecycle_status",
+            ]
         if "CREATE OR REPLACE TRIGGER hub_change_event" in statement:
             if "memory_code" in statement:
                 attempted.append("code")
@@ -978,18 +1017,21 @@ def test_reconcile_triggers_isolates_per_table_lock_timeout(monkeypatch, capsys)
 def test_reconcile_triggers_isolates_columns_lookup_failure(monkeypatch, capsys):
     pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
     env = pump["reconcile_triggers"].__globals__
+    attr_calls = 0
 
     def fake_sql(statement):
+        nonlocal attr_calls
         if "FROM unnest(" in statement:
             return ["code", "documents"]
         if "pg_attribute" in statement:
-            if "memory_code" in statement:
+            attr_calls += 1
+            if attr_calls == 1:
                 raise subprocess.CalledProcessError(
                     1,
                     ["docker", "exec", "-i", "memory-db", "sh", "-ec", "psql"],
                     stderr="ERROR:  relation memory_code does not exist\n",
                 )
-            return ["id", "document"]
+            return ["documents|id", "documents|document"]
         return []
 
     monkeypatch.setitem(env, "sql", fake_sql)
@@ -1030,7 +1072,14 @@ def test_main_drains_after_reconcile_trigger_timeout(tmp_path, monkeypatch, caps
             order.append("reconcile_check")
             return ["code", "documents"]
         if "pg_attribute" in statement:
-            return ["id", "document", "lifecycle_status"]
+            return [
+                "code|id",
+                "code|document",
+                "code|lifecycle_status",
+                "documents|id",
+                "documents|document",
+                "documents|lifecycle_status",
+            ]
         if "CREATE OR REPLACE TRIGGER hub_change_event" in statement:
             if "memory_code" in statement:
                 order.append("reconcile_timeout_code")
@@ -1196,7 +1245,7 @@ def test_process_batches_radar_scan_by_item_limit(monkeypatch):
         if "hub_pending p" in statement:
             return list(map(json.dumps, events))
         if "pg_attribute" in statement:
-            return ["created_at", "lifecycle_status"]
+            return ["agent|created_at", "agent|lifecycle_status"]
         if "FROM memory_agent" in statement:
             return [
                 json.dumps(
@@ -1244,7 +1293,7 @@ def test_process_batches_radar_scan_by_payload_bytes(monkeypatch):
         if "hub_pending p" in statement:
             return list(map(json.dumps, events))
         if "pg_attribute" in statement:
-            return ["created_at", "lifecycle_status", "title"]
+            return ["documents|created_at", "documents|lifecycle_status", "documents|title"]
         if "FROM memory_documents" in statement:
             return [
                 json.dumps(
@@ -1294,7 +1343,7 @@ def test_process_radar_scan_chunk_failure_falls_back_per_item(monkeypatch):
         if "hub_pending p" in statement:
             return list(map(json.dumps, events))
         if "pg_attribute" in statement:
-            return ["created_at", "lifecycle_status"]
+            return ["agent|created_at", "agent|lifecycle_status"]
         if "FROM memory_agent" in statement:
             return [
                 json.dumps(
@@ -1391,7 +1440,7 @@ def test_process_and_research_reuse_pooled_connections_over_loopback(monkeypatch
             if "hub_pending p" in statement:
                 return list(map(json.dumps, events))
             if "pg_attribute" in statement:
-                return ["created_at", "lifecycle_status"]
+                return ["agent|created_at", "agent|lifecycle_status"]
             if "FROM memory_agent" in statement:
                 return [
                     json.dumps(
