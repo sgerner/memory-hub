@@ -17,6 +17,13 @@ MAX_OUTPUT = 1024 * 1024
 SAFE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 TERMINAL = {"done", "completed", "complete", "closed", "cancelled", "canceled",
             "archived", "accepted", "decided", "rejected"}
+_TRUSTED_SQL = (
+    "SELECT title,due_date,status,evidence_json,metadata_json FROM work_items "
+    f"WHERE status NOT IN ({', '.join(repr(s) for s in sorted(TERMINAL))}) "
+    "OR instr(evidence_json, 'task') > 0 "
+    "OR instr(evidence_json, 'mindwtr') > 0 "
+    "OR instr(metadata_json, 'mindwtr') > 0"
+)
 INVALID = (ValueError, TypeError, KeyError, OverflowError, RecursionError, AttributeError)
 
 # This program is a constant, including the directory and file selection.
@@ -118,18 +125,22 @@ def _load_cache(cache_path: Path, stat_key: str):
     return None
 
 
-def _save_cache(cache_path: Path, stat_key: str, rows) -> None:
+def _write_json_atomic(cache_path: Path, payload: dict) -> None:
     tmp_path = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
     try:
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"stat": stat_key, "rows": rows}, handle)
+            json.dump(payload, handle)
         os.replace(tmp_path, cache_path)
     except OSError:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _save_cache(cache_path: Path, stat_key: str, rows) -> None:
+    _write_json_atomic(cache_path, {"stat": stat_key, "rows": rows})
 
 
 def _read():
@@ -165,25 +176,92 @@ def _title(text):
     return " ".join(text.split())[:300]
 
 
+def _trusted_cache_path(path: Path) -> Path:
+    return path.with_name(f".{path.name}.trusted-cache.json")
+
+
+def _trusted_stat(path: Path):
+    try:
+        db_st = os.stat(path)
+    except OSError:
+        return None
+    wal_path = path.with_name(f"{path.name}-wal")
+    try:
+        wal_st = os.stat(wal_path)
+        wal_part = f"{wal_st.st_ino}:{wal_st.st_mtime_ns}:{wal_st.st_size}" if wal_st.st_size else "none"
+    except FileNotFoundError:
+        wal_part = "none"
+    except OSError:
+        return None
+    return f"{db_st.st_ino}:{db_st.st_mtime_ns}:{db_st.st_size}|{wal_part}"
+
+
+def _load_trusted_cache(cache_path: Path, stat_key: str):
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("stat") != stat_key:
+        return None
+    raw_links = payload.get("links")
+    raw_titles = payload.get("titles")
+    if not isinstance(raw_links, list) or not isinstance(raw_titles, list):
+        return None
+    if not all(isinstance(item, str) for item in raw_links):
+        return None
+    titles = set()
+    for entry in raw_titles:
+        if (
+            not isinstance(entry, list)
+            or len(entry) != 2
+            or not isinstance(entry[0], str)
+            or (entry[1] is not None and not isinstance(entry[1], str))
+        ):
+            return None
+        titles.add((entry[0], entry[1]))
+    return set(raw_links), titles
+
+
+def _save_trusted_cache(cache_path: Path, stat_key: str, links, titles) -> None:
+    payload = {
+        "stat": stat_key,
+        "links": sorted(links),
+        "titles": [
+            [title, due]
+            for title, due in sorted(titles, key=lambda item: (item[0], "" if item[1] is None else item[1]))
+        ],
+    }
+    _write_json_atomic(cache_path, payload)
+
+
 def _trusted(path):
+    path = Path(path)
     links, titles = set(), set()
     if not path.exists():
         return links, titles
+    cache_path = _trusted_cache_path(path)
+    stat_before = _trusted_stat(path)
+    if stat_before is not None:
+        cached = _load_trusted_cache(cache_path, stat_before)
+        if cached is not None:
+            return cached
     with closing(sqlite3.connect(path.absolute().as_uri()+"?mode=ro", uri=True, timeout=2)) as db:
-        for title, due, status, evidence, metadata in db.execute(
-            "SELECT title,due_date,status,evidence_json,metadata_json FROM work_items"
-        ):
+        for title, due, status, evidence, metadata in db.execute(_TRUSTED_SQL):
             if status not in TERMINAL:
                 titles.add((_title(title).casefold(), due[:10] if due else None))
-            for ref in json.loads(evidence):
-                if isinstance(ref, dict):
-                    ref = f"{ref.get('category')}:{ref.get('id')}"
-                if isinstance(ref, str) and ref.startswith(("task:", "mindwtr:")):
-                    links.add(ref.partition(":")[2])
-            meta = json.loads(metadata)
-            for field in ("mindwtr_id", "mindwtr_task_id"):
-                if field in meta:
-                    links.add(str(meta[field]))
+            if evidence and ("task" in evidence or "mindwtr" in evidence):
+                for ref in json.loads(evidence):
+                    if isinstance(ref, dict):
+                        ref = f"{ref.get('category')}:{ref.get('id')}"
+                    if isinstance(ref, str) and ref.startswith(("task:", "mindwtr:")):
+                        links.add(ref.partition(":")[2])
+            if metadata and "mindwtr" in metadata:
+                meta = json.loads(metadata)
+                for field in ("mindwtr_id", "mindwtr_task_id"):
+                    if field in meta:
+                        links.add(str(meta[field]))
+    if stat_before is not None and _trusted_stat(path) == stat_before:
+        _save_trusted_cache(cache_path, stat_before, links, titles)
     return links, titles
 
 
