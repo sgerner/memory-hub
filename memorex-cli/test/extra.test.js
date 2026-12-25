@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -316,4 +316,27 @@ test("inferredProject caches git project lookups and negative null results by cw
   resetInferredProjectCache();
   assert.equal(inferredProject(dirA), null);
   assert.equal(inferredProject(dirB), path.basename(dirB));
+
+  // Works from nested subdirectories inside a .git directory repo.
+  const nested = path.join(dirB, "packages", "app");
+  await mkdir(nested, { recursive: true });
+  assert.equal(inferredProject(nested), path.basename(dirB));
+});
+
+test("inferredProject falls back to git for worktree .git pointer files", async (t) => {
+  const repoDir = await mkdtemp(path.join(os.tmpdir(), "memorex-wt-repo-"));
+  const wtParent = await mkdtemp(path.join(os.tmpdir(), "memorex-wt-parent-"));
+  const wtDir = path.join(wtParent, "feature-branch");
+  t.after(async () => {
+    resetInferredProjectCache();
+    await rm(repoDir, { recursive: true, force: true });
+    await rm(wtParent, { recursive: true, force: true });
+  });
+
+  await execFileAsync("git", ["init", "-q", repoDir]);
+  await execFileAsync("git", ["-C", repoDir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-q", "-m", "init"]);
+  await execFileAsync("git", ["-C", repoDir, "worktree", "add", "-q", "-b", "wt", wtDir]);
+
+  resetInferredProjectCache();
+  assert.equal(inferredProject(wtDir), "feature-branch");
 });

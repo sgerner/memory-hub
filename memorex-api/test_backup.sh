@@ -122,6 +122,9 @@ EOF
 cat > "$RUN_DIR/bin/pg_dump" <<'EOF'
 #!/bin/sh
 set -eu
+if [ -n "${PG_DUMP_ARGS_FILE:-}" ]; then
+  printf '%s\n' "$@" > "$PG_DUMP_ARGS_FILE"
+fi
 out_dir=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -960,5 +963,49 @@ for absent in omitted_paths:
     assert absent not in file_members, absent
     assert absent not in manifest_paths, absent
 PY
+
+# Verify default --compress=1 and custom BACKUP_DB_COMPRESS override
+COMPRESS_DIR="$RUN_DIR/compress-check"
+mkdir -p "$COMPRESS_DIR/backups" "$COMPRESS_DIR/status" "$COMPRESS_DIR/settings"
+printf '{"api_key":"compress-secret"}\n' > "$COMPRESS_DIR/settings/secrets.json"
+
+DEFAULT_ARGS_FILE="$COMPRESS_DIR/default-pg-dump.args"
+PATH="$RUN_DIR/bin:$PATH" \
+  PG_DUMP_ARGS_FILE="$DEFAULT_ARGS_FILE" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$COMPRESS_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$COMPRESS_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+  STATUS_PATH="$COMPRESS_DIR/status/backup.json" \
+  PGPASSWORD="inert-test-password" \
+  /bin/sh "$BACKUP_SCRIPT"
+
+if ! grep -qx -- '--compress=1' "$DEFAULT_ARGS_FILE"; then
+  printf 'FAIL: expected default pg_dump arg --compress=1, got:\n' >&2
+  cat "$DEFAULT_ARGS_FILE" >&2
+  exit 1
+fi
+
+CUSTOM_ARGS_FILE="$COMPRESS_DIR/custom-pg-dump.args"
+PATH="$RUN_DIR/bin:$PATH" \
+  PG_DUMP_ARGS_FILE="$CUSTOM_ARGS_FILE" \
+  BACKUP_DB_COMPRESS="zstd:1" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$COMPRESS_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$COMPRESS_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+  STATUS_PATH="$COMPRESS_DIR/status/backup.json" \
+  PGPASSWORD="inert-test-password" \
+  /bin/sh "$BACKUP_SCRIPT"
+
+if ! grep -qx -- '--compress=zstd:1' "$CUSTOM_ARGS_FILE"; then
+  printf 'FAIL: expected custom pg_dump arg --compress=zstd:1, got:\n' >&2
+  cat "$CUSTOM_ARGS_FILE" >&2
+  exit 1
+fi
 
 printf 'PASS: backup permissions, ownership handoff, mail-journal integration, worker recovery allowlist, and transactional rollback verified\n'

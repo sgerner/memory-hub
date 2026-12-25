@@ -51,8 +51,11 @@ remove the INBOX label -- Gmail has no separate Archive folder by
 default); otherwise ``ArchiveNotConfiguredError`` and nothing changes.
 """
 import contextlib
+import hashlib
 import heapq
 import re
+import threading
+import time
 
 try:
     import ingest_emails as worker
@@ -73,6 +76,30 @@ except Exception:  # pragma: no cover - imapclient is a worker requirement.
 # Patch point mirroring ingest_emails.IMAPClient. Tests in this codebase
 # patch either module's IMAPClient; _imap_client_factory() honours both.
 IMAPClient = _REAL_IMAPCLIENT
+_REAL_OPEN_IMAP_CLIENT = getattr(worker, "open_imap_client", None)
+
+_POOL_MAX_IDLE_PER_KEY = 2
+_POOL_IDLE_TTL_SECONDS = 45.0
+_IMAP_POOL = {}
+_IMAP_POOL_LOCK = threading.Lock()
+
+
+def _close_imap_connection(ctx, client, entered):
+    try:
+        if entered and hasattr(ctx, "__exit__"):
+            ctx.__exit__(None, None, None)
+        elif hasattr(client, "logout"):
+            client.logout()
+    except Exception:
+        pass
+
+
+def close_pooled_connections():
+    with _IMAP_POOL_LOCK:
+        to_close = [entry for bucket in _IMAP_POOL.values() for entry in bucket]
+        _IMAP_POOL.clear()
+    for _last_used, client, ctx, entered in to_close:
+        _close_imap_connection(ctx, client, entered)
 
 __all__ = [
     "Provider",
@@ -302,41 +329,111 @@ class Provider:
             raise ProviderError("IMAP client is unavailable")
         open_client = getattr(worker, "open_imap_client", None)
         validate = getattr(worker, "validate_imap_host", None)
-        try:
-            timeout = float(getattr(worker, "IMAP_TIMEOUT_SECONDS", 30))
-            use_ssl = _parse_bool(self._account.get("ssl"), True)
-            if callable(open_client):
-                ctx = open_client(
-                    self._host, self._port,
-                    ssl=use_ssl, timeout=timeout, client_factory=factory)
-            else:
-                host = validate(self._host, self._port) if callable(validate) else self._host
-                ctx = factory(
-                    host, port=self._port,
-                    ssl=use_ssl, timeout=timeout)
-        except ProviderError:
-            raise
-        except Exception as error:
-            raise ProviderError(self._sanitize(error)) from error
+        timeout = float(getattr(worker, "IMAP_TIMEOUT_SECONDS", 30))
+        use_ssl = _parse_bool(self._account.get("ssl"), True)
+        use_pool = (
+            _REAL_IMAPCLIENT is not None
+            and factory is _REAL_IMAPCLIENT
+            and _REAL_OPEN_IMAP_CLIENT is not None
+            and open_client is _REAL_OPEN_IMAP_CLIENT
+        )
+        pool_key = None
+        if use_pool:
+            pw_digest = hashlib.sha256(self._password.encode("utf-8")).hexdigest()
+            pool_key = (self._name, self._host, self._port, self._user, use_ssl, pw_digest)
+
+        ctx = client = None
         entered = False
-        client = ctx
-        try:
-            if hasattr(ctx, "__enter__"):
-                client = ctx.__enter__()
-                entered = True
+        if use_pool:
+            while True:
+                now = time.monotonic()
+                expired = []
+                candidate = None
+                with _IMAP_POOL_LOCK:
+                    bucket = _IMAP_POOL.get(pool_key)
+                    if bucket:
+                        fresh = []
+                        for item in bucket:
+                            if now - item[0] > _POOL_IDLE_TTL_SECONDS:
+                                expired.append(item)
+                            else:
+                                fresh.append(item)
+                        if fresh:
+                            candidate = fresh.pop()
+                            if fresh:
+                                _IMAP_POOL[pool_key] = fresh
+                            else:
+                                _IMAP_POOL.pop(pool_key, None)
+                        else:
+                            _IMAP_POOL.pop(pool_key, None)
+                for _ts, exp_client, exp_ctx, exp_entered in expired:
+                    _close_imap_connection(exp_ctx, exp_client, exp_entered)
+                if candidate is None:
+                    break
+                _ts, cand_client, cand_ctx, cand_entered = candidate
+                try:
+                    cand_client.noop()
+                except Exception:
+                    _close_imap_connection(cand_ctx, cand_client, cand_entered)
+                    continue
+                ctx, client, entered = cand_ctx, cand_client, cand_entered
+                break
+
+        if client is None:
             try:
-                client.login(self._user, self._password)
+                if callable(open_client):
+                    ctx = open_client(
+                        self._host, self._port,
+                        ssl=use_ssl, timeout=timeout, client_factory=factory)
+                else:
+                    host = validate(self._host, self._port) if callable(validate) else self._host
+                    ctx = factory(
+                        host, port=self._port,
+                        ssl=use_ssl, timeout=timeout)
+            except ProviderError:
+                raise
             except Exception as error:
                 raise ProviderError(self._sanitize(error)) from error
-            yield client
-        finally:
+            client = ctx
             try:
-                if entered and hasattr(ctx, "__exit__"):
-                    ctx.__exit__(None, None, None)
-                elif hasattr(client, "logout"):
-                    client.logout()
-            except Exception:
-                pass
+                if hasattr(ctx, "__enter__"):
+                    client = ctx.__enter__()
+                    entered = True
+                try:
+                    client.login(self._user, self._password)
+                except Exception as error:
+                    raise ProviderError(self._sanitize(error)) from error
+            except BaseException:
+                _close_imap_connection(ctx, client, entered)
+                raise
+
+        failed = False
+        try:
+            yield client
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if use_pool and not failed:
+                now = time.monotonic()
+                to_close = []
+                with _IMAP_POOL_LOCK:
+                    bucket = _IMAP_POOL.setdefault(pool_key, [])
+                    fresh = []
+                    for item in bucket:
+                        if now - item[0] > _POOL_IDLE_TTL_SECONDS:
+                            to_close.append(item)
+                        else:
+                            fresh.append(item)
+                    if len(fresh) < _POOL_MAX_IDLE_PER_KEY:
+                        fresh.append((now, client, ctx, entered))
+                    else:
+                        to_close.append((now, client, ctx, entered))
+                    _IMAP_POOL[pool_key] = fresh
+                for _ts, old_client, old_ctx, old_entered in to_close:
+                    _close_imap_connection(old_ctx, old_client, old_entered)
+            else:
+                _close_imap_connection(ctx, client, entered)
 
     def _sanitize(self, error):
         fn = getattr(worker, "sanitize_worker_error", None)

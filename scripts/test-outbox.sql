@@ -25,6 +25,28 @@ BEGIN
     IF idx_def NOT LIKE '%(category, revision)%' OR idx_def !~* 'WHERE \(?historical\)?$' THEN
         RAISE EXCEPTION 'Unexpected definition for hub_historical_cat_rev: %', idx_def;
     END IF;
+    SELECT indexdef INTO idx_def
+    FROM pg_indexes
+    WHERE schemaname = current_schema()
+      AND tablename = 'hub_pending'
+      AND indexname = 'hub_historical_ready_cat_rev';
+    IF idx_def IS NULL THEN
+        RAISE EXCEPTION 'Missing partial index hub_historical_ready_cat_rev on hub_pending';
+    END IF;
+    IF idx_def NOT LIKE '%(category, due, revision)%' OR idx_def !~* 'historical' OR idx_def !~* 'attempts\s*=\s*0' THEN
+        RAISE EXCEPTION 'Unexpected definition for hub_historical_ready_cat_rev: %', idx_def;
+    END IF;
+    SELECT indexdef INTO idx_def
+    FROM pg_indexes
+    WHERE schemaname = current_schema()
+      AND tablename = 'hub_pending'
+      AND indexname = 'hub_live_pending_due';
+    IF idx_def IS NULL THEN
+        RAISE EXCEPTION 'Missing partial index hub_live_pending_due on hub_pending';
+    END IF;
+    IF idx_def NOT LIKE '%(due, attempts)%' OR idx_def !~* 'NOT\s+historical' THEN
+        RAISE EXCEPTION 'Unexpected definition for hub_live_pending_due: %', idx_def;
+    END IF;
 END $$;
 INSERT INTO memory_agent(document) VALUES ('one');
 BEGIN;

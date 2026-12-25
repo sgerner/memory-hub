@@ -709,6 +709,7 @@ def test_schema_migration_adds_asof_order_index_without_orphan_repair(
 
     with sqlite3.connect(path) as db:
         db.execute("DROP INDEX chronicle_asof_order")
+    chronicle._INITIALIZED.clear()
 
     def fail_orphan_repair(_db):
         raise AssertionError("_full_orphan_repair should not run")
@@ -849,6 +850,7 @@ def test_schema_migration_runs_initial_orphan_scan(tmp_path):
         db.execute("DROP TRIGGER chronicle_assertions_after_delete")
         db.execute("DROP TABLE chronicle_dirty_slots")
         db.execute("DELETE FROM records WHERE id=?", (second["id"],))
+    chronicle._INITIALIZED.clear()
 
     result = chronicle.run(
         path, "one", "history", {"subject": "Atlas", "predicate": "owner"}
@@ -1152,6 +1154,9 @@ def test_chronicle_upgrades_legacy_v0_shared_atlas_database(tmp_path, monkeypatc
         db.execute("DROP INDEX entities_active_name")
         db.execute("PRAGMA user_version = 0")
         db.commit()
+
+    atlas._INITIALIZED.clear()
+    chronicle._INITIALIZED.clear()
 
     def fail_orphan_repair(_db):
         raise AssertionError("_full_orphan_repair should not run")
@@ -1612,6 +1617,7 @@ def test_schema_migration_adds_predicate_and_recorded_at_indexes_without_orphan_
     with sqlite3.connect(path) as db:
         db.execute("DROP INDEX chronicle_predicate_asof_order")
         db.execute("DROP INDEX chronicle_recorded_at")
+    chronicle._INITIALIZED.clear()
 
     def fail_orphan_repair(_db):
         raise AssertionError("_full_orphan_repair should not run")

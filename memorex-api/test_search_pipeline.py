@@ -1611,7 +1611,7 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertIn(expected_projection, sql)
         self.assertNotIn("to_jsonb(t)", sql)
         self.assertNotIn("t.embedding", sql)
-        self.assertIn("WHERE LOWER(t.needs_enrichment) = LOWER(%s)", sql)
+        self.assertIn("WHERE LOWER(COALESCE(t.needs_enrichment, 'false')) IN ('true', '1', 'yes')", sql)
 
         info_schema_queries = [q for q, _ in cursor.executed if "information_schema.columns" in q]
         self.assertEqual(len(info_schema_queries), 1)
@@ -2725,11 +2725,11 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertEqual(response["memories"][0]["id"], 5)
         select_sql, select_params = cur.executed[-1]
         self.assertIn(
-            "WHERE LOWER(t.needs_enrichment) = LOWER(%s) AND (t.lifecycle_status IS NULL OR t.lifecycle_status = 'active')",
+            "WHERE LOWER(COALESCE(t.needs_enrichment, 'false')) IN ('true', '1', 'yes') AND (t.lifecycle_status IS NULL OR t.lifecycle_status = 'active')",
             select_sql,
         )
         self.assertLess(select_sql.index("lifecycle_status"), select_sql.index("ORDER BY id DESC LIMIT %s OFFSET %s"))
-        self.assertEqual(select_params, ["true", 10, 20])
+        self.assertEqual(select_params, [10, 20])
 
     def test_get_memories_endpoint_handles_missing_lifecycle_column_and_default_unfiltered(self):
         cur_missing_col = FakeCursor(
@@ -4550,6 +4550,7 @@ def test_search_runs_vector_and_lexical_in_parallel_and_falls_back_when_headroom
     ]
 
     # 2. Single-connection fallback when pool headroom is exhausted (small pool)
+    main.search_cache.clear()
     cursor_traces.clear()
     small_pool = _TrackedPool(use_barrier=False)
     with (
@@ -4575,6 +4576,7 @@ def test_search_runs_vector_and_lexical_in_parallel_and_falls_back_when_headroom
     assert any("SAVEPOINT lexical_search" in s for s in cursor_traces[0])
 
     # 3. Single-connection fallback when all parallel lexical slots are already occupied
+    main.search_cache.clear()
     cursor_traces.clear()
     busy_pool = _TrackedPool(use_barrier=False)
     with (
@@ -4924,7 +4926,7 @@ def test_search_parallel_lexical_syntax_error_isolation():
 
 class TestTwoStageSearchHydration(unittest.TestCase):
     def test_reranker_document_max_chars_default_and_clamping(self):
-        self.assertEqual(main.RERANKER_DOCUMENT_MAX_CHARS, 3000)
+        self.assertEqual(main.RERANKER_DOCUMENT_MAX_CHARS, 1200)
         self.assertLessEqual(main.RERANKER_DOCUMENT_MAX_CHARS, main.SEARCH_DOCUMENT_MAX_CHARS)
         with (
             mock.patch.object(main, "SEARCH_DOCUMENT_MAX_CHARS", 2000),
@@ -5274,6 +5276,7 @@ class TestTwoStageSearchHydration(unittest.TestCase):
                 (None, True, 12000, 12000),
             ):
                 with self.subTest(mode=mode, document_max_chars=doc_max_chars):
+                    main.search_cache.clear()
                     hydration_queries: list[tuple[str, tuple]] = []
                     pool_state = {"active": 0, "peak": 0}
                     pool_lock = threading.Lock()
@@ -5402,5 +5405,214 @@ class TestTwoStageSearchHydration(unittest.TestCase):
                         self.assertNotIn("left(document", s2_sql)
                         self.assertEqual(s2_params, ([4, 2],))
                     self.assertEqual(main._parallel_lexical_slots_in_use, 0)
+
+
+class TestPr1PerformanceOptimizations(unittest.TestCase):
+    def setUp(self):
+        main.search_cache.clear()
+
+    def test_emails_hybrid_plan_uses_and_while_fallback_preserves_or(self):
+        cols = {"id", "document", "document_tsv", "embedding", "created_at"}
+        hybrid = main._build_category_search_plan(
+            category="emails",
+            table_name="memory_emails",
+            existing_cols=cols,
+            lexical_ready=True,
+            query_text="invoice april payment",
+            emb_str="[0.1,0.2]",
+            limit=10,
+            metadata=None,
+        )
+        self.assertEqual(hybrid.lexical_params[0], "invoice:* & april:* & payment:*")
+
+        hybrid_long = main._build_category_search_plan(
+            category="emails",
+            table_name="memory_emails",
+            existing_cols=cols,
+            lexical_ready=True,
+            query_text="aaa bbb ccccc dddddddd eeeeee",
+            emb_str="[0.1,0.2]",
+            limit=10,
+            metadata=None,
+        )
+        self.assertEqual(hybrid_long.lexical_params[0], "dddddddd:* & eeeeee:* & ccccc:*")
+
+        fallback = main._build_category_search_plan(
+            category="emails",
+            table_name="memory_emails",
+            existing_cols=cols,
+            lexical_ready=True,
+            query_text="invoice april payment",
+            emb_str="",
+            limit=10,
+            metadata=None,
+        )
+        self.assertEqual(fallback.lexical_params[0], "invoice:* | april:* | payment:*")
+
+    def test_metadata_projection_chunks_over_40_columns_with_jsonb_strip_nulls(self):
+        cols = {"id", "document", "embedding", *(f"c{i:03d}" for i in range(105))}
+        proj = main.metadata_projection_for_columns(cols, "t")
+        self.assertTrue(proj.startswith("jsonb_strip_nulls("))
+        self.assertTrue(proj.endswith(") AS metadata"))
+        self.assertEqual(proj.count("jsonb_build_object("), 3)
+        self.assertEqual(proj.count(" || "), 2)
+        self.assertNotIn("embedding", proj)
+
+    def test_search_caches_single_category_and_caps_ef_search(self):
+        headers = {"Authorization": "Bearer test"}
+        client = TestClient(main.app)
+        seen_ef = []
+
+        def fake_search_category(cur, category, *args, **kwargs):
+            return [{"id": 1, "category": category, "score": 0.9, "created_at": "2026-01-01"}]
+
+        class RecordingCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=None):
+                if "SET LOCAL hnsw.ef_search" in sql:
+                    seen_ef.append(sql)
+                self._rows = [{"id": 1, "document": "doc", "metadata": {}}]
+
+            def fetchall(self):
+                return list(self._rows)
+
+        class RecordingConn:
+            def cursor(self):
+                return RecordingCursor()
+
+        @contextmanager
+        def fake_db():
+            yield RecordingConn()
+
+        payload = {"query": "cached single", "category": "agent", "limit": 5, "ef_search": 9999, "explain": True}
+        with (
+            mock.patch.object(main, "get_db_connection", fake_db),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "search_category", side_effect=fake_search_category) as sc,
+            mock.patch.object(main, "table_search_metadata", return_value=({"id", "document"}, False)),
+            mock.patch.object(main, "reranker_model", None),
+        ):
+            r1 = client.post("/search", headers=headers, json=payload)
+            r2 = client.post("/search", headers=headers, json=payload)
+
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(sc.call_count, 1)
+        self.assertEqual(seen_ef, ["SET LOCAL hnsw.ef_search = 400"])
+        self.assertFalse(r1.json()["explanation"]["cache_hit"])
+        self.assertTrue(r2.json()["cache_hit"])
+        self.assertTrue(r2.json()["explanation"]["cache_hit"])
+
+    def test_rerank_candidates_sorts_and_passes_batch_size_for_sentence_transformers_model(self):
+        captured = {}
+
+        class FakeCrossEncoder:
+            __module__ = "sentence_transformers.cross_encoder"
+
+            def predict(self, pairs, batch_size=None, show_progress_bar=None):
+                captured["pairs"] = list(pairs)
+                captured["batch_size"] = batch_size
+                captured["show_progress_bar"] = show_progress_bar
+                return [float(len(doc)) for _, doc in pairs]
+
+        candidates = [
+            {"id": 1, "document": "x" * 50},
+            {"id": 2, "document": "y" * 10},
+            {"id": 3, "document": "z" * 30},
+        ]
+        with (
+            mock.patch.object(main, "reranker_model", FakeCrossEncoder()),
+            mock.patch.object(main, "RERANKER_BATCH_SIZE", 4),
+        ):
+            ranked = main.rerank_candidates("q", candidates, limit=3)
+
+        self.assertEqual([len(doc) for _, doc in captured["pairs"]], [10, 30, 50])
+        self.assertEqual(captured["batch_size"], 4)
+        self.assertIs(captured["show_progress_bar"], False)
+        self.assertEqual([r["id"] for r in ranked], [1, 3, 2])
+
+    def test_rerank_candidates_caps_sentence_transformers_pool_and_preserves_exact_name(self):
+        captured = {}
+        pre_slice = {}
+
+        class FakeCrossEncoder:
+            __module__ = "sentence_transformers.cross_encoder"
+
+            def predict(self, pairs, batch_size=None, show_progress_bar=None):
+                captured["pairs"] = list(pairs)
+                captured["batch_size"] = batch_size
+                captured["show_progress_bar"] = show_progress_bar
+                return [float(len(doc)) for _, doc in pairs]
+
+        def capture_pin(candidates, limit, pinned_ids=None):
+            pre_slice["candidates"] = list(candidates)
+            return original_pin(candidates, limit, pinned_ids=pinned_ids)
+
+        original_pin = main._pin_exact_names
+        candidates = [
+            {"id": idx, "document": f"{'a' * (idx + 1)}"}
+            for idx in range(10)
+        ]
+        # Mark a tail candidate as exact-name so it must be promoted into the scored slice.
+        candidates[8]["_exact_name"] = True
+        with (
+            mock.patch.object(main, "reranker_model", FakeCrossEncoder()),
+            mock.patch.object(main, "RERANKER_BATCH_SIZE", 2),
+            mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 4),
+            mock.patch.object(main, "_pin_exact_names", side_effect=capture_pin),
+        ):
+            ranked = main.rerank_candidates("q", candidates, limit=3)
+
+        # pool_size = max(limit=3, RERANKER_MAX_CANDIDATES=4) = 4:
+        # exact-name index 8 + top remaining indices 0, 1, 2 (length-sorted docs: 1, 2, 3, 9)
+        self.assertEqual([len(doc) for _, doc in captured["pairs"]], [1, 2, 3, 9])
+        self.assertEqual(captured["batch_size"], 2)
+        self.assertIs(captured["show_progress_bar"], False)
+        ordered = pre_slice["candidates"]
+        self.assertEqual([c["id"] for c in ordered], [8, 2, 1, 0, 3, 4, 5, 6, 7, 9])
+        for cand in ordered[:4]:
+            self.assertIn("cross_encoder_score", cand)
+        for cand in ordered[4:]:
+            self.assertNotIn("cross_encoder_score", cand)
+        self.assertEqual([r["id"] for r in ranked], [8, 2, 1])
+
+    def test_rerank_candidates_cap_respects_limit_larger_than_max_and_leaves_test_doubles_uncapped(self):
+        st_captured = {}
+        double_captured = {}
+
+        class FakeCrossEncoder:
+            __module__ = "sentence_transformers.cross_encoder"
+
+            def predict(self, pairs, batch_size=None, show_progress_bar=None):
+                st_captured["count"] = len(pairs)
+                return [float(len(doc)) for _, doc in pairs]
+
+        class PlainFakeReranker:
+            def predict(self, pairs):
+                double_captured["count"] = len(pairs)
+                return [float(len(doc)) for _, doc in pairs]
+
+        candidates_st = [{"id": idx, "document": "d" * (idx + 1)} for idx in range(8)]
+        candidates_double = [{"id": idx, "document": "d" * (idx + 1)} for idx in range(8)]
+        with (
+            mock.patch.object(main, "reranker_model", FakeCrossEncoder()),
+            mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 3),
+        ):
+            main.rerank_candidates("q", candidates_st, limit=5)
+
+        with (
+            mock.patch.object(main, "reranker_model", PlainFakeReranker()),
+            mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 3),
+        ):
+            main.rerank_candidates("q", candidates_double, limit=5)
+
+        self.assertEqual(st_captured["count"], 5)
+        self.assertEqual(double_captured["count"], 8)
+
 
 

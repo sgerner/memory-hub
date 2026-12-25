@@ -127,7 +127,7 @@ def _match(messages, mailboxes, coverage):
     return list(originals.values()), links, last_sent, uncertain
 
 
-def _proposals(key, links):
+def _proposals(key, links, sender_id):
     groups = defaultdict(list)
     for (original, dest), sent in links.items():
         groups[original.account, dest, original.sender].append((original, sent))
@@ -147,7 +147,7 @@ def _proposals(key, links):
         proposals[account, dest] = dict(
             routine_id=_token(key, "routine", account, dest), template=template,
             mailbox_id=mailbox_id(key, account), destination_id=destination_id(key, dest),
-            sender_ids=sorted({_token(key, "sender", account, m.sender) for m, _ in pairs}),
+            sender_ids=sorted({sender_id(account, m.sender) for m, _ in pairs}),
             days=len({m.date.date() for m, _ in pairs}), originals=len(pairs),
             last_seen=last.date.date().isoformat(), sample_source_id=sample.id,
             last_forward_source_id=last.id,
@@ -155,7 +155,7 @@ def _proposals(key, links):
     return proposals
 
 
-def _intakes(links, proposals, routes, lookup, start, key):
+def _intakes(links, proposals, proposal_senders, routes, lookup, start, sender_id):
     """Keep cleartext IDs local to the explicitly mapped company lookup."""
     by_company = defaultdict(list)
     if lookup:
@@ -163,7 +163,7 @@ def _intakes(links, proposals, routes, lookup, start, key):
             route = (m.account, dest)
             if (m.date >= start and route in proposals and FARIN.fullmatch(dest)
                     and routes.get(route)
-                    and _token(key, "sender", m.account, m.sender) in proposals[route]["sender_ids"]):
+                    and sender_id(m.account, m.sender) in proposal_senders[route]):
                 by_company[routes[route]].extend(f.mid for f in sent)
     states = {}
     for company, ids in by_company.items():
@@ -180,7 +180,7 @@ def _intakes(links, proposals, routes, lookup, start, key):
     return states
 
 
-def _replay(originals, links, proposals, states, key, routes, now, grace, last_sent, uncertain, coverage):
+def _replay(originals, links, proposals, proposal_senders, states, key, routes, now, grace, last_sent, uncertain, coverage, sender_id):
     scores = {str(k): dict(originals=0, forwarded=0, predicted=0, hits=0, misses=0,
                            unknowns=0, unconfirmed=0, grace=0) for k in (1, 2, 3)}
     actual, events = defaultdict(set), []
@@ -218,22 +218,30 @@ def _replay(originals, links, proposals, states, key, routes, now, grace, last_s
                 field = {"grace": "grace", "unknown": "unknowns", "unforwarded": "unconfirmed"}[absence]
                 score[field] += 1
 
-        for dest in sorted(actual[m] | {d for d, days in prior.items() if days >= 2}):
+        if len(reviews) == ROW_LIMIT and coverage["truncated"]:
+            continue
+        dests = sorted(actual[m] | {d for d, days in prior.items() if days >= 2})
+        if not dests:
+            continue
+        sender = sender_id(m.account, m.sender)
+        original_id = None
+        for dest in dests:
             route = (m.account, dest)
             proposal = proposals.get(route)
-            sender = _token(key, "sender", m.account, m.sender)
-            if not proposal or sender not in proposal["sender_ids"]:
+            if not proposal or sender not in proposal_senders[route]:
                 continue
             if len(reviews) == ROW_LIMIT:
                 coverage["truncated"] = True
                 break
+            if original_id is None:
+                original_id = _token(key, "original", m.account, m.mid)
             sent = links.get((m, dest), [])
             intake = min((states.get((routes.get(route), f.mid), "unknown") for f in sent),
                          key=INTAKE.index, default="unknown")
             status = ("observed" if intake == "unknown" else intake) if sent else absence
             reviews.append(dict(
                 routine_id=proposal["routine_id"], template=proposal["template"],
-                original_id=_token(key, "original", m.account, m.mid), sender_id=sender,
+                original_id=original_id, sender_id=sender,
                 source_id=m.id, forward_source_ids=[f.id for f in sent],
                 forward_ids=[_token(key, "forward", m.account, f.mid) for f in sent],
                 date=m.date.date().isoformat(), status=status, observed_forward=bool(sent),
@@ -268,11 +276,25 @@ def analyze(rows, *, key: bytes, mailboxes: dict[str, str], routes: dict[tuple[s
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
             coverage["skipped"] += 1
 
+    sender_cache = {}
+
+    def sender_id(account, sender):
+        cache_key = (account, sender)
+        token = sender_cache.get(cache_key)
+        if token is None:
+            token = _token(key, "sender", account, sender)
+            sender_cache[cache_key] = token
+        return token
+
     originals, links, last_sent, uncertain = _match(messages, mailboxes, coverage)
-    proposals = _proposals(key, links)
-    states = _intakes(links, proposals, routes, lookup, now - REPLAY, key)
-    reviews, scores = _replay(originals, links, proposals, states, key, routes, now, grace,
-                              last_sent, uncertain, coverage)
+    proposals = _proposals(key, links, sender_id)
+    proposal_senders = {
+        route: set(proposal["sender_ids"])
+        for route, proposal in proposals.items()
+    }
+    states = _intakes(links, proposals, proposal_senders, routes, lookup, now - REPLAY, sender_id)
+    reviews, scores = _replay(originals, links, proposals, proposal_senders, states, key, routes,
+                              now, grace, last_sent, uncertain, coverage, sender_id)
     return dict(proposals=list(proposals.values()), reviews=reviews, replay=scores, coverage=coverage)
 
 

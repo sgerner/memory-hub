@@ -26,6 +26,7 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 DEFAULT_POOL_SIZE = 16
 EVENT_WORKERS = 4
 POLL_WORKERS = 5
+PREFLIGHT_RECHECK_SECONDS = 5.0
 MID = re.compile(r"[1-9][0-9]{0,9}")
 OUTCOMES = ("created", "skipped", "retryable", "uncertain")
 SKIP = re.compile(
@@ -357,16 +358,25 @@ def prepare(account, mid, own, since):
     if not ASK.search(message) or SKIP.search(message) or re.search(r"<[^>]+>|\ufffd", message):
         raise Skip("content")
     subject = reply["subject"].strip()
+    compose_started = time.monotonic()
     body = compose({"subject": subject, "message": message})
+    compose_elapsed = time.monotonic() - compose_started
     if not body or body.upper().startswith("SKIP") or len(body) > 2000 or SKIP.search(body) or re.search(
             r"(?im)^\s*(to|cc|bcc|subject|from|reply-to):|[\x00\r<>\[\]]|\S+@\S+|\bI('ve| have) (sent|attached)", body):
         raise Skip("model")
-    new_rows, new_reply = _parallel(
-        lambda: latest(mid, reply),
-        lambda: preflight(account, mid, own, since),
-    )
-    if new_rows != rows or new_reply != reply:
-        raise Skip("changed")
+    if compose_elapsed >= PREFLIGHT_RECHECK_SECONDS:
+        new_rows, new_reply = _parallel(
+            lambda: latest(mid, reply),
+            lambda: preflight(account, mid, own, since),
+        )
+        if new_rows != rows or new_reply != reply:
+            raise Skip("changed")
+    else:
+        # When draft composition finished in <5s, skip the redundant second
+        # preflight round-trip (mail_actions draft still re-verifies mailbox
+        # identity on write) while keeping the backend thread check.
+        if latest(mid, reply) != rows:
+            raise Skip("changed")
     return dict(account=account, to=reply["reply_to"], reply_to_id=mid, body=body,
                 subject=subject if subject.lower().startswith("re:") else "Re: " + subject)
 

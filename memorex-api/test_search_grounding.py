@@ -674,6 +674,7 @@ class SearchEndpointGroundingTests(unittest.TestCase):
             mock.patch.object(main, "RERANKER_DOCUMENT_MAX_CHARS", 3000),
             mock.patch.object(main, "SEARCH_DOCUMENT_MAX_CHARS", 12000),
         ):
+            reranker_cap = main._effective_reranker_document_max_chars()
             resp = client.post(
                 "/search",
                 headers=headers,
@@ -697,7 +698,6 @@ class SearchEndpointGroundingTests(unittest.TestCase):
 
         # Cross-encoder still receives inputs clipped to _effective_reranker_document_max_chars().
         self.assertEqual(len(seen_pairs), 2)
-        reranker_cap = main._effective_reranker_document_max_chars()
         self.assertTrue(all(len(doc) <= reranker_cap for _, doc in seen_pairs))
         self.assertTrue(all("reflection" not in doc for _, doc in seen_pairs))
 

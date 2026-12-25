@@ -161,16 +161,26 @@ test('read-only dashboard forms disable invalidateAll while mutating forms keep 
 	const mailSource = await readFile(path.join(dashboardDir, 'src/routes/mail/+page.svelte'), 'utf8');
 	const homeSource = await readFile(path.join(dashboardDir, 'src/routes/+page.svelte'), 'utf8');
 
-	// Both makeEnhancer helpers forward options?.invalidateAll ?? true into update(...)
+	// Both makeEnhancer helpers disable invalidateAll and use targeted invalidate(...)
 	assert.match(
 		mailSource,
-		/makeEnhancer\s*=\s*\(action:\s*string,\s*options\?:\s*\{\s*invalidateAll\?:\s*boolean\s*\|\s*\(\(\)\s*=>\s*boolean\)\s*\}\)/,
-		'mail makeEnhancer should accept optional boolean or getter invalidateAll option'
+		/makeEnhancer\s*=\s*\(action:\s*string,\s*options\?:\s*\{\s*invalidate\?:\s*string\s*\|\s*false\s*\|\s*\(\(\)\s*=>\s*string\s*\|\s*false\)\s*\}\)/,
+		'mail makeEnhancer should accept optional targeted invalidate option'
 	);
 	assert.match(
 		mailSource,
-		/await\s+update\(\{\s*reset:\s*action\s*!==\s*'draft',\s*invalidateAll:\s*shouldInvalidateAll\s*\}\)/,
-		'mail makeEnhancer should retain draft values and pass resolved invalidateAll'
+		/await\s+update\(\{\s*reset:\s*action\s*!==\s*'draft',\s*invalidateAll:\s*false\s*\}\)/,
+		'mail makeEnhancer should retain draft values and disable invalidateAll'
+	);
+	assert.match(
+		mailSource,
+		/options\?\.invalidate\s*===\s*undefined\s*\?\s*'app:mail'\s*:\s*options\.invalidate/,
+		'mail makeEnhancer should default targeted invalidation to app:mail'
+	);
+	assert.match(
+		mailSource,
+		/await\s+invalidate\(invalidateTarget\)/,
+		'mail makeEnhancer should call targeted invalidate(invalidateTarget)'
 	);
 	assert.match(
 		homeSource,
@@ -196,13 +206,13 @@ test('read-only dashboard forms disable invalidateAll while mutating forms keep 
 	// Read-only actions disable invalidation
 	assert.match(
 		mailSource,
-		/<form[^>]*action="\?\/preview"[^>]*use:enhance=\{makeEnhancer\('preview',\s*\{\s*invalidateAll:\s*false\s*\}\)\}/,
-		'?/preview form must disable invalidateAll'
+		/<form[^>]*action="\?\/preview"[^>]*use:enhance=\{makeEnhancer\('preview',\s*\{\s*invalidate:\s*false\s*\}\)\}/,
+		'?/preview form must disable invalidation'
 	);
 	assert.match(
 		mailSource,
-		/<form[^>]*action="\?\/draft"[^>]*use:enhance=\{makeEnhancer\('draft',\s*\{\s*invalidateAll:\s*\(\)\s*=>\s*isDraftsFolder\(data\.folder\)\s*\}\)\}/,
-		'?/draft form must only invalidateAll on Drafts folders'
+		/<form[^>]*action="\?\/draft"[^>]*use:enhance=\{makeEnhancer\('draft',\s*\{\s*invalidate:\s*\(\)\s*=>\s*\(isDraftsFolder\(data\.folder\)\s*\?\s*'app:mail'\s*:\s*false\)\s*\}\)\}/,
+		'?/draft form must only invalidate app:mail on Drafts folders'
 	);
 	assert.match(
 		homeSource,
@@ -210,13 +220,13 @@ test('read-only dashboard forms disable invalidateAll while mutating forms keep 
 		'?/recall form must disable invalidation'
 	);
 
-	// Every other mutating form in mail/+page.svelte keeps default invalidation
+	// Every other mutating form in mail/+page.svelte keeps default targeted invalidation ('app:mail')
 	for (const action of ['archive', 'flag', 'move', 'send', 'undo']) {
 		const matches = [...mailSource.matchAll(new RegExp(`<form[^>]*action="\\?\\/${action}"[^>]*>`, 'g'))];
 		assert.ok(matches.length >= 1, `expected at least one ?/${action} form in mail/+page.svelte`);
 		for (const [tag] of matches) {
 			assert.ok(tag.includes('use:enhance={makeEnhancer('), `?/${action} should use makeEnhancer`);
-			assert.ok(!tag.includes('invalidateAll'), `mutating ?/${action} must keep default invalidateAll: true`);
+			assert.ok(!tag.includes('invalidate'), `mutating ?/${action} must keep default targeted app:mail invalidation`);
 		}
 	}
 

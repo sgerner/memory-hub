@@ -1,10 +1,12 @@
 """Bounded context selection. Persist only hashes, counts and explicit ratings."""
 import hashlib
 import json
+import os
 import re
 import secrets
 import sqlite3
 import threading
+import time
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import quote
@@ -26,26 +28,53 @@ _SCHEMA_SQL = """
 """
 
 _INIT_LOCK = threading.Lock()
-_INITIALIZED = {}
+_INITIALIZED = set()
+_PRUNE_LOCK = threading.Lock()
+_PRUNE_STATE = {}
+_PRUNE_EVERY_WRITES = 200
+_PRUNE_EVERY_SECONDS = 300.0
 
 
 def _empty_metrics():
     return {"calls": 0, "ratings": {}, "days": 90, "abstained": 0, "bytes": 0, "p95_ms": None}
 
 
-def _file_id(path: Path):
+def _file_key(path: Path):
     try:
-        st = path.stat()
-        return (st.st_dev, st.st_ino)
+        st = os.stat(path)
+        return (os.path.realpath(path), st.st_dev, st.st_ino)
     except OSError:
         return None
 
 
+def _should_prune(file_key, bucket):
+    if file_key is None:
+        return True
+    now = time.monotonic()
+    state_key = (file_key, bucket)
+    with _PRUNE_LOCK:
+        state = _PRUNE_STATE.get(state_key)
+        if state is None:
+            _PRUNE_STATE[state_key] = [0, now]
+            return True
+        writes = state[0] + 1
+        if writes >= _PRUNE_EVERY_WRITES or (now - state[1]) >= _PRUNE_EVERY_SECONDS:
+            state[0] = 0
+            state[1] = now
+            return True
+        state[0] = writes
+        return False
+
+
 def _ensure_initialized(db, path: Path):
-    key = str(path.resolve())
-    fid = _file_id(path)
+    key = _file_key(path)
+    if key is not None:
+        with _INIT_LOCK:
+            if key in _INITIALIZED:
+                return
     with _INIT_LOCK:
-        if fid is not None and _INITIALIZED.get(key) == fid:
+        key = _file_key(path)
+        if key is not None and key in _INITIALIZED:
             return
         try:
             db.execute("PRAGMA journal_mode=WAL")
@@ -53,9 +82,9 @@ def _ensure_initialized(db, path: Path):
             pass
         db.execute("PRAGMA synchronous=NORMAL")
         db.executescript(_SCHEMA_SQL)
-        fid = _file_id(path)
-        if fid is not None:
-            _INITIALIZED[key] = fid
+        key = _file_key(path)
+        if key is not None:
+            _INITIALIZED.add(key)
 
 
 def _connect_readonly(path: Path):
@@ -259,8 +288,10 @@ def run(path, actor, action, args):
     if action not in ("preferences", "rate", "context"):
         raise ValueError
     with closing(sqlite3.connect(db_path, timeout=15)) as db:
-        _ensure_initialized(db, db_path)
+        db.execute("PRAGMA busy_timeout=5000")
         db.execute("PRAGMA synchronous=NORMAL")
+        _ensure_initialized(db, db_path)
+        file_key = _file_key(db_path)
         with db:
             db.execute("BEGIN IMMEDIATE")
             if action == "preferences":
@@ -275,9 +306,12 @@ def run(path, actor, action, args):
             if action == "rate":
                 if args["rating"] not in ("helpful", "saved_repeat", "missed", "irrelevant", "stale"):
                     raise ValueError
-                db.execute("DELETE FROM impressions WHERE ts < unixepoch()-7776000")
-                if not db.execute("UPDATE impressions SET rating=? WHERE id=? AND actor=?",
-                                  (args["rating"], args["id"], actor)).rowcount:
+                if _should_prune(file_key, "impressions"):
+                    db.execute("DELETE FROM impressions WHERE ts < unixepoch()-7776000")
+                if not db.execute(
+                    "UPDATE impressions SET rating=? WHERE id=? AND actor=? AND ts >= unixepoch()-7776000",
+                    (args["rating"], args["id"], actor),
+                ).rowcount:
                     raise ValueError
                 return {"recorded": True}
             if not isinstance(args["query"], str):
@@ -289,8 +323,10 @@ def run(path, actor, action, args):
                 explain = raw_explain
             else:
                 raise ValueError
-            db.execute("DELETE FROM seen WHERE ts < unixepoch()-86400")
-            db.execute("DELETE FROM impressions WHERE ts < unixepoch()-7776000")
+            if _should_prune(file_key, "seen"):
+                db.execute("DELETE FROM seen WHERE ts < unixepoch()-86400")
+            if _should_prune(file_key, "impressions"):
+                db.execute("DELETE FROM impressions WHERE ts < unixepoch()-7776000")
             depth, budget = db.execute(
                 "SELECT depth,budget FROM limits WHERE actor=?", (actor,)
             ).fetchone() or (2, 1200)

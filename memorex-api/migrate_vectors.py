@@ -123,11 +123,31 @@ REDIS_FAILURE_COOLDOWN_SECONDS = _parse_positive_float_env(
     "REDIS_FAILURE_COOLDOWN_SECONDS", 10.0
 )
 SEARCH_GEN_KEY_PREFIX = "memorex:search:gen:"
+SEARCH_GEN_DEBOUNCE_SECONDS = _parse_float_env("SEARCH_GEN_DEBOUNCE_SECONDS", 15.0, minimum=0.0)
 SAFE_CATEGORY = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 _redis_cooldown_lock = threading.Lock()
 redis_cooldown_until = 0.0
 pending_dirty_search_categories: set[str] = set()
 _pending_dirty_search_versions: dict[str, int] = {}
+_last_search_gen_bump_at: dict[str, float] = {}
+_embedding_batch_lock = threading.Lock()
+_active_embedding_batches = 0
+_embedding_batch_active = threading.Event()
+
+
+def _enter_embedding_batch() -> None:
+    global _active_embedding_batches
+    with _embedding_batch_lock:
+        _active_embedding_batches += 1
+        _embedding_batch_active.set()
+
+
+def _exit_embedding_batch() -> None:
+    global _active_embedding_batches
+    with _embedding_batch_lock:
+        _active_embedding_batches = max(0, _active_embedding_batches - 1)
+        if _active_embedding_batches == 0:
+            _embedding_batch_active.clear()
 
 
 def _create_redis_client(
@@ -302,6 +322,16 @@ def safe_rollback(conn):
         conn.rollback()
     except Exception as exc:
         print(f"Rollback error: {exc}")
+
+
+def _end_idle_read_transaction(conn) -> None:
+    if conn is None or getattr(conn, "closed", 0):
+        return
+    pg_ext = getattr(psycopg2, "extensions", None)
+    tx_status = getattr(getattr(conn, "info", None), "transaction_status", None)
+    if pg_ext is not None and tx_status == pg_ext.TRANSACTION_STATUS_IDLE:
+        return
+    safe_rollback(conn)
 
 
 _TABLE_SCHEMA_CACHE: dict[str, dict[str, bool]] = {}
@@ -892,6 +922,7 @@ def _reset_redis_cooldown() -> None:
     global redis_cooldown_until
     with _redis_cooldown_lock:
         redis_cooldown_until = 0.0
+        _last_search_gen_bump_at.clear()
 
 
 def _normalize_dirty_category(category: Optional[str]) -> Optional[str]:
@@ -922,12 +953,17 @@ def _cycle_sleep_seconds(default_sleep: float) -> float:
     return float(default_sleep)
 
 
-def flush_pending_dirty_search_categories(extra_category: Optional[str] = None) -> bool:
+def flush_pending_dirty_search_categories(
+    extra_category: Optional[str] = None,
+    *,
+    force: bool = False,
+) -> bool:
     if not redis_client:
         return False
     cleaned = _normalize_dirty_category(extra_category)
     with _redis_cooldown_lock:
-        if time.monotonic() < redis_cooldown_until:
+        now = time.monotonic()
+        if now < redis_cooldown_until:
             if cleaned:
                 _mark_dirty_search_categories_locked([cleaned])
             return False
@@ -935,18 +971,36 @@ def flush_pending_dirty_search_categories(extra_category: Optional[str] = None) 
         ordered = list(dict.fromkeys(([cleaned] if cleaned else []) + pending_snapshot))
         if not ordered:
             return True
-        versions = {cat: _pending_dirty_search_versions.get(cat, 0) for cat in ordered}
+        to_flush = []
+        deferred = []
+        for cat in ordered:
+            last_bump = _last_search_gen_bump_at.get(cat)
+            if (
+                force
+                or SEARCH_GEN_DEBOUNCE_SECONDS <= 0.0
+                or last_bump is None
+                or (now - last_bump) >= SEARCH_GEN_DEBOUNCE_SECONDS
+            ):
+                to_flush.append(cat)
+            else:
+                deferred.append(cat)
+        if deferred:
+            _mark_dirty_search_categories_locked(deferred)
+        if not to_flush:
+            return True
+        versions = {cat: _pending_dirty_search_versions.get(cat, 0) for cat in to_flush}
 
-    for idx, category in enumerate(ordered):
+    for idx, category in enumerate(to_flush):
         try:
             redis_client.set(f"{SEARCH_GEN_KEY_PREFIX}{category}", _new_search_generation_token())
         except Exception as exc:
             with _redis_cooldown_lock:
                 _mark_redis_failure_locked()
-                _mark_dirty_search_categories_locked(ordered[idx:])
+                _mark_dirty_search_categories_locked(to_flush[idx:])
             logger.warning("Redis search cache invalidation failed for category=%s: %s", category, exc)
             return False
         with _redis_cooldown_lock:
+            _last_search_gen_bump_at[category] = time.monotonic()
             if _pending_dirty_search_versions.get(category, 0) == versions[category]:
                 pending_dirty_search_categories.discard(category)
                 _pending_dirty_search_versions.pop(category, None)
@@ -1941,282 +1995,286 @@ async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Ev
             }
         )
 
-        async with _create_http_session() as session:
-            provider_concurrency = CONCURRENCY
-            status_update_every = max(1, STATUS_UPDATE_EVERY)
-            print(f"Generating embeddings for batch of {len(rows)} with concurrency {max(1, provider_concurrency)}...")
-            semaphore = asyncio.Semaphore(max(1, provider_concurrency))
-            status_lock = asyncio.Lock()
-            status_write_lock = asyncio.Lock()
-            db_lock = asyncio.Lock()
-            completed_in_batch = 0
-            successful_in_batch = 0
-            last_written_completed = 0
-            circuit_breaker = _BatchCircuitBreaker(EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD)
-            prev_circuit_breaker = getattr(conn_holder, "circuit_breaker", None)
-            conn_holder.circuit_breaker = circuit_breaker
-            write_buffer = _BatchWriteBuffer(table_name, COMMIT_BATCH_SIZE)
-            prev_write_buffer = getattr(conn_holder, "write_buffer", None)
-            conn_holder.write_buffer = write_buffer
-            shutdown_unprocessed_rows: list[dict] = []
-            circuit_breaker_unprocessed_rows: list[dict] = []
+        _enter_embedding_batch()
+        try:
+            async with _create_http_session() as session:
+                provider_concurrency = CONCURRENCY
+                status_update_every = max(1, STATUS_UPDATE_EVERY)
+                print(f"Generating embeddings for batch of {len(rows)} with concurrency {max(1, provider_concurrency)}...")
+                semaphore = asyncio.Semaphore(max(1, provider_concurrency))
+                status_lock = asyncio.Lock()
+                status_write_lock = asyncio.Lock()
+                db_lock = asyncio.Lock()
+                completed_in_batch = 0
+                successful_in_batch = 0
+                last_written_completed = 0
+                circuit_breaker = _BatchCircuitBreaker(EMBEDDING_BATCH_CIRCUIT_BREAKER_THRESHOLD)
+                prev_circuit_breaker = getattr(conn_holder, "circuit_breaker", None)
+                conn_holder.circuit_breaker = circuit_breaker
+                write_buffer = _BatchWriteBuffer(table_name, COMMIT_BATCH_SIZE)
+                prev_write_buffer = getattr(conn_holder, "write_buffer", None)
+                conn_holder.write_buffer = write_buffer
+                shutdown_unprocessed_rows: list[dict] = []
+                circuit_breaker_unprocessed_rows: list[dict] = []
 
-            async def _record_progress_and_snapshot(completed_delta: int, successful_delta: int) -> None:
-                nonlocal completed_in_batch, successful_in_batch, last_written_completed
-                snapshot = None
-                snapshot_completed = 0
-                snapshot_successful = 0
-                should_snapshot = False
-                is_final_row = False
-                shutting_down = active_shutdown_event is not None and active_shutdown_event.is_set()
-                async with status_lock:
-                    prev_completed = completed_in_batch
-                    completed_in_batch += completed_delta
-                    if successful_delta:
-                        successful_in_batch += successful_delta
-                    crossed_boundary = (
-                        (completed_in_batch // status_update_every) > (prev_completed // status_update_every)
-                    )
-                    if (
-                        not circuit_breaker.tripped
-                        and not shutting_down
-                        and (crossed_boundary or completed_in_batch == len(rows))
-                    ):
-                        should_snapshot = True
-                        is_final_row = completed_in_batch == len(rows)
-                        snapshot_completed = completed_in_batch
-                        snapshot_successful = successful_in_batch
+                async def _record_progress_and_snapshot(completed_delta: int, successful_delta: int) -> None:
+                    nonlocal completed_in_batch, successful_in_batch, last_written_completed
+                    snapshot = None
+                    snapshot_completed = 0
+                    snapshot_successful = 0
+                    should_snapshot = False
+                    is_final_row = False
+                    shutting_down = active_shutdown_event is not None and active_shutdown_event.is_set()
+                    async with status_lock:
+                        prev_completed = completed_in_batch
+                        completed_in_batch += completed_delta
+                        if successful_delta:
+                            successful_in_batch += successful_delta
+                        crossed_boundary = (
+                            (completed_in_batch // status_update_every) > (prev_completed // status_update_every)
+                        )
+                        if (
+                            not circuit_breaker.tripped
+                            and not shutting_down
+                            and (crossed_boundary or completed_in_batch == len(rows))
+                        ):
+                            should_snapshot = True
+                            is_final_row = completed_in_batch == len(rows)
+                            snapshot_completed = completed_in_batch
+                            snapshot_successful = successful_in_batch
 
-                if is_final_row and not conn_holder.aborted:
+                    if is_final_row and not conn_holder.aborted:
+                        try:
+                            await write_buffer.flush(conn_holder, db_lock)
+                        except Exception as exc:
+                            _evict_table_schema_cache(table_name)
+                            print(f"DB error flushing batch in {table_name}: {exc}")
+                        if write_buffer.used:
+                            snapshot_successful = write_buffer.committed_count
+
+                    if should_snapshot:
+                        now_iso = utc_now()
+                        snapshot = {
+                            "service": "embedding-worker",
+                            "status": "running",
+                            "current_table": table_name,
+                            "items_total": total_todo,
+                            "items_processed": (total_todo - len(rows)) + snapshot_successful,
+                            "items_remaining": max(0, len(rows) - snapshot_successful),
+                            "last_success_at": now_iso if snapshot_successful else None,
+                            "updated_at": now_iso,
+                            "details": {
+                                "batch_size": len(rows),
+                                "concurrency": max(1, provider_concurrency),
+                                "completed_in_batch": snapshot_completed,
+                                "successful_in_batch": snapshot_successful,
+                            },
+                        }
+
+                    if snapshot is not None:
+                        async with status_write_lock:
+                            if snapshot_completed > last_written_completed:
+                                await save_status_async(snapshot)
+                                last_written_completed = snapshot_completed
+
+                async def throttled_process(row):
+                    async with semaphore:
+                        if conn_holder.aborted:
+                            return False
+                        if active_shutdown_event is not None and active_shutdown_event.is_set():
+                            shutdown_unprocessed_rows.append(row)
+                            return False
+                        if circuit_breaker.tripped:
+                            circuit_breaker_unprocessed_rows.append(row)
+                            return False
+                        result = await process_row(session, table_name, row, conn_holder, db_lock)
+
+                    await _record_progress_and_snapshot(1, 1 if result is True else 0)
+                    return result
+
+                async def throttled_process_group(group):
+                    group_rows = [row for row, _, _ in group["row_slices"]]
+                    async with semaphore:
+                        if conn_holder.aborted:
+                            return [False] * len(group_rows)
+                        if active_shutdown_event is not None and active_shutdown_event.is_set():
+                            shutdown_unprocessed_rows.extend(group_rows)
+                            return [False] * len(group_rows)
+                        if circuit_breaker.tripped:
+                            circuit_breaker_unprocessed_rows.extend(group_rows)
+                            return [False] * len(group_rows)
+                        group_results = await process_row_group(
+                            session, table_name, group, conn_holder, db_lock, circuit_breaker
+                        )
+
+                    group_success = sum(1 for item in group_results if item is True)
+                    await _record_progress_and_snapshot(len(group_rows), group_success)
+                    return group_results
+
+                async def _flush_buffer_and_invalidate():
                     try:
                         await write_buffer.flush(conn_holder, db_lock)
                     except Exception as exc:
                         _evict_table_schema_cache(table_name)
-                        print(f"DB error flushing batch in {table_name}: {exc}")
-                    if write_buffer.used:
-                        snapshot_successful = write_buffer.committed_count
+                        print(f"DB error flushing remaining batch in {table_name}: {exc}")
+                    if write_buffer.committed_count > 0:
+                        try:
+                            await asyncio.to_thread(
+                                invalidate_search_cache_category, _category_from_table_name(table_name)
+                            )
+                        except Exception as exc:
+                            print(f"Error invalidating search cache for {table_name}: {exc}")
 
-                if should_snapshot:
-                    now_iso = utc_now()
-                    snapshot = {
-                        "service": "embedding-worker",
-                        "status": "running",
-                        "current_table": table_name,
-                        "items_total": total_todo,
-                        "items_processed": (total_todo - len(rows)) + snapshot_successful,
-                        "items_remaining": max(0, len(rows) - snapshot_successful),
-                        "last_success_at": now_iso if snapshot_successful else None,
-                        "updated_at": now_iso,
-                        "details": {
-                            "batch_size": len(rows),
-                            "concurrency": max(1, provider_concurrency),
-                            "completed_in_batch": snapshot_completed,
-                            "successful_in_batch": snapshot_successful,
-                        },
-                    }
-
-                if snapshot is not None:
-                    async with status_write_lock:
-                        if snapshot_completed > last_written_completed:
-                            await save_status_async(snapshot)
-                            last_written_completed = snapshot_completed
-
-            async def throttled_process(row):
-                async with semaphore:
-                    if conn_holder.aborted:
-                        return False
-                    if active_shutdown_event is not None and active_shutdown_event.is_set():
-                        shutdown_unprocessed_rows.append(row)
-                        return False
-                    if circuit_breaker.tripped:
-                        circuit_breaker_unprocessed_rows.append(row)
-                        return False
-                    result = await process_row(session, table_name, row, conn_holder, db_lock)
-
-                await _record_progress_and_snapshot(1, 1 if result is True else 0)
-                return result
-
-            async def throttled_process_group(group):
-                group_rows = [row for row, _, _ in group["row_slices"]]
-                async with semaphore:
-                    if conn_holder.aborted:
-                        return [False] * len(group_rows)
-                    if active_shutdown_event is not None and active_shutdown_event.is_set():
-                        shutdown_unprocessed_rows.extend(group_rows)
-                        return [False] * len(group_rows)
-                    if circuit_breaker.tripped:
-                        circuit_breaker_unprocessed_rows.extend(group_rows)
-                        return [False] * len(group_rows)
-                    group_results = await process_row_group(
-                        session, table_name, group, conn_holder, db_lock, circuit_breaker
-                    )
-
-                group_success = sum(1 for item in group_results if item is True)
-                await _record_progress_and_snapshot(len(group_rows), group_success)
-                return group_results
-
-            async def _flush_buffer_and_invalidate():
-                try:
-                    await write_buffer.flush(conn_holder, db_lock)
-                except Exception as exc:
-                    _evict_table_schema_cache(table_name)
-                    print(f"DB error flushing remaining batch in {table_name}: {exc}")
-                if write_buffer.committed_count > 0:
-                    try:
-                        await asyncio.to_thread(
-                            invalidate_search_cache_category, _category_from_table_name(table_name)
+                async def _flush_and_release_unprocessed():
+                    await _flush_buffer_and_invalidate()
+                    if shutdown_unprocessed_rows:
+                        await _release_unprocessed_rows(
+                            table_name,
+                            shutdown_unprocessed_rows,
+                            conn_holder,
+                            db_lock,
+                            None,
+                            failure_message="Worker shutdown requested",
+                            release_delay_seconds=0.0,
                         )
-                    except Exception as exc:
-                        print(f"Error invalidating search cache for {table_name}: {exc}")
+                    if circuit_breaker_unprocessed_rows:
+                        await _release_unprocessed_rows(
+                            table_name,
+                            circuit_breaker_unprocessed_rows,
+                            conn_holder,
+                            db_lock,
+                            circuit_breaker,
+                        )
 
-            async def _flush_and_release_unprocessed():
-                await _flush_buffer_and_invalidate()
-                if shutdown_unprocessed_rows:
-                    await _release_unprocessed_rows(
-                        table_name,
-                        shutdown_unprocessed_rows,
-                        conn_holder,
-                        db_lock,
-                        None,
-                        failure_message="Worker shutdown requested",
-                        release_delay_seconds=0.0,
-                    )
-                if circuit_breaker_unprocessed_rows:
-                    await _release_unprocessed_rows(
-                        table_name,
-                        circuit_breaker_unprocessed_rows,
-                        conn_holder,
-                        db_lock,
-                        circuit_breaker,
-                    )
+                use_cross_row_batching = (
+                    EMBED_BATCH_SIZE > 1
+                    and get_embedding is _DEFAULT_GET_EMBEDDING
+                    and process_row is _DEFAULT_PROCESS_ROW
+                )
 
-            use_cross_row_batching = (
-                EMBED_BATCH_SIZE > 1
-                and get_embedding is _DEFAULT_GET_EMBEDDING
-                and process_row is _DEFAULT_PROCESS_ROW
-            )
-
-            try:
-                if use_cross_row_batching:
-                    packed_groups = _pack_rows_for_embedding(rows, EMBED_BATCH_SIZE)
-                    tasks = [throttled_process_group(group) for group in packed_groups]
-                else:
-                    tasks = [throttled_process(row) for row in rows]
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-            finally:
-                conn_holder.circuit_breaker = prev_circuit_breaker
-                conn_holder.write_buffer = prev_write_buffer
-                flush_task = asyncio.create_task(_flush_and_release_unprocessed())
                 try:
-                    await asyncio.wait_for(
-                        asyncio.shield(flush_task),
-                        timeout=SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
-                    )
-                except asyncio.TimeoutError:
-                    flush_task.cancel()
+                    if use_cross_row_batching:
+                        packed_groups = _pack_rows_for_embedding(rows, EMBED_BATCH_SIZE)
+                        tasks = [throttled_process_group(group) for group in packed_groups]
+                    else:
+                        tasks = [throttled_process(row) for row in rows]
+                    results = await asyncio.gather(*tasks, return_exceptions=True)
+                finally:
+                    conn_holder.circuit_breaker = prev_circuit_breaker
+                    conn_holder.write_buffer = prev_write_buffer
+                    flush_task = asyncio.create_task(_flush_and_release_unprocessed())
                     try:
-                        await flush_task
-                    except BaseException:
-                        pass
-                    print(
-                        f"Timed out flushing buffered embeddings in {table_name} "
-                        f"after {SHUTDOWN_FLUSH_TIMEOUT_SECONDS}s."
-                    )
-                except asyncio.CancelledError:
-                    try:
-                        await asyncio.wait_for(flush_task, timeout=SHUTDOWN_FLUSH_TIMEOUT_SECONDS)
-                    except BaseException:
-                        if not flush_task.done():
-                            flush_task.cancel()
-                    raise
+                        await asyncio.wait_for(
+                            asyncio.shield(flush_task),
+                            timeout=SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
+                        )
+                    except asyncio.TimeoutError:
+                        flush_task.cancel()
+                        try:
+                            await flush_task
+                        except BaseException:
+                            pass
+                        print(
+                            f"Timed out flushing buffered embeddings in {table_name} "
+                            f"after {SHUTDOWN_FLUSH_TIMEOUT_SECONDS}s."
+                        )
+                    except asyncio.CancelledError:
+                        try:
+                            await asyncio.wait_for(flush_task, timeout=SHUTDOWN_FLUSH_TIMEOUT_SECONDS)
+                        except BaseException:
+                            if not flush_task.done():
+                                flush_task.cancel()
+                        raise
+        finally:
+            _exit_embedding_batch()
 
-            for result in results:
-                if isinstance(result, asyncio.CancelledError):
-                    raise result
-                if isinstance(result, Exception):
-                    print(f"Row processing error in {table_name}: {result}")
+        for result in results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, Exception):
+                print(f"Row processing error in {table_name}: {result}")
 
-            success_count = (
-                write_buffer.committed_count
-                if write_buffer.used
-                else sum(
-                    sum(1 for item in result if item is True)
-                    if isinstance(result, list)
-                    else (1 if result is True else 0)
-                    for result in results
-                )
+        success_count = (
+            write_buffer.committed_count
+            if write_buffer.used
+            else sum(
+                sum(1 for item in result if item is True)
+                if isinstance(result, list)
+                else (1 if result is True else 0)
+                for result in results
             )
-            if conn_holder.aborted:
-                print(
-                    f"Batch aborted early due to database disconnection in {table_name}. "
-                    f"Success: {success_count}/{len(rows)}"
-                )
-                await save_status_async(
-                    {
-                        "service": "embedding-worker",
-                        "status": "error",
-                        "current_table": table_name,
-                        "items_total": total_todo,
-                        "items_processed": total_todo - len(rows) + success_count,
-                        "items_remaining": max(0, total_todo - (total_todo - len(rows) + success_count)),
-                        "last_error": str(conn_holder.abort_error),
-                        "updated_at": utc_now(),
-                        "details": {
-                            "batch_size": len(rows),
-                            "concurrency": max(1, provider_concurrency),
-                            "aborted": True,
-                        },
-                    }
-                )
-                return success_count
-
-            if circuit_breaker.tripped:
-                print(
-                    f"Batch circuit breaker tripped in {table_name} after "
-                    f"{circuit_breaker.consecutive_failures} consecutive provider 4xx failure(s): "
-                    f"{circuit_breaker.trigger_error}. Success: {success_count}/{len(rows)}, "
-                    f"released: {circuit_breaker.released_count}"
-                )
-                await save_status_async(
-                    {
-                        "service": "embedding-worker",
-                        "status": "degraded",
-                        "current_table": table_name,
-                        "items_total": total_todo,
-                        "items_processed": total_todo - len(rows) + success_count,
-                        "items_remaining": max(0, total_todo - (total_todo - len(rows) + success_count)),
-                        "last_success_at": utc_now() if success_count else None,
-                        "last_error": circuit_breaker.trigger_error,
-                        "updated_at": utc_now(),
-                        "details": {
-                            "batch_size": len(rows),
-                            "concurrency": max(1, provider_concurrency),
-                            "circuit_breaker_tripped": True,
-                            "consecutive_provider_4xx_failures": circuit_breaker.consecutive_failures,
-                            "released_in_batch": circuit_breaker.released_count,
-                        },
-                    }
-                )
-                return success_count
-
-            print(f"Batch complete. Success: {success_count}/{len(rows)}")
+        )
+        if conn_holder.aborted:
+            print(
+                f"Batch aborted early due to database disconnection in {table_name}. "
+                f"Success: {success_count}/{len(rows)}"
+            )
             await save_status_async(
                 {
                     "service": "embedding-worker",
-                    "status": "running",
+                    "status": "error",
+                    "current_table": table_name,
+                    "items_total": total_todo,
+                    "items_processed": total_todo - len(rows) + success_count,
+                    "items_remaining": max(0, total_todo - (total_todo - len(rows) + success_count)),
+                    "last_error": str(conn_holder.abort_error),
+                    "updated_at": utc_now(),
+                    "details": {
+                        "batch_size": len(rows),
+                        "concurrency": max(1, provider_concurrency),
+                        "aborted": True,
+                    },
+                }
+            )
+            return success_count
+
+        if circuit_breaker.tripped:
+            print(
+                f"Batch circuit breaker tripped in {table_name} after "
+                f"{circuit_breaker.consecutive_failures} consecutive provider 4xx failure(s): "
+                f"{circuit_breaker.trigger_error}. Success: {success_count}/{len(rows)}, "
+                f"released: {circuit_breaker.released_count}"
+            )
+            await save_status_async(
+                {
+                    "service": "embedding-worker",
+                    "status": "degraded",
                     "current_table": table_name,
                     "items_total": total_todo,
                     "items_processed": total_todo - len(rows) + success_count,
                     "items_remaining": max(0, total_todo - (total_todo - len(rows) + success_count)),
                     "last_success_at": utc_now() if success_count else None,
+                    "last_error": circuit_breaker.trigger_error,
                     "updated_at": utc_now(),
                     "details": {
                         "batch_size": len(rows),
                         "concurrency": max(1, provider_concurrency),
+                        "circuit_breaker_tripped": True,
+                        "consecutive_provider_4xx_failures": circuit_breaker.consecutive_failures,
+                        "released_in_batch": circuit_breaker.released_count,
                     },
                 }
             )
             return success_count
+
+        print(f"Batch complete. Success: {success_count}/{len(rows)}")
+        await save_status_async(
+            {
+                "service": "embedding-worker",
+                "status": "running",
+                "current_table": table_name,
+                "items_total": total_todo,
+                "items_processed": total_todo - len(rows) + success_count,
+                "items_remaining": max(0, total_todo - (total_todo - len(rows) + success_count)),
+                "last_success_at": utc_now() if success_count else None,
+                "updated_at": utc_now(),
+                "details": {
+                    "batch_size": len(rows),
+                    "concurrency": max(1, provider_concurrency),
+                },
+            }
+        )
+        return success_count
 
     except Exception as exc:
         if cycle_queue_states is not None:
@@ -2281,10 +2339,11 @@ async def _warm_if_unloaded(session):
 async def _keep_model_warm():
     async with aiohttp.ClientSession() as session:
         while True:
-            try:
-                await _warm_if_unloaded(session)
-            except Exception as exc:
-                logging.warning("Embedding warm-up unavailable (%s)", type(exc).__name__)
+            if not _embedding_batch_active.is_set():
+                try:
+                    await _warm_if_unloaded(session)
+                except Exception as exc:
+                    logging.warning("Embedding warm-up unavailable (%s)", type(exc).__name__)
             await asyncio.sleep(30)
 
 
@@ -2302,6 +2361,7 @@ async def main(shutdown_event: Optional[asyncio.Event] = None):
         except (NotImplementedError, RuntimeError, ValueError):
             pass
 
+    conn_holder: Optional[_ConnectionHolder] = None
     try:
         while not shutdown_event.is_set():
             categories = [
@@ -2323,53 +2383,59 @@ async def main(shutdown_event: Optional[asyncio.Event] = None):
                 }
             )
 
-            conn_holder = _ConnectionHolder(await connect_db_with_retry())
+            if conn_holder is None or conn_holder.aborted or conn_holder.closed:
+                if conn_holder is not None and conn_holder.conn is not None:
+                    try:
+                        await asyncio.to_thread(conn_holder.conn.close)
+                    except Exception:
+                        pass
+                conn_holder = _ConnectionHolder(await connect_db_with_retry())
             conn_holder.shutdown_event = shutdown_event
             cycle_queue_states: dict[str, dict[str, object]] = {}
             conn_holder.cycle_queue_states = cycle_queue_states
             any_left = False
             due_left = False
             failed_count = 0
-            try:
+            for category in categories:
+                if shutdown_event.is_set():
+                    break
+                total_processed += await migrate_table(category, conn=conn_holder)
+
+            if not shutdown_event.is_set():
+                categories_to_recheck = []
                 for category in categories:
-                    if shutdown_event.is_set():
-                        break
-                    total_processed += await migrate_table(category, conn=conn_holder)
+                    state = cycle_queue_states.get(category)
+                    if state is None or state.get("needs_recheck", True):
+                        categories_to_recheck.append(category)
+                        continue
+                    if int(state.get("total_count", 0) or 0) > 0:
+                        any_left = True
+                    if int(state.get("due_count", 0) or 0) > 0:
+                        due_left = True
+                    failed_count += int(state.get("failed_count", 0) or 0)
 
-                if not shutdown_event.is_set():
-                    categories_to_recheck = []
-                    for category in categories:
-                        state = cycle_queue_states.get(category)
-                        if state is None or state.get("needs_recheck", True):
-                            categories_to_recheck.append(category)
-                            continue
-                        if int(state.get("total_count", 0) or 0) > 0:
-                            any_left = True
-                        if int(state.get("due_count", 0) or 0) > 0:
-                            due_left = True
-                        failed_count += int(state.get("failed_count", 0) or 0)
-
-                    if categories_to_recheck:
-                        try:
-                            check_conn = await conn_holder.ensure_connected()
-                        except Exception:
-                            conn_holder = _ConnectionHolder(await connect_db_with_retry())
-                            conn_holder.shutdown_event = shutdown_event
-                            check_conn = conn_holder.conn
-                        recheck_any_left, recheck_due_left, recheck_failed_count = await asyncio.to_thread(
-                            _check_remaining_work, check_conn, categories_to_recheck
-                        )
-                        any_left = any_left or recheck_any_left
-                        due_left = due_left or recheck_due_left
-                        failed_count += recheck_failed_count
-            finally:
-                if conn_holder.conn is not None:
+                if categories_to_recheck:
                     try:
-                        await asyncio.to_thread(conn_holder.conn.close)
+                        check_conn = await conn_holder.ensure_connected()
                     except Exception:
-                        pass
+                        conn_holder = _ConnectionHolder(await connect_db_with_retry())
+                        conn_holder.shutdown_event = shutdown_event
+                        conn_holder.cycle_queue_states = cycle_queue_states
+                        check_conn = conn_holder.conn
+                    recheck_any_left, recheck_due_left, recheck_failed_count = await asyncio.to_thread(
+                        _check_remaining_work, check_conn, categories_to_recheck
+                    )
+                    any_left = any_left or recheck_any_left
+                    due_left = due_left or recheck_due_left
+                    failed_count += recheck_failed_count
 
-            await asyncio.to_thread(flush_pending_dirty_search_categories)
+            if conn_holder is not None and not conn_holder.closed:
+                await asyncio.to_thread(_end_idle_read_transaction, conn_holder.conn)
+
+            await asyncio.to_thread(
+                flush_pending_dirty_search_categories,
+                force=(shutdown_event.is_set() or not due_left),
+            )
             if shutdown_event.is_set():
                 print("Shutdown signal received; exiting cleanly.")
                 break
@@ -2423,6 +2489,11 @@ async def main(shutdown_event: Optional[asyncio.Event] = None):
             await save_status_async(status_payload)
             await _sleep_or_shutdown(sleep_seconds, shutdown_event)
     finally:
+        if conn_holder is not None and conn_holder.conn is not None:
+            try:
+                await asyncio.to_thread(conn_holder.conn.close)
+            except Exception:
+                pass
         if warmup is not None:
             warmup.cancel()
             await asyncio.gather(warmup, return_exceptions=True)

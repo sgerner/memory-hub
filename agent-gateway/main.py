@@ -990,7 +990,8 @@ class Backend:
     def __init__(self) -> None:
         self.client = httpx.AsyncClient(
             base_url=BACKEND_URL,
-            timeout=httpx.Timeout(45),
+            timeout=httpx.Timeout(connect=3.0, read=25.0, write=10.0, pool=5.0),
+            limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
             headers={"Authorization": f"Bearer {BACKEND_TOKEN}"},
         )
 
@@ -1025,6 +1026,32 @@ class Backend:
                 detail=f"Memory backend error ({response.status_code})",
             )
         return response.json()
+
+
+def _estimate_json_chars(value: Any) -> int:
+    if value is None:
+        return 4
+    if isinstance(value, bool):
+        return 4 if value else 5
+    if isinstance(value, (int, float)):
+        return len(str(value))
+    if isinstance(value, str):
+        return len(value) + 2
+    if isinstance(value, dict):
+        if not value:
+            return 2
+        total = 2 + len(value) - 1
+        for k, v in value.items():
+            total += len(k) + 3 + _estimate_json_chars(v)
+        return total
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return 2
+        total = 2 + len(value) - 1
+        for item in value:
+            total += _estimate_json_chars(item)
+        return total
+    return len(str(value)) + 2
 
 
 def lifecycle_status_for(memory: dict[str, Any]) -> str:
@@ -1400,7 +1427,7 @@ class MemoryService:
         if logger.isEnabledFor(logging.INFO):
             logger.info("recall profile=%s compact=%s hits=%d partial=%s chars=%d latency_ms=%d",
                         request.profile, request.compact, len(hits), partial,
-                        len(json.dumps(response, ensure_ascii=False, separators=(",", ":"))),
+                        _estimate_json_chars(response),
                         (time.monotonic() - started) * 1000)
         return response
 

@@ -609,6 +609,17 @@ test("render enforces --max-tokens budget when degradation header is longer than
   );
 });
 
+test("render fast-path returns output immediately when UTF-8 bytes + 1 fit budget", async () => {
+  const small = { results: [{ category: "agent", id: 1, summary: "héllo world" }] };
+  const text = await render(small, "compact", 200);
+  assert.equal(text, JSON.stringify(small));
+  assert.ok(Buffer.byteLength(text, "utf8") + 1 <= 200);
+
+  // Exact byte-budget boundary still returns unmodified output.
+  const exactBudget = Buffer.byteLength(text, "utf8") + 1;
+  assert.equal(await render(small, "compact", exactBudget), text);
+});
+
 test("CLI recall --personal and context --personal forward --min-score and reject invalid values locally", async t => {
   const calls = [];
   const server = createServer(async (req, res) => {
@@ -844,3 +855,348 @@ test("textOutput formats history value.items with lifecycle status, actor, reaso
   assert.equal(await render({ items: [] }, "text"), "No results");
 });
 
+test("textOutput renders explanation.focus diagnostics, omits zero drops, and skips invalid focus objects", async () => {
+  const sampleHit = {
+    category: "agent",
+    id: 12,
+    summary: "Invoice migration checklist.",
+    explanation: { matched_via: "hybrid", ranked_by: "hybrid", hybrid_score: 0.81 },
+  };
+
+  const fullFocus = await render({
+    results: [sampleHit],
+    explanation: {
+      reranker_applied: true,
+      scope: { min_score: 0.5 },
+      dropped: { inactive: 1, limit_trimmed: 0 },
+      focus: {
+        candidates: 6,
+        selected: 2,
+        depth: 2,
+        depth_cap: 3,
+        budget_bytes: 1200,
+        used_bytes: 480,
+        semantic: false,
+        rating_adjusted: true,
+        dropped: {
+          depth_cap: 0,
+          lexical_mismatch: 2,
+          byte_budget: 1,
+          session_dedup: 1,
+        },
+      },
+    },
+  }, "text");
+  assert.equal(
+    fullFocus.split("\n").at(-1),
+    "[explain: reranker_applied; dropped: inactive=1; min_score=0.5; focus: selected=2/6, bytes=480/1200, depth_cap=3, rating_adjusted (dropped: lexical_mismatch=2, byte_budget=1, session_dedup=1)]",
+  );
+
+  const zeroDropsFocus = await render({
+    results: [sampleHit],
+    explanation: {
+      focus: {
+        candidates: 4,
+        selected: 0,
+        depth_cap: 0,
+        budget_bytes: 1200,
+        used_bytes: 0,
+        rating_adjusted: false,
+        dropped: {
+          depth_cap: 0,
+          lexical_mismatch: 0,
+          byte_budget: 0,
+          session_dedup: 0,
+        },
+      },
+    },
+  }, "text");
+  assert.equal(
+    zeroDropsFocus.split("\n").at(-1),
+    "[explain: focus: selected=0/4, bytes=0/1200, depth_cap=0]",
+  );
+
+  const partialFocus = await render({
+    results: [sampleHit],
+    explanation: {
+      focus: {
+        selected: 1,
+        budget_bytes: 800,
+        dropped: { byte_budget: 2, session_dedup: null },
+      },
+    },
+  }, "text");
+  assert.equal(
+    partialFocus.split("\n").at(-1),
+    "[explain: focus: selected=1, budget_bytes=800 (dropped: byte_budget=2)]",
+  );
+
+  const dropsOnlyFocus = await render({
+    results: [sampleHit],
+    explanation: {
+      focus: {
+        dropped: { depth_cap: 3, lexical_mismatch: 0 },
+      },
+    },
+  }, "text");
+  assert.equal(
+    dropsOnlyFocus.split("\n").at(-1),
+    "[explain: focus: dropped: depth_cap=3]",
+  );
+
+  for (const focus of [
+    null,
+    {},
+    {
+      candidates: null,
+      selected: Number.NaN,
+      used_bytes: Number.POSITIVE_INFINITY,
+      budget_bytes: -10,
+      depth_cap: undefined,
+      rating_adjusted: false,
+      dropped: { depth_cap: 0, lexical_mismatch: null, byte_budget: Number.NaN, session_dedup: 0 },
+    },
+  ]) {
+    const omitted = await render({
+      results: [sampleHit],
+      explanation: { focus },
+    }, "text");
+    assert.doesNotMatch(omitted, /\[explain:/);
+  }
+});
+
+test("render compacts explanation.focus in two stages under tight --max-tokens budgets", async () => {
+  const makeEnvelope = () => ({
+    results: [
+      { category: "agent", id: 1, summary: "Keep database migrations scripted and reversible." },
+      { category: "code", id: 2, summary: "Verify rollback paths in staging before deploying." },
+    ],
+    explanation: {
+      reranker_applied: true,
+      scope: {
+        profile: "personal",
+        project: null,
+        min_score: 0.5,
+      },
+      dropped: {
+        inactive: 1,
+        limit_trimmed: 0,
+      },
+      focus: {
+        candidates: 5,
+        selected: 0,
+        depth: 2,
+        depth_cap: 3,
+        budget_bytes: 1200,
+        used_bytes: 0,
+        rating_adjusted: false,
+        dropped: {
+          depth_cap: 0,
+          lexical_mismatch: 2,
+          byte_budget: 0,
+          session_dedup: null,
+        },
+      },
+    },
+  });
+
+  const base = makeEnvelope();
+  const fullEmptyTokens = countTokens(
+    JSON.stringify({
+      ...base,
+      results: [],
+      truncated: true,
+      omitted_count: 2,
+      explanation: { ...base.explanation, dropped: { ...base.explanation.dropped, token_budget: 2 } },
+    }) + "\n",
+    { disallowedSpecial: new Set() },
+  );
+  const stage1EmptyTokens = countTokens(
+    JSON.stringify({
+      ...base,
+      results: [],
+      truncated: true,
+      omitted_count: 2,
+      explanation: {
+        ...base.explanation,
+        scope: { profile: "personal", min_score: 0.5 },
+        dropped: { inactive: 1, token_budget: 2 },
+        focus: {
+          ...base.explanation.focus,
+          dropped: { lexical_mismatch: 2 },
+        },
+      },
+    }) + "\n",
+    { disallowedSpecial: new Set() },
+  );
+  const stage2EmptyTokens = countTokens(
+    JSON.stringify({
+      ...base,
+      results: [],
+      truncated: true,
+      omitted_count: 2,
+      explanation: {
+        reranker_applied: true,
+        dropped: { inactive: 1, token_budget: 2 },
+        compacted: true,
+      },
+    }) + "\n",
+    { disallowedSpecial: new Set() },
+  );
+  assert.ok(stage2EmptyTokens < stage1EmptyTokens && stage1EmptyTokens < fullEmptyTokens);
+
+  // Stage 1: prunes zero/null entries in focus.dropped without mutating input or dropping valid 0 metrics.
+  const input1 = makeEnvelope();
+  const stage1Out = await render(input1, "compact", fullEmptyTokens - 1);
+  assert.ok(countTokens(stage1Out + "\n", { disallowedSpecial: new Set() }) <= fullEmptyTokens - 1);
+  const stage1Parsed = JSON.parse(stage1Out);
+  assert.equal("focus" in stage1Parsed.explanation, true);
+  assert.equal(stage1Parsed.explanation.focus.selected, 0);
+  assert.equal(stage1Parsed.explanation.focus.used_bytes, 0);
+  assert.deepEqual(stage1Parsed.explanation.focus.dropped, { lexical_mismatch: 2 });
+  assert.equal(stage1Parsed.explanation.compacted, undefined);
+  assert.equal(input1.explanation.focus.dropped.depth_cap, 0);
+
+  // Stage 2: drops focus alongside scope and sets compacted=true.
+  const stage2Out = await render(makeEnvelope(), "compact", stage1EmptyTokens - 1);
+  assert.ok(countTokens(stage2Out + "\n", { disallowedSpecial: new Set() }) <= stage1EmptyTokens - 1);
+  const stage2Parsed = JSON.parse(stage2Out);
+  assert.equal("scope" in stage2Parsed.explanation, false);
+  assert.equal("focus" in stage2Parsed.explanation, false);
+  assert.equal(stage2Parsed.explanation.compacted, true);
+
+  // Text mode stage 2: drops focus and scope from explanation footer under tight budget.
+  const fullTextFooter = [
+    "[explain: reranker_applied; dropped: inactive=1, token_budget=2; min_score=0.5; focus: selected=0/5, bytes=0/1200, depth_cap=3 (dropped: lexical_mismatch=2)]",
+    "[truncated: omitted=2]",
+  ].join("\n");
+  const compactedTextFooter = [
+    "[explain: reranker_applied, compacted; dropped: inactive=1, token_budget=2]",
+    "[truncated: omitted=2]",
+  ].join("\n");
+  const fullTextTokens = countTokens(fullTextFooter + "\n", { disallowedSpecial: new Set() });
+  const compactedTextTokens = countTokens(compactedTextFooter + "\n", { disallowedSpecial: new Set() });
+  assert.ok(compactedTextTokens < fullTextTokens);
+
+  const textStage2 = await render(makeEnvelope(), "text", compactedTextTokens);
+  assert.ok(countTokens(textStage2 + "\n", { disallowedSpecial: new Set() }) <= compactedTextTokens);
+  assert.equal(textStage2, compactedTextFooter);
+
+  const textStage2WithHits = await render(makeEnvelope(), "text", fullTextTokens - 1);
+  assert.ok(countTokens(textStage2WithHits + "\n", { disallowedSpecial: new Set() }) <= fullTextTokens - 1);
+  assert.match(textStage2WithHits, /\[explain: reranker_applied, compacted; dropped: inactive=1/);
+  assert.doesNotMatch(textStage2WithHits, /focus:/);
+});
+
+test("textOutput formats full recall rows with document/content and preserves non-hit fallback", async () => {
+  const fullEnvelope = {
+    results: [
+      {
+        category: "agent",
+        id: 101,
+        document: "Line one\n\t  line two   with   spaces.",
+        metadata: { recorded_at: "2026-08-15", provenance: "codex", project: "memory-hub" },
+        explanation: {
+          matched_via: "hybrid",
+          ranked_by: "cross_encoder",
+          rerank_score: 0.912,
+        },
+      },
+      {
+        category: "documents",
+        memory_id: "doc-7",
+        content: "  Quarterly\r\nreview notes  ",
+        explanation: {
+          matched_via: "lexical",
+          ranked_by: "hybrid",
+          hybrid_score: 0.64,
+        },
+      },
+    ],
+    partial: true,
+    failed_categories: ["emails"],
+    truncated: true,
+    omitted_count: 1,
+    explanation: {
+      reranker_applied: true,
+      dropped: { inactive: 1 },
+    },
+  };
+
+  const text = await render(fullEnvelope, "text");
+  const lines = text.split("\n");
+  assert.equal(lines[0], "[partial results: failed: emails]");
+  assert.equal(
+    lines[1],
+    "[agent/101] 2026-08-15 Line one line two with spaces. codex (via=hybrid rank=cross_encoder score=0.912)",
+  );
+  assert.equal(
+    lines[2],
+    "[documents/doc-7] Quarterly review notes (via=lexical rank=hybrid score=0.64)",
+  );
+  assert.equal(lines[3], "[explain: reranker_applied; dropped: inactive=1]");
+  assert.equal(lines[4], "[truncated: omitted=1]");
+
+  // JSON and compact output remain unchanged for full recall envelopes.
+  assert.deepEqual(JSON.parse(await render(fullEnvelope, "json")), fullEnvelope);
+  assert.deepEqual(JSON.parse(await render(fullEnvelope, "compact")), fullEnvelope);
+
+  // Non-hit objects still fall back to raw key-value lines.
+  const nonHit = await render({ status: "ok", results: [{ foo: "bar" }] }, "text");
+  assert.equal(nonHit, 'status: ok\nresults: [{"foo":"bar"}]');
+});
+
+test("CLI recall --full --explain --format text formats full hits and explanation footer end-to-end", async t => {
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    calls.push([req.url, JSON.parse(data)]);
+    res.end(JSON.stringify({
+      results: [
+        {
+          category: "code",
+          id: 55,
+          document: "export function formatFocus() {\n  return 'ok';\n}",
+          metadata: { recorded_at: "2026-09-01", provenance: "repo/output.js" },
+          explanation: {
+            matched_via: "hybrid",
+            ranked_by: "hybrid",
+            hybrid_score: 0.875,
+          },
+        },
+      ],
+      searched_categories: ["code"],
+      explanation: {
+        reranker_applied: false,
+        scope: { min_score: 0.4 },
+        dropped: { below_min_score: 2 },
+      },
+    }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+
+  const url = "http://127.0.0.1:" + server.address().port;
+  const env = {
+    PATH: process.env.PATH,
+    MEMOREX_CONFIG: "/nonexistent/memorex/config.json",
+    MEMOREX_TOKEN: "memory",
+    MEMOREX_URL: url,
+  };
+  const run = (...args) => promisify(execFile)(process.execPath, [cli, ...args], { env });
+
+  const result = await run("recall", "formatFocus", "--category", "code", "--full", "--explain", "--format", "text");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "/v1/recall");
+  assert.equal(calls[0][1].compact, false);
+  assert.equal(calls[0][1].explain, true);
+  assert.equal(
+    result.stdout.trim(),
+    [
+      "[code/55] 2026-09-01 export function formatFocus() { return 'ok'; } repo/output.js (via=hybrid rank=hybrid score=0.875)",
+      "[explain: dropped: below_min_score=2; min_score=0.4]",
+    ].join("\n"),
+  );
+});

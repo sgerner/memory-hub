@@ -3,7 +3,8 @@
 	import WorkEditor from './WorkEditor.svelte';
 	import { findingUrl } from './outcomes';
 	import { enhance } from '$app/forms';
-	import { goto } from '$app/navigation';
+	import { goto, invalidate } from '$app/navigation';
+	import { navigating } from '$app/state';
 	import { tick } from 'svelte';
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
@@ -37,17 +38,30 @@
 
 	type AskAnswer = NonNullable<NonNullable<typeof form>['answer']>;
 	let preservedAsk = $state<{ answer: AskAnswer; query: string; explain: boolean } | null>(null);
+	let pendingAsk = $state(false);
+	const isNavigatingPersonal = $derived(navigating.to?.url.pathname === '/personal');
+	const askSkeletonRows = [0, 1, 2];
 
-	const enhancePersonalForm = createPersonalEnhancer();
+	const enhancePersonalForm = createPersonalEnhancer({ invalidate });
 	const enhanceAskOrWatch = createPersonalEnhancer({
+		invalidate,
 		onSubmit: ({ intent }) => {
-			if (intent === 'ask') preservedAsk = null;
+			if (intent === 'ask') {
+				preservedAsk = null;
+				pendingAsk = true;
+			}
+		},
+		onResult: ({ intent }) => {
+			if (intent === 'ask') {
+				pendingAsk = false;
+			}
 		}
 	});
 
 	$effect(() => {
 		if (data.view !== 'Ask') {
 			preservedAsk = null;
+			pendingAsk = false;
 		} else if (form?.answer) {
 			preservedAsk = {
 				answer: form.answer,
@@ -154,7 +168,7 @@
 <svelte:head><title>{data.view} · Personal Hub</title></svelte:head>
 
 <main id="main-content" tabindex="-1" class="mx-auto w-full max-w-5xl min-w-0">
-	<header class="border-b border-surface-800 pb-5" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
+	<header class="border-b border-surface-800 pb-5">
 		<small class="block text-sm font-semibold uppercase tracking-widest text-primary-300">PERSONAL HUB</small>
 		<h1 class="mt-3 text-3xl font-semibold tracking-tight text-surface-100">{data.view}</h1>
 		<nav aria-label="Personal workspace" class="relative mt-5 flex flex-wrap items-center gap-1">
@@ -174,8 +188,13 @@
 					{/each}
 				</div>
 			</details>
+			{#if isNavigatingPersonal}
+				<span role="status" class="ml-auto self-center text-xs text-surface-300">Loading…</span>
+			{/if}
 		</nav>
 	</header>
+
+	<div class="transition-opacity duration-150 {isNavigatingPersonal ? 'opacity-60' : ''}" aria-busy={isNavigatingPersonal}>
 
 	{#if form?.message}<p role="status" class="mt-8 border-l-2 border-primary-500 pl-4 text-sm text-surface-200" in:fade={{ duration: reducedMotion ? 0 : 200 }}>{form.message}</p>{/if}
 
@@ -202,7 +221,7 @@
 	{#if data.error}
 		<p role="alert" class="mt-8 border-l-2 border-error-500 pl-4 text-sm leading-6 text-surface-200">This view is unavailable. Check the personal bridge and dashboard connection.</p>
 	{:else if data.view==='Agents'}
-		<section class="py-6" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300 }}>
+		<section class="py-6">
 			<h2 class="mt-4 text-xl font-semibold tracking-tight text-surface-100">Personal bridge · past 30 days</h2>
 			{#if data.result.outcomes}
 				<dl class="mt-6 grid grid-cols-2 gap-5 sm:grid-cols-4">
@@ -213,8 +232,8 @@
 				<p class="mt-3 text-sm text-surface-300">Explanations saved are reported in Ask and included in helpful ratings.</p>
 			{/if}
 			<div class="mt-4 divide-y divide-surface-800 border-t border-surface-800">
-				{#each data.result.items || [] as agent, i}
-					<article class="py-10" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
+				{#each data.result.items || [] as agent}
+					<article class="py-10">
 						<h3 class="text-lg font-semibold tracking-tight text-surface-100">{agent.name}</h3>
 						<dl class="mt-8 grid grid-cols-2 gap-x-6 gap-y-8 sm:grid-cols-3 lg:grid-cols-4">
 							{#each [['Calls',agent.calls],['Errors',agent.errors],['p95 latency (ms)',agent.p95_ms],['Result bytes',agent.bytes],['Adaptive recalls',agent.context_calls],['Abstentions',agent.abstained],['Helpful ratings',agent.helpful]] as metric}
@@ -238,7 +257,7 @@
 		</section>
 	{:else if data.view !== 'Outcomes'}
 		{#if data.view==='Timeline'}
-			<form method="GET" aria-label="Timeline filters" class="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-surface-800 bg-surface-900/60 px-4 py-3" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
+			<form method="GET" aria-label="Timeline filters" class="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-surface-800 bg-surface-900/60 px-4 py-3">
 				<input type="hidden" name="view" value="Timeline"/>
 				{#if data.timelineFilters?.person}<input type="hidden" name="person" value={data.timelineFilters.person}/>{/if}
 				{#if data.timelineFilters?.project}<input type="hidden" name="project" value={data.timelineFilters.project}/>{/if}
@@ -280,7 +299,7 @@
 					Chronicle fact lineage is unavailable right now. Showing Atlas timeline records.
 				</p>
 			{:else if chronicleItems.length > 0 || data.chronicle?.asOf || data.chronicle?.knownAt}
-				<section aria-labelledby="chronicle-lineage-heading" data-testid="chronicle-lineage" class="mt-6 rounded-xl border border-surface-800 bg-surface-900/50 p-5 sm:p-6" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300 }}>
+				<section aria-labelledby="chronicle-lineage-heading" data-testid="chronicle-lineage" class="mt-6 rounded-xl border border-surface-800 bg-surface-900/50 p-5 sm:p-6">
 					<div class="space-y-1">
 						<h2 id="chronicle-lineage-heading" class="text-lg font-semibold tracking-tight text-surface-100">Chronicle fact lineage</h2>
 						<p class="text-sm text-surface-400 tabular-nums">{chronicleSubtitle}</p>
@@ -356,7 +375,7 @@
 			<h2 class="mt-8 mb-3 text-lg font-semibold tracking-tight text-surface-100">Atlas timeline</h2>
 		{/if}
 		{#if data.view==='Library'}
-			<form method="GET" class="flex flex-col gap-3 py-10 sm:flex-row sm:items-center" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
+			<form method="GET" class="flex flex-col gap-3 py-10 sm:flex-row sm:items-center">
 				<input type="hidden" name="view" value="Library"/>
 				<input class="input min-w-0 flex-1 text-sm" name="query" aria-label="Filter sources" placeholder="Filter titles and excerpts"/>
 				<select class="select text-sm sm:w-auto" name="category" aria-label="Source type">
@@ -369,7 +388,7 @@
 			</form>
 		{/if}
 		{#if data.view==='Ask'||data.view==='Research'}
-			<form method="POST" use:enhance={enhanceAskOrWatch} class="flex flex-col gap-3 {data.view==='Ask' ? 'pt-8 pb-5' : 'py-10'} sm:flex-row sm:items-center" in:fade={{ duration: reducedMotion ? 0 : 250 }}>
+			<form method="POST" use:enhance={enhanceAskOrWatch} class="flex flex-col gap-3 {data.view==='Ask' ? 'pt-8 pb-5' : 'py-10'} sm:flex-row sm:items-center">
 				<input type="hidden" name="intent" value={data.view==='Ask'?'ask':'watch'}/>
 				<input class="input min-w-0 flex-1 text-sm" aria-label="Search terms" name="query" value={askQuery} placeholder="Search your indexed sources" maxlength="500" required/>
 				{#if data.view==='Ask'}
@@ -381,7 +400,7 @@
 				{#if data.view==='Research'}
 					<select class="select text-sm sm:w-auto" name="days" aria-label="Frequency"><option value="7">Weekly</option><option value="1">Daily</option></select>
 				{/if}
-				<button class="btn preset-filled-primary-500 w-full text-sm sm:w-auto">{data.view==='Ask'?'Search':'Watch topic'}</button>
+				<button class="btn preset-filled-primary-500 w-full text-sm sm:w-auto" disabled={data.view==='Ask' && pendingAsk}>{data.view==='Ask' ? (pendingAsk ? 'Searching…' : 'Search') : 'Watch topic'}</button>
 			</form>
 		{/if}
 		{#if askDegradation}<p role="status" data-testid="ask-degradation" class="mb-4 border-l-2 border-warning-400 pl-4 text-sm text-surface-300">{askDegradation}</p>{/if}
@@ -442,9 +461,16 @@
 			{@render items()}
 		{/if}
 		{#snippet items()}
-		<div class="divide-y divide-surface-800 border-t border-surface-800">
+		<div class="divide-y divide-surface-800 border-t border-surface-800" aria-busy={data.view==='Ask' && pendingAsk}>
+			{#if data.view === 'Ask' && pendingAsk}
+				<div class="space-y-4 py-6" role="status" aria-label="Searching indexed sources">
+					{#each askSkeletonRows as _}
+						<div class="placeholder h-16 motion-safe:animate-pulse"></div>
+					{/each}
+				</div>
+			{:else}
 			<!-- Keyed so a removed item's buttons are not reused for the next one. Ids repeat across categories. -->
-			{#each (data.view==='Ask'?activeAnswer?.results:data.result.items) || [] as item, i (data.view==='Ask' || !item.id ? i : `${data.view}/${item.category}/${item.id}`)}
+			{#each (data.view==='Ask'?activeAnswer?.results:data.result.items) || [] as item, i (data.view==='Ask' ? (item.id ? `${item.category ?? ''}:${item.id}` : i) : (!item.id ? i : `${data.view}/${item.category}/${item.id}`))}
 				{@const href=link(item.category,item.id)}
 				{@const date=(item.recorded_at || item.occurred_at)?.slice(0,10)}
 				{@const meta=[item.category || item.kind || item.actor,date,item.status].filter(Boolean).join(' · ')}
@@ -458,7 +484,7 @@
 				{@const isInspected=Boolean(data.view==='Today' && inspectedWork && item.id && inspectedWork.id === item.id)}
 				{@const evidencePanelId=`today-evidence-panel-${toDomIdSlug(item.id || itemLabel, i)}`}
 				<article id={item === radarTarget ? 'radar-' + data.radarId : undefined}
-					class="scroll-mt-4 py-10 target:border-l-2 target:border-primary-400 target:pl-4" in:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : 300, delay: reducedMotion ? 0 : Math.min(i, 5) * 60 }}>
+					class="scroll-mt-4 py-10 target:border-l-2 target:border-primary-400 target:pl-4">
 					{#if meta || item.provenance || scoreSummary?.label || (data.view === 'Inbox' && item.expired)}
 						<div class="flex flex-wrap items-center justify-between gap-2">
 							<div class="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -675,6 +701,7 @@
 					</div>
 				{/if}
 			{/each}
+			{/if}
 		</div>
 		{/snippet}
 		{#if data.view==='Ask' && activeAnswer}
@@ -689,4 +716,5 @@
 			</form>
 		{/if}
 	{/if}
+	</div>
 </main>
