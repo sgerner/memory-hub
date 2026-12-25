@@ -32,9 +32,9 @@ import re
 from contextlib import contextmanager
 from email import utils as email_utils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlparse
-from urllib.request import Request, urlopen
+
+import requests
 
 import ingest_emails as worker
 
@@ -132,25 +132,34 @@ def _parse_attachment_index(raw):
 def fetch_memory_from_backend(memory_id):
     """Return the backend memory dict, or None when it does not exist."""
     url = f"{AGENTMEMORY_URL.rstrip('/')}/memories/emails/{quote(str(memory_id), safe='')}?include_document=false"
-    request = Request(
-        url,
-        headers={
-            "Authorization": f"Bearer {AGENTMEMORY_TOKEN or ''}",
-            "Accept": "application/json",
-        },
-        method="GET",
-    )
     try:
-        with urlopen(request, timeout=BACKEND_TIMEOUT_SECONDS) as resp:
-            raw = resp.read(_MAX_BACKEND_RESPONSE_BYTES + 1)
-    except HTTPError as error:
-        if error.code == 404:
-            return None
+        with worker.session.get(
+            url,
+            headers={
+                "Authorization": f"Bearer {AGENTMEMORY_TOKEN or ''}",
+                "Accept": "application/json",
+            },
+            timeout=BACKEND_TIMEOUT_SECONDS,
+            stream=True,
+        ) as resp:
+            if resp.status_code == 404:
+                return None
+            if resp.status_code < 200 or resp.status_code >= 300:
+                raise UpstreamError("backend memory fetch failed")
+            chunks = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > _MAX_BACKEND_RESPONSE_BYTES:
+                    raise UpstreamError("backend memory response too large")
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+    except UpstreamError:
+        raise
+    except (requests.RequestException, TimeoutError, OSError):
         raise UpstreamError("backend memory fetch failed")
-    except (URLError, TimeoutError, OSError):
-        raise UpstreamError("backend memory fetch failed")
-    if len(raw) > _MAX_BACKEND_RESPONSE_BYTES:
-        raise UpstreamError("backend memory response too large")
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
@@ -594,6 +603,7 @@ def attachments_payload(msg):
 
 
 class SourceHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     server_version = "EmailSource/1.0"
 
     def log_message(self, format, *args):  # noqa: A002 - stdlib signature

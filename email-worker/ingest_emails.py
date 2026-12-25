@@ -3117,41 +3117,138 @@ def _collect_backfill_candidates(*, limit, account_name, memory_id, page_size, s
     return candidates
 
 
+HEADER_REPAIR_MAX_ATTEMPTS = 3
+
+
+def _normalize_parked_accounts(raw):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid parked_accounts in header repair state")
+    normalized = {}
+    for acct, ids in raw.items():
+        if not isinstance(acct, str) or not isinstance(ids, list):
+            raise ValueError("Invalid parked_accounts entry in header repair state")
+        cleaned = []
+        seen = set()
+        for value in ids:
+            if isinstance(value, bool):
+                raise ValueError("Invalid parked account memory ID")
+            if isinstance(value, int) and value > 0:
+                mid = value
+            elif isinstance(value, str) and value.isdigit() and int(value) > 0:
+                mid = int(value)
+            else:
+                raise ValueError("Invalid parked account memory ID")
+            if mid not in seen:
+                seen.add(mid)
+                cleaned.append(mid)
+        if cleaned:
+            normalized[acct] = cleaned
+    return normalized
+
+
+def _normalize_repair_attempts(raw):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid attempts in header repair state")
+    normalized = {}
+    for mid, count in raw.items():
+        if not isinstance(mid, str) or not mid.isdigit():
+            raise ValueError("Invalid attempts key in header repair state")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError("Invalid attempts count in header repair state")
+        if count > 0:
+            normalized[mid] = count
+    return normalized
+
+
+def _canonical_repair_state(account_name, before_id, pending, parked_accounts, attempts, exhausted):
+    payload = {
+        "version": 1,
+        "account": account_name,
+        "before_id": before_id,
+        "pending": list(dict.fromkeys(pending)),
+        "parked_accounts": {
+            acct: list(dict.fromkeys(ids))
+            for acct, ids in sorted(parked_accounts.items())
+            if ids
+        },
+        "attempts": {k: attempts[k] for k in sorted(attempts) if attempts[k] > 0},
+        "exhausted": list(dict.fromkeys(exhausted)),
+    }
+    return json.dumps(payload, sort_keys=True)
+
+
 def _load_header_repair_state(state_file, account_name):
     try:
         with open(state_file, "r", encoding="utf-8") as source:
             state = json.load(source)
     except FileNotFoundError:
-        return None, []
+        return None, [], {}, {}, [], None
     if not isinstance(state, dict) or state.get("version") != 1 or state.get("account") != account_name:
         raise ValueError("Header repair state does not match this account scope")
     pending = state.get("pending", [])
     if not isinstance(pending, list) or not all(isinstance(k, str) and k.isdigit() for k in pending):
         raise ValueError("Invalid pending header IDs")
+    parked_accounts = _normalize_parked_accounts(state.get("parked_accounts"))
+    attempts = _normalize_repair_attempts(state.get("attempts"))
+    exhausted = state.get("exhausted", [])
+    if not isinstance(exhausted, list) or not all(isinstance(k, str) and k.isdigit() for k in exhausted):
+        raise ValueError("Invalid exhausted header IDs")
     before_id = state.get("before_id")
     if before_id is None:
-        return None, pending
-    try:
-        value = int(before_id)
-    except (TypeError, ValueError):
-        raise ValueError("Header repair state has an invalid before_id")
-    return (value if value > 0 else None), pending
+        normalized_before_id = None
+    else:
+        try:
+            value = int(before_id)
+        except (TypeError, ValueError):
+            raise ValueError("Header repair state has an invalid before_id")
+        normalized_before_id = value if value > 0 else None
+    snapshot = _canonical_repair_state(
+        account_name, normalized_before_id, pending, parked_accounts, attempts, exhausted
+    )
+    return normalized_before_id, list(pending), parked_accounts, attempts, list(exhausted), snapshot
 
 
-def _save_header_repair_state(state_file, account_name, before_id, pending):
+def _save_header_repair_state(state_file, account_name, before_id, pending,
+                              parked_accounts=None, attempts=None, exhausted=None,
+                              previous_snapshot=None):
+    parked_map = {
+        acct: list(dict.fromkeys(ids))
+        for acct, ids in sorted((parked_accounts or {}).items())
+        if ids
+    }
+    attempts_map = {k: v for k, v in sorted((attempts or {}).items()) if v > 0}
+    exhausted_list = list(dict.fromkeys(exhausted or []))
+    dedup_pending = list(dict.fromkeys(pending))
+    snapshot = _canonical_repair_state(
+        account_name, before_id, dedup_pending, parked_map, attempts_map, exhausted_list
+    )
+    if previous_snapshot is not None and snapshot == previous_snapshot:
+        return False
     os.makedirs(os.path.dirname(os.path.abspath(state_file)), exist_ok=True)
     temp_path = f"{state_file}.tmp"
+    payload = {
+        "version": 1,
+        "account": account_name,
+        "before_id": before_id,
+        "pending": dedup_pending,
+        "updated_at": utc_now(),
+    }
+    if parked_map:
+        payload["parked_accounts"] = parked_map
+    if attempts_map:
+        payload["attempts"] = attempts_map
+    if exhausted_list:
+        payload["exhausted"] = exhausted_list
     with open(temp_path, "w", encoding="utf-8") as target:
-        json.dump({
-            "version": 1,
-            "account": account_name,
-            "before_id": before_id,
-            "pending": list(dict.fromkeys(pending)),
-            "updated_at": utc_now(),
-        }, target)
+        json.dump(payload, target)
         target.flush()
         os.fsync(target.fileno())
     os.replace(temp_path, state_file)
+    return True
 
 
 def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None,
@@ -3183,11 +3280,87 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
         raise ValueError("--resume cannot be combined with --memory-id")
     if state_file is None:
         state_file = HEADER_REPAIR_STATE_PATH
-    start_before_id, pending = _load_header_repair_state(state_file, account_name) if resume else (None, [])
+    if resume:
+        (
+            start_before_id,
+            pending,
+            parked_accounts,
+            attempts,
+            exhausted,
+            loaded_snapshot,
+        ) = _load_header_repair_state(state_file, account_name)
+    else:
+        start_before_id, pending, parked_accounts, attempts, exhausted, loaded_snapshot = (
+            None, [], {}, {}, [], None
+        )
+    exhausted_set = set(exhausted)
+
+    accounts_by_name = None
+
+    def _get_accounts_by_name():
+        nonlocal accounts_by_name
+        if accounts_by_name is None:
+            loaded = {}
+            for account in load_accounts():
+                name = account.get("name")
+                if name and name not in loaded:
+                    loaded[name] = account
+            accounts_by_name = loaded
+        return accounts_by_name
+
+    if resume:
+        configured = _get_accounts_by_name()
+        for parked_acct in list(parked_accounts):
+            if parked_acct in configured:
+                promoted = [
+                    str(mid) for mid in parked_accounts.pop(parked_acct)
+                    if str(mid) not in exhausted_set
+                ]
+                pending.extend(promoted)
+                logger.info(
+                    "Backfill: re-promoted %s parked record(s) for configured account %s",
+                    len(promoted), parked_acct,
+                )
 
     def defer(records):
         stats["errors"] += len(records)
         pending.extend(record["id"] for record in records)
+
+    def defer_deterministic(candidate, error):
+        if not resume:
+            defer([candidate])
+            return
+        mid = candidate["id"]
+        count = int(attempts.get(mid, 0)) + 1
+        if count >= HEADER_REPAIR_MAX_ATTEMPTS:
+            attempts.pop(mid, None)
+            if mid not in exhausted_set:
+                exhausted_set.add(mid)
+                exhausted.append(mid)
+                logger.warning(
+                    "Backfill: dropping memory %s after %s deterministic failures (%s)",
+                    mid, count, type(error).__name__,
+                )
+            return
+        attempts[mid] = count
+        defer([candidate])
+
+    def _persist_state():
+        if not resume:
+            return
+        _save_header_repair_state(
+            state_file,
+            account_name,
+            last_scanned_id or start_before_id,
+            pending,
+            parked_accounts=parked_accounts,
+            attempts=attempts,
+            exhausted=exhausted,
+            previous_snapshot=loaded_snapshot,
+        )
+        stats["pending"] = len(pending)
+        stats["parked"] = sum(len(ids) for ids in parked_accounts.values())
+        stats["exhausted"] = len(exhausted)
 
     last_scanned_id = None
     if memory_id is None:
@@ -3232,28 +3405,40 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
         # Retry deferred IDs in rotation after the main scan. Never let one
         # unavailable mailbox block unrelated accounts or mark a failed run done.
         retry, pending = pending[:limit], pending[limit:]
-        for mid in retry:
+
+        def _fetch_retry(mid):
             try:
-                record = fetch_backend_memory(mid)
-            except Exception:
-                pending.append(mid)
-                stats["errors"] += 1
+                return mid, fetch_backend_memory(mid), None
+            except Exception as error:
+                return mid, None, error
+
+        if len(retry) > 1 and isinstance(session, requests.Session):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(retry))) as pool:
+                fetched_results = list(pool.map(_fetch_retry, retry))
+        else:
+            fetched_results = [_fetch_retry(mid) for mid in retry]
+
+        for mid, record, error in fetched_results:
+            if error is not None:
+                if isinstance(error, ValueError):
+                    stats["skipped"] += 1
+                    defer_deterministic({"id": mid}, error)
+                else:
+                    pending.append(mid)
+                    stats["errors"] += 1
                 continue
             stats["scanned"] += 1
             candidate = _backfill_candidate(record, account_name, stats)
             if candidate:
+                candidate["_fresh_record"] = record
                 candidates.append(candidate)
+            else:
+                attempts.pop(mid, None)
     if not candidates:
-        if resume:
-            _save_header_repair_state(state_file, account_name, last_scanned_id or start_before_id, pending)
-            stats["pending"] = len(pending)
+        _persist_state()
         return stats
 
-    accounts_by_name = {}
-    for account in load_accounts():
-        name = account.get("name")
-        if name and name not in accounts_by_name:
-            accounts_by_name[name] = account
+    accounts_by_name = _get_accounts_by_name()
 
     # Group by account, then folder, preserving backend order.
     by_account = {}
@@ -3263,6 +3448,24 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
     for account_name_group, account_candidates in by_account.items():
         account = accounts_by_name.get(account_name_group)
         if account is None:
+            if resume:
+                already_parked = account_name_group in parked_accounts
+                existing_ids = parked_accounts.setdefault(account_name_group, [])
+                existing_set = set(existing_ids)
+                for candidate in account_candidates:
+                    mid_str = candidate["id"]
+                    mid_int = int(mid_str)
+                    attempts.pop(mid_str, None)
+                    if mid_int not in existing_set:
+                        existing_set.add(mid_int)
+                        existing_ids.append(mid_int)
+                if not already_parked:
+                    logger.warning(
+                        "Backfill: no configured account %s; parking %s record(s)",
+                        account_name_group, len(existing_ids),
+                    )
+                stats["skipped"] += len(account_candidates)
+                continue
             logger.warning("Backfill: no configured account %s; skipping %s record(s)",
                            account_name_group, len(account_candidates))
             stats["skipped"] += len(account_candidates)
@@ -3400,10 +3603,14 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                                 logger.warning("Backfill: Message-ID reconciliation failed for memory %s (%s)",
                                                candidate["id"], type(error).__name__)
                                 stats["skipped"] += 1
-                                defer([candidate])
+                                if isinstance(error, ValueError) or str(error) == "Incomplete header search results":
+                                    defer_deterministic(candidate, error)
+                                else:
+                                    defer([candidate])
                                 continue
                         if summary is None or int(summary.get("uid", -1)) != live_uid:
                             stats["skipped"] += 1
+                            attempts.pop(candidate["id"], None)
                             continue
                         live_identity = {
                             "account": identity["account"],
@@ -3431,15 +3638,17 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                                         candidate["id"], account_name_group, folder_name, identity["uid"])
                             continue
 
-                        # Apply path: re-verify the backend record immediately before writing.
-                        try:
-                            fresh = fetch_backend_memory(candidate["id"])
-                        except Exception as error:
-                            logger.warning("Backfill: backend re-check failed for memory %s (%s)",
-                                           candidate["id"], type(error).__name__)
-                            stats["skipped"] += 1
-                            defer([candidate])
-                            continue
+                        # Apply path: reuse fresh record if fetched in this run's retry batch.
+                        fresh = candidate.pop("_fresh_record", None)
+                        if fresh is None:
+                            try:
+                                fresh = fetch_backend_memory(candidate["id"])
+                            except Exception as error:
+                                logger.warning("Backfill: backend re-check failed for memory %s (%s)",
+                                               candidate["id"], type(error).__name__)
+                                stats["skipped"] += 1
+                                defer([candidate])
+                                continue
                         fresh_metadata = fresh.get("metadata") if isinstance(fresh, dict) else None
                         if (
                             fresh is None
@@ -3451,6 +3660,7 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                             == str(THREAD_HEADERS_VERSION)
                         ):
                             stats["skipped"] += 1
+                            attempts.pop(candidate["id"], None)
                             continue
                         try:
                             ok = update_backend_thread_headers(candidate["id"], fields, fresh_metadata)
@@ -3461,6 +3671,7 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                         if ok:
                             stats["would_update"] += 1
                             stats["updated"] += 1
+                            attempts.pop(candidate["id"], None)
                         else:
                             stats["skipped"] += 1
                             defer([candidate])
@@ -3469,9 +3680,7 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                 client_ctx.__exit__(None, None, None)
             except Exception:
                 pass
-    if resume:
-        _save_header_repair_state(state_file, account_name, last_scanned_id or start_before_id, pending)
-        stats["pending"] = len(pending)
+    _persist_state()
     return stats
 
 

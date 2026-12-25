@@ -58,6 +58,7 @@ FALLBACK_COOLDOWN_STATE_PATH = os.getenv(
 
 BATCH_SIZE = int(os.getenv("ENRICH_BATCH_SIZE", "100"))
 SLEEP_INTERVAL = int(os.getenv("ENRICH_SLEEP_INTERVAL", "10"))
+IDLE_BACKOFF_SCHEDULE = (10, 20, 45)
 CONCURRENCY = int(os.getenv("ENRICH_CONCURRENCY", "50"))
 ENRICHMENT_VERSION = "2"
 CATEGORY_LABELS = {
@@ -1041,11 +1042,60 @@ class WorkerRuntime:
             await session.close()
 
 
+def _pending_document_max_chars(settings) -> int:
+    text_limit = int(settings.get("text_limit", 8000))
+    email_max = int(settings.get("email_max_chars", ENRICH_EMAIL_MAX_CHARS))
+    # Preserve full prompt text_limit (default 8000), embedding excerpt (6000),
+    # and existing enrichment prefix stripping (up to ~2000) with headroom.
+    return min(500000, max(text_limit, email_max, 6000) + 4096)
+
+
+def _all_providers_in_cooldown(settings, secrets, primary_cooldown, fallback_cooldown) -> bool:
+    if ENRICH_PROVIDER == "gemini":
+        return False
+    if not fallback_cooldown.is_active():
+        return False
+    categories = parse_category_selection(settings.get("enrich_categories", ENRICH_CATEGORIES))
+    if not categories:
+        return False
+    primary_cooled = primary_cooldown.is_active()
+    has_llm_key = bool(secrets.get("llm_api_key"))
+    has_nvidia_key = bool(secrets.get("nvidia_api_key"))
+    for category in categories:
+        if category == "emails":
+            primary_prov = resolve_provider_name(
+                settings.get("email_primary_provider", "auto"),
+                settings.get("email_model", ""),
+            )
+        else:
+            primary_prov = resolve_provider_name(
+                settings.get("knowledge_primary_provider", "auto"),
+                settings.get("knowledge_model", ""),
+            )
+        if primary_prov == "nvidia_nim" and has_nvidia_key:
+            return False
+        if primary_prov != "nvidia_nim" and has_llm_key and not primary_cooled:
+            return False
+    return True
+
+
+def _idle_sleep_seconds(base_interval: int, idle_streak: int) -> int:
+    base = max(0, int(base_interval))
+    if base == 0 or idle_streak <= 1:
+        return base
+    if base == 10:
+        return IDLE_BACKOFF_SCHEDULE[min(idle_streak - 1, len(IDLE_BACKOFF_SCHEDULE) - 1)]
+    multipliers = (1.0, 2.0, 4.5)
+    mult = multipliers[min(idle_streak - 1, len(multipliers) - 1)]
+    return int(round(base * mult))
+
+
 def _build_pending_memories_params(category, settings, page_size, before_id=None):
     params = {
         "limit": page_size,
         "needs_enrichment": "true",
         "include_inactive": "false",
+        "document_max_chars": _pending_document_max_chars(settings),
     }
     if before_id is not None:
         params["before_id"] = before_id
@@ -1099,6 +1149,10 @@ def get_pending_memories(settings):
                             "category": category,
                             "content": content,
                             "metadata": metadata,
+                            "_may_be_truncated": (
+                                isinstance(content, str)
+                                and len(content) >= params["document_max_chars"]
+                            ),
                         }
                     )
                     if len(category_pending) >= batch_target:
@@ -1146,6 +1200,10 @@ async def _fetch_pending_memories_for_category(session, category, settings, batc
                     "category": category,
                     "content": content,
                     "metadata": metadata,
+                    "_may_be_truncated": (
+                        isinstance(content, str)
+                        and len(content) >= params["document_max_chars"]
+                    ),
                 }
             )
             if len(category_pending) >= batch_target:
@@ -1480,8 +1538,37 @@ async def enrich_with_fallback(
     return None
 
 
-async def update_memory(session, memory_id, category, original_content, enrichment, source_metadata):
+async def _fetch_full_document(session, category, memory_id):
+    headers = {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"} if AGENTMEMORY_TOKEN else {}
+    timeout = aiohttp.ClientTimeout(total=30)
+    url = f"{AGENTMEMORY_URL}/memories/{category}/{memory_id}"
+    async with session.get(url, headers=headers, timeout=timeout) as response:
+        if response.status != 200:
+            return None
+        payload = await response.json()
+    memory = payload.get("memory") if isinstance(payload, dict) else None
+    if not isinstance(memory, dict):
+        return None
+    return memory.get("document", memory.get("content"))
+
+
+async def update_memory(
+    session,
+    memory_id,
+    category,
+    original_content,
+    enrichment,
+    source_metadata,
+    *,
+    may_be_truncated: bool = False,
+):
     try:
+        if may_be_truncated:
+            full_content = await _fetch_full_document(session, category, memory_id)
+            if not isinstance(full_content, str):
+                logger.error("Could not fetch full document for truncated memory %s in %s", memory_id, category)
+                return False
+            original_content = full_content
         headers = {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"}
         source_context = build_source_context(category, source_metadata)
         new_content = build_enriched_content(category, original_content, enrichment, source_context)
@@ -1543,7 +1630,15 @@ async def process_item(
             return "RATE_LIMIT"
 
         if enrichment:
-            success = await update_memory(session, memory_id, category, content, enrichment, source_metadata)
+            success = await update_memory(
+                session,
+                memory_id,
+                category,
+                content,
+                enrichment,
+                source_metadata,
+                may_be_truncated=bool(item.get("_may_be_truncated")),
+            )
             if success:
                 logger.info("Successfully enriched memory %s in %s", memory_id, category)
                 return "SUCCESS"
@@ -1566,6 +1661,31 @@ async def enrich_batch(runtime: WorkerRuntime | None = None):
         nvidia_requests_per_minute = max(1, int(settings.get("nvidia_requests_per_minute", NVIDIA_REQUESTS_PER_MINUTE)))
         primary_cooldown = PrimaryCooldownState()
         fallback_cooldown = FallbackCooldownState()
+        if _all_providers_in_cooldown(settings, secrets, primary_cooldown, fallback_cooldown):
+            now = utc_now()
+            logger.warning(
+                "All configured providers are in cooldown (primary=%ss, fallback=%ss). Skipping poll.",
+                primary_cooldown.remaining_seconds(),
+                fallback_cooldown.remaining_seconds(),
+            )
+            save_status(
+                {
+                    "service": WORKER_NAME,
+                    "status": "deferred",
+                    "last_cycle_started_at": now,
+                    "last_cycle_finished_at": now,
+                    "items_processed": 0,
+                    **provider_status_fields(settings, secrets, primary_cooldown, fallback_cooldown),
+                    "concurrency": concurrency,
+                    "batch_size": settings["batch_size"],
+                    "rate_limit_per_minute": fallback_requests_per_minute,
+                    "nvidia_rate_limit_per_minute": nvidia_requests_per_minute,
+                    "email_strategy": settings.get("email_strategy", ENRICH_EMAIL_STRATEGY),
+                    "enrich_categories": settings.get("enrich_categories", ENRICH_CATEGORIES),
+                    "updated_at": now,
+                }
+            )
+            return False
         session = await runtime.ensure_session(concurrency)
         limiter, nvidia_limiter = runtime.configure_limiters(
             fallback_requests_per_minute,
@@ -1739,16 +1859,22 @@ async def run_worker(max_cycles: int | None = None):
             pass
 
     cycles = 0
+    idle_streak = 0
     try:
         while max_cycles is None or cycles < max_cycles:
             cycles += 1
             try:
                 processed = await enrich_batch(runtime)
-                if not processed and (max_cycles is None or cycles < max_cycles):
-                    await asyncio.sleep(load_settings()["sleep_interval"])
+                if processed:
+                    idle_streak = 0
+                else:
+                    idle_streak += 1
+                    if max_cycles is None or cycles < max_cycles:
+                        await asyncio.sleep(_idle_sleep_seconds(load_settings()["sleep_interval"], idle_streak))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                idle_streak += 1
                 logger.error("Cycle error: %s", exc)
                 finished_at = utc_now()
                 try:
@@ -1771,7 +1897,7 @@ async def run_worker(max_cycles: int | None = None):
                     }
                 )
                 if max_cycles is None or cycles < max_cycles:
-                    await asyncio.sleep(load_settings()["sleep_interval"])
+                    await asyncio.sleep(_idle_sleep_seconds(load_settings()["sleep_interval"], idle_streak))
     except asyncio.CancelledError:
         logger.info("Worker shutdown requested. Closing resources cleanly.")
     finally:

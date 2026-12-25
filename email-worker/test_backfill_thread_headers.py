@@ -220,17 +220,129 @@ class BackfillThreadHeaderTests(unittest.TestCase):
         self.assertEqual(backend.posts, [])
 
     def test_failed_account_does_not_block_other_mail(self):
-        records = [make_record(43,account="missing"), make_record(42)]
+        self.accounts_path.write_text(json.dumps([
+            {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+            {"name": "missing", "host": "down.example.test", "user": "u", "password": "p"},
+        ]), encoding="utf-8")
+
+        def validate_host(host, port):
+            if host == "down.example.test":
+                raise ConnectionError("mailbox temporarily unreachable")
+            return host
+
+        records = [make_record(43, account="missing"), make_record(42)]
         state_file = self.temp_dir.name + "/repair.json"
         options = dict(apply_changes=True, resume=True, state_file=state_file, limit=1)
-        first, _, _ = self.run_backfill(records, **options)
-        self.assertEqual(first["pending"],1)
+        backend_first = FakeBackendSession(records)
+        with patch.object(worker, "session", backend_first), \
+             patch.object(worker, "IMAPClient", lambda *a, **k: FakeIMAPClient()), \
+             patch.object(worker, "validate_imap_host", validate_host), \
+             patch.object(worker, "ACCOUNTS_PATH", str(self.accounts_path)), \
+             patch.object(worker, "AGENTMEMORY_URL", "http://backend.test"), \
+             patch.object(worker, "AGENTMEMORY_TOKEN", "tok"):
+            first = worker.backfill_thread_headers(**options)
+        self.assertEqual(first["pending"], 1)
         second, _, _ = self.run_backfill(records, **options)
-        self.assertEqual(second["updated"],1)
-        self.assertEqual(second["pending"],1)
+        self.assertEqual(second["updated"], 1)
+        self.assertEqual(second["pending"], 1)
         third, _, _ = self.run_backfill([make_record(43)], **options)
-        self.assertEqual(third["updated"],1)
-        self.assertEqual(third["pending"],0)
+        self.assertEqual(third["updated"], 1)
+        self.assertEqual(third["pending"], 0)
+
+    def test_unconfigured_account_parked_and_re_promoted_without_errors(self):
+        state_file = Path(self.temp_dir.name) / "repair-parked.json"
+        records = [
+            make_record(51, account="Personal-Gmail"),
+            make_record(50, account="Personal-Gmail"),
+        ]
+        options = dict(apply_changes=True, resume=True, state_file=str(state_file), limit=10)
+        with self.assertLogs(worker.logger, level="WARNING") as logs:
+            first, backend, _ = self.run_backfill(records, **options)
+        self.assertEqual(first["errors"], 0)
+        self.assertEqual(first["pending"], 0)
+        self.assertEqual(first["parked"], 2)
+        self.assertEqual(first["skipped"], 2)
+        self.assertEqual(backend.posts, [])
+        self.assertEqual(sum("Personal-Gmail" in line for line in logs.output), 1)
+
+        saved = json.loads(state_file.read_text())
+        self.assertEqual(saved["pending"], [])
+        self.assertEqual(saved["parked_accounts"], {"Personal-Gmail": [51, 50]})
+
+        # Second scan with no new records skips rewriting the unchanged state file.
+        before_stat = state_file.stat()
+        with patch.object(worker, "load_accounts", return_value=[{
+            "name": "acct", "host": "imap.example.test", "user": "u", "password": "p",
+        }]):
+            second, _, _ = self.run_backfill(records, **options)
+        after_stat = state_file.stat()
+        self.assertEqual(second["errors"], 0)
+        self.assertEqual(second["parked"], 2)
+        self.assertEqual(before_stat.st_ino, after_stat.st_ino)
+        self.assertEqual(before_stat.st_mtime_ns, after_stat.st_mtime_ns)
+
+        # Adding Personal-Gmail back re-promotes its parked IDs and processes them.
+        self.accounts_path.write_text(json.dumps([
+            {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+            {"name": "Personal-Gmail", "host": "imap.gmail.com", "user": "u", "password": "p"},
+        ]), encoding="utf-8")
+        third, backend3, _ = self.run_backfill(records, **options)
+        self.assertEqual(third["updated"], 2)
+        self.assertEqual(third["parked"], 0)
+        self.assertEqual(third["pending"], 0)
+        self.assertEqual(len(backend3.posts), 2)
+        saved_after = json.loads(state_file.read_text())
+        self.assertNotIn("parked_accounts", saved_after)
+
+    def test_deterministic_reconciliation_failure_capped_at_three_attempts(self):
+        state_file = Path(self.temp_dir.name) / "repair-cap.json"
+        record = make_record(77)
+        options = dict(apply_changes=True, resume=True, state_file=str(state_file), limit=5)
+
+        def make_partial_client():
+            client = FakeIMAPClient(validity=101, search_uids=[1, 2])
+            orig_fetch = client.fetch
+            client.fetch = lambda uids, items: orig_fetch(uids[:1], items)
+            return client
+
+        first, _, _ = self.run_backfill([record], fake_imap=make_partial_client(), **options)
+        self.assertEqual(first["pending"], 1)
+        self.assertEqual(first["exhausted"], 0)
+        self.assertEqual(json.loads(state_file.read_text())["attempts"], {"77": 1})
+
+        second, _, _ = self.run_backfill([record], fake_imap=make_partial_client(), **options)
+        self.assertEqual(second["pending"], 1)
+        self.assertEqual(second["exhausted"], 0)
+        self.assertEqual(json.loads(state_file.read_text())["attempts"], {"77": 2})
+
+        third, _, _ = self.run_backfill([record], fake_imap=make_partial_client(), **options)
+        self.assertEqual(third["pending"], 0)
+        self.assertEqual(third["exhausted"], 1)
+        saved = json.loads(state_file.read_text())
+        self.assertNotIn("attempts", saved)
+        self.assertEqual(saved["exhausted"], ["77"])
+
+        # Fourth run does not retry the exhausted ID.
+        fourth, backend4, _ = self.run_backfill([record], fake_imap=make_partial_client(), **options)
+        self.assertEqual(fourth["scanned"], 0)
+        self.assertEqual(fourth["pending"], 0)
+        self.assertEqual([g for g in backend4.gets if g["url"].endswith("/memories/emails/77")], [])
+
+    def test_retry_loop_reuses_fresh_record_without_second_fetch(self):
+        state_file = Path(self.temp_dir.name) / "repair-fresh.json"
+        state_file.write_text(json.dumps({
+            "version": 1,
+            "account": "acct",
+            "before_id": 40,
+            "pending": ["42"],
+        }), encoding="utf-8")
+        stats, backend, _ = self.run_backfill(
+            [make_record(42)], apply_changes=True, resume=True,
+            account_name="acct", state_file=str(state_file), limit=5,
+        )
+        self.assertEqual(stats["updated"], 1)
+        single_gets = [g for g in backend.gets if g["url"].endswith("/memories/emails/42")]
+        self.assertEqual(len(single_gets), 1)
 
     def test_partial_search_cannot_establish_uniqueness(self):
         client = FakeIMAPClient(validity=101, search_uids=[1,2])
