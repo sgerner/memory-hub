@@ -1,9 +1,12 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { invalidate } from '$app/navigation';
+	import { navigating } from '$app/state';
 	import { fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { contextualActionLabel } from '$lib/a11y-links';
 	import { createPersonalEnhancer } from '$lib/personal-enhance';
+	import { SvelteSet } from 'svelte/reactivity';
 	import Icon from '$lib/Icon.svelte';
 	import Watches from './Watches.svelte';
 	import OutcomeSources from './OutcomeSources.svelte';
@@ -11,12 +14,50 @@
 	import { outcomeUrl, timestamp, type CoverageStatus, type OutcomePage } from './outcomes';
 
 	let { data }: { data: OutcomePage } = $props();
-	const enhancePersonalForm = createPersonalEnhancer();
-	const duration = $derived(prefersReducedMotion.current ? 0 : 180);
+	const HIDE_OUTCOME_EVENTS = new Set(['done', 'snooze', 'dismiss', 'irrelevant']);
+	let hiddenIds = new SvelteSet<string>();
 	const today = $derived(data.section === 'today');
 	const detail = $derived(data.section === 'detail');
+	const canOptimisticallyHide = $derived(today || data.section === 'open');
+	const enhancePersonalForm = createPersonalEnhancer({
+		invalidate,
+		onSubmit: ({ intent, event, formData }) => {
+			if (!canOptimisticallyHide) return;
+			if (intent === 'outcomeMark' && HIDE_OUTCOME_EVENTS.has(event)) {
+				const id = String(formData.get('id') ?? '').trim();
+				if (id) hiddenIds.add(id);
+			}
+		},
+		onResult: ({ intent, event, formData, resultType }) => {
+			if (intent !== 'outcomeMark') return;
+			const id = String(formData.get('id') ?? '').trim();
+			if (!id) return;
+			if (event === 'reopen' && resultType === 'success') {
+				hiddenIds.delete(id);
+				return;
+			}
+			if (!HIDE_OUTCOME_EVENTS.has(event)) return;
+			// Roll back on failure/error. On success, keep 'irrelevant' hidden even if a
+			// response still contains it; reopen clears it if the user restores it.
+			if (resultType === 'failure' || resultType === 'error') {
+				hiddenIds.delete(id);
+			} else if (resultType === 'success' && event !== 'irrelevant') {
+				hiddenIds.delete(id);
+			}
+		}
+	});
+	const duration = $derived(prefersReducedMotion.current ? 0 : 180);
+	const isNavigating = $derived(navigating.to?.url.pathname === '/personal');
 	const coverageFeeds = $derived(data.summary?.coverage ?? []);
 	const feeds = $derived(data.coverage ?? data.summary?.coverage ?? []);
+	const visibleItems = $derived(
+		data.page ? data.page.items.filter((item) => !hiddenIds.has(item.id)) : []
+	);
+	const showAllHref = $derived.by(() => {
+		const params = new URLSearchParams({ view: 'Outcomes', section: data.section, limit: '100' });
+		if (data.feed) params.set('feed', data.feed);
+		return `/personal?${params.toString()}`;
+	});
 	const sections = [['open','Open'], ['all','All updates'], ['watches','Watches'], ['coverage','Coverage']];
 	const heading = $derived(today ? 'Needs attention' : detail ? 'Review update' : data.section === 'all' ? 'All updates' : 'Open updates');
 	const link = 'inline-flex min-h-10 items-center gap-1 text-sm font-medium text-primary-300 underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-primary-400';
@@ -102,7 +143,12 @@
 				<p role="status" class="mt-3 border-l-2 border-warning-400 pl-4 text-sm text-surface-300">{detail ? 'This update is no longer available.' : 'Updates are unavailable. Check the personal bridge.'}</p>
 			{:else}
 				{#if data.page.total > data.page.items.length}
-					<p class="mt-1 text-sm text-surface-300">Showing {data.page.items.length} of {data.page.total} updates.</p>
+					<p class="mt-1 flex flex-wrap items-center gap-x-3 text-sm text-surface-300">
+						<span>Showing {visibleItems.length} of {data.page.total} updates.</span>
+						{#if !today && !detail && data.page.items.length < 100}
+							<a class={link} href={showAllHref}>Show all</a>
+						{/if}
+					</p>
 				{/if}
 				{#if !detail && (!feeds.length || feeds.some(feed => status(feed) !== 'Current'))}
 					<a class={link} href={outcomeUrl + '&section=coverage'}>
@@ -110,11 +156,11 @@
 						{feeds.length ? 'Some sources have limited coverage' : 'Source coverage is unknown'}
 					</a>
 				{/if}
-				<div class="mt-3 divide-y divide-surface-800 rounded-xl border border-surface-800 bg-surface-900/40">
-					{#each data.page.items as item, i (item.id)}
+				<div class="mt-3 divide-y divide-surface-800 rounded-xl border border-surface-800 bg-surface-900/40 transition-opacity duration-150 {isNavigating ? 'opacity-60' : ''}" aria-busy={isNavigating}>
+					{#each visibleItems as item (item.id)}
 						{@const coverage = item.coverage ? (item.coverage === 'ok' ? 'Current' : item.coverage) : status(feeds.find(feed => feed.feed === item.feed))}
 						{@const snoozed = item.quiet_until > data.now && !item.disposition}
-						<article class="min-w-0 space-y-2.5 p-4 sm:px-6 sm:py-5" in:fly={{y:8,duration,delay:duration ? Math.min(i,3)*40 : 0}}>
+						<article class="min-w-0 space-y-2.5 p-4 sm:px-6 sm:py-5">
 							<div class="flex flex-wrap items-center gap-2 text-xs text-surface-300">
 								<span class="badge preset-tonal-primary capitalize">{item.feed}</span>
 								{#if item.priority === 5}<span class="badge preset-tonal-warning">High priority</span>{/if}

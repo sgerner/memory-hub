@@ -748,5 +748,116 @@ class ArchiveTests(ProviderTestCase):
         self.assertTrue(self.fake.has_message("INBOX", 7))
 
 
+class PoolTests(unittest.TestCase):
+    def setUp(self):
+        imap_actions.close_pooled_connections()
+        self.addCleanup(imap_actions.close_pooled_connections)
+
+    def _run_with_pool(self, factory):
+        sentinel_open = object()
+        def open_fn(host, port, ssl=True, timeout=None, client_factory=None):
+            return factory()
+        patches = [
+            patch.object(imap_actions, "_REAL_IMAPCLIENT", factory),
+            patch.object(imap_actions, "IMAPClient", factory),
+            patch.object(worker, "IMAPClient", factory),
+            patch.object(imap_actions, "_REAL_OPEN_IMAP_CLIENT", open_fn),
+            patch.object(worker, "open_imap_client", open_fn),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return sentinel_open
+
+    def test_pool_reuses_max_two_and_checks_noop_and_ttl(self):
+        created = []
+
+        class PooledFake(FakeIMAPClient):
+            def __init__(self):
+                super().__init__(folders={"INBOX": ([b"\\Inbox"], 99)})
+                self.noops = 0
+                self.closed = False
+                self.fail_noop = False
+
+            def noop(self):
+                self.noops += 1
+                if self.fail_noop:
+                    raise OSError("dead socket")
+                return (b"OK", [])
+
+            def __exit__(self, *_args):
+                self.closed = True
+                return False
+
+        def make():
+            inst = PooledFake()
+            created.append(inst)
+            return inst
+
+        self._run_with_pool(make)
+        prov = Provider(account())
+
+        # Sequential checkouts reuse the single pooled connection and call NOOP.
+        with prov._connect() as c1:
+            self.assertIs(c1, created[0])
+        with prov._connect() as c2:
+            self.assertIs(c2, created[0])
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].noops, 1)
+        self.assertFalse(created[0].closed)
+
+        # Max 2 idle connections per key; 3rd concurrent checkout closes excess on release.
+        with prov._connect() as a, prov._connect() as b, prov._connect() as c:
+            self.assertEqual(len(created), 3)
+            self.assertIsNot(a, b)
+            self.assertIsNot(b, c)
+        self.assertEqual(sum(1 for inst in created if inst.closed), 1)
+
+        # Failing NOOP evicts and closes the stale connection, replacing with a fresh one.
+        for inst in created:
+            if not inst.closed:
+                inst.fail_noop = True
+        with prov._connect() as replacement:
+            self.assertIs(replacement, created[-1])
+        self.assertTrue(all(inst.closed for inst in created[:-1]))
+
+        # TTL expiration closes idle connection before checkout.
+        fresh_inst = created[-1]
+        with patch.object(imap_actions, "_POOL_IDLE_TTL_SECONDS", 0.0):
+            with prov._connect() as after_ttl:
+                self.assertIsNot(after_ttl, fresh_inst)
+        self.assertTrue(fresh_inst.closed)
+
+    def test_pool_evicts_and_closes_on_error(self):
+        created = []
+
+        class PooledFake(FakeIMAPClient):
+            def __init__(self):
+                super().__init__(folders={"INBOX": ([b"\\Inbox"], 99)})
+                self.closed = False
+
+            def noop(self):
+                return (b"OK", [])
+
+            def __exit__(self, *_args):
+                self.closed = True
+                return False
+
+        def make():
+            inst = PooledFake()
+            created.append(inst)
+            return inst
+
+        self._run_with_pool(make)
+        prov = Provider(account())
+        with self.assertRaises(RuntimeError):
+            with prov._connect():
+                raise RuntimeError("boom")
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].closed)
+        with prov._connect() as c2:
+            self.assertIsNot(c2, created[0])
+
+
 if __name__ == "__main__":
     unittest.main()

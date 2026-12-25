@@ -17,6 +17,7 @@ INTERVAL_SECONDS="${BACKUP_INTERVAL_SECONDS:-86400}"
 BACKUP_RUN_ONCE="${BACKUP_RUN_ONCE:-0}"
 DB_READY_TIMEOUT_SECONDS="${BACKUP_DB_READY_TIMEOUT_SECONDS:-300}"
 DB_DUMP_JOBS="${BACKUP_DB_DUMP_JOBS:-1}"
+DB_DUMP_COMPRESS="${BACKUP_DB_COMPRESS:-1}"
 BACKUP_DIR_MODE="${BACKUP_DIR_MODE:-0700}"
 BACKUP_FILE_MODE="${BACKUP_FILE_MODE:-0600}"
 BACKUP_OWNER_UID="${BACKUP_OWNER_UID:-1000}"
@@ -682,7 +683,7 @@ run_backup_cycle() {
     --format=directory \
     --file "$tmp_db_dir" \
     --jobs "$DB_DUMP_JOBS" \
-    --compress=9 \
+    --compress="$DB_DUMP_COMPRESS" \
     --clean \
     --if-exists \
     --no-owner \

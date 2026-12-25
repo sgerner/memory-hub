@@ -8,6 +8,8 @@ import {
 	loadEmailAccounts,
 	loadObsidianSettings,
 	loadPublicEmailAccounts,
+	normalizeDocumentSettings,
+	normalizeObsidianSettings,
 	saveDocumentSettings,
 	saveEmailAccounts,
 	saveObsidianSettings,
@@ -62,18 +64,14 @@ export const load: PageServerLoad = async ({ url }) => {
 		workerSettings,
 		secrets,
 		emailAccounts,
-		documentSettings,
-		obsidianSettings,
-		backupManifest
+		backupManifest,
+		loadedDocumentBrowser,
+		loadedObsidianBrowser
 	] = await Promise.all([
 		getWorkerSettings(),
 		readSecretsMap(),
 		loadPublicEmailAccounts(),
-		loadDocumentSettings(),
-		loadObsidianSettings(),
-		loadBackupManifest()
-	]);
-	const [documentBrowser, obsidianBrowser] = await Promise.all([
+		loadBackupManifest(),
 		hasDocsPath
 			? browseDirectory({
 					label: 'Documents',
@@ -82,15 +80,7 @@ export const load: PageServerLoad = async ({ url }) => {
 					url,
 					queryKey: 'docs_path'
 				})
-			: Promise.resolve(
-					createUnloadedDirectoryBrowser({
-						label: 'Documents',
-						rootPath: memoryIngestDir,
-						currentPath: documentSettings.source_paths[0] || '',
-						url,
-						queryKey: 'docs_path'
-					})
-				),
+			: Promise.resolve(null),
 		hasObsidianPath
 			? browseDirectory({
 					label: 'Obsidian',
@@ -99,16 +89,32 @@ export const load: PageServerLoad = async ({ url }) => {
 					url,
 					queryKey: 'obsidian_path'
 				})
-			: Promise.resolve(
-					createUnloadedDirectoryBrowser({
-						label: 'Obsidian',
-						rootPath: memoryObsidianDir,
-						currentPath: obsidianSettings.vault_path,
-						url,
-						queryKey: 'obsidian_path'
-					})
-				)
+			: Promise.resolve(null)
 	]);
+	const documentSettings = normalizeDocumentSettings(
+		(workerSettings.find((worker) => worker.id === 'documents')?.values ?? {}) as Record<string, unknown>
+	);
+	const obsidianSettings = normalizeObsidianSettings(
+		(workerSettings.find((worker) => worker.id === 'obsidian')?.values ?? {}) as Record<string, unknown>
+	);
+	const documentBrowser =
+		loadedDocumentBrowser ??
+		createUnloadedDirectoryBrowser({
+			label: 'Documents',
+			rootPath: memoryIngestDir,
+			currentPath: documentSettings.source_paths[0] || '',
+			url,
+			queryKey: 'docs_path'
+		});
+	const obsidianBrowser =
+		loadedObsidianBrowser ??
+		createUnloadedDirectoryBrowser({
+			label: 'Obsidian',
+			rootPath: memoryObsidianDir,
+			currentPath: obsidianSettings.vault_path,
+			url,
+			queryKey: 'obsidian_path'
+		});
 
 	return {
 		workerSettings,

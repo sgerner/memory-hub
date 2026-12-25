@@ -82,11 +82,16 @@ def _parse_positive_int_env(name: str, default: Optional[int]) -> Optional[int]:
 
 DB_POOL_MAX_CONNECTIONS = _parse_positive_int_env("DB_POOL_MAX_CONNECTIONS", 50)
 SEARCH_EXECUTOR_MAX_WORKERS = _parse_positive_int_env("SEARCH_EXECUTOR_MAX_WORKERS", None)
-DEFAULT_RERANKER_DOCUMENT_MAX_CHARS = 3000
+DEFAULT_RERANKER_DOCUMENT_MAX_CHARS = 1200
 RERANKER_DOCUMENT_MAX_CHARS = min(
     SEARCH_DOCUMENT_MAX_CHARS,
     _parse_positive_int_env("RERANKER_DOCUMENT_MAX_CHARS", DEFAULT_RERANKER_DOCUMENT_MAX_CHARS)
     or DEFAULT_RERANKER_DOCUMENT_MAX_CHARS,
+)
+RERANKER_MAX_LENGTH = _parse_positive_int_env("RERANKER_MAX_LENGTH", 256) or 256
+RERANKER_BATCH_SIZE = _parse_positive_int_env("RERANKER_BATCH_SIZE", 4) or 4
+RERANKER_NUM_THREADS = (
+    _parse_positive_int_env("RERANKER_NUM_THREADS", min(4, os.cpu_count() or 4)) or 4
 )
 
 
@@ -199,6 +204,11 @@ _ollama_embed_capability_lock = threading.Lock()
 _ollama_embed_unsupported_hosts: set[str] = set()
 embedding_cache_lock = threading.Lock()
 embedding_cache: dict[str, tuple[float, List[float]]] = {}
+_embedding_inflight_lock = threading.Lock()
+_embedding_inflight: dict[str, tuple[threading.Event, list[Optional[List[float]]]]] = {}
+QUEUE_STATUS_CACHE_TTL_SECONDS = 5.0
+_queue_status_cache_lock = threading.Lock()
+_queue_status_cache: Optional[tuple[float, Dict[str, Any]]] = None
 search_cache_lock = threading.Lock()
 search_cache: dict[str, tuple[float, Dict[str, Any], Optional[frozenset[str]]]] = {}
 schema_cache_lock = threading.Lock()
@@ -240,8 +250,16 @@ def utc_now() -> str:
 try:
     if not RERANKER_ENABLED:
         raise RuntimeError("Cross-encoder disabled")
+    try:
+        import torch
+
+        torch.set_num_threads(RERANKER_NUM_THREADS)
+    except Exception:
+        pass
     from sentence_transformers import CrossEncoder
-    reranker_model = CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2', max_length=512)
+    reranker_model = CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2', max_length=RERANKER_MAX_LENGTH)
+    if hasattr(reranker_model, "tokenizer") and reranker_model.tokenizer is not None:
+        reranker_model.tokenizer.model_max_length = RERANKER_MAX_LENGTH
 except Exception as e:
     logger.warning(f"Failed to load cross-encoder: {e}")
     reranker_model = None
@@ -425,7 +443,19 @@ def rerank_candidates(
         max_chars = _effective_reranker_document_max_chars()
         pairs = [(query_text, str(cand.get("document", ""))[:max_chars]) for cand in candidates]
         try:
-            scores = [float(score) for score in reranker_model.predict(pairs)]
+            if type(reranker_model).__module__.startswith("sentence_transformers"):
+                indexed_pairs = sorted(enumerate(pairs), key=lambda item: (len(item[1][1]), item[0]))
+                sorted_pairs = [pair for _, pair in indexed_pairs]
+                raw_sorted_scores = reranker_model.predict(
+                    sorted_pairs,
+                    batch_size=RERANKER_BATCH_SIZE,
+                    show_progress_bar=False,
+                )
+                scores = [0.0] * len(pairs)
+                for (orig_idx, _), raw_score in zip(indexed_pairs, raw_sorted_scores):
+                    scores[orig_idx] = float(raw_score)
+            else:
+                scores = [float(score) for score in reranker_model.predict(pairs)]
             for cand, score, multiplier in zip(candidates, scores, multipliers):
                 rerank_score = _sigmoid(score) * multiplier
                 cand["cross_encoder_score"] = score
@@ -502,6 +532,36 @@ def rerank_candidates(
     return sliced
 
 
+def _ensure_digested_index(
+    cur, table_name: str, index_name: str, create_sql: str, label: str
+) -> None:
+    # The index comment records which SQL built it. A missing comment (crash
+    # before COMMENT) or a different one means rebuild.
+    digest = hashlib.sha256(create_sql.encode()).hexdigest()
+    try:
+        cur.execute(
+            """
+            SELECT indisvalid AND indisready AS ready,
+                   obj_description(indexrelid, 'pg_class') AS digest
+            FROM pg_index
+            WHERE indexrelid = to_regclass(%s)
+            """,
+            (f"public.{index_name}",),
+        )
+        status = cur.fetchone()
+        if status and status["ready"] and status["digest"] == digest:
+            return
+        if status:
+            logger.info("Dropping invalid or stale %s index %s on %s", label, index_name, table_name)
+            cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
+        logger.info("Creating %s index %s on %s", label, index_name, table_name)
+        cur.execute(create_sql)
+        cur.execute(f"COMMENT ON INDEX {index_name} IS '{digest}'")
+        logger.info("%s index ready: %s", label.capitalize(), index_name)
+    except Exception as exc:
+        logger.warning("Failed to ensure %s index %s on %s: %s", label, index_name, table_name, exc)
+
+
 def _ensure_project_indexes(cur, table_name: str, existing_cols: set[str]) -> None:
     exprs = project_key_expressions_sql(existing_cols)
     if exprs is None:
@@ -509,31 +569,7 @@ def _ensure_project_indexes(cur, table_name: str, existing_cols: set[str]) -> No
     for kind, expr in zip(("basename", "full"), exprs):
         index_name = f"{table_name}_project_{kind}_id_idx"
         create_sql = f"CREATE INDEX CONCURRENTLY {index_name} ON {table_name} (({expr}), id DESC)"
-        # The index comment records which SQL built it. A missing comment (crash
-        # before COMMENT) or a different one means rebuild.
-        digest = hashlib.sha256(create_sql.encode()).hexdigest()
-        try:
-            cur.execute(
-                """
-                SELECT indisvalid AND indisready AS ready,
-                       obj_description(indexrelid, 'pg_class') AS digest
-                FROM pg_index
-                WHERE indexrelid = to_regclass(%s)
-                """,
-                (f"public.{index_name}",),
-            )
-            status = cur.fetchone()
-            if status and status["ready"] and status["digest"] == digest:
-                continue
-            if status:
-                logger.info("Dropping invalid or stale project index %s on %s", index_name, table_name)
-                cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
-            logger.info("Creating project index %s on %s", index_name, table_name)
-            cur.execute(create_sql)
-            cur.execute(f"COMMENT ON INDEX {index_name} IS '{digest}'")
-            logger.info("Project index ready: %s", index_name)
-        except Exception as exc:
-            logger.warning("Failed to ensure project index %s on %s: %s", index_name, table_name, exc)
+        _ensure_digested_index(cur, table_name, index_name, create_sql, "project")
 
 
 def ensure_vector_indexes():
@@ -553,45 +589,44 @@ def ensure_vector_indexes():
 
                     if category == "emails" and {"account", "folder", "uid"}.issubset(existing_cols):
                         email_index_name = f"{table_name}_account_folder_uid_idx"
-                        cur.execute("SELECT to_regclass(%s)", (f"public.{email_index_name}",))
-                        if not cur.fetchone()["to_regclass"]:
-                            logger.info("Creating email lookup index %s on %s", email_index_name, table_name)
-                            cur.execute(f"CREATE INDEX CONCURRENTLY {email_index_name} ON {table_name} (account, folder, uid)")
-                            logger.info("Email lookup index ready: %s", email_index_name)
+                        if "uidvalidity" in existing_cols:
+                            email_index_sql = (
+                                f"CREATE INDEX CONCURRENTLY {email_index_name} ON {table_name} "
+                                "(account, folder, uid, uidvalidity)"
+                            )
+                        else:
+                            email_index_sql = (
+                                f"CREATE INDEX CONCURRENTLY {email_index_name} ON {table_name} "
+                                "(account, folder, uid)"
+                            )
+                        _ensure_digested_index(cur, table_name, email_index_name, email_index_sql, "email lookup")
 
                     if category == "emails" and {"account", "message_id"}.issubset(existing_cols):
-                        email_msg_index_name = f"{table_name}_account_message_id_idx"
-                        cur.execute("SELECT to_regclass(%s)", (f"public.{email_msg_index_name}",))
-                        if not cur.fetchone()["to_regclass"]:
-                            logger.info("Creating email message_id lookup index %s on %s", email_msg_index_name, table_name)
-                            cur.execute(f"CREATE INDEX CONCURRENTLY {email_msg_index_name} ON {table_name} (account, message_id)")
-                            logger.info("Email message_id lookup index ready: %s", email_msg_index_name)
+                        mail_lookup_index_name = f"{table_name}_mail_lookup_idx"
+                        mail_lookup_sql = (
+                            f"CREATE INDEX CONCURRENTLY {mail_lookup_index_name} ON {table_name} "
+                            "(account, lower(btrim(coalesce(message_id, ''), ' <>'))) "
+                            "WHERE btrim(coalesce(message_id, ''), ' <>') <> ''"
+                        )
+                        _ensure_digested_index(
+                            cur, table_name, mail_lookup_index_name, mail_lookup_sql, "mail lookup"
+                        )
 
                     operational_indexes: list[tuple[str, str]] = []
-                    if category == "emails" and {"account", "message_id"}.issubset(existing_cols):
-                        operational_indexes.append((
-                            f"{table_name}_mail_lookup_idx",
-                            f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} "
-                            "(account, lower(btrim(coalesce(message_id, ''), ' <>')))",
-                        ))
                     if category == "emails" and {"account", "date"}.issubset(existing_cols):
                         operational_indexes.append((
                             f"{table_name}_account_date_idx",
                             f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (account, date)",
                         ))
                     if "embedding_status" in existing_cols:
-                        operational_indexes.append(
-                            (
-                                f"{table_name}_embedding_status_available_idx",
-                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (lower(embedding_status), embedding_available_at, id)",
-                            )
+                        emb_status_index_name = f"{table_name}_embedding_status_available_idx"
+                        emb_status_sql = (
+                            f"CREATE INDEX CONCURRENTLY {emb_status_index_name} ON {table_name} "
+                            "(lower(embedding_status), embedding_available_at, id) "
+                            "WHERE (embedding_status IS NULL OR lower(embedding_status) <> 'done')"
                         )
-                    if "embedding" in existing_cols:
-                        operational_indexes.append(
-                            (
-                                f"{table_name}_embedding_missing_idx",
-                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (id) WHERE embedding IS NULL",
-                            )
+                        _ensure_digested_index(
+                            cur, table_name, emb_status_index_name, emb_status_sql, "embedding status"
                         )
                     if {"embedding", "embedding_status"}.issubset(existing_cols):
                         operational_indexes.append(
@@ -606,6 +641,13 @@ def ensure_vector_indexes():
                             (
                                 f"{table_name}_needs_enrichment_id_idx",
                                 f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (LOWER(needs_enrichment), id DESC)",
+                            )
+                        )
+                        operational_indexes.append(
+                            (
+                                f"{table_name}_needs_enrichment_active_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (id DESC) "
+                                "WHERE (LOWER(COALESCE(needs_enrichment, 'false')) IN ('true', '1', 'yes'))",
                             )
                         )
                     if "lifecycle_status" in existing_cols:
@@ -884,17 +926,27 @@ async def shutdown_db_pool():
 def get_db_connection():
     conn = db_pool.getconn()
     conn.autocommit = False
+    committed = False
     try:
         yield conn
         conn.commit()
+        committed = True
     except Exception:
         conn.rollback()
         raise
     finally:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
+        pg_extensions = getattr(psycopg2, "extensions", None)
+        tx_status = getattr(getattr(conn, "info", None), "transaction_status", None)
+        is_idle = (
+            committed
+            and pg_extensions is not None
+            and tx_status == pg_extensions.TRANSACTION_STATUS_IDLE
+        )
+        if not is_idle:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         db_pool.putconn(conn)
 
 def split_embedding_text(text: str, chunk_size: int = EMBED_CHUNK_SIZE, overlap: int = EMBED_CHUNK_OVERLAP) -> List[str]:
@@ -1050,16 +1102,24 @@ def _split_overflow_chunk(text: str, chunk_size: int) -> Optional[List[str]]:
     return sub_chunks
 
 
+def _resolve_embed_request_timeout(request_timeout: Optional[float] = None):
+    if request_timeout is None:
+        return OLLAMA_EMBED_TIMEOUT
+    read_timeout = float(request_timeout)
+    return (min(2.0, read_timeout), read_timeout)
+
+
 def _request_vercel_embedding_batch(
     session: requests.Session,
     chunks: List[str],
+    request_timeout: Optional[float] = None,
 ) -> Optional[List[List[float]]]:
     try:
         vercel_resp = session.post(
             "https://ai-gateway.vercel.sh/v1/embeddings",
             headers={"Authorization": f"Bearer {VERCEL_API_KEY}", "Content-Type": "application/json"},
             json={"input": chunks, "model": "alibaba/qwen3-embedding-4b"},
-            timeout=OLLAMA_EMBED_TIMEOUT,
+            timeout=_resolve_embed_request_timeout(request_timeout),
         )
         if vercel_resp.status_code != 200:
             logger.warning(
@@ -1105,13 +1165,14 @@ def _request_ollama_legacy_chunk(
     session: requests.Session,
     text: str,
     chunk_size: int = EMBED_CHUNK_SIZE,
+    request_timeout: Optional[float] = None,
 ) -> List[float]:
     host = _ollama_base_url()
     try:
         response = session.post(
             f"{host}/api/embeddings",
             json={"model": DEFAULT_MODEL, "prompt": text, "keep_alive": -1},
-            timeout=OLLAMA_EMBED_TIMEOUT,
+            timeout=_resolve_embed_request_timeout(request_timeout),
         )
         if response.status_code == 200:
             data = response.json()
@@ -1123,7 +1184,12 @@ def _request_ollama_legacy_chunk(
             sub_chunks = _split_overflow_chunk(text, chunk_size)
             if sub_chunks:
                 smaller_chunk = max(1, EMBED_RETRY_MIN_CHUNK, min(chunk_size, len(text)) // 2)
-                sub_vectors = [_request_ollama_legacy_chunk(session, sub_chunk, smaller_chunk) for sub_chunk in sub_chunks]
+                sub_vectors = [
+                    _request_ollama_legacy_chunk(
+                        session, sub_chunk, smaller_chunk, request_timeout=request_timeout
+                    )
+                    for sub_chunk in sub_chunks
+                ]
                 if any(not vec for vec in sub_vectors):
                     return []
                 return average_embeddings(sub_vectors)
@@ -1139,10 +1205,13 @@ def _request_ollama_legacy_batch(
     session: requests.Session,
     chunks: List[str],
     chunk_size: int = EMBED_CHUNK_SIZE,
+    request_timeout: Optional[float] = None,
 ) -> List[List[float]]:
     vectors: List[List[float]] = []
     for chunk in chunks:
-        vec = _request_ollama_legacy_chunk(session, chunk, chunk_size=chunk_size)
+        vec = _request_ollama_legacy_chunk(
+            session, chunk, chunk_size=chunk_size, request_timeout=request_timeout
+        )
         if not vec:
             return []
         vectors.append(vec)
@@ -1153,19 +1222,22 @@ def _request_ollama_embedding_batch(
     session: requests.Session,
     chunks: List[str],
     chunk_size: int = EMBED_CHUNK_SIZE,
+    request_timeout: Optional[float] = None,
 ) -> List[List[float]]:
     if not chunks:
         return []
 
     host = _ollama_base_url()
     if _is_ollama_embed_unsupported(host):
-        return _request_ollama_legacy_batch(session, chunks, chunk_size=chunk_size)
+        return _request_ollama_legacy_batch(
+            session, chunks, chunk_size=chunk_size, request_timeout=request_timeout
+        )
 
     try:
         response = session.post(
             f"{host}/api/embed",
             json={"model": DEFAULT_MODEL, "input": chunks, "keep_alive": -1},
-            timeout=OLLAMA_EMBED_TIMEOUT,
+            timeout=_resolve_embed_request_timeout(request_timeout),
         )
         if response.status_code == 200:
             data = response.json()
@@ -1187,15 +1259,21 @@ def _request_ollama_embedding_batch(
                 response.status_code,
             )
             _mark_ollama_embed_unsupported(host)
-            return _request_ollama_legacy_batch(session, chunks, chunk_size=chunk_size)
+            return _request_ollama_legacy_batch(
+                session, chunks, chunk_size=chunk_size, request_timeout=request_timeout
+            )
 
         if "context length" in body.lower():
             if len(chunks) > 1:
                 mid = len(chunks) // 2
-                left = _request_ollama_embedding_batch(session, chunks[:mid], chunk_size=chunk_size)
+                left = _request_ollama_embedding_batch(
+                    session, chunks[:mid], chunk_size=chunk_size, request_timeout=request_timeout
+                )
                 if len(left) != mid:
                     return []
-                right = _request_ollama_embedding_batch(session, chunks[mid:], chunk_size=chunk_size)
+                right = _request_ollama_embedding_batch(
+                    session, chunks[mid:], chunk_size=chunk_size, request_timeout=request_timeout
+                )
                 if len(right) != len(chunks) - mid:
                     return []
                 return left + right
@@ -1204,7 +1282,9 @@ def _request_ollama_embedding_batch(
             sub_chunks = _split_overflow_chunk(single_chunk, chunk_size)
             if sub_chunks:
                 smaller_chunk = max(1, EMBED_RETRY_MIN_CHUNK, min(chunk_size, len(single_chunk)) // 2)
-                sub_vectors = _request_ollama_embedding_batch(session, sub_chunks, chunk_size=smaller_chunk)
+                sub_vectors = _request_ollama_embedding_batch(
+                    session, sub_chunks, chunk_size=smaller_chunk, request_timeout=request_timeout
+                )
                 if len(sub_vectors) != len(sub_chunks):
                     return []
                 averaged = average_embeddings(sub_vectors)
@@ -1217,7 +1297,11 @@ def _request_ollama_embedding_batch(
         return []
 
 
-def request_embedding_chunks(chunks: List[str], chunk_size: int = EMBED_CHUNK_SIZE) -> List[List[float]]:
+def request_embedding_chunks(
+    chunks: List[str],
+    chunk_size: int = EMBED_CHUNK_SIZE,
+    request_timeout: Optional[float] = None,
+) -> List[List[float]]:
     if not chunks:
         return []
     session = _get_embed_session()
@@ -1228,9 +1312,13 @@ def request_embedding_chunks(chunks: List[str], chunk_size: int = EMBED_CHUNK_SI
         batch = chunks[start : start + batch_size]
         batch_vectors: Optional[List[List[float]]] = None
         if VERCEL_API_KEY:
-            batch_vectors = _request_vercel_embedding_batch(session, batch)
+            batch_vectors = _request_vercel_embedding_batch(
+                session, batch, request_timeout=request_timeout
+            )
         if batch_vectors is None:
-            batch_vectors = _request_ollama_embedding_batch(session, batch, chunk_size=chunk_size)
+            batch_vectors = _request_ollama_embedding_batch(
+                session, batch, chunk_size=chunk_size, request_timeout=request_timeout
+            )
         if len(batch_vectors) != len(batch):
             return []
         all_vectors.extend(batch_vectors)
@@ -1238,21 +1326,34 @@ def request_embedding_chunks(chunks: List[str], chunk_size: int = EMBED_CHUNK_SI
     return all_vectors
 
 
-def request_embedding_chunk(text: str, chunk_size: int = EMBED_CHUNK_SIZE) -> List[float]:
-    vectors = request_embedding_chunks([text], chunk_size=chunk_size)
+def request_embedding_chunk(
+    text: str,
+    chunk_size: int = EMBED_CHUNK_SIZE,
+    request_timeout: Optional[float] = None,
+) -> List[float]:
+    vectors = (
+        request_embedding_chunks([text], chunk_size=chunk_size)
+        if request_timeout is None
+        else request_embedding_chunks([text], chunk_size=chunk_size, request_timeout=request_timeout)
+    )
     return vectors[0] if vectors else []
 
 
-def get_embedding(text: str) -> List[float]:
+def get_embedding(text: str, request_timeout: Optional[float] = None) -> List[float]:
     chunks = split_embedding_text(text)
     if not chunks:
         return []
-    vectors = request_embedding_chunks(chunks)
+    vectors = (
+        request_embedding_chunks(chunks)
+        if request_timeout is None
+        else request_embedding_chunks(chunks, request_timeout=request_timeout)
+    )
     if len(vectors) != len(chunks):
         return []
     return average_embeddings(vectors)
 
-def get_cached_embedding(text: str) -> List[float]:
+
+def get_cached_embedding(text: str, request_timeout: Optional[float] = None) -> List[float]:
     key = str(text).replace("\x00", "").strip().lower()
     now = time.time()
     with embedding_cache_lock:
@@ -1260,16 +1361,55 @@ def get_cached_embedding(text: str) -> List[float]:
         if cached and now - cached[0] <= EMBED_CACHE_TTL_SECONDS:
             return cached[1]
 
-    embedding = get_embedding(text)
-    if not embedding:
-        return []
+    leader = False
+    with _embedding_inflight_lock:
+        entry = _embedding_inflight.get(key)
+        if entry is None:
+            event = threading.Event()
+            holder: list[Optional[List[float]]] = [None]
+            _embedding_inflight[key] = (event, holder)
+            leader = True
+        else:
+            event, holder = entry
 
-    with embedding_cache_lock:
-        if len(embedding_cache) >= EMBED_CACHE_MAX_ITEMS:
-            oldest_key = min(embedding_cache, key=lambda item: embedding_cache[item][0])
-            embedding_cache.pop(oldest_key, None)
-        embedding_cache[key] = (now, embedding)
-    return embedding
+    if not leader:
+        wait_timeout = request_timeout if request_timeout is not None else float(OLLAMA_EMBED_TIMEOUT)
+        event.wait(timeout=wait_timeout)
+        return holder[0] if holder[0] else []
+
+    try:
+        now = time.time()
+        with embedding_cache_lock:
+            cached = embedding_cache.get(key)
+            if cached and now - cached[0] <= EMBED_CACHE_TTL_SECONDS:
+                holder[0] = cached[1]
+                return cached[1]
+
+        embedding = (
+            get_embedding(text)
+            if request_timeout is None
+            else get_embedding(text, request_timeout=request_timeout)
+        )
+        if not embedding:
+            holder[0] = []
+            return []
+
+        with embedding_cache_lock:
+            if len(embedding_cache) >= EMBED_CACHE_MAX_ITEMS:
+                oldest_key = min(embedding_cache, key=lambda item: embedding_cache[item][0])
+                embedding_cache.pop(oldest_key, None)
+            embedding_cache[key] = (time.time(), embedding)
+        holder[0] = embedding
+        return embedding
+    finally:
+        with _embedding_inflight_lock:
+            current = _embedding_inflight.get(key)
+            if current is not None and current[0] is event:
+                _embedding_inflight.pop(key, None)
+        event.set()
+
+
+_DEFAULT_GET_CACHED_EMBEDDING = get_cached_embedding
 
 
 SEARCH_EMBED_TIMEOUT_MS = _parse_positive_int_env("SEARCH_EMBED_TIMEOUT_MS", 1400) or 1400
@@ -1308,10 +1448,28 @@ def get_cached_embedding_with_timeout(
         timeout = timeout_seconds
     if timeout <= 0:
         return []
+    # Coalesce concurrent cache misses onto an existing in-flight leader without
+    # consuming another search-embedding slot.
+    with _embedding_inflight_lock:
+        inflight = _embedding_inflight.get(key)
+    if inflight is not None:
+        event, holder = inflight
+        if event.wait(timeout=timeout):
+            return holder[0] if holder[0] else []
+        logger.warning(
+            "Search embedding timed out after %.3fs; falling back to lexical search", timeout
+        )
+        return []
     if not _embed_slots.acquire(blocking=False):
         return []
     try:
-        future = _search_embedding_executor.submit(get_cached_embedding, text)
+        if get_cached_embedding is _DEFAULT_GET_CACHED_EMBEDDING:
+            request_timeout = max(2.0, timeout + 0.5)
+            future = _search_embedding_executor.submit(
+                get_cached_embedding, text, request_timeout=request_timeout
+            )
+        else:
+            future = _search_embedding_executor.submit(get_cached_embedding, text)
     except RuntimeError:
         _embed_slots.release()
         return []
@@ -1819,17 +1977,25 @@ def table_search_metadata(cur, table_name: str) -> tuple[set[str], bool]:
             lexical_index_mode_cache.pop(table_name, None)
     return value
 
+_METADATA_JSONB_BUILD_MAX_PAIRS = 40
+
+
 def metadata_projection_for_columns(columns: set[str], alias: str = "t") -> str:
     excluded = {"id", "document", "document_tsv", "embedding", *INTERNAL_METADATA_KEYS}
     included = sorted(column for column in columns if column not in excluded)
     if not included:
         return "'{}'::jsonb AS metadata"
-    pairs = ", ".join(f"('{column}', to_jsonb({alias}.{column}))" for column in included)
-    return (
-        "coalesce((SELECT jsonb_object_agg(item.key, item.value) "
-        f"FROM (VALUES {pairs}) AS item(key, value) "
-        "WHERE item.value <> 'null'::jsonb), '{}'::jsonb) AS metadata"
-    )
+    # Postgres FUNC_MAX_ARGS = 100 (max 50 key/value pairs per jsonb_build_object).
+    objects = [
+        "jsonb_build_object("
+        + ", ".join(
+            f"'{column}', {alias}.{column}"
+            for column in included[i : i + _METADATA_JSONB_BUILD_MAX_PAIRS]
+        )
+        + ")"
+        for i in range(0, len(included), _METADATA_JSONB_BUILD_MAX_PAIRS)
+    ]
+    return f"jsonb_strip_nulls({' || '.join(objects)}) AS metadata"
 
 def _new_search_generation_token() -> str:
     return f"{time.time_ns()}-{secrets.token_hex(8)}"
@@ -1989,7 +2155,9 @@ def _get_search_generation_tokens(categories: list[str]) -> tuple[Dict[str, Any]
 
 
 def invalidate_search_cache(categories: Optional[Union[str, Iterable[str]]] = None):
-    global search_generation
+    global search_generation, _queue_status_cache
+    with _queue_status_cache_lock:
+        _queue_status_cache = None
     target_categories = _normalize_invalidation_categories(categories)
     with search_cache_lock:
         if categories is None:
@@ -2769,6 +2937,13 @@ def _build_category_search_plan(
         elif emb_str:
             # Any-word matches cover much of the code table and add little to vector results.
             resolved_tsquery = resolved_tsquery.replace(" | ", " & ")
+    elif category == "emails" and emb_str and " | " in resolved_tsquery:
+        # Broad OR lexical queries across memory_emails trigger parallel seq scans.
+        # Hybrid search already carries vector recall; narrow lexical matching with AND.
+        terms = [part for part in resolved_tsquery.split(" | ") if part]
+        if len(terms) > 4:
+            terms = sorted(terms, key=lambda term: len(term.removesuffix(":*")), reverse=True)[:3]
+        resolved_tsquery = " & ".join(terms)
     run_lexical = bool(lexical_ready and resolved_tsquery)
     lexical_query: Optional[str] = None
     lexical_params: list[Any] = []
@@ -3641,7 +3816,7 @@ WITH RECURSIVE thread AS (
     FROM {table_name} e
     WHERE e.id = %s
       AND btrim(coalesce(e.account, '')) <> ''
-      AND {msg_expr} <> ''
+      AND btrim(coalesce(e.message_id, ''), ' <>') <> ''
       {active_sql}
     UNION
     SELECT next_row.id, next_row.account, next_row.msg, next_row.parents
@@ -3651,13 +3826,14 @@ WITH RECURSIVE thread AS (
         FROM {table_name} e
         WHERE e.account = t.account
           AND {msg_expr} = ANY(t.parents)
+          AND btrim(coalesce(e.message_id, ''), ' <>') <> ''
           {active_sql}
         UNION ALL
         SELECT e.id, e.account, {msg_expr} AS msg, {parent_tokens} AS parents
         FROM {table_name} e
         WHERE e.account = t.account
           AND {parent_tokens} @> ARRAY[t.msg]
-          AND {msg_expr} <> ''
+          AND btrim(coalesce(e.message_id, ''), ' <>') <> ''
           {active_sql}
     ) AS next_row
 ), bounded AS MATERIALIZED (
@@ -4093,14 +4269,31 @@ def _lexical_fallback_multi(
 @app.post("/search")
 def search(data: SearchQuery, token: str = Depends(verify_token)):
     try:
+        table_for(data.category)
         started_at = time.time()
-        emb = get_cached_embedding_with_timeout(data.query)
-        embedding_fallback = not emb
-
-        ef_search = data.ef_search or HNSW_EF_SEARCH
-        emb_str = f"[{','.join(map(str, emb))}]" if emb else ""
+        categories = [data.category]
         result_limit = max(1, min(int(data.limit or 10), 100))
         fetch_limit = result_limit * 2
+        ef_search = min(int(data.ef_search or HNSW_EF_SEARCH), 400)
+        generation_tokens, use_redis_cache = _get_search_generation_tokens(categories)
+        cache_key = f"{search_cache_key(data, categories, result_limit, generation_tokens=generation_tokens)}:single"
+        cached = get_cached_search(cache_key, use_redis=use_redis_cache)
+        if cached:
+            response = dict(cached)
+            latency_ms = round((time.time() - started_at) * 1000, 2)
+            response["cache_hit"] = True
+            response["latency_ms"] = latency_ms
+            response.setdefault("partial", False)
+            if data.explain and isinstance(cached.get("explanation"), dict):
+                explanation = dict(cached["explanation"])
+                explanation["cache_hit"] = True
+                explanation["latency_ms"] = latency_ms
+                response["explanation"] = explanation
+            return response
+
+        emb = get_cached_embedding_with_timeout(data.query)
+        embedding_fallback = not emb
+        emb_str = f"[{','.join(map(str, emb))}]" if emb else ""
 
         search_diag: Dict[str, Any] = {}
         rerank_diag: Dict[str, Any] = {}
@@ -4245,6 +4438,8 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                 "embedding_fallback": embedding_fallback,
                 "latency_ms": round((time.time() - started_at) * 1000, 2),
             }
+        if not partial and not embedding_fallback:
+            put_cached_search(cache_key, response, use_redis=use_redis_cache, categories=categories)
         return response
     except HTTPException:
         raise
@@ -4263,7 +4458,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
         result_limit = max(1, min(int(data.limit or 10), 100))
         fetch_limit = result_limit * 2
         per_category_limit = fetch_limit
-        ef_search = data.ef_search or HNSW_EF_SEARCH
+        ef_search = min(int(data.ef_search or HNSW_EF_SEARCH), 400)
         started_at = time.time()
         generation_tokens, use_redis_cache = _get_search_generation_tokens(categories)
         cache_key = search_cache_key(data, categories, result_limit, generation_tokens=generation_tokens)
@@ -4595,6 +4790,14 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
 
 @app.get("/queue-status")
 def queue_status(token: str = Depends(verify_token)):
+    global _queue_status_cache
+    now_mono = time.monotonic()
+    with _queue_status_cache_lock:
+        if (
+            _queue_status_cache is not None
+            and now_mono - _queue_status_cache[0] < QUEUE_STATUS_CACHE_TTL_SECONDS
+        ):
+            return dict(_queue_status_cache[1])
     try:
         totals = {"embedding_pending": 0, "enrichment_pending": 0}
         categories: dict[str, dict[str, int]] = {}
@@ -4637,12 +4840,15 @@ def queue_status(token: str = Depends(verify_token)):
                     totals["embedding_pending"] += embedding_pending
                     totals["enrichment_pending"] += enrichment_pending
 
-        return {
+        payload = {
             "success": True,
             "totals": totals,
             "categories": categories,
             "generated_at": utc_now(),
         }
+        with _queue_status_cache_lock:
+            _queue_status_cache = (time.monotonic(), payload)
+        return dict(payload)
     except Exception as e:
         logger.error(f"Error in /queue-status: {e}")
         logger.error(traceback.format_exc())
@@ -4822,8 +5028,13 @@ def get_memories_endpoint(
                 if needs_enrichment is not None:
                     if "needs_enrichment" not in existing_cols:
                         return {"success": True, "memories": []}
-                    where_clauses.append("LOWER(t.needs_enrichment) = LOWER(%s)")
-                    where_vals.append(needs_enrichment)
+                    if needs_enrichment.strip().lower() in {"true", "1", "yes"}:
+                        where_clauses.append(
+                            "LOWER(COALESCE(t.needs_enrichment, 'false')) IN ('true', '1', 'yes')"
+                        )
+                    else:
+                        where_clauses.append("LOWER(t.needs_enrichment) = LOWER(%s)")
+                        where_vals.append(needs_enrichment)
                 if normalized_reflected == "false":
                     if "reflected" in existing_cols:
                         where_clauses.append("(t.reflected IS NULL OR LOWER(t.reflected) NOT IN ('true', '1'))")
@@ -5487,7 +5698,7 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
                 exact_attempts: list[tuple[str, list[Any]]] = []
                 if message_key and "message_id" in existing_cols:
                     exact_attempts.append((
-                        "account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s",
+                        "account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s AND btrim(coalesce(message_id, ''), ' <>') <> ''",
                         [account, message_key],
                     ))
 
@@ -5569,10 +5780,12 @@ def mail_lookup(data: MailLookupRequest, token: str = Depends(verify_token)):
                     return {"ids": ids}
                 active_clause = active_lifecycle_clause(columns, False)
                 active_sql = f" AND {active_clause}" if active_clause else ""
+                cur.execute("SET LOCAL statement_timeout = 2000")
                 cur.execute(
                     f"SELECT t.id, t.message_id, {_MAIL_MESSAGE_KEY_SQL} AS msg_key "
                     f"FROM {table_name} t "
-                    f"WHERE t.account = %s AND {_MAIL_MESSAGE_KEY_SQL} = ANY(%s){active_sql}",
+                    f"WHERE t.account = %s AND {_MAIL_MESSAGE_KEY_SQL} = ANY(%s) "
+                    f"AND btrim(coalesce(t.message_id, ''), ' <>') <> ''{active_sql}",
                     (data.account, unique_keys),
                 )
                 rows = cur.fetchall() or []
@@ -5625,10 +5838,16 @@ def mail_relocate(data: MailRelocateRequest, token: str = Depends(verify_token))
             if (row["folder"], str(row["uid"]), row["uidvalidity"]) not in (previous, destination):
                 raise HTTPException(409, "Mailbox location changed")
         cur.execute(
-            f"SELECT t.id FROM {table} t WHERE t.account = %s AND t.id <> %s AND {active} "
-            f"AND ({_MAIL_MESSAGE_KEY_SQL} = %s OR "
-            "(t.folder = %s AND t.uid = %s AND t.uidvalidity = %s)) LIMIT 1",
-            (data.account, memory_id, msg_key, *destination),
+            f"SELECT 1 FROM {table} t WHERE t.account = %s AND t.id <> %s AND {active} "
+            f"AND {_MAIL_MESSAGE_KEY_SQL} = %s AND btrim(coalesce(t.message_id, ''), ' <>') <> '' LIMIT 1",
+            (data.account, memory_id, msg_key),
+        )
+        if cur.fetchall():
+            raise HTTPException(409, "Conflicting email identity")
+        cur.execute(
+            f"SELECT 1 FROM {table} t WHERE t.account = %s AND t.id <> %s AND {active} "
+            "AND t.folder = %s AND t.uid = %s AND t.uidvalidity = %s LIMIT 1",
+            (data.account, memory_id, *destination),
         )
         if cur.fetchall():
             raise HTTPException(409, "Conflicting email identity")

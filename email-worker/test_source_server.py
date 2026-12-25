@@ -767,45 +767,56 @@ class SourceServerTests(unittest.TestCase):
 
 
 class FetchMemoryFromBackendTests(unittest.TestCase):
-    def test_fetch_memory_from_backend_passes_include_document_false(self):
-        seen_requests = []
-        payload = json.dumps({"success": True, "memory": {"id": 42, "metadata": make_metadata()}}).encode("utf-8")
+    def _fake_response(self, status_code, chunks):
+        class FakeResp:
+            def __init__(self):
+                self.status_code = status_code
 
-        class FakeUrlopenResponse:
             def __enter__(self):
                 return self
 
             def __exit__(self, *_args):
                 return False
 
-            def read(self, _limit=-1):
-                return payload
+            def iter_content(self, chunk_size=65536):
+                yield from chunks
 
-        def fake_urlopen(request, timeout=None):
-            seen_requests.append((request, timeout))
-            return FakeUrlopenResponse()
+        return FakeResp()
+
+    def test_fetch_memory_from_backend_uses_worker_session_and_include_document_false(self):
+        seen_requests = []
+        payload = json.dumps({"success": True, "memory": {"id": 42, "metadata": make_metadata()}}).encode("utf-8")
+
+        def fake_get(url, headers=None, timeout=None, stream=False):
+            seen_requests.append((url, headers, timeout, stream))
+            return self._fake_response(200, [payload])
 
         with patch.object(source_server, "AGENTMEMORY_URL", "http://backend.test/"), \
              patch.object(source_server, "AGENTMEMORY_TOKEN", "secret-token"), \
-             patch.object(source_server, "urlopen", fake_urlopen):
+             patch.object(worker.session, "get", fake_get):
             memory = source_server.fetch_memory_from_backend("42")
 
         self.assertEqual(memory, {"id": 42, "metadata": make_metadata()})
         self.assertEqual(len(seen_requests), 1)
-        req, _timeout = seen_requests[0]
-        self.assertEqual(req.full_url, "http://backend.test/memories/emails/42?include_document=false")
-        self.assertEqual(req.get_method(), "GET")
-        self.assertEqual(req.get_header("Authorization"), "Bearer secret-token")
-        self.assertEqual(req.get_header("Accept"), "application/json")
+        url, headers, _timeout, stream = seen_requests[0]
+        self.assertEqual(url, "http://backend.test/memories/emails/42?include_document=false")
+        self.assertEqual(headers.get("Authorization"), "Bearer secret-token")
+        self.assertEqual(headers.get("Accept"), "application/json")
+        self.assertTrue(stream)
 
     def test_fetch_memory_from_backend_returns_none_on_404(self):
-        def fake_urlopen(request, timeout=None):
-            raise source_server.HTTPError(request.full_url, 404, "Not Found", {}, None)
-
         with patch.object(source_server, "AGENTMEMORY_URL", "http://backend.test"), \
              patch.object(source_server, "AGENTMEMORY_TOKEN", "secret-token"), \
-             patch.object(source_server, "urlopen", fake_urlopen):
+             patch.object(worker.session, "get", lambda *a, **k: self._fake_response(404, [])):
             self.assertIsNone(source_server.fetch_memory_from_backend("42"))
+
+    def test_fetch_memory_from_backend_rejects_oversize_stream(self):
+        with patch.object(source_server, "AGENTMEMORY_URL", "http://backend.test"), \
+             patch.object(source_server, "AGENTMEMORY_TOKEN", "secret-token"), \
+             patch.object(source_server, "_MAX_BACKEND_RESPONSE_BYTES", 10), \
+             patch.object(worker.session, "get", lambda *a, **k: self._fake_response(200, [b"123456", b"789012"])):
+            with self.assertRaises(source_server.UpstreamError):
+                source_server.fetch_memory_from_backend("42")
 
 
 if __name__ == "__main__":

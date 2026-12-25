@@ -67,6 +67,7 @@ export const actions: Actions = {
 			timed_out_categories?: string[];
 		}>('/v1/recall', {
 			method: 'POST',
+			timeoutMs: 25_000,
 			body: JSON.stringify({
 				query,
 				categories: categories.includes(category) ? [category] : undefined,

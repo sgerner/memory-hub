@@ -45,8 +45,19 @@ async function readWorkerStatus(path: string): Promise<WorkerStatus | null> {
 	}
 }
 
+const OBSERVABILITY_CACHE_TTL_MS = 3_000;
+let observabilityCache: { data: ObservabilityCard[]; expiresAt: number } | null = null;
+
+export function clearObservabilityCache(): void {
+	observabilityCache = null;
+}
+
 export async function loadObservability(): Promise<ObservabilityCard[]> {
-	return Promise.all(
+	const now = Date.now();
+	if (observabilityCache && observabilityCache.expiresAt > now) {
+		return observabilityCache.data;
+	}
+	const data = await Promise.all(
 		knownStatuses.map(async ([label, file]) => ({
 			label,
 			file,
@@ -57,6 +68,8 @@ export async function loadObservability(): Promise<ObservabilityCard[]> {
 					: null)
 		}))
 	);
+	observabilityCache = { data, expiresAt: Date.now() + OBSERVABILITY_CACHE_TTL_MS };
+	return data;
 }
 
 export async function loadBackupManifest(): Promise<Record<string, unknown> | null> {

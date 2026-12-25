@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { invalidate } from '$app/navigation';
 	import { fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { contextualActionLabel } from '$lib/a11y-links';
@@ -9,7 +10,7 @@
 
 	let { watches, requestId }: { watches: Watch[] | null; requestId: string } = $props();
 	const duration = $derived(prefersReducedMotion.current ? 0 : 200);
-	const enhancePersonalForm = createPersonalEnhancer();
+	const enhancePersonalForm = createPersonalEnhancer({ invalidate });
 </script>
 
 <section aria-labelledby="watches-title" class="space-y-4" in:fly={{y:8,duration}}>

@@ -241,7 +241,7 @@
 			<span aria-current="page" class="font-mono text-surface-300 wrap-anywhere">{data.memory.id}</span>
 		</nav>
 
-		<header class="flex flex-col gap-6 border-b border-surface-800 pb-8 lg:flex-row lg:items-start lg:justify-between" transition:fade={{ duration: reduceMotion ? 0 : 220 }}>
+		<header class="flex flex-col gap-6 border-b border-surface-800 pb-8 lg:flex-row lg:items-start lg:justify-between">
 			<div class="min-w-0 flex-1">
 				<p class="mb-4 flex flex-wrap items-center gap-2">
 					<span class={badgeClass}>{lifecycle}</span>
@@ -456,7 +456,7 @@
 					</section>
 				{/if}
 
-				<article aria-label={`Source document: ${data.title}`} transition:fade={{ duration: reduceMotion ? 0 : 260, delay: reduceMotion ? 0 : 60 }}>
+				<article aria-label={`Source document: ${data.title}`}>
 					{#if isPlainText}
 						<div class="whitespace-pre-wrap text-base leading-7 text-surface-100 wrap-anywhere">{data.memory.document}</div>
 					{:else if blocks.length}
@@ -491,8 +491,8 @@
 								<p class="py-2 text-sm text-surface-400">No other messages were returned for this thread.</p>
 							{:else}
 								<ol class="divide-y divide-surface-800">
-									{#each data.thread.messages as message, i (message.id || message.snippet)}
-										<li class="py-5 first:pt-0 last:pb-0" transition:fly={{ y: reduceMotion ? 0 : 8, duration: reduceMotion ? 0 : 200, delay: reduceMotion ? 0 : Math.min(i * 40, 160) }}>
+									{#each data.thread.messages as message (message.id || message.snippet)}
+										<li class="py-5 first:pt-0 last:pb-0">
 											<div class="mb-1 flex flex-wrap items-baseline gap-x-3 gap-y-1">
 												{#if message.href && !message.isCurrent}
 													<a class="text-base font-semibold text-surface-100 wrap-anywhere transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={message.href}>{message.subject ?? 'Message'}</a>

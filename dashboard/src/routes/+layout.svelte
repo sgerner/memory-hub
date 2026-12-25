@@ -182,8 +182,6 @@
 				{/each}
 			</aside>
 		{/if}
-		{#key page.url.pathname}
-			<div in:fade={{ duration }}>{@render children()}</div>
-		{/key}
+		{@render children()}
 	</div>
 </div>
