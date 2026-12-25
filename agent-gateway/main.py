@@ -1619,6 +1619,7 @@ class MemoryService:
             "max_hops": max_hops,
             "document_limit": hop_document_limit,
             "include_start": include_start,
+            "allowed_categories": ",".join(DEFAULT_CATEGORIES),
         }
         if resolved_supersedes_id is not None:
             params["supersedes_category"] = resolved_supersedes_category
@@ -1652,11 +1653,46 @@ class MemoryService:
             )
 
         raw_items = result.get("items") or []
-        items = [_compact_history_item(row) for row in raw_items]
+        allowed_categories = set(DEFAULT_CATEGORIES)
+        raw_requested_index = max(0, min(int(result.get("requested_index", 0)), len(raw_items)))
+        dropped_disallowed = False
+
+        kept_backward_outward: list[dict[str, Any]] = []
+        for row in reversed(raw_items[:raw_requested_index]):
+            if str(row.get("category") or "") not in allowed_categories:
+                dropped_disallowed = True
+                break
+            kept_backward_outward.append(row)
+        kept_backward = list(reversed(kept_backward_outward))
+
+        start_items: list[dict[str, Any]] = []
+        forward_start_index = raw_requested_index
+        if include_start:
+            forward_start_index = raw_requested_index + 1
+            if raw_requested_index < len(raw_items):
+                start_row = raw_items[raw_requested_index]
+                if str(start_row.get("category") or "") in allowed_categories:
+                    start_items = [start_row]
+                else:
+                    dropped_disallowed = True
+
+        kept_forward: list[dict[str, Any]] = []
+        for row in raw_items[forward_start_index:]:
+            if str(row.get("category") or "") not in allowed_categories:
+                dropped_disallowed = True
+                break
+            kept_forward.append(row)
+
+        if include_start and raw_requested_index < len(raw_items) and not start_items:
+            kept_backward = []
+            kept_forward = []
+
+        filtered_items = kept_backward + start_items + kept_forward
+        items = [_compact_history_item(row) for row in filtered_items]
         requested_raw = result.get("requested") if isinstance(result.get("requested"), dict) else {}
         start_id = str(requested_raw.get("id") if requested_raw.get("id") is not None else memory_id)
-        requested_index = int(result.get("requested_index", 0))
-        has_forward = len(items) > requested_index if not include_start else True
+        requested_index = len(kept_backward)
+        has_forward = len(kept_forward) > 0
         if items and (include_start or has_forward):
             head_item = items[-1]
             head: dict[str, Any] | None = {
@@ -1674,7 +1710,7 @@ class MemoryService:
             "count": len(items),
             "max_hops": max_hops,
             "truncated": bool(result.get("truncated", False)),
-            "broken_link": bool(result.get("broken_link", False)),
+            "broken_link": bool(result.get("broken_link", False)) or dropped_disallowed,
         }
 
     async def _history_legacy_walk(

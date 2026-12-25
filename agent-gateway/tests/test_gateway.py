@@ -5191,7 +5191,12 @@ def test_memory_history_uses_single_backend_request_when_supported(monkeypatch):
         assert len(backend.calls) == 1
         assert backend.calls[0] == (
             "/memories/agent/2/history",
-            {"max_hops": 20, "document_limit": 512, "include_start": True},
+            {
+                "max_hops": 20,
+                "document_limit": 512,
+                "include_start": True,
+                "allowed_categories": ",".join(module.DEFAULT_CATEGORIES),
+            },
         )
 
         # include_start=false with link hints forwards hints in 1 call and sets head=None at head
@@ -5212,10 +5217,183 @@ def test_memory_history_uses_single_backend_request_when_supported(monkeypatch):
                 "max_hops": 15,
                 "document_limit": 512,
                 "include_start": False,
+                "allowed_categories": ",".join(module.DEFAULT_CATEGORIES),
                 "supersedes_category": "agent",
                 "supersedes_id": "2",
             },
         )
+
+
+def test_memory_history_propagates_allowed_categories_and_enforces_boundary_truncation(monkeypatch):
+    monkeypatch.setenv("MEMORY_GATEWAY_CATEGORIES", "agent,code")
+    module = app(monkeypatch)
+    assert module.DEFAULT_CATEGORIES == ["agent", "code"]
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    # Records matching the synthetic cross-category scenario: emails/99 <- agent/1 -> obsidian/7
+    legacy_records = {
+        ("emails", "99"): {
+            "id": "99",
+            "document": "private email body",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "1",
+            },
+        },
+        ("agent", "1"): {
+            "id": "1",
+            "document": "coding agent memory",
+            "metadata": {
+                "lifecycle_status": "active",
+                "supersedes_category": "emails",
+                "supersedes_id": "99",
+                "superseded_by_category": "obsidian",
+                "superseded_by_id": "7",
+            },
+        },
+        ("obsidian", "7"): {
+            "id": "7",
+            "document": "private obsidian note",
+            "metadata": {
+                "lifecycle_status": "active",
+                "supersedes_category": "agent",
+                "supersedes_id": "1",
+            },
+        },
+    }
+
+    class OlderUnfilteredHistoryBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            self.calls.append((path, params or {}))
+            if path == "/memories/agent/1/history":
+                # Simulates an older memorex-api ignoring allowed_categories
+                return {
+                    "success": True,
+                    "items": [
+                        {"category": "emails", **legacy_records[("emails", "99")]},
+                        {"category": "agent", **legacy_records[("agent", "1")]},
+                        {"category": "obsidian", **legacy_records[("obsidian", "7")]},
+                    ],
+                    "requested": {"category": "agent", "id": "1"},
+                    "requested_index": 1,
+                    "count": 3,
+                    "max_hops": 20,
+                    "truncated": False,
+                    "broken_link": False,
+                }
+            if path == "/memories/agent/3/history":
+                # Mid-chain disallowed hops in both directions:
+                # agent/1 <- emails/2 <- agent/3 -> code/4 -> obsidian/5 -> agent/6
+                return {
+                    "success": True,
+                    "items": [
+                        {"category": "agent", "id": "1", "document": "beyond disallowed backward", "metadata": {"lifecycle_status": "archived"}},
+                        {"category": "emails", "id": "2", "document": "disallowed email", "metadata": {"lifecycle_status": "archived"}},
+                        {"category": "agent", "id": "3", "document": "start agent", "metadata": {"lifecycle_status": "superseded"}},
+                        {"category": "code", "id": "4", "document": "allowed code", "metadata": {"lifecycle_status": "superseded"}},
+                        {"category": "obsidian", "id": "5", "document": "disallowed obsidian", "metadata": {"lifecycle_status": "superseded"}},
+                        {"category": "agent", "id": "6", "document": "beyond disallowed forward", "metadata": {"lifecycle_status": "active"}},
+                    ],
+                    "requested": {"category": "agent", "id": "3"},
+                    "requested_index": 2,
+                    "count": 6,
+                    "max_hops": 20,
+                    "truncated": False,
+                    "broken_link": False,
+                }
+            if path == "/memories/agent/20/history":
+                # include_start=False where backward is allowed and immediate forward is disallowed
+                return {
+                    "success": True,
+                    "items": [
+                        {"category": "agent", "id": "19", "document": "prev allowed", "metadata": {"lifecycle_status": "archived"}},
+                        {"category": "obsidian", "id": "21", "document": "next disallowed", "metadata": {"lifecycle_status": "active"}},
+                    ],
+                    "requested": {"category": "agent", "id": "20"},
+                    "requested_index": 1,
+                    "count": 2,
+                    "max_hops": 20,
+                    "truncated": False,
+                    "broken_link": False,
+                }
+            parts = path.split("/")
+            if len(parts) == 4 and parts[1] == "memories":
+                key = (parts[2], parts[3])
+                if key in legacy_records:
+                    return {"memory": legacy_records[key]}
+                raise HTTPException(status_code=404, detail="Memory not found")
+            return await super().get(path, params)
+
+    backend = OlderUnfilteredHistoryBackend()
+    module.service.backend = backend
+
+    # Compare against _history_legacy_walk directly on the same records
+    legacy_result = asyncio.run(
+        module.service._history_legacy_walk(
+            "agent",
+            "1",
+            max_hops=20,
+            include_start=True,
+            hop_document_limit=512,
+            resolved_supersedes_category=None,
+            resolved_supersedes_id=None,
+            resolved_superseded_by_category=None,
+            resolved_superseded_by_id=None,
+        )
+    )
+    backend.calls.clear()
+
+    with TestClient(module.app) as client:
+        # REST route: sends allowed_categories="agent,code" and truncates disallowed hops
+        rest_resp = client.get("/v1/memories/agent/1/history", headers=headers)
+        assert rest_resp.status_code == 200
+        rest_body = rest_resp.json()
+        assert [(i["category"], i["id"]) for i in rest_body["items"]] == [("agent", "1")]
+        assert rest_body["requested"] == {"category": "agent", "id": "1"}
+        assert rest_body["requested_index"] == 0
+        assert rest_body["count"] == 1
+        assert rest_body["head"] == {"category": "agent", "id": "1", "lifecycle_status": "active"}
+        assert rest_body["broken_link"] is True
+        assert rest_body["truncated"] is False
+        assert backend.calls[0] == (
+            "/memories/agent/1/history",
+            {
+                "max_hops": 20,
+                "document_limit": 512,
+                "include_start": True,
+                "allowed_categories": "agent,code",
+            },
+        )
+
+        # Matches _history_legacy_walk semantics identically
+        assert rest_body == legacy_result
+
+        # MCP tool produces identical result and sends allowed_categories="agent,code"
+        backend.calls.clear()
+        mcp_body = asyncio.run(module.memory_history("agent", "1"))
+        assert mcp_body == rest_body
+        assert backend.calls[0][1]["allowed_categories"] == "agent,code"
+
+        # Mid-chain truncation drops items AT AND BEYOND the first disallowed hop in each direction
+        mid_resp = client.get("/v1/memories/agent/3/history", headers=headers)
+        assert mid_resp.status_code == 200
+        mid_body = mid_resp.json()
+        assert [(i["category"], i["id"]) for i in mid_body["items"]] == [("agent", "3"), ("code", "4")]
+        assert mid_body["requested_index"] == 0
+        assert mid_body["count"] == 2
+        assert mid_body["head"] == {"category": "code", "id": "4", "lifecycle_status": "superseded"}
+        assert mid_body["broken_link"] is True
+
+        # include_start=false with immediate disallowed forward hop sets head=None
+        no_start_resp = client.get("/v1/memories/agent/20/history?include_start=false", headers=headers)
+        assert no_start_resp.status_code == 200
+        no_start_body = no_start_resp.json()
+        assert [(i["category"], i["id"]) for i in no_start_body["items"]] == [("agent", "19")]
+        assert no_start_body["requested_index"] == 1
+        assert no_start_body["count"] == 1
+        assert no_start_body["head"] is None
+        assert no_start_body["broken_link"] is True
 
 
 def test_memory_history_legacy_fallback_only_on_405_or_route_404(monkeypatch):
