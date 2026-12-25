@@ -5565,6 +5565,469 @@ def get_memory_history_endpoint(
         logger.exception("Memory history lookup failed")
         raise HTTPException(status_code=500, detail="History lookup failed") from exc
 
+
+_RELATED_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
+_RELATED_EPHEMERAL_CREATED_AT_RE = re.compile(r"^[0-9]{1,12}(?:\.[0-9]+)?$")
+_RELATED_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _extract_related_to_entries(value: Any) -> List[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        entries: List[str] = []
+        for item in value:
+            if isinstance(item, str):
+                trimmed = item.strip()
+                if trimmed:
+                    entries.append(trimmed)
+            elif isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item):
+                entries.append(str(int(item) if isinstance(item, float) and item.is_integer() else item))
+        return entries
+    if isinstance(value, str):
+        trimmed = value.strip()
+        if not trimmed:
+            return []
+        if trimmed.startswith("["):
+            try:
+                parsed = json.loads(trimmed)
+            except (ValueError, RecursionError):
+                parsed = None
+            if isinstance(parsed, list):
+                return _extract_related_to_entries(parsed)
+        return [trimmed]
+    return []
+
+
+def _parse_related_to_refs(current_category: str, raw_value: Any) -> List[tuple[str, str]]:
+    raw_entries = _extract_related_to_entries(raw_value)
+    if not raw_entries:
+        return []
+    fallback_category = str(current_category or "").strip().lower()
+    refs: List[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in raw_entries:
+        candidate_cat = fallback_category
+        candidate_id = raw
+        if "/" in raw:
+            parts = raw.split("/")
+            if len(parts) != 2:
+                continue
+            candidate_cat = parts[0].strip().lower()
+            candidate_id = parts[1].strip()
+        if not candidate_cat or not _RELATED_ID_RE.fullmatch(candidate_id):
+            continue
+        try:
+            table_for(candidate_cat)
+        except HTTPException:
+            continue
+        pair = (candidate_cat, candidate_id)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        refs.append(pair)
+    return refs
+
+
+def _related_is_expired_ephemeral(metadata: Dict[str, Any], *, now: Optional[float] = None) -> bool:
+    if EPHEMERAL_RECALL_DAYS <= 0:
+        return False
+    if metadata.get("retention") != "ephemeral":
+        return False
+    raw_created_at = metadata.get("created_at")
+    if isinstance(raw_created_at, bool):
+        return False
+    if isinstance(raw_created_at, (int, float)):
+        if not math.isfinite(raw_created_at) or raw_created_at < 0:
+            return False
+        created_at = float(raw_created_at)
+    elif isinstance(raw_created_at, str):
+        trimmed = raw_created_at.strip()
+        if not _RELATED_EPHEMERAL_CREATED_AT_RE.fullmatch(trimmed):
+            return False
+        created_at = float(trimmed)
+    else:
+        return False
+    current_time = time.time() if now is None else now
+    return created_at < current_time - (EPHEMERAL_RECALL_DAYS * 86400)
+
+
+def _related_lifecycle_status(metadata: Dict[str, Any], *, now: Optional[float] = None) -> str:
+    raw = metadata.get("lifecycle_status")
+    stored = raw.strip().lower() if isinstance(raw, str) else ""
+    status_value = stored or "active"
+    if status_value == "active" and _related_is_expired_ephemeral(metadata, now=now):
+        return "expired"
+    return status_value
+
+
+def _related_is_inactive(metadata: Dict[str, Any], *, now: Optional[float] = None) -> bool:
+    if _related_lifecycle_status(metadata, now=now) != "active":
+        return True
+    superseded_by = metadata.get("superseded_by_id")
+    if superseded_by is not None and str(superseded_by).strip():
+        return True
+    return False
+
+
+def _related_recorded_at(metadata: Dict[str, Any]) -> Optional[str]:
+    for key in ("recorded_at", "updated_at", "created_at", "date"):
+        raw = metadata.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        if isinstance(raw, (int, float)):
+            if not math.isfinite(raw):
+                continue
+            seconds = float(raw) / 1000.0 if abs(float(raw)) >= 1e12 else float(raw)
+            try:
+                return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime("%Y-%m-%d")
+            except (OSError, OverflowError, ValueError):
+                continue
+        if isinstance(raw, str):
+            trimmed = raw.strip()
+            if not trimmed:
+                continue
+            try:
+                numeric = float(trimmed)
+            except ValueError:
+                numeric = None
+            if numeric is not None and math.isfinite(numeric):
+                seconds = numeric / 1000.0 if abs(numeric) >= 1e12 else numeric
+                try:
+                    return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime("%Y-%m-%d")
+                except (OSError, OverflowError, ValueError):
+                    continue
+            iso_candidate = trimmed[:-1] + "+00:00" if trimmed.endswith("Z") else trimmed
+            try:
+                parsed = datetime.fromisoformat(iso_candidate)
+                if parsed.tzinfo is not None:
+                    parsed = parsed.astimezone(timezone.utc)
+                return parsed.strftime("%Y-%m-%d")
+            except ValueError:
+                pass
+            try:
+                parsed_rfc = parsedate_to_datetime(trimmed)
+                if parsed_rfc is not None:
+                    if parsed_rfc.tzinfo is not None:
+                        parsed_rfc = parsed_rfc.astimezone(timezone.utc)
+                    return parsed_rfc.strftime("%Y-%m-%d")
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _clean_related_token(value: Any, max_len: int = 48) -> str:
+    if isinstance(value, bool) or value is None:
+        return ""
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return ""
+        text = str(value)
+    elif isinstance(value, str):
+        text = " ".join(_RELATED_CONTROL_CHAR_RE.sub(" ", value).split())
+    else:
+        return ""
+    if not text:
+        return ""
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1] + "…"
+
+
+def _related_provenance(category: str, metadata: Dict[str, Any]) -> str:
+    tokens: List[str] = []
+    seen: set[str] = set()
+
+    def push(token: str) -> None:
+        cleaned = token.strip()
+        if not cleaned:
+            return
+        key = cleaned.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        tokens.append(cleaned)
+
+    kind = _clean_related_token(metadata.get("memory_kind") or metadata.get("kind"), 32)
+    if kind:
+        push(kind)
+    repo = _clean_related_token(metadata.get("repo") or metadata.get("repository"), 40)
+    file_path = _clean_related_token(metadata.get("file_path") or metadata.get("path"), 48)
+    sender = _clean_related_token(metadata.get("sender"), 36)
+    project = _clean_related_token(metadata.get("project"), 32)
+    source = _clean_related_token(metadata.get("source") or metadata.get("plugin"), 32)
+    created_by = _clean_related_token(metadata.get("created_by"), 32)
+
+    if repo:
+        push(f"repo: {repo}")
+    if file_path and category in {"obsidian", "documents", "code"}:
+        push(f"file: {file_path}")
+    if sender:
+        push(f"from: {sender}")
+    if project and project.lower() != repo.lower():
+        push(f"project: {project}")
+    if source and source.lower() != category.lower():
+        push(f"source: {source}")
+    if created_by:
+        push(f"by: {created_by}")
+
+    joined = " · ".join(tokens)
+    if len(joined) > 140:
+        return joined[:139] + "…"
+    return joined
+
+
+def _clip_related_document(document: Any, document_limit: int) -> str:
+    text = " ".join(str(document or "").split())
+    if not text:
+        return ""
+    if len(text) <= document_limit:
+        return text
+    if document_limit <= 1:
+        return text[:document_limit]
+    return text[: document_limit - 1] + "…"
+
+
+def _format_related_row(
+    cat: str,
+    row: Dict[str, Any],
+    document_limit: int,
+    *,
+    include_missing_flag: bool = False,
+) -> Dict[str, Any]:
+    meta = row["metadata"] if isinstance(row.get("metadata"), dict) else {}
+    status_value = _related_lifecycle_status(meta)
+    item: Dict[str, Any] = {
+        "category": cat,
+        "id": str(row["id"]),
+        "document": _clip_related_document(row.get("document"), document_limit),
+        "metadata": meta,
+        "lifecycle_status": status_value,
+        "recorded_at": _related_recorded_at(meta),
+        "provenance": _related_provenance(cat, meta) or None,
+    }
+    if include_missing_flag:
+        item["missing"] = False
+    return item
+
+
+@app.get("/memories/{category}/{memory_id}/related")
+def get_memory_related_endpoint(
+    category: str,
+    memory_id: str,
+    categories: Optional[str] = None,
+    limit: int = 20,
+    document_limit: int = 240,
+    include_inactive: bool = False,
+    token: str = Depends(verify_token),
+):
+    if isinstance(limit, bool) or not 1 <= limit <= 50:
+        raise HTTPException(status_code=422, detail="limit must be between 1 and 50")
+    if isinstance(document_limit, bool) or not 1 <= document_limit <= 16000:
+        raise HTTPException(status_code=422, detail="document_limit must be between 1 and 16000")
+
+    table_for(category)
+    parsed_start_id = parse_memory_id(memory_id)
+
+    allowed_categories: List[str] = []
+    if categories is None:
+        allowed_categories = list(MEMORY_CATEGORIES)
+    else:
+        seen_cats: set[str] = set()
+        for raw_cat in categories.split(","):
+            cleaned = raw_cat.strip()
+            if not cleaned:
+                continue
+            table_for(cleaned)
+            if cleaned not in seen_cats:
+                seen_cats.add(cleaned)
+                allowed_categories.append(cleaned)
+    allowed_set = set(allowed_categories)
+
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = '4s'")
+                table_cache: Dict[str, Optional[tuple[str, set[str], str]]] = {}
+
+                def resolve_table(cat: str) -> Optional[tuple[str, set[str], str]]:
+                    if cat in table_cache:
+                        return table_cache[cat]
+                    table_name = table_for(cat)
+                    cur.execute("SELECT to_regclass(%s)", (table_name,))
+                    reg_row = cur.fetchone()
+                    reg_val = (
+                        reg_row.get("to_regclass")
+                        if hasattr(reg_row, "get")
+                        else (reg_row[0] if reg_row else None)
+                    )
+                    if not reg_val:
+                        table_cache[cat] = None
+                        return None
+                    cols = existing_columns(cur, table_name)
+                    metadata_sql = metadata_projection_for_columns(cols, "t")
+                    entry = (table_name, cols, metadata_sql)
+                    table_cache[cat] = entry
+                    return entry
+
+                start_resolved = resolve_table(category)
+                if start_resolved is None:
+                    raise HTTPException(status_code=404, detail="Memory not found")
+                start_table, _start_cols, start_meta_sql = start_resolved
+                cur.execute(
+                    f"SELECT id, {start_meta_sql} FROM {start_table} t WHERE id = %s LIMIT 1",
+                    (parsed_start_id,),
+                )
+                start_row = cur.fetchone()
+                if not start_row:
+                    raise HTTPException(status_code=404, detail="Memory not found")
+                start_id = str(start_row["id"])
+                start_meta = start_row["metadata"] if isinstance(start_row.get("metadata"), dict) else {}
+
+                # 1. Batch-hydrate outgoing related_to links grouped by category table.
+                raw_refs = _parse_related_to_refs(category, start_meta.get("related_to"))
+                filtered_refs = [ref for ref in raw_refs if ref[0] in allowed_set]
+                ids_by_cat: Dict[str, List[int]] = {}
+                parsed_ref_ids: Dict[tuple[str, str], Optional[int]] = {}
+                for ref_cat, ref_id in filtered_refs:
+                    try:
+                        parsed_id = parse_memory_id(ref_id)
+                    except HTTPException:
+                        parsed_id = None
+                    parsed_ref_ids[(ref_cat, ref_id)] = parsed_id
+                    if parsed_id is not None:
+                        ids_by_cat.setdefault(ref_cat, []).append(parsed_id)
+
+                hydrated_by_key: Dict[tuple[str, int], Dict[str, Any]] = {}
+                for ref_cat, cat_ids in ids_by_cat.items():
+                    resolved = resolve_table(ref_cat)
+                    if resolved is None:
+                        continue
+                    ref_table, _ref_cols, ref_meta_sql = resolved
+                    cur.execute(
+                        f"SELECT id, SUBSTRING(COALESCE(document, '') FROM 1 FOR %s) AS document, "
+                        f"{ref_meta_sql} FROM {ref_table} t WHERE id = ANY(%s)",
+                        (document_limit + 1, cat_ids),
+                    )
+                    for row in cur.fetchall():
+                        hydrated_by_key[(ref_cat, int(row["id"]))] = row
+
+                related_to_items: List[Dict[str, Any]] = []
+                for ref_cat, ref_id in filtered_refs:
+                    parsed_id = parsed_ref_ids[(ref_cat, ref_id)]
+                    found_row = hydrated_by_key.get((ref_cat, parsed_id)) if parsed_id is not None else None
+                    if found_row is None:
+                        related_to_items.append(
+                            {
+                                "category": ref_cat,
+                                "id": ref_id,
+                                "document": "",
+                                "lifecycle_status": None,
+                                "recorded_at": None,
+                                "provenance": None,
+                                "missing": True,
+                            }
+                        )
+                        continue
+                    row_meta = found_row["metadata"] if isinstance(found_row.get("metadata"), dict) else {}
+                    if not include_inactive and _related_is_inactive(row_meta):
+                        continue
+                    related_to_items.append(
+                        _format_related_row(ref_cat, found_row, document_limit, include_missing_flag=True)
+                    )
+
+                # 2. Bounded reverse lookup for incoming referenced_by rows across allowed categories.
+                referenced_by_items: List[Dict[str, Any]] = []
+                truncated = False
+                target_qualified = f"{category}/{start_id}"
+                target_pair = (category, start_id)
+
+                for scan_cat in allowed_categories:
+                    resolved = resolve_table(scan_cat)
+                    if resolved is None:
+                        continue
+                    scan_table, scan_cols, scan_meta_sql = resolved
+                    if "related_to" not in scan_cols:
+                        continue
+
+                    remaining = limit - len(referenced_by_items)
+                    fetch_limit = (remaining + 1) if remaining > 0 else 1
+
+                    where_clauses: List[str] = ["t.related_to IS NOT NULL"]
+                    query_params: List[Any] = [document_limit + 1]
+
+                    if scan_cat == category:
+                        where_clauses.append("t.id <> %s")
+                        query_params.append(parsed_start_id)
+                        where_clauses.append("t.related_to LIKE %s")
+                        query_params.append(f"%{start_id}%")
+                        where_clauses.append("t.related_to ~ %s")
+                        query_params.append(
+                            rf"""(^|["'\s\[,])({re.escape(target_qualified)}|{re.escape(start_id)})($|["'\s\],])"""
+                        )
+                    else:
+                        where_clauses.append("t.related_to LIKE %s")
+                        query_params.append(f"%{target_qualified}%")
+                        where_clauses.append("t.related_to ~ %s")
+                        query_params.append(
+                            rf"""(^|["'\s\[,]){re.escape(target_qualified)}($|["'\s\],])"""
+                        )
+
+                    if not include_inactive:
+                        lifecycle_clause = active_lifecycle_clause(scan_cols, False, alias="t")
+                        if lifecycle_clause:
+                            where_clauses.append(lifecycle_clause)
+                        if EPHEMERAL_RECALL_DAYS and {"retention", "created_at"} <= scan_cols:
+                            where_clauses.append(
+                                "(t.retention IS DISTINCT FROM 'ephemeral' OR CASE "
+                                "WHEN t.created_at ~ '^[0-9]{1,12}([.][0-9]+)?$' "
+                                "THEN t.created_at::double precision >= extract(epoch from now()) - %s "
+                                "ELSE TRUE END)"
+                            )
+                            query_params.append(EPHEMERAL_RECALL_DAYS * 86400)
+
+                    query_params.append(fetch_limit)
+                    query = (
+                        f"SELECT id, SUBSTRING(COALESCE(document, '') FROM 1 FOR %s) AS document, "
+                        f"{scan_meta_sql} FROM {scan_table} t "
+                        f"WHERE {' AND '.join(where_clauses)} "
+                        f"ORDER BY t.id DESC LIMIT %s"
+                    )
+                    cur.execute(query, tuple(query_params))
+                    rows = cur.fetchall()
+                    for row in rows:
+                        row_meta = row["metadata"] if isinstance(row.get("metadata"), dict) else {}
+                        if target_pair not in _parse_related_to_refs(scan_cat, row_meta.get("related_to")):
+                            continue
+                        if not include_inactive and _related_is_inactive(row_meta):
+                            continue
+                        if len(referenced_by_items) >= limit:
+                            truncated = True
+                            break
+                        referenced_by_items.append(
+                            _format_related_row(scan_cat, row, document_limit, include_missing_flag=False)
+                        )
+                    if truncated:
+                        break
+
+                return {
+                    "success": True,
+                    "requested": {"category": category, "id": start_id},
+                    "related_to": related_to_items,
+                    "referenced_by": referenced_by_items,
+                    "limit": limit,
+                    "document_limit": document_limit,
+                    "include_inactive": include_inactive,
+                    "truncated": truncated,
+                }
+    except HTTPException:
+        raise
+    except psycopg2.errors.QueryCanceled as exc:
+        raise HTTPException(status_code=503, detail="Related memory lookup timed out") from exc
+    except Exception as exc:
+        logger.exception("Related memory lookup failed")
+        raise HTTPException(status_code=500, detail="Related memory lookup failed") from exc
+
 @app.get("/memories/emails/{memory_id}/thread")
 def get_email_thread_endpoint(
     memory_id: str,

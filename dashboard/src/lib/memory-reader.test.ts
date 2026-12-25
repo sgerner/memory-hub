@@ -13,6 +13,7 @@ import {
 	normalizeAttachments,
 	normalizeHistory,
 	normalizeMemory,
+	normalizeRelatedMemories,
 	normalizeThread,
 	originalHref,
 	parseRelatedLinks,
@@ -811,4 +812,68 @@ test('memoryLifecycleStatus, normalizeMemory, buildProvenanceDetails, and normal
 	assert.equal(history.items[0].lifecycleStatus, 'expired');
 	assert.equal(history.items[0].lifecycleReason, undefined);
 	assert.equal(history.head?.lifecycleStatus, 'expired');
+});
+
+test('normalizeRelatedMemories normalizes hydrated outgoing links, missing targets, and incoming backlinks', () => {
+	const related = normalizeRelatedMemories({
+		related_to: [
+			{
+				category: 'code',
+				id: '7',
+				document: 'OAuth token rotation helper',
+				lifecycle_status: 'active',
+				recorded_at: '2026-12-01',
+				provenance: 'repo: sgerner/memory-hub',
+				missing: false
+			},
+			{
+				category: 'agent',
+				id: '404',
+				document: '',
+				lifecycle_status: null,
+				recorded_at: null,
+				provenance: null,
+				missing: true
+			},
+			{
+				category: 'invalid_cat',
+				id: '1',
+				document: 'Unsafe category gets no href',
+				lifecycle_status: 'archived',
+				missing: false
+			}
+		],
+		referenced_by: [
+			{
+				category: 'agent',
+				id: '55',
+				document: 'Downstream ADR citing this record',
+				lifecycle_status: 'archived',
+				recorded_at: '2026-12-05',
+				provenance: 'decision · project: memory-hub'
+			}
+		],
+		truncated: true
+	});
+
+	assert.equal(related.truncated, true);
+	assert.equal(related.relatedTo.length, 3);
+	assert.equal(related.relatedTo[0].label, 'code / #7');
+	assert.equal(related.relatedTo[0].href, '/memories/code/7');
+	assert.equal(related.relatedTo[0].lifecycleStatus, 'active');
+	assert.equal(related.relatedTo[0].dateLabel, 'Dec 1, 2026');
+	assert.equal(related.relatedTo[0].missing, false);
+
+	assert.equal(related.relatedTo[1].missing, true);
+	assert.equal(related.relatedTo[1].href, null);
+	assert.equal(related.relatedTo[1].lifecycleStatus, null);
+	assert.equal(related.relatedTo[1].document, '');
+
+	assert.equal(related.relatedTo[2].href, null);
+	assert.equal(related.relatedTo[2].lifecycleStatus, 'archived');
+
+	assert.equal(related.referencedBy.length, 1);
+	assert.equal(related.referencedBy[0].href, '/memories/agent/55');
+	assert.equal(related.referencedBy[0].lifecycleStatus, 'archived');
+	assert.equal(related.referencedBy[0].document, 'Downstream ADR citing this record');
 });

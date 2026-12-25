@@ -38,10 +38,11 @@ function usage() {
   memorex recent [--project <name>] [--limit <number>]
   memorex list <category> [--limit <number>] [--offset <number>] [--inactive]
   memorex get <category> <id>
-  memorex read <category> <id> [--offset <number>] [--limit <number>] [--inactive]
+  memorex read <category> <id> [--offset <number>] [--limit <number>] [--inactive] [--related]
   memorex thread <category> <id> [--offset <number>] [--limit <number>]
   memorex open <category> <id> [--inactive]
   memorex history <category> <id> [--max-hops <number>]
+  memorex related <category> <id> [--limit <number>] [--inactive]
   memorex store <content> [--project <name>] [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex supersede <category> <id> <content> [--project <name>] [--new-category agent] [--kind fact] [--reason <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
@@ -53,7 +54,7 @@ function usage() {
 Output:
   --format compact|json|text   Minified JSON, indented JSON, or readable text
   --json                       Shorthand for --format json
-  --max-tokens <number>        Budget for recall, context, recent, list, read, get, history or thread
+  --max-tokens <number>        Budget for recall, context, recent, list, read, get, history, related or thread
   --agent-profile <name>       Use a configured agent identity
 
 Configuration:
@@ -78,6 +79,7 @@ const MAX_TOKENS_COMMANDS = new Set([
   "get",
   "read",
   "history",
+  "related",
   "thread",
 ]);
 const BOOLEAN_OPTIONS = new Set([
@@ -88,6 +90,7 @@ const BOOLEAN_OPTIONS = new Set([
   "confirm",
   "personal",
   "verbose",
+  "related",
 ]);
 const REPEATABLE_OPTIONS = new Set(["category", "meta", "filter", "filter-json"]);
 
@@ -123,10 +126,11 @@ const COMMAND_OPTIONS = Object.freeze({
   recent: new Set([...GLOBAL_OPTIONS, "max-tokens", "project", "limit"]),
   list: new Set([...GLOBAL_OPTIONS, "max-tokens", "limit", "offset", "inactive"]),
   get: new Set([...GLOBAL_OPTIONS, "max-tokens"]),
-  read: new Set([...GLOBAL_OPTIONS, "max-tokens", "offset", "limit", "inactive"]),
+  read: new Set([...GLOBAL_OPTIONS, "max-tokens", "offset", "limit", "inactive", "related"]),
   thread: new Set([...GLOBAL_OPTIONS, "max-tokens", "offset", "limit"]),
   open: new Set([...GLOBAL_OPTIONS, "inactive"]),
   history: new Set([...GLOBAL_OPTIONS, "max-tokens", "max-hops"]),
+  related: new Set([...GLOBAL_OPTIONS, "max-tokens", "limit", "inactive"]),
   store: new Set([
     ...GLOBAL_OPTIONS,
     "project",
@@ -419,6 +423,8 @@ const THREAD_DEFAULT_LIMIT = 10;
 const THREAD_MAX_LIMIT = 30;
 const HISTORY_DEFAULT_MAX_HOPS = 20;
 const HISTORY_MAX_HOPS = 50;
+const RELATED_DEFAULT_LIMIT = 20;
+const RELATED_MAX_LIMIT = 50;
 
 function memoryTarget(positional, command) {
   const [category, id] = positional;
@@ -1004,6 +1010,7 @@ async function runMemory(args, { positional, options, filterArgs }) {
       const limit = optionInteger(options, "limit", READ_DEFAULT_LIMIT, { min: 1, max: READ_MAX_LIMIT });
       const params = { offset: String(offset), limit: String(limit) };
       if (options.inactive) params.include_inactive = "true";
+      if (options.related) params.include_related = "true";
       result = await request(
         memoryPath(category, id, "/read", params),
         "GET",
@@ -1040,6 +1047,23 @@ async function runMemory(args, { positional, options, filterArgs }) {
       });
       result = await request(
         memoryPath(category, id, "/history", { max_hops: String(maxHops) }),
+        "GET",
+        undefined,
+        config,
+      );
+      break;
+    }
+    case "related": {
+      const { category, id } = memoryTarget(positional, command);
+      validateCategories([category]);
+      const limit = optionInteger(options, "limit", RELATED_DEFAULT_LIMIT, {
+        min: 1,
+        max: RELATED_MAX_LIMIT,
+      });
+      const params = { limit: String(limit) };
+      if (options.inactive) params.include_inactive = "true";
+      result = await request(
+        memoryPath(category, id, "/related", params),
         "GET",
         undefined,
         config,

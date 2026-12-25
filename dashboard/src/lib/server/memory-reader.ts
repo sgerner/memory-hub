@@ -7,6 +7,7 @@ import {
 	normalizeAttachments,
 	normalizeHistory,
 	normalizeMemory,
+	normalizeRelatedMemories,
 	normalizeThread,
 	originalHref,
 	parseRelatedLinks,
@@ -14,6 +15,7 @@ import {
 	supersessionTarget,
 	type Attachment,
 	type ReaderMemory,
+	type RelatedMemoriesData,
 	type RelatedMemoryLink,
 	type RevisionHistory,
 	type ThreadPage
@@ -26,6 +28,11 @@ export type GatewayGet = <T>(path: string) => Promise<T>;
 export type HistoryLoadResult = {
 	history: RevisionHistory | null;
 	historyUnavailable: boolean;
+};
+
+export type RelatedLoadResult = {
+	related: RelatedMemoriesData | null;
+	relatedUnavailable: boolean;
 };
 
 export type MemoryReaderData = {
@@ -49,6 +56,11 @@ export type MemoryReaderData = {
 	 * null for unlinked memories so no /history request is issued.
 	 */
 	historyStream: Promise<HistoryLoadResult> | null;
+	/**
+	 * Streamed related-memory previews and incoming backlinks promise so initial
+	 * memory detail rendering is never blocked by reverse lookups.
+	 */
+	relatedStream: Promise<RelatedLoadResult>;
 };
 
 const enc = (value: string): string => encodeURIComponent(String(value));
@@ -171,6 +183,22 @@ export async function loadMemoryReader(
 		})();
 	}
 
+	const relatedPath = `/v1/memories/${enc(memory.category)}/${enc(memory.id)}/related?include_inactive=true`;
+	const relatedStream: Promise<RelatedLoadResult> = (async (): Promise<RelatedLoadResult> => {
+		try {
+			const rawRelated = await get<unknown>(relatedPath);
+			return {
+				related: normalizeRelatedMemories(rawRelated),
+				relatedUnavailable: false
+			};
+		} catch {
+			return {
+				related: null,
+				relatedUnavailable: true
+			};
+		}
+	})();
+
 	return {
 		memory,
 		title: memoryTitle(memory),
@@ -184,6 +212,7 @@ export async function loadMemoryReader(
 		threadUnavailable,
 		attachments,
 		attachmentsUnavailable,
-		historyStream
+		historyStream,
+		relatedStream
 	};
 }

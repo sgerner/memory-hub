@@ -20,7 +20,11 @@ export const load: PageServerLoad = async ({ params, url, request }) => {
 			method !== 'GET' && method !== 'HEAD' && reader.historyStream
 				? await reader.historyStream
 				: reader.historyStream;
-		return { ...reader, historyStream, originals };
+		const relatedStream =
+			method !== 'GET' && method !== 'HEAD' && reader.relatedStream
+				? await reader.relatedStream
+				: reader.relatedStream;
+		return { ...reader, historyStream, relatedStream, originals };
 	} catch (cause) {
 		// Gateway errors (e.g. 404 for an unknown memory) keep their status.
 		if (isHttpError(cause)) throw cause;

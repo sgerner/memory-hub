@@ -88,6 +88,7 @@ describe('memory reader route +page.server.ts load', () => {
 		assert.deepEqual(requested.sort(), [
 			'http://gateway.test/v1/memories/emails/e1',
 			'http://gateway.test/v1/memories/emails/e1/attachments',
+			'http://gateway.test/v1/memories/emails/e1/related?include_inactive=true',
 			'http://gateway.test/v1/memories/emails/e1/thread?limit=10&offset=10'
 		]);
 		assert.ok(authHeaders.every((h) => h === 'Bearer test-gateway-token'));
