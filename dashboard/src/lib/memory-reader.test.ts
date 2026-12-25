@@ -5,6 +5,7 @@ import {
 	attachmentHref,
 	buildProvenanceDetails,
 	clip,
+	computeLineDiff,
 	formatBytes,
 	formatHistoryAuditLine,
 	hasSupersessionLink,
@@ -811,4 +812,64 @@ test('memoryLifecycleStatus, normalizeMemory, buildProvenanceDetails, and normal
 	assert.equal(history.items[0].lifecycleStatus, 'expired');
 	assert.equal(history.items[0].lifecycleReason, undefined);
 	assert.equal(history.head?.lifecycleStatus, 'expired');
+});
+
+test('computeLineDiff handles identical text, changes with hunks, and input/output clipping', () => {
+	// Identical text (including CRLF normalization)
+	const same = computeLineDiff('a\r\nb\nc', 'a\nb\nc');
+	assert.equal(same.identical, true);
+	assert.equal(same.clipped, false);
+	assert.equal(same.addedCount, 0);
+	assert.equal(same.removedCount, 0);
+	assert.deepEqual(same.lines, []);
+
+	// Simple line replacement with context
+	const simple = computeLineDiff('header\nold line\nfooter', 'header\nnew line\nfooter');
+	assert.equal(simple.identical, false);
+	assert.equal(simple.clipped, false);
+	assert.equal(simple.addedCount, 1);
+	assert.equal(simple.removedCount, 1);
+	assert.deepEqual(
+		simple.lines.map((l) => [l.kind, l.text, l.oldLineNumber, l.newLineNumber]),
+		[
+			['hunk', '@@ -1,3 +1,3 @@', null, null],
+			['context', 'header', 1, 1],
+			['removed', 'old line', 2, null],
+			['added', 'new line', null, 2],
+			['context', 'footer', 3, 3]
+		]
+	);
+
+	// Collapses long unchanged spans into separate hunks
+	const prevLong = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
+	const currLong = [...prevLong];
+	currLong[1] = 'line 2 changed';
+	currLong[18] = 'line 19 changed';
+	const multiHunk = computeLineDiff(prevLong.join('\n'), currLong.join('\n'), { contextLines: 1 });
+	const hunks = multiHunk.lines.filter((l) => l.kind === 'hunk');
+	assert.equal(hunks.length, 2);
+	assert.equal(multiHunk.addedCount, 2);
+	assert.equal(multiHunk.removedCount, 2);
+
+	// Clips output lines when exceeding maxOutputLines
+	const manyOld = Array.from({ length: 30 }, (_, i) => `old ${i}`).join('\n');
+	const manyNew = Array.from({ length: 30 }, (_, i) => `new ${i}`).join('\n');
+	const lineClipped = computeLineDiff(manyOld, manyNew, { maxOutputLines: 10 });
+	assert.equal(lineClipped.clipped, true);
+	assert.equal(lineClipped.lines.length, 10);
+
+	// Clips output chars when exceeding maxOutputChars
+	const charClipped = computeLineDiff('a'.repeat(50), 'b'.repeat(50), { maxOutputChars: 30 });
+	assert.equal(charClipped.clipped, true);
+	assert.ok(charClipped.lines.length >= 1);
+
+	// Clips input lines when exceeding maxInputLines
+	const inputClipped = computeLineDiff(
+		Array.from({ length: 25 }, (_, i) => `a${i}`).join('\n'),
+		Array.from({ length: 25 }, (_, i) => `b${i}`).join('\n'),
+		{ maxInputLines: 5 }
+	);
+	assert.equal(inputClipped.clipped, true);
+	assert.equal(inputClipped.addedCount, 5);
+	assert.equal(inputClipped.removedCount, 5);
 });

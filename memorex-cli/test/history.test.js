@@ -168,3 +168,79 @@ test("memorex history --format text formats lifecycle status, actor, and reason 
     await new Promise((done) => server.close(done));
   }
 });
+
+test("memorex history --diff forwards include_diff=true and formats indented diff lines in text mode", async () => {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push(req.url);
+    const parsed = new URL(req.url, "http://127.0.0.1");
+    const includeDiff = parsed.searchParams.get("include_diff") === "true";
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        items: [
+          {
+            category: "agent",
+            id: "v1",
+            lifecycle_status: "archived",
+            recorded_at: "2026-10-12",
+            summary: "Rotate tokens every 90 days.",
+          },
+          {
+            category: "agent",
+            id: "v2",
+            lifecycle_status: "active",
+            recorded_at: "2026-12-02",
+            summary: "Rotate tokens every 30 days.",
+            ...(includeDiff
+              ? {
+                  diff: "--- agent/v1\n+++ agent/v2\n@@ -1 +1 @@\n-Rotate tokens every 90 days.\n+Rotate tokens every 30 days.",
+                  diff_clipped: false,
+                }
+              : {}),
+          },
+        ],
+        requested: { category: "agent", id: "v2" },
+        requested_index: 1,
+        head: { category: "agent", id: "v2", lifecycle_status: "active" },
+        count: 2,
+        max_hops: 20,
+        truncated: false,
+        broken_link: false,
+      }),
+    );
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const run = (...args) =>
+      execFileAsync(process.execPath, [cliPath, ...args, "--url", url, "--token", "test-token"]);
+
+    // Default history omits include_diff
+    const defaultText = (await run("history", "agent", "v2", "--format", "text")).stdout.trim().split("\n");
+    assert.equal(requests.at(-1), "/v1/memories/agent/v2/history?max_hops=20");
+    assert.deepEqual(defaultText, [
+      "[agent/v1] 2026-10-12 [archived] Rotate tokens every 90 days.",
+      "[agent/v2] 2026-12-02 [active] Rotate tokens every 30 days.",
+    ]);
+
+    // --diff forwards include_diff=true and prints indented diff lines
+    const diffText = (await run("history", "agent", "v2", "--diff", "--format", "text")).stdout.trim().split("\n");
+    assert.equal(requests.at(-1), "/v1/memories/agent/v2/history?max_hops=20&include_diff=true");
+    assert.deepEqual(diffText, [
+      "[agent/v1] 2026-10-12 [archived] Rotate tokens every 90 days.",
+      "[agent/v2] 2026-12-02 [active] Rotate tokens every 30 days.",
+      "  --- agent/v1",
+      "  +++ agent/v2",
+      "  @@ -1 +1 @@",
+      "  -Rotate tokens every 90 days.",
+      "  +Rotate tokens every 30 days.",
+    ]);
+
+    // --help documents [--diff]
+    const help = (await execFileAsync(process.execPath, [cliPath, "--help"])).stdout;
+    assert.match(help, /memorex history <category> <id> \[--max-hops <number>\] \[--diff\]/);
+  } finally {
+    await new Promise((done) => server.close(done));
+  }
+});

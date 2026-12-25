@@ -275,15 +275,25 @@ function textOutput(value) {
   const history = !Array.isArray(value) && value?.results == null && Array.isArray(value?.items);
   const rows = Array.isArray(value) ? value : history ? value.items : value?.results;
   if (Array.isArray(rows) && rows.every(isHitRow)) {
-    const lines = rows.map(row => [
-      `[${row.category}/${hitRowId(row)}]`,
-      hitRowField(row, "recorded_at"),
-      history && cleanText(row.lifecycle_status) ? `[${cleanText(row.lifecycle_status)}]` : "",
-      hitRowText(row),
-      row.clipped ? "[clipped]" : "",
-      (history && formatHistoryAudit(row)) || hitRowField(row, "provenance"),
-      formatHitExplanation(row.explanation),
-    ].filter(Boolean).join(" "));
+    const lines = rows.flatMap(row => {
+      const summaryLine = [
+        `[${row.category}/${hitRowId(row)}]`,
+        hitRowField(row, "recorded_at"),
+        history && cleanText(row.lifecycle_status) ? `[${cleanText(row.lifecycle_status)}]` : "",
+        hitRowText(row),
+        row.clipped ? "[clipped]" : "",
+        (history && formatHistoryAudit(row)) || hitRowField(row, "provenance"),
+        formatHitExplanation(row.explanation),
+      ].filter(Boolean).join(" ");
+      if (!history || typeof row.diff !== "string" || !row.diff.length) {
+        return [summaryLine];
+      }
+      const diffLines = row.diff.split("\n").map(line => `  ${line}`);
+      if (row.diff_clipped === true) {
+        diffLines.push("  [diff clipped]");
+      }
+      return [summaryLine, ...diffLines];
+    });
     const partialLine = formatPartialLine(value);
     if (partialLine) lines.unshift(partialLine);
     const explainFooter = formatExplanationFooter(value?.explanation);

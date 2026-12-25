@@ -1283,3 +1283,38 @@ test("textOutput formats history value.items with lifecycle status, actor, reaso
   assert.equal(await render({ items: [] }, "text"), "No results");
   assert.equal(await render({ items: [], broken_link: true }, "text"), "[broken history link]");
 });
+
+test("textOutput prints indented diff lines and [diff clipped] for history items with diff", async () => {
+  const payload = {
+    items: [
+      {
+        category: "agent",
+        id: "v1",
+        lifecycle_status: "archived",
+        recorded_at: "2026-10-12",
+        summary: "Initial policy",
+      },
+      {
+        category: "agent",
+        id: "v2",
+        lifecycle_status: "active",
+        recorded_at: "2026-11-01",
+        summary: "Updated policy",
+        diff: "--- agent/v1\n+++ agent/v2\n@@ -1 +1 @@\n-old\n+new",
+        diff_clipped: true,
+      },
+    ],
+  };
+
+  const text = await render(payload, "text");
+  assert.deepEqual(text.split("\n"), [
+    "[agent/v1] 2026-10-12 [archived] Initial policy",
+    "[agent/v2] 2026-11-01 [active] Updated policy",
+    "  --- agent/v1",
+    "  +++ agent/v2",
+    "  @@ -1 +1 @@",
+    "  -old",
+    "  +new",
+    "  [diff clipped]",
+  ]);
+});

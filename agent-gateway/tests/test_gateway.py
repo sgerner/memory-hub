@@ -5268,6 +5268,187 @@ def test_memory_history_legacy_fallback_only_on_405_or_route_404(monkeypatch):
                 assert [p for p, _ in backend.calls] == ["/memories/agent/1/history"]
 
 
+def test_memory_history_include_diff_rest_mcp_clipping_and_legacy(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    long_old = "\n".join(f"old line {i}: " + ("x" * 40) for i in range(60))
+    long_new = "\n".join(f"new line {i}: " + ("y" * 40) for i in range(60))
+
+    raw_chain = [
+        {
+            "category": "agent",
+            "id": "v1",
+            "document": "Policy header\nRotate tokens every 90 days.\nAudit weekly.",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "recorded_at": "2026-10-01T00:00:00Z",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "v2",
+            },
+        },
+        {
+            "category": "agent",
+            "id": "v2",
+            "document": "Policy header\nRotate tokens every 30 days.\nAudit weekly.",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "recorded_at": "2026-11-01T00:00:00Z",
+                "supersedes_category": "agent",
+                "supersedes_id": "v1",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "v3",
+            },
+        },
+        {
+            "category": "agent",
+            "id": "v3",
+            "document": "Policy header\nRotate tokens every 30 days.\nAudit weekly.",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "recorded_at": "2026-11-15T00:00:00Z",
+                "supersedes_category": "agent",
+                "supersedes_id": "v2",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "v4",
+            },
+        },
+        {
+            "category": "agent",
+            "id": "v4",
+            "document": long_old,
+            "metadata": {
+                "lifecycle_status": "archived",
+                "recorded_at": "2026-12-01T00:00:00Z",
+                "supersedes_category": "agent",
+                "supersedes_id": "v3",
+                "superseded_by_category": "agent",
+                "superseded_by_id": "v5",
+            },
+        },
+        {
+            "category": "agent",
+            "id": "v5",
+            "document": long_new,
+            "metadata": {
+                "lifecycle_status": "active",
+                "recorded_at": "2026-12-10T00:00:00Z",
+                "supersedes_category": "agent",
+                "supersedes_id": "v4",
+            },
+        },
+    ]
+
+    class DiffHistoryBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            self.calls.append((path, params or {}))
+            if path == "/memories/agent/v2/history":
+                doc_limit = int((params or {}).get("document_limit", 512))
+                include_start = bool((params or {}).get("include_start", True))
+                sliced = [
+                    {**row, "document": row["document"][:doc_limit]}
+                    for row in raw_chain
+                    if include_start or row["id"] != "v2"
+                ]
+                return {
+                    "items": sliced,
+                    "requested": {"category": "agent", "id": "v2"},
+                    "requested_index": 1,
+                    "truncated": False,
+                    "broken_link": False,
+                }
+            return await super().get(path, params)
+
+    backend = DiffHistoryBackend()
+    module.service.backend = backend
+
+    with TestClient(module.app) as client:
+        # Default call keeps document_limit=512 and emits no diff fields
+        default_resp = client.get("/v1/memories/agent/v2/history", headers=headers)
+        assert default_resp.status_code == 200
+        default_body = default_resp.json()
+        assert backend.calls[-1][1]["document_limit"] == 512
+        for item in default_body["items"]:
+            assert "diff" not in item
+            assert "diff_clipped" not in item
+
+        # Opt-in include_diff=true requests document_limit=4000 and attaches bounded diffs
+        diff_resp = client.get("/v1/memories/agent/v2/history?include_diff=true", headers=headers)
+        assert diff_resp.status_code == 200
+        diff_body = diff_resp.json()
+        assert backend.calls[-1][1]["document_limit"] == 4000
+        items = diff_body["items"]
+        assert len(items) == 5
+
+        # Oldest revision omits diff
+        assert "diff" not in items[0]
+        assert "diff_clipped" not in items[0]
+
+        # Changed revision includes unified diff
+        assert items[1]["diff_clipped"] is False
+        assert "--- agent/v1" in items[1]["diff"]
+        assert "+++ agent/v2" in items[1]["diff"]
+        assert "-Rotate tokens every 90 days." in items[1]["diff"]
+        assert "+Rotate tokens every 30 days." in items[1]["diff"]
+
+        # Identical consecutive revision omits diff
+        assert "diff" not in items[2]
+        assert "diff_clipped" not in items[2]
+
+        # Large diff is bounded and marks diff_clipped=True
+        assert items[4]["diff_clipped"] is True
+        assert len(items[4]["diff"]) <= module.HISTORY_DIFF_MAX_CHARS
+        assert len(items[4]["diff"].splitlines()) <= module.HISTORY_DIFF_MAX_LINES
+
+        # include_start=false&include_diff=true skips diff across the omitted start node
+        gap_resp = client.get(
+            "/v1/memories/agent/v2/history?include_start=false&include_diff=true",
+            headers=headers,
+        )
+        assert gap_resp.status_code == 200
+        gap_items = gap_resp.json()["items"]
+        assert [i["id"] for i in gap_items] == ["v1", "v3", "v4", "v5"]
+        assert "diff" not in gap_items[0]
+        assert "diff" not in gap_items[1]  # v3 followed omitted v2
+        assert "diff" in gap_items[2]      # v4 followed v3 directly
+
+    # MCP memory_history tool supports include_diff=True
+    mcp_default = asyncio.run(module.memory_history("agent", "v2"))
+    assert all("diff" not in item for item in mcp_default["items"])
+    mcp_diff = asyncio.run(module.memory_history("agent", "v2", include_diff=True))
+    assert "-Rotate tokens every 90 days." in mcp_diff["items"][1]["diff"]
+    assert "+Rotate tokens every 30 days." in mcp_diff["items"][1]["diff"]
+
+    # Legacy fallback path also honors include_diff=True and document_limit=4000
+    records = {(row["category"], row["id"]): row for row in raw_chain[:2]}
+
+    class LegacyDiffBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            self.calls.append((path, params or {}))
+            if path.endswith("/history"):
+                raise HTTPException(status_code=405, detail="Method Not Allowed")
+            parts = path.split("/")
+            if len(parts) == 4 and parts[1] == "memories":
+                key = (parts[2], parts[3])
+                if key in records:
+                    limit = int((params or {}).get("document_limit", 512))
+                    row = records[key]
+                    return {"memory": {**row, "document": row["document"][:limit]}}
+                raise HTTPException(status_code=404, detail="Memory not found")
+            return await super().get(path, params)
+
+    legacy_backend = LegacyDiffBackend()
+    module.service.backend = legacy_backend
+    legacy_diff = asyncio.run(module.memory_history("agent", "v2", include_diff=True))
+    assert any(
+        p == "/memories/agent/v1" and params.get("document_limit") == 4000
+        for p, params in legacy_backend.calls
+    )
+    assert "diff" not in legacy_diff["items"][0]
+    assert "-Rotate tokens every 90 days." in legacy_diff["items"][1]["diff"]
+    assert "+Rotate tokens every 30 days." in legacy_diff["items"][1]["diff"]
+
+
 def test_recall_min_score_validation_filtering_explain_and_cache_invariance(monkeypatch):
     module = app(monkeypatch)
     headers = {"Authorization": "Bearer gateway-test"}
