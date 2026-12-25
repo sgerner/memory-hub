@@ -110,6 +110,9 @@ class PurgeTests(unittest.TestCase):
                 elif clause == "btrim(coalesce(message_id, ''), ' <>') = ''":
                     if api._mail_message_key(row.get("message_id")) != "":
                         return False
+                elif clause == "btrim(coalesce(message_id, ''), ' <>') <> ''":
+                    if api._mail_message_key(row.get("message_id")) == "":
+                        return False
                 else:
                     field = clause.split(" = ")[0]
                     expected = next(val_iter)
