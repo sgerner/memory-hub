@@ -93,6 +93,25 @@ class MemoriesBatchIdsAndRerankerTests(unittest.TestCase):
         self.assertNotIn("WHERE LOWER(needs_enrichment) IN ('true', '1', 'yes')", sql)
         self.assertEqual(params, ["emails"])
 
+    def test_build_queue_status_query_matches_embedding_queue_partial_index(self):
+        sql, params = main.build_queue_status_query(
+            [("emails", "memory_emails"), ("code", "memory_code")],
+            {
+                "memory_emails": {"embedding", "embedding_status", "needs_enrichment"},
+                "memory_code": {"embedding"},
+            },
+        )
+        self.assertIsNotNone(sql)
+        self.assertEqual(params, ["emails", "code"])
+        self.assertIn(
+            f"FROM memory_emails WHERE {main.EMBEDDING_QUEUE_INDEX_PREDICATE_SQL} AND "
+            "((embedding IS NULL AND COALESCE(LOWER(embedding_status), 'pending') != 'failed') OR "
+            "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL))",
+            sql,
+        )
+        self.assertNotIn("LOWER(embedding_status) IS NULL", sql)
+        self.assertIn("FROM memory_code WHERE embedding IS NULL)", sql)
+
     def test_get_memories_ids_uses_any_deduplicates_and_expands_default_limit(self):
         ids = ",".join(str(i) for i in range(1, 76)) + ",5,10"
         rows = [
