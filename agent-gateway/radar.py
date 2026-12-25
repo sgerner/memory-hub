@@ -51,16 +51,18 @@ _FOLLOWUP = re.compile(
     re.I,
 )
 _ACTION_LABEL = re.compile(r"^\s*(?:todo|to-do|action item)\s*:\s*\S", re.I)
-_CONTRACTIONS = (
-    (re.compile(r"\bi'll\b"), "i will"),
-    (re.compile(r"\bwe'll\b"), "we will"),
-    (re.compile(r"\bi'm\b"), "i am"),
-    (re.compile(r"\bwe're\b"), "we are"),
-    (re.compile(r"\bi've\b"), "i have"),
-    (re.compile(r"\bwe've\b"), "we have"),
-    (re.compile(r"\bi'd\b"), "i would"),
-    (re.compile(r"\bwe'd\b"), "we would"),
-)
+_TOKEN_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
+_CONTRACTION_MAP = {
+    "i'll": "i will",
+    "we'll": "we will",
+    "i'm": "i am",
+    "we're": "we are",
+    "i've": "i have",
+    "we've": "we have",
+    "i'd": "i would",
+    "we'd": "we would",
+}
+_CONTRACTION_RE = re.compile(r"\b(?:i|we)'(?:ll|m|re|ve|d)\b")
 _TIME_SIGNAL = re.compile(
     r"\b(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|"
     r"saturday|sunday|weekend|eod|deadline|this week|next week|end of (?:the )?"
@@ -178,10 +180,12 @@ def _key(kind, title):
 
 
 def _tokens(title):
-    text = title.casefold().replace("’", "'")
-    for pattern, replacement in _CONTRACTIONS:
-        text = pattern.sub(replacement, text)
-    return re.findall(r"[^\W_]+", text, flags=re.UNICODE)
+    text = title.casefold()
+    if "'" in text or "’" in text:
+        text = _CONTRACTION_RE.sub(
+            lambda m: _CONTRACTION_MAP[m.group(0)], text.replace("’", "'")
+        )
+    return _TOKEN_RE.findall(text)
 
 
 def _near_duplicate(left, right):
@@ -653,7 +657,7 @@ def _ensure_schema(db, path=None):
         key = _file_key(path)
         if key is not None and key in _INITIALIZED:
             return
-        # Keep the additive index compatible with deployed v2 read-only clients.
+        # Keep the additive indexes compatible with deployed v2 read-only clients.
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version > _SCHEMA_VERSION:
             return
@@ -661,10 +665,22 @@ def _ensure_schema(db, path=None):
             db.execute("PRAGMA journal_mode=WAL")
         except sqlite3.Error:
             pass
-        has_reviewed_index = version == _SCHEMA_VERSION and any(
-            row[1] == "radar_items_reviewed" for row in db.execute("PRAGMA index_list(radar_items)")
+        item_indexes = (
+            {row[1] for row in db.execute("PRAGMA index_list(radar_items)")}
+            if version == _SCHEMA_VERSION
+            else set()
         )
-        if not has_reviewed_index:
+        evidence_indexes = (
+            {row[1] for row in db.execute("PRAGMA index_list(radar_evidence)")}
+            if version == _SCHEMA_VERSION
+            else set()
+        )
+        has_additive_indexes = (
+            version == _SCHEMA_VERSION
+            and {"radar_items_reviewed", "radar_items_pending_scope"} <= item_indexes
+            and "radar_evidence_stats" in evidence_indexes
+        )
+        if not has_additive_indexes:
             db.execute("BEGIN IMMEDIATE")
             try:
                 if db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
@@ -688,6 +704,14 @@ def _ensure_schema(db, path=None):
                                    HAVING max((category!='code' OR discussion(source_title)) AND NOT sample(excerpt))=0)""")
                     db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
                 db.execute("CREATE INDEX IF NOT EXISTS radar_items_reviewed ON radar_items(status, reviewed_at)")
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS radar_items_pending_scope "
+                    "ON radar_items(status, scope, kind, created_at DESC, id)"
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS radar_evidence_stats "
+                    "ON radar_evidence(item_id, category, source_id)"
+                )
                 db.execute("COMMIT")
             except BaseException:
                 _rollback_quietly(db)
@@ -761,6 +785,28 @@ def _evidence_counts_by_items(db, item_ids):
     return counts
 
 
+def _evidence_stats_by_items(db, item_ids):
+    if not item_ids:
+        return {}
+    stats = {item_id: (0, 0, 0) for item_id in item_ids}
+    for start in range(0, len(item_ids), _EVIDENCE_CHUNK_SIZE):
+        chunk = item_ids[start : start + _EVIDENCE_CHUNK_SIZE]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = db.execute(
+            f"""SELECT item_id,
+                       COUNT(DISTINCT category || char(0) || source_id),
+                       COUNT(DISTINCT category),
+                       COUNT(*)
+                FROM radar_evidence
+                WHERE item_id IN ({placeholders})
+                GROUP BY item_id""",
+            chunk,
+        ).fetchall()
+        for item_id, sources, categories, count in rows:
+            stats[item_id] = (sources, categories, count)
+    return stats
+
+
 def _evidence_stats(evidence):
     sources = {(row["category"], row["id"]) for row in evidence}
     categories = {row["category"] for row in evidence}
@@ -803,20 +849,20 @@ def _item(db, row, reference_now=None):
     return _public_item(row, _evidence(db, row[0]), reference_now)
 
 
-def _consolidate_rows(rows, evidence_by_item, reference_now, *, consolidate=True, token_counts=None):
+def _consolidate_rows(rows, evidence_stats, reference_now, *, consolidate=True, token_counts=None, scores=None):
     if token_counts is None:
         token_counts = {}
+    if scores is None:
+        scores = {}
     token_sets = {}
     for row in rows:
+        item_id = row[0]
         toks = _tokens(row[2])
-        token_counts[row[0]] = len(toks)
-        token_sets[row[0]] = frozenset(toks)
-
-    def individual_score(row):
-        sources, categories, count = _evidence_stats(
-            evidence_by_item.get(row[0], [])
-        )
-        return _score(
+        token_counts[item_id] = len(toks)
+        if consolidate and not row[5]:
+            token_sets[item_id] = frozenset(toks)
+        sources, categories, count = evidence_stats.get(item_id, (0, 0, 0))
+        scores[item_id] = _score(
             row[1],
             row[2],
             sources,
@@ -824,14 +870,14 @@ def _consolidate_rows(rows, evidence_by_item, reference_now, *, consolidate=True
             count,
             row[4],
             reference_now,
-            token_count=token_counts[row[0]],
+            token_count=token_counts[item_id],
         )
 
     ranked = sorted(
         rows,
         key=lambda row: (
             _expired(row[4], row[3], reference_now),
-            -individual_score(row),
+            -scores[row[0]],
             -row[4],
             row[0],
         ),
@@ -884,71 +930,206 @@ def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolid
     Expiry uses the current clock and also honours the materialized
     'expired' status written by scan sweeps. Rows are never deleted here.
     """
-    rows = db.execute(
-        """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
-           WHERE status IN ('needs_review','expired')"""
-    ).fetchall()
-    expired_total = sum(
-        1 for row in rows if _expired(row[4], row[3], reference_now)
-    )
-    active_total = len(rows) - expired_total
+    if reference_now is not None:
+        stale_cutoff = reference_now - STALE_PENDING_SECONDS
+        counts_sql = (
+            "SELECT COALESCE(SUM(CASE WHEN status = 'expired' OR created_at < ? THEN 1 ELSE 0 END), 0) AS expired_total, "
+            "COUNT(*) AS total_count "
+            "FROM radar_items WHERE status IN ('needs_review', 'expired')"
+        )
+        counts_params = (stale_cutoff,)
+    else:
+        stale_cutoff = None
+        counts_sql = (
+            "SELECT COALESCE(SUM(CASE WHEN status = 'expired' THEN 1 ELSE 0 END), 0) AS expired_total, "
+            "COUNT(*) AS total_count "
+            "FROM radar_items WHERE status IN ('needs_review', 'expired')"
+        )
+        counts_params = ()
+
     if limit <= 0:
+        expired_total, total_count = db.execute(counts_sql, counts_params).fetchone()
+        return [], total_count - expired_total, expired_total
+
+    if include_expired:
+        visible_where = "status IN ('needs_review', 'expired')"
+        visible_params = ()
+    elif stale_cutoff is not None:
+        visible_where = "status = 'needs_review' AND created_at >= ?"
+        visible_params = (stale_cutoff,)
+    else:
+        visible_where = "status = 'needs_review'"
+        visible_params = ()
+
+    fetched = db.execute(
+        f"""WITH counts AS ({counts_sql}),
+                 visible AS (
+                     SELECT id, kind, title, status, created_at, scope, intent
+                     FROM radar_items
+                     WHERE {visible_where}
+                 ),
+                 stats AS (
+                     SELECT e.item_id,
+                            COUNT(DISTINCT e.category || char(0) || e.source_id) AS source_count,
+                            COUNT(DISTINCT e.category) AS category_count,
+                            COUNT(*) AS evidence_count
+                     FROM radar_evidence e
+                     WHERE e.item_id IN (SELECT id FROM visible)
+                     GROUP BY e.item_id
+                 )
+            SELECT c.expired_total, c.total_count,
+                   v.id, v.kind, v.title, v.status, v.created_at, v.scope, v.intent,
+                   COALESCE(s.source_count, 0),
+                   COALESCE(s.category_count, 0),
+                   COALESCE(s.evidence_count, 0)
+            FROM counts c
+            LEFT JOIN visible v ON 1=1
+            LEFT JOIN stats s ON s.item_id = v.id""",
+        (*counts_params, *visible_params),
+    ).fetchall()
+
+    expired_total, total_count = fetched[0][0], fetched[0][1]
+    active_total = total_count - expired_total
+    if fetched[0][2] is None:
         return [], active_total, expired_total
-    visible = [
-        row
-        for row in rows
-        if include_expired or not _expired(row[4], row[3], reference_now)
-    ]
-    if not visible:
-        return [], active_total, expired_total
-    evidence_by_item = _evidence_by_items(db, [row[0] for row in visible])
-    token_counts = {}
-    groups = _consolidate_rows(
-        visible, evidence_by_item, reference_now, consolidate=consolidate, token_counts=token_counts
-    )
+
+    visible = []
+    evidence_stats = {}
+    for entry in fetched:
+        row = entry[2:9]
+        visible.append(row)
+        evidence_stats[row[0]] = (entry[9], entry[10], entry[11])
 
     merged = []
-    for group in groups:
-        canonical = group[0]
-        evidence = _merge_evidence(group, evidence_by_item)
-        sources, categories, count = _evidence_stats(evidence)
-        group_score = _score(
-            canonical[1],
-            canonical[2],
-            sources,
-            categories,
-            count,
-            canonical[4],
-            reference_now,
-            token_count=token_counts[canonical[0]],
-        )
-        merged.append(
-            (
-                _expired(canonical[4], canonical[3], reference_now),
-                -group_score,
-                -canonical[4],
-                canonical[0],
-                canonical,
-                evidence,
-                group_score,
-                group,
+    if consolidate:
+        unscoped_rows = []
+        for row in visible:
+            if row[5]:
+                sources, categories, count = evidence_stats.get(row[0], (0, 0, 0))
+                score = _score(
+                    row[1],
+                    row[2],
+                    sources,
+                    categories,
+                    count,
+                    row[4],
+                    reference_now,
+                )
+                merged.append(
+                    (
+                        _expired(row[4], row[3], reference_now),
+                        -score,
+                        -row[4],
+                        row[0],
+                        row,
+                        None,
+                        score,
+                        [row],
+                    )
+                )
+            else:
+                unscoped_rows.append(row)
+        if unscoped_rows:
+            token_counts = {}
+            individual_scores = {}
+            unscoped_groups = _consolidate_rows(
+                unscoped_rows,
+                evidence_stats,
+                reference_now,
+                consolidate=True,
+                token_counts=token_counts,
+                scores=individual_scores,
             )
-        )
+            multi_member_ids = [
+                member[0]
+                for group in unscoped_groups
+                if len(group) > 1
+                for member in group
+            ]
+            multi_evidence = (
+                _evidence_by_items(db, multi_member_ids) if multi_member_ids else {}
+            )
+            for group in unscoped_groups:
+                canonical = group[0]
+                if len(group) > 1:
+                    evidence = _merge_evidence(group, multi_evidence)
+                    sources, categories, count = _evidence_stats(evidence)
+                    group_score = _score(
+                        canonical[1],
+                        canonical[2],
+                        sources,
+                        categories,
+                        count,
+                        canonical[4],
+                        reference_now,
+                        token_count=token_counts[canonical[0]],
+                    )
+                else:
+                    evidence = None
+                    group_score = individual_scores[canonical[0]]
+                merged.append(
+                    (
+                        _expired(canonical[4], canonical[3], reference_now),
+                        -group_score,
+                        -canonical[4],
+                        canonical[0],
+                        canonical,
+                        evidence,
+                        group_score,
+                        group,
+                    )
+                )
+    else:
+        for row in visible:
+            sources, categories, count = evidence_stats.get(row[0], (0, 0, 0))
+            score = _score(
+                row[1],
+                row[2],
+                sources,
+                categories,
+                count,
+                row[4],
+                reference_now,
+            )
+            merged.append(
+                (
+                    _expired(row[4], row[3], reference_now),
+                    -score,
+                    -row[4],
+                    row[0],
+                    row,
+                    None,
+                    score,
+                    [row],
+                )
+            )
+
     merged.sort(key=lambda entry: entry[:4])
     page = []
-    for _, _, _, canonical_id, canonical, evidence, group_score, group in merged:
-        item = _public_item(
-            canonical,
-            evidence,
-            reference_now,
-            score=group_score,
-            duplicate_ids=[member[0] for member in group[1:]],
-        )
-        if exclude and exclude.get(canonical_id) == item["revision"]:
-            continue
-        page.append(item)
-        if len(page) >= limit:
-            break
+    idx = 0
+    total_merged = len(merged)
+    while len(page) < limit and idx < total_merged:
+        batch_end = min(total_merged, idx + (limit - len(page)))
+        batch = merged[idx:batch_end]
+        idx = batch_end
+        missing_ids = [entry[3] for entry in batch if entry[5] is None]
+        hydrated = _evidence_by_items(db, missing_ids) if missing_ids else {}
+        for _, _, _, canonical_id, canonical, evidence, group_score, group in batch:
+            item_evidence = (
+                evidence if evidence is not None else hydrated.get(canonical_id, [])
+            )
+            item = _public_item(
+                canonical,
+                item_evidence,
+                reference_now,
+                score=group_score,
+                duplicate_ids=[member[0] for member in group[1:]],
+            )
+            if exclude and exclude.get(canonical_id) == item["revision"]:
+                continue
+            page.append(item)
+            if len(page) >= limit:
+                break
     return page, active_total, expired_total
 
 
@@ -1107,6 +1288,8 @@ def run(path, actor, action, args, on_accept=None):
         db.execute("PRAGMA synchronous=NORMAL")
         db.execute("PRAGMA foreign_keys=ON")
         _ensure_schema(db, path)
+        if action == "review":
+            return _run_review(db, actor, args, now, on_accept)
         db.execute("BEGIN" if action in _READ_ACTIONS else "BEGIN IMMEDIATE")
         try:
             result = _dispatch(db, actor, action, args, now, on_accept)
@@ -1115,6 +1298,178 @@ def run(path, actor, action, args, on_accept=None):
         except BaseException:
             _rollback_quietly(db)
             raise
+
+
+def _resolve_unscoped_review_group(db, row, reference_now):
+    item_id = row[0]
+    kind_rows = db.execute(
+        """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
+           WHERE status IN ('needs_review','expired') AND scope='' AND kind=?""",
+        (row[1],),
+    ).fetchall()
+    evidence_stats = _evidence_stats_by_items(db, [r[0] for r in kind_rows])
+    groups = _consolidate_rows(
+        kind_rows, evidence_stats, reference_now, consolidate=True
+    )
+    matched = next(
+        (group for group in groups if any(m[0] == item_id for m in group)),
+        [row],
+    )
+    group = [row, *(m for m in matched if m[0] != item_id)]
+    group_evidence = _evidence_by_items(db, [member[0] for member in group])
+    return group, _merge_evidence(group, group_evidence)
+
+
+def _run_review(db, actor, args, now, on_accept):
+    item_id = _text(args.get("id"), "id", 64)
+    decision = args.get("decision")
+    if decision not in ("accept", "dismiss"):
+        _fail("decision must be accept or dismiss")
+    resolve_duplicates = args.get("resolve_duplicates", True)
+    if type(resolve_duplicates) is not bool:
+        _fail("resolve_duplicates must be a boolean")
+    status = "accepted" if decision == "accept" else "dismissed"
+    reference_now = now
+
+    prelock_row = None
+    prelock_group = None
+    prelock_evidence = None
+    prelock_version = None
+
+    if resolve_duplicates:
+        db.execute("BEGIN")
+        try:
+            prelock_row = db.execute(
+                """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
+                   WHERE id=? AND status IN ('needs_review','expired')""",
+                (item_id,),
+            ).fetchone()
+            if not prelock_row:
+                _fail("unknown or already reviewed item")
+            prelock_version = db.execute("PRAGMA data_version").fetchone()[0]
+            if not prelock_row[5]:
+                prelock_group, prelock_evidence = _resolve_unscoped_review_group(
+                    db, prelock_row, reference_now
+                )
+            db.execute("COMMIT")
+        except BaseException:
+            _rollback_quietly(db)
+            raise
+
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if resolve_duplicates:
+            current_version = db.execute("PRAGMA data_version").fetchone()[0]
+            if prelock_row[5]:
+                # Scoped items are reconciled at ingestion only; skip duplicate lookup.
+                if current_version != prelock_version:
+                    row = db.execute(
+                        """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
+                           WHERE id=? AND status IN ('needs_review','expired')""",
+                        (item_id,),
+                    ).fetchone()
+                    if not row:
+                        _fail("unknown or already reviewed item")
+                else:
+                    row = prelock_row
+                group = [row]
+                merged_evidence = _evidence(db, item_id)
+            elif current_version == prelock_version:
+                resolved_ids = [member[0] for member in prelock_group]
+                placeholders = ",".join("?" for _ in resolved_ids)
+                still_pending = db.execute(
+                    f"""SELECT COUNT(*) FROM radar_items
+                        WHERE id IN ({placeholders})
+                          AND status IN ('needs_review','expired')
+                          AND scope=''""",
+                    resolved_ids,
+                ).fetchone()[0]
+                if still_pending == len(resolved_ids):
+                    row = prelock_row
+                    group = prelock_group
+                    merged_evidence = prelock_evidence
+                else:
+                    row = db.execute(
+                        """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
+                           WHERE id=? AND status IN ('needs_review','expired')""",
+                        (item_id,),
+                    ).fetchone()
+                    if not row:
+                        _fail("unknown or already reviewed item")
+                    if row[5]:
+                        group = [row]
+                        merged_evidence = _evidence(db, item_id)
+                    else:
+                        group, merged_evidence = _resolve_unscoped_review_group(
+                            db, row, reference_now
+                        )
+            else:
+                row = db.execute(
+                    """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
+                       WHERE id=? AND status IN ('needs_review','expired')""",
+                    (item_id,),
+                ).fetchone()
+                if not row:
+                    _fail("unknown or already reviewed item")
+                if row[5]:
+                    group = [row]
+                    merged_evidence = _evidence(db, item_id)
+                else:
+                    group, merged_evidence = _resolve_unscoped_review_group(
+                        db, row, reference_now
+                    )
+        else:
+            row = db.execute(
+                """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
+                   WHERE id=? AND status IN ('needs_review','expired')""",
+                (item_id,),
+            ).fetchone()
+            if not row:
+                _fail("unknown or already reviewed item")
+            group = [row]
+            merged_evidence = _evidence(db, item_id)
+
+        duplicate_ids = [member[0] for member in group[1:]]
+        candidate = _public_item(
+            row, merged_evidence, reference_now, duplicate_ids=duplicate_ids
+        )
+        if "revision" in args and args["revision"] != candidate["revision"]:
+            _fail("stale review revision")
+        accept_result = None
+        if decision == "accept" and on_accept is not None:
+            candidate["status"] = status
+            accept_result = on_accept(candidate)
+        resolved_ids = [member[0] for member in group]
+        changed = 0
+        for start in range(0, len(resolved_ids), _EVIDENCE_CHUNK_SIZE):
+            chunk = resolved_ids[start : start + _EVIDENCE_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            changed += db.execute(
+                f"""UPDATE radar_items SET status=?,reviewed_by=?,reviewed_at=?
+                    WHERE id IN ({placeholders}) AND status IN ('needs_review','expired')""",
+                (status, actor, now, *chunk),
+            ).rowcount
+        if changed != len(resolved_ids):
+            _fail("unknown or already reviewed item")
+        row = db.execute(
+            "SELECT id,kind,title,status,created_at,scope,intent FROM radar_items WHERE id=?",
+            (item_id,),
+        ).fetchone()
+        result = {
+            "item": _public_item(
+                row, merged_evidence, reference_now, duplicate_ids=duplicate_ids
+            ),
+            "duplicate_ids": duplicate_ids,
+            "reviewed_by": actor,
+            "reviewed_at": _iso(now),
+        }
+        if decision == "accept" and on_accept is not None:
+            result["accept_result"] = accept_result
+        db.execute("COMMIT")
+        return result
+    except BaseException:
+        _rollback_quietly(db)
+        raise
 
 
 def _dispatch(db, actor, action, args, now, on_accept):
@@ -1327,80 +1682,6 @@ def _dispatch(db, actor, action, args, now, on_accept):
                 "decisions": ["accept", "dismiss"],
             },
         }
-
-    if action == "review":
-        item_id = _text(args.get("id"), "id", 64)
-        decision = args.get("decision")
-        if decision not in ("accept", "dismiss"):
-            _fail("decision must be accept or dismiss")
-        resolve_duplicates = args.get("resolve_duplicates", True)
-        if type(resolve_duplicates) is not bool:
-            _fail("resolve_duplicates must be a boolean")
-        status = "accepted" if decision == "accept" else "dismissed"
-        reference_now = now
-        row = db.execute(
-            """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
-               WHERE id=? AND status IN ('needs_review','expired')""",
-            (item_id,),
-        ).fetchone()
-        if not row:
-            _fail("unknown or already reviewed item")
-        if resolve_duplicates:
-            kind_rows = db.execute(
-                """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
-                   WHERE kind=? AND status IN ('needs_review','expired')""",
-                (row[1],),
-            ).fetchall()
-            evidence_by_item = _evidence_by_items(db, [r[0] for r in kind_rows])
-            groups = _consolidate_rows(
-                kind_rows, evidence_by_item, reference_now, consolidate=True
-            )
-            matched = next(
-                (group for group in groups if any(m[0] == item_id for m in group)),
-                [row],
-            )
-            group = [row, *(m for m in matched if m[0] != item_id)]
-            merged_evidence = _merge_evidence(group, evidence_by_item)
-        else:
-            group = [row]
-            merged_evidence = _evidence(db, item_id)
-        duplicate_ids = [member[0] for member in group[1:]]
-        candidate = _public_item(
-            row, merged_evidence, reference_now, duplicate_ids=duplicate_ids
-        )
-        if "revision" in args and args["revision"] != candidate["revision"]:
-            _fail("stale review revision")
-        accept_result = None
-        if decision == "accept" and on_accept is not None:
-            candidate["status"] = status
-            accept_result = on_accept(candidate)
-        resolved_ids = [member[0] for member in group]
-        changed = 0
-        for start in range(0, len(resolved_ids), _EVIDENCE_CHUNK_SIZE):
-            chunk = resolved_ids[start : start + _EVIDENCE_CHUNK_SIZE]
-            placeholders = ",".join("?" for _ in chunk)
-            changed += db.execute(
-                f"""UPDATE radar_items SET status=?,reviewed_by=?,reviewed_at=?
-                    WHERE id IN ({placeholders}) AND status IN ('needs_review','expired')""",
-                (status, actor, now, *chunk),
-            ).rowcount
-        if changed != len(resolved_ids):
-            _fail("unknown or already reviewed item")
-        row = db.execute(
-            "SELECT id,kind,title,status,created_at,scope,intent FROM radar_items WHERE id=?",
-            (item_id,),
-        ).fetchone()
-        result = {
-            "item": _public_item(
-                row, merged_evidence, reference_now, duplicate_ids=duplicate_ids
-            ),
-            "duplicate_ids": duplicate_ids,
-            "reviewed_by": actor,
-            "reviewed_at": _iso(now),
-        }
-        if decision == "accept" and on_accept is not None:
-            result["accept_result"] = accept_result
-        return result
 
     if action == "subscribe":
         query = _text(args.get("query"), "query", 500)
