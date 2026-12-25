@@ -57,6 +57,10 @@ class FakeBackendSession:
         self.gets.append({"url": url, "params": copy.deepcopy(params)})
         if url.endswith("/memories/emails"):
             items = [copy.deepcopy(self.records[k]) for k in sorted(self.records, key=lambda v: int(v), reverse=True)]
+            ids_param = (params or {}).get("ids")
+            if ids_param is not None:
+                wanted = {part.strip() for part in str(ids_param).split(",") if part.strip()}
+                items = [r for r in items if str(r["id"]) in wanted]
             before_id = (params or {}).get("before_id")
             if before_id is not None:
                 items = [r for r in items if int(r["id"]) < int(before_id)]
@@ -66,7 +70,11 @@ class FakeBackendSession:
                 for item in items:
                     if isinstance(item.get("document"), str):
                         item["document"] = item["document"][:max_chars]
-            limit = int((params or {}).get("limit", 50))
+            if str((params or {}).get("include_document", "")).lower() == "false":
+                for item in items:
+                    item.pop("document", None)
+            default_limit = len(items) if ids_param is not None else 50
+            limit = int((params or {}).get("limit", default_limit))
             return FakeResponse(200, {"success": True, "memories": items[:limit]})
         record_id = url.rsplit("/", 1)[-1]
         record = self.records.get(record_id)
@@ -341,8 +349,144 @@ class BackfillThreadHeaderTests(unittest.TestCase):
             account_name="acct", state_file=str(state_file), limit=5,
         )
         self.assertEqual(stats["updated"], 1)
+        batch_gets = [
+            g for g in backend.gets
+            if g["url"].endswith("/memories/emails") and (g["params"] or {}).get("ids") is not None
+        ]
+        self.assertEqual(len(batch_gets), 1)
+        self.assertEqual(batch_gets[0]["params"], {"ids": "42", "limit": 1, "include_document": "false"})
         single_gets = [g for g in backend.gets if g["url"].endswith("/memories/emails/42")]
-        self.assertEqual(len(single_gets), 1)
+        self.assertEqual(len(single_gets), 0)
+
+    def test_retry_queue_batches_pending_ids_and_handles_missing_records(self):
+        state_file = Path(self.temp_dir.name) / "repair-batch.json"
+        state_file.write_text(json.dumps({
+            "version": 1,
+            "account": "acct",
+            "before_id": 10,
+            "pending": ["42", "999", "43"],
+            "attempts": {"999": 1},
+        }), encoding="utf-8")
+        stats, backend, _ = self.run_backfill(
+            [make_record(42), make_record(43)],
+            apply_changes=True,
+            resume=True,
+            account_name="acct",
+            state_file=str(state_file),
+            limit=5,
+        )
+        self.assertEqual(stats["updated"], 2)
+        self.assertEqual(stats["scanned"], 3)
+        self.assertEqual(stats["skipped"], 1)
+        self.assertEqual(stats["pending"], 0)
+        batch_gets = [
+            g for g in backend.gets
+            if g["url"].endswith("/memories/emails") and (g["params"] or {}).get("ids") is not None
+        ]
+        self.assertEqual(len(batch_gets), 1)
+        self.assertEqual(
+            batch_gets[0]["params"],
+            {"ids": "42,999,43", "limit": 3, "include_document": "false"},
+        )
+        self.assertEqual(
+            [g for g in backend.gets if "/memories/emails/" in g["url"]],
+            [],
+        )
+        saved = json.loads(state_file.read_text())
+        self.assertEqual(saved["pending"], [])
+        self.assertNotIn("attempts", saved)
+
+    def test_retry_queue_fast_parks_unconfigured_accounts_and_preserves_ids_on_batch_error(self):
+        state_file = Path(self.temp_dir.name) / "repair-fast-park.json"
+        records = [
+            make_record(101, account="legacy-a"),
+            make_record(102, account="legacy-a"),
+            make_record(103, account="legacy-b"),
+            make_record(104, account="legacy-b"),
+            make_record(105, account="acct"),
+            make_record(106, account="legacy-c"),
+            make_record(107, account="acct"),
+        ]
+        state_file.write_text(json.dumps({
+            "version": 1,
+            "before_id": 100,
+            "pending": [str(r["id"]) for r in records],
+        }), encoding="utf-8")
+        # limit=2 pulls 2 IDs per batch while fast-parking unconfigured accounts:
+        # batch 1: 101, 102 (parked)
+        # batch 2: 103, 104 (parked)
+        # batch 3: 105 (acct -> candidate #1), 106 (parked)
+        # batch 4: 107 (acct -> candidate #2), stops because len(candidates) == limit
+        with self.assertLogs(worker.logger, level="WARNING") as logs:
+            stats, backend, _ = self.run_backfill(
+                records, apply_changes=True, resume=True, state_file=str(state_file), limit=2,
+            )
+        self.assertEqual(stats["updated"], 2)
+        self.assertEqual(stats["parked"], 5)
+        self.assertEqual(stats["pending"], 0)
+        self.assertEqual(stats["skipped"], 5)
+        self.assertEqual(stats["errors"], 0)
+        batch_gets = [
+            g for g in backend.gets
+            if g["url"].endswith("/memories/emails") and (g["params"] or {}).get("ids") is not None
+        ]
+        self.assertEqual(len(batch_gets), 4)
+        saved = json.loads(state_file.read_text())
+        self.assertEqual(saved["parked_accounts"], {
+            "legacy-a": [101, 102],
+            "legacy-b": [103, 104],
+            "legacy-c": [106],
+        })
+        self.assertEqual(sum("legacy-a" in line for line in logs.output), 1)
+        self.assertEqual(sum("legacy-b" in line for line in logs.output), 1)
+        self.assertEqual(sum("legacy-c" in line for line in logs.output), 1)
+
+        # Transient batch failure preserves all retry IDs in pending without losing them.
+        err_state = Path(self.temp_dir.name) / "repair-batch-error.json"
+        err_state.write_text(json.dumps({
+            "version": 1,
+            "before_id": 100,
+            "pending": ["201", "202", "203"],
+        }), encoding="utf-8")
+        err_backend = FakeBackendSession([])
+        with patch.object(worker, "session", err_backend), \
+             patch.object(worker, "IMAPClient", lambda *a, **k: FakeIMAPClient()), \
+             patch.object(worker, "validate_imap_host", lambda host, port: host), \
+             patch.object(worker, "ACCOUNTS_PATH", str(self.accounts_path)), \
+             patch.object(worker, "AGENTMEMORY_URL", "http://backend.test"), \
+             patch.object(worker, "AGENTMEMORY_TOKEN", "tok"), \
+             patch.object(worker, "fetch_backend_memories_by_ids", side_effect=RuntimeError("503")):
+            err_stats = worker.backfill_thread_headers(
+                apply_changes=True, resume=True, state_file=str(err_state), limit=2,
+            )
+        self.assertEqual(err_stats["errors"], 2)
+        self.assertEqual(err_stats["pending"], 3)
+        saved_err = json.loads(err_state.read_text())
+        self.assertEqual(set(saved_err["pending"]), {"201", "202", "203"})
+
+    def test_retry_queue_caps_fast_park_batches_at_eight(self):
+        state_file = Path(self.temp_dir.name) / "repair-park-cap.json"
+        records = [make_record(200 + i, account=f"unconfigured-{i}") for i in range(10)]
+        records.append(make_record(300, account="acct"))
+        state_file.write_text(json.dumps({
+            "version": 1,
+            "before_id": 100,
+            "pending": [str(r["id"]) for r in records],
+        }), encoding="utf-8")
+        stats, backend, _ = self.run_backfill(
+            records, apply_changes=True, resume=True, state_file=str(state_file), limit=1,
+        )
+        self.assertEqual(stats["updated"], 0)
+        self.assertEqual(stats["parked"], 8)
+        self.assertEqual(stats["pending"], 3)
+        self.assertEqual(stats["skipped"], 8)
+        batch_gets = [
+            g for g in backend.gets
+            if g["url"].endswith("/memories/emails") and (g["params"] or {}).get("ids") is not None
+        ]
+        self.assertEqual(len(batch_gets), 8)
+        saved = json.loads(state_file.read_text())
+        self.assertEqual(saved["pending"], ["208", "209", "300"])
 
     def test_partial_search_cannot_establish_uniqueness(self):
         client = FakeIMAPClient(validity=101, search_uids=[1,2])
