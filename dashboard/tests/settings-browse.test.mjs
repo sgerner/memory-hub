@@ -432,15 +432,16 @@ test('Settings lazy directory browsers synchronize docs_path/obsidian_path with 
 		// 2. Expand File Ingestion accordion -> loads both browsers in parallel (bounded to 100 entries).
 		await cdp.waitForCondition(`
 			(() => {
-				const trigger = Array.from(document.querySelectorAll('button')).find((b) =>
+				const trigger = Array.from(document.querySelectorAll('summary')).find((b) =>
 					b.textContent && b.textContent.includes('File Ingestion')
 				);
-				return !!trigger && Object.getOwnPropertySymbols(trigger).length > 0;
+				const hydratedEl = document.querySelector('a[aria-label="root: Documents File Explorer"]');
+				return !!trigger && !!hydratedEl && Object.getOwnPropertySymbols(hydratedEl).length > 0;
 			})()
 		`);
 		const triggerCenter = await cdp.evaluate(`
 			(() => {
-				const trigger = Array.from(document.querySelectorAll('button')).find((b) =>
+				const trigger = Array.from(document.querySelectorAll('summary')).find((b) =>
 					b.textContent && b.textContent.includes('File Ingestion')
 				);
 				trigger.scrollIntoView({ block: 'center' });

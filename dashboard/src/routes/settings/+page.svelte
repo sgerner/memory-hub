@@ -13,7 +13,6 @@
 		type BrowserRoot
 	} from '$lib/settings-browser-navigation';
 	import type { DirectoryBrowser } from '$lib/server/filesystem-browser';
-	import { Accordion } from '@skeletonlabs/skeleton-svelte';
 	import { onMount, tick, untrack } from 'svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade } from 'svelte/transition';
@@ -41,6 +40,10 @@
 	let addEmailAccountSummaryEl = $state<HTMLElement | undefined>();
 	let documentSourceRemoveEls = $state<Record<string, HTMLButtonElement | undefined>>({});
 	let documentsIngestionHeadingEl = $state<HTMLHeadingElement | undefined>();
+	let sourcesDetailsEl = $state<HTMLDetailsElement | undefined>();
+	const initialSourcesOpen = untrack(
+		() => data.documentBrowser.loaded || data.obsidianBrowser.loaded
+	);
 	const browserRequestIds: Record<BrowserRoot, number> = { documents: 0, obsidian: 0 };
 	const browserControllers: Record<BrowserRoot, AbortController | null> = {
 		documents: null,
@@ -311,6 +314,9 @@
 		if ((hasDocs || hasObsidian) && !openSections.includes('sources')) {
 			openSections = [...openSections, 'sources'];
 		}
+		if ((hasDocs || hasObsidian) && sourcesDetailsEl && !sourcesDetailsEl.open) {
+			sourcesDetailsEl.open = true;
+		}
 		if (openSections.includes('sources')) {
 			if (hasDocs || documentBrowser.loaded) {
 				syncBrowserToPath(
@@ -327,9 +333,14 @@
 		}
 	}
 
-	function handleAccordionChange(details: { value: string[] }) {
-		openSections = details.value;
-		if (details.value.includes('sources')) {
+	function handleSectionToggle(section: string, isOpen: boolean) {
+		const has = openSections.includes(section);
+		if (isOpen && !has) {
+			openSections = [...openSections, section];
+		} else if (!isOpen && has) {
+			openSections = openSections.filter((s) => s !== section);
+		}
+		if (isOpen && section === 'sources') {
 			ensureBrowsersLoaded();
 		}
 	}
@@ -413,31 +424,22 @@
 		</div>
 	{/if}
 
-	<Accordion
-		multiple
-		collapsible
-		value={openSections}
-		onValueChange={handleAccordionChange}
-		class="divide-y divide-surface-800 border-y border-surface-800"
-	>
+	<div class="divide-y divide-surface-800 border-y border-surface-800">
 
 		<!-- Section 1: Enrichment -->
-		<Accordion.Item value="enrichment">
-			<h2 class="m-0">
-				<Accordion.ItemTrigger class="flex w-full cursor-pointer items-center justify-between gap-4 px-1 py-6 text-left focus-visible:outline-2 focus-visible:outline-primary-400">
-					<span class="min-w-0">
-						<span class="block text-sm font-medium uppercase tracking-wider text-surface-300">Enrichment</span>
-						<span class="mt-1 block text-xl font-semibold tracking-tight text-surface-100">Tokens & Routing</span>
-						<span class="mt-1 block text-sm text-surface-300">{configuredSecrets()} of {data.enrichmentSecretDefinitions.length} tokens active</span>
-					</span>
-					<Accordion.ItemIndicator class="shrink-0 text-surface-300 transition-transform duration-200 data-[state=open]:rotate-180">
-						<svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19 9l-7 7-7-7" /></svg>
-					</Accordion.ItemIndicator>
-				</Accordion.ItemTrigger>
-			</h2>
+		<details class="group">
+			<summary class="flex w-full cursor-pointer list-none items-center justify-between gap-4 px-1 py-6 text-left focus-visible:outline-2 focus-visible:outline-primary-400 [&::-webkit-details-marker]:hidden">
+				<h2 class="m-0 min-w-0 font-normal">
+					<span class="block text-sm font-medium uppercase tracking-wider text-surface-300">Enrichment</span>
+					<span class="mt-1 block text-xl font-semibold tracking-tight text-surface-100">Tokens & Routing</span>
+					<span class="mt-1 block text-sm text-surface-300">{configuredSecrets()} of {data.enrichmentSecretDefinitions.length} tokens active</span>
+				</h2>
+				<span class="shrink-0 text-surface-300 transition-transform duration-200 group-open:rotate-180">
+					<svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19 9l-7 7-7-7" /></svg>
+				</span>
+			</summary>
 
-			<Accordion.ItemContent>
-				<div class="space-y-10 pb-8" transition:fade={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
+			<div class="space-y-10 pb-8">
 
 					<!-- API Tokens -->
 					<div>
@@ -561,27 +563,23 @@
 						</div>
 					{/if}
 
-				</div>
-			</Accordion.ItemContent>
-		</Accordion.Item>
+			</div>
+		</details>
 
 		<!-- Section 2: Email -->
-		<Accordion.Item value="email">
-			<h2 class="m-0">
-				<Accordion.ItemTrigger class="flex w-full cursor-pointer items-center justify-between gap-4 px-1 py-6 text-left focus-visible:outline-2 focus-visible:outline-primary-400">
-					<span class="min-w-0">
-						<span class="block text-sm font-medium uppercase tracking-wider text-surface-300">Email Ingestion</span>
-						<span class="mt-1 block text-xl font-semibold tracking-tight text-surface-100">IMAP Accounts</span>
-						<span class="mt-1 block text-sm text-surface-300">{data.emailAccounts.length} account{data.emailAccounts.length === 1 ? '' : 's'} configured</span>
-					</span>
-					<Accordion.ItemIndicator class="shrink-0 text-surface-300 transition-transform duration-200 data-[state=open]:rotate-180">
-						<svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19 9l-7 7-7-7" /></svg>
-					</Accordion.ItemIndicator>
-				</Accordion.ItemTrigger>
-			</h2>
+		<details class="group">
+			<summary class="flex w-full cursor-pointer list-none items-center justify-between gap-4 px-1 py-6 text-left focus-visible:outline-2 focus-visible:outline-primary-400 [&::-webkit-details-marker]:hidden">
+				<h2 class="m-0 min-w-0 font-normal">
+					<span class="block text-sm font-medium uppercase tracking-wider text-surface-300">Email Ingestion</span>
+					<span class="mt-1 block text-xl font-semibold tracking-tight text-surface-100">IMAP Accounts</span>
+					<span class="mt-1 block text-sm text-surface-300">{data.emailAccounts.length} account{data.emailAccounts.length === 1 ? '' : 's'} configured</span>
+				</h2>
+				<span class="shrink-0 text-surface-300 transition-transform duration-200 group-open:rotate-180">
+					<svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19 9l-7 7-7-7" /></svg>
+				</span>
+			</summary>
 
-			<Accordion.ItemContent>
-				<div class="pb-8" transition:fade={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
+			<div class="pb-8">
 					<div class="divide-y divide-surface-800">
 					{#each data.emailAccounts as account, i (account.name)}
 						{@const accountId = toDomIdSlug(account.name, i)}
@@ -688,27 +686,23 @@
 							</div>
 						</form>
 					</details>
-				</div>
-			</Accordion.ItemContent>
-		</Accordion.Item>
+			</div>
+		</details>
 
 		<!-- Section 3: Sources -->
-		<Accordion.Item value="sources">
-			<h2 class="m-0">
-				<Accordion.ItemTrigger class="flex w-full cursor-pointer items-center justify-between gap-4 px-1 py-6 text-left focus-visible:outline-2 focus-visible:outline-primary-400">
-					<span class="min-w-0">
-						<span class="block text-sm font-medium uppercase tracking-wider text-surface-300">File Ingestion</span>
-						<span class="mt-1 block text-xl font-semibold tracking-tight text-surface-100">Local Vaults & GitHub</span>
-						<span class="mt-1 block text-sm text-surface-300">Directories, notes, and repository tokens</span>
-					</span>
-					<Accordion.ItemIndicator class="shrink-0 text-surface-300 transition-transform duration-200 data-[state=open]:rotate-180">
-						<svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19 9l-7 7-7-7" /></svg>
-					</Accordion.ItemIndicator>
-				</Accordion.ItemTrigger>
-			</h2>
+		{#snippet sourcesSectionContent()}
+			<summary class="flex w-full cursor-pointer list-none items-center justify-between gap-4 px-1 py-6 text-left focus-visible:outline-2 focus-visible:outline-primary-400 [&::-webkit-details-marker]:hidden">
+				<h2 class="m-0 min-w-0 font-normal">
+					<span class="block text-sm font-medium uppercase tracking-wider text-surface-300">File Ingestion</span>
+					<span class="mt-1 block text-xl font-semibold tracking-tight text-surface-100">Local Vaults & GitHub</span>
+					<span class="mt-1 block text-sm text-surface-300">Directories, notes, and repository tokens</span>
+				</h2>
+				<span class="shrink-0 text-surface-300 transition-transform duration-200 group-open:rotate-180">
+					<svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19 9l-7 7-7-7" /></svg>
+				</span>
+			</summary>
 
-			<Accordion.ItemContent>
-				<div class="space-y-10 pb-8" transition:fade={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
+			<div class="space-y-10 pb-8">
 
 					<!-- GitHub Token -->
 					{#if data.sourceSecretDefinitions[0]}
@@ -1022,27 +1016,41 @@
 						</div>
 					</div>
 
-				</div>
-			</Accordion.ItemContent>
-		</Accordion.Item>
+			</div>
+		{/snippet}
+		{#if initialSourcesOpen}
+			<details
+				class="group"
+				open
+				bind:this={sourcesDetailsEl}
+				ontoggle={(event) => handleSectionToggle('sources', event.currentTarget.open)}
+			>
+				{@render sourcesSectionContent()}
+			</details>
+		{:else}
+			<details
+				class="group"
+				bind:this={sourcesDetailsEl}
+				ontoggle={(event) => handleSectionToggle('sources', event.currentTarget.open)}
+			>
+				{@render sourcesSectionContent()}
+			</details>
+		{/if}
 
 		<!-- Section 4: Backup -->
-		<Accordion.Item value="backup">
-			<h2 class="m-0">
-				<Accordion.ItemTrigger class="flex w-full cursor-pointer items-center justify-between gap-4 px-1 py-6 text-left focus-visible:outline-2 focus-visible:outline-primary-400">
-					<span class="min-w-0">
-						<span class="block text-sm font-medium uppercase tracking-wider text-surface-300">Preservation</span>
-						<span class="mt-1 block text-xl font-semibold tracking-tight text-surface-100">System Backup</span>
-						<span class="mt-1 block text-sm text-surface-300">Snapshot repository metadata</span>
-					</span>
-					<Accordion.ItemIndicator class="shrink-0 text-surface-300 transition-transform duration-200 data-[state=open]:rotate-180">
-						<svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19 9l-7 7-7-7" /></svg>
-					</Accordion.ItemIndicator>
-				</Accordion.ItemTrigger>
-			</h2>
+		<details class="group">
+			<summary class="flex w-full cursor-pointer list-none items-center justify-between gap-4 px-1 py-6 text-left focus-visible:outline-2 focus-visible:outline-primary-400 [&::-webkit-details-marker]:hidden">
+				<h2 class="m-0 min-w-0 font-normal">
+					<span class="block text-sm font-medium uppercase tracking-wider text-surface-300">Preservation</span>
+					<span class="mt-1 block text-xl font-semibold tracking-tight text-surface-100">System Backup</span>
+					<span class="mt-1 block text-sm text-surface-300">Snapshot repository metadata</span>
+				</h2>
+				<span class="shrink-0 text-surface-300 transition-transform duration-200 group-open:rotate-180">
+					<svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19 9l-7 7-7-7" /></svg>
+				</span>
+			</summary>
 
-			<Accordion.ItemContent>
-				<div class="pb-8" transition:fade={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
+			<div class="pb-8">
 					{#if data.backupManifest}
 						<dl class="divide-y divide-surface-800">
 							{#each flattenBackupManifest(data.backupManifest) as entry (entry.key)}
@@ -1055,10 +1063,9 @@
 					{:else}
 						<p class="py-10 text-center text-sm text-surface-300">No system backups recorded yet.</p>
 					{/if}
-				</div>
-			</Accordion.ItemContent>
-		</Accordion.Item>
+			</div>
+		</details>
 
-	</Accordion>
+	</div>
 
 </main>
