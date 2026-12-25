@@ -44,7 +44,7 @@ function usage() {
   memorex history <category> <id> [--max-hops <number>]
   memorex store <content> [--project <name>] [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
-  memorex supersede <category> <id> <content> [--project <name>] [--new-category agent] [--kind fact] [--reason <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
+  memorex supersede <category> <id> <content> [--project <name>] [--new-category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--reason <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex archive <category> <id> --reason <text> [--agent <name>]
   memorex forget <category> <id> --reason <text> [--agent <name>]
   memorex restore <category> <id> --reason <text> [--agent <name>]
@@ -145,6 +145,9 @@ const COMMAND_OPTIONS = Object.freeze({
     "project",
     "new-category",
     "kind",
+    "importance",
+    "confidence",
+    "retention",
     "reason",
     "agent",
     "meta",
@@ -1086,6 +1089,9 @@ async function runMemory(args, { positional, options, filterArgs }) {
           content: positional[2],
           category: targetCategory,
           kind: options.kind,
+          importance: options.importance ? optionNumber(options, "importance") : undefined,
+          confidence: options.confidence ? optionNumber(options, "confidence") : undefined,
+          retention: options.retention,
           reason: options.reason,
           source_agent: options.agent ?? process.env.MEMOREX_AGENT,
           metadata: supersedeMetadata(options.meta, options.project),
