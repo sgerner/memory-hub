@@ -1283,3 +1283,60 @@ test("textOutput formats history value.items with lifecycle status, actor, reaso
   assert.equal(await render({ items: [] }, "text"), "No results");
   assert.equal(await render({ items: [], broken_link: true }, "text"), "[broken history link]");
 });
+
+test("textOutput prefers lifecycle_actor over modified_by and created_by in history items", async () => {
+  const historyPayload = {
+    items: [
+      {
+        category: "agent",
+        id: "mem_restored_patched",
+        lifecycle_status: "active",
+        recorded_at: "2026-12-18",
+        summary: "Restored then patched",
+        created_by: "codex",
+        modified_by: "bob",
+        lifecycle_actor: "alice",
+        lifecycle_reason: "Still needed",
+      },
+      {
+        category: "agent",
+        id: "mem_archived_patched",
+        lifecycle_status: "archived",
+        recorded_at: "2026-12-19",
+        summary: "Archived then patched",
+        created_by: "codex",
+        modified_by: "bob",
+        lifecycle_actor: "alice",
+        lifecycle_reason: "Replaced by v2",
+      },
+      {
+        category: "agent",
+        id: "mem_forgotten_patched",
+        lifecycle_status: "forgotten",
+        recorded_at: "2026-12-20",
+        summary: "Forgotten then patched",
+        created_by: "codex",
+        modified_by: "bob",
+        lifecycle_actor: "alice",
+        lifecycle_reason: "Leaked token",
+      },
+      {
+        category: "agent",
+        id: "mem_active_patched",
+        lifecycle_status: "active",
+        recorded_at: "2026-12-21",
+        summary: "Active patched without restore",
+        created_by: "codex",
+        modified_by: "bob",
+      },
+    ],
+  };
+
+  const text = await render(historyPayload, "text");
+  assert.deepEqual(text.split("\n"), [
+    "[agent/mem_restored_patched] 2026-12-18 [active] Restored then patched (by alice: Still needed)",
+    "[agent/mem_archived_patched] 2026-12-19 [archived] Archived then patched (by alice: Replaced by v2)",
+    "[agent/mem_forgotten_patched] 2026-12-20 [forgotten] Forgotten then patched (by alice: Leaked token)",
+    "[agent/mem_active_patched] 2026-12-21 [active] Active patched without restore (by bob)",
+  ]);
+});

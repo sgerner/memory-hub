@@ -94,6 +94,9 @@ MANAGED_METADATA = {
     "archived_at",
     "forgotten_at",
     "restored_at",
+    "archived_by",
+    "forgotten_by",
+    "restored_by",
     "modified_at",
 }
 
@@ -632,6 +635,30 @@ def _resolve_lifecycle_reason(raw_status: str, metadata: dict[str, Any] | None) 
     )
 
 
+def _resolve_lifecycle_actor(raw_status: str, metadata: dict[str, Any] | None) -> str:
+    if not isinstance(metadata, dict):
+        return ""
+    status = _clean_provenance_string(raw_status).lower() or "active"
+    if status == "expired":
+        return ""
+    if status == "active":
+        restored_by = _clean_provenance_string(metadata.get("restored_by"))
+        if restored_by:
+            return restored_by
+        if _clean_provenance_string(metadata.get("restore_reason")):
+            return _clean_provenance_string(metadata.get("modified_by"))
+        return ""
+    if status == "forgotten":
+        return (
+            _clean_provenance_string(metadata.get("forgotten_by"))
+            or _clean_provenance_string(metadata.get("modified_by"))
+        )
+    return (
+        _clean_provenance_string(metadata.get("archived_by"))
+        or _clean_provenance_string(metadata.get("modified_by"))
+    )
+
+
 def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[str]:
     if not isinstance(metadata, dict):
         return []
@@ -750,23 +777,23 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
     effective_status = lifecycle_status_for({"metadata": metadata})
     raw_status = _clean_provenance_string(effective_status).lower() or "active"
     status = _clip_text(raw_status, PROVENANCE_MAX_TOKEN_LEN)
-    modified_by = _clip_text(metadata.get("modified_by"), PROVENANCE_MAX_TOKEN_LEN)
+    lifecycle_actor = _clip_text(_resolve_lifecycle_actor(raw_status, metadata), PROVENANCE_MAX_TOKEN_LEN)
     reason = _clip_text(_resolve_lifecycle_reason(raw_status, metadata), PROVENANCE_MAX_REASON_LEN)
     if raw_status == "expired":
         push_token("expired")
     elif raw_status == "active":
         if reason:
-            if modified_by:
-                push_token(f"restored by {modified_by}: {reason}")
+            if lifecycle_actor:
+                push_token(f"restored by {lifecycle_actor}: {reason}")
             else:
                 push_token(f"restored: {reason}")
     else:
-        if modified_by and reason:
-            push_token(f"{status} by {modified_by}: {reason}")
+        if lifecycle_actor and reason:
+            push_token(f"{status} by {lifecycle_actor}: {reason}")
         elif reason:
             push_token(f"{status}: {reason}")
-        elif modified_by:
-            push_token(f"{status} by {modified_by}")
+        elif lifecycle_actor:
+            push_token(f"{status} by {lifecycle_actor}")
 
     return tokens
 
@@ -817,6 +844,9 @@ def _compact_history_item(row: dict[str, Any]) -> dict[str, Any]:
     modified_by = _clean_provenance_string(meta.get("modified_by"))
     if modified_by:
         item["modified_by"] = modified_by
+    lifecycle_actor = _resolve_lifecycle_actor(lifecycle_status, meta)
+    if lifecycle_actor:
+        item["lifecycle_actor"] = lifecycle_actor
     lifecycle_reason = _resolve_lifecycle_reason(lifecycle_status, meta)
     if lifecycle_reason:
         item["lifecycle_reason"] = lifecycle_reason
@@ -1927,6 +1957,7 @@ class MemoryService:
             "archived",
             "archived_at",
             "archive_reason",
+            "archived_by",
             request,
         )
 
@@ -1937,6 +1968,7 @@ class MemoryService:
             "forgotten",
             "forgotten_at",
             "forget_reason",
+            "forgotten_by",
             request,
         )
 
@@ -1956,6 +1988,7 @@ class MemoryService:
             "active",
             "restored_at",
             "restore_reason",
+            "restored_by",
             request,
         )
 
@@ -1966,12 +1999,14 @@ class MemoryService:
         status_value: str,
         timestamp_key: str,
         reason_key: str,
+        actor_key: str,
         request: LifecycleReason,
     ) -> dict[str, Any]:
         metadata = {
             "lifecycle_status": status_value,
             timestamp_key: utc_now(),
             reason_key: request.reason,
+            actor_key: request.source_agent,
             "modified_by": request.source_agent,
         }
         result = await self.backend.post(
@@ -1999,6 +2034,7 @@ class MemoryService:
             "lifecycle_status": "archived",
             "archived_at": now,
             "archive_reason": item.reason,
+            "archived_by": item.source_agent,
             "modified_by": item.source_agent,
         }
         payload: dict[str, Any] = {

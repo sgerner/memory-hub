@@ -186,10 +186,19 @@ def test_rest_lifecycle_and_auth(monkeypatch):
         assert update_payload["id"] == "archived-1"
         assert update_payload["metadata"]["lifecycle_status"] == "active"
         assert update_payload["metadata"]["restore_reason"] == "needed again"
+        assert update_payload["metadata"]["restored_by"] == "dashboard"
         assert update_payload["metadata"]["modified_by"] == "dashboard"
         assert update_payload["metadata"]["restored_at"]
 
-        for protected_key in ("archive_reason", "restore_reason", "restored_at", "modified_at"):
+        for protected_key in (
+            "archive_reason",
+            "restore_reason",
+            "restored_at",
+            "archived_by",
+            "forgotten_by",
+            "restored_by",
+            "modified_at",
+        ):
             rejected = client.patch(
                 "/v1/memories/agent/recent-1",
                 headers=headers,
@@ -3787,7 +3796,7 @@ def test_recall_accepts_all_managed_metadata_and_normalizes_uppercase_keys(monke
     module = app(monkeypatch)
     headers = {"Authorization": "Bearer gateway-test"}
 
-    assert len(module.MANAGED_METADATA) == 20
+    assert len(module.MANAGED_METADATA) == 23
 
     with TestClient(module.app) as client:
         for managed_key in sorted(module.MANAGED_METADATA):
@@ -8060,6 +8069,279 @@ def test_derived_expired_status_across_gateway_endpoints_and_restore_guard(monke
         assert ok_resp.status_code == 200
         assert ok_resp.json()["status"] == "active"
         assert [p for p, _ in post_calls if p == "/update"] == ["/update"]
+
+
+def test_transition_actors_preserved_across_patches_and_legacy_fallbacks(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    store: dict[tuple[str, str], dict] = {
+        ("agent", "m_restore"): {
+            "id": "m_restore",
+            "document": "Keep OAuth rotation enabled.",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "created_by": "codex",
+                "archived_by": "charlie",
+                "archive_reason": "Temporarily archived",
+                "modified_by": "charlie",
+            },
+        },
+        ("agent", "m_archive"): {
+            "id": "m_archive",
+            "document": "Old proxy config.",
+            "metadata": {
+                "lifecycle_status": "active",
+                "created_by": "codex",
+            },
+        },
+        ("agent", "m_forget"): {
+            "id": "m_forget",
+            "document": "Staging token note.",
+            "metadata": {
+                "lifecycle_status": "active",
+                "created_by": "codex",
+            },
+        },
+        ("agent", "m_supersede_old"): {
+            "id": "m_supersede_old",
+            "document": "Previous TLS policy.",
+            "metadata": {
+                "lifecycle_status": "active",
+                "created_by": "codex",
+            },
+        },
+        ("agent", "m_active_patched"): {
+            "id": "m_active_patched",
+            "document": "Active memory patched without restore.",
+            "metadata": {
+                "lifecycle_status": "active",
+                "created_by": "codex",
+            },
+        },
+        ("agent", "m_legacy_restored"): {
+            "id": "m_legacy_restored",
+            "document": "Legacy restored memory.",
+            "metadata": {
+                "lifecycle_status": "active",
+                "created_by": "codex",
+                "modified_by": "dashboard",
+                "restore_reason": "Needed again",
+            },
+        },
+        ("agent", "m_legacy_archived"): {
+            "id": "m_legacy_archived",
+            "document": "Legacy archived memory.",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "created_by": "codex",
+                "modified_by": "operator",
+                "archive_reason": "Closed before transition actors",
+            },
+        },
+    }
+
+    class StatefulBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            parts = path.strip("/").split("/")
+            if len(parts) == 3 and parts[0] == "memories":
+                rec = store.get((parts[1], parts[2]))
+                if rec is None:
+                    raise HTTPException(404, "Memory not found")
+                return {"memory": rec}
+            return await super().get(path, params)
+
+        async def post(self, path: str, payload: dict) -> dict:
+            self.calls.append((path, payload))
+            if path == "/update":
+                key = (payload["category"], str(payload["id"]))
+                rec = store[key]
+                rec["metadata"] = {**rec["metadata"], **payload.get("metadata", {})}
+                if "content" in payload:
+                    rec["document"] = payload["content"]
+                return {"success": True, "embedding_queued": False}
+            if path == "/supersede":
+                prev_key = (payload["previous_category"], str(payload["previous_id"]))
+                prev = store[prev_key]
+                prev["metadata"] = {
+                    **prev["metadata"],
+                    **payload["previous_metadata"],
+                    "superseded_by_category": payload["category"],
+                    "superseded_by_id": "m_supersede_new",
+                }
+                new_rec = {
+                    "id": "m_supersede_new",
+                    "document": payload["content"],
+                    "metadata": {
+                        **payload["metadata"],
+                        "supersedes_category": payload["previous_category"],
+                        "supersedes_id": payload["previous_id"],
+                    },
+                }
+                store[(payload["category"], "m_supersede_new")] = new_rec
+                return {
+                    "success": True,
+                    "memory": {"category": payload["category"], **new_rec},
+                    "previous": {
+                        "id": payload["previous_id"],
+                        "category": payload["previous_category"],
+                        "status": "archived",
+                        "success": True,
+                    },
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = StatefulBackend()
+
+    with TestClient(module.app) as client:
+        # Patch rejects transition actor keys with HTTP 422
+        for protected_key in ("archived_by", "forgotten_by", "restored_by"):
+            rejected = client.patch(
+                "/v1/memories/agent/m_active_patched",
+                headers=headers,
+                json={"metadata": {protected_key: "spoofed"}, "source_agent": "mallory"},
+            )
+            assert rejected.status_code == 422
+
+        # 1. Restore-then-patch: alice restores, bob patches
+        assert (
+            client.post(
+                "/v1/memories/agent/m_restore/restore",
+                headers=headers,
+                json={"reason": "Still needed", "source_agent": "alice"},
+            ).status_code
+            == 200
+        )
+        assert store[("agent", "m_restore")]["metadata"]["restored_by"] == "alice"
+        assert store[("agent", "m_restore")]["metadata"]["modified_by"] == "alice"
+
+        assert (
+            client.patch(
+                "/v1/memories/agent/m_restore",
+                headers=headers,
+                json={"metadata": {"tag": "reviewed"}, "source_agent": "bob"},
+            ).status_code
+            == 200
+        )
+        assert store[("agent", "m_restore")]["metadata"]["restored_by"] == "alice"
+        assert store[("agent", "m_restore")]["metadata"]["modified_by"] == "bob"
+
+        restore_tokens = module.provenance_tokens("agent", store[("agent", "m_restore")]["metadata"])
+        assert "restored by alice: Still needed" in restore_tokens
+        restore_hist = client.get("/v1/memories/agent/m_restore/history", headers=headers).json()["items"][0]
+        assert restore_hist["modified_by"] == "bob"
+        assert restore_hist["lifecycle_actor"] == "alice"
+        assert restore_hist["lifecycle_reason"] == "Still needed"
+        assert "restored by alice: Still needed" in restore_hist["provenance"]
+
+        # 2. Archive-then-patch: alice archives, bob patches
+        assert (
+            client.post(
+                "/v1/memories/agent/m_archive/archive",
+                headers=headers,
+                json={"reason": "Replaced by v2", "source_agent": "alice"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.patch(
+                "/v1/memories/agent/m_archive",
+                headers=headers,
+                json={"metadata": {"tag": "indexed"}, "source_agent": "bob"},
+            ).status_code
+            == 200
+        )
+        assert store[("agent", "m_archive")]["metadata"]["archived_by"] == "alice"
+        assert store[("agent", "m_archive")]["metadata"]["modified_by"] == "bob"
+        archive_tokens = module.provenance_tokens("agent", store[("agent", "m_archive")]["metadata"])
+        assert "archived by alice: Replaced by v2" in archive_tokens
+        archive_hist = client.get("/v1/memories/agent/m_archive/history", headers=headers).json()["items"][0]
+        assert archive_hist["modified_by"] == "bob"
+        assert archive_hist["lifecycle_actor"] == "alice"
+        assert archive_hist["lifecycle_reason"] == "Replaced by v2"
+
+        # 3. Forget-then-patch: alice forgets, bob patches
+        assert (
+            client.post(
+                "/v1/memories/agent/m_forget/forget",
+                headers=headers,
+                json={"reason": "Leaked token", "source_agent": "alice"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.patch(
+                "/v1/memories/agent/m_forget",
+                headers=headers,
+                json={"metadata": {"tag": "audited"}, "source_agent": "bob"},
+            ).status_code
+            == 200
+        )
+        assert store[("agent", "m_forget")]["metadata"]["forgotten_by"] == "alice"
+        assert store[("agent", "m_forget")]["metadata"]["modified_by"] == "bob"
+        forget_tokens = module.provenance_tokens("agent", store[("agent", "m_forget")]["metadata"])
+        assert "forgotten by alice: Leaked token" in forget_tokens
+        forget_hist = client.get("/v1/memories/agent/m_forget/history", headers=headers).json()["items"][0]
+        assert forget_hist["modified_by"] == "bob"
+        assert forget_hist["lifecycle_actor"] == "alice"
+        assert forget_hist["lifecycle_reason"] == "Leaked token"
+
+        # 4. Supersede-then-patch: alice supersedes, bob patches the archived previous memory
+        assert (
+            client.post(
+                "/v1/memories/supersede",
+                headers=headers,
+                json={
+                    "previous_category": "agent",
+                    "previous_id": "m_supersede_old",
+                    "category": "agent",
+                    "content": "Updated TLS policy.",
+                    "reason": "Updated policy",
+                    "source_agent": "alice",
+                },
+            ).status_code
+            == 200
+        )
+        assert store[("agent", "m_supersede_old")]["metadata"]["archived_by"] == "alice"
+        assert (
+            client.patch(
+                "/v1/memories/agent/m_supersede_old",
+                headers=headers,
+                json={"metadata": {"tag": "cataloged"}, "source_agent": "bob"},
+            ).status_code
+            == 200
+        )
+        sup_tokens = module.provenance_tokens("agent", store[("agent", "m_supersede_old")]["metadata"])
+        assert "archived by alice: Updated policy" in sup_tokens
+        sup_hist = client.get("/v1/memories/agent/m_supersede_old/history", headers=headers).json()["items"][0]
+        assert sup_hist["modified_by"] == "bob"
+        assert sup_hist["lifecycle_actor"] == "alice"
+        assert sup_hist["lifecycle_reason"] == "Updated policy"
+
+        # 5. Active patched memory without restore omits lifecycle_actor and restore badge
+        assert (
+            client.patch(
+                "/v1/memories/agent/m_active_patched",
+                headers=headers,
+                json={"metadata": {"tag": "edited"}, "source_agent": "bob"},
+            ).status_code
+            == 200
+        )
+        patched_hist = client.get("/v1/memories/agent/m_active_patched/history", headers=headers).json()["items"][0]
+        assert patched_hist["modified_by"] == "bob"
+        assert "lifecycle_actor" not in patched_hist
+        assert "lifecycle_reason" not in patched_hist
+
+        # 6. Legacy records without transition actor fields fall back cleanly to modified_by
+        legacy_restored_hist = client.get("/v1/memories/agent/m_legacy_restored/history", headers=headers).json()["items"][0]
+        assert legacy_restored_hist["lifecycle_actor"] == "dashboard"
+        assert legacy_restored_hist["lifecycle_reason"] == "Needed again"
+        assert "restored by dashboard: Needed again" in legacy_restored_hist["provenance"]
+
+        legacy_archived_hist = client.get("/v1/memories/agent/m_legacy_archived/history", headers=headers).json()["items"][0]
+        assert legacy_archived_hist["lifecycle_actor"] == "operator"
+        assert legacy_archived_hist["lifecycle_reason"] == "Closed before transition actors"
+        assert "archived by operator: Closed before transition actors" in legacy_archived_hist["provenance"]
 
 
 

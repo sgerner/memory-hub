@@ -336,20 +336,37 @@ export function provenanceTokens(memory: ProvenanceMemory): string[] {
 		'active';
 	if (status === 'expired') {
 		pushToken('expired');
-	} else if (status !== 'active') {
-		const modifiedBy = clipText(metadata.modified_by, MAX_TOKEN_LEN);
+	} else if (status === 'active') {
+		const reason = clipText(cleanString(metadata.restore_reason), MAX_REASON_LEN);
+		if (reason) {
+			const actor = clipText(
+				cleanString(metadata.restored_by) || cleanString(metadata.modified_by),
+				MAX_TOKEN_LEN
+			);
+			if (actor) {
+				pushToken(`restored by ${actor}: ${reason}`);
+			} else {
+				pushToken(`restored: ${reason}`);
+			}
+		}
+	} else {
+		const actorKey = status === 'forgotten' ? 'forgotten_by' : 'archived_by';
+		const actor = clipText(
+			cleanString(metadata[actorKey]) || cleanString(metadata.modified_by),
+			MAX_TOKEN_LEN
+		);
 		const rawReason =
 			status === 'forgotten'
-				? metadata.forget_reason ?? metadata.archive_reason
-				: metadata.archive_reason ?? metadata.forget_reason;
+				? cleanString(metadata.forget_reason) || cleanString(metadata.archive_reason)
+				: cleanString(metadata.archive_reason) || cleanString(metadata.forget_reason);
 		const reason = clipText(rawReason, MAX_REASON_LEN);
 
-		if (modifiedBy && reason) {
-			pushToken(`${status} by ${modifiedBy}: ${reason}`);
+		if (actor && reason) {
+			pushToken(`${status} by ${actor}: ${reason}`);
 		} else if (reason) {
 			pushToken(`${status}: ${reason}`);
-		} else if (modifiedBy) {
-			pushToken(`${status} by ${modifiedBy}`);
+		} else if (actor) {
+			pushToken(`${status} by ${actor}`);
 		}
 	}
 
