@@ -475,6 +475,193 @@ test('Settings explorers and memory supersede composer preserve keyboard focus w
 		assert.equal(afterObsidianNext.ariaDisabled, 'true');
 		assert.equal(afterObsidianNext.hasDisabledAttr, false);
 
+		// Helper for Load directories flows on /settings?docs_path=. and /settings?obsidian_path=.
+		const waitForLoadDirectoriesReady = async () => {
+			await cdp.waitForCondition(`
+				(() => {
+					const button = Array.from(document.querySelectorAll('button')).find(
+						(b) => b.textContent?.trim() === 'Load directories'
+					);
+					return !!button && Object.getOwnPropertySymbols(button).length > 0;
+				})()
+			`);
+		};
+
+		const focusLoadDirectoriesButton = async () => {
+			await cdp.evaluate(`
+				(() => {
+					const button = Array.from(document.querySelectorAll('button')).find(
+						(b) => b.textContent?.trim() === 'Load directories'
+					);
+					button.focus();
+				})()
+			`);
+		};
+
+		// Transition 4b: Obsidian "Load directories" via Enter on /settings?docs_path=. -> focus moves to Vault Explorer heading.
+		await cdp.send('Page.navigate', { url: `${baseUrl}/settings?docs_path=.` });
+		await waitForLoadDirectoriesReady();
+		await focusLoadDirectoriesButton();
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!!document.querySelector('a[aria-label="Browse vaultdir-0000"]')`);
+		const afterObsidianLoadEnter = await activeElementSummary();
+		assert.notEqual(
+			afterObsidianLoadEnter.tag,
+			'BODY',
+			'Obsidian Load directories via Enter must not drop focus to BODY'
+		);
+		assert.equal(afterObsidianLoadEnter.text, 'Vault Explorer');
+		assert.equal(afterObsidianLoadEnter.tabindex, '-1');
+
+		// Transition 4c: Obsidian "Load directories" via Space on /settings?docs_path=. with delayed response -> focus anchors on Vault Explorer during loading and after completion.
+		await cdp.send('Page.navigate', { url: `${baseUrl}/settings?docs_path=.` });
+		await waitForLoadDirectoriesReady();
+		await cdp.evaluate(`
+			(() => {
+				const origFetch = window.fetch.bind(window);
+				window.fetch = async (input, init) => {
+					const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+					if (url.includes('/settings/browse')) {
+						await new Promise((r) => setTimeout(r, 250));
+					}
+					return origFetch(input, init);
+				};
+			})()
+		`);
+		await focusLoadDirectoriesButton();
+		await cdp.pressSpace();
+		await cdp.waitForCondition(
+			`Array.from(document.querySelectorAll('p[role="status"]')).some((p) => p.textContent?.includes('Loading directories'))`
+		);
+		const duringObsidianLoadSpace = await activeElementSummary();
+		assert.notEqual(
+			duringObsidianLoadSpace.tag,
+			'BODY',
+			'Obsidian Load directories via Space must not drop focus to BODY while loading'
+		);
+		assert.equal(duringObsidianLoadSpace.text, 'Vault Explorer');
+		assert.equal(duringObsidianLoadSpace.tabindex, '-1');
+		await cdp.waitForCondition(`!!document.querySelector('a[aria-label="Browse vaultdir-0000"]')`);
+		const afterObsidianLoadSpace = await activeElementSummary();
+		assert.notEqual(
+			afterObsidianLoadSpace.tag,
+			'BODY',
+			'Obsidian Load directories via Space must not drop focus to BODY after loading'
+		);
+		assert.equal(afterObsidianLoadSpace.text, 'Vault Explorer');
+		assert.equal(afterObsidianLoadSpace.tabindex, '-1');
+
+		// Transition 4d: Documents "Load directories" via Enter on /settings?obsidian_path=. -> focus moves to File Explorer heading.
+		await cdp.send('Page.navigate', { url: `${baseUrl}/settings?obsidian_path=.` });
+		await waitForLoadDirectoriesReady();
+		await focusLoadDirectoriesButton();
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`!!document.querySelector('a[aria-label="Browse docdir-0000"]')`);
+		const afterDocsLoadEnter = await activeElementSummary();
+		assert.notEqual(
+			afterDocsLoadEnter.tag,
+			'BODY',
+			'Documents Load directories via Enter must not drop focus to BODY'
+		);
+		assert.equal(afterDocsLoadEnter.text, 'File Explorer');
+		assert.equal(afterDocsLoadEnter.tabindex, '-1');
+
+		// Transition 4e: Documents "Load directories" via Space on /settings?obsidian_path=. with delayed response -> focus anchors on File Explorer during loading and after completion.
+		await cdp.send('Page.navigate', { url: `${baseUrl}/settings?obsidian_path=.` });
+		await waitForLoadDirectoriesReady();
+		await cdp.evaluate(`
+			(() => {
+				const origFetch = window.fetch.bind(window);
+				window.fetch = async (input, init) => {
+					const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+					if (url.includes('/settings/browse')) {
+						await new Promise((r) => setTimeout(r, 250));
+					}
+					return origFetch(input, init);
+				};
+			})()
+		`);
+		await focusLoadDirectoriesButton();
+		await cdp.pressSpace();
+		await cdp.waitForCondition(
+			`Array.from(document.querySelectorAll('p[role="status"]')).some((p) => p.textContent?.includes('Loading directories'))`
+		);
+		const duringDocsLoadSpace = await activeElementSummary();
+		assert.notEqual(
+			duringDocsLoadSpace.tag,
+			'BODY',
+			'Documents Load directories via Space must not drop focus to BODY while loading'
+		);
+		assert.equal(duringDocsLoadSpace.text, 'File Explorer');
+		assert.equal(duringDocsLoadSpace.tabindex, '-1');
+		await cdp.waitForCondition(`!!document.querySelector('a[aria-label="Browse docdir-0000"]')`);
+		const afterDocsLoadSpace = await activeElementSummary();
+		assert.notEqual(
+			afterDocsLoadSpace.tag,
+			'BODY',
+			'Documents Load directories via Space must not drop focus to BODY after loading'
+		);
+		assert.equal(afterDocsLoadSpace.text, 'File Explorer');
+		assert.equal(afterDocsLoadSpace.tabindex, '-1');
+
+		// Transition 4f: Documents "Load directories" HTTP error response -> focus stays on File Explorer heading.
+		await cdp.send('Page.navigate', { url: `${baseUrl}/settings?obsidian_path=.` });
+		await waitForLoadDirectoriesReady();
+		await cdp.evaluate(`
+			(() => {
+				const origFetch = window.fetch.bind(window);
+				window.fetch = async (input, init) => {
+					const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+					if (url.includes('/settings/browse')) {
+						return new Response(null, { status: 500 });
+					}
+					return origFetch(input, init);
+				};
+			})()
+		`);
+		await focusLoadDirectoriesButton();
+		await cdp.pressEnter();
+		await cdp.waitForCondition(`document.body.innerText.includes('Could not load directories (500).')`);
+		const afterDocsLoadError = await activeElementSummary();
+		assert.notEqual(
+			afterDocsLoadError.tag,
+			'BODY',
+			'Documents Load directories error must not drop focus to BODY'
+		);
+		assert.equal(afterDocsLoadError.text, 'File Explorer');
+		assert.equal(afterDocsLoadError.tabindex, '-1');
+
+		// Transition 4g: Obsidian "Load directories" unreplaced AbortError -> focus stays on Vault Explorer heading.
+		await cdp.send('Page.navigate', { url: `${baseUrl}/settings?docs_path=.` });
+		await waitForLoadDirectoriesReady();
+		await cdp.evaluate(`
+			(() => {
+				const origFetch = window.fetch.bind(window);
+				window.fetch = async (input, init) => {
+					const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+					if (url.includes('/settings/browse')) {
+						await new Promise((r) => setTimeout(r, 80));
+						throw new DOMException('Aborted', 'AbortError');
+					}
+					return origFetch(input, init);
+				};
+			})()
+		`);
+		await focusLoadDirectoriesButton();
+		await cdp.pressEnter();
+		await cdp.waitForCondition(
+			`Array.from(document.querySelectorAll('p[role="status"]')).some((p) => p.textContent?.includes('Loading directories'))`
+		);
+		await waitForLoadDirectoriesReady();
+		const afterObsidianLoadAbort = await activeElementSummary();
+		assert.notEqual(
+			afterObsidianLoadAbort.tag,
+			'BODY',
+			'Obsidian Load directories AbortError must not drop focus to BODY'
+		);
+		assert.equal(afterObsidianLoadAbort.text, 'Vault Explorer');
+		assert.equal(afterObsidianLoadAbort.tabindex, '-1');
+
 		// Transition 5: /memories/[category]/[id] #supersede-composer Cancel flow via Enter -> focus returns to Supersede trigger.
 		await cdp.send('Page.navigate', { url: `${baseUrl}/memories/agent/mem-focus-1` });
 		await cdp.waitForCondition(

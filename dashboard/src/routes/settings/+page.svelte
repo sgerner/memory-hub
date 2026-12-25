@@ -196,6 +196,13 @@
 	const configuredSecrets = () =>
 		data.enrichmentSecretDefinitions.filter((s: { configured: boolean }) => s.configured).length;
 
+	function focusExplorerHeading(root: BrowserRoot) {
+		const heading = root === 'documents' ? documentsHeadingEl : obsidianHeadingEl;
+		if (heading?.isConnected) {
+			heading.focus();
+		}
+	}
+
 	async function fetchBrowser(
 		root: BrowserRoot,
 		targetPath: string,
@@ -207,6 +214,10 @@
 		const controller = new AbortController();
 		browserControllers[root] = controller;
 		const requestId = ++browserRequestIds[root];
+		const current = root === 'documents' ? documentBrowser : obsidianBrowser;
+		if (focusHeading && !current.loaded) {
+			focusExplorerHeading(root);
+		}
 		loadingBrowsers[root] = true;
 		const params = new URLSearchParams({
 			root,
@@ -233,12 +244,11 @@
 				(error instanceof DOMException && error.name === 'AbortError') ||
 				controller.signal.aborted
 			) {
-				return;
-			}
-			if (requestId === browserRequestIds[root]) {
-				const current = root === 'documents' ? documentBrowser : obsidianBrowser;
+				// Let finally clear loading state and restore heading focus below if no newer request replaced this one.
+			} else if (requestId === browserRequestIds[root]) {
+				const latest = root === 'documents' ? documentBrowser : obsidianBrowser;
 				loadedBrowsers[root] = {
-					...current,
+					...latest,
 					loaded: true,
 					entries: [],
 					totalCount: 0,
@@ -258,7 +268,7 @@
 		if (focusHeading && requestId === browserRequestIds[root]) {
 			await tick();
 			if (requestId === browserRequestIds[root]) {
-				(root === 'documents' ? documentsHeadingEl : obsidianHeadingEl)?.focus();
+				focusExplorerHeading(root);
 			}
 		}
 	}
@@ -343,6 +353,12 @@
 		if (isOpen && section === 'sources') {
 			ensureBrowsersLoaded();
 		}
+	}
+
+	function handleLoadDirectories(root: BrowserRoot) {
+		const current = root === 'documents' ? documentBrowser : obsidianBrowser;
+		const targetPath = resolveBrowserPathFromUrl(currentUrl, root, defaultPathForRoot(root));
+		void fetchBrowser(root, targetPath, 0, current.limit, true);
 	}
 
 	function handleBrowseClick(event: MouseEvent, root: BrowserRoot, targetPath: string) {
@@ -822,7 +838,7 @@
 								<button
 									type="button"
 									class="btn btn-sm preset-tonal-surface mt-3"
-									onclick={() => fetchBrowser('documents', resolveBrowserPathFromUrl(currentUrl, 'documents', defaultDocumentPath), 0, documentBrowser.limit)}
+									onclick={() => handleLoadDirectories('documents')}
 								>Load directories</button>
 							{/if}
 
@@ -941,7 +957,7 @@
 								<button
 									type="button"
 									class="btn btn-sm preset-tonal-surface mt-3"
-									onclick={() => fetchBrowser('obsidian', resolveBrowserPathFromUrl(currentUrl, 'obsidian', defaultObsidianPath), 0, obsidianBrowser.limit)}
+									onclick={() => handleLoadDirectories('obsidian')}
 								>Load directories</button>
 							{/if}
 
