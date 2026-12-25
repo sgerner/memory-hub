@@ -5,8 +5,10 @@
 	import {
 		MEMORY_KINDS,
 		RETENTION_TIERS,
+		formatHistoryAuditLine,
 		isValidMemoryKind,
 		isValidRetentionTier,
+		memoryLifecycleStatus,
 		supersessionTarget,
 		type MemoryKind,
 		type RetentionTier,
@@ -24,7 +26,7 @@
 	const provenance = $derived(formatProvenance(data.memory));
 	const relatedLinks = $derived(data.relatedLinks ?? []);
 	const linkedRelatedCount = $derived(relatedLinks.filter((link) => link.href !== null).length);
-	const lifecycle = $derived(String(data.memory.metadata.lifecycle_status ?? 'active'));
+	const lifecycle = $derived(memoryLifecycleStatus(data.memory));
 	const isSuperseded = $derived(
 		Boolean(String(data.memory.metadata.superseded_by_id ?? '').trim())
 	);
@@ -310,7 +312,7 @@
 						<a class="btn preset-tonal-surface min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={data.originalPath + '?preview=pdf'} target="_blank" rel="noopener noreferrer">View PDF</a>
 					{/if}
 				{/if}
-				{#if lifecycle === 'active' || !isSuperseded}
+				{#if lifecycle !== 'expired' && (lifecycle === 'active' || !isSuperseded)}
 					<form method="POST" class="flex flex-wrap items-center gap-2" use:enhance={enhanceLifecycle} aria-busy={pendingLifecycle !== null}>
 						<label class="sr-only" for="reader-lifecycle-reason">Lifecycle reason</label>
 						<input id="reader-lifecycle-reason" class="input min-h-11 w-44" type="text" name="reason" bind:value={reasonInput} maxlength="500" placeholder="Reason (optional)" disabled={pendingLifecycle !== null || pendingSupersede}/>
@@ -330,6 +332,17 @@
 
 		{#if form?.message && form.operation !== 'supersede'}
 			<p role="status" class="card mt-6 p-4 text-sm {form.error ? 'preset-tonal-error' : 'preset-tonal-primary'}" transition:fade={{ duration: reduceMotion ? 0 : 180 }}>{form.message}</p>
+		{/if}
+
+		{#if lifecycle === 'expired'}
+			<div
+				role="status"
+				class="mt-6 flex items-start gap-3 rounded-r-md border border-warning-700/40 border-l-4 border-l-warning-400 bg-warning-950/35 px-4 py-3"
+			>
+				<p class="text-sm text-warning-200">
+					Expired ephemeral memory: this record passed its ephemeral recall window and is read-only. Original file downloads and in-place restore are unavailable.
+				</p>
+			</div>
 		{/if}
 
 		{#if data.historyStream}
@@ -579,6 +592,7 @@
 									{:else}
 										<ol class="divide-y divide-surface-800 border-t border-surface-800">
 											{#each history.items as item (`${item.category}:${item.id}`)}
+												{@const auditLine = formatHistoryAuditLine(item)}
 												<li class="py-3 last:pb-0" aria-current={item.isCurrent ? 'page' : undefined}>
 													<div class="mb-1 flex flex-wrap items-center gap-1.5">
 														{#if item.dateLabel}
@@ -606,6 +620,14 @@
 													{/if}
 													{#if item.summary}
 														<p class="truncate text-xs text-surface-400" title={item.summary}>{item.summary}</p>
+													{/if}
+													{#if auditLine}
+														<p
+															class="mt-1 line-clamp-2 font-mono text-[11px] leading-relaxed text-surface-400 wrap-anywhere"
+															title={auditLine}
+														>
+															{auditLine}
+														</p>
 													{/if}
 												</li>
 											{/each}
@@ -654,6 +676,12 @@
 								<dd class="mt-1 text-sm leading-relaxed text-surface-100 wrap-anywhere">{#if detail.href}<a class="text-primary-300 underline underline-offset-2 transition-colors hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={detail.href}>{detail.value} <span aria-hidden="true">→</span></a>{:else}{detail.value}{/if}</dd>
 							</div>
 						{/each}
+						{#if data.originals && lifecycle === 'expired'}
+							<div class="py-3">
+								<dt class="text-sm text-surface-500">Original file</dt>
+								<dd class="mt-1 text-sm leading-relaxed text-surface-300">Unavailable while expired</dd>
+							</div>
+						{/if}
 					</dl>
 				</section>
 

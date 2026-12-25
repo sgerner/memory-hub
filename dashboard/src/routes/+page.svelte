@@ -9,7 +9,7 @@
 	import { fade, fly } from 'svelte/transition';
 	import { contextualActionLabel } from '$lib/a11y-links';
 	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
-	import { memoryHref, supersessionTarget } from '$lib/memory-reader';
+	import { memoryHref, memoryLifecycleStatus, supersessionTarget } from '$lib/memory-reader';
 	import {
 		formatRecallDegradation,
 		formatRecallDiagnostics,
@@ -162,12 +162,17 @@
 		};
 	};
 
-	const lifecycle = (memory: { category?: string; id?: string | number; metadata?: Record<string, unknown> }) => {
+	const lifecycle = (memory: {
+		category?: string;
+		id?: string | number;
+		lifecycle_status?: unknown;
+		metadata?: Record<string, unknown>;
+	}) => {
 		if (memory.category && memory.id !== undefined) {
 			const override = optimisticLifecycle.get(itemKeyOf(memory.category, memory.id));
 			if (override) return override;
 		}
-		return String(memory.metadata?.lifecycle_status ?? 'active');
+		return memoryLifecycleStatus(memory);
 	};
 
 	const dateLabel = (memory: { metadata?: Record<string, unknown> }) => formatMemoryDate(memory);
@@ -399,7 +404,7 @@
 					</div>
 				{/if}
 			</div>
-			{#if !result && (status === 'active' || !isSuperseded)}
+			{#if !result && status !== 'expired' && (status === 'active' || !isSuperseded)}
 				{@const rowKey = itemKeyOf(memory.category, memory.id)}
 				{@const rowPending = pendingItems.has(rowKey)}
 				<details name="actions" class="relative shrink-0">

@@ -1138,4 +1138,148 @@ test("CLI recall --full --explain --format text formats full hits and explanatio
   );
 });
 
+test("textOutput renders rank=grounding_coverage and grounding explain footer with ungrounded drops", async () => {
+  const coverageEnvelope = {
+    results: [
+      {
+        category: "agent",
+        id: 3,
+        summary: "The reflection worker writes durable memory after each review cycle.",
+        explanation: {
+          matched_via: "hybrid",
+          ranked_by: "grounding_coverage",
+          hybrid_score: 0.5,
+          grounded: true,
+          grounding_coverage: 1.0,
+        },
+      },
+      {
+        category: "agent",
+        id: 2,
+        summary: "Memory care tips for a better night of sleep.",
+        explanation: {
+          matched_via: "lexical",
+          ranked_by: "grounding_coverage",
+          hybrid_score: 0.3,
+          grounded: true,
+          grounding_coverage: 1 / 3,
+        },
+      },
+    ],
+    explanation: {
+      reranker_applied: false,
+      grounding_coverage_ranked: true,
+      grounding_partitioned: false,
+      dropped: {
+        ungrounded: 1,
+        inactive: 0,
+      },
+    },
+  };
 
+  const coverageText = await render(coverageEnvelope, "text");
+  const lines = coverageText.split("\n");
+  assert.equal(
+    lines[0],
+    "[agent/3] The reflection worker writes durable memory after each review cycle. (via=hybrid rank=grounding_coverage score=0.5 grounded=true(100%))",
+  );
+  assert.equal(
+    lines[1],
+    "[agent/2] Memory care tips for a better night of sleep. (via=lexical rank=grounding_coverage score=0.3 grounded=true(33%))",
+  );
+  assert.equal(lines[2], "[explain: grounding_coverage_ranked; dropped: ungrounded=1]");
+
+  const partitionedEnvelope = {
+    results: [
+      {
+        category: "agent",
+        id: 3,
+        summary: "The reflection worker writes durable memory after each review cycle.",
+        explanation: {
+          matched_via: "hybrid",
+          ranked_by: "cross_encoder",
+          rerank_score: 0.731,
+          grounded: true,
+          grounding_coverage: 1.0,
+        },
+      },
+    ],
+    explanation: {
+      reranker_applied: true,
+      grounding_coverage_ranked: false,
+      grounding_partitioned: true,
+      dropped: {
+        ungrounded: 0,
+      },
+    },
+  };
+  const partitionedText = await render(partitionedEnvelope, "text");
+  assert.equal(
+    partitionedText.split("\n").at(-1),
+    "[explain: reranker_applied, grounding_partitioned]",
+  );
+});
+
+test("textOutput formats history value.items with lifecycle status, actor, reason, and legacy fallbacks", async () => {
+  const historyPayload = {
+    items: [
+      {
+        category: "agent",
+        id: "mem_v0",
+        lifecycle_status: "archived",
+        recorded_at: "2026-10-12",
+        summary: "Legacy revision without actor or reason",
+      },
+      {
+        category: "agent",
+        id: "mem_v1",
+        lifecycle_status: "forgotten",
+        recorded_at: "2026-11-01",
+        summary: "Forgotten revision",
+        created_by: "codex",
+        modified_by: "sgerner",
+        lifecycle_reason: "Outdated credential reference",
+      },
+      {
+        category: "agent",
+        id: "mem_v2",
+        lifecycle_status: "archived",
+        recorded_at: "2026-11-29",
+        summary: "Superseded revision with reason only",
+        lifecycle_reason: "Superseded by shorter TTL policy",
+      },
+      {
+        category: "agent",
+        id: "mem_v3",
+        lifecycle_status: "active",
+        recorded_at: "2026-12-10",
+        summary: "Active revision with created_by only",
+        created_by: "codex",
+      },
+      {
+        category: "agent",
+        id: "mem_v4",
+        lifecycle_status: "active",
+        recorded_at: "2026-12-18",
+        summary: "Restored active revision",
+        created_by: "codex",
+        modified_by: "dashboard",
+        lifecycle_reason: "Restored after confirming rotation support",
+      },
+    ],
+    truncated: true,
+  };
+
+  const text = await render(historyPayload, "text");
+  assert.deepEqual(text.split("\n"), [
+    "[agent/mem_v0] 2026-10-12 [archived] Legacy revision without actor or reason",
+    "[agent/mem_v1] 2026-11-01 [forgotten] Forgotten revision (by sgerner: Outdated credential reference)",
+    "[agent/mem_v2] 2026-11-29 [archived] Superseded revision with reason only (Superseded by shorter TTL policy)",
+    "[agent/mem_v3] 2026-12-10 [active] Active revision with created_by only (by codex)",
+    "[agent/mem_v4] 2026-12-18 [active] Restored active revision (by dashboard: Restored after confirming rotation support)",
+    "[truncated]",
+  ]);
+
+  assert.equal(await render({ items: [] }, "text"), "No results");
+  assert.equal(await render({ items: [], broken_link: true }, "text"), "[broken history link]");
+});

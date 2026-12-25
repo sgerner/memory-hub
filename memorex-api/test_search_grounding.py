@@ -87,10 +87,15 @@ class RerankGroundingFallbackTests(unittest.TestCase):
             ranked = main.rerank_candidates(QUERY, candidates, 10, explain=True, diagnostics=diag)
 
         self.assertFalse(diag["reranker_applied"])
+        self.assertEqual(diag["grounding_dropped"], 1)
+        self.assertTrue(diag["grounding_coverage_ranked"])
+        self.assertFalse(diag["grounding_partitioned"])
         # Unrelated vector-only hit is dropped; grounded hits are ordered
         # by coverage (full match before the one-term partial match),
         # not by their weaker hybrid scores.
         self.assertEqual([cand["id"] for cand in ranked], [3, 2])
+        self.assertEqual(ranked[0]["explanation"]["ranked_by"], "grounding_coverage")
+        self.assertEqual(ranked[1]["explanation"]["ranked_by"], "grounding_coverage")
         self.assertTrue(ranked[0]["explanation"]["grounded"])
         self.assertEqual(ranked[0]["explanation"]["grounding_coverage"], 1.0)
         self.assertEqual(ranked[1]["explanation"]["grounding_coverage"], 1 / 3)
@@ -102,11 +107,16 @@ class RerankGroundingFallbackTests(unittest.TestCase):
             _candidate(1, UNRELATED_DOC, score=0.69, distance=0.05),
             _candidate(2, "Synonym heavy paraphrase about thoughtful agents.", score=0.5, distance=0.2),
         ]
+        diag = {}
         with mock.patch.object(main, "reranker_model", None):
-            ranked = main.rerank_candidates(QUERY, candidates, 10, explain=True)
+            ranked = main.rerank_candidates(QUERY, candidates, 10, explain=True, diagnostics=diag)
 
         self.assertEqual([cand["id"] for cand in ranked], [1, 2])
+        self.assertEqual(diag["grounding_dropped"], 0)
+        self.assertFalse(diag["grounding_coverage_ranked"])
+        self.assertFalse(diag["grounding_partitioned"])
         for cand in ranked:
+            self.assertEqual(cand["explanation"]["ranked_by"], "hybrid")
             self.assertFalse(cand["explanation"]["grounded"])
             self.assertEqual(cand["explanation"]["grounding_coverage"], 0.0)
 
@@ -115,10 +125,16 @@ class RerankGroundingFallbackTests(unittest.TestCase):
             _candidate(1, UNRELATED_DOC, score=0.69, distance=0.05),
             _candidate(2, RELEVANT_DOC, score=0.50, distance=0.3),
         ]
+        diag = {}
         with mock.patch.object(main, "reranker_model", None):
-            ranked = main.rerank_candidates("worker memory", candidates, 10, explain=False)
+            ranked = main.rerank_candidates("worker memory", candidates, 10, explain=True, diagnostics=diag)
 
         self.assertEqual([cand["id"] for cand in ranked], [1, 2])
+        self.assertEqual(diag["grounding_dropped"], 0)
+        self.assertFalse(diag["grounding_coverage_ranked"])
+        self.assertFalse(diag["grounding_partitioned"])
+        self.assertEqual(ranked[0]["explanation"]["ranked_by"], "hybrid")
+        self.assertEqual(ranked[1]["explanation"]["ranked_by"], "hybrid")
 
     def test_lexical_rank_counts_as_grounded_when_text_is_truncated(self):
         # The term matched beyond the hydrated prefix, so visible text has
@@ -170,8 +186,9 @@ class RerankGroundingCrossEncoderTests(unittest.TestCase):
             _candidate(1, UNRELATED_DOC, score=0.69, distance=0.05),
             _candidate(2, RELEVANT_DOC, score=0.50, distance=0.3),
         ]
+        diag = {}
         with mock.patch.object(main, "reranker_model", VectorOnlyFanReranker()):
-            ranked = main.rerank_candidates(QUERY, candidates, 2, explain=True)
+            ranked = main.rerank_candidates(QUERY, candidates, 2, explain=True, diagnostics=diag)
             top_only = main.rerank_candidates(
                 QUERY,
                 [_candidate(1, UNRELATED_DOC, score=0.69, distance=0.05),
@@ -182,6 +199,12 @@ class RerankGroundingCrossEncoderTests(unittest.TestCase):
 
         self.assertEqual([cand["id"] for cand in ranked], [2, 1])
         self.assertEqual([cand["id"] for cand in top_only], [2])
+        self.assertTrue(diag["reranker_applied"])
+        self.assertTrue(diag["grounding_partitioned"])
+        self.assertFalse(diag["grounding_coverage_ranked"])
+        self.assertEqual(diag["grounding_dropped"], 0)
+        self.assertEqual(ranked[0]["explanation"]["ranked_by"], "cross_encoder")
+        self.assertEqual(ranked[1]["explanation"]["ranked_by"], "cross_encoder")
 
     def test_cross_encoder_order_preserved_when_nothing_grounded(self):
         class RecordingReranker:
@@ -706,8 +729,126 @@ class SearchEndpointGroundingTests(unittest.TestCase):
         self.assertEqual(hydrate_calls[0]["document_max_chars"], 12000)
         self.assertTrue(hydrate_calls[0]["include_document"])
         self.assertFalse(hydrate_calls[0]["include_metadata"])
-        self.assertFalse(hydrate_calls[1]["include_document"])
+        self.assertEqual(hydrate_calls[1]["include_document"], False)
         self.assertTrue(hydrate_calls[1]["include_metadata"])
+
+    def test_search_and_search_multi_expose_grounding_explain_diagnostics(self):
+        import contextlib
+        from fastapi.testclient import TestClient
+
+        headers = {"Authorization": "Bearer test"}
+        client = TestClient(main.app)
+        documents = {1: UNRELATED_DOC, 2: PARTIAL_DOC, 3: RELEVANT_DOC}
+
+        def fake_search_category(cur, category, query_text, emb_str, limit, metadata, filters, recency_decay=None, **kwargs):
+            rows = [
+                {"id": 1, "created_at": None, "distance": 0.05, "lexical_rank": 0.0},
+                {"id": 2, "created_at": None, "distance": None, "lexical_rank": 0.4},
+                {"id": 3, "created_at": None, "distance": 0.30, "lexical_rank": 0.8},
+            ]
+            return main.combine_candidates(category, rows, limit, explain=kwargs.get("explain", False))
+
+        def fake_parallel(category, *args, **kwargs):
+            if category == "agent":
+                rows = [
+                    {"id": 1, "created_at": None, "distance": 0.05, "lexical_rank": 0.0},
+                    {"id": 3, "created_at": None, "distance": 0.30, "lexical_rank": 0.8},
+                ]
+            else:
+                rows = [{"id": 2, "created_at": None, "distance": None, "lexical_rank": 0.4}]
+            return main.combine_candidates(category, rows, limit=5, explain=False)
+
+        def fake_hydrate(candidates, cur=None, document_max_chars=None, *, include_document=True, include_metadata=True):
+            for cand in candidates:
+                cand.pop("created_at", None)
+                if include_document:
+                    cand["document"] = documents[cand["id"]]
+                if include_metadata:
+                    cand["metadata"] = {}
+            return candidates
+
+        # 1. Unreranked multi-term query on /search and /search-multi
+        main.search_cache.clear()
+        with (
+            mock.patch.object(main, "search_category", side_effect=fake_search_category),
+            mock.patch.object(main, "search_category_parallel", side_effect=fake_parallel),
+            mock.patch.object(
+                main, "get_db_connection", side_effect=lambda: contextlib.nullcontext(_NoopConnection())
+            ),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(
+                main, "get_cached_embedding_with_timeout", return_value=[0.1, 0.2], create=True
+            ),
+            mock.patch.object(main, "hydrate_candidates", side_effect=fake_hydrate),
+            mock.patch.object(main, "reranker_model", None),
+        ):
+            r_plain = client.post(
+                "/search",
+                headers=headers,
+                json={"query": QUERY, "category": "agent", "limit": 5, "explain": False},
+            )
+            self.assertEqual(r_plain.status_code, 200)
+            self.assertNotIn("explanation", r_plain.json())
+
+            r_single = client.post(
+                "/search",
+                headers=headers,
+                json={"query": QUERY, "category": "agent", "limit": 5, "explain": True},
+            )
+            self.assertEqual(r_single.status_code, 200)
+            single_body = r_single.json()
+            self.assertEqual([row["id"] for row in single_body["results"]], [3, 2])
+            self.assertEqual(single_body["results"][0]["explanation"]["ranked_by"], "grounding_coverage")
+            self.assertEqual(single_body["results"][1]["explanation"]["ranked_by"], "grounding_coverage")
+            self.assertEqual(single_body["explanation"]["grounding_dropped"], 1)
+            self.assertTrue(single_body["explanation"]["grounding_coverage_ranked"])
+            self.assertFalse(single_body["explanation"]["grounding_partitioned"])
+
+            r_multi = client.post(
+                "/search-multi",
+                headers=headers,
+                json={"query": QUERY, "categories": ["agent", "code"], "limit": 5, "explain": True},
+            )
+            self.assertEqual(r_multi.status_code, 200)
+            multi_body = r_multi.json()
+            self.assertEqual([row["id"] for row in multi_body["results"]], [3, 2])
+            self.assertEqual(multi_body["results"][0]["explanation"]["ranked_by"], "grounding_coverage")
+            self.assertEqual(multi_body["explanation"]["grounding_dropped"], 1)
+            self.assertTrue(multi_body["explanation"]["grounding_coverage_ranked"])
+            self.assertFalse(multi_body["explanation"]["grounding_partitioned"])
+
+        # 2. Reranked multi-term query on /search and /search-multi
+        class DummyReranker:
+            def predict(self, pairs):
+                return [5.0 if "pancake" in doc else 1.0 for _, doc in pairs]
+
+        main.search_cache.clear()
+        with (
+            mock.patch.object(main, "search_category", side_effect=fake_search_category),
+            mock.patch.object(main, "search_category_parallel", side_effect=fake_parallel),
+            mock.patch.object(
+                main, "get_db_connection", side_effect=lambda: contextlib.nullcontext(_NoopConnection())
+            ),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(
+                main, "get_cached_embedding_with_timeout", return_value=[0.1, 0.2], create=True
+            ),
+            mock.patch.object(main, "hydrate_candidates", side_effect=fake_hydrate),
+            mock.patch.object(main, "reranker_model", DummyReranker()),
+        ):
+            r_reranked = client.post(
+                "/search-multi",
+                headers=headers,
+                json={"query": QUERY, "categories": ["agent", "code"], "limit": 5, "explain": True},
+            )
+            self.assertEqual(r_reranked.status_code, 200)
+            reranked_body = r_reranked.json()
+            self.assertEqual(reranked_body["results"][-1]["id"], 1)
+            self.assertEqual(reranked_body["results"][0]["explanation"]["ranked_by"], "cross_encoder")
+            self.assertTrue(reranked_body["explanation"]["reranker_applied"])
+            self.assertTrue(reranked_body["explanation"]["grounding_partitioned"])
+            self.assertFalse(reranked_body["explanation"]["grounding_coverage_ranked"])
+            self.assertEqual(reranked_body["explanation"]["grounding_dropped"], 0)
 
 
 if __name__ == "__main__":

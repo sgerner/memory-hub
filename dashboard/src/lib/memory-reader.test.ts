@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+	memoryLifecycleStatus,
 	attachmentHref,
 	buildProvenanceDetails,
 	clip,
 	formatBytes,
+	formatHistoryAuditLine,
 	hasSupersessionLink,
 	memoryHref,
 	memoryTitle,
@@ -655,4 +657,158 @@ test('buildProvenanceDetails excludes related_to even when >12 alphabetically ea
 		false
 	);
 	assert.equal(parseRelatedLinks(memory).length, 3);
+});
+
+test('normalizeHistory preserves actor, lifecycleReason, provenance, and handles restored/forgotten/archived/legacy revisions', () => {
+	const startRestored = {
+		category: 'agent',
+		id: 'mem_auth_v3',
+		document: 'Use 15-minute OAuth refresh tokens with rotation.',
+		metadata: {
+			lifecycle_status: 'active',
+			recorded_at: '2026-12-18T00:00:00Z',
+			created_by: 'codex',
+			modified_by: 'dashboard',
+			archive_reason: 'Older archive reason must not collide on active restore',
+			restore_reason: 'Restored after confirming rotation support'
+		}
+	};
+
+	const history = normalizeHistory(
+		{
+			items: [
+				{
+					category: 'agent',
+					id: 'mem_auth_v0',
+					lifecycle_status: 'archived',
+					recorded_at: '2026-10-12',
+					summary: 'Legacy static bearer tokens.'
+				},
+				{
+					category: 'agent',
+					id: 'mem_auth_v1',
+					lifecycle_status: 'forgotten',
+					recorded_at: '2026-11-01',
+					summary: 'Debug token bypass.',
+					created_by: 'codex',
+					modified_by: 'sgerner',
+					lifecycle_reason: 'Removed staging secret reference',
+					provenance: 'decision · by: codex · forgotten by sgerner: Removed staging secret reference'
+				},
+				{
+					category: 'agent',
+					id: 'mem_auth_v2',
+					lifecycle_status: 'archived',
+					recorded_at: '2026-11-29',
+					summary: 'Use 24-hour OAuth refresh tokens.',
+					created_by: 'codex',
+					modified_by: 'claude-code',
+					lifecycle_reason: 'Superseded after security review required shorter TTL'
+				},
+				{
+					category: 'agent',
+					id: 'mem_auth_prov_only',
+					lifecycle_status: 'archived',
+					recorded_at: '2026-12-01',
+					summary: 'Provenance fallback only.',
+					provenance: 'decision · repo: memory-hub'
+				}
+			],
+			requested_index: 4,
+			head: { category: 'agent', id: 'mem_auth_v3', lifecycle_status: 'active' }
+		},
+		'agent',
+		'mem_auth_v3',
+		startRestored
+	);
+
+	assert.equal(history.items.length, 5);
+
+	// Legacy revision omits empty audit fields and formats to null
+	const legacy = history.items[0];
+	assert.equal('actor' in legacy, false);
+	assert.equal('lifecycleReason' in legacy, false);
+	assert.equal('provenance' in legacy, false);
+	assert.equal(formatHistoryAuditLine(legacy), null);
+
+	// Forgotten revision prefers modified_by over created_by
+	const forgotten = history.items[1];
+	assert.equal(forgotten.actor, 'sgerner');
+	assert.equal(forgotten.lifecycleReason, 'Removed staging secret reference');
+	assert.equal(formatHistoryAuditLine(forgotten), 'by sgerner · Removed staging secret reference');
+
+	// Superseded archived revision
+	const superseded = history.items[2];
+	assert.equal(superseded.actor, 'claude-code');
+	assert.equal(superseded.lifecycleReason, 'Superseded after security review required shorter TTL');
+	assert.equal(
+		formatHistoryAuditLine(superseded),
+		'by claude-code · Superseded after security review required shorter TTL'
+	);
+
+	// Provenance fallback when no structured actor or reason is present
+	const provOnly = history.items[3];
+	assert.equal(provOnly.provenance, 'decision · repo: memory-hub');
+	assert.equal(formatHistoryAuditLine(provOnly), 'decision · repo: memory-hub');
+
+	// Spliced startMemory resolves restore_reason on active revision without colliding with archive_reason
+	const restored = history.items[4];
+	assert.equal(restored.id, 'mem_auth_v3');
+	assert.equal(restored.isCurrent, true);
+	assert.equal(restored.actor, 'dashboard');
+	assert.equal(restored.lifecycleReason, 'Restored after confirming rotation support');
+	assert.equal(formatHistoryAuditLine(restored), 'by dashboard · Restored after confirming rotation support');
+
+	// Actor-only and reason-only formatting
+	assert.equal(formatHistoryAuditLine({ actor: 'codex' }), 'by codex');
+	assert.equal(formatHistoryAuditLine({ lifecycleReason: 'Archived manually' }), 'Archived manually');
+});
+
+test('memoryLifecycleStatus, normalizeMemory, buildProvenanceDetails, and normalizeHistory prefer top-level lifecycle_status', () => {
+	const expiredRaw = {
+		category: 'documents',
+		id: 'doc-exp-1',
+		document: 'Expired ephemeral doc',
+		lifecycle_status: 'expired',
+		metadata: {
+			lifecycle_status: 'active',
+			retention: 'ephemeral',
+			archive_reason: 'Earlier archive',
+			recorded_at: '2026-12-10T09:00:00Z'
+		}
+	};
+	const normalized = normalizeMemory(expiredRaw, 'documents', 'doc-exp-1');
+	assert.equal(normalized.lifecycle_status, 'expired');
+	assert.equal(memoryLifecycleStatus(normalized), 'expired');
+	assert.equal(
+		memoryLifecycleStatus({ metadata: { lifecycle_status: 'archived', retention: 'ephemeral' } }),
+		'archived'
+	);
+	assert.equal(
+		memoryLifecycleStatus({ metadata: { lifecycle_status: 'forgotten', retention: 'ephemeral' } }),
+		'forgotten'
+	);
+	assert.equal(
+		memoryLifecycleStatus({ metadata: { retention: 'ephemeral' } }),
+		'active'
+	);
+
+	const details = buildProvenanceDetails(normalized);
+	const statusDetail = details.find((detail) => detail.label === 'Status');
+	assert.deepEqual(statusDetail, { label: 'Status', value: 'expired' });
+	assert.equal(
+		details.filter((detail) => detail.label.toLowerCase().includes('status')).length,
+		1
+	);
+
+	const history = normalizeHistory(
+		{ items: [], requested_index: 0 },
+		'documents',
+		'doc-exp-1',
+		normalized
+	);
+	assert.equal(history.items.length, 1);
+	assert.equal(history.items[0].lifecycleStatus, 'expired');
+	assert.equal(history.items[0].lifecycleReason, undefined);
+	assert.equal(history.head?.lifecycleStatus, 'expired');
 });
