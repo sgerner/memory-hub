@@ -1,4 +1,5 @@
 import os
+import sys
 import inspect
 import time
 import json
@@ -21,7 +22,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from http.cookiejar import DefaultCookiePolicy
 import requests
 from requests.adapters import HTTPAdapter
@@ -474,11 +475,26 @@ def rerank_candidates(
             if is_sentence_transformers:
                 indexed_pairs = sorted(enumerate(pairs), key=lambda item: (len(item[1][1]), item[0]))
                 sorted_pairs = [pair for _, pair in indexed_pairs]
-                raw_sorted_scores = reranker_model.predict(
-                    sorted_pairs,
-                    batch_size=RERANKER_BATCH_SIZE,
-                    show_progress_bar=False,
+                torch_mod = sys.modules.get("torch")
+                inference_ctx = (
+                    torch_mod.inference_mode()
+                    if torch_mod is not None and hasattr(torch_mod, "inference_mode")
+                    else nullcontext()
                 )
+                with inference_ctx:
+                    try:
+                        raw_sorted_scores = reranker_model.predict(
+                            sorted_pairs,
+                            batch_size=RERANKER_BATCH_SIZE,
+                            show_progress_bar=False,
+                            convert_to_numpy=True,
+                        )
+                    except TypeError:
+                        raw_sorted_scores = reranker_model.predict(
+                            sorted_pairs,
+                            batch_size=RERANKER_BATCH_SIZE,
+                            show_progress_bar=False,
+                        )
                 scores = [0.0] * len(pairs)
                 for (orig_idx, _), raw_score in zip(indexed_pairs, raw_sorted_scores):
                     scores[orig_idx] = float(raw_score)
@@ -678,12 +694,6 @@ def ensure_vector_indexes():
                             )
                         )
                     if "needs_enrichment" in existing_cols:
-                        operational_indexes.append(
-                            (
-                                f"{table_name}_needs_enrichment_id_idx",
-                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (LOWER(needs_enrichment), id DESC)",
-                            )
-                        )
                         operational_indexes.append(
                             (
                                 f"{table_name}_needs_enrichment_active_idx",
@@ -1937,7 +1947,7 @@ def build_queue_status_query(
         if "needs_enrichment" in existing_cols:
             enrichment_expr = (
                 f"(SELECT COUNT(*) FROM {table_name} "
-                f"WHERE LOWER(needs_enrichment) IN ('true', '1', 'yes'))"
+                f"WHERE LOWER(COALESCE(needs_enrichment, 'false')) IN ('true', '1', 'yes'))"
             )
         else:
             enrichment_expr = "0"
@@ -5034,11 +5044,13 @@ def build_email_strategy_sql(
 @app.get("/memories/{category}")
 def get_memories_endpoint(
     category: str,
-    limit: int = 50,
+    limit: Optional[int] = None,
     offset: int = 0,
     needs_enrichment: Optional[str] = None,
     include_inactive: bool = True,
     before_id: Optional[int] = None,
+    ids: Optional[str] = None,
+    include_document: bool = True,
     email_strategy: Optional[str] = None,
     email_max_chars: int = 1500,
     email_require_no_attachments: bool = True,
@@ -5051,6 +5063,11 @@ def get_memories_endpoint(
     token: str = Depends(verify_token),
 ):
     try:
+        if not include_document and document_max_chars is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="Cannot combine include_document=false with document_max_chars",
+            )
         if document_max_chars is not None:
             if (
                 isinstance(document_max_chars, bool)
@@ -5074,9 +5091,46 @@ def get_memories_endpoint(
                     status_code=422,
                     detail="reflected must be 'true' or 'false'",
                 )
-        limit = max(1, min(int(limit), 250))
         offset = max(0, int(offset))
         table_name = table_for(category)
+
+        parsed_ids: Optional[list[int]] = None
+        if ids is not None:
+            if before_id is not None or offset != 0:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Cannot combine ids with before_id or offset",
+                )
+            raw_tokens = [part.strip() for part in ids.split(",") if part.strip()]
+            if not raw_tokens:
+                return {"success": True, "memories": []}
+            parsed_ids = []
+            seen_ids: set[int] = set()
+            for tok in raw_tokens:
+                if not re.fullmatch(r"\d+", tok):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="ids must contain comma-separated positive integer IDs",
+                    )
+                val = int(tok)
+                if val < 1:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="ids must contain comma-separated positive integer IDs",
+                    )
+                if val not in seen_ids:
+                    seen_ids.add(val)
+                    parsed_ids.append(val)
+            if len(parsed_ids) > 250:
+                raise HTTPException(
+                    status_code=422,
+                    detail="ids may contain at most 250 integer IDs",
+                )
+            effective_limit = (
+                len(parsed_ids) if limit is None else max(1, min(int(limit), 250))
+            )
+        else:
+            effective_limit = max(1, min(int(50 if limit is None else limit), 250))
 
         normalized_strategy = normalize_email_strategy(email_strategy) if category == "emails" else None
         if category == "emails" and normalized_strategy == "off":
@@ -5133,6 +5187,10 @@ def get_memories_endpoint(
                     where_clauses.append(metadata_where_sql.removeprefix("WHERE "))
                     where_vals.extend(metadata_where_vals)
 
+                if parsed_ids is not None:
+                    where_clauses.append("t.id = ANY(%s)")
+                    where_vals.append(parsed_ids)
+
                 if before_id is not None:
                     where_clauses.append("t.id < %s")
                     where_vals.append(int(before_id))
@@ -5148,34 +5206,42 @@ def get_memories_endpoint(
 
                 where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
-                if document_max_chars is not None:
-                    document_select = "LEFT(t.document::text, %s) AS document"
-                    select_vals: list[Any] = [int(document_max_chars)]
+                if include_document:
+                    if document_max_chars is not None:
+                        document_select = "LEFT(t.document::text, %s) AS document, "
+                        select_vals: list[Any] = [int(document_max_chars)]
+                    else:
+                        document_select = "t.document, "
+                        select_vals = []
                 else:
-                    document_select = "t.document"
+                    document_select = ""
                     select_vals = []
 
                 if before_id is not None:
-                    query = f"""SELECT t.id, {document_select},
-                                 {metadata_projection_for_columns(existing_cols, 't')}
+                    query = f"""SELECT t.id, {document_select}{metadata_projection_for_columns(existing_cols, 't')}
                                  FROM {table_name} t {join_sql} {where_sql} ORDER BY t.id DESC LIMIT %s"""
-                    params = select_vals + where_vals + [limit]
+                    params = select_vals + where_vals + [effective_limit]
                 else:
-                    query = f"""SELECT t.id, {document_select},
-                                 {metadata_projection_for_columns(existing_cols, 't')}
+                    query = f"""SELECT t.id, {document_select}{metadata_projection_for_columns(existing_cols, 't')}
                                  FROM {table_name} t {join_sql} {where_sql} ORDER BY id DESC LIMIT %s OFFSET %s"""
-                    params = select_vals + where_vals + [limit, offset]
+                    params = select_vals + where_vals + [effective_limit, offset]
 
                 cur.execute(query, params)
                 rows = cur.fetchall()
 
                 results = []
                 for row in rows:
-                    results.append({
-                        "id": row['id'],
-                        "document": row['document'],
-                        "metadata": row['metadata']
-                    })
+                    if include_document:
+                        results.append({
+                            "id": row['id'],
+                            "document": row['document'],
+                            "metadata": row['metadata'],
+                        })
+                    else:
+                        results.append({
+                            "id": row['id'],
+                            "metadata": row['metadata'],
+                        })
         return {"success": True, "memories": results}
     except HTTPException:
         raise

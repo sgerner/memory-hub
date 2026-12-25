@@ -67,7 +67,7 @@ def build_union_query(
         if "needs_enrichment" in existing_cols:
             enrichment_expr = (
                 f"(SELECT COUNT(*) FROM {table_name} "
-                f"WHERE LOWER(needs_enrichment) IN ('true', '1', 'yes'))"
+                f"WHERE LOWER(COALESCE(needs_enrichment, 'false')) IN ('true', '1', 'yes'))"
             )
         else:
             enrichment_expr = "0"
@@ -108,7 +108,7 @@ def run_baseline_queue_status(cur, category_tables: list[tuple[str, str]], cache
 
         if "needs_enrichment" in existing_cols:
             cur.execute(
-                f"SELECT COUNT(*) AS count FROM {table_name} WHERE LOWER(needs_enrichment) IN ('true', '1', 'yes')"
+                f"SELECT COUNT(*) AS count FROM {table_name} WHERE LOWER(COALESCE(needs_enrichment, 'false')) IN ('true', '1', 'yes')"
             )
             cur.fetchone()
             query_count += 1

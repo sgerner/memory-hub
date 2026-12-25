@@ -2840,6 +2840,36 @@ def fetch_backend_memories_page(before_id=None, limit=BACKFILL_PAGE_SIZE, docume
     return memories
 
 
+def fetch_backend_memories_by_ids(memory_ids, include_document=False):
+    """Fetch multiple email memories by numeric id, keyed by string id."""
+    ordered_ids = list(dict.fromkeys(str(mid).strip() for mid in memory_ids if str(mid).strip()))
+    if not ordered_ids:
+        return {}
+    params = {
+        "ids": ",".join(ordered_ids),
+        "limit": len(ordered_ids),
+    }
+    if not include_document:
+        params["include_document"] = "false"
+    resp = session.get(
+        f"{AGENTMEMORY_URL}/memories/emails",
+        params=params,
+        headers=_backend_headers(),
+        timeout=35,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Backend memory batch fetch failed with status {resp.status_code}")
+    payload = resp.json()
+    memories = payload.get("memories") if isinstance(payload, dict) else None
+    if not isinstance(memories, list):
+        raise RuntimeError("Backend memory batch fetch returned an unexpected payload")
+    return {
+        str(item["id"]): item
+        for item in memories
+        if isinstance(item, dict) and item.get("id") is not None
+    }
+
+
 def fetch_backend_memory(memory_id, include_document=False):
     """Fetch one email memory by numeric id, or None when it does not exist."""
     params = None if include_document else {"include_document": "false"}
@@ -3404,36 +3434,50 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
     if resume and not candidates and pending:
         # Retry deferred IDs in rotation after the main scan. Never let one
         # unavailable mailbox block unrelated accounts or mark a failed run done.
-        retry, pending = pending[:limit], pending[limit:]
-
-        def _fetch_retry(mid):
+        accounts_by_name = _get_accounts_by_name()
+        max_park_batches = 8
+        batches_run = 0
+        while pending and (limit is None or len(candidates) < limit) and batches_run < max_park_batches:
+            need = min((limit - len(candidates)) if limit is not None else page_size, 250)
+            retry, pending = pending[:need], pending[need:]
+            batches_run += 1
             try:
-                return mid, fetch_backend_memory(mid), None
+                records_by_id = fetch_backend_memories_by_ids(retry, include_document=False)
             except Exception as error:
-                return mid, None, error
-
-        if len(retry) > 1 and isinstance(session, requests.Session):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(retry))) as pool:
-                fetched_results = list(pool.map(_fetch_retry, retry))
-        else:
-            fetched_results = [_fetch_retry(mid) for mid in retry]
-
-        for mid, record, error in fetched_results:
-            if error is not None:
-                if isinstance(error, ValueError):
+                pending.extend(retry)
+                stats["errors"] += len(retry)
+                logger.warning(
+                    "Backfill: batch retry fetch failed for %s record(s) (%s)",
+                    len(retry), type(error).__name__,
+                )
+                break
+            for mid in retry:
+                record = records_by_id.get(str(mid).strip())
+                stats["scanned"] += 1
+                candidate = _backfill_candidate(record, account_name, stats)
+                if not candidate:
+                    attempts.pop(mid, None)
+                    continue
+                cand_account = candidate["identity"]["account"]
+                if cand_account not in accounts_by_name:
+                    already_parked = cand_account in parked_accounts
+                    existing_ids = parked_accounts.setdefault(cand_account, [])
+                    existing_set = set(existing_ids)
+                    mid_str = candidate["id"]
+                    mid_int = int(mid_str)
+                    attempts.pop(mid_str, None)
+                    if mid_int not in existing_set:
+                        existing_set.add(mid_int)
+                        existing_ids.append(mid_int)
+                    if not already_parked:
+                        logger.warning(
+                            "Backfill: no configured account %s; parking %s record(s)",
+                            cand_account, len(existing_ids),
+                        )
                     stats["skipped"] += 1
-                    defer_deterministic({"id": mid}, error)
-                else:
-                    pending.append(mid)
-                    stats["errors"] += 1
-                continue
-            stats["scanned"] += 1
-            candidate = _backfill_candidate(record, account_name, stats)
-            if candidate:
+                    continue
                 candidate["_fresh_record"] = record
                 candidates.append(candidate)
-            else:
-                attempts.pop(mid, None)
     if not candidates:
         _persist_state()
         return stats
