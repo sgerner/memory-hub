@@ -813,18 +813,17 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(_StopLoop):
                 await mv.main()
 
-        # Exactly one connection opened and closed per cycle across all 5 tables + remaining check.
-        self.assertEqual(len(cycle_conns), 2)
-        cold_conn, warm_conn = cycle_conns
-        self.assertEqual(cold_conn.close_count, 1)
-        self.assertEqual(warm_conn.close_count, 1)
+        # Single connection reused across cold and warm cycles, closed on exit.
+        self.assertEqual(len(cycle_conns), 1)
+        shared_conn = cycle_conns[0]
+        self.assertEqual(shared_conn.close_count, 1)
 
-        # Warm cycle runs zero catalog queries and zero non-sargable COALESCE predicates.
-        warm_info_schema = [q for q, _ in warm_conn.executed if "information_schema.columns" in q]
-        warm_regclass = [q for q, _ in warm_conn.executed if "to_regclass" in q]
-        self.assertEqual(warm_info_schema, [])
-        self.assertEqual(warm_regclass, [])
-        for q, _ in cold_conn.executed + warm_conn.executed:
+        # Cold cycle runs catalog checks; warm cycle runs zero catalog queries and zero non-sargable COALESCE predicates.
+        info_schema = [q for q, _ in shared_conn.executed if "information_schema.columns" in q]
+        regclass = [q for q, _ in shared_conn.executed if "to_regclass" in q]
+        self.assertEqual(len(regclass), 5)
+        self.assertEqual(len(info_schema), 5)
+        for q, _ in shared_conn.executed:
             self.assertNotIn("COALESCE(embedding_status", q)
             self.assertNotIn("COALESCE(LOWER(embedding_status)", q)
             self.assertNotIn("COALESCE(LOWER(needs_enrichment)", q)
@@ -2219,8 +2218,13 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
         class _StopLoop(Exception):
             pass
 
+        cold_query_count = 0
+
         async def fake_sleep(seconds):
+            nonlocal cold_query_count
             sleep_calls.append(seconds)
+            if len(sleep_calls) == 1:
+                cold_query_count = len(cycle_conns[0].executed)
             if len(sleep_calls) >= 2:
                 raise _StopLoop()
 
@@ -2236,12 +2240,14 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(_StopLoop):
                 await mv.main()
 
-        self.assertEqual(len(cycle_conns), 2)
-        warm_conn = cycle_conns[1]
+        self.assertEqual(len(cycle_conns), 1)
+        shared_conn = cycle_conns[0]
+        self.assertEqual(shared_conn.close_count, 1)
+        warm_queries = shared_conn.executed[cold_query_count:]
         # Warm idle cycle over 5 tables executes exactly 5 indexed queue queries total (1 per table).
-        self.assertEqual(len(warm_conn.executed), 5)
-        self.assertTrue(all("SELECT COUNT(*) as count" in q for q, _ in warm_conn.executed))
-        self.assertTrue(all(mv._QUEUE_INDEX_PREDICATE_SQL in q for q, _ in warm_conn.executed))
+        self.assertEqual(len(warm_queries), 5)
+        self.assertTrue(all("SELECT COUNT(*) as count" in q for q, _ in warm_queries))
+        self.assertTrue(all(mv._QUEUE_INDEX_PREDICATE_SQL in q for q, _ in warm_queries))
         self.assertEqual(sleep_calls, [60, 60])
         self.assertEqual(saved_statuses[-1]["status"], "idle")
 
@@ -3375,3 +3381,142 @@ class WarmupTests(unittest.IsolatedAsyncioTestCase):
         await mv._warm_if_unloaded(session)
         session.post.assert_called_once()
         self.assertEqual(session.post.call_args.kwargs["json"]["model"], mv.DEFAULT_MODEL)
+
+    async def test_keep_model_warm_skips_while_embedding_batch_active(self):
+        class _StopWarm(Exception):
+            pass
+
+        calls = 0
+
+        async def fake_warm(session):
+            nonlocal calls
+            calls += 1
+
+        sleep_count = 0
+
+        async def fake_sleep(seconds):
+            nonlocal sleep_count
+            sleep_count += 1
+            if sleep_count == 1:
+                mv._exit_embedding_batch()
+            else:
+                raise _StopWarm()
+
+        mv._enter_embedding_batch()
+        try:
+            with (
+                patch.object(mv.aiohttp, "ClientSession", return_value=FakeHTTPSession(FakeHTTPResponse())),
+                patch.object(mv, "_warm_if_unloaded", side_effect=fake_warm),
+                patch.object(mv.asyncio, "sleep", side_effect=fake_sleep),
+            ):
+                with self.assertRaises(_StopWarm):
+                    await mv._keep_model_warm()
+        finally:
+            while mv._embedding_batch_active.is_set():
+                mv._exit_embedding_batch()
+
+        self.assertEqual(calls, 1)
+
+
+class SearchGenDebounceAndReuseTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        mv._clear_table_schema_cache()
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        mv._pending_dirty_search_versions.clear()
+
+    def tearDown(self):
+        mv._reset_redis_cooldown()
+        mv.pending_dirty_search_categories.clear()
+        mv._pending_dirty_search_versions.clear()
+
+    def test_search_gen_debounce_coalesces_within_window_and_flushes_on_force_or_expiry(self):
+        class _FakeRedis:
+            def __init__(self):
+                self.set_calls = []
+
+            def set(self, key, value):
+                self.set_calls.append((key, value))
+
+        fake_redis = _FakeRedis()
+        clock = [100.0]
+
+        with (
+            patch.object(mv, "redis_client", fake_redis),
+            patch.object(mv, "SEARCH_GEN_DEBOUNCE_SECONDS", 15.0),
+            patch.object(mv.time, "monotonic", side_effect=lambda: clock[0]),
+        ):
+            mv.invalidate_search_cache_category("agent")
+            self.assertEqual(len(fake_redis.set_calls), 1)
+
+            clock[0] = 105.0
+            mv.invalidate_search_cache_category("agent")
+            mv.invalidate_search_cache_category("agent")
+            self.assertEqual(len(fake_redis.set_calls), 1)
+            self.assertIn("agent", mv.pending_dirty_search_categories)
+
+            # Different category is not blocked by agent debounce
+            mv.invalidate_search_cache_category("emails")
+            self.assertEqual(len(fake_redis.set_calls), 2)
+            self.assertEqual(fake_redis.set_calls[1][0], "memorex:search:gen:emails")
+
+            # Forced flush immediately emits pending agent bump
+            self.assertTrue(mv.flush_pending_dirty_search_categories(force=True))
+            self.assertEqual(len(fake_redis.set_calls), 3)
+            self.assertEqual(fake_redis.set_calls[2][0], "memorex:search:gen:agent")
+            self.assertNotIn("agent", mv.pending_dirty_search_categories)
+
+            # After debounce window expires, next bump executes immediately
+            clock[0] = 121.0
+            mv.invalidate_search_cache_category("agent")
+            self.assertEqual(len(fake_redis.set_calls), 4)
+
+    async def test_main_reconnects_only_when_reused_connection_closes(self):
+        conns = []
+
+        def make_conn():
+            def db_handler(query, params):
+                if "to_regclass" in query:
+                    return {"to_regclass": params[0].split(".", 1)[-1]}
+                if "information_schema.columns" in query and "column_name=%s" in query:
+                    return {"column_name": "needs_enrichment"}
+                if "information_schema.columns" in query:
+                    cols = list(mv.INTERNAL_CONTROL_COLUMNS) + ["needs_enrichment"]
+                    return [{"column_name": c} for c in cols]
+                if "SELECT COUNT(*) as count" in query:
+                    return {"count": 0, "total_count": 0, "due_count": 0, "failed_count": 0}
+                return None
+
+            conn = FakeConnection(db_handler)
+            conns.append(conn)
+            return conn
+
+        async def fake_connect():
+            return make_conn()
+
+        sleep_calls = 0
+
+        class _StopLoop(Exception):
+            pass
+
+        async def fake_sleep(seconds):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls == 2:
+                # Simulate dropped connection before cycle 3
+                conns[0].closed = 1
+            if sleep_calls >= 3:
+                raise _StopLoop()
+
+        with (
+            patch.dict(os.environ, {"MEMORY_CATEGORIES": "agent"}),
+            patch.object(mv, "connect_db_with_retry", side_effect=fake_connect),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.asyncio, "sleep", side_effect=fake_sleep),
+        ):
+            with self.assertRaises(_StopLoop):
+                await mv.main()
+
+        # Cycle 1 & 2 share conns[0]; cycle 3 reconnects to conns[1].
+        self.assertEqual(len(conns), 2)
+        self.assertEqual(conns[1].close_count, 1)

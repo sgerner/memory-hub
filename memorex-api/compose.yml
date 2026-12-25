@@ -65,7 +65,7 @@ services:
       - "com.centurylinklabs.watchtower.enable=true"
       - "diun.enable=false"
   backup-stager:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     container_name: memory-backup-stager
     profiles: ["local-backend"]
     restart: unless-stopped
@@ -84,7 +84,8 @@ services:
       - STATUS_PATH=/app/status/backup.json
       - BACKUP_INTERVAL_SECONDS=${BACKUP_INTERVAL_SECONDS:-86400}
       - BACKUP_DB_READY_TIMEOUT_SECONDS=${BACKUP_DB_READY_TIMEOUT_SECONDS:-300}
-      - BACKUP_DB_DUMP_JOBS=${BACKUP_DB_DUMP_JOBS:-1}
+      - BACKUP_DB_DUMP_JOBS=${BACKUP_DB_DUMP_JOBS:-2}
+      - BACKUP_DB_COMPRESS=${BACKUP_DB_COMPRESS:-1}
       - BACKUP_DIR_MODE=${BACKUP_DIR_MODE:-0700}
       - BACKUP_FILE_MODE=${BACKUP_FILE_MODE:-0600}
       - BACKUP_OWNER_UID=${BACKUP_OWNER_UID:-1000}

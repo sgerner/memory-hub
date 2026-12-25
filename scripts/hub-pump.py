@@ -251,36 +251,53 @@ def reconcile_triggers():
     return reconciled
 
 
+_KNOWN_COLUMNS = (
+    "account",
+    "created_at",
+    "date",
+    "enrichment_people",
+    "enrichment_project",
+    "folder",
+    "github_updated_at",
+    "in_reply_to",
+    "lifecycle_status",
+    "message_id",
+    "project",
+    "receiver",
+    "references_ids",
+    "sender",
+    "subject",
+    "thread_id",
+    "title",
+    "type",
+)
+
+
 @cache
-def columns(cat):
-    known = {
-        "created_at",
-        "date",
-        "lifecycle_status",
-        "title",
-        "subject",
-        "sender",
-        "receiver",
-        "account",
-        "folder",
-        "message_id",
-        "references_ids",
-        "in_reply_to",
-        "thread_id",
-        "type",
-        "github_updated_at",
-        "project",
-        "enrichment_people",
-        "enrichment_project",
-    }
-    found = set(
-        sql(
-            f"SELECT attname FROM pg_attribute WHERE attrelid=to_regclass('memory_{cat}') AND NOT attisdropped"
+def _all_columns():
+    union_sql = " UNION ALL ".join(
+        f"SELECT '{cat}' AS cat, attname FROM pg_attribute "
+        f"WHERE attrelid=to_regclass('memory_{cat}') AND attnum > 0 AND NOT attisdropped"
+        for cat in CATEGORIES
+    )
+    found_by_cat = {cat: set() for cat in CATEGORIES}
+    for line in sql(union_sql):
+        cat, sep, attname = line.partition("|")
+        if sep and cat in found_by_cat:
+            found_by_cat[cat].add(attname)
+    return {
+        cat: ", ".join(
+            "t." + key if key in found_by_cat[cat] else "NULL AS " + key
+            for key in _KNOWN_COLUMNS
         )
-    )
-    return ", ".join(
-        "t." + key if key in found else "NULL AS " + key for key in sorted(known)
-    )
+        for cat in CATEGORIES
+    }
+
+
+def columns(cat):
+    if cat not in CATEGORIES:
+        return ", ".join("NULL AS " + key for key in _KNOWN_COLUMNS)
+    return _all_columns()[cat]
 
 
 def _should_radar_scan(event, row, cat):
@@ -449,17 +466,14 @@ def history(home, size):
     import atlas
 
     total = 0
-    cat_array = ",".join(f"'{cat}'" for cat in CATEGORIES)
-    pending = set(
-        sql(
-            f"""SELECT cat
-            FROM unnest(ARRAY[{cat_array}]) AS cat
-            WHERE EXISTS (
-                SELECT 1 FROM hub_pending
-                WHERE category = cat AND historical AND attempts=0 AND due <= now()
-            )"""
+    pending = {
+        cat
+        for cat in sql(
+            "SELECT DISTINCT category FROM hub_pending "
+            "WHERE historical AND attempts = 0 AND due <= now()"
         )
-    )
+        if cat in CATEGORIES
+    }
     for cat in CATEGORIES:
         if cat not in pending:
             continue
