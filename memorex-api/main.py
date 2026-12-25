@@ -451,6 +451,19 @@ def rerank_candidates(
                 scored_index_set = set(exact_indices[:pool_size])
             else:
                 scored_index_set = set(exact_indices)
+                if grounding_applies:
+                    grounded_indices = [
+                        idx
+                        for idx, cand in enumerate(candidates)
+                        if idx not in scored_index_set and grounding_by_candidate[id(cand)][0]
+                    ]
+                    grounded_indices.sort(
+                        key=lambda idx: (-grounding_by_candidate[id(candidates[idx])][1], idx)
+                    )
+                    for idx in grounded_indices:
+                        if len(scored_index_set) >= pool_size:
+                            break
+                        scored_index_set.add(idx)
                 for idx in range(len(candidates)):
                     if len(scored_index_set) >= pool_size:
                         break
