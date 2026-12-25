@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -151,13 +152,20 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     result_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created_at
+    ON idempotency_keys(created_at);
 """
 _SCHEMA_VERSION = 3
 _SCHEMA_STATEMENTS = tuple(
     stmt.strip() for stmt in _SCHEMA.split(";") if stmt.strip()
 )
 _INIT_LOCK = threading.Lock()
-_INITIALIZED = {}
+_INITIALIZED = set()
+_PRUNE_LOCK = threading.Lock()
+_PRUNE_STATE = {}
+_PRUNE_EVERY_WRITES = 200
+_PRUNE_EVERY_SECONDS = 300.0
+_IDEMPOTENCY_RETENTION_DAYS = 30
 
 
 def _fail(message):
@@ -745,7 +753,60 @@ def _make_base(item_id, canonical, version, created_by, updated_by, created_at, 
     }
 
 
-def _wrap(item):
+def _canonical_record(item):
+    return {
+        "id": item["id"],
+        "kind": item["kind"],
+        "title": item["title"],
+        "description": item["description"],
+        "status": item["status"],
+        "owner": item["owner"],
+        "due_date": item["due_date"],
+        "next_step": item["next_step"],
+        "evidence_pointers": item["evidence_pointers"],
+        "tags": item["tags"],
+        "metadata": item["metadata"],
+        "priority": item["priority"],
+        "version": item["version"],
+        "created_by": item["created_by"],
+        "updated_by": item["updated_by"],
+        "created_at": item["created_at"],
+        "updated_at": item["updated_at"],
+    }
+
+
+def _expand_item(raw):
+    if not isinstance(raw, dict) or "kind" not in raw:
+        return copy.deepcopy(raw)
+    evidence = raw.get("evidence_pointers")
+    if evidence is None:
+        evidence = raw.get("evidence", raw.get("evidence_refs", []))
+    return _make_base(
+        raw["id"],
+        {
+            "kind": raw["kind"],
+            "title": raw["title"],
+            "description": raw.get("description", ""),
+            "status": raw["status"],
+            "owner": raw["owner"],
+            "due_date": raw.get("due_date"),
+            "next_step": raw.get("next_step"),
+            "evidence_pointers": copy.deepcopy(evidence),
+            "tags": list(raw.get("tags", [])),
+            "metadata": dict(raw.get("metadata", {})),
+            "priority": raw.get("priority"),
+        },
+        raw["version"],
+        raw["created_by"],
+        raw["updated_by"],
+        raw["created_at"],
+        raw["updated_at"],
+    )
+
+
+def _wrap(item, *, expand=True):
+    if not expand:
+        return item
     return {**copy.deepcopy(item), "item": copy.deepcopy(item)}
 
 
@@ -807,25 +868,56 @@ def _validated_db_path(db):
     return db
 
 
-def _file_id(path: Path):
+def _file_key(path: Path):
     try:
-        st = path.stat()
-        return (st.st_dev, st.st_ino)
+        st = os.stat(path)
+        return (os.path.realpath(path), st.st_dev, st.st_ino)
     except OSError:
         return None
 
 
+def _should_prune_idempotency(file_key):
+    if file_key is None:
+        return True
+    now = time.monotonic()
+    with _PRUNE_LOCK:
+        state = _PRUNE_STATE.get(file_key)
+        if state is None:
+            _PRUNE_STATE[file_key] = [0, now]
+            return True
+        writes = state[0] + 1
+        if writes >= _PRUNE_EVERY_WRITES or (now - state[1]) >= _PRUNE_EVERY_SECONDS:
+            state[0] = 0
+            state[1] = now
+            return True
+        state[0] = writes
+        return False
+
+
+def _prune_idempotency_keys(conn, file_key):
+    if not _should_prune_idempotency(file_key):
+        return
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(days=_IDEMPOTENCY_RETENTION_DAYS)
+    ).isoformat()
+    conn.execute("DELETE FROM idempotency_keys WHERE created_at < ?", (cutoff,))
+
+
 def _ensure_initialized(conn, path: Path):
-    key = str(path.resolve())
-    fid = _file_id(path)
+    key = _file_key(path)
+    if key is not None:
+        with _INIT_LOCK:
+            if key in _INITIALIZED:
+                return
     with _INIT_LOCK:
-        if fid is not None and _INITIALIZED.get(key) == fid:
+        key = _file_key(path)
+        if key is not None and key in _INITIALIZED:
             return
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.Error:
+            pass
         if conn.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-            except sqlite3.Error:
-                pass
             conn.execute("BEGIN IMMEDIATE")
             try:
                 if conn.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
@@ -836,9 +928,14 @@ def _ensure_initialized(conn, path: Path):
             except BaseException:
                 _rollback_quietly(conn)
                 raise
-        fid = _file_id(path)
-        if fid is not None:
-            _INITIALIZED[key] = fid
+        else:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created_at"
+                " ON idempotency_keys(created_at)"
+            )
+        key = _file_key(path)
+        if key is not None:
+            _INITIALIZED.add(key)
 
 
 def _connect(db):
@@ -859,7 +956,7 @@ def _connect(db):
             conn = sqlite3.connect(str(path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         if path is None:
             conn.executescript(_SCHEMA)
@@ -893,17 +990,18 @@ def _fetch_item(conn, item_id):
     return _row_to_item(row) if row is not None else None
 
 
-def _fetch_history(conn, item_id, version):
+def _fetch_history(conn, item_id, version, *, expand=True):
     row = conn.execute(
         "SELECT * FROM work_item_history WHERE item_id = ? AND version = ?",
         (item_id, version),
     ).fetchone()
     if row is None:
         return None
+    raw = json.loads(row["snapshot_json"])
     return {
         "actor": row["actor"],
         "action": row["action"],
-        "snapshot": json.loads(row["snapshot_json"]),
+        "snapshot": _expand_item(raw) if expand else raw,
         "changed_fields": json.loads(row["changed_fields_json"]),
         "created_at": row["created_at"],
     }
@@ -916,24 +1014,26 @@ def _fetch_idempotency(conn, key):
     return row
 
 
-def _check_idempotency(row, action, fingerprint):
+def _check_idempotency(row, action, fingerprint, *, expand=True):
     """Return stored result item on replay, raise on key reuse, else None."""
     if row is None:
         return None
     if row["action"] != action or row["fingerprint"] != fingerprint:
         _fail("idempotency_key was already used with a different payload")
-    return json.loads(row["result_json"])
+    raw = json.loads(row["result_json"])
+    return _expand_item(raw) if expand else raw
 
 
-def _store_idempotency(conn, key, actor, action, fingerprint, item, now):
+def _store_idempotency(conn, key, actor, action, fingerprint, item, now, file_key=None):
     if key is None:
         return
+    _prune_idempotency_keys(conn, file_key)
     conn.execute(
         "INSERT INTO idempotency_keys"
         " (key, actor, action, fingerprint, item_id, result_json, created_at)"
         " VALUES (?, ?, ?, ?, ?, ?, ?)",
         (key, actor, action, fingerprint, item["id"],
-         json.dumps(item, ensure_ascii=False, sort_keys=True), now),
+         json.dumps(_canonical_record(item), ensure_ascii=False, sort_keys=True), now),
     )
 
 
@@ -943,7 +1043,7 @@ def _insert_history(conn, item, actor, action, changed_fields, now):
         " (item_id, version, actor, action, snapshot_json, changed_fields_json, created_at)"
         " VALUES (?, ?, ?, ?, ?, ?, ?)",
         (item["id"], item["version"], actor, action,
-         json.dumps(item, ensure_ascii=False, sort_keys=True),
+         json.dumps(_canonical_record(item), ensure_ascii=False, sort_keys=True),
          json.dumps(changed_fields, ensure_ascii=False), now),
     )
 
@@ -952,7 +1052,7 @@ def _insert_history(conn, item, actor, action, changed_fields, now):
 # Actions
 # ---------------------------------------------------------------------------
 
-def _do_create(conn, actor, canonical, client_id, idem_key):
+def _do_create(conn, actor, canonical, client_id, idem_key, *, file_key=None, expand=True):
     fingerprint = _fingerprint(
         {"action": "create", "id": client_id, "fields": canonical}
     )
@@ -960,25 +1060,25 @@ def _do_create(conn, actor, canonical, client_id, idem_key):
     try:
         if idem_key is not None:
             stored = _check_idempotency(
-                _fetch_idempotency(conn, idem_key), "create", fingerprint
+                _fetch_idempotency(conn, idem_key), "create", fingerprint, expand=expand
             )
             if stored is not None:
                 conn.execute("COMMIT")
-                return _wrap(stored)
+                return _wrap(stored, expand=expand)
 
         if client_id is not None:
             existing = _fetch_item(conn, client_id)
             if existing is not None:
                 if _canonical_from_base(existing) != canonical:
                     _fail("work item id already exists with a different payload")
-                first = _fetch_history(conn, client_id, 1)
+                first = _fetch_history(conn, client_id, 1, expand=expand)
                 result_item = first["snapshot"] if first else existing
                 now = _utc_now()
                 _store_idempotency(
-                    conn, idem_key, actor, "create", fingerprint, result_item, now
+                    conn, idem_key, actor, "create", fingerprint, result_item, now, file_key
                 )
                 conn.execute("COMMIT")
-                return _wrap(result_item)
+                return _wrap(result_item, expand=expand)
 
         item_id = client_id or str(uuid.uuid4())
         attempts = 0
@@ -1008,15 +1108,15 @@ def _do_create(conn, actor, canonical, client_id, idem_key):
             ),
         )
         _insert_history(conn, item, actor, "create", list(CANONICAL_FIELDS), now)
-        _store_idempotency(conn, idem_key, actor, "create", fingerprint, item, now)
+        _store_idempotency(conn, idem_key, actor, "create", fingerprint, item, now, file_key)
         conn.execute("COMMIT")
-        return _wrap(item)
+        return _wrap(item, expand=expand)
     except BaseException:
         _rollback_quietly(conn)
         raise
 
 
-def _do_update(conn, actor, item_id, changes, expected_version, idem_key):
+def _do_update(conn, actor, item_id, changes, expected_version, idem_key, *, file_key=None, expand=True):
     fingerprint = _fingerprint(
         {
             "action": "update",
@@ -1029,11 +1129,11 @@ def _do_update(conn, actor, item_id, changes, expected_version, idem_key):
     try:
         if idem_key is not None:
             stored = _check_idempotency(
-                _fetch_idempotency(conn, idem_key), "update", fingerprint
+                _fetch_idempotency(conn, idem_key), "update", fingerprint, expand=expand
             )
             if stored is not None:
                 conn.execute("COMMIT")
-                return _wrap(stored)
+                return _wrap(stored, expand=expand)
 
         current = _fetch_item(conn, item_id)
         if current is None:
@@ -1085,24 +1185,24 @@ def _do_update(conn, actor, item_id, changes, expected_version, idem_key):
             _fail("version conflict")
         changed = _changed_fields(old_canonical, new_canonical)
         _insert_history(conn, item, actor, "update", changed, now)
-        _store_idempotency(conn, idem_key, actor, "update", fingerprint, item, now)
+        _store_idempotency(conn, idem_key, actor, "update", fingerprint, item, now, file_key)
         conn.execute("COMMIT")
-        return _wrap(item)
+        return _wrap(item, expand=expand)
     except BaseException:
         _rollback_quietly(conn)
         raise
 
 
-def _do_get(conn, item_id, requested_version):
+def _do_get(conn, item_id, requested_version, *, expand=True):
     item = _fetch_item(conn, item_id)
     if item is None:
         _fail("work item not found")
     if requested_version is not None:
-        entry = _fetch_history(conn, item_id, requested_version)
+        entry = _fetch_history(conn, item_id, requested_version, expand=expand)
         if entry is None:
             _fail("version not found")
-        return _wrap(entry["snapshot"])
-    return _wrap(item)
+        return _wrap(entry["snapshot"], expand=expand)
+    return _wrap(item, expand=expand)
 
 
 def _parse_sort(raw):
@@ -1254,8 +1354,9 @@ def _do_list(conn, fields, specials):
     }
 
 
-def _history_entry(row):
-    snapshot = json.loads(row["snapshot_json"])
+def _history_entry(row, *, expand=True):
+    raw = json.loads(row["snapshot_json"])
+    snapshot = _expand_item(raw) if expand else raw
     changed = json.loads(row["changed_fields_json"])
     entry = copy.deepcopy(snapshot)
     entry["actor"] = row["actor"]
@@ -1266,12 +1367,13 @@ def _history_entry(row):
     entry["at"] = row["created_at"]
     entry["changed_fields"] = list(changed)
     entry["fields"] = list(changed)
-    entry["snapshot"] = copy.deepcopy(snapshot)
-    entry["item"] = copy.deepcopy(snapshot)
+    if expand:
+        entry["snapshot"] = copy.deepcopy(snapshot)
+        entry["item"] = copy.deepcopy(snapshot)
     return entry
 
 
-def _do_history(conn, item_id, requested_version, specials):
+def _do_history(conn, item_id, requested_version, specials, *, expand=True):
     item = _fetch_item(conn, item_id)
     if item is None:
         _fail("work item not found")
@@ -1284,11 +1386,11 @@ def _do_history(conn, item_id, requested_version, specials):
         ).fetchone()
         if row is None:
             _fail("version not found")
-        entries = [_history_entry(row)]
+        entries = [_history_entry(row, expand=expand)]
         total = 1
         return {
             "id": item_id,
-            "item": copy.deepcopy(item),
+            "item": copy.deepcopy(item) if expand else item,
             "history": entries,
             "versions": entries,
             "entries": entries,
@@ -1307,10 +1409,10 @@ def _do_history(conn, item_id, requested_version, specials):
         " ORDER BY version ASC LIMIT ? OFFSET ?",
         (item_id, limit, offset),
     ).fetchall()
-    entries = [_history_entry(row) for row in rows]
+    entries = [_history_entry(row, expand=expand) for row in rows]
     return {
         "id": item_id,
-        "item": copy.deepcopy(item),
+        "item": copy.deepcopy(item) if expand else item,
         "history": entries,
         "versions": entries,
         "entries": entries,
@@ -1326,7 +1428,7 @@ def _do_history(conn, item_id, requested_version, specials):
 # Entry point
 # ---------------------------------------------------------------------------
 
-def run(db: str, actor: str, action: str, args: dict) -> dict:
+def _run_internal(db: str, actor: str, action: str, args: dict, *, expand: bool = True) -> dict:
     db = _validated_db_path(db)
 
     if not isinstance(actor, str) or not actor.strip():
@@ -1403,22 +1505,29 @@ def run(db: str, actor: str, action: str, args: dict) -> dict:
                 _normalize_due_date(specials[key])
         parsed = (list_fields, specials)
 
+    file_key = None if db == ":memory:" else _file_key(Path(db).expanduser())
     conn = _connect(db)
+    if file_key is None and db != ":memory:":
+        file_key = _file_key(Path(db).expanduser())
     try:
         try:
             if action_name == "create":
-                return _do_create(conn, actor, *parsed)
+                return _do_create(conn, actor, *parsed, file_key=file_key, expand=expand)
             if action_name == "update":
-                return _do_update(conn, actor, *parsed)
+                return _do_update(conn, actor, *parsed, file_key=file_key, expand=expand)
             if action_name == "get":
-                return _do_get(conn, *parsed)
+                return _do_get(conn, *parsed, expand=expand)
             if action_name == "history":
-                return _do_history(conn, *parsed)
+                return _do_history(conn, *parsed, expand=expand)
             return _do_list(conn, *parsed)
         except sqlite3.Error as exc:
             raise ValueError(f"database error: {exc}") from exc
     finally:
         conn.close()
+
+
+def run(db: str, actor: str, action: str, args: dict) -> dict:
+    return _run_internal(db, actor, action, args, expand=True)
 
 
 def for_agent(db, actor, action, args):
@@ -1433,7 +1542,7 @@ def for_agent(db, actor, action, args):
         args = {"limit": 10, **args}
         if type(args["limit"]) is not int or not 1 <= args["limit"] <= 25:
             raise ValueError("limit must be 1–25")
-    result = run(db, actor, action, args)
+    result = _run_internal(db, actor, action, args, expand=False)
     if action in ("history", "list"):
         key = "history" if action == "history" else "items"
         fields = ("id", "version", "title", "owner", "status", "kind", "due_date",

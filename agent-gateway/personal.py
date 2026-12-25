@@ -158,6 +158,35 @@ def allowed(grant, tool):
 _audit_lock = threading.Lock()
 _audit_conn = None
 _audit_path = None
+_audit_prune_state = {}
+_AUDIT_PRUNE_EVERY_WRITES = 200
+_AUDIT_PRUNE_EVERY_SECONDS = 300.0
+
+
+def _audit_file_key(path: Path):
+    try:
+        st = os.stat(path)
+        return (os.path.realpath(path), st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _should_prune_audit(path: Path):
+    key = _audit_file_key(path)
+    if key is None:
+        return True
+    now = time.monotonic()
+    state = _audit_prune_state.get(key)
+    if state is None:
+        _audit_prune_state[key] = [0, now]
+        return True
+    writes = state[0] + 1
+    if writes >= _AUDIT_PRUNE_EVERY_WRITES or (now - state[1]) >= _AUDIT_PRUNE_EVERY_SECONDS:
+        state[0] = 0
+        state[1] = now
+        return True
+    state[0] = writes
+    return False
 
 
 def _close_audit_conn():
@@ -213,7 +242,8 @@ def audit(actor, tool, action, status, ms, size, feedback=None):
             with db:
                 db.execute("INSERT INTO activity VALUES (unixepoch(),?,?,?,?,?,?,?)",
                            (actor, tool, action, status, ms, size, feedback))
-                db.execute("DELETE FROM activity WHERE ts < unixepoch('now','-90 days')")
+                if _should_prune_audit(_audit_path):
+                    db.execute("DELETE FROM activity WHERE ts < unixepoch('now','-90 days')")
         except (sqlite3.Error, OSError):
             _close_audit_conn()
             raise
@@ -239,13 +269,16 @@ class _RejectAllCookiesPolicy(http.cookiejar.DefaultCookiePolicy):
 
 
 _upstream_client: httpx.AsyncClient | None = None
+_UPSTREAM_TIMEOUT = httpx.Timeout(connect=3.0, read=25.0, write=10.0, pool=5.0)
+_UPSTREAM_LIMITS = httpx.Limits(max_connections=40, max_keepalive_connections=20)
 
 
 def _get_upstream_client() -> httpx.AsyncClient:
     global _upstream_client
     if _upstream_client is None or _upstream_client.is_closed:
         _upstream_client = httpx.AsyncClient(
-            timeout=70,
+            timeout=_UPSTREAM_TIMEOUT,
+            limits=_UPSTREAM_LIMITS,
             trust_env=False,
             cookies=http.cookiejar.CookieJar(policy=_RejectAllCookiesPolicy()),
         )
@@ -378,7 +411,13 @@ async def execute(actor, grant, tool, action, args):
             if "search" not in allowed(grant, "knowledge"):
                 raise HTTPException(403)
             started = time.monotonic()
-            response = await execute(actor, grant, "knowledge", "search", dict(args, limit=10))
+            raw_depth = args.get("depth")
+            if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) and 0 <= raw_depth <= 4:
+                depth_cap = (0, 1, 3, 6, 10)[raw_depth]
+                search_limit = 1 if raw_depth == 0 else min(10, depth_cap + max(2, depth_cap // 2))
+            else:
+                search_limit = 10
+            response = await execute(actor, grant, "knowledge", "search", dict(args, limit=search_limit))
             partial = bool(response.get("partial", False))
             degraded = bool(response.get("degraded", False))
             embedding_fallback = bool(response.get("embedding_fallback", False))

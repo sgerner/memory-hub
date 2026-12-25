@@ -84,7 +84,7 @@ def test_legacy_user_version_zero_proposals_db_upgrades_atomically_and_skips_ddl
         "proposals_history_requested",
     }.issubset(indexes)
 
-    # Subsequent calls skip DDL after PRAGMA user_version check.
+    # Subsequent calls hit the per-file schema cache and skip DDL and user_version.
     orig_connect = proposals.sqlite3.connect
     statements = []
 
@@ -96,6 +96,13 @@ def test_legacy_user_version_zero_proposals_db_upgrades_atomically_and_skips_ddl
     monkeypatch.setattr(proposals.sqlite3, "connect", traced_connect)
     assert run(path, "owner", "pending", {}, {"obsidian": tmp_path})["items"][0]["id"] == "p1"
     assert run(path, "owner", "history", {}, {"obsidian": tmp_path})["items"][0]["id"] == "p2"
+    assert not any("CREATE " in sql.upper() for sql in statements)
+    assert not any("PRAGMA user_version" in sql for sql in statements)
+
+    # Clearing the cache falls back to the PRAGMA user_version fast check without DDL.
+    statements.clear()
+    proposals._INITIALIZED.clear()
+    assert run(path, "owner", "pending", {}, {"obsidian": tmp_path})["items"][0]["id"] == "p1"
     assert not any("CREATE " in sql.upper() for sql in statements)
     assert any("PRAGMA user_version" in sql for sql in statements)
 

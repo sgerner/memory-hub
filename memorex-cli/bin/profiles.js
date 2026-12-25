@@ -128,20 +128,35 @@ async function doctor(name) {
   if (process.env.MEMOREX_OFFLINE === "1") throw new Error("doctor requires a connection");
   const personal = Boolean(process.env.HUB_AGENT_URL || process.env.HUB_AGENT_TOKEN);
   const memory = Boolean(process.env.MEMOREX_URL || process.env.MEMOREX_TOKEN);
+  const checkMemory = memory || !personal;
   console.log(`Profile: ${name} (${process.env.MEMOREX_AGENT ?? "agent"} on ${process.env.MEMOREX_DEVICE ?? os.hostname()})`);
-  if (memory || !personal) {
-    const url = (process.env.MEMOREX_URL || "http://127.0.0.1:3112").replace(/\/$/, "");
-    const token = process.env.MEMOREX_TOKEN;
-    if (!token) throw new Error("set MEMOREX_TOKEN for the memory gateway");
-    await check(url, "/ready", token);
-    await check(url, "/v1/queue-status", token);
+  let memoryUrl;
+  let memoryToken;
+  if (checkMemory) {
+    memoryUrl = (process.env.MEMOREX_URL || "http://127.0.0.1:3112").replace(/\/$/, "");
+    memoryToken = process.env.MEMOREX_TOKEN;
+    if (!memoryToken) throw new Error("set MEMOREX_TOKEN for the memory gateway");
+  }
+  let personalCfg;
+  if (personal) {
+    personalCfg = hubConfig();
+  }
+  const tasks = [];
+  if (checkMemory) {
+    tasks.push(check(memoryUrl, "/ready", memoryToken));
+    tasks.push(check(memoryUrl, "/v1/queue-status", memoryToken));
+  }
+  if (personal) {
+    tasks.push(check(personalCfg.url, "/capabilities", personalCfg.token));
+  }
+  const results = await Promise.all(tasks);
+  if (checkMemory) {
     console.log("Memory gateway ready. Authenticated queue check passed.");
   }
   if (personal) {
-    const { url, token } = hubConfig();
-    const data = await check(url, "/capabilities", token);
+    const data = results.at(-1);
     if (!Array.isArray(data?.tools)) throw new Error("invalid personal gateway capabilities");
-    console.log(`Authentication: ${token ? "configured" : "not configured"}`);
+    console.log(`Authentication: ${personalCfg.token ? "configured" : "not configured"}`);
     console.log(`Capabilities: ${data.tools.map(tool => tool.name ?? tool).join(", ")}`);
   }
 }

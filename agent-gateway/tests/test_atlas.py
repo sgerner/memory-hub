@@ -852,7 +852,7 @@ def test_legacy_user_version_zero_atlas_db_upgrades_atomically_and_skips_ddl(
         "sources_time",
     }.issubset(indexes)
 
-    # Subsequent calls skip DDL and sqlite_master scans.
+    # Subsequent calls hit the per-file schema cache and skip DDL, sqlite_master, and user_version.
     orig_connect = atlas.sqlite3.connect
     statements = []
 
@@ -862,6 +862,14 @@ def test_legacy_user_version_zero_atlas_db_upgrades_atomically_and_skips_ddl(
         return conn
 
     monkeypatch.setattr(atlas.sqlite3, "connect", traced_connect)
+    assert atlas.run(path, "bob", "sources", {"category": "emails"})["items"][0]["id"] == "e1"
+    assert not any("CREATE " in sql.upper() for sql in statements)
+    assert not any("sqlite_master" in sql.lower() for sql in statements)
+    assert not any("PRAGMA user_version" in sql for sql in statements)
+
+    # Clearing the cache falls back to the PRAGMA user_version fast check without DDL.
+    statements.clear()
+    atlas._INITIALIZED.clear()
     assert atlas.run(path, "bob", "sources", {"category": "emails"})["items"][0]["id"] == "e1"
     assert not any("CREATE " in sql.upper() for sql in statements)
     assert not any("sqlite_master" in sql.lower() for sql in statements)

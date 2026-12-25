@@ -4,9 +4,11 @@ from contextlib import closing
 from datetime import date
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import time
 
 
@@ -92,24 +94,53 @@ def _rollback_quietly(db):
         pass
 
 
-def _ensure_schema(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
-        return
-    db.execute("BEGIN IMMEDIATE")
+_INIT_LOCK = threading.Lock()
+_INITIALIZED = set()
+
+
+def _file_key(path):
+    if path is None:
+        return None
     try:
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0:
-            for stmt in _SCHEMA_STATEMENTS:
-                db.execute(stmt)
-        elif version < _SCHEMA_VERSION:
-            for stmt in _INDEXES:
-                db.execute(stmt)
-        if version < _SCHEMA_VERSION:
-            db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
-        db.execute("COMMIT")
-    except BaseException:
-        _rollback_quietly(db)
-        raise
+        st = os.stat(path)
+        return (os.path.realpath(path), st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _ensure_schema(db, path=None):
+    key = _file_key(path)
+    if key is not None:
+        with _INIT_LOCK:
+            if key in _INITIALIZED:
+                return
+    with _INIT_LOCK:
+        key = _file_key(path)
+        if key is not None and key in _INITIALIZED:
+            return
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.Error:
+            pass
+        if db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
+                    for stmt in _SCHEMA_STATEMENTS:
+                        db.execute(stmt)
+                elif version < _SCHEMA_VERSION:
+                    for stmt in _INDEXES:
+                        db.execute(stmt)
+                if version < _SCHEMA_VERSION:
+                    db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+                db.execute("COMMIT")
+            except BaseException:
+                _rollback_quietly(db)
+                raise
+        key = _file_key(path)
+        if key is not None:
+            _INITIALIZED.add(key)
 
 
 def _json(value):
@@ -614,9 +645,12 @@ def _overview(db, now):
 
 def run(path, actor, action, args, *, now=None):
     now = int(time.time() if now is None else now)
-    with closing(sqlite3.connect(Path(path), timeout=8)) as db, db:
+    db_path = Path(path)
+    with closing(sqlite3.connect(db_path, timeout=8)) as db, db:
         db.row_factory = sqlite3.Row
-        _ensure_schema(db)
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA synchronous=NORMAL")
+        _ensure_schema(db, db_path)
         db.execute(
             "BEGIN IMMEDIATE"
             if action

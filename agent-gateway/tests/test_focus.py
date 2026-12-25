@@ -125,12 +125,21 @@ def test_schema_init_and_retention_deletes_are_scoped_per_action(tmp_path, monke
     assert not any("DELETE FROM seen" in s for s in pref_sql)
     assert not any("DELETE FROM impressions" in s for s in pref_sql)
 
+    # First context call already pruned seen + impressions; second call within window amortizes DELETEs.
+    ctx_cached_sql = trace_call("context", dict(query="penguin", results=hits, ms=11, session="s2"))
+    assert not any("CREATE " in s.upper() for s in ctx_cached_sql)
+    assert not any("DELETE FROM seen" in s for s in ctx_cached_sql)
+    assert not any("DELETE FROM impressions" in s for s in ctx_cached_sql)
+
+    # When pruning window resets, retention deletes remain scoped per action.
+    focus._PRUNE_STATE.clear()
     rate_sql = trace_call("rate", dict(id=first["id"], rating="helpful"))
     assert not any("CREATE " in s.upper() for s in rate_sql)
     assert not any("DELETE FROM seen" in s for s in rate_sql)
     assert any("DELETE FROM impressions" in s for s in rate_sql)
 
-    ctx_sql = trace_call("context", dict(query="penguin", results=hits, ms=12, session="s2"))
+    focus._PRUNE_STATE.clear()
+    ctx_sql = trace_call("context", dict(query="penguin", results=hits, ms=12, session="s3"))
     assert not any("CREATE " in s.upper() for s in ctx_sql)
     assert any("DELETE FROM seen" in s for s in ctx_sql)
     assert any("DELETE FROM impressions" in s for s in ctx_sql)
