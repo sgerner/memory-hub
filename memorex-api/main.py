@@ -508,9 +508,9 @@ def rerank_candidates(
         except Exception as e:
             logger.error(f"Error during reranking: {e}")
 
-    if diagnostics is not None:
-        diagnostics["reranker_applied"] = reranker_applied
-
+    grounding_dropped = 0
+    grounding_coverage_ranked = False
+    grounding_partitioned = False
     if grounding_applies and candidates and any(
         grounding_by_candidate[id(cand)][0] for cand in candidates
     ):
@@ -522,8 +522,10 @@ def rerank_candidates(
             candidates = [cand for cand in candidates if grounding_by_candidate[id(cand)][0]] + [
                 cand for cand in candidates if not grounding_by_candidate[id(cand)][0]
             ]
+            grounding_partitioned = True
         else:
             grounded = [cand for cand in candidates if grounding_by_candidate[id(cand)][0]]
+            grounding_dropped = len(candidates) - len(grounded)
             grounded.sort(
                 key=lambda item: (
                     -grounding_by_candidate[id(item)][1],
@@ -537,6 +539,13 @@ def rerank_candidates(
                 )
             )
             candidates = grounded
+            grounding_coverage_ranked = True
+
+    if diagnostics is not None:
+        diagnostics["reranker_applied"] = reranker_applied
+        diagnostics["grounding_dropped"] = grounding_dropped
+        diagnostics["grounding_coverage_ranked"] = grounding_coverage_ranked
+        diagnostics["grounding_partitioned"] = grounding_partitioned
 
     pinned_ids: set[int] = set()
     sliced = _pin_exact_names(candidates, limit, pinned_ids=pinned_ids)
@@ -549,11 +558,12 @@ def rerank_candidates(
     for cand in candidates:
         cand.pop("_exact_name", None)
     if explain and not reranker_applied:
+        ranked_by = "grounding_coverage" if grounding_coverage_ranked else "hybrid"
         for cand in sliced:
             if isinstance(cand.get("explanation"), dict):
                 cand["explanation"]["cross_encoder_score"] = None
                 cand["explanation"]["rerank_score"] = None
-                cand["explanation"]["ranked_by"] = "hybrid"
+                cand["explanation"]["ranked_by"] = ranked_by
     if explain and grounding_applies:
         for cand in sliced:
             grounded, coverage = grounding_by_candidate.get(id(cand), (False, 0.0))
@@ -4462,7 +4472,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
             response["embedding_fallback"] = True
             response["fallback_score_ceiling"] = SEARCH_TEXT_WEIGHT
         if data.explain:
-            response["explanation"] = {
+            explanation: Dict[str, Any] = {
                 "reranker_applied": bool(rerank_diag.get("reranker_applied", False)),
                 "lexical_timed_out": bool(search_diag.get("lexical_timed_out", False)),
                 "budget_timed_out": False,
@@ -4470,6 +4480,19 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                 "embedding_fallback": embedding_fallback,
                 "latency_ms": round((time.time() - started_at) * 1000, 2),
             }
+            if (
+                rerank_diag.get("grounding_coverage_ranked")
+                or rerank_diag.get("grounding_partitioned")
+                or rerank_diag.get("grounding_dropped", 0) > 0
+            ):
+                explanation["grounding_dropped"] = int(rerank_diag.get("grounding_dropped", 0))
+                explanation["grounding_coverage_ranked"] = bool(
+                    rerank_diag.get("grounding_coverage_ranked", False)
+                )
+                explanation["grounding_partitioned"] = bool(
+                    rerank_diag.get("grounding_partitioned", False)
+                )
+            response["explanation"] = explanation
         if not partial and not embedding_fallback:
             put_cached_search(cache_key, response, use_redis=use_redis_cache, categories=categories)
         return response
@@ -4802,7 +4825,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             response["embedding_fallback"] = True
             response["fallback_score_ceiling"] = SEARCH_TEXT_WEIGHT
         if data.explain:
-            response["explanation"] = {
+            explanation = {
                 "reranker_applied": bool(rerank_diag.get("reranker_applied", False)),
                 "lexical_timed_out": lexical_timed_out,
                 "budget_timed_out": budget_timed_out,
@@ -4810,6 +4833,19 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                 "embedding_fallback": embedding_fallback,
                 "latency_ms": latency_ms,
             }
+            if (
+                rerank_diag.get("grounding_coverage_ranked")
+                or rerank_diag.get("grounding_partitioned")
+                or rerank_diag.get("grounding_dropped", 0) > 0
+            ):
+                explanation["grounding_dropped"] = int(rerank_diag.get("grounding_dropped", 0))
+                explanation["grounding_coverage_ranked"] = bool(
+                    rerank_diag.get("grounding_coverage_ranked", False)
+                )
+                explanation["grounding_partitioned"] = bool(
+                    rerank_diag.get("grounding_partitioned", False)
+                )
+            response["explanation"] = explanation
         if not partial and not embedding_fallback:
             put_cached_search(cache_key, response, use_redis=use_redis_cache, categories=categories)
         return response

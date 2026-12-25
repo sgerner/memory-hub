@@ -322,3 +322,48 @@ test('omits project token when duplicating repo or trailing repo name and dedupl
 		['project: memory-hub']
 	);
 });
+
+test('provenanceTokens prefers top-level lifecycle_status and emits expired token', () => {
+	assert.deepEqual(
+		provenanceTokens({
+			category: 'documents',
+			lifecycle_status: 'expired',
+			metadata: {
+				file_path: 'reports/sprint.txt',
+				lifecycle_status: 'active',
+				retention: 'ephemeral'
+			}
+		}),
+		['file: reports/sprint.txt', 'expired']
+	);
+
+	assert.equal(
+		formatProvenance({
+			category: 'agent',
+			lifecycle_status: 'archived',
+			metadata: {
+				memory_kind: 'note',
+				lifecycle_status: 'archived',
+				retention: 'ephemeral',
+				modified_by: 'operator',
+				archive_reason: 'Closed'
+			}
+		}),
+		'note · archived by operator: Closed'
+	);
+
+	assert.equal(
+		formatProvenance({
+			category: 'agent',
+			lifecycle_status: 'forgotten',
+			metadata: {
+				memory_kind: 'note',
+				lifecycle_status: 'forgotten',
+				retention: 'ephemeral',
+				modified_by: 'operator',
+				forget_reason: 'Removed'
+			}
+		}),
+		'note · forgotten by operator: Removed'
+	);
+});

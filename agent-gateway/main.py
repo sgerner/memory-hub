@@ -613,6 +613,25 @@ def _is_duplicate_project(project: str, repo: str) -> bool:
     return False
 
 
+def _resolve_lifecycle_reason(raw_status: str, metadata: dict[str, Any] | None) -> str:
+    if not isinstance(metadata, dict):
+        return ""
+    status = _clean_provenance_string(raw_status).lower() or "active"
+    if status == "expired":
+        return ""
+    if status == "active":
+        return _clean_provenance_string(metadata.get("restore_reason"))
+    if status == "forgotten":
+        return (
+            _clean_provenance_string(metadata.get("forget_reason"))
+            or _clean_provenance_string(metadata.get("archive_reason"))
+        )
+    return (
+        _clean_provenance_string(metadata.get("archive_reason"))
+        or _clean_provenance_string(metadata.get("forget_reason"))
+    )
+
+
 def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[str]:
     if not isinstance(metadata, dict):
         return []
@@ -728,20 +747,20 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
     if related_links:
         push_token(f"related: {len(related_links)}")
 
-    raw_status = _clean_provenance_string(metadata.get("lifecycle_status")).lower() or "active"
+    effective_status = lifecycle_status_for({"metadata": metadata})
+    raw_status = _clean_provenance_string(effective_status).lower() or "active"
     status = _clip_text(raw_status, PROVENANCE_MAX_TOKEN_LEN)
-    if raw_status != "active":
-        modified_by = _clip_text(metadata.get("modified_by"), PROVENANCE_MAX_TOKEN_LEN)
-        if raw_status == "forgotten":
-            raw_reason = metadata.get("forget_reason")
-            if raw_reason is None:
-                raw_reason = metadata.get("archive_reason")
-        else:
-            raw_reason = metadata.get("archive_reason")
-            if raw_reason is None:
-                raw_reason = metadata.get("forget_reason")
-        reason = _clip_text(raw_reason, PROVENANCE_MAX_REASON_LEN)
-
+    modified_by = _clip_text(metadata.get("modified_by"), PROVENANCE_MAX_TOKEN_LEN)
+    reason = _clip_text(_resolve_lifecycle_reason(raw_status, metadata), PROVENANCE_MAX_REASON_LEN)
+    if raw_status == "expired":
+        push_token("expired")
+    elif raw_status == "active":
+        if reason:
+            if modified_by:
+                push_token(f"restored by {modified_by}: {reason}")
+            else:
+                push_token(f"restored: {reason}")
+    else:
         if modified_by and reason:
             push_token(f"{status} by {modified_by}: {reason}")
         elif reason:
@@ -781,16 +800,27 @@ def _compact_history_item(row: dict[str, Any]) -> dict[str, Any]:
     title, body = summary_parts(row)
     text = f"{str(title)[:90]}: {body}" if title and title != body else str(body)
     summary = " ".join(text.split())
-    return {
+    lifecycle_status = lifecycle_status_for(row)
+    item: dict[str, Any] = {
         "category": category,
         "id": memory_id,
-        "lifecycle_status": lifecycle_status_for(row),
+        "lifecycle_status": lifecycle_status,
         "recorded_at": format_memory_date(meta),
         "summary": summary if len(summary) <= 260 else summary[:259] + "…",
         "provenance": format_provenance(category, meta),
         "supersedes": _linked_memory_ref(category, meta, "supersedes_category", "supersedes_id"),
         "superseded_by": _linked_memory_ref(category, meta, "superseded_by_category", "superseded_by_id"),
     }
+    created_by = _clean_provenance_string(meta.get("created_by"))
+    if created_by:
+        item["created_by"] = created_by
+    modified_by = _clean_provenance_string(meta.get("modified_by"))
+    if modified_by:
+        item["modified_by"] = modified_by
+    lifecycle_reason = _resolve_lifecycle_reason(lifecycle_status, meta)
+    if lifecycle_reason:
+        item["lifecycle_reason"] = lifecycle_reason
+    return item
 
 
 def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[str, Any]:
@@ -1036,8 +1066,17 @@ def _estimate_json_chars(value: Any) -> int:
     return len(str(value)) + 2
 
 
-def lifecycle_status_for(memory: dict[str, Any]) -> str:
-    return (memory.get("metadata") or {}).get("lifecycle_status") or "active"
+def lifecycle_status_for(memory: dict[str, Any], *, now: float | None = None) -> str:
+    raw = (memory.get("metadata") or {}).get("lifecycle_status")
+    stored = raw.strip() if isinstance(raw, str) else raw
+    status_value = stored or "active"
+    if (
+        isinstance(status_value, str)
+        and status_value.lower() == "active"
+        and is_expired_ephemeral(memory, now=now)
+    ):
+        return "expired"
+    return status_value
 
 
 def is_expired_ephemeral(memory: dict[str, Any], *, now: float | None = None) -> bool:
@@ -1065,7 +1104,7 @@ def is_expired_ephemeral(memory: dict[str, Any], *, now: float | None = None) ->
 
 
 def is_inactive_memory(memory: dict[str, Any], *, now: float | None = None) -> bool:
-    return lifecycle_status_for(memory) != "active" or is_expired_ephemeral(memory, now=now)
+    return lifecycle_status_for(memory, now=now) != "active"
 
 
 def protect_mail_identity(category: str, metadata: dict[str, Any]) -> None:
@@ -1233,6 +1272,23 @@ class MemoryService:
                         2,
                     ),
                 }
+                if any("grounding_coverage_ranked" in exp for exp in fallback_explanations):
+                    top_explanation["grounding_coverage_ranked"] = any(
+                        bool(exp.get("grounding_coverage_ranked")) for exp in fallback_explanations
+                    )
+                if any("grounding_partitioned" in exp for exp in fallback_explanations):
+                    top_explanation["grounding_partitioned"] = any(
+                        bool(exp.get("grounding_partitioned")) for exp in fallback_explanations
+                    )
+                grounding_drop_values = [
+                    exp["grounding_dropped"]
+                    for exp in fallback_explanations
+                    if isinstance(exp.get("grounding_dropped"), int)
+                    and not isinstance(exp.get("grounding_dropped"), bool)
+                    and exp["grounding_dropped"] >= 0
+                ]
+                if grounding_drop_values:
+                    top_explanation["grounding_dropped"] = sum(grounding_drop_values)
             rows.sort(key=lambda row: (
                 row.get("rerank_score") is not None,
                 0.0 if row.get("rerank_score") is None else row["rerank_score"],
@@ -1281,18 +1337,15 @@ class MemoryService:
         def format_hit(candidate: dict[str, Any]) -> dict[str, Any]:
             if request.compact:
                 return compact_hit(candidate, include_explanation=request.explain)
-            formatted = candidate
-            if (not request.explain and "explanation" in formatted) or "exact_name_pinned" in formatted:
-                formatted = dict(formatted)
-                if not request.explain:
-                    formatted.pop("explanation", None)
-                formatted.pop("exact_name_pinned", None)
+            formatted = dict(candidate)
+            if not request.explain:
+                formatted.pop("explanation", None)
+            formatted.pop("exact_name_pinned", None)
             if request.document_max_chars is not None:
                 doc = formatted.get("document")
                 if isinstance(doc, str) and len(doc) > request.document_max_chars:
-                    if formatted is candidate:
-                        formatted = dict(formatted)
                     formatted["document"] = doc[:request.document_max_chars]
+            formatted["lifecycle_status"] = lifecycle_status_for(formatted)
             return formatted
 
         for row in rows:
@@ -1376,6 +1429,14 @@ class MemoryService:
             response["embedding_fallback"] = True
         if request.explain:
             explanation = dict(top_explanation) if top_explanation is not None else {}
+            raw_grounding_dropped = explanation.pop("grounding_dropped", None)
+            if (
+                dropped is not None
+                and isinstance(raw_grounding_dropped, int)
+                and not isinstance(raw_grounding_dropped, bool)
+                and raw_grounding_dropped >= 0
+            ):
+                dropped["ungrounded"] = raw_grounding_dropped
             scope: dict[str, Any] = {
                 "profile": request.profile,
                 "categories": list(categories),
@@ -1435,7 +1496,9 @@ class MemoryService:
         memories = []
         for memory in result.get("memories", []):
             if include_inactive or not is_inactive_memory(memory):
-                memories.append({"category": category, **memory})
+                record = {"category": category, **memory}
+                record["lifecycle_status"] = lifecycle_status_for(record)
+                memories.append(record)
         return {
             "memories": memories,
             "category": category,
@@ -1498,7 +1561,9 @@ class MemoryService:
         else:
             result = await self.backend.get(f"/memories/{encoded_category}/{encoded_memory_id}")
         memory = result.get("memory") or {}
-        return {"category": category, **memory}
+        record = {"category": category, **memory}
+        record["lifecycle_status"] = lifecycle_status_for(record)
+        return record
 
     async def history(
         self,
@@ -1809,7 +1874,11 @@ class MemoryService:
                 except (HTTPException, httpx.HTTPError):
                     return {"memories": [], "loaded": 0, "error": "unavailable"}
 
-            memories = [{"category": category, **memory} for memory in result.get("memories", [])]
+            memories = []
+            for memory in result.get("memories", []):
+                record = {"category": category, **memory}
+                record["lifecycle_status"] = lifecycle_status_for(record)
+                memories.append(record)
             return {"memories": memories, "loaded": len(memories)}
 
         results = await asyncio.gather(
@@ -1872,6 +1941,15 @@ class MemoryService:
         )
 
     async def restore(self, category: str, memory_id: str, request: LifecycleReason) -> dict[str, Any]:
+        memory = await self.get_memory(category, memory_id, include_document=False)
+        if is_expired_ephemeral(memory):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Memory {category}/{memory_id} is an expired ephemeral memory and cannot be restored "
+                    "in place; store a new memory or supersede it with a longer retention tier"
+                ),
+            )
         return await self._set_lifecycle(
             category,
             memory_id,
@@ -2277,7 +2355,7 @@ async def memory_forget(
 async def memory_restore(
     category: str, memory_id: str, reason: str, source_agent: str = "unknown"
 ) -> dict[str, Any]:
-    """Restore an archived or forgotten memory back to active recall while retaining its audit history. Superseded memories cannot be restored in place; inspect or supersede the active replacement instead."""
+    """Restore an archived or forgotten memory back to active recall while retaining its audit history. Superseded and expired ephemeral memories cannot be restored in place; store a new memory or supersede with a longer retention tier instead."""
     require_category(category)
     require_memory_id(memory_id)
     return await service.restore(
