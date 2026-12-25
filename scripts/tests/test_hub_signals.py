@@ -226,3 +226,48 @@ def test_indexed_uses_sargable_active_lifecycle_predicate(db):
     code_no_lc = [q for q in no_lifecycle_queries if "FROM memory_code" in q]
     assert len(code_no_lc) == 1
     assert "lifecycle_status" not in code_no_lc[0]
+
+
+def test_atlas_batches_project_lookups_across_400_source_chunks(db):
+    items = []
+    for i in range(425):
+        items.append(
+            dict(
+                category="obsidian",
+                id=f"src-{i}",
+                title=f"Memo {i}",
+                text="Routine update.",
+                occurred_at=(NOW - timedelta(days=2)).isoformat(),
+                projects=["Alpha", "Beta"] if i in (0, 424) else [f"P{i % 5}"],
+            )
+        )
+    atlas.ingest_batch(db, "test", items)
+
+    # Link a chronicle decision transition to the last chunk source (src-424).
+    for sid, days, value in [("src-424", 40, "weekly"), ("src-424", 1, "daily")]:
+        at = (NOW - timedelta(days=days)).isoformat()
+        chronicle.run(
+            db,
+            "owner",
+            "assert",
+            dict(
+                kind="decision",
+                subject="Alpha",
+                predicate="Cadence",
+                value=value,
+                source={"category": "obsidian", "id": sid},
+                valid_from=at,
+                recorded_at=at,
+            ),
+        )
+
+    gaps = set()
+    sources, changes = signals._atlas(db, NOW, gaps)
+    assert not gaps
+    assert len(sources) == 425
+    assert sources["obsidian:src-0"].projects == ("Alpha", "Beta")
+    assert sources["obsidian:src-424"].projects == ("Alpha", "Beta")
+    assert sources["obsidian:src-1"].projects == ("P1",)
+    assert len(changes) == 1
+    assert changes[0].ref == "obsidian:src-424"
+    assert changes[0].projects == ("Alpha", "Beta")

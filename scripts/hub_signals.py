@@ -92,20 +92,18 @@ def _atlas(path, now, gaps):
     # Use the existing schema without initializing, repairing or migrating a store.
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         db.execute("BEGIN")
+        pending = []
         for category in CATEGORIES:
             horizon = LOOKBACK if category in ("agent", "documents", "obsidian") else FRESH
             rows = db.execute("""
-                SELECT s.id,s.occurred_at,s.title,substr(s.text,1,5000),
-                  (SELECT json_group_array(e.name) FROM source_entities l
-                   JOIN entities e ON e.id=l.entity_id WHERE l.category=s.category
-                   AND l.source_id=s.id AND l.type='project')
+                SELECT s.id,s.occurred_at,s.title,substr(s.text,1,5000)
                 FROM sources s WHERE s.category=? AND s.occurred_at>=? AND s.occurred_at<=?
                   AND (s.category!='code' OR s.title LIKE 'Title: Issue #%'
                        OR s.title LIKE 'Title: Pull Request #%' OR s.title LIKE 'Issue #%'
                        OR s.title LIKE 'Pull Request #%')
                 ORDER BY s.occurred_at DESC,s.id LIMIT ?
             """, (category, (now-horizon).isoformat(), now.isoformat(), ATLAS_LIMIT+1))
-            for idx, (sid, at, title, text, projects) in enumerate(rows):
+            for idx, (sid, at, title, text) in enumerate(rows):
                 if idx == ATLAS_LIMIT:
                     gaps.add(category)
                     break
@@ -113,9 +111,25 @@ def _atlas(path, now, gaps):
                     continue
                 if category == "code" and not re.match(r"^(?:Title: )?(?:Issue|Pull Request) #\d+", title):
                     continue  # A file excerpt alone proves neither its identity nor its contents.
-                ref = f"{category}:{sid}"
-                sources[ref] = Source(ref, _time(at), _clean(title)[:180],
-                                      tuple(_lines(category, text)), tuple(json.loads(projects)))
+                pending.append((category, sid, at, title, text))
+        projects_by_key = {}
+        keys = list(dict.fromkeys((category, sid) for category, sid, *_ in pending))
+        for start in range(0, len(keys), 400):
+            chunk = keys[start:start+400]
+            marks = ",".join("(?,?)" for _ in chunk)
+            flat = [part for pair in chunk for part in pair]
+            for category, sid, name in db.execute(f"""
+                SELECT l.category,l.source_id,e.name
+                FROM source_entities l JOIN entities e ON e.id=l.entity_id
+                WHERE (l.category,l.source_id) IN (VALUES {marks}) AND l.type='project'
+                ORDER BY l.category,l.source_id,l.entity_id
+            """, flat):
+                projects_by_key.setdefault((category, sid), []).append(name)
+        for category, sid, at, title, text in pending:
+            ref = f"{category}:{sid}"
+            sources[ref] = Source(ref, _time(at), _clean(title)[:180],
+                                  tuple(_lines(category, text)),
+                                  tuple(projects_by_key.get((category, sid), ())))
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='chronicle_assertions'").fetchone():
             return sources, changes
         rows = db.execute("""

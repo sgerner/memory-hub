@@ -491,7 +491,7 @@ def test_read_actions_use_constant_selects_and_skip_redundant_ddl(
         ("projects", {}, 3),
         ("timeline", {}, 4),
         ("timeline", {"person": "Person 000"}, 5),
-        ("opportunities", {}, 15),
+        ("opportunities", {}, 16),
     ]
     for action, base_args, max_selects in cases:
         res10, sel10, ddl10 = _trace_run(
@@ -848,6 +848,7 @@ def test_legacy_user_version_zero_atlas_db_upgrades_atomically_and_skips_ddl(
         "records_kind_time",
         "sources_category_time",
         "entities_active_name",
+        "alias_type_entity",
         "records_time",
         "sources_time",
     }.issubset(indexes)
@@ -874,6 +875,76 @@ def test_legacy_user_version_zero_atlas_db_upgrades_atomically_and_skips_ddl(
     assert not any("CREATE " in sql.upper() for sql in statements)
     assert not any("sqlite_master" in sql.lower() for sql in statements)
     assert any("PRAGMA user_version" in sql for sql in statements)
+
+
+def test_user_version_one_atlas_db_upgrades_to_v2_with_alias_covering_index(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "v1_atlas.sqlite"
+    v1_schema = """
+      CREATE TABLE sources(
+        category TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
+        url TEXT, occurred_at TEXT NOT NULL, ingested_by TEXT NOT NULL, ingested_at TEXT NOT NULL,
+        PRIMARY KEY(category,id));
+      CREATE TABLE entities(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, name TEXT NOT NULL,
+        normalized TEXT NOT NULL, merged_into INTEGER REFERENCES entities(id),
+        created_from_category TEXT, created_from_id TEXT,
+        UNIQUE(type,normalized));
+      CREATE TABLE aliases(
+        type TEXT NOT NULL, normalized TEXT NOT NULL, alias TEXT NOT NULL,
+        entity_id INTEGER NOT NULL REFERENCES entities(id), PRIMARY KEY(type,normalized));
+      CREATE TABLE source_entities(
+        category TEXT NOT NULL, source_id TEXT NOT NULL, type TEXT NOT NULL,
+        entity_id INTEGER NOT NULL REFERENCES entities(id),
+        PRIMARY KEY(category,source_id,type,entity_id),
+        FOREIGN KEY(category,source_id) REFERENCES sources(category,id) ON DELETE CASCADE);
+      CREATE TABLE records(
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
+        occurred_at TEXT NOT NULL, created_by TEXT NOT NULL,
+        source_category TEXT, source_id TEXT,
+        FOREIGN KEY(source_category,source_id) REFERENCES sources(category,id) ON DELETE SET NULL);
+      CREATE TABLE record_entities(
+        record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+        type TEXT NOT NULL, entity_id INTEGER NOT NULL REFERENCES entities(id),
+        PRIMARY KEY(record_id,type,entity_id));
+      CREATE INDEX alias_entity ON aliases(entity_id);
+      CREATE INDEX linked_entity ON source_entities(entity_id,type);
+      CREATE INDEX sources_time ON sources(occurred_at);
+      CREATE INDEX records_time ON records(occurred_at);
+      CREATE INDEX record_linked_entity ON record_entities(entity_id,type);
+      CREATE INDEX records_source ON records(source_category,source_id);
+      CREATE INDEX entities_created_from ON entities(created_from_category,created_from_id);
+      CREATE INDEX records_kind_time ON records(kind, occurred_at DESC, id);
+      CREATE INDEX sources_category_time ON sources(category, occurred_at DESC, id);
+    """
+    with sqlite3.connect(path) as db:
+        db.executescript(v1_schema)
+        db.execute(
+            "INSERT INTO entities(type,name,normalized) VALUES('person','Riley','riley')"
+        )
+        db.execute("PRAGMA user_version = 1")
+        indexes_before = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            )
+        }
+    assert "alias_type_entity" not in indexes_before
+    assert "entities_active_name" not in indexes_before
+
+    people = atlas.run(path, "bob", "people", {})["items"]
+    assert [person["name"] for person in people] == ["Riley"]
+
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        indexes_after = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            )
+        }
+    assert {"alias_type_entity", "entities_active_name"}.issubset(indexes_after)
 
 
 def test_atlas_migration_rolls_back_cleanly_on_failure(tmp_path, monkeypatch):
@@ -967,6 +1038,22 @@ def test_atlas_list_queries_use_composite_and_partial_indexes_without_temp_btree
             "entities_active_name",
             "entities",
         ),
+        (
+            "aliases_by_type_entity",
+            "SELECT entity_id,normalized,alias FROM aliases "
+            "WHERE type=? AND entity_id IN (?,?) ORDER BY entity_id,alias COLLATE NOCASE",
+            ("person", 1, 2),
+            "COVERING INDEX alias_type_entity",
+            "aliases",
+        ),
+        (
+            "source_entity_counts",
+            "SELECT entity_id,COUNT(*) FROM source_entities "
+            "WHERE type=? AND entity_id IN (?,?) GROUP BY entity_id",
+            ("person", 1, 2),
+            "COVERING INDEX linked_entity",
+            "source_entities",
+        ),
     ]
 
     with sqlite3.connect(path) as db:
@@ -979,6 +1066,8 @@ def test_atlas_list_queries_use_composite_and_partial_indexes_without_temp_btree
             assert expected_index in joined, f"{label}: {joined}"
             assert "USE TEMP B-TREE" not in joined.upper(), f"{label}: {joined}"
             assert f"SCAN {table}" not in joined, f"{label}: {joined}"
+            if label == "aliases_by_type_entity":
+                assert "sqlite_autoindex_aliases_1" not in joined, f"{label}: {joined}"
 
 
 

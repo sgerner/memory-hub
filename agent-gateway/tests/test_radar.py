@@ -1894,3 +1894,74 @@ def test_migrate_upgrades_v1_idempotently_and_rejects_missing_or_newer(tmp_path)
         radar.migrate(v1_db)
     with sqlite3.connect(v1_db) as conn:
         assert conn.execute("PRAGMA user_version").fetchone() == (newer,)
+
+
+def test_ranked_pending_builds_public_items_lazily(db, monkeypatch):
+    items = [
+        mail(
+            str(i),
+            f"Please review proposal {i}" + (" urgent today." if i < 3 else "."),
+            thread_id=str(i),
+            occurred_at=f"2026-12-16T10:{i:02d}Z",
+        )
+        for i in range(20)
+    ]
+    radar.run(db, "a", "scan", {"items": items, "now": "2026-12-17T10:00Z"})
+    # Mark two items expired via created_at older than STALE_PENDING_DAYS.
+    with sqlite3.connect(db) as conn:
+        stale_ts = int(
+            (
+                radar.datetime(2026, 12, 17, 10, 0, tzinfo=radar.timezone.utc)
+                - radar.timedelta(days=radar.STALE_PENDING_DAYS + 5)
+            ).timestamp()
+        )
+        conn.execute(
+            "UPDATE radar_items SET created_at=? WHERE title IN (?, ?)",
+            (
+                stale_ts,
+                "Please review proposal 18.",
+                "Please review proposal 19.",
+            ),
+        )
+        conn.commit()
+
+    ref_now = radar._now({"now": "2026-12-17T10:00Z"})
+    full = radar.run(db, "a", "inbox", {"limit": 20, "now": "2026-12-17T10:00Z"})
+    assert full["total"] == 18
+    assert full["expired"] == 2
+    expected_top3 = full["items"][:3]
+    expected_after_exclude = full["items"][1:4]
+
+    orig_public_item = radar._public_item
+    calls = []
+
+    def counting_public_item(*args, **kwargs):
+        calls.append(args[0][0])
+        return orig_public_item(*args, **kwargs)
+
+    monkeypatch.setattr(radar, "_public_item", counting_public_item)
+
+    limited = radar.run(db, "a", "inbox", {"limit": 3, "now": "2026-12-17T10:00Z"})
+    assert limited["items"] == expected_top3
+    assert limited["total"] == 18
+    assert limited["expired"] == 2
+    assert len(calls) == 3
+
+    calls.clear()
+    exclude = {expected_top3[0]["id"]: expected_top3[0]["revision"]}
+    with sqlite3.connect(db) as conn:
+        page, active, expired = radar._ranked_pending(
+            conn, ref_now, 3, exclude=exclude
+        )
+    assert page == expected_after_exclude
+    assert active == 18
+    assert expired == 2
+    assert len(calls) == 4
+
+    calls.clear()
+    with sqlite3.connect(db) as conn:
+        empty_page, active, expired = radar._ranked_pending(conn, ref_now, 0)
+    assert empty_page == []
+    assert active == 18
+    assert expired == 2
+    assert len(calls) == 0

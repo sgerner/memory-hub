@@ -892,6 +892,8 @@ def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolid
         1 for row in rows if _expired(row[4], row[3], reference_now)
     )
     active_total = len(rows) - expired_total
+    if limit <= 0:
+        return [], active_total, expired_total
     visible = [
         row
         for row in rows
@@ -926,19 +928,28 @@ def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolid
                 -group_score,
                 -canonical[4],
                 canonical[0],
-                _public_item(
-                    canonical,
-                    evidence,
-                    reference_now,
-                    score=group_score,
-                    duplicate_ids=[member[0] for member in group[1:]],
-                ),
+                canonical,
+                evidence,
+                group_score,
+                group,
             )
         )
     merged.sort(key=lambda entry: entry[:4])
-    if exclude:
-        merged = [entry for entry in merged if exclude.get(entry[3]) != entry[4]["revision"]]
-    return [entry[4] for entry in merged[:limit]], active_total, expired_total
+    page = []
+    for _, _, _, canonical_id, canonical, evidence, group_score, group in merged:
+        item = _public_item(
+            canonical,
+            evidence,
+            reference_now,
+            score=group_score,
+            duplicate_ids=[member[0] for member in group[1:]],
+        )
+        if exclude and exclude.get(canonical_id) == item["revision"]:
+            continue
+        page.append(item)
+        if len(page) >= limit:
+            break
+    return page, active_total, expired_total
 
 
 def _due(db, now, limit):
