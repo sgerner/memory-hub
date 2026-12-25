@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { invalidate } from '$app/navigation';
 	import type { WorkDraft } from '$lib/radar-work';
 	import { contextualActionLabel } from '$lib/a11y-links';
 	import { createPersonalEnhancer } from '$lib/personal-enhance';
@@ -15,7 +16,7 @@
 		? draft : undefined);
 	const label = $derived(item ? 'Edit tracked work' : 'Add goal');
 	const time = $derived(item?.due_date?.slice(11));
-	const enhanceEditor = createPersonalEnhancer();
+	const enhanceEditor = createPersonalEnhancer({ invalidate });
 </script>
 
 <details open={Boolean(previous)} class="my-3 text-sm">

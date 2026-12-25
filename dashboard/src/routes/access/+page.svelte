@@ -1,7 +1,4 @@
 <script lang="ts">
-	import { prefersReducedMotion } from 'svelte/motion';
-	import { fade, fly } from 'svelte/transition';
-
 	let { data } = $props();
 	let copiedId = $state<string | null>(null);
 	let copyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -127,7 +124,7 @@ Available tools:
 	<title>Access — Memory Hub</title>
 </svelte:head>
 
-<main id="main-content" tabindex="-1" class="mx-auto w-full max-w-5xl min-w-0" in:fade={{ duration: prefersReducedMotion.current ? 0 : 180 }}>
+<main id="main-content" tabindex="-1" class="mx-auto w-full max-w-5xl min-w-0">
 	<span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
 		{copyError || copiedAnnouncement}
 	</span>
@@ -148,7 +145,6 @@ Available tools:
 	<section
 		class="mt-12 border-t border-surface-800 pt-8"
 		aria-labelledby="origin-heading"
-		in:fly={{ y: prefersReducedMotion.current ? 0 : 8, duration: prefersReducedMotion.current ? 0 : 200, delay: prefersReducedMotion.current ? 0 : 40 }}
 	>
 		<div class="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
 			<div class="min-w-0">
@@ -166,7 +162,6 @@ Available tools:
 	<section
 		class="mt-12 border-t border-surface-800 pt-8"
 		aria-labelledby="token-heading"
-		in:fly={{ y: prefersReducedMotion.current ? 0 : 8, duration: prefersReducedMotion.current ? 0 : 200, delay: prefersReducedMotion.current ? 0 : 80 }}
 	>
 		<div class="flex flex-wrap items-start justify-between gap-4">
 			<div class="min-w-0">
@@ -212,8 +207,8 @@ Available tools:
 	<section class="mt-16" aria-labelledby="integrations-heading">
 		<h2 id="integrations-heading" class="text-sm font-medium uppercase tracking-wider text-surface-300">Integration Methods</h2>
 		<div class="mt-8 grid grid-cols-1 gap-10 md:grid-cols-3">
-			{#each integrations as intg, i}
-				<article class="min-w-0" in:fly={{ y: prefersReducedMotion.current ? 0 : 10, duration: prefersReducedMotion.current ? 0 : 200, delay: prefersReducedMotion.current ? 0 : 100 + i * 50 }}>
+			{#each integrations as intg}
+				<article class="min-w-0">
 					<div class="flex items-center justify-between gap-3">
 						<span aria-hidden="true" class="font-mono text-sm font-semibold text-surface-500">{intg.num}</span>
 						<span class="badge {intg.accent === 'primary' ? 'preset-tonal-primary' : intg.accent === 'secondary' ? 'preset-tonal-secondary' : 'preset-tonal-tertiary'}">{intg.badge}</span>
@@ -255,7 +250,6 @@ Available tools:
 	<!-- System prompt + lifecycle rules -->
 	<section
 		class="mt-16 grid grid-cols-1 gap-12 border-t border-surface-800 pt-12 lg:grid-cols-2"
-		in:fly={{ y: prefersReducedMotion.current ? 0 : 8, duration: prefersReducedMotion.current ? 0 : 200, delay: prefersReducedMotion.current ? 0 : 250 }}
 	>
 		<div class="min-w-0">
 			<p class="text-sm font-medium uppercase tracking-wider text-surface-300">System Instructions</p>

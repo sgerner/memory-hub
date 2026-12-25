@@ -25,7 +25,7 @@ registerHooks({
 	}
 });
 
-const { loadObservability } = await import('./observability');
+const { clearObservabilityCache, loadObservability } = await import('./observability');
 
 describe('loadObservability', () => {
 	const originalConsoleError = console.error;
@@ -35,11 +35,13 @@ describe('loadObservability', () => {
 	});
 
 	after(async () => {
+		clearObservabilityCache();
 		console.error = originalConsoleError;
 		await rm(tempRoot, { recursive: true, force: true });
 	});
 
 	it('isolates corrupt JSON worker files while preserving healthy workers and migration fallback', async () => {
+		clearObservabilityCache();
 		await writeFile(
 			join(statusDir, 'docs-worker.json'),
 			JSON.stringify({ service: 'docs-worker', status: 'idle' }),
@@ -71,6 +73,7 @@ describe('loadObservability', () => {
 			return;
 		}
 
+		clearObservabilityCache();
 		const lockedFile = join(statusDir, 'github-worker.json');
 		await writeFile(
 			lockedFile,
@@ -87,5 +90,28 @@ describe('loadObservability', () => {
 		} finally {
 			await chmod(lockedFile, 0o600);
 		}
+	});
+
+	it('caches observability results for 3 seconds and refreshes after clearObservabilityCache', async () => {
+		clearObservabilityCache();
+		await writeFile(
+			join(statusDir, 'docs-worker.json'),
+			JSON.stringify({ service: 'docs-worker', status: 'idle' }),
+			'utf-8'
+		);
+		const first = await loadObservability();
+		assert.equal(first.find((card) => card.label === 'Docs worker')?.data?.status, 'idle');
+
+		await writeFile(
+			join(statusDir, 'docs-worker.json'),
+			JSON.stringify({ service: 'docs-worker', status: 'running' }),
+			'utf-8'
+		);
+		const cached = await loadObservability();
+		assert.equal(cached.find((card) => card.label === 'Docs worker')?.data?.status, 'idle');
+
+		clearObservabilityCache();
+		const refreshed = await loadObservability();
+		assert.equal(refreshed.find((card) => card.label === 'Docs worker')?.data?.status, 'running');
 	});
 });

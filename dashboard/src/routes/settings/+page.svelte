@@ -7,7 +7,6 @@
 	import { toDomIdSlug } from '$lib/dom-id';
 	import {
 		buildSettingsBrowseHref,
-		hasAnyBrowserQueryParam,
 		normalizeBrowserPath,
 		resolveBrowserPathFromUrl,
 		shouldInterceptBrowseClick,
@@ -43,6 +42,15 @@
 	let documentSourceRemoveEls = $state<Record<string, HTMLButtonElement | undefined>>({});
 	let documentsIngestionHeadingEl = $state<HTMLHeadingElement | undefined>();
 	const browserRequestIds: Record<BrowserRoot, number> = { documents: 0, obsidian: 0 };
+	const browserControllers: Record<BrowserRoot, AbortController | null> = {
+		documents: null,
+		obsidian: null
+	};
+
+	function abortBrowserRequest(root: BrowserRoot) {
+		browserControllers[root]?.abort();
+		browserControllers[root] = null;
+	}
 
 	const documentBrowser = $derived(loadedBrowsers.documents ?? data.documentBrowser);
 	const obsidianBrowser = $derived(loadedBrowsers.obsidian ?? data.obsidianBrowser);
@@ -166,6 +174,9 @@
 		limit?: number,
 		focusHeading = false
 	) {
+		abortBrowserRequest(root);
+		const controller = new AbortController();
+		browserControllers[root] = controller;
 		const requestId = ++browserRequestIds[root];
 		loadingBrowsers[root] = true;
 		const params = new URLSearchParams({
@@ -178,7 +189,9 @@
 		}
 
 		try {
-			const response = await fetch(`/settings/browse?${params.toString()}`);
+			const response = await fetch(`/settings/browse?${params.toString()}`, {
+				signal: controller.signal
+			});
 			if (!response.ok) {
 				throw new Error(`Could not load directories (${response.status}).`);
 			}
@@ -187,6 +200,12 @@
 				loadedBrowsers[root] = payload;
 			}
 		} catch (error) {
+			if (
+				(error instanceof DOMException && error.name === 'AbortError') ||
+				controller.signal.aborted
+			) {
+				return;
+			}
 			if (requestId === browserRequestIds[root]) {
 				const current = root === 'documents' ? documentBrowser : obsidianBrowser;
 				loadedBrowsers[root] = {
@@ -199,6 +218,9 @@
 				};
 			}
 		} finally {
+			if (browserControllers[root] === controller) {
+				browserControllers[root] = null;
+			}
 			if (requestId === browserRequestIds[root]) {
 				loadingBrowsers[root] = false;
 			}
@@ -247,6 +269,7 @@
 			serverBrowser.currentPath === desiredPath &&
 			serverBrowser.error === null
 		) {
+			abortBrowserRequest(root);
 			browserRequestIds[root] += 1;
 			loadingBrowsers[root] = false;
 			loadedBrowsers[root] = null;
@@ -257,18 +280,24 @@
 
 	function syncBrowsersToUrl(nextUrl: URL) {
 		currentUrl = nextUrl;
-		if (hasAnyBrowserQueryParam(nextUrl) && !openSections.includes('sources')) {
+		const hasDocs = nextUrl.searchParams.has('docs_path');
+		const hasObsidian = nextUrl.searchParams.has('obsidian_path');
+		if ((hasDocs || hasObsidian) && !openSections.includes('sources')) {
 			openSections = [...openSections, 'sources'];
 		}
 		if (openSections.includes('sources')) {
-			syncBrowserToPath(
-				'documents',
-				resolveBrowserPathFromUrl(nextUrl, 'documents', defaultDocumentPath)
-			);
-			syncBrowserToPath(
-				'obsidian',
-				resolveBrowserPathFromUrl(nextUrl, 'obsidian', defaultObsidianPath)
-			);
+			if (hasDocs || documentBrowser.loaded) {
+				syncBrowserToPath(
+					'documents',
+					resolveBrowserPathFromUrl(nextUrl, 'documents', defaultDocumentPath)
+				);
+			}
+			if (hasObsidian || obsidianBrowser.loaded) {
+				syncBrowserToPath(
+					'obsidian',
+					resolveBrowserPathFromUrl(nextUrl, 'obsidian', defaultObsidianPath)
+				);
+			}
 		}
 	}
 
@@ -323,14 +352,13 @@
 	});
 
 	onMount(() => {
-		if (data.documentBrowser.loaded || data.obsidianBrowser.loaded) {
-			ensureBrowsersLoaded();
-		}
 		const handlePopState = () => {
 			syncBrowsersToUrl(new URL(window.location.href));
 		};
 		window.addEventListener('popstate', handlePopState);
 		return () => {
+			abortBrowserRequest('documents');
+			abortBrowserRequest('obsidian');
 			window.removeEventListener('popstate', handlePopState);
 		};
 	});
@@ -770,6 +798,12 @@
 
 							{#if loadingBrowsers.documents && !documentBrowser.loaded}
 								<p class="mt-3 text-sm text-surface-300" role="status">Loading directories…</p>
+							{:else if !documentBrowser.loaded}
+								<button
+									type="button"
+									class="btn btn-sm preset-tonal-surface mt-3"
+									onclick={() => fetchBrowser('documents', resolveBrowserPathFromUrl(currentUrl, 'documents', defaultDocumentPath), 0, documentBrowser.limit)}
+								>Load directories</button>
 							{/if}
 
 							<nav aria-label="Documents browser" class="mt-4 flex flex-wrap items-center gap-1.5 text-sm">
@@ -883,6 +917,12 @@
 
 							{#if loadingBrowsers.obsidian && !obsidianBrowser.loaded}
 								<p class="mt-3 text-sm text-surface-300" role="status">Loading directories…</p>
+							{:else if !obsidianBrowser.loaded}
+								<button
+									type="button"
+									class="btn btn-sm preset-tonal-surface mt-3"
+									onclick={() => fetchBrowser('obsidian', resolveBrowserPathFromUrl(currentUrl, 'obsidian', defaultObsidianPath), 0, obsidianBrowser.limit)}
+								>Load directories</button>
 							{/if}
 
 							<nav aria-label="Obsidian browser" class="mt-4 flex flex-wrap items-center gap-1.5 text-sm">

@@ -22,20 +22,31 @@ export {
 
 const gatewayUrl = (env.MEMORY_GATEWAY_URL ?? 'http://memory-agent-gateway:3112').replace(/\/$/, '');
 
+const DEFAULT_GATEWAY_TIMEOUT_MS = 15_000;
+
+export type GatewayRequestInit = RequestInit & {
+	timeoutMs?: number;
+};
+
 async function requestJson<T>(
 	path: string,
-	options: RequestInit,
+	options: GatewayRequestInit,
 	token: string
 ): Promise<T> {
 	assertSafeGatewayPath(path);
+	const { timeoutMs = DEFAULT_GATEWAY_TIMEOUT_MS, headers: extraHeaders, signal, ...fetchOptions } = options;
+	const headers = new Headers(extraHeaders);
+	if (!headers.has('Authorization')) {
+		headers.set('Authorization', `Bearer ${token}`);
+	}
+	if (fetchOptions.body !== undefined && !headers.has('Content-Type')) {
+		headers.set('Content-Type', 'application/json');
+	}
 	const response = await fetch(`${gatewayUrl}${path}`, {
-		...options,
+		...fetchOptions,
 		redirect: 'error',
-		headers: {
-			Authorization: `Bearer ${token}`,
-			'Content-Type': 'application/json',
-			...options.headers
-		}
+		signal: signal ?? AbortSignal.timeout(timeoutMs),
+		headers
 	});
 	if (!response.ok) {
 		let detail = `Gateway request failed (${response.status})`;
@@ -52,7 +63,7 @@ async function requestJson<T>(
 
 export async function gateway<T>(
 	path: string,
-	options: RequestInit = {}
+	options: GatewayRequestInit = {}
 ): Promise<T> {
 	const token = env.MEMORY_GATEWAY_TOKEN;
 	if (!token) {
@@ -67,7 +78,7 @@ export async function gateway<T>(
  */
 export async function mailGateway<T>(
 	path: string,
-	options: RequestInit = {}
+	options: GatewayRequestInit = {}
 ): Promise<T> {
 	const token = env.MEMORY_MAIL_ADMIN_TOKEN;
 	if (!token) {

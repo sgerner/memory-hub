@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
-	import { page } from '$app/state';
+	import { invalidate } from '$app/navigation';
+	import { navigating, page } from '$app/state';
 	import { enhance } from '$app/forms';
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
@@ -50,7 +51,9 @@
 	let messageArticleEls = $state<Record<number, HTMLElement | undefined>>({});
 	let historyItemEls = $state<Record<string, HTMLLIElement | undefined>>({});
 
-	const makeEnhancer = (action: string, options?: { invalidateAll?: boolean | (() => boolean) }) => {
+	const isNavigatingMail = $derived(navigating.to?.url.pathname === '/mail');
+
+	const makeEnhancer = (action: string, options?: { invalidate?: string | false | (() => string | false) }) => {
 		return ({
 			formElement,
 			submitter
@@ -70,16 +73,23 @@
 				: -1;
 			pendingAction = action;
 			return async ({
+				result,
 				update
 			}: {
+				result: { type: string };
 				update: (options?: { reset?: boolean; invalidateAll?: boolean }) => Promise<void>;
 			}) => {
-				const shouldInvalidateAll =
-					typeof options?.invalidateAll === 'function'
-						? options.invalidateAll()
-						: (options?.invalidateAll ?? true);
+				const invalidateTarget =
+					typeof options?.invalidate === 'function'
+						? options.invalidate()
+						: options?.invalidate === undefined
+							? 'app:mail'
+							: options.invalidate;
 				try {
-					await update({ reset: action !== 'draft', invalidateAll: shouldInvalidateAll });
+					await update({ reset: action !== 'draft', invalidateAll: false });
+					if (invalidateTarget && result.type === 'success') {
+						await invalidate(invalidateTarget);
+					}
 				} finally {
 					pendingAction = null;
 				}
@@ -350,11 +360,11 @@
 				{/each}
 			</select>
 		</div>
-		<button class="btn preset-filled-primary-500 shrink-0" type="submit" disabled={data.accounts.length === 0}>apply</button>
+		<button class="btn preset-filled-primary-500 shrink-0" type="submit" disabled={data.accounts.length === 0}>{isNavigatingMail ? 'loading…' : 'apply'}</button>
 	</form>
 
 	<!-- Inbox -->
-	<section aria-labelledby="inbox-heading" class="mt-14 border-t border-surface-800 pt-10">
+	<section aria-labelledby="inbox-heading" aria-busy={isNavigatingMail} class="mt-14 border-t border-surface-800 pt-10 transition-opacity duration-150 {isNavigatingMail ? 'opacity-60' : ''}">
 		<div class="flex flex-wrap items-baseline justify-between gap-2">
 			<h2 id="inbox-heading" bind:this={inboxHeadingEl} tabindex="-1" class="text-xl font-semibold tracking-tight text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">
 				{data.folder}{#if data.account}<span class="font-normal text-surface-300"> · {data.account}</span>{/if}
@@ -378,7 +388,7 @@
 			</p>
 		{:else}
 			<div class="divide-y divide-surface-800">
-				{#each data.messages as message, index (index)}
+				{#each data.messages as message, index (message.memory_id ?? message.uid ?? index)}
 					{@const key = String(message.memory_id ?? message.uid)}
 					<article
 						bind:this={messageArticleEls[index]}
@@ -557,7 +567,7 @@
 			</div>
 		{/if}
 
-		<form method="POST" action="?/draft" use:enhance={makeEnhancer('draft', { invalidateAll: () => isDraftsFolder(data.folder) })} class="mt-8 grid gap-5" aria-busy={busy('draft')}>
+		<form method="POST" action="?/draft" use:enhance={makeEnhancer('draft', { invalidate: () => (isDraftsFolder(data.folder) ? 'app:mail' : false) })} class="mt-8 grid gap-5" aria-busy={busy('draft')}>
 			<input type="hidden" name="request_id" value={draftRequestId} />
 			<div class="grid gap-5 sm:grid-cols-2">
 				<div>
@@ -620,7 +630,7 @@
 			below — a draft is never sent by saving or previewing it.
 		</p>
 
-		<form method="POST" action="?/preview" use:enhance={makeEnhancer('preview', { invalidateAll: false })} class="mt-8 flex flex-wrap items-end gap-4" aria-busy={busy('preview')}>
+		<form method="POST" action="?/preview" use:enhance={makeEnhancer('preview', { invalidate: false })} class="mt-8 flex flex-wrap items-end gap-4" aria-busy={busy('preview')}>
 			<div class="col-span-full min-w-0 md:col-span-1">
 				<label class="mb-2 block text-sm font-medium text-surface-300" for="preview-account">Account</label>
 				<select id="preview-account" class="select" name="account" required disabled={data.accounts.length === 0}>
