@@ -377,15 +377,16 @@ test('Settings explorers and memory supersede composer preserve keyboard focus w
 		await cdp.send('Page.navigate', { url: `${baseUrl}/settings` });
 		await cdp.waitForCondition(`
 			(() => {
-				const trigger = Array.from(document.querySelectorAll('button')).find((b) =>
+				const trigger = Array.from(document.querySelectorAll('summary')).find((b) =>
 					b.textContent && b.textContent.includes('File Ingestion')
 				);
-				return !!trigger && Object.getOwnPropertySymbols(trigger).length > 0;
+				const hydratedEl = document.querySelector('a[aria-label="root: Documents File Explorer"]');
+				return !!trigger && !!hydratedEl && Object.getOwnPropertySymbols(hydratedEl).length > 0;
 			})()
 		`);
 		await cdp.evaluate(`
 			(() => {
-				const trigger = Array.from(document.querySelectorAll('button')).find((b) =>
+				const trigger = Array.from(document.querySelectorAll('summary')).find((b) =>
 					b.textContent && b.textContent.includes('File Ingestion')
 				);
 				trigger.focus();
@@ -727,14 +728,15 @@ test('Today evidence panel and Settings deletions restore keyboard focus without
 		await cdp.send('Page.navigate', { url: `${baseUrl}/settings` });
 		await cdp.waitForCondition(`
 			(() => {
-				const trigger = Array.from(document.querySelectorAll('button')).find((b) =>
+				const trigger = Array.from(document.querySelectorAll('summary')).find((b) =>
 					b.textContent && b.textContent.includes('Email Ingestion')
 				);
-				return !!trigger && Object.getOwnPropertySymbols(trigger).length > 0;
+				const hydratedEl = document.querySelector('a[aria-label="root: Documents File Explorer"]');
+				return !!trigger && !!hydratedEl && Object.getOwnPropertySymbols(hydratedEl).length > 0;
 			})()
 		`);
 		await cdp.evaluate(`
-			Array.from(document.querySelectorAll('button')).find((b) =>
+			Array.from(document.querySelectorAll('summary')).find((b) =>
 				b.textContent && b.textContent.includes('Email Ingestion')
 			).focus()
 		`);
@@ -800,7 +802,7 @@ test('Today evidence panel and Settings deletions restore keyboard focus without
 
 		// 3. /settings: Document source path deletions (next, previous, fallback to Documents Ingestion heading).
 		await cdp.evaluate(`
-			Array.from(document.querySelectorAll('button')).find((b) =>
+			Array.from(document.querySelectorAll('summary')).find((b) =>
 				b.textContent && b.textContent.includes('File Ingestion')
 			).focus()
 		`);
@@ -1863,7 +1865,7 @@ test('Settings forms, IMAP account saves/renames, supersede validation failure, 
 
 	const openAccordion = async (headingText) => {
 		await cdp.evaluate(`(() => {
-			const trigger = Array.from(document.querySelectorAll('button')).find((b) =>
+			const trigger = Array.from(document.querySelectorAll('summary')).find((b) =>
 				b.textContent && b.textContent.includes(${JSON.stringify(headingText)})
 			);
 			trigger.focus();
@@ -1877,10 +1879,11 @@ test('Settings forms, IMAP account saves/renames, supersede validation failure, 
 	await cdp.send('Page.navigate', { url: `${baseUrl}/settings` });
 	await cdp.waitForCondition(`
 		(() => {
-			const trigger = Array.from(document.querySelectorAll('button')).find((b) =>
+			const trigger = Array.from(document.querySelectorAll('summary')).find((b) =>
 				b.textContent && b.textContent.includes('Tokens & Routing')
 			);
-			return !!trigger && Object.getOwnPropertySymbols(trigger).length > 0;
+			const hydratedEl = document.querySelector('a[aria-label="root: Documents File Explorer"]');
+			return !!trigger && !!hydratedEl && Object.getOwnPropertySymbols(hydratedEl).length > 0;
 		})()
 	`);
 
@@ -1930,7 +1933,12 @@ test('Settings forms, IMAP account saves/renames, supersede validation failure, 
 
 	// Expand Email Ingestion section
 	await openAccordion('Email Ingestion');
-	await cdp.waitForCondition(`!!document.querySelector('button[aria-label="Save account Alpha Mail"]')`);
+	await cdp.waitForCondition(`
+		!!document.querySelector('button[aria-label="Save account Alpha Mail"]') &&
+		Array.from(document.querySelectorAll('summary')).find((s) =>
+			s.textContent && s.textContent.includes('Email Ingestion')
+		)?.parentElement?.open === true
+	`);
 
 	// Add IMAP account (makeEnhancer('email-add'))
 	await cdp.evaluate(`(() => {
