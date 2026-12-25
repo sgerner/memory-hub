@@ -746,10 +746,67 @@ run_backup_cycle() {
   return 1
 }
 
+fresh_backup_remaining_seconds() {
+  [ -f "$STATUS_PATH" ] || return 1
+  grep -Eq '"status"[[:space:]]*:[[:space:]]*"idle"' "$STATUS_PATH" || return 1
+  grep -Eq '"last_error"[[:space:]]*:[[:space:]]*null([[:space:],}]|$)' "$STATUS_PATH" || return 1
+
+  [ -d "$DB_BACKUP_DIR" ] && [ -s "$DB_BACKUP_DIR/toc.dat" ] || return 1
+  [ -s "$SETTINGS_ARCHIVE" ] || return 1
+  [ -s "$MANIFEST_PATH" ] || return 1
+  if [ -n "$MAIL_ACTIONS_URL" ]; then
+    [ -s "$MAIL_JOURNAL_FILE" ] || return 1
+  fi
+
+  last_success_ts=$(sed -n 's/.*"last_success_at"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STATUS_PATH" | head -n 1)
+  case "$last_success_ts" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z)
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+
+  if ! last_success_epoch=$(date -u -d "$last_success_ts" +%s 2>/dev/null); then
+    if command -v python3 >/dev/null 2>&1; then
+      if ! last_success_epoch=$(python3 -c '
+import calendar, sys, time
+print(int(calendar.timegm(time.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ"))))
+' "$last_success_ts" 2>/dev/null); then
+        return 1
+      fi
+    else
+      return 1
+    fi
+  fi
+
+  case "$last_success_epoch" in
+    ''|*[!0-9]*)
+      return 1
+      ;;
+  esac
+
+  now_epoch=$(date -u +%s)
+  elapsed=$((now_epoch - last_success_epoch))
+  [ "$elapsed" -ge 0 ] && [ "$elapsed" -lt "$INTERVAL_SECONDS" ] || return 1
+
+  remaining=$((INTERVAL_SECONDS - elapsed))
+  if [ "$remaining" -lt 1 ]; then
+    remaining=1
+  fi
+  printf '%s\n' "$remaining"
+  return 0
+}
+
 if [ "$BACKUP_RUN_ONCE" = "1" ]; then
   started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   run_backup_cycle "$started_at"
   exit $?
+fi
+
+if startup_sleep=$(fresh_backup_remaining_seconds); then
+  printf 'backup-stager: recent backup is fresh; sleeping %ss before next cycle\n' "$startup_sleep" >&2
+  sleep "$startup_sleep"
 fi
 
 while true; do
