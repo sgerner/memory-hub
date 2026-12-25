@@ -984,7 +984,14 @@ class Backend:
     @staticmethod
     def _response(response: httpx.Response) -> dict[str, Any]:
         if response.status_code == 404:
-            raise HTTPException(status_code=404, detail="Memory not found")
+            detail: Any = "Memory not found"
+            try:
+                payload = response.json()
+                if isinstance(payload, dict) and payload.get("detail") == "Not Found":
+                    detail = "Not Found"
+            except ValueError:
+                pass
+            raise HTTPException(status_code=404, detail=detail)
         if 400 <= response.status_code < 500:
             detail: Any = f"Memory backend validation error ({response.status_code})"
             try:
@@ -1541,6 +1548,83 @@ class MemoryService:
             )
 
         hop_document_limit = 512
+        encoded_category = quote(category, safe="")
+        encoded_memory_id = quote(memory_id, safe="")
+        params: dict[str, Any] = {
+            "max_hops": max_hops,
+            "document_limit": hop_document_limit,
+            "include_start": include_start,
+        }
+        if resolved_supersedes_id is not None:
+            params["supersedes_category"] = resolved_supersedes_category
+            params["supersedes_id"] = resolved_supersedes_id
+        if resolved_superseded_by_id is not None:
+            params["superseded_by_category"] = resolved_superseded_by_category
+            params["superseded_by_id"] = resolved_superseded_by_id
+
+        try:
+            result = await self.backend.get(
+                f"/memories/{encoded_category}/{encoded_memory_id}/history",
+                params,
+            )
+        except HTTPException as exc:
+            is_legacy_route_missing = exc.status_code == 405 or (
+                exc.status_code == 404
+                and str(exc.detail or "").strip().lower() != "memory not found"
+            )
+            if not is_legacy_route_missing:
+                raise
+            return await self._history_legacy_walk(
+                category,
+                memory_id,
+                max_hops=max_hops,
+                include_start=include_start,
+                hop_document_limit=hop_document_limit,
+                resolved_supersedes_category=resolved_supersedes_category,
+                resolved_supersedes_id=resolved_supersedes_id,
+                resolved_superseded_by_category=resolved_superseded_by_category,
+                resolved_superseded_by_id=resolved_superseded_by_id,
+            )
+
+        raw_items = result.get("items") or []
+        items = [_compact_history_item(row) for row in raw_items]
+        requested_raw = result.get("requested") if isinstance(result.get("requested"), dict) else {}
+        start_id = str(requested_raw.get("id") if requested_raw.get("id") is not None else memory_id)
+        requested_index = int(result.get("requested_index", 0))
+        has_forward = len(items) > requested_index if not include_start else True
+        if items and (include_start or has_forward):
+            head_item = items[-1]
+            head: dict[str, Any] | None = {
+                "category": head_item["category"],
+                "id": head_item["id"],
+                "lifecycle_status": head_item["lifecycle_status"],
+            }
+        else:
+            head = None
+        return {
+            "items": items,
+            "requested": {"category": category, "id": start_id},
+            "requested_index": requested_index,
+            "head": head,
+            "count": len(items),
+            "max_hops": max_hops,
+            "truncated": bool(result.get("truncated", False)),
+            "broken_link": bool(result.get("broken_link", False)),
+        }
+
+    async def _history_legacy_walk(
+        self,
+        category: str,
+        memory_id: str,
+        *,
+        max_hops: int,
+        include_start: bool,
+        hop_document_limit: int,
+        resolved_supersedes_category: str | None,
+        resolved_supersedes_id: str | None,
+        resolved_superseded_by_category: str | None,
+        resolved_superseded_by_id: str | None,
+    ) -> dict[str, Any]:
         # Without link hints, resolve the origin even when omitting it from the response.
         if include_start or (resolved_supersedes_id is None and resolved_superseded_by_id is None):
             start = await self.get_memory(

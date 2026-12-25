@@ -5234,6 +5234,235 @@ def get_memory_endpoint(
         logger.error(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
 
+
+def _history_linked_ref(
+    current_category: str,
+    metadata: Any,
+    category_key: str,
+    id_key: str,
+) -> Optional[tuple[str, str]]:
+    if not isinstance(metadata, dict):
+        return None
+    raw_id_val = metadata.get(id_key)
+    raw_id = "" if raw_id_val is None else str(raw_id_val).strip()
+    if not raw_id:
+        return None
+    raw_cat_val = metadata.get(category_key)
+    raw_category = "" if raw_cat_val is None else str(raw_cat_val).strip()
+    return (raw_category or current_category, raw_id)
+
+
+@app.get("/memories/{category}/{memory_id}/history")
+def get_memory_history_endpoint(
+    category: str,
+    memory_id: str,
+    max_hops: int = 20,
+    document_limit: int = 512,
+    include_start: bool = True,
+    supersedes_category: Optional[str] = None,
+    supersedes_id: Optional[str] = None,
+    superseded_by_category: Optional[str] = None,
+    superseded_by_id: Optional[str] = None,
+    token: str = Depends(verify_token),
+):
+    if isinstance(max_hops, bool) or not 1 <= max_hops <= 50:
+        raise HTTPException(status_code=422, detail="max_hops must be between 1 and 50")
+    if isinstance(document_limit, bool) or not 1 <= document_limit <= 16000:
+        raise HTTPException(status_code=422, detail="document_limit must be between 1 and 16000")
+
+    table_for(category)
+
+    resolved_supersedes_category: Optional[str] = None
+    resolved_supersedes_id: Optional[str] = None
+    if supersedes_category is not None or supersedes_id is not None:
+        if supersedes_id is None or not str(supersedes_id).strip():
+            raise HTTPException(
+                status_code=422,
+                detail="supersedes_id is required when supersedes_category is provided",
+            )
+        resolved_supersedes_id = str(supersedes_id).strip()
+        resolved_supersedes_category = (
+            supersedes_category if supersedes_category is not None else category
+        )
+        table_for(resolved_supersedes_category)
+
+    resolved_superseded_by_category: Optional[str] = None
+    resolved_superseded_by_id: Optional[str] = None
+    if superseded_by_category is not None or superseded_by_id is not None:
+        if superseded_by_id is None or not str(superseded_by_id).strip():
+            raise HTTPException(
+                status_code=422,
+                detail="superseded_by_id is required when superseded_by_category is provided",
+            )
+        resolved_superseded_by_id = str(superseded_by_id).strip()
+        resolved_superseded_by_category = (
+            superseded_by_category if superseded_by_category is not None else category
+        )
+        table_for(resolved_superseded_by_category)
+
+    has_link_hints = resolved_supersedes_id is not None or resolved_superseded_by_id is not None
+
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = '4s'")
+                table_cache: Dict[str, Optional[tuple[str, str]]] = {}
+
+                def resolve_table(cat: str) -> Optional[tuple[str, str]]:
+                    if cat in table_cache:
+                        return table_cache[cat]
+                    table_name = table_for(cat)
+                    cur.execute("SELECT to_regclass(%s)", (table_name,))
+                    reg_row = cur.fetchone()
+                    reg_val = (
+                        reg_row.get("to_regclass")
+                        if hasattr(reg_row, "get")
+                        else (reg_row[0] if reg_row else None)
+                    )
+                    if not reg_val:
+                        table_cache[cat] = None
+                        return None
+                    columns = existing_columns(cur, table_name)
+                    metadata_sql = metadata_projection_for_columns(columns, "t")
+                    entry = (table_name, metadata_sql)
+                    table_cache[cat] = entry
+                    return entry
+
+                def fetch_row(cat: str, parsed_id: int) -> Optional[Dict[str, Any]]:
+                    resolved = resolve_table(cat)
+                    if resolved is None:
+                        return None
+                    table_name, metadata_sql = resolved
+                    query = (
+                        f"SELECT id, "
+                        f"SUBSTRING(COALESCE(document, '') FROM 1 FOR %s) AS document, "
+                        f"{metadata_sql} "
+                        f"FROM {table_name} t WHERE id = %s LIMIT 1"
+                    )
+                    cur.execute(query, (document_limit, parsed_id))
+                    row = cur.fetchone()
+                    if not row:
+                        return None
+                    return {
+                        "category": cat,
+                        "id": str(row["id"]),
+                        "document": row["document"],
+                        "metadata": row["metadata"] if isinstance(row["metadata"], dict) else {},
+                    }
+
+                if include_start or not has_link_hints:
+                    parsed_start_id = parse_memory_id(memory_id)
+                    start_node = fetch_row(category, parsed_start_id)
+                    if start_node is None:
+                        raise HTTPException(status_code=404, detail="Memory not found")
+                    start_id = start_node["id"]
+                else:
+                    try:
+                        start_id = str(parse_memory_id(memory_id))
+                    except HTTPException:
+                        start_id = str(memory_id).strip()
+                    start_meta: Dict[str, Any] = {}
+                    if resolved_supersedes_id is not None:
+                        start_meta["supersedes_category"] = resolved_supersedes_category
+                        start_meta["supersedes_id"] = resolved_supersedes_id
+                    if resolved_superseded_by_id is not None:
+                        start_meta["superseded_by_category"] = resolved_superseded_by_category
+                        start_meta["superseded_by_id"] = resolved_superseded_by_id
+                    start_node = {
+                        "category": category,
+                        "id": start_id,
+                        "document": "",
+                        "metadata": start_meta,
+                    }
+
+                visited: set[tuple[str, str]] = {(category, start_id)}
+
+                def walk_direction(
+                    origin: Dict[str, Any],
+                    category_key: str,
+                    id_key: str,
+                    budget: int,
+                ) -> tuple[List[Dict[str, Any]], bool, bool]:
+                    collected: List[Dict[str, Any]] = []
+                    dir_truncated = False
+                    dir_broken_link = False
+                    current = origin
+                    while True:
+                        link = _history_linked_ref(
+                            current["category"],
+                            current.get("metadata"),
+                            category_key,
+                            id_key,
+                        )
+                        if not link:
+                            break
+                        next_cat, next_raw_id = link
+                        if (next_cat, next_raw_id) in visited:
+                            dir_truncated = True
+                            break
+                        if len(collected) >= budget:
+                            dir_truncated = True
+                            break
+                        try:
+                            table_for(next_cat)
+                            parsed_next_id = parse_memory_id(next_raw_id)
+                        except HTTPException:
+                            dir_broken_link = True
+                            break
+                        normalized_key = (next_cat, str(parsed_next_id))
+                        if normalized_key in visited:
+                            dir_truncated = True
+                            break
+                        nxt = fetch_row(next_cat, parsed_next_id)
+                        if nxt is None:
+                            dir_broken_link = True
+                            break
+                        resolved_key = (nxt["category"], nxt["id"])
+                        if resolved_key in visited:
+                            dir_truncated = True
+                            break
+                        visited.add(resolved_key)
+                        collected.append(nxt)
+                        current = nxt
+                    return collected, dir_truncated, dir_broken_link
+
+                forward, forward_truncated, forward_broken_link = walk_direction(
+                    start_node,
+                    "superseded_by_category",
+                    "superseded_by_id",
+                    max_hops,
+                )
+                remaining_budget = max(0, max_hops - len(forward))
+                backward, backward_truncated, backward_broken_link = walk_direction(
+                    start_node,
+                    "supersedes_category",
+                    "supersedes_id",
+                    remaining_budget,
+                )
+
+                ordered = (
+                    list(reversed(backward)) + [start_node] + forward
+                    if include_start
+                    else list(reversed(backward)) + forward
+                )
+                return {
+                    "success": True,
+                    "items": ordered,
+                    "requested": {"category": category, "id": start_id},
+                    "requested_index": len(backward),
+                    "count": len(ordered),
+                    "max_hops": max_hops,
+                    "truncated": forward_truncated or backward_truncated,
+                    "broken_link": forward_broken_link or backward_broken_link,
+                }
+    except HTTPException:
+        raise
+    except psycopg2.errors.QueryCanceled as exc:
+        raise HTTPException(status_code=503, detail="History lookup timed out") from exc
+    except Exception as exc:
+        logger.exception("Memory history lookup failed")
+        raise HTTPException(status_code=500, detail="History lookup failed") from exc
+
 @app.get("/memories/emails/{memory_id}/thread")
 def get_email_thread_endpoint(
     memory_id: str,
