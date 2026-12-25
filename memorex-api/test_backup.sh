@@ -1008,4 +1008,207 @@ if ! grep -qx -- '--compress=zstd:1' "$CUSTOM_ARGS_FILE"; then
   exit 1
 fi
 
+# Verify startup freshness check skips redundant immediate backups when artifacts are fresh
+FRESH_SKIP_DIR="$RUN_DIR/fresh-skip"
+FRESH_BIN="$FRESH_SKIP_DIR/bin"
+mkdir -p "$FRESH_BIN" "$FRESH_SKIP_DIR/settings"
+printf '{"api_key":"fresh-secret"}\n' > "$FRESH_SKIP_DIR/settings/secrets.json"
+
+cat > "$FRESH_BIN/pg_dump" <<EOF
+#!/bin/sh
+set -eu
+count=0
+if [ -f "\$PG_DUMP_COUNT_FILE" ]; then
+  count=\$(cat "\$PG_DUMP_COUNT_FILE")
+fi
+count=\$((count + 1))
+printf '%s\n' "\$count" > "\$PG_DUMP_COUNT_FILE"
+exec "$RUN_DIR/bin/pg_dump" "\$@"
+EOF
+
+cat > "$FRESH_BIN/sleep" <<'EOF'
+#!/bin/sh
+set -eu
+printf '%s\n' "${1:-}" >> "$SLEEP_CALLS_FILE"
+exec /bin/sleep 0.2
+EOF
+
+chmod +x "$FRESH_BIN/pg_dump" "$FRESH_BIN/sleep"
+
+iso_offset_seconds() {
+  offset="$1"
+  python3 -c '
+import datetime, sys
+dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=int(sys.argv[1]))
+print(dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+' "$offset"
+}
+
+seed_fresh_case() {
+  case_dir="$1"
+  status_val="$2"
+  last_error_json="$3"
+  last_success_json="$4"
+
+  rm -rf "$case_dir"
+  mkdir -p "$case_dir/backups/agentmemory-db" "$case_dir/status"
+  printf 'PGDMP-seed-toc\n' > "$case_dir/backups/agentmemory-db/toc.dat"
+  printf 'seed-settings\n' > "$case_dir/backups/memory-hub-settings.tar.gz"
+  printf '{"generated_at":"2026-01-01T00:00:00Z"}\n' > "$case_dir/backups/manifest.json"
+  cat > "$case_dir/status/backup.json" <<EOF
+{
+  "service": "backup-stager",
+  "status": "$status_val",
+  "last_success_at": $last_success_json,
+  "last_error": $last_error_json
+}
+EOF
+}
+
+run_fresh_case_daemon() {
+  case_dir="$1"
+  mail_url="${2:-}"
+  count_file="$case_dir/pg_dump.count"
+  sleep_file="$case_dir/sleep.calls"
+  printf '0\n' > "$count_file"
+  : > "$sleep_file"
+
+  PATH="$FRESH_BIN:$RUN_DIR/bin:$PATH" \
+    PG_DUMP_COUNT_FILE="$count_file" \
+    SLEEP_CALLS_FILE="$sleep_file" \
+    BACKUP_ROOT="$case_dir/backups" \
+    BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+    BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+    SETTINGS_SOURCE="$FRESH_SKIP_DIR/settings" \
+    EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+    STATUS_PATH="$case_dir/status/backup.json" \
+    BACKUP_INTERVAL_SECONDS=86400 \
+    MAIL_ACTIONS_URL="$mail_url" \
+    MEMORY_MAIL_ADMIN_TOKEN="" \
+    PGPASSWORD="inert-test-password" \
+    /bin/sh "$BACKUP_SCRIPT" >/dev/null 2>&1 &
+  backup_pid=$!
+
+  attempts=0
+  while [ ! -s "$sleep_file" ]; do
+    attempts=$((attempts + 1))
+    if [ "$attempts" -ge 100 ]; then
+      printf 'FAIL (fresh-skip): timed out waiting for sleep call in %s\n' "$case_dir" >&2
+      exit 1
+    fi
+    /bin/sleep 0.05
+  done
+
+  first_sleep=$(head -n 1 "$sleep_file")
+  pg_dump_count=$(cat "$count_file")
+
+  kill -KILL "$backup_pid" 2>/dev/null || true
+  wait "$backup_pid" 2>/dev/null || true
+  backup_pid=""
+
+  printf '%s %s\n' "$pg_dump_count" "$first_sleep"
+}
+
+assert_pg_dump_ran_once() {
+  label="$1"
+  result="$2"
+  actual_count="${result%% *}"
+  if [ "$actual_count" != "1" ]; then
+    printf 'FAIL (%s): expected pg_dump count 1, got %s (result=%s)\n' "$label" "$actual_count" "$result" >&2
+    exit 1
+  fi
+}
+
+FRESH_TS=$(iso_offset_seconds -600)
+STALE_TS=$(iso_offset_seconds -90000)
+FUTURE_TS=$(iso_offset_seconds 3600)
+
+# Case 1: Fresh backup skips immediate pg_dump and sleeps remaining interval
+CASE1_DIR="$FRESH_SKIP_DIR/case1-fresh"
+seed_fresh_case "$CASE1_DIR" "idle" "null" "\"$FRESH_TS\""
+case1_res=$(run_fresh_case_daemon "$CASE1_DIR")
+case1_count="${case1_res%% *}"
+case1_sleep="${case1_res#* }"
+if [ "$case1_count" != "0" ]; then
+  printf 'FAIL (fresh_skip_case1): expected pg_dump count 0, got %s\n' "$case1_count" >&2
+  exit 1
+fi
+if [ "$case1_sleep" -lt 85790 ] || [ "$case1_sleep" -gt 85805 ]; then
+  printf 'FAIL (fresh_skip_case1): expected sleep in [85790, 85805], got %s\n' "$case1_sleep" >&2
+  exit 1
+fi
+
+# Case 2: Fresh state with MAIL_ACTIONS_URL set but missing mail-journal/actions.sqlite runs immediately
+CASE2_DIR="$FRESH_SKIP_DIR/case2-missing-mail-journal"
+seed_fresh_case "$CASE2_DIR" "idle" "null" "\"$FRESH_TS\""
+case2_res=$(run_fresh_case_daemon "$CASE2_DIR" "http://127.0.0.1:9")
+assert_pg_dump_ran_once "fresh_skip_case2_missing_mail_journal" "$case2_res"
+
+# Case 3: Fresh state with last_error or status=error runs immediately
+CASE3A_DIR="$FRESH_SKIP_DIR/case3a-last-error"
+seed_fresh_case "$CASE3A_DIR" "idle" "\"boom\"" "\"$FRESH_TS\""
+case3a_res=$(run_fresh_case_daemon "$CASE3A_DIR")
+assert_pg_dump_ran_once "fresh_skip_case3a_last_error" "$case3a_res"
+
+CASE3B_DIR="$FRESH_SKIP_DIR/case3b-status-error"
+seed_fresh_case "$CASE3B_DIR" "error" "null" "\"$FRESH_TS\""
+case3b_res=$(run_fresh_case_daemon "$CASE3B_DIR")
+assert_pg_dump_ran_once "fresh_skip_case3b_status_error" "$case3b_res"
+
+# Case 4: Stale, future, and invalid last_success_at timestamps run immediately
+CASE4A_DIR="$FRESH_SKIP_DIR/case4a-stale"
+seed_fresh_case "$CASE4A_DIR" "idle" "null" "\"$STALE_TS\""
+case4a_res=$(run_fresh_case_daemon "$CASE4A_DIR")
+assert_pg_dump_ran_once "fresh_skip_case4a_stale" "$case4a_res"
+
+CASE4B_DIR="$FRESH_SKIP_DIR/case4b-future"
+seed_fresh_case "$CASE4B_DIR" "idle" "null" "\"$FUTURE_TS\""
+case4b_res=$(run_fresh_case_daemon "$CASE4B_DIR")
+assert_pg_dump_ran_once "fresh_skip_case4b_future" "$case4b_res"
+
+CASE4C_DIR="$FRESH_SKIP_DIR/case4c-invalid"
+seed_fresh_case "$CASE4C_DIR" "idle" "null" "\"not-a-timestamp\""
+case4c_res=$(run_fresh_case_daemon "$CASE4C_DIR")
+assert_pg_dump_ran_once "fresh_skip_case4c_invalid" "$case4c_res"
+
+# Case 5: Missing required artifacts run immediately
+for missing_rel in \
+  "agentmemory-db/toc.dat" \
+  "memory-hub-settings.tar.gz" \
+  "manifest.json"
+do
+  safe_name=$(printf '%s' "$missing_rel" | tr '/.' '__')
+  CASE5_DIR="$FRESH_SKIP_DIR/case5-missing-$safe_name"
+  seed_fresh_case "$CASE5_DIR" "idle" "null" "\"$FRESH_TS\""
+  rm -f "$CASE5_DIR/backups/$missing_rel"
+  case5_res=$(run_fresh_case_daemon "$CASE5_DIR")
+  assert_pg_dump_ran_once "fresh_skip_case5_missing_$safe_name" "$case5_res"
+done
+
+# Case 6: BACKUP_RUN_ONCE=1 runs immediately even when backup is fresh
+CASE6_DIR="$FRESH_SKIP_DIR/case6-run-once"
+seed_fresh_case "$CASE6_DIR" "idle" "null" "\"$FRESH_TS\""
+CASE6_COUNT_FILE="$CASE6_DIR/pg_dump.count"
+CASE6_SLEEP_FILE="$CASE6_DIR/sleep.calls"
+printf '0\n' > "$CASE6_COUNT_FILE"
+: > "$CASE6_SLEEP_FILE"
+PATH="$FRESH_BIN:$RUN_DIR/bin:$PATH" \
+  PG_DUMP_COUNT_FILE="$CASE6_COUNT_FILE" \
+  SLEEP_CALLS_FILE="$CASE6_SLEEP_FILE" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$CASE6_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$FRESH_SKIP_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+  STATUS_PATH="$CASE6_DIR/status/backup.json" \
+  BACKUP_INTERVAL_SECONDS=86400 \
+  PGPASSWORD="inert-test-password" \
+  /bin/sh "$BACKUP_SCRIPT"
+case6_count=$(cat "$CASE6_COUNT_FILE")
+if [ "$case6_count" != "1" ]; then
+  printf 'FAIL (fresh_skip_case6_run_once): expected pg_dump count 1, got %s\n' "$case6_count" >&2
+  exit 1
+fi
+
 printf 'PASS: backup permissions, ownership handoff, mail-journal integration, worker recovery allowlist, and transactional rollback verified\n'
