@@ -148,6 +148,59 @@ function formatScopeThresholds(scope) {
   return "";
 }
 
+function isNonNegativeFinite(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function formatFocusExplanation(focus) {
+  if (!isRecord(focus)) return "";
+  const parts = [];
+  const hasSelected = isNonNegativeFinite(focus.selected);
+  const hasCandidates = isNonNegativeFinite(focus.candidates);
+  if (hasSelected && hasCandidates) {
+    parts.push(`selected=${Math.trunc(focus.selected)}/${Math.trunc(focus.candidates)}`);
+  } else if (hasSelected) {
+    parts.push(`selected=${Math.trunc(focus.selected)}`);
+  } else if (hasCandidates) {
+    parts.push(`candidates=${Math.trunc(focus.candidates)}`);
+  }
+
+  const hasUsedBytes = isNonNegativeFinite(focus.used_bytes);
+  const hasBudgetBytes = isNonNegativeFinite(focus.budget_bytes);
+  if (hasUsedBytes && hasBudgetBytes) {
+    parts.push(`bytes=${Math.trunc(focus.used_bytes)}/${Math.trunc(focus.budget_bytes)}`);
+  } else if (hasUsedBytes) {
+    parts.push(`bytes=${Math.trunc(focus.used_bytes)}`);
+  } else if (hasBudgetBytes) {
+    parts.push(`budget_bytes=${Math.trunc(focus.budget_bytes)}`);
+  }
+
+  if (isNonNegativeFinite(focus.depth_cap)) {
+    parts.push(`depth_cap=${Math.trunc(focus.depth_cap)}`);
+  }
+
+  if (focus.rating_adjusted === true) {
+    parts.push("rating_adjusted");
+  }
+
+  const focusDropped = isRecord(focus.dropped)
+    ? Object.entries(focus.dropped)
+      .filter(([, count]) => typeof count === "number" && Number.isFinite(count) && Math.trunc(count) > 0)
+      .map(([key, count]) => `${key}=${Math.trunc(count)}`)
+    : [];
+
+  if (parts.length && focusDropped.length) {
+    return `focus: ${parts.join(", ")} (dropped: ${focusDropped.join(", ")})`;
+  }
+  if (parts.length) {
+    return `focus: ${parts.join(", ")}`;
+  }
+  if (focusDropped.length) {
+    return `focus: dropped: ${focusDropped.join(", ")}`;
+  }
+  return "";
+}
+
 function formatExplanationFooter(explanation) {
   if (!isRecord(explanation)) return "";
   const flags = Object.entries(explanation)
@@ -159,10 +212,12 @@ function formatExplanationFooter(explanation) {
       .map(([key, count]) => `${key}=${count}`)
     : [];
   const thresholds = formatScopeThresholds(explanation.scope);
+  const focus = formatFocusExplanation(explanation.focus);
   const sections = [];
   if (flags.length) sections.push(flags.join(", "));
   if (dropped.length) sections.push(`dropped: ${dropped.join(", ")}`);
   if (thresholds) sections.push(thresholds);
+  if (focus) sections.push(focus);
   return sections.length ? `[explain: ${sections.join("; ")}]` : "";
 }
 
@@ -173,15 +228,45 @@ function formatTruncatedLine(value) {
   return omitted > 0 ? `[truncated: omitted=${omitted}]` : "[truncated]";
 }
 
+function hitRowId(row) {
+  if (row.id != null && row.id !== "") return row.id;
+  if (row.memory_id != null && row.memory_id !== "") return row.memory_id;
+  return null;
+}
+
+function hitRowText(row) {
+  if (typeof row.summary === "string") return row.summary;
+  if (typeof row.document === "string") return row.document.replace(/\s+/g, " ").trim();
+  if (typeof row.content === "string") return row.content.replace(/\s+/g, " ").trim();
+  return null;
+}
+
+function isHitRow(row) {
+  return isRecord(row)
+    && typeof row.category === "string"
+    && row.category.length > 0
+    && hitRowId(row) != null
+    && hitRowText(row) !== null;
+}
+
+function hitRowField(row, key) {
+  if (typeof row[key] === "string" && row[key]) return row[key];
+  if (isRecord(row.metadata) && typeof row.metadata[key] === "string") {
+    const trimmed = row.metadata[key].trim();
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+
 function textOutput(value) {
   const rows = Array.isArray(value) ? value : value?.results;
-  if (Array.isArray(rows) && rows.every(row => typeof row?.summary === "string" && row.category && row.id != null)) {
+  if (Array.isArray(rows) && rows.every(isHitRow)) {
     const lines = rows.map(row => [
-      `[${row.category}/${row.id}]`,
-      row.recorded_at,
-      row.summary,
+      `[${row.category}/${hitRowId(row)}]`,
+      hitRowField(row, "recorded_at"),
+      hitRowText(row),
       row.clipped ? "[clipped]" : "",
-      row.provenance,
+      hitRowField(row, "provenance"),
       formatHitExplanation(row.explanation),
     ].filter(Boolean).join(" "));
     const partialLine = formatPartialLine(value);
@@ -224,6 +309,7 @@ export async function render(value, format, budget) {
     : item => JSON.stringify(item, null, format === "json" ? 2 : 0);
   const output = serialize(value);
   if (!budget) return output;
+  if (Buffer.byteLength(output, "utf8") + 1 <= budget) return output;
   const { countTokens } = await import("gpt-tokenizer/encoding/o200k_base");
   const fits = text => countTokens(text + "\n", { disallowedSpecial: new Set() }) <= budget;
   if (fits(output)) return output;
@@ -245,7 +331,9 @@ export async function render(value, format, budget) {
     };
   }
   updateEvictionCounts(bounded, total, baseTokenBudget, pruneZeros);
-  if (!fits(serialize(bounded)) && isRecord(bounded.explanation)) {
+  let lastFit = serialize(bounded);
+  let baseFits = fits(lastFit);
+  if (!baseFits && isRecord(bounded.explanation)) {
     pruneZeros = true;
     const prunedExplanation = { ...bounded.explanation };
     if (isRecord(prunedExplanation.scope)) {
@@ -254,19 +342,34 @@ export async function render(value, format, budget) {
     if (isRecord(prunedExplanation.dropped)) {
       prunedExplanation.dropped = pruneNullAndZero(prunedExplanation.dropped);
     }
+    if (isRecord(prunedExplanation.focus)) {
+      const prunedFocus = { ...prunedExplanation.focus };
+      if (isRecord(prunedFocus.dropped)) {
+        prunedFocus.dropped = pruneNullAndZero(prunedFocus.dropped);
+      }
+      prunedExplanation.focus = prunedFocus;
+    }
     bounded.explanation = prunedExplanation;
     updateEvictionCounts(bounded, total, baseTokenBudget, pruneZeros);
-    if (!fits(serialize(bounded))) {
-      const { scope: _scope, ...rest } = bounded.explanation;
+    lastFit = serialize(bounded);
+    baseFits = fits(lastFit);
+    if (!baseFits) {
+      const { scope: _scope, focus: _focus, ...rest } = bounded.explanation;
       bounded.explanation = { ...rest, compacted: true };
       updateEvictionCounts(bounded, total, baseTokenBudget, pruneZeros);
+      lastFit = serialize(bounded);
+      baseFits = fits(lastFit);
     }
   }
-  if (!fits(serialize(bounded))) throw new Error("increase --max-tokens to fit result metadata");
+  if (!baseFits) throw new Error("increase --max-tokens to fit result metadata");
   for (const hit of envelope.results) {
     bounded.results.push(hit);
     updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
-    if (fits(serialize(bounded))) continue;
+    const candidate = serialize(bounded);
+    if (fits(candidate)) {
+      lastFit = candidate;
+      continue;
+    }
     bounded.results.pop();
     updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
     if (typeof hit?.summary === "string" && hit.summary.length <= 1024) {
@@ -276,16 +379,21 @@ export async function render(value, format, budget) {
         const mid = Math.ceil((low + high) / 2);
         bounded.results.push({ ...hit, summary: chars.slice(0, mid).join("") + "…", clipped: true });
         updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
-        if (fits(serialize(bounded))) low = mid;
-        else high = mid - 1;
+        const clippedCandidate = serialize(bounded);
+        if (fits(clippedCandidate)) {
+          low = mid;
+          lastFit = clippedCandidate;
+        } else {
+          high = mid - 1;
+        }
         bounded.results.pop();
       }
       if (low) {
-        bounded.results.push({ ...hit, summary: chars.slice(0, low).join("") + "…", clipped: true });
+        return lastFit;
       }
       updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
     }
     break;
   }
-  return serialize(bounded);
+  return lastFit;
 }

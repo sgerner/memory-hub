@@ -5536,4 +5536,83 @@ class TestPr1PerformanceOptimizations(unittest.TestCase):
         self.assertIs(captured["show_progress_bar"], False)
         self.assertEqual([r["id"] for r in ranked], [1, 3, 2])
 
+    def test_rerank_candidates_caps_sentence_transformers_pool_and_preserves_exact_name(self):
+        captured = {}
+        pre_slice = {}
+
+        class FakeCrossEncoder:
+            __module__ = "sentence_transformers.cross_encoder"
+
+            def predict(self, pairs, batch_size=None, show_progress_bar=None):
+                captured["pairs"] = list(pairs)
+                captured["batch_size"] = batch_size
+                captured["show_progress_bar"] = show_progress_bar
+                return [float(len(doc)) for _, doc in pairs]
+
+        def capture_pin(candidates, limit, pinned_ids=None):
+            pre_slice["candidates"] = list(candidates)
+            return original_pin(candidates, limit, pinned_ids=pinned_ids)
+
+        original_pin = main._pin_exact_names
+        candidates = [
+            {"id": idx, "document": f"{'a' * (idx + 1)}"}
+            for idx in range(10)
+        ]
+        # Mark a tail candidate as exact-name so it must be promoted into the scored slice.
+        candidates[8]["_exact_name"] = True
+        with (
+            mock.patch.object(main, "reranker_model", FakeCrossEncoder()),
+            mock.patch.object(main, "RERANKER_BATCH_SIZE", 2),
+            mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 4),
+            mock.patch.object(main, "_pin_exact_names", side_effect=capture_pin),
+        ):
+            ranked = main.rerank_candidates("q", candidates, limit=3)
+
+        # pool_size = max(limit=3, RERANKER_MAX_CANDIDATES=4) = 4:
+        # exact-name index 8 + top remaining indices 0, 1, 2 (length-sorted docs: 1, 2, 3, 9)
+        self.assertEqual([len(doc) for _, doc in captured["pairs"]], [1, 2, 3, 9])
+        self.assertEqual(captured["batch_size"], 2)
+        self.assertIs(captured["show_progress_bar"], False)
+        ordered = pre_slice["candidates"]
+        self.assertEqual([c["id"] for c in ordered], [8, 2, 1, 0, 3, 4, 5, 6, 7, 9])
+        for cand in ordered[:4]:
+            self.assertIn("cross_encoder_score", cand)
+        for cand in ordered[4:]:
+            self.assertNotIn("cross_encoder_score", cand)
+        self.assertEqual([r["id"] for r in ranked], [8, 2, 1])
+
+    def test_rerank_candidates_cap_respects_limit_larger_than_max_and_leaves_test_doubles_uncapped(self):
+        st_captured = {}
+        double_captured = {}
+
+        class FakeCrossEncoder:
+            __module__ = "sentence_transformers.cross_encoder"
+
+            def predict(self, pairs, batch_size=None, show_progress_bar=None):
+                st_captured["count"] = len(pairs)
+                return [float(len(doc)) for _, doc in pairs]
+
+        class PlainFakeReranker:
+            def predict(self, pairs):
+                double_captured["count"] = len(pairs)
+                return [float(len(doc)) for _, doc in pairs]
+
+        candidates_st = [{"id": idx, "document": "d" * (idx + 1)} for idx in range(8)]
+        candidates_double = [{"id": idx, "document": "d" * (idx + 1)} for idx in range(8)]
+        with (
+            mock.patch.object(main, "reranker_model", FakeCrossEncoder()),
+            mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 3),
+        ):
+            main.rerank_candidates("q", candidates_st, limit=5)
+
+        with (
+            mock.patch.object(main, "reranker_model", PlainFakeReranker()),
+            mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 3),
+        ):
+            main.rerank_candidates("q", candidates_double, limit=5)
+
+        self.assertEqual(st_captured["count"], 5)
+        self.assertEqual(double_captured["count"], 8)
+
+
 

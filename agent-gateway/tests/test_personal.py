@@ -202,6 +202,19 @@ def test_audit_wal_indexes_query_plans_and_retention(client):
             (now - 10 * 86400, "one", "knowledge", "recent_action", 200, 15, 75, None),
         )
 
+    # Startup already pruned this DB; the next write within the window amortizes the DELETE.
+    p.audit("one", "knowledge", "search", 200, 20, 100)
+    with sqlite3.connect(db_path) as db:
+        actions_before = {
+            row[0]
+            for row in db.execute(
+                "SELECT action FROM activity WHERE actor='one'"
+            ).fetchall()
+        }
+        assert "old_action" in actions_before
+
+    # When the prune window resets (or hits the write/time threshold), stale rows are deleted.
+    p._audit_prune_state.clear()
     p.audit("one", "knowledge", "search", 200, 20, 100)
 
     with sqlite3.connect(db_path) as db:
@@ -538,7 +551,7 @@ def test_explain_mode_knowledge_search_and_focus_context(client, monkeypatch):
     assert exp_json["depth"] == plain_json["depth"]
     assert exp_json["results"][0]["explanation"]["signal"] == "secret_signal"
     assert exp_json["explanation"]["dropped"]["inactive"] == 1
-    assert exp_json["explanation"]["scope"]["limit"] == 10
+    assert exp_json["explanation"]["scope"]["limit"] == 3
     assert exp_json["explanation"]["focus"] == {
         "candidates": 4,
         "selected": 1,
@@ -674,7 +687,8 @@ def test_upstream_reuses_lifespan_client_and_closes_on_shutdown(tmp_path, monkey
     with TestClient(p.app, base_url="http://localhost:3122", headers=HEADER) as c:
         assert len(created) == 1
         first_client = created[0]
-        assert first_client.init_kwargs["timeout"] == 70
+        assert first_client.init_kwargs["timeout"] == httpx.Timeout(connect=3.0, read=25.0, write=10.0, pool=5.0)
+        assert first_client.init_kwargs["limits"] == httpx.Limits(max_connections=40, max_keepalive_connections=20)
         assert first_client.init_kwargs["trust_env"] is False
         assert not first_client.is_closed
 
@@ -716,7 +730,8 @@ def test_upstream_reuses_lifespan_client_and_closes_on_shutdown(tmp_path, monkey
         assert r1["ok"] and r2["ok"]
         assert len(created) == 3
         lazy_client = created[2]
-        assert lazy_client.init_kwargs["timeout"] == 70
+        assert lazy_client.init_kwargs["timeout"] == httpx.Timeout(connect=3.0, read=25.0, write=10.0, pool=5.0)
+        assert lazy_client.init_kwargs["limits"] == httpx.Limits(max_connections=40, max_keepalive_connections=20)
         assert lazy_client.init_kwargs["trust_env"] is False
         assert calls[-2][0] is lazy_client and calls[-1][0] is lazy_client
         await p._close_upstream_client()

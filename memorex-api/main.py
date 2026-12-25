@@ -90,6 +90,7 @@ RERANKER_DOCUMENT_MAX_CHARS = min(
 )
 RERANKER_MAX_LENGTH = _parse_positive_int_env("RERANKER_MAX_LENGTH", 256) or 256
 RERANKER_BATCH_SIZE = _parse_positive_int_env("RERANKER_BATCH_SIZE", 4) or 4
+RERANKER_MAX_CANDIDATES = _parse_positive_int_env("RERANKER_MAX_CANDIDATES", 20) or 20
 RERANKER_NUM_THREADS = (
     _parse_positive_int_env("RERANKER_NUM_THREADS", min(4, os.cpu_count() or 4)) or 4
 )
@@ -441,9 +442,36 @@ def rerank_candidates(
     reranker_applied = False
     if reranker_model and candidates:
         max_chars = _effective_reranker_document_max_chars()
-        pairs = [(query_text, str(cand.get("document", ""))[:max_chars]) for cand in candidates]
+        is_sentence_transformers = type(reranker_model).__module__.startswith("sentence_transformers")
+        pool_size = max(limit, RERANKER_MAX_CANDIDATES)
+        if is_sentence_transformers and len(candidates) > pool_size:
+            exact_indices = [idx for idx, cand in enumerate(candidates) if cand.get("_exact_name")]
+            if len(exact_indices) >= pool_size:
+                scored_index_set = set(exact_indices[:pool_size])
+            else:
+                scored_index_set = set(exact_indices)
+                for idx in range(len(candidates)):
+                    if len(scored_index_set) >= pool_size:
+                        break
+                    scored_index_set.add(idx)
+            scored_candidates = [
+                candidates[idx] for idx in range(len(candidates)) if idx in scored_index_set
+            ]
+            scored_multipliers = [
+                multipliers[idx] for idx in range(len(candidates)) if idx in scored_index_set
+            ]
+            overflow_candidates = [
+                candidates[idx] for idx in range(len(candidates)) if idx not in scored_index_set
+            ]
+        else:
+            scored_candidates = candidates
+            scored_multipliers = multipliers
+            overflow_candidates = []
+        pairs = [
+            (query_text, str(cand.get("document", ""))[:max_chars]) for cand in scored_candidates
+        ]
         try:
-            if type(reranker_model).__module__.startswith("sentence_transformers"):
+            if is_sentence_transformers:
                 indexed_pairs = sorted(enumerate(pairs), key=lambda item: (len(item[1][1]), item[0]))
                 sorted_pairs = [pair for _, pair in indexed_pairs]
                 raw_sorted_scores = reranker_model.predict(
@@ -456,7 +484,7 @@ def rerank_candidates(
                     scores[orig_idx] = float(raw_score)
             else:
                 scores = [float(score) for score in reranker_model.predict(pairs)]
-            for cand, score, multiplier in zip(candidates, scores, multipliers):
+            for cand, score, multiplier in zip(scored_candidates, scores, scored_multipliers):
                 rerank_score = _sigmoid(score) * multiplier
                 cand["cross_encoder_score"] = score
                 cand["rerank_score"] = rerank_score
@@ -466,12 +494,15 @@ def rerank_candidates(
                     cand_explanation["cross_encoder_score"] = score
                     cand_explanation["rerank_score"] = rerank_score
                     cand_explanation["ranked_by"] = "cross_encoder_recency" if decay_applied else "cross_encoder"
-            candidates.sort(
+            scored_candidates.sort(
                 key=lambda item: (
                     item.get("rerank_score", -9999),
                     item.get("cross_encoder_score", -9999),
                 ),
                 reverse=True,
+            )
+            candidates = (
+                scored_candidates + overflow_candidates if overflow_candidates else scored_candidates
             )
             reranker_applied = True
         except Exception as e:
@@ -1422,9 +1453,10 @@ def get_cached_embedding(text: str, request_timeout: Optional[float] = None) -> 
 _DEFAULT_GET_CACHED_EMBEDDING = get_cached_embedding
 
 
-SEARCH_EMBED_TIMEOUT_MS = _parse_positive_int_env("SEARCH_EMBED_TIMEOUT_MS", 1400) or 1400
+# Base timeout covers a single background qwen3-embedding:4b chunk (~1.52s on
+# GTX 1660 Ti) plus embedding the query itself.
+SEARCH_EMBED_TIMEOUT_MS = _parse_positive_int_env("SEARCH_EMBED_TIMEOUT_MS", 2500) or 2500
 SEARCH_EMBED_TIMEOUT_SECONDS = SEARCH_EMBED_TIMEOUT_MS / 1000.0
-# The base also covers waiting for one embedding-worker chunk (about 1 s).
 # Embedding time grows with query length (about 1.3-1.7 ms per character on a
 # small GPU). A flat timeout rejects every long prompt, so allow extra time per
 # character up to the gateway's 1,000 character query limit.
@@ -1474,7 +1506,7 @@ def get_cached_embedding_with_timeout(
         return []
     try:
         if get_cached_embedding is _DEFAULT_GET_CACHED_EMBEDDING:
-            request_timeout = max(2.0, timeout + 0.5)
+            request_timeout = max(4.5, timeout + 1.5)
             future = _search_embedding_executor.submit(
                 get_cached_embedding, text, request_timeout=request_timeout
             )

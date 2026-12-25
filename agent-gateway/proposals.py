@@ -3,8 +3,10 @@
 from contextlib import closing
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import threading
 
 import workspace_files
 
@@ -28,23 +30,48 @@ def _rollback_quietly(db):
         pass
 
 
-def _ensure_schema(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
-        return
+_INIT_LOCK = threading.Lock()
+_INITIALIZED = set()
+
+
+def _file_key(path):
+    if path is None:
+        return None
     try:
-        db.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.Error:
-        pass
-    db.execute("BEGIN IMMEDIATE")
-    try:
+        st = os.stat(path)
+        return (os.path.realpath(path), st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _ensure_schema(db, path=None):
+    key = _file_key(path)
+    if key is not None:
+        with _INIT_LOCK:
+            if key in _INITIALIZED:
+                return
+    with _INIT_LOCK:
+        key = _file_key(path)
+        if key is not None and key in _INITIALIZED:
+            return
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.Error:
+            pass
         if db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
-            for stmt in _SCHEMA_STATEMENTS:
-                db.execute(stmt)
-            db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
-        db.execute("COMMIT")
-    except BaseException:
-        _rollback_quietly(db)
-        raise
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
+                    for stmt in _SCHEMA_STATEMENTS:
+                        db.execute(stmt)
+                    db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+                db.execute("COMMIT")
+            except BaseException:
+                _rollback_quietly(db)
+                raise
+        key = _file_key(path)
+        if key is not None:
+            _INITIALIZED.add(key)
 
 
 def run(path, actor, action, args, roots):
@@ -55,7 +82,9 @@ def run(path, actor, action, args, roots):
         )
     with closing(sqlite3.connect(path, timeout=10)) as db, db:
         db.row_factory = sqlite3.Row
-        _ensure_schema(db)
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA synchronous=NORMAL")
+        _ensure_schema(db, path)
         if action == "propose":
             root, op = args["root"], args["operation"]
             name, content = args["name"], args["content"]
