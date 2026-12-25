@@ -7,8 +7,10 @@ always require review; scanning never silently creates trusted commitments.
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import closing, nullcontext
@@ -627,46 +629,72 @@ def _rollback_quietly(db):
         pass
 
 
-def _ensure_schema(db):
-    # Keep the additive index compatible with deployed v2 read-only clients.
-    version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version > _SCHEMA_VERSION:
-        return
-    if version == _SCHEMA_VERSION and any(
-        row[1] == "radar_items_reviewed" for row in db.execute("PRAGMA index_list(radar_items)")
-    ):
-        return
+_INIT_LOCK = threading.Lock()
+_INITIALIZED = set()
+
+
+def _file_key(path):
+    if path is None:
+        return None
     try:
-        db.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.Error:
-        pass
-    db.execute("BEGIN IMMEDIATE")
-    try:
-        if db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
-            for stmt in _SCHEMA_STATEMENTS:
-                db.execute(stmt)
-            db.execute("ALTER TABLE radar_items ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
-            db.execute("ALTER TABLE radar_items ADD COLUMN intent TEXT NOT NULL DEFAULT '{}'")
-            db.execute("CREATE INDEX radar_scope ON radar_items(scope)")
-            db.execute("ALTER TABLE radar_evidence ADD COLUMN snapshot TEXT")
-            db.execute("""CREATE TABLE radar_versions (
-                category TEXT NOT NULL, source_id TEXT NOT NULL, revision INTEGER NOT NULL,
-                PRIMARY KEY(category,source_id))""")
-            # Legacy code file candidates lack typed metadata. The GitHub
-            # worker's issue/PR titles identify the discussions to retain.
-            db.create_function("discussion", 1, lambda title: bool(_DISCUSSION.match(title)))
-            db.create_function("sample", 1, lambda text: bool(_EXAMPLE.search(text) or text.startswith(">")))
-            db.execute("""UPDATE radar_items SET status='quarantined'
-                WHERE status IN ('needs_review','expired')
-                AND id IN (SELECT item_id FROM radar_evidence
-                           GROUP BY item_id
-                           HAVING max((category!='code' OR discussion(source_title)) AND NOT sample(excerpt))=0)""")
-            db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
-        db.execute("CREATE INDEX IF NOT EXISTS radar_items_reviewed ON radar_items(status, reviewed_at)")
-        db.execute("COMMIT")
-    except BaseException:
-        _rollback_quietly(db)
-        raise
+        st = os.stat(path)
+        return (os.path.realpath(path), st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _ensure_schema(db, path=None):
+    key = _file_key(path)
+    if key is not None:
+        with _INIT_LOCK:
+            if key in _INITIALIZED:
+                return
+    with _INIT_LOCK:
+        key = _file_key(path)
+        if key is not None and key in _INITIALIZED:
+            return
+        # Keep the additive index compatible with deployed v2 read-only clients.
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version > _SCHEMA_VERSION:
+            return
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.Error:
+            pass
+        has_reviewed_index = version == _SCHEMA_VERSION and any(
+            row[1] == "radar_items_reviewed" for row in db.execute("PRAGMA index_list(radar_items)")
+        )
+        if not has_reviewed_index:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
+                    for stmt in _SCHEMA_STATEMENTS:
+                        db.execute(stmt)
+                    db.execute("ALTER TABLE radar_items ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
+                    db.execute("ALTER TABLE radar_items ADD COLUMN intent TEXT NOT NULL DEFAULT '{}'")
+                    db.execute("CREATE INDEX radar_scope ON radar_items(scope)")
+                    db.execute("ALTER TABLE radar_evidence ADD COLUMN snapshot TEXT")
+                    db.execute("""CREATE TABLE radar_versions (
+                        category TEXT NOT NULL, source_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                        PRIMARY KEY(category,source_id))""")
+                    # Legacy code file candidates lack typed metadata. The GitHub
+                    # worker's issue/PR titles identify the discussions to retain.
+                    db.create_function("discussion", 1, lambda title: bool(_DISCUSSION.match(title)))
+                    db.create_function("sample", 1, lambda text: bool(_EXAMPLE.search(text) or text.startswith(">")))
+                    db.execute("""UPDATE radar_items SET status='quarantined'
+                        WHERE status IN ('needs_review','expired')
+                        AND id IN (SELECT item_id FROM radar_evidence
+                                   GROUP BY item_id
+                                   HAVING max((category!='code' OR discussion(source_title)) AND NOT sample(excerpt))=0)""")
+                    db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+                db.execute("CREATE INDEX IF NOT EXISTS radar_items_reviewed ON radar_items(status, reviewed_at)")
+                db.execute("COMMIT")
+            except BaseException:
+                _rollback_quietly(db)
+                raise
+        key = _file_key(path)
+        if key is not None:
+            _INITIALIZED.add(key)
 
 
 def _evidence(db, item_id):
@@ -975,10 +1003,12 @@ def migrate(path):
             isolation_level=None,
         )
     ) as db:
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA synchronous=NORMAL")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version > _SCHEMA_VERSION:
             raise ValueError(f"unsupported radar schema version {version}")
-        _ensure_schema(db)
+        _ensure_schema(db, target)
         return db.execute("PRAGMA user_version").fetchone()[0]
 
 
@@ -990,7 +1020,9 @@ def accepted_updates(path, ids):
     borrowed = isinstance(path, sqlite3.Connection)
     with (nullcontext(path) if borrowed else closing(sqlite3.connect(path, timeout=15, isolation_level=None))) as db:
         if not borrowed:
-            _ensure_schema(db)
+            db.execute("PRAGMA busy_timeout=5000")
+            db.execute("PRAGMA synchronous=NORMAL")
+            _ensure_schema(db, path)
             db.execute("BEGIN")
             columns = "id,kind,title,status,created_at,scope,intent"
         else:
@@ -1060,8 +1092,10 @@ def run(path, actor, action, args, on_accept=None):
         }
 
     with closing(sqlite3.connect(path, timeout=15, isolation_level=None)) as db:
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA synchronous=NORMAL")
         db.execute("PRAGMA foreign_keys=ON")
-        _ensure_schema(db)
+        _ensure_schema(db, path)
         db.execute("BEGIN" if action in _READ_ACTIONS else "BEGIN IMMEDIATE")
         try:
             result = _dispatch(db, actor, action, args, now, on_accept)
