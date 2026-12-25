@@ -713,9 +713,39 @@ class LexicalFallbackEndpointTests(unittest.TestCase):
             t2.join(timeout=2.0)
 
         self.assertEqual(calls, 1)
-        self.assertEqual(seen_timeouts, [(2.0, 2.0)])
+        self.assertEqual(seen_timeouts, [(2.0, 4.5)])
         self.assertEqual(results["a"], [0.25, 0.75])
         self.assertEqual(results["b"], [0.25, 0.75])
+
+    def test_search_embed_timeout_default_and_scaled_request_timeout(self):
+        self.assertEqual(main.SEARCH_EMBED_TIMEOUT_MS, 2500)
+        self.assertAlmostEqual(main.SEARCH_EMBED_TIMEOUT_SECONDS, 2.5)
+
+        seen_timeouts = []
+
+        def fake_post(url, json=None, timeout=None, headers=None):
+            seen_timeouts.append(timeout)
+            resp = mock.MagicMock(status_code=200)
+            resp.json.return_value = {"embeddings": [[0.5, 0.5]]}
+            return resp
+
+        fake_session = mock.MagicMock()
+        fake_session.post.side_effect = fake_post
+        with (
+            mock.patch.object(main, "_get_embed_session", return_value=fake_session),
+            mock.patch.object(main, "VERCEL_API_KEY", ""),
+            mock.patch.object(main, "split_embedding_text", side_effect=lambda t: [t]),
+        ):
+            self.assertEqual(
+                main.get_cached_embedding_with_timeout("short timeout", timeout_seconds=2.5),
+                [0.5, 0.5],
+            )
+            self.assertEqual(
+                main.get_cached_embedding_with_timeout("long timeout", timeout_seconds=4.0),
+                [0.5, 0.5],
+            )
+
+        self.assertEqual(seen_timeouts, [(2.0, 4.5), (2.0, 5.5)])
 
 
 if __name__ == "__main__":

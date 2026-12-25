@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -477,21 +477,68 @@ export function resetInferredProjectCache() {
   inferredProjectCache.clear();
 }
 
-export function inferredProject(cwd = process.cwd()) {
-  if (inferredProjectCache.has(cwd)) {
-    return inferredProjectCache.get(cwd);
-  }
-  let project = null;
+function gitToplevelFallback(cwd) {
   try {
     const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    project = root ? path.basename(root) : null;
+    return root ? path.basename(root) : null;
   } catch {
-    project = null;
+    return null;
   }
+}
+
+function findGitProjectName(cwd) {
+  let dir = path.resolve(cwd);
+  try {
+    if (!statSync(dir).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  while (true) {
+    const gitPath = path.join(dir, ".git");
+    let st;
+    try {
+      st = statSync(gitPath);
+    } catch (error) {
+      if (error?.code !== "ENOENT") return gitToplevelFallback(cwd);
+      const parent = path.dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+      continue;
+    }
+    if (st.isFile()) {
+      return gitToplevelFallback(cwd);
+    }
+    if (!st.isDirectory()) {
+      return gitToplevelFallback(cwd);
+    }
+    try {
+      if (!statSync(path.join(gitPath, "HEAD")).isFile()) {
+        return gitToplevelFallback(cwd);
+      }
+    } catch {
+      return gitToplevelFallback(cwd);
+    }
+    try {
+      const config = readFileSync(path.join(gitPath, "config"), "utf8");
+      if (/^\s*(?:worktree\s*=|\[include)/im.test(config)) {
+        return gitToplevelFallback(cwd);
+      }
+    } catch (error) {
+      if (error?.code !== "ENOENT") return gitToplevelFallback(cwd);
+    }
+    return path.basename(dir) || null;
+  }
+}
+
+export function inferredProject(cwd = process.cwd()) {
+  if (inferredProjectCache.has(cwd)) {
+    return inferredProjectCache.get(cwd);
+  }
+  const project = findGitProjectName(cwd);
   inferredProjectCache.set(cwd, project);
   return project;
 }

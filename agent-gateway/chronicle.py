@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import threading
 import unicodedata
 from contextlib import closing
 from datetime import datetime, timezone
@@ -132,23 +134,45 @@ def _full_orphan_repair(db):
         _recompute(db, chains.get(fact_id, []))
 
 
-def _schema(db):
-    atlas._schema(db)
-    existing = {
-        (row[0], row[1])
-        for row in db.execute(
-            "SELECT type, name FROM sqlite_master "
-            "WHERE type IN ('table', 'index', 'trigger')"
-        )
-    }
-    if _REQUIRED_SCHEMA_OBJECTS.issubset(existing):
-        return
-    needs_initial_orphan_scan = (
-        ("table", "chronicle_assertions") in existing
-        and ("table", "chronicle_dirty_slots") not in existing
-    )
-    db.executescript(
-        """
+_INIT_LOCK = threading.Lock()
+_INITIALIZED = set()
+
+
+def _file_key(path):
+    if path is None:
+        return None
+    try:
+        st = os.stat(path)
+        return (os.path.realpath(path), st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _schema(db, path=None):
+    key = _file_key(path)
+    if key is not None:
+        with _INIT_LOCK:
+            if key in _INITIALIZED:
+                return
+    with _INIT_LOCK:
+        key = _file_key(path)
+        if key is not None and key in _INITIALIZED:
+            return
+        atlas._schema(db, path)
+        existing = {
+            (row[0], row[1])
+            for row in db.execute(
+                "SELECT type, name FROM sqlite_master "
+                "WHERE type IN ('table', 'index', 'trigger')"
+            )
+        }
+        if not _REQUIRED_SCHEMA_OBJECTS.issubset(existing):
+            needs_initial_orphan_scan = (
+                ("table", "chronicle_assertions") in existing
+                and ("table", "chronicle_dirty_slots") not in existing
+            )
+            db.executescript(
+                """
       CREATE TABLE IF NOT EXISTS chronicle_assertions(
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         assertion_id TEXT NOT NULL UNIQUE REFERENCES records(id) ON DELETE CASCADE,
@@ -191,15 +215,20 @@ def _schema(db):
         VALUES (OLD.fact_id);
       END;
     """
-    )
-    if needs_initial_orphan_scan:
-        _full_orphan_repair(db)
-        db.execute("DELETE FROM chronicle_dirty_slots")
+            )
+            if needs_initial_orphan_scan:
+                _full_orphan_repair(db)
+                db.execute("DELETE FROM chronicle_dirty_slots")
+        key = _file_key(path)
+        if key is not None:
+            _INITIALIZED.add(key)
 
 
 def _connect(path):
     db = sqlite3.connect(path, timeout=15)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA busy_timeout=5000")
+    db.execute("PRAGMA synchronous=NORMAL")
     db.execute("PRAGMA foreign_keys=ON")
     return db
 
@@ -771,7 +800,7 @@ def _assert(path, actor, args):
 
     plan = {}
     with closing(_connect(path)) as db, db:
-        _schema(db)
+        _schema(db, path)
         _repair(db)
         fact_id, chain, ident = _resolve_assert_slot(
             db, explicit_fact, explicit_supersedes,
@@ -905,7 +934,7 @@ def _assert(path, actor, args):
     atlas.run(path, actor, "record", record_args)
 
     with closing(_connect(path)) as db, db:
-        _schema(db)
+        _schema(db, path)
         _repair(db)
         try:
             db.execute(
@@ -1026,7 +1055,7 @@ def _asof(path, actor, args):
     known = _dt(known_iso) if known_iso else None
     limit = _limit(args.get("limit"))
     with closing(_connect(path)) as db, db:
-        _schema(db)
+        _schema(db, path)
         _repair(db)
         slots, single_id, subject_norm, predicate_norm = _resolve_asof_query(
             db, args, known_iso
@@ -1088,7 +1117,7 @@ def _asof(path, actor, args):
 
 def _history(path, actor, args):
     with closing(_connect(path)) as db, db:
-        _schema(db)
+        _schema(db, path)
         _repair(db)
         slots, _single = _resolve_query(db, args)
         if slots is None:

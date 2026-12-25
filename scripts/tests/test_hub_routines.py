@@ -230,3 +230,99 @@ def test_no_company_lookup_for_a_one_off_sender_sharing_recurring_destination():
     run([*pair(1, 15), *pair(2, 12), *pair(3, 9, sender="other@example.test")],
         lookup=lambda company, ids: calls.append(ids))
     assert calls == [["msg101@example.test", "msg102@example.test"]]
+
+
+def test_hmac_memoization_and_lazy_original_tokens(monkeypatch):
+    from collections import Counter
+
+    counts = Counter()
+    orig_token = hub._token
+
+    def counted_token(key, *parts):
+        counts[parts[0]] += 1
+        return orig_token(key, *parts)
+
+    monkeypatch.setattr(hub, "_token", counted_token)
+
+    dest2 = "second-accounting@farin.app"
+    dest3 = "third@partner.test"
+    sender2 = "finance@vendor.test"
+    rows = [
+        # (box-A, SENDER) -> 3 recurring destinations
+        *pair(1, 25, dest=DEST), *pair(2, 22, dest=DEST),
+        *pair(3, 24, dest=dest2), *pair(4, 21, dest=dest2),
+        *pair(5, 23, dest=dest3), *pair(6, 20, dest=dest3),
+        # (box-A, sender2) -> 2 recurring destinations
+        *pair(7, 25, sender=sender2, dest=DEST), *pair(8, 22, sender=sender2, dest=DEST),
+        *pair(9, 24, sender=sender2, dest=dest2), *pair(10, 21, sender=sender2, dest=dest2),
+        # (box-B, SENDER) -> 2 recurring destinations
+        *pair(11, 25, account="box-B", dest=DEST), *pair(12, 22, account="box-B", dest=DEST),
+        *pair(13, 24, account="box-B", dest=dest2), *pair(14, 21, account="box-B", dest=dest2),
+        # Unforwarded replay originals predicted for multiple destinations each
+        mail(15, 10),
+        mail(16, 8),
+        mail(17, 7, sender=sender2),
+        mail(18, 6, account="box-B"),
+        # Recent sent mails so replay originals are unforwarded rather than unknown
+        mail(90, 1, account="box-A", folder="Sent", sender=BOXES["box-A"], subject="Re: ok"),
+        mail(91, 1, account="box-B", folder="Sent", sender=BOXES["box-B"], subject="Re: ok"),
+    ]
+    routes = {("box-A", DEST): "company-A", ("box-A", dest2): "company-A"}
+    report = run(rows, routes=routes, lookup=lambda company, ids: {mid: "posted" for mid in ids})
+
+    # Exactly 3 unique (account, sender) pairs: (box-A, SENDER), (box-A, sender2), (box-B, SENDER)
+    assert counts["sender"] == 3
+    # Multiple reviews share the same original_id across destinations, but _token("original", ...)
+    # must be called at most once per reviewed original message.
+    unique_reviewed_originals = {r["original_id"] for r in report["reviews"]}
+    assert len(report["reviews"]) > len(unique_reviewed_originals)
+    assert counts["original"] == len(unique_reviewed_originals)
+    # Output contract: proposal sender_ids remain sorted lists.
+    assert all(isinstance(p["sender_ids"], list) and p["sender_ids"] == sorted(p["sender_ids"])
+               for p in report["proposals"])
+    # Cache is scoped per analyze() call so key rotation produces distinct tokens.
+    rotated = run(rows, key=b"rotated-key", routes=routes)
+    assert rotated["proposals"][0]["sender_ids"] != report["proposals"][0]["sender_ids"]
+
+
+def test_truncation_short_circuit_preserves_replay_denominators(monkeypatch):
+    dest2 = "second@partner.test"
+    rows = [
+        *pair(1, 25, dest=DEST), *pair(2, 22, dest=DEST),
+        *pair(3, 24, dest=dest2), *pair(4, 21, dest=dest2),
+        mail(5, 15),
+        mail(6, 12),
+        mail(7, 9),
+        mail(8, 6),
+        mail(9, 1, folder="Sent", sender=BOXES["box-A"], subject="Re: ok"),
+    ]
+    full = run(rows)
+    assert len(full["reviews"]) > 4
+
+    # Limit reviews to 4 (still enough to read all 13 input rows without input truncation
+    # by testing ROW_LIMIT only at review time, or testing with enough rows).
+    # Here we test exact boundary when review count hits ROW_LIMIT.
+    monkeypatch.setattr(hub, "ROW_LIMIT", 13)
+    # 13 rows -> not input-truncated, all 8 replay originals processed.
+    exact = run(rows)
+    assert exact["coverage"]["truncated"] is False
+    assert exact["replay"]["2"]["originals"] == full["replay"]["2"]["originals"]
+
+    # Now add enough destinations/originals so reviews exceed ROW_LIMIT while input rows <= ROW_LIMIT.
+    dest3 = "third@partner.test"
+    more_rows = [
+        *pair(1, 25, dest=DEST), *pair(2, 22, dest=DEST),
+        *pair(3, 24, dest=dest2), *pair(4, 21, dest=dest2),
+        *pair(5, 23, dest=dest3), *pair(6, 20, dest=dest3),
+        mail(7, 15), mail(8, 12), mail(9, 9), mail(10, 6), mail(11, 3),
+        mail(12, 1, folder="Sent", sender=BOXES["box-A"], subject="Re: ok"),
+    ]
+    # 18 input rows; with ROW_LIMIT=18 input is not truncated, but reviews would be > 18.
+    monkeypatch.setattr(hub, "ROW_LIMIT", 18)
+    truncated = run(more_rows)
+    assert truncated["coverage"]["rows"] == 18
+    assert truncated["coverage"]["truncated"] is True
+    assert len(truncated["reviews"]) == 18
+    # All 11 replay originals (ids 1..11) must still be counted in replay denominators.
+    assert truncated["replay"]["2"]["originals"] == 11
+

@@ -162,21 +162,30 @@ def collect(home, *, now, sql):
     ready, accounting = [], []
     with closing(sqlite3.connect(path, timeout=8)) as db:
         known = {r[0] for r in db.execute("SELECT id FROM watches")}
+    active_watches = {}
+    for watch in watches:
+        if watch["state"] == "active":
+            active_watches.setdefault(watch["id"], watch)
+    routine_to_dest = {
+        p["routine_id"]: p["destination_id"] for p in report["proposals"]
+    }
+    reviews_by_dest = defaultdict(list)
+    for review in report["reviews"]:
+        dest_id = routine_to_dest.get(review["routine_id"])
+        if dest_id is not None:
+            reviews_by_dest[dest_id].append(review)
     for dest, group in groups.items():
         proposal = _proposal(group)
         watch_id = outcomes.fingerprint(["operator", proposal["request_id"]])
         if watch_id not in known and not partial and len(watches) < 250:
-            watches.append(
-                outcomes.run(path, "operator", "propose", proposal, now=stamp)
-            )
-        active = next(
-            (w for w in watches if w["id"] == watch_id and w["state"] == "active"), None
-        )
+            created = outcomes.run(path, "operator", "propose", proposal, now=stamp)
+            watches.append(created)
+            if created["state"] == "active":
+                active_watches.setdefault(created["id"], created)
+        active = active_watches.get(watch_id)
         if not active:
             continue
-        keys = {v["routine_id"] for v in group}
-        rows = [r for r in report["reviews"] if r["routine_id"] in keys]
-        for item in _exceptions(active, rows):
+        for item in _exceptions(active, reviews_by_dest.get(dest, ())):
             if item["key"].endswith("-unforwarded"):
                 ready.append(item)
             elif intake:
