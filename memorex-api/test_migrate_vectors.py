@@ -534,7 +534,8 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(_StopLoop):
                 await mv.main()
 
-        self.assertEqual(conn.rollback_count, 0)
+        # End-of-cycle cleanup rolls back unknown/open transaction state before sleeping.
+        self.assertEqual(conn.rollback_count, 1)
         self.assertEqual(conn.close_count, 1)
         self.assertEqual(saved_statuses[-1]["status"], "idle")
         cycle_queries = [q for q, _ in conn.executed if "AS total_count" in q]
@@ -576,7 +577,8 @@ class MigrateVectorsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(_StopLoop):
                 await mv.main()
 
-        self.assertEqual(conn.rollback_count, 1)
+        # 1 rollback from the per-table error + 1 end-of-cycle cleanup before sleeping.
+        self.assertEqual(conn.rollback_count, 2)
         self.assertEqual(conn.close_count, 1)
         # Healthy table had due_count=1 so sleep was called with 5s, not 60s idle
         sleep_mock.assert_awaited_once_with(5)
@@ -3520,3 +3522,58 @@ class SearchGenDebounceAndReuseTests(unittest.IsolatedAsyncioTestCase):
         # Cycle 1 & 2 share conns[0]; cycle 3 reconnects to conns[1].
         self.assertEqual(len(conns), 2)
         self.assertEqual(conns[1].close_count, 1)
+
+    async def test_main_ends_idle_read_transaction_before_sleep(self):
+        from types import SimpleNamespace
+
+        statuses = [
+            mv.psycopg2.extensions.TRANSACTION_STATUS_INTRANS,
+            mv.psycopg2.extensions.TRANSACTION_STATUS_IDLE,
+        ]
+        rollback_counts = []
+        created = []
+
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                return {"to_regclass": params[0].split(".", 1)[-1]}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return {"column_name": "needs_enrichment"}
+            if "information_schema.columns" in query:
+                cols = list(mv.INTERNAL_CONTROL_COLUMNS) + ["needs_enrichment"]
+                return [{"column_name": c} for c in cols]
+            if "SELECT COUNT(*) as count" in query:
+                return {"count": 0, "total_count": 0, "due_count": 0, "failed_count": 0}
+            return None
+
+        async def fake_connect():
+            conn = FakeConnection(db_handler)
+            conn.info = SimpleNamespace(transaction_status=statuses[0])
+            created.append(conn)
+            return conn
+
+        sleep_calls = 0
+
+        class _StopLoop(Exception):
+            pass
+
+        async def fake_sleep(seconds):
+            nonlocal sleep_calls
+            rollback_counts.append(created[0].rollback_count)
+            sleep_calls += 1
+            if sleep_calls == 1:
+                created[0].info.transaction_status = statuses[1]
+            else:
+                raise _StopLoop()
+
+        with (
+            patch.dict(os.environ, {"MEMORY_CATEGORIES": "agent"}),
+            patch.object(mv, "connect_db_with_retry", side_effect=fake_connect),
+            patch.object(mv, "save_status", side_effect=lambda s: None),
+            patch.object(mv.asyncio, "sleep", side_effect=fake_sleep),
+        ):
+            with self.assertRaises(_StopLoop):
+                await mv.main()
+
+        # Cycle 1 was INTRANS -> rolled back before sleep.
+        # Cycle 2 was already IDLE -> no extra rollback.
+        self.assertEqual(rollback_counts, [1, 1])

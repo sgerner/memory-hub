@@ -324,6 +324,16 @@ def safe_rollback(conn):
         print(f"Rollback error: {exc}")
 
 
+def _end_idle_read_transaction(conn) -> None:
+    if conn is None or getattr(conn, "closed", 0):
+        return
+    pg_ext = getattr(psycopg2, "extensions", None)
+    tx_status = getattr(getattr(conn, "info", None), "transaction_status", None)
+    if pg_ext is not None and tx_status == pg_ext.TRANSACTION_STATUS_IDLE:
+        return
+    safe_rollback(conn)
+
+
 _TABLE_SCHEMA_CACHE: dict[str, dict[str, bool]] = {}
 
 
@@ -2418,6 +2428,9 @@ async def main(shutdown_event: Optional[asyncio.Event] = None):
                     any_left = any_left or recheck_any_left
                     due_left = due_left or recheck_due_left
                     failed_count += recheck_failed_count
+
+            if conn_holder is not None and not conn_holder.closed:
+                await asyncio.to_thread(_end_idle_read_transaction, conn_holder.conn)
 
             await asyncio.to_thread(
                 flush_pending_dirty_search_categories,
