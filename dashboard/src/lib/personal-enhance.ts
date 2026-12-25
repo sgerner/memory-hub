@@ -1,5 +1,7 @@
 import type { ActionResult, SubmitFunction } from '@sveltejs/kit';
 
+export const PERSONAL_INVALIDATION_KEY = 'app:personal';
+
 export type PersonalUpdateOptions = {
 	invalidateAll: boolean;
 	reset: boolean;
@@ -11,13 +13,37 @@ export type PersonalSubmitContext = {
 	formData: FormData;
 };
 
+export type PersonalResultContext = {
+	intent: string;
+	event: string;
+	formData: FormData;
+	resultType: ActionResult['type'];
+};
+
 export type PersonalEnhancerOptions = {
 	onSubmit?: (context: PersonalSubmitContext) => void;
+	onResult?: (context: PersonalResultContext) => void;
+	invalidate?: (resource: string) => Promise<void>;
 };
 
 const NO_INVALIDATE_INTENTS = new Set(['inspect', 'ask', 'rate']);
 const NO_INVALIDATE_OUTCOME_EVENTS = new Set(['helpful', 'irrelevant', 'missed']);
 const SUBMIT_BUTTON_SELECTOR = 'button:not([type="button"]):not([type="reset"]), input[type="submit"]';
+
+export function shouldInvalidatePersonal(
+	formData: FormData,
+	resultType?: ActionResult['type']
+): boolean {
+	if (resultType === 'failure' || resultType === 'error' || resultType === 'redirect') {
+		return false;
+	}
+	const intent = String(formData.get('intent') ?? '').trim();
+	const event = String(formData.get('event') ?? '').trim();
+	return !(
+		NO_INVALIDATE_INTENTS.has(intent) ||
+		(intent === 'outcomeMark' && NO_INVALIDATE_OUTCOME_EVENTS.has(event))
+	);
+}
 
 export function resolvePersonalUpdateOptions(
 	formData: FormData,
@@ -36,7 +62,7 @@ export function resolvePersonalUpdateOptions(
 
 	const preserveOnFailure = resultType === 'failure' || resultType === 'error';
 	return {
-		invalidateAll: true,
+		invalidateAll: false,
 		reset: !preserveOnFailure
 	};
 }
@@ -100,17 +126,29 @@ export function createPersonalEnhancer(options?: PersonalEnhancerOptions): Submi
 		options?.onSubmit?.({ intent, event, formData });
 
 		return async ({ result, update }) => {
+			let resultTypeForCallback: ActionResult['type'] = result.type;
 			try {
 				if (result.type === 'redirect') {
 					await update();
 				} else {
-					await update(resolvePersonalUpdateOptions(formData, result.type));
+					const updateOptions = resolvePersonalUpdateOptions(formData, result.type);
+					const shouldInvalidate = shouldInvalidatePersonal(formData, result.type);
+					await update(updateOptions);
+					if (shouldInvalidate && options?.invalidate) {
+						await options.invalidate(PERSONAL_INVALIDATION_KEY);
+					}
 				}
+			} catch (err) {
+				resultTypeForCallback = 'error';
+				throw err;
 			} finally {
 				inFlight.delete(formElement);
 				formElement.removeAttribute?.('aria-busy');
 				for (const button of disabledButtons) {
 					button.disabled = false;
+				}
+				if (resultTypeForCallback !== 'redirect') {
+					options?.onResult?.({ intent, event, formData, resultType: resultTypeForCallback });
 				}
 			}
 

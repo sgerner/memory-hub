@@ -35,9 +35,11 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("MEMORY_MAIL_ADMIN_TOKEN", ADMIN)
     monkeypatch.setattr(mail, "JOURNAL", str(tmp_path / "journal"))
     monkeypatch.setattr(mail.worker, "fetch_backend_memory", lambda mid: {"metadata": ID, "id": mid})
+    mail._invalidate_list_cache()
     provider = Mock(spec=["preview", "send", "draft", "flag", "move", "archive", "list"])
     monkeypatch.setattr(mail, "provider", lambda *args: provider)
-    return provider
+    yield provider
+    mail._invalidate_list_cache()
 
 
 def call(action, token=TOKEN, **data):
@@ -172,6 +174,7 @@ def test_list_gmail_upstream_503_retried_validation_not(client, monkeypatch, cap
     assert "upstream_status=503" in caplog.text
 
     caplog.clear()
+    mail._invalidate_list_cache("one")
     client.list.side_effect = GmailValidationError("folder not found: secret-token-xyz")
     with caplog.at_level(logging.WARNING, logger="mail_actions"):
         with pytest.raises(GmailValidationError):
@@ -1677,3 +1680,77 @@ def test_write_claims_inflight_relocation_preventing_double_post_and_not_blockin
     assert mail._IN_FLIGHT_RELOCATIONS == set()
     assert mail._REQUEST_LOCKS._entries == {}
     assert mail._TARGET_LOCKS._entries == {}
+
+
+def test_list_cache_ttl_deepcopy_and_mutation_invalidation(client, monkeypatch):
+    client.list.side_effect = lambda *a: dict(messages=[dict(ID, subject="cached")], next_before_uid=None)
+    monkeypatch.setattr(mail, "backend", Mock(return_value={"ids": ["4"]}))
+    now = [100.0]
+    monkeypatch.setattr(mail.time, "monotonic", lambda: now[0])
+
+    first = call("list")
+    first["messages"][0]["subject"] = "mutated-by-caller"
+    second = call("list")
+    assert second["messages"][0]["subject"] == "cached"
+    assert client.list.call_count == 1
+
+    # Different folder misses cache.
+    call("list", folder="Archive")
+    assert client.list.call_count == 2
+
+    # Mutating action invalidates account's cached reads immediately.
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    call("flag", request_id="inv-1", memory_id="4", flag="seen", enabled=True)
+    call("list")
+    assert client.list.call_count == 3
+
+    # Entry expires after TTL (10s).
+    now[0] += mail.LIST_CACHE_TTL_SECONDS + 0.1
+    call("list")
+    assert client.list.call_count == 4
+
+
+def test_handler_http11_keep_alive_and_stat_cached_policy(client, monkeypatch, tmp_path):
+    import http.client
+    policy_path = tmp_path / "mail-actions.json"
+    policy_path.write_text(json.dumps(POLICY))
+    monkeypatch.setattr(mail, "POLICY", str(policy_path))
+    client.list.return_value = dict(messages=[dict(ID, subject="ok")], next_before_uid=None)
+    monkeypatch.setattr(mail, "backend", Mock(return_value={"ids": ["4"]}))
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), mail.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+    try:
+        assert mail.Handler.protocol_version == "HTTP/1.1"
+        body = json.dumps({"account": "one"}).encode()
+        headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"}
+        conn.request("POST", "/list", body=body, headers=headers)
+        r1 = conn.getresponse()
+        data1 = r1.read()
+        assert r1.status == 200
+        assert r1.getheader("Content-Length") == str(len(data1))
+        sock1 = conn.sock
+
+        # Second request reuses same TCP connection.
+        conn.request("POST", "/accounts", body=b"{}", headers=headers)
+        r2 = conn.getresponse()
+        data2 = r2.read()
+        assert r2.status == 200
+        assert r2.getheader("Content-Length") == str(len(data2))
+        assert conn.sock is sock1
+
+        # Policy reload when file changes (size/mtime_ns).
+        updated_policy = json.loads(json.dumps(POLICY))
+        updated_policy["agents"]["agent"]["accounts"] = {}
+        policy_path.write_text(json.dumps(updated_policy))
+        conn.request("POST", "/list", body=body, headers=headers)
+        r3 = conn.getresponse()
+        r3.read()
+        assert r3.status == 403
+    finally:
+        conn.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

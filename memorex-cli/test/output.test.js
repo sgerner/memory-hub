@@ -609,6 +609,17 @@ test("render enforces --max-tokens budget when degradation header is longer than
   );
 });
 
+test("render fast-path returns output immediately when UTF-8 bytes + 1 fit budget", async () => {
+  const small = { results: [{ category: "agent", id: 1, summary: "héllo world" }] };
+  const text = await render(small, "compact", 200);
+  assert.equal(text, JSON.stringify(small));
+  assert.ok(Buffer.byteLength(text, "utf8") + 1 <= 200);
+
+  // Exact byte-budget boundary still returns unmodified output.
+  const exactBudget = Buffer.byteLength(text, "utf8") + 1;
+  assert.equal(await render(small, "compact", exactBudget), text);
+});
+
 test("CLI recall --personal and context --personal forward --min-score and reject invalid values locally", async t => {
   const calls = [];
   const server = createServer(async (req, res) => {

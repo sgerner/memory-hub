@@ -21,6 +21,19 @@ test('toDomIdSlug handles accented and purely non-ASCII inputs safely', () => {
 	assert.equal(toDomIdSlug(undefined, 2), 'item-2');
 });
 
+test('toDomIdSlug handles numeric and non-finite inputs safely', () => {
+	assert.equal(toDomIdSlug(0), '0');
+	assert.equal(toDomIdSlug(0, 1), '0-1');
+	assert.equal(toDomIdSlug(42), '42');
+	assert.equal(toDomIdSlug(42, 3), '42-3');
+	assert.equal(toDomIdSlug(1092), '1092');
+	assert.equal(toDomIdSlug(1092, 0), '1092-0');
+	assert.equal(toDomIdSlug(NaN), 'item');
+	assert.equal(toDomIdSlug(NaN, 2), 'item-2');
+	assert.equal(toDomIdSlug(Infinity), 'item');
+	assert.equal(toDomIdSlug(-Infinity, 4), 'item-4');
+});
+
 test('toDomIdSlug prevents collisions when distinct names normalize to the same slug', () => {
 	const inputs = ['Work Mailbox', 'Work-Mailbox', 'work   mailbox', 'Work!Mailbox'];
 	const ids = inputs.map((name, index) => toDomIdSlug(name, index));

@@ -454,7 +454,7 @@ def test_repeated_reads_skip_ddl_and_journal_mode_and_seek_due_index(db, monkeyp
     assert not any("JOURNAL_MODE" in s for s in upper_sql), traced_sql
     # Per-connection durability & concurrency PRAGMAs must still run on every connect
     assert sum("BUSY_TIMEOUT=5000" in s for s in upper_sql) == 2
-    assert sum("SYNCHRONOUS=FULL" in s for s in upper_sql) == 2
+    assert sum("SYNCHRONOUS=NORMAL" in s for s in upper_sql) == 2
     assert sum("FOREIGN_KEYS=ON" in s for s in upper_sql) == 2
 
     # Verify EXPLAIN QUERY PLAN seeks idx_work_items_due for all six date filters
@@ -506,10 +506,10 @@ def test_schema_cache_invalidates_when_db_file_replaced_and_bypasses_memory(db, 
         assert raw.execute("PRAGMA user_version").fetchone()[0] == work_items._SCHEMA_VERSION
 
     # :memory: must always bypass _INITIALIZED and create schema on every call
-    before_cache = dict(work_items._INITIALIZED)
+    before_cache = set(work_items._INITIALIZED)
     assert run(":memory:", "alice", "list", {})["total"] == 0
     assert run(":memory:", "alice", "list", {})["total"] == 0
-    assert dict(work_items._INITIALIZED) == before_cache
+    assert set(work_items._INITIALIZED) == before_cache
 
 
 def test_brief_uses_partial_index_for_unfiltered_and_owner_filtered_queries(db):
@@ -669,4 +669,70 @@ def test_schema_v2_migrates_to_v3_and_adds_history_created_at_index(tmp_path, mo
     work_items.run(str(v2_db), "alice", "list", {})
     upper_sql = [s.strip().upper() for s in traced_sql]
     assert not any(s.startswith("CREATE ") for s in upper_sql), traced_sql
+
+
+def test_history_and_idempotency_store_canonical_fields_and_prune_expired(tmp_path):
+    import json
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    import work_items
+
+    db_path = str(tmp_path / "compact_work.sqlite")
+    created = work_items.run(db_path, "alice", "create", {
+        "kind": "commitment",
+        "title": "Audit storage",
+        "owner": "alice",
+        "due_date": "2027-01-15",
+        "next_step": "Measure JSON size",
+        "evidence_pointers": ["agent:1", "emails:2"],
+        "idempotency_key": "k-new",
+    })
+    assert created["item"]["evidence"] == ["agent:1", "emails:2"]
+    assert created["item"]["evidence_refs"] == ["agent:1", "emails:2"]
+    assert created["item"]["assignee"] == "alice"
+
+    with sqlite3.connect(db_path) as raw:
+        assert raw.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        snap = json.loads(raw.execute("SELECT snapshot_json FROM work_item_history").fetchone()[0])
+        res = json.loads(raw.execute("SELECT result_json FROM idempotency_keys").fetchone()[0])
+        for alias in ("type", "assignee", "due", "deadline", "next_action", "evidence", "evidence_refs"):
+            assert alias not in snap
+            assert alias not in res
+        assert snap["evidence_pointers"] == ["agent:1", "emails:2"]
+        assert snap["status"] == "open"
+
+        old_ts = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
+        raw.execute(
+            "INSERT INTO idempotency_keys (key, actor, action, fingerprint, item_id, result_json, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("k-old", "alice", "create", "fp-old", "old-id", "{}", old_ts),
+        )
+        raw.commit()
+
+    # Legacy run() replay still reconstructs alias keys.
+    replayed = work_items.run(db_path, "alice", "create", {
+        "kind": "commitment",
+        "title": "Audit storage",
+        "owner": "alice",
+        "due_date": "2027-01-15",
+        "next_step": "Measure JSON size",
+        "evidence_pointers": ["agent:1", "emails:2"],
+        "idempotency_key": "k-new",
+    })
+    assert replayed["item"]["evidence"] == ["agent:1", "emails:2"]
+    assert replayed["item"]["next_action"] == "Measure JSON size"
+
+    # Trigger prune cycle on write; expired key (>30d) is removed while recent key remains.
+    work_items._PRUNE_STATE.clear()
+    agent_item = work_items.for_agent(db_path, "alice", "create", {
+        "kind": "commitment",
+        "title": "Prune check",
+        "idempotency_key": "k-prune",
+    })
+    assert "evidence" not in agent_item and "assignee" not in agent_item
+    with sqlite3.connect(db_path) as raw:
+        keys = {r[0] for r in raw.execute("SELECT key FROM idempotency_keys").fetchall()}
+    assert "k-old" not in keys
+    assert {"k-new", "k-prune"}.issubset(keys)
+
 

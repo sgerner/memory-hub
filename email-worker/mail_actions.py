@@ -1,4 +1,5 @@
 """Private, opt-in mail endpoint. One process owns the durable action journal."""
+import copy
 import hashlib
 import hmac
 import json
@@ -54,6 +55,15 @@ _IN_FLIGHT_RELOCATIONS = set()
 _RECONCILE_WAKE = threading.Event()
 _GMAIL_CACHE = {}
 _GMAIL_CACHE_LOCK = threading.Lock()
+_POLICY_CACHE = None
+_POLICY_CACHE_LOCK = threading.Lock()
+_ACCOUNTS_CACHE = None
+_ACCOUNTS_CACHE_LOCK = threading.Lock()
+_ORIG_LOAD_ACCOUNTS = worker.load_accounts
+_LIST_CACHE = {}
+_LIST_CACHE_LOCK = threading.Lock()
+LIST_CACHE_TTL_SECONDS = 10.0
+LIST_CACHE_MAX_ENTRIES = 128
 READS = {"accounts", "list", "history", "preview"}
 WRITES = {"archive", "move", "flag", "draft", "undo", "send"}
 PERMANENT_RELOCATE_STATUSES = {400, 404, 409, 422}
@@ -150,8 +160,74 @@ def backend(route, **payload):
     return response.json()
 
 
+def _load_policy():
+    global _POLICY_CACHE
+    path = str(POLICY)
+    st = os.stat(path)
+    sig = (path, st.st_mtime_ns, st.st_size)
+    with _POLICY_CACHE_LOCK:
+        if _POLICY_CACHE is not None and _POLICY_CACHE[0] == sig:
+            return _POLICY_CACHE[1]
+    parsed = json.loads(Path(path).read_text())
+    with _POLICY_CACHE_LOCK:
+        _POLICY_CACHE = (sig, parsed)
+    return parsed
+
+
+def _load_accounts_cached():
+    global _ACCOUNTS_CACHE
+    loader = worker.load_accounts
+    if loader is not _ORIG_LOAD_ACCOUNTS:
+        return loader()
+    path = str(worker.ACCOUNTS_PATH)
+    st = os.stat(path)
+    sig = (path, st.st_mtime_ns, st.st_size)
+    with _ACCOUNTS_CACHE_LOCK:
+        if _ACCOUNTS_CACHE is not None and _ACCOUNTS_CACHE[0] == sig:
+            return _ACCOUNTS_CACHE[1]
+    accounts = loader(path)
+    with _ACCOUNTS_CACHE_LOCK:
+        _ACCOUNTS_CACHE = (sig, accounts)
+    return accounts
+
+
+def _invalidate_list_cache(account=None):
+    with _LIST_CACHE_LOCK:
+        if account is None:
+            _LIST_CACHE.clear()
+            return
+        stale = [key for key in _LIST_CACHE if key[0] == account]
+        for key in stale:
+            del _LIST_CACHE[key]
+
+
+def _list_cache_get(key):
+    now = time.monotonic()
+    with _LIST_CACHE_LOCK:
+        entry = _LIST_CACHE.get(key)
+        if entry is None:
+            return None
+        expires_at, value = entry
+        if expires_at <= now:
+            del _LIST_CACHE[key]
+            return None
+        return copy.deepcopy(value)
+
+
+def _list_cache_set(key, value):
+    now = time.monotonic()
+    with _LIST_CACHE_LOCK:
+        expired = [k for k, (exp, _v) in _LIST_CACHE.items() if exp <= now]
+        for k in expired:
+            del _LIST_CACHE[k]
+        while len(_LIST_CACHE) >= LIST_CACHE_MAX_ENTRIES:
+            oldest = next(iter(_LIST_CACHE))
+            del _LIST_CACHE[oldest]
+        _LIST_CACHE[key] = (now + LIST_CACHE_TTL_SECONDS, copy.deepcopy(value))
+
+
 def provider(account, config, drafts):
-    accounts = [a for a in worker.load_accounts() if a.get("name") == account]
+    accounts = [a for a in _load_accounts_cached() if a.get("name") == account]
     if len(accounts) != 1:
         raise Error(409, "Account configuration unavailable")
     settings = {k: v for k, v in accounts[0].items()
@@ -718,6 +794,8 @@ def write(actor, allowed, account, config, action, data):
                 if isinstance(exc, Error):
                     raise
                 raise Error(409, "Could not verify completion. Check mailbox and history before retrying.") from None
+            finally:
+                _invalidate_list_cache(account)
 
         if relocation:
             outcome = _reconcile_one(account, key, claimed=True)
@@ -769,6 +847,14 @@ def dispatch(action, data, actor, grants, policy):
         if "draft" not in grants[account]:
             raise Error(403, "Access denied")
         mid = _validate_memory_id(data["reply_to_id"])
+        aliases = config.get("reply_aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
+            raise Error(409, "Invalid aliases")
+        cfg_fp = digest(json.dumps(config, sort_keys=True, default=str))
+        cache_key = (account, "reply", mid, tuple(sorted(aliases)), cfg_fp)
+        cached = _list_cache_get(cache_key)
+        if cached is not None:
+            return cached
         try:
             current = identity(account, mid, complete=True)
         except Error as exc:
@@ -777,13 +863,36 @@ def dispatch(action, data, actor, grants, policy):
             raise
         if not re.fullmatch(r"[A-Za-z0-9._%+=@-]{1,255}", current["message_id"]):
             return {"reply": {"blocked": "identity"}}
-        aliases = config.get("reply_aliases", [])
-        if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
-            raise Error(409, "Invalid aliases")
         check = gmail_reply if config.get("provider") == "gmail" else imap_reply
-        return {"reply": check(provider(account, config, False), current, [account, *aliases])}
+        result = {"reply": check(provider(account, config, False), current, [account, *aliases])}
+        _list_cache_set(cache_key, result)
+        return result
     if action == "list":
-        return inbox(provider(account, config, False), account, data, limit, config.get("provider") == "gmail")
+        is_gmail = config.get("provider") == "gmail"
+        folder = field(data, "folder") if "folder" in data else "INBOX"
+        raw_cursor = data.get("before_uid")
+        if raw_cursor is not None:
+            if is_gmail and isinstance(raw_cursor, str) and raw_cursor.startswith("gmail:") and 6 < len(raw_cursor) <= 1030:
+                cursor_key = raw_cursor
+            elif is_gmail or type(raw_cursor) is not int or raw_cursor <= 0:
+                raise Error(400, "Invalid cursor")
+            else:
+                cursor_key = raw_cursor
+        else:
+            cursor_key = None
+        extra_filters = tuple(sorted(
+            (k, json.dumps(v, sort_keys=True, default=str))
+            for k, v in data.items()
+            if k not in ("account", "limit", "folder", "before_uid")
+        ))
+        cfg_fp = digest(json.dumps(config, sort_keys=True, default=str))
+        cache_key = (account, "list", folder, limit, cursor_key, extra_filters, cfg_fp)
+        cached = _list_cache_get(cache_key)
+        if cached is not None:
+            return cached
+        result = inbox(provider(account, config, False), account, data, limit, is_gmail)
+        _list_cache_set(cache_key, result)
+        return result
     if action == "preview":
         draft = canonical_draft_id(config, field(data, "draft_id", 1024))
         result = provider(account, config, True).preview(draft)
@@ -807,12 +916,14 @@ def dispatch(action, data, actor, grants, policy):
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *args):
         pass
 
     def do_POST(self):
         try:
-            policy = json.loads(Path(POLICY).read_text())
+            policy = _load_policy()
             actor, grants = authenticate(self.headers.get("Authorization", ""), policy)
             length = int(self.headers.get("Content-Length", "0"))
             if self.path == "/backup":

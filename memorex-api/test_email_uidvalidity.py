@@ -279,19 +279,30 @@ class EmailIdentityTests(unittest.TestCase):
                         None,
                     )
                     self._one = dict(match) if match else None
-                elif normalized.startswith("SELECT t.id FROM memory_emails t WHERE t.account = %s AND t.id <> %s"):
-                    account, memory_id, msg_key, folder, uid, uidvalidity = params
-                    self._all = [
-                        {"id": r["id"]}
-                        for r in rows
-                        if r.get("account") == account
-                        and r["id"] != memory_id
-                        and (r.get("lifecycle_status") is None or r.get("lifecycle_status") == "active")
-                        and (
-                            api._mail_message_key(r.get("message_id")) == msg_key
-                            or (r.get("folder") == folder and r.get("uid") == uid and r.get("uidvalidity") == uidvalidity)
-                        )
-                    ]
+                elif normalized.startswith("SELECT 1 FROM memory_emails t WHERE t.account = %s AND t.id <> %s"):
+                    if "btrim(coalesce(t.message_id, ''), ' <>') <> ''" in normalized:
+                        account, memory_id, msg_key = params
+                        self._all = [
+                            {"?column?": 1}
+                            for r in rows
+                            if r.get("account") == account
+                            and r["id"] != memory_id
+                            and (r.get("lifecycle_status") is None or r.get("lifecycle_status") == "active")
+                            and api._mail_message_key(r.get("message_id")) == msg_key
+                            and api._mail_message_key(r.get("message_id")) != ""
+                        ][:1]
+                    else:
+                        account, memory_id, folder, uid, uidvalidity = params
+                        self._all = [
+                            {"?column?": 1}
+                            for r in rows
+                            if r.get("account") == account
+                            and r["id"] != memory_id
+                            and (r.get("lifecycle_status") is None or r.get("lifecycle_status") == "active")
+                            and r.get("folder") == folder
+                            and r.get("uid") == uid
+                            and r.get("uidvalidity") == uidvalidity
+                        ][:1]
                 elif normalized.startswith("UPDATE memory_emails SET "):
                     set_part = normalized.split(" SET ", 1)[1].split(" WHERE ", 1)[0]
                     cols = [clause.split(" = ")[0].strip() for clause in set_part.split(",")]

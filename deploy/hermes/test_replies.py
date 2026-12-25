@@ -73,7 +73,7 @@ def test_read_request_drafts_once_across_events_and_scan(job):
         id="42", status="created", reason="review", draft_id="d1", action_id="a1")
     assert "sam@" not in str(result)
     api["run"](db, 0)
-    assert inbox.checks == 2
+    assert inbox.checks == 1
     inbox.compose.assert_called_once_with(dict(subject="Meeting", message="Which room should I book?"))
     inbox.write.assert_called_once_with(account="personal", to="sam@example.org", reply_to_id="42",
         body=inbox.compose.return_value, subject="Re: Meeting",
@@ -159,6 +159,8 @@ def test_partial_stale_or_superseded(job, cause):
 @pytest.mark.parametrize("cause", ["thread", "draft", "bad_text", "skip", "header"])
 def test_recheck_after_inference(job, cause):
     api, db, inbox = job
+    if cause == "draft":
+        api["PREFLIGHT_RECHECK_SECONDS"] = 0
     def change(_):
         if cause == "thread":
             inbox.thread["total"] = 2
@@ -303,8 +305,17 @@ def test_prepare_overlaps_read_checks(job):
         return inbox.call(tool, action, **args)
 
     api["call"] = overlapped_call
+    api["PREFLIGHT_RECHECK_SECONDS"] = 0
     result = api["run_events"](db, 0, [EVENT])
     assert result["created"] == 1
+
+
+def test_prepare_skips_redundant_preflight_when_compose_fast(job):
+    api, db, inbox = job
+    api["PREFLIGHT_RECHECK_SECONDS"] = 5.0
+    result = api["run_events"](db, 0, [EVENT])
+    assert result["created"] == 1
+    assert inbox.checks == 1
 
 
 def test_call_reuses_keepalive_connections_caches_token_and_enforces_security(tmp_path, monkeypatch):

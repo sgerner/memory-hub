@@ -309,6 +309,7 @@ export async function render(value, format, budget) {
     : item => JSON.stringify(item, null, format === "json" ? 2 : 0);
   const output = serialize(value);
   if (!budget) return output;
+  if (Buffer.byteLength(output, "utf8") + 1 <= budget) return output;
   const { countTokens } = await import("gpt-tokenizer/encoding/o200k_base");
   const fits = text => countTokens(text + "\n", { disallowedSpecial: new Set() }) <= budget;
   if (fits(output)) return output;
@@ -330,7 +331,9 @@ export async function render(value, format, budget) {
     };
   }
   updateEvictionCounts(bounded, total, baseTokenBudget, pruneZeros);
-  if (!fits(serialize(bounded)) && isRecord(bounded.explanation)) {
+  let lastFit = serialize(bounded);
+  let baseFits = fits(lastFit);
+  if (!baseFits && isRecord(bounded.explanation)) {
     pruneZeros = true;
     const prunedExplanation = { ...bounded.explanation };
     if (isRecord(prunedExplanation.scope)) {
@@ -348,17 +351,25 @@ export async function render(value, format, budget) {
     }
     bounded.explanation = prunedExplanation;
     updateEvictionCounts(bounded, total, baseTokenBudget, pruneZeros);
-    if (!fits(serialize(bounded))) {
+    lastFit = serialize(bounded);
+    baseFits = fits(lastFit);
+    if (!baseFits) {
       const { scope: _scope, focus: _focus, ...rest } = bounded.explanation;
       bounded.explanation = { ...rest, compacted: true };
       updateEvictionCounts(bounded, total, baseTokenBudget, pruneZeros);
+      lastFit = serialize(bounded);
+      baseFits = fits(lastFit);
     }
   }
-  if (!fits(serialize(bounded))) throw new Error("increase --max-tokens to fit result metadata");
+  if (!baseFits) throw new Error("increase --max-tokens to fit result metadata");
   for (const hit of envelope.results) {
     bounded.results.push(hit);
     updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
-    if (fits(serialize(bounded))) continue;
+    const candidate = serialize(bounded);
+    if (fits(candidate)) {
+      lastFit = candidate;
+      continue;
+    }
     bounded.results.pop();
     updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
     if (typeof hit?.summary === "string" && hit.summary.length <= 1024) {
@@ -368,16 +379,21 @@ export async function render(value, format, budget) {
         const mid = Math.ceil((low + high) / 2);
         bounded.results.push({ ...hit, summary: chars.slice(0, mid).join("") + "…", clipped: true });
         updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
-        if (fits(serialize(bounded))) low = mid;
-        else high = mid - 1;
+        const clippedCandidate = serialize(bounded);
+        if (fits(clippedCandidate)) {
+          low = mid;
+          lastFit = clippedCandidate;
+        } else {
+          high = mid - 1;
+        }
         bounded.results.pop();
       }
       if (low) {
-        bounded.results.push({ ...hit, summary: chars.slice(0, low).join("") + "…", clipped: true });
+        return lastFit;
       }
       updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
     }
     break;
   }
-  return serialize(bounded);
+  return lastFit;
 }

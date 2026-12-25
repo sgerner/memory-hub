@@ -1,8 +1,10 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
 	import { goto, invalidate } from '$app/navigation';
+	import { navigating } from '$app/state';
 	import Icon from '$lib/Icon.svelte';
 	import { onMount, tick, untrack } from 'svelte';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade, fly } from 'svelte/transition';
 	import { contextualActionLabel } from '$lib/a11y-links';
@@ -19,12 +21,22 @@
 
 	let { data, form } = $props();
 
-	let pendingAction = $state<string | null>(null);
+	let pendingRecall = $state(false);
+	let pendingStore = $state(false);
+	let pendingItems = new SvelteSet<string>();
+	let optimisticHidden = new SvelteSet<string>();
+	let optimisticLifecycle = new SvelteMap<string, string>();
 	let expandedBreakdowns = $state<Record<string, boolean>>({});
 	let recordsHeadingEl = $state<HTMLHeadingElement | undefined>();
 	let memoryRowLinkEls = $state<Record<string, HTMLAnchorElement | undefined>>({});
 	let memoryActionSummaryEls = $state<Record<string, HTMLElement | undefined>>({});
 	const loadingRows = [0, 1, 2];
+
+	const isNavigatingRecords = $derived(navigating.to?.url.pathname === '/');
+	const itemKeyOf = (category: string, id: string | number) => `${category}:${id}`;
+	const displayedMemories = $derived(
+		data.memories.filter((memory) => !optimisticHidden.has(itemKeyOf(memory.category, memory.id)))
+	);
 
 	const recallDegradation = $derived(
 		form?.operation === 'recall' ? formatRecallDegradation(form) : null
@@ -56,13 +68,33 @@
 			formElement: HTMLFormElement;
 			submitter: HTMLElement | null;
 		}) => {
+			const categoryControl = formElement.elements.namedItem('category');
+			const memoryCategory = categoryControl instanceof HTMLInputElement ? categoryControl.value : '';
 			const idControl = formElement.elements.namedItem('id');
 			const memoryId = idControl instanceof HTMLInputElement ? idControl.value : '';
+			const isItemAction = Boolean(memoryId && memoryCategory && (action === 'archive' || action === 'forget' || action === 'restore'));
+			const rowKey = isItemAction ? itemKeyOf(memoryCategory, memoryId) : '';
 			const rowIndex = memoryId
-				? data.memories.findIndex((memory) => String(memory.id) === memoryId)
+				? displayedMemories.findIndex((memory) => String(memory.id) === memoryId)
 				: -1;
-			pendingAction = action;
-			if (action === 'recall') expandedBreakdowns = {};
+
+			if (action === 'recall') {
+				pendingRecall = true;
+				expandedBreakdowns = {};
+			} else if (action === 'store') {
+				pendingStore = true;
+			} else if (rowKey) {
+				pendingItems.add(rowKey);
+				if (action === 'archive' || action === 'forget') {
+					if (!data.includeInactive) {
+						optimisticHidden.add(rowKey);
+					} else {
+						optimisticLifecycle.set(rowKey, action === 'archive' ? 'archived' : 'forgotten');
+					}
+				} else if (action === 'restore') {
+					optimisticLifecycle.set(rowKey, 'active');
+				}
+			}
 			closeMenu();
 			return async ({
 				result,
@@ -78,12 +110,20 @@
 						await invalidate(target);
 					}
 				} finally {
-					pendingAction = null;
+					if (action === 'recall') {
+						pendingRecall = false;
+					} else if (action === 'store') {
+						pendingStore = false;
+					} else if (rowKey) {
+						pendingItems.delete(rowKey);
+						optimisticHidden.delete(rowKey);
+						optimisticLifecycle.delete(rowKey);
+					}
 				}
 				await tick();
 				if (document.activeElement !== document.body) return;
 				if (memoryId) {
-					const survived = data.memories.some((memory) => String(memory.id) === memoryId);
+					const survived = displayedMemories.some((memory) => String(memory.id) === memoryId);
 					if (survived) {
 						const summaryEl = memoryActionSummaryEls[memoryId];
 						const linkEl = memoryRowLinkEls[memoryId];
@@ -96,7 +136,7 @@
 						}
 						return;
 					}
-					const remaining = data.memories;
+					const remaining = displayedMemories;
 					const targetIndex = rowIndex >= 0 ? Math.min(rowIndex, remaining.length - 1) : 0;
 					const nextMemory = remaining[targetIndex];
 					const nextId = nextMemory ? String(nextMemory.id) : '';
@@ -122,8 +162,13 @@
 		};
 	};
 
-	const lifecycle = (memory: { metadata?: Record<string, unknown> }) =>
-		String(memory.metadata?.lifecycle_status ?? 'active');
+	const lifecycle = (memory: { category?: string; id?: string | number; metadata?: Record<string, unknown> }) => {
+		if (memory.category && memory.id !== undefined) {
+			const override = optimisticLifecycle.get(itemKeyOf(memory.category, memory.id));
+			if (override) return override;
+		}
+		return String(memory.metadata?.lifecycle_status ?? 'active');
+	};
 
 	const dateLabel = (memory: { metadata?: Record<string, unknown> }) => formatMemoryDate(memory);
 
@@ -161,7 +206,8 @@
 		);
 	};
 
-	const actionBusy = (...actions: string[]) => actions.includes(pendingAction ?? '');
+	const actionBusy = (action: string) =>
+		action === 'recall' ? pendingRecall : action === 'store' ? pendingStore : pendingItems.has(action);
 
 	const duration = $derived(prefersReducedMotion.current ? 0 : 180);
 	let recording = $state(false);
@@ -237,7 +283,7 @@
 					onkeydown={(e) => {
 						if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
 							e.preventDefault();
-							if (!pendingAction) e.currentTarget.form?.requestSubmit();
+							if (!pendingRecall) e.currentTarget.form?.requestSubmit();
 						}
 					}}>{form?.operation === 'recall' ? form.query : ''}</textarea>
 				<kbd aria-hidden="true" class="badge preset-tonal hidden shrink-0 whitespace-nowrap select-none xl:inline-flex">{shortcutLabel}</kbd>
@@ -354,14 +400,16 @@
 				{/if}
 			</div>
 			{#if !result && (status === 'active' || !isSuperseded)}
+				{@const rowKey = itemKeyOf(memory.category, memory.id)}
+				{@const rowPending = pendingItems.has(rowKey)}
 				<details name="actions" class="relative shrink-0">
 					<summary bind:this={memoryActionSummaryEls[String(memory.id)]} class="btn preset-tonal size-11 list-none px-0 text-lg" aria-label={'Actions for memory '+memory.id}>•••</summary>
 					<div class="card preset-filled-surface-100-900 absolute right-0 z-10 mt-1 min-w-36 p-1 shadow-xl">
 						{#each status === 'active' ? ['archive','forget'] : ['restore'] as action}
-							<form method="POST" action={'?/'+action} use:enhance={makeEnhancer(action+'-'+memory.id)}>
+							<form method="POST" action={'?/'+action} use:enhance={makeEnhancer(action)} aria-busy={rowPending}>
 								<input type="hidden" name="category" value={memory.category}/>
 								<input type="hidden" name="id" value={memory.id}/>
-								<button class="btn min-h-11 w-full justify-start capitalize hover:preset-tonal {action === 'forget' ? 'text-error-300' : ''}" disabled={!!pendingAction}>{actionBusy(action+'-'+memory.id) ? 'Working…' : action}</button>
+								<button class="btn min-h-11 w-full justify-start capitalize hover:preset-tonal {action === 'forget' ? 'text-error-300' : ''}" disabled={rowPending}>{rowPending ? 'Working…' : action}</button>
 							</form>
 						{/each}
 					</div>
@@ -429,15 +477,16 @@
 					href={`/?category=${cat}&inactive=${data.includeInactive}#records`} aria-current={data.category === cat ? 'page' : undefined}
 					data-sveltekit-noscroll>{#if cat === 'documents'}<span class="sm:hidden">Docs</span><span class="hidden sm:inline">Documents</span>{:else}{categories[cat].title}{/if}</a>
 			{/each}
+			{#if isNavigatingRecords}
+				<span role="status" class="ml-auto self-center text-xs text-surface-300">Loading…</span>
+			{/if}
 		</nav>
-		{#key data.category}
-			<div class="divide-y divide-surface-800" aria-busy={!!pendingAction} in:fade={{duration}}>
-				{#each data.memories as memory (memory.id)}
-					{@render entry(memory,false)}
-				{:else}
-					<p class="py-16 text-center text-surface-300">No records in {categories[data.category].title}.{!data.includeInactive ? ' Try showing inactive memories.' : ''}</p>
-				{/each}
-			</div>
-		{/key}
+		<div class="divide-y divide-surface-800 transition-opacity duration-150 {isNavigatingRecords ? 'opacity-60' : ''}" aria-busy={isNavigatingRecords || pendingItems.size > 0}>
+			{#each displayedMemories as memory (memory.id)}
+				{@render entry(memory,false)}
+			{:else}
+				<p class="py-16 text-center text-surface-300">No records in {categories[data.category].title}.{!data.includeInactive ? ' Try showing inactive memories.' : ''}</p>
+			{/each}
+		</div>
 	</section>
 </main>

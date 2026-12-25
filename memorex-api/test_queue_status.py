@@ -106,6 +106,8 @@ class QueueStatusTests(unittest.TestCase):
     def setUp(self):
         with main.schema_cache_lock:
             main.schema_cache.clear()
+        with main._queue_status_cache_lock:
+            main._queue_status_cache = None
 
     def _patch_db(self, conn):
         @contextmanager
@@ -220,7 +222,8 @@ class QueueStatusTests(unittest.TestCase):
         with main.schema_cache_lock:
             self.assertEqual(set(main.schema_cache.keys()), {"memory_agent", "memory_code"})
 
-        # Creating memory_emails later must be discovered on the next call.
+        # Creating memory_emails later must be discovered on the next call once invalidated.
+        main.invalidate_search_cache()
         schema_map["memory_emails"] = set(self.FULL_COLS)
         cur.executed.clear()
         with patch.object(main, "ALLOWED_CATEGORIES", categories), self._patch_db(conn):
@@ -397,6 +400,23 @@ class QueueStatusTests(unittest.TestCase):
                 "WHERE (embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')",
             ],
         )
+
+    def test_queue_status_ttl_cache_and_invalidation(self):
+        categories = {"agent"}
+        schema_map = {"memory_agent": set(self.FULL_COLS)}
+        counts_map = {"agent": {"embedding_pending": 3, "enrichment_pending": 1}}
+        cur = FakeCursor(schema_map, counts_map)
+        conn = FakeConnection(cur)
+
+        with patch.object(main, "ALLOWED_CATEGORIES", categories), self._patch_db(conn):
+            first = main.queue_status(token="test")
+            second = main.queue_status(token="test")
+            self.assertEqual(len(cur.executed), 2)
+            self.assertEqual(first["totals"], second["totals"])
+
+            main.invalidate_search_cache("agent")
+            main.queue_status(token="test")
+            self.assertEqual(len(cur.executed), 3)
 
 
 if __name__ == "__main__":

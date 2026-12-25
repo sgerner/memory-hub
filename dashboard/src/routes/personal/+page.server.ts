@@ -173,7 +173,8 @@ async function loadOutcomes(params:URLSearchParams, today:boolean, workId:string
 		return result;
 	}
 
-	const limit = today ? 3 : 100;
+	const requestedLimit = Number(params.get('limit'));
+	const limit = today ? 3 : requestedLimit === 100 ? 100 : 30;
 	const page = await call<{items:Finding[];total:number;coverage?:CoverageStatus[];proposed_count?:number}>('outcomes','list',{
 		limit, include_status:true, ...(workId ? {work_id:workId} : {}), ...(section === 'all' ? {all:true} : {}), ...(feed ? {feed} : {})
 	}).catch(() => null);
@@ -183,7 +184,8 @@ async function loadOutcomes(params:URLSearchParams, today:boolean, workId:string
 	return result;
 }
 
-export const load:PageServerLoad = async ({url})=>{
+export const load:PageServerLoad = async ({url, depends})=>{
+	depends('app:personal');
 	const requested = url.searchParams.get('view') || 'Today';
 	const view = Object.hasOwn(views,requested) ? requested : 'Today';
 	const [tool,action] = views[view];

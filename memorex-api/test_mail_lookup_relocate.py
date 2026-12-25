@@ -163,6 +163,9 @@ class MailReplayLookupRelocateMockTests(unittest.TestCase):
                 if normalized_sql.startswith("SELECT to_regclass"):
                     self._one = {"to_regclass": "memory_emails"}
                     self._all = []
+                elif normalized_sql.startswith("SET LOCAL "):
+                    self._one = None
+                    self._all = []
                 elif "pg_advisory_xact_lock" in normalized_sql:
                     self._one = None
                     self._all = []
@@ -217,19 +220,30 @@ class MailReplayLookupRelocateMockTests(unittest.TestCase):
                     )
                     self._one = dict(match) if match else None
                     self._all = []
-                elif normalized_sql.startswith("SELECT t.id FROM memory_emails t WHERE t.account = %s AND t.id <> %s"):
-                    account, memory_id, msg_key, folder, uid, uidvalidity = params
-                    self._all = [
-                        {"id": r["id"]}
-                        for r in rows
-                        if r["account"] == account
-                        and r["id"] != memory_id
-                        and r.get("lifecycle_status", "active") == "active"
-                        and (
-                            api._mail_message_key(r.get("message_id")) == msg_key
-                            or (r.get("folder") == folder and r.get("uid") == uid and r.get("uidvalidity") == uidvalidity)
-                        )
-                    ]
+                elif normalized_sql.startswith("SELECT 1 FROM memory_emails t WHERE t.account = %s AND t.id <> %s"):
+                    if "btrim(coalesce(t.message_id, ''), ' <>') <> ''" in normalized_sql:
+                        account, memory_id, msg_key = params
+                        self._all = [
+                            {"?column?": 1}
+                            for r in rows
+                            if r["account"] == account
+                            and r["id"] != memory_id
+                            and r.get("lifecycle_status", "active") == "active"
+                            and api._mail_message_key(r.get("message_id")) == msg_key
+                            and api._mail_message_key(r.get("message_id")) != ""
+                        ][:1]
+                    else:
+                        account, memory_id, folder, uid, uidvalidity = params
+                        self._all = [
+                            {"?column?": 1}
+                            for r in rows
+                            if r["account"] == account
+                            and r["id"] != memory_id
+                            and r.get("lifecycle_status", "active") == "active"
+                            and r.get("folder") == folder
+                            and r.get("uid") == uid
+                            and r.get("uidvalidity") == uidvalidity
+                        ][:1]
                     self._one = None
                 elif normalized_sql.startswith("UPDATE memory_emails SET folder = %s, uid = %s, uidvalidity = %s WHERE id = %s"):
                     folder, uid, uidvalidity, memory_id = params

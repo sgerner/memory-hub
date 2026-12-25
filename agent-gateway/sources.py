@@ -2,6 +2,7 @@
 import json
 import os
 import stat
+import threading
 from pathlib import Path
 from urllib.parse import quote
 
@@ -10,6 +11,34 @@ from fastapi import HTTPException
 ROOTS = {"documents": Path("/data/ingest"), "obsidian": Path("/data/obsidian")}
 STATE = Path("/source-state")
 MAX_BYTES = 32 * 1024 * 1024
+_STATE_LOCK = threading.Lock()
+_STATE_CACHE: dict[Path, tuple[tuple[int, int], dict[str, str | None]]] = {}
+
+
+def _load_id_index(state_path: Path) -> dict[str, str | None]:
+    st = state_path.stat()
+    sig = (st.st_mtime_ns, st.st_size)
+    with _STATE_LOCK:
+        cached = _STATE_CACHE.get(state_path)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    try:
+        with state_path.open() as handle:
+            records = json.load(handle)
+        if not isinstance(records, dict):
+            raise ValueError()
+        index: dict[str, str | None] = {}
+        for rec_path, row in records.items():
+            if isinstance(row, dict) and row.get("id") is not None:
+                key = str(row["id"])
+                index[key] = None if key in index else rec_path
+    except Exception:
+        with _STATE_LOCK:
+            _STATE_CACHE.pop(state_path, None)
+        raise
+    with _STATE_LOCK:
+        _STATE_CACHE[state_path] = (sig, index)
+    return index
 
 
 def download_headers(filename: str) -> dict[str, str]:
@@ -25,15 +54,11 @@ def open_original(category: str, memory_id: str):
     # Never use writable memory metadata as authority for filesystem access.
     root = ROOTS[category]
     try:
-        with (STATE / category / "state.json").open() as handle:
-            records = json.load(handle)
-        if not isinstance(records, dict):
+        index = _load_id_index(STATE / category / "state.json")
+        matched = index.get(memory_id)
+        if not matched:
             raise ValueError()
-        matches = [path for path, row in records.items() if isinstance(row, dict)
-                   and row.get("id") is not None and str(row["id"]) == memory_id]
-        if len(matches) != 1:
-            raise ValueError()
-        path = Path(matches[0]).relative_to(root)
+        path = Path(matched).relative_to(root)
         if ".." in path.parts or not path.name:
             raise ValueError()
         # Open each component relative to the pinned directory descriptor.

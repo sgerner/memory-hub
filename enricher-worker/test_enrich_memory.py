@@ -475,6 +475,85 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         run_mock.assert_called_once()
         self.assertEqual(len(ran), 1)
 
+    async def test_all_providers_in_cooldown_skips_fetch_and_backs_off(self):
+        statuses = []
+        fetch_mock = AsyncMock(return_value=[])
+        sleep_mock = AsyncMock()
+        future_iso = "2999-01-01T00:00:00+00:00"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p_path = Path(tmpdir) / "primary.json"
+            f_path = Path(tmpdir) / "fallback.json"
+            p_path.write_text('{"primary_rate_limited_until": "' + future_iso + '"}')
+            f_path.write_text('{"fallback_rate_limited_until": "' + future_iso + '"}')
+            real_primary = enrich_memory.PrimaryCooldownState
+            real_fallback = enrich_memory.FallbackCooldownState
+            with (
+                patch.object(enrich_memory, "STATUS_PATH", str(Path(tmpdir) / "status.json")),
+                patch.object(enrich_memory, "PrimaryCooldownState", lambda: real_primary(path=str(p_path))),
+                patch.object(enrich_memory, "FallbackCooldownState", lambda: real_fallback(path=str(f_path))),
+                patch.object(enrich_memory, "load_settings", return_value=self._base_settings(sleep_interval=10)),
+                patch.object(enrich_memory, "load_secrets", return_value=self._base_secrets()),
+                patch.object(enrich_memory, "fetch_pending_memories", fetch_mock),
+                patch.object(enrich_memory, "save_status", side_effect=lambda payload: statuses.append(payload)),
+                patch.object(enrich_memory.asyncio, "sleep", sleep_mock),
+            ):
+                await enrich_memory.run_worker(max_cycles=4)
+
+        fetch_mock.assert_not_awaited()
+        self.assertEqual([call.args[0] for call in sleep_mock.await_args_list], [10, 20, 45])
+        self.assertTrue(all(s.get("status") == "deferred" for s in statuses))
+
+    async def test_idle_backoff_resets_when_items_processed(self):
+        outcomes = iter([False, False, False, True, False, False])
+        sleep_mock = AsyncMock()
+
+        async def fake_batch(_runtime):
+            return next(outcomes)
+
+        with (
+            patch.object(enrich_memory, "load_settings", return_value=self._base_settings(sleep_interval=10)),
+            patch.object(enrich_memory, "enrich_batch", side_effect=fake_batch),
+            patch.object(enrich_memory.asyncio, "sleep", sleep_mock),
+        ):
+            await enrich_memory.run_worker(max_cycles=6)
+
+        self.assertEqual([call.args[0] for call in sleep_mock.await_args_list], [10, 20, 45, 10])
+
+    async def test_pending_params_bound_document_max_chars_and_update_refetches_truncated(self):
+        settings = self._base_settings(text_limit=8000, email_max_chars=1500)
+        params = enrich_memory._build_pending_memories_params("emails", settings, 50)
+        self.assertEqual(params["document_max_chars"], 12096)
+
+        full_body = "Full original body " * 800
+        seen_posts = []
+
+        class _GetSession:
+            def get(self, url, headers=None, timeout=None):
+                self.get_url = url
+                return _FakeResponse(200, {"memory": {"id": 9, "document": full_body}})
+
+            def post(self, url, headers=None, json=None, timeout=None):
+                seen_posts.append((url, json))
+                return _FakeResponse(200, {"success": True})
+
+        sess = _GetSession()
+        with patch.object(enrich_memory, "AGENTMEMORY_URL", "http://backend.test"), \
+             patch.object(enrich_memory, "AGENTMEMORY_TOKEN", "tok"):
+            ok = await enrich_memory.update_memory(
+                sess,
+                9,
+                "emails",
+                full_body[:12096],
+                {"summary": "Short summary"},
+                {},
+                may_be_truncated=True,
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(sess.get_url, "http://backend.test/memories/emails/9")
+        self.assertIn(full_body.strip(), seen_posts[0][1]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

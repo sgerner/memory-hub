@@ -84,3 +84,63 @@ test("doctor checks personal capabilities without a bearer token and reports nam
     await temp.clean();
   }
 });
+
+test("doctor checks /ready, /v1/queue-status, and /capabilities concurrently", async () => {
+  const temp = await temporaryConfig();
+  const seen = new Set();
+  let releaseAll;
+  const barrier = new Promise((resolve) => { releaseAll = resolve; });
+  const server = await import("node:http").then(({ default: http }) => new Promise((resolve) => {
+    const instance = http.createServer(async (req, res) => {
+      seen.add(req.url);
+      if (seen.size === 3) releaseAll();
+      const timedOut = await Promise.race([
+        barrier.then(() => false),
+        new Promise((r) => setTimeout(() => r(true), 2000)),
+      ]);
+      if (timedOut) {
+        res.writeHead(500);
+        res.end("not concurrent");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(req.url === "/capabilities" ? JSON.stringify({ tools: ["knowledge.search"] }) : JSON.stringify({ ok: true }));
+    });
+    instance.listen(0, "127.0.0.1", () => resolve(instance));
+  }));
+  const port = server.address().port;
+  const old = {
+    MEMOREX_URL: process.env.MEMOREX_URL,
+    MEMOREX_TOKEN: process.env.MEMOREX_TOKEN,
+    HUB_AGENT_URL: process.env.HUB_AGENT_URL,
+    HUB_AGENT_TOKEN: process.env.HUB_AGENT_TOKEN,
+  };
+  try {
+    await fs.mkdir(path.dirname(temp.file), { recursive: true });
+    await fs.writeFile(temp.file, JSON.stringify({
+      defaultProfile: "both",
+      profiles: {
+        both: {
+          url: `http://127.0.0.1:${port}`,
+          token: "mem-secret",
+          personalUrl: `http://127.0.0.1:${port}`,
+          personalToken: "hub-secret",
+        },
+      },
+    }));
+    const previousLog = console.log;
+    const output = [];
+    console.log = (...parts) => output.push(parts.join(" "));
+    try { assert.equal(await prepare(["--config", temp.file, "doctor"]), null); }
+    finally { console.log = previousLog; }
+    assert.deepEqual([...seen].sort(), ["/capabilities", "/ready", "/v1/queue-status"]);
+    assert.match(output.join("\n"), /Memory gateway ready/);
+    assert.match(output.join("\n"), /knowledge\.search/);
+  } finally {
+    for (const [key, value] of Object.entries(old)) {
+      value === undefined ? delete process.env[key] : process.env[key] = value;
+    }
+    await new Promise((resolve) => server.close(resolve));
+    await temp.clean();
+  }
+});
