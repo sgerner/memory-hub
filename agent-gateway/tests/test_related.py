@@ -233,3 +233,25 @@ def test_memory_read_backward_compatible_and_include_related_at_offset_zero(monk
     assert "related_to" not in paged_read
     assert "referenced_by" not in paged_read
     assert all(path != "/memories/agent/42/related" for path, _ in fake_backend.calls[calls_before:])
+
+
+def test_read_include_related_survives_a_backend_without_the_endpoint(monkeypatch):
+    import asyncio
+
+    import main as gateway
+    from fastapi import HTTPException
+
+    async def fetch(*args, **kwargs):
+        return {"id": "1", "document": "body", "metadata": {"related_to": '["2"]'}}
+
+    async def missing(*args, **kwargs):
+        raise HTTPException(404, "Not Found")
+
+    monkeypatch.setattr(gateway, "fetch_memory_for_read", fetch)
+    monkeypatch.setattr(gateway.service, "related", missing)
+
+    result = asyncio.run(gateway.memory_read("agent", "1", include_related=True))
+
+    assert result["text"] == "body"
+    assert result["related_to"]
+    assert result["related_unavailable"] is True

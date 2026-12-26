@@ -471,3 +471,22 @@ class MemoryRelatedEndpointTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RelatedCategoryListTests(unittest.TestCase):
+    def _call(self, categories):
+        db = FakeRelatedDB(tables={"memory_agent": {
+            1: {"id": 1, "document": "start", "related_to": '["2","02"]'},
+            2: {"id": 2, "document": "target"},
+        }})
+
+        with patch.object(api, "get_db_connection", db.connection):
+            return api.get_memory_related_endpoint(
+                "agent", "1", categories=categories, limit=20, document_limit=240,
+                include_inactive=False, token="test",
+            )
+
+    def test_omitted_or_wider_category_list_uses_enabled_categories_once(self):
+        for categories in (None, "agent,not_enabled"):
+            with self.subTest(categories=categories):
+                self.assertEqual([item["id"] for item in self._call(categories)["related_to"]], ["2"])

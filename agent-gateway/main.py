@@ -2377,19 +2377,23 @@ async def memory_read(
         superseded_by = _linked_memory_ref(category, meta, "superseded_by_category", "superseded_by_id")
         if superseded_by:
             result["superseded_by"] = superseded_by
+        related_to = parse_related_links(category, meta, allowed_categories=set(DEFAULT_CATEGORIES))
+        if related_to:
+            result["related_to"] = related_to
         if include_related:
-            related_payload = await service.related(
-                category,
-                memory_id,
-                include_inactive=include_inactive,
-            )
-            result["related_to"] = related_payload["related_to"]
-            result["referenced_by"] = related_payload["referenced_by"]
-            result["related_truncated"] = related_payload["truncated"]
-        else:
-            related_to = parse_related_links(category, meta, allowed_categories=set(DEFAULT_CATEGORIES))
-            if related_to:
-                result["related_to"] = related_to
+            # Previews are optional: an older backend or a slow scan must not fail the read.
+            try:
+                related_payload = await service.related(
+                    category,
+                    memory_id,
+                    include_inactive=include_inactive,
+                )
+            except HTTPException:
+                result["related_unavailable"] = True
+            else:
+                result["related_to"] = related_payload["related_to"]
+                result["referenced_by"] = related_payload["referenced_by"]
+                result["related_truncated"] = related_payload["truncated"]
     return result
 
 

@@ -724,6 +724,15 @@ def ensure_vector_indexes():
                                 f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (lifecycle_status, id DESC)",
                             )
                         )
+                    if "related_to" in existing_cols:
+                        # Keeps backlink scans proportional to linked rows, not table size.
+                        operational_indexes.append(
+                            (
+                                f"{table_name}_related_to_id_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (id DESC) "
+                                "WHERE related_to IS NOT NULL",
+                            )
+                        )
                     if category == "agent" and "reflected" in existing_cols:
                         operational_indexes.append(
                             (
@@ -5860,19 +5869,12 @@ def get_memory_related_endpoint(
     table_for(category)
     parsed_start_id = parse_memory_id(memory_id)
 
-    allowed_categories: List[str] = []
-    if categories is None:
-        allowed_categories = list(MEMORY_CATEGORIES)
-    else:
-        seen_cats: set[str] = set()
-        for raw_cat in categories.split(","):
-            cleaned = raw_cat.strip()
-            if not cleaned:
-                continue
-            table_for(cleaned)
-            if cleaned not in seen_cats:
-                seen_cats.add(cleaned)
-                allowed_categories.append(cleaned)
+    # The list only narrows: a gateway may enable categories this backend does not.
+    requested_categories = (
+        sorted(ALLOWED_CATEGORIES) if categories is None
+        else [entry.strip() for entry in categories.split(",")]
+    )
+    allowed_categories = [c for c in dict.fromkeys(requested_categories) if c in ALLOWED_CATEGORIES]
     allowed_set = set(allowed_categories)
 
     try:
@@ -5944,8 +5946,14 @@ def get_memory_related_endpoint(
                         hydrated_by_key[(ref_cat, int(row["id"]))] = row
 
                 related_to_items: List[Dict[str, Any]] = []
+                seen_targets: set[tuple[str, Any]] = set()
                 for ref_cat, ref_id in filtered_refs:
                     parsed_id = parsed_ref_ids[(ref_cat, ref_id)]
+                    # "6" and "06" name the same row.
+                    target = (ref_cat, ref_id if parsed_id is None else parsed_id)
+                    if target in seen_targets:
+                        continue
+                    seen_targets.add(target)
                     found_row = hydrated_by_key.get((ref_cat, parsed_id)) if parsed_id is not None else None
                     if found_row is None:
                         related_to_items.append(
