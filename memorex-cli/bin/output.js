@@ -130,22 +130,103 @@ function isPositiveFinite(value) {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
-function formatScopeThresholds(scope) {
+function formatScopeValue(value) {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "";
+  if (typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) {
+    const items = value.map(formatScopeValue).filter(Boolean);
+    return items.length ? `[${items.join(",")}]` : "";
+  }
+  if (isRecord(value)) {
+    return Object.keys(value).length ? JSON.stringify(value) : "";
+  }
+  return "";
+}
+
+function formatScopeFilters(filters) {
+  if (Array.isArray(filters)) {
+    const entries = [];
+    for (const item of filters) {
+      if (!isRecord(item)) continue;
+      const key = cleanText(item.key);
+      const op = cleanText(item.op);
+      const val = formatScopeValue(item.value);
+      if (!key || !op || val === "") continue;
+      entries.push(/^[a-zA-Z]/.test(op) ? `${key} ${op} ${val}` : `${key}${op}${val}`);
+    }
+    return entries.length ? `filters=${entries.join(",")}` : "";
+  }
+  if (isRecord(filters)) {
+    const entries = [];
+    for (const [rawKey, rawVal] of Object.entries(filters)) {
+      const key = cleanText(rawKey);
+      const val = formatScopeValue(rawVal);
+      if (!key || val === "") continue;
+      entries.push(`${key}=${val}`);
+    }
+    return entries.length ? `filters=${entries.join(",")}` : "";
+  }
+  return "";
+}
+
+function formatScopeMetadata(metadata) {
+  if (!isRecord(metadata)) return "";
+  const entries = [];
+  for (const [rawKey, rawVal] of Object.entries(metadata)) {
+    const key = cleanText(rawKey);
+    const val = formatScopeValue(rawVal);
+    if (!key || val === "") continue;
+    entries.push(`${key}=${val}`);
+  }
+  return entries.length ? `metadata=${entries.join(",")}` : "";
+}
+
+function formatScope(scope) {
   if (!isRecord(scope)) return "";
+  const parts = [];
   const minScore = isPositiveFinite(scope.min_score) ? formatScore(scope.min_score) : null;
   const effectiveMinScore = isPositiveFinite(scope.effective_min_score)
     ? formatScore(scope.effective_min_score)
     : null;
   if (minScore !== null) {
     if (effectiveMinScore !== null && effectiveMinScore !== minScore) {
-      return `min_score=${minScore} (effective=${effectiveMinScore})`;
+      parts.push(`min_score=${minScore} (effective=${effectiveMinScore})`);
+    } else {
+      parts.push(`min_score=${minScore}`);
     }
-    return `min_score=${minScore}`;
+  } else if (effectiveMinScore !== null) {
+    parts.push(`effective_min_score=${effectiveMinScore}`);
   }
-  if (effectiveMinScore !== null) {
-    return `effective_min_score=${effectiveMinScore}`;
+
+  const profile = cleanText(scope.profile);
+  if (profile) parts.push(`profile=${profile}`);
+
+  const categories = cleanCategories(scope.categories);
+  if (categories.length) parts.push(`categories=${categories.join(",")}`);
+
+  const project = cleanText(scope.project);
+  if (project) parts.push(`project=${project}`);
+
+  if (scope.include_inactive === true) {
+    parts.push("include_inactive=true");
   }
-  return "";
+
+  const filters = formatScopeFilters(scope.filters);
+  if (filters) parts.push(filters);
+
+  const metadata = formatScopeMetadata(scope.metadata);
+  if (metadata) parts.push(metadata);
+
+  return parts.join(", ");
+}
+
+function formatLatency(latencyMs) {
+  if (!isNonNegativeFinite(latencyMs)) return "";
+  const formatted = latencyMs > 0 && latencyMs < 1
+    ? latencyMs.toFixed(1)
+    : String(Math.round(latencyMs));
+  return `latency=${formatted}ms`;
 }
 
 function isNonNegativeFinite(value) {
@@ -211,13 +292,15 @@ function formatExplanationFooter(explanation) {
       .filter(([, count]) => typeof count === "number" && Number.isFinite(count) && count > 0)
       .map(([key, count]) => `${key}=${count}`)
     : [];
-  const thresholds = formatScopeThresholds(explanation.scope);
+  const scope = formatScope(explanation.scope);
   const focus = formatFocusExplanation(explanation.focus);
+  const latency = formatLatency(explanation.latency_ms);
   const sections = [];
   if (flags.length) sections.push(flags.join(", "));
   if (dropped.length) sections.push(`dropped: ${dropped.join(", ")}`);
-  if (thresholds) sections.push(thresholds);
+  if (scope) sections.push(scope);
   if (focus) sections.push(focus);
+  if (latency) sections.push(latency);
   return sections.length ? `[explain: ${sections.join("; ")}]` : "";
 }
 
