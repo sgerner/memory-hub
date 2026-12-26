@@ -120,6 +120,24 @@ export type RevisionHistory = {
 	brokenLink: boolean;
 };
 
+export type HydratedRelatedMemory = {
+	category: string;
+	id: string;
+	label: string;
+	href: string | null;
+	document: string;
+	lifecycleStatus: string | null;
+	dateLabel: string | null;
+	provenance: string | null;
+	missing: boolean;
+};
+
+export type RelatedMemoriesData = {
+	relatedTo: HydratedRelatedMemory[];
+	referencedBy: HydratedRelatedMemory[];
+	truncated: boolean;
+};
+
 export type DiffLineKind = 'context' | 'added' | 'removed' | 'hunk';
 
 export type DiffLine = {
@@ -682,6 +700,49 @@ export function normalizeHistory(
 		count: items.length,
 		truncated: record.truncated === true,
 		brokenLink: record.broken_link === true
+	};
+}
+
+function normalizeRelatedMemoryItem(raw: unknown, allowMissing: boolean): HydratedRelatedMemory | null {
+	const entry = asRecord(raw);
+	const category = asString(entry.category).trim();
+	const id = asString(entry.id).trim();
+	if (!category || !id) return null;
+	const missing = allowMissing && entry.missing === true;
+	const rawStatus = scalarText(entry.lifecycle_status)?.toLowerCase() ?? null;
+	// Inactive targets arrive as bare links with no preview; do not present them as active or missing.
+	const fallbackStatus = entry.inactive === true ? 'inactive' : 'active';
+	const lifecycleStatus = missing ? null : rawStatus ?? fallbackStatus;
+	const document = missing ? '' : clip(asString(entry.document || entry.summary), 240);
+	const dateLabel = missing ? null : formatHistoryDate(entry.recorded_at);
+	const provenance = missing ? null : scalarText(entry.provenance);
+	return {
+		category,
+		id,
+		label: `${category} / #${id}`,
+		href: missing ? null : safeMemoryHref(category, id),
+		document,
+		lifecycleStatus,
+		dateLabel,
+		provenance,
+		missing
+	};
+}
+
+export function normalizeRelatedMemories(raw: unknown): RelatedMemoriesData {
+	const record = asRecord(raw);
+	const rawOutgoing = Array.isArray(record.related_to) ? record.related_to : [];
+	const rawIncoming = Array.isArray(record.referenced_by) ? record.referenced_by : [];
+	const relatedTo = rawOutgoing
+		.map((item) => normalizeRelatedMemoryItem(item, true))
+		.filter((item): item is HydratedRelatedMemory => item !== null);
+	const referencedBy = rawIncoming
+		.map((item) => normalizeRelatedMemoryItem(item, false))
+		.filter((item): item is HydratedRelatedMemory => item !== null);
+	return {
+		relatedTo,
+		referencedBy,
+		truncated: record.truncated === true
 	};
 }
 

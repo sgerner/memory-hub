@@ -439,13 +439,19 @@ def _extract_related_entries(value: Any) -> list[str]:
     return []
 
 
-def parse_related_links(category: Any, metadata: dict[str, Any] | None) -> list[dict[str, str]]:
+def parse_related_links(
+    category: Any,
+    metadata: dict[str, Any] | None,
+    *,
+    allowed_categories: set[str] | frozenset[str] | None = None,
+) -> list[dict[str, str]]:
     if not isinstance(metadata, dict):
         return []
     raw_entries = _extract_related_entries(metadata.get("related_to"))
     if not raw_entries:
         return []
 
+    valid_categories = VALID_RELATED_CATEGORIES if allowed_categories is None else allowed_categories
     raw_category = _clean_provenance_string(category).lower()
     fallback_category = "emails" if raw_category == "email" else raw_category
     links: list[dict[str, str]] = []
@@ -464,7 +470,7 @@ def parse_related_links(category: Any, metadata: dict[str, Any] | None) -> list[
                 candidate_category = ""
                 candidate_id = ""
 
-        if candidate_category in VALID_RELATED_CATEGORIES and RELATED_ID_RE.fullmatch(candidate_id):
+        if candidate_category in valid_categories and RELATED_ID_RE.fullmatch(candidate_id):
             key = f"{candidate_category}/{candidate_id}"
             if key in seen_valid:
                 continue
@@ -922,6 +928,26 @@ def _compact_history_item(row: dict[str, Any]) -> dict[str, Any]:
     if lifecycle_reason:
         item["lifecycle_reason"] = lifecycle_reason
     return item
+
+
+RELATED_PREVIEW_CHARS = 240
+
+
+def _compact_related_item(row: dict[str, Any]) -> dict[str, Any]:
+    item: dict[str, Any] = {"category": row["category"], "id": str(row["id"])}
+    for bare in ("missing", "inactive"):
+        if row.get(bare):
+            return {**item, bare: True}
+    meta = row.get("metadata") or {}
+    title, body = summary_parts(row)
+    preview = f"{title[:90]}: {body}" if title and title != body else body
+    return {
+        **item,
+        "document": _clip_text(preview, RELATED_PREVIEW_CHARS),
+        "lifecycle_status": lifecycle_status_for(row),
+        "recorded_at": format_memory_date(meta),
+        "provenance": format_provenance(row["category"], meta) or None,
+    }
 
 
 def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[str, Any]:
@@ -1821,6 +1847,44 @@ class MemoryService:
             "broken_link": bool(result.get("broken_link", False)) or dropped_disallowed,
         }
 
+    async def related(
+        self,
+        category: str,
+        memory_id: str,
+        *,
+        limit: int = 20,
+        include_inactive: bool = False,
+    ) -> dict[str, Any]:
+        category = require_category(category)
+        memory_id = require_memory_id(memory_id)
+        if not 1 <= limit <= 50:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="limit must be between 1 and 50",
+            )
+        result = await self.backend.get(
+            f"/memories/{quote(category, safe='')}/{quote(memory_id, safe='')}/related",
+            {
+                "categories": ",".join(DEFAULT_CATEGORIES),
+                "limit": limit,
+                "document_limit": RELATED_PREVIEW_CHARS,
+                "include_inactive": include_inactive,
+            },
+        )
+        links = {
+            key: [
+                _compact_related_item(row)
+                for row in result.get(key) or []
+                if row.get("category") in DEFAULT_CATEGORIES
+            ]
+            for key in ("related_to", "referenced_by")
+        }
+        return {
+            "requested": {"category": category, "id": memory_id},
+            **links,
+            "truncated": bool(result.get("truncated")),
+        }
+
     async def _history_legacy_walk(
         self,
         category: str,
@@ -2384,7 +2448,7 @@ async def memory_read(
         superseded_by = _linked_memory_ref(category, meta, "superseded_by_category", "superseded_by_id")
         if superseded_by:
             result["superseded_by"] = superseded_by
-        related_to = parse_related_links(category, meta)
+        related_to = parse_related_links(category, meta, allowed_categories=set(DEFAULT_CATEGORIES))
         if related_to:
             result["related_to"] = related_to
     return result
@@ -2416,6 +2480,22 @@ async def memory_history(
 ) -> dict[str, Any]:
     """Traverse the supersession chain for a memory (oldest to newest) from any active or inactive revision. Set include_diff=True to attach bounded unified diffs between consecutive revisions."""
     return await service.history(category, memory_id, max_hops=max_hops, include_diff=include_diff)
+
+
+@mcp.tool()
+async def memory_related(
+    category: str,
+    memory_id: str,
+    limit: int = 20,
+    include_inactive: bool = False,
+) -> dict[str, Any]:
+    """Inspect hydrated outgoing related_to links and bounded incoming backlinks within enabled categories."""
+    return await service.related(
+        category,
+        memory_id,
+        limit=limit,
+        include_inactive=include_inactive,
+    )
 
 
 @mcp.tool()
@@ -2688,6 +2768,16 @@ async def read_history(
         superseded_by_id=superseded_by_id,
         include_diff=include_diff,
     )
+
+
+@app.get("/v1/memories/{category}/{memory_id}/related", dependencies=[Depends(require_gateway_token)])
+async def read_related(
+    category: str,
+    memory_id: str,
+    limit: int = 20,
+    include_inactive: bool = False,
+) -> dict[str, Any]:
+    return await service.related(category, memory_id, limit=limit, include_inactive=include_inactive)
 
 
 @app.get("/v1/memories/emails/{memory_id}/thread", dependencies=[Depends(require_gateway_token)])

@@ -14,6 +14,7 @@ import {
 	normalizeAttachments,
 	normalizeHistory,
 	normalizeMemory,
+	normalizeRelatedMemories,
 	normalizeThread,
 	originalHref,
 	parseRelatedLinks,
@@ -818,6 +819,30 @@ test('memoryLifecycleStatus, normalizeMemory, buildProvenanceDetails, and normal
 	assert.equal(history.items[0].lifecycleStatus, 'expired');
 	assert.equal(history.items[0].lifecycleReason, undefined);
 	assert.equal(history.head?.lifecycleStatus, 'expired');
+});
+
+test('normalizeRelatedMemories keeps inactive and missing targets distinct', () => {
+	const related = normalizeRelatedMemories({
+		related_to: [
+			{ category: 'code', id: '7', document: 'Helper', lifecycle_status: 'active', recorded_at: '2026-12-01' },
+			{ category: 'agent', id: '8', inactive: true },
+			{ category: 'agent', id: '404', missing: true }
+		],
+		referenced_by: [{ category: 'agent', id: '55', document: 'Cites this', lifecycle_status: 'active' }],
+		truncated: true
+	});
+
+	assert.deepEqual(
+		related.relatedTo.map((item) => [item.href, item.lifecycleStatus, item.missing, item.document]),
+		[
+			['/memories/code/7', 'active', false, 'Helper'],
+			['/memories/agent/8', 'inactive', false, ''],
+			[null, null, true, '']
+		]
+	);
+	assert.equal(related.relatedTo[0].dateLabel, 'Dec 1, 2026');
+	assert.equal(related.referencedBy[0].href, '/memories/agent/55');
+	assert.equal(related.truncated, true);
 });
 
 test('normalizeHistory and spliced startMemory prefer lifecycle_actor and transition actors over modified_by', () => {

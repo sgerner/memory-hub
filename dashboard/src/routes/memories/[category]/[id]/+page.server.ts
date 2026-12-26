@@ -14,10 +14,12 @@ export const load: PageServerLoad = async ({ params, url, request }) => {
 	const get = async <T>(path: string): Promise<T> => gateway<T>(path);
 	try {
 		const originals = (env.MEMORY_ORIGINAL_CATEGORIES ?? '').split(',').includes(params.category);
-		const reader = await loadMemoryReader(get, params.category, params.id, url.searchParams, originals);
 		const method = request?.method ?? 'GET';
+		const isRead = method === 'GET' || method === 'HEAD';
+		// Form posts cannot stream, so skip the optional related lookup rather than wait for it.
+		const reader = await loadMemoryReader(get, params.category, params.id, url.searchParams, originals, isRead);
 		const historyStream =
-			method !== 'GET' && method !== 'HEAD' && reader.historyStream
+			!isRead && reader.historyStream
 				? await reader.historyStream
 				: reader.historyStream;
 		return { ...reader, historyStream, originals };

@@ -8,6 +8,7 @@ import {
 	normalizeAttachments,
 	normalizeHistory,
 	normalizeMemory,
+	normalizeRelatedMemories,
 	normalizeThread,
 	originalHref,
 	parseRelatedLinks,
@@ -15,6 +16,7 @@ import {
 	supersessionTarget,
 	type Attachment,
 	type ReaderMemory,
+	type RelatedMemoriesData,
 	type RelatedMemoryLink,
 	type RevisionDiff,
 	type RevisionHistory,
@@ -29,6 +31,11 @@ export type GatewayGet = <T>(path: string) => Promise<T>;
 export type HistoryLoadResult = {
 	history: RevisionHistory | null;
 	historyUnavailable: boolean;
+};
+
+export type RelatedLoadResult = {
+	related: RelatedMemoriesData | null;
+	relatedUnavailable: boolean;
 };
 
 export type PreviousRevisionComparison = {
@@ -59,6 +66,11 @@ export type MemoryReaderData = {
 	 * null for unlinked memories so no /history request is issued.
 	 */
 	historyStream: Promise<HistoryLoadResult> | null;
+	/**
+	 * Streamed related-memory previews and incoming backlinks promise so initial
+	 * memory detail rendering is never blocked by reverse lookups.
+	 */
+	relatedStream: Promise<RelatedLoadResult> | null;
 	/** True when ?compare=previous was requested. */
 	comparePrevious: boolean;
 	/** Populated only when ?compare=previous is set and the memory supersedes a valid predecessor. */
@@ -117,7 +129,8 @@ export async function loadMemoryReader(
 	category: string,
 	id: string,
 	searchParams: { get(name: string): string | null },
-	originals = true
+	originals = true,
+	related = true
 ): Promise<MemoryReaderData> {
 	validateMemoryReference(category, id, 400);
 	const offset = parseThreadOffset(searchParams);
@@ -185,6 +198,23 @@ export async function loadMemoryReader(
 		})();
 	}
 
+	const relatedPath = `/v1/memories/${enc(memory.category)}/${enc(memory.id)}/related`;
+	const loadRelated = async (): Promise<RelatedLoadResult> => {
+		try {
+			const rawRelated = await get<unknown>(relatedPath);
+			return {
+				related: normalizeRelatedMemories(rawRelated),
+				relatedUnavailable: false
+			};
+		} catch {
+			return {
+				related: null,
+				relatedUnavailable: true
+			};
+		}
+	};
+	const relatedStream = related ? loadRelated() : null;
+
 	const comparePrevious = searchParams.get('compare') === 'previous';
 	const supersedes = supersessionTarget(memory, 'supersedes');
 	let previousComparison: PreviousRevisionComparison | null = null;
@@ -233,6 +263,7 @@ export async function loadMemoryReader(
 		attachments,
 		attachmentsUnavailable,
 		historyStream,
+		relatedStream,
 		comparePrevious,
 		previousComparison
 	};

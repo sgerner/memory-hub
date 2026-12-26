@@ -760,6 +760,15 @@ def ensure_vector_indexes():
                                 f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (lifecycle_status, id DESC)",
                             )
                         )
+                    if "related_to" in existing_cols:
+                        # Keeps backlink scans proportional to linked rows, not table size.
+                        operational_indexes.append(
+                            (
+                                f"{table_name}_related_to_id_idx",
+                                f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (id DESC) "
+                                "WHERE related_to IS NOT NULL",
+                            )
+                        )
                     if category == "agent" and "reflected" in existing_cols:
                         operational_indexes.append(
                             (
@@ -5683,6 +5692,145 @@ def get_memory_history_endpoint(
     except Exception as exc:
         logger.exception("Memory history lookup failed")
         raise HTTPException(status_code=500, detail="History lookup failed") from exc
+
+
+_RELATED_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
+RELATED_STATEMENT_TIMEOUT = "4s"
+
+
+def _parse_related_to_refs(current_category: str, value: Any) -> list[tuple[str, Any]]:
+    """Parse a stored related_to value into unique (category, id) pairs; numeric ids become ints."""
+    if isinstance(value, str) and value.strip().startswith("["):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            pass
+    refs: list[tuple[str, Any]] = []
+    for entry in value if isinstance(value, list) else [value]:
+        if isinstance(entry, float) and entry.is_integer():
+            entry = int(entry)
+        if isinstance(entry, bool) or not isinstance(entry, (str, int)):
+            continue
+        category, slash, ref_id = str(entry).strip().rpartition("/")
+        category = category.strip().lower() if slash else current_category
+        ref_id = ref_id.strip()
+        if category not in ALLOWED_CATEGORIES or not _RELATED_ID_RE.fullmatch(ref_id):
+            continue
+        is_row_id = ref_id.isdecimal() and int(ref_id) <= 2147483647
+        refs.append((category, int(ref_id) if is_row_id else ref_id))
+    return list(dict.fromkeys(refs))
+
+
+@app.get("/memories/{category}/{memory_id}/related")
+def get_memory_related_endpoint(
+    category: str,
+    memory_id: str,
+    categories: Optional[str] = None,
+    limit: int = 20,
+    document_limit: int = 240,
+    include_inactive: bool = False,
+    token: str = Depends(verify_token),
+):
+    if not 1 <= limit <= 50:
+        raise HTTPException(status_code=422, detail="limit must be between 1 and 50")
+    if not 1 <= document_limit <= 16000:
+        raise HTTPException(status_code=422, detail="document_limit must be between 1 and 16000")
+    table_for(category)
+    start_id = parse_memory_id(memory_id)
+    # The list only narrows: a gateway may enable categories this backend does not.
+    wanted = sorted(ALLOWED_CATEGORIES) if categories is None else [c.strip() for c in categories.split(",")]
+    allowed = [c for c in dict.fromkeys(wanted) if c in ALLOWED_CATEGORIES]
+
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = %s", (RELATED_STATEMENT_TIMEOUT,))
+
+                def active_sql(columns: set[str]) -> tuple[str, list[Any]]:
+                    where, values = build_metadata_where(None, None, columns, include_inactive=include_inactive)
+                    return where.removeprefix("WHERE ") or "TRUE", values
+
+                def load(cat: str, ids: list[int]) -> dict[int, dict]:
+                    table_name = table_for(cat)
+                    columns = existing_columns(cur, table_name)
+                    if not ids or not columns:
+                        return {}
+                    active, values = active_sql(columns)
+                    cur.execute(
+                        f"SELECT id, ({active}) AS active, "
+                        f"SUBSTRING(COALESCE(document, '') FROM 1 FOR %s) AS document, "
+                        f"{metadata_projection_for_columns(columns, 't')} "
+                        f"FROM {table_name} t WHERE id = ANY(%s)",
+                        (*values, document_limit + 1, ids),
+                    )
+                    return {row["id"]: row for row in cur.fetchall()}
+
+                def item(cat: str, row: dict) -> dict:
+                    return {"category": cat, "id": str(row["id"]), "document": row["document"], "metadata": row["metadata"]}
+
+                start = load(category, [start_id]).get(start_id)
+                if not start:
+                    raise HTTPException(status_code=404, detail="Memory not found")
+
+                refs = [
+                    ref for ref in _parse_related_to_refs(category, start["metadata"].get("related_to"))
+                    if ref[0] in allowed
+                ]
+                found = {
+                    cat: load(cat, [i for c, i in refs if c == cat and isinstance(i, int)])
+                    for cat in dict.fromkeys(c for c, _ in refs)
+                }
+                related_to = []
+                for cat, ref_id in refs:
+                    row = found[cat].get(ref_id)
+                    if row is None:
+                        related_to.append({"category": cat, "id": str(ref_id), "missing": True})
+                    elif not row["active"]:
+                        related_to.append({"category": cat, "id": str(ref_id), "inactive": True})
+                    else:
+                        related_to.append(item(cat, row))
+
+                referenced_by: list[dict] = []
+                for cat in allowed:
+                    room = limit + 1 - len(referenced_by)  # one extra match proves truncation
+                    table_name = table_for(cat)
+                    columns = existing_columns(cur, table_name)
+                    if room <= 0 or "related_to" not in columns:
+                        continue
+                    active, values = active_sql(columns)
+                    # The regex only narrows candidates to any spelling of the id. The parser
+                    # decides, so there is no SQL LIMIT that false candidates could use up.
+                    extra_sql, extra = (
+                        ("t.id <> %s", start_id) if cat == category
+                        else ("t.related_to ILIKE %s", f"%{category}%")
+                    )
+                    cur.execute(
+                        f"SELECT id, related_to FROM {table_name} t "
+                        f"WHERE t.related_to IS NOT NULL AND t.related_to ~ %s AND {active} AND {extra_sql} "
+                        f"ORDER BY t.id DESC",
+                        (rf"(^|[^0-9])0*{start_id}([^0-9]|$)", *values, extra),
+                    )
+                    ids = [
+                        row["id"] for row in cur.fetchall()
+                        if (category, start_id) in _parse_related_to_refs(cat, row["related_to"])
+                    ][:room]
+                    rows = load(cat, ids)
+                    referenced_by += [item(cat, rows[i]) for i in ids if i in rows]
+
+                return {
+                    "success": True,
+                    "requested": {"category": category, "id": str(start_id)},
+                    "related_to": related_to,
+                    "referenced_by": referenced_by[:limit],
+                    "truncated": len(referenced_by) > limit,
+                }
+    except HTTPException:
+        raise
+    except psycopg2.errors.QueryCanceled as exc:
+        raise HTTPException(status_code=503, detail="Related memory lookup timed out") from exc
+    except Exception as exc:
+        logger.exception("Related memory lookup failed")
+        raise HTTPException(status_code=500, detail="Related memory lookup failed") from exc
 
 @app.get("/memories/emails/{memory_id}/thread")
 def get_email_thread_endpoint(
