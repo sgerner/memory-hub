@@ -1,6 +1,7 @@
 import concurrent.futures
 import sqlite3
 import time
+import tracemalloc
 
 import pytest
 import focus
@@ -56,13 +57,26 @@ def test_focus_queries_use_indexes_without_full_scans(tmp_path):
         assert any("idx_impressions_ts" in step for step in imp_del_plan)
         assert not any(step.startswith("SCAN ") for step in imp_del_plan)
 
+        cutoff = int(time.time()) - focus._METRICS_WINDOW_SECONDS
         metrics_plan = plan(
-            "SELECT rating,count,bytes,ms FROM impressions WHERE actor=? AND ts >= unixepoch()-7776000 ORDER BY ms",
-            ("alpha",),
+            focus._METRICS_SQL,
+            ("alpha", cutoff, "alpha", cutoff),
         )
-        assert any("COVERING INDEX idx_impressions_actor_ms" in step for step in metrics_plan)
-        assert not any(step.startswith("SCAN ") for step in metrics_plan)
-        assert not any("TEMP B-TREE" in step for step in metrics_plan)
+        impressions_steps = [step for step in metrics_plan if "impressions" in step]
+        assert len(impressions_steps) == 2
+        assert all(
+            "SEARCH impressions USING COVERING INDEX idx_impressions_actor_ts (actor=? AND ts>?)" in step
+            for step in impressions_steps
+        )
+        assert not any(step.startswith("SCAN impressions") for step in metrics_plan)
+        indexes = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='impressions'"
+            ).fetchall()
+        }
+        assert "idx_impressions_actor_ts" in indexes
+        assert "idx_impressions_actor_ms" not in indexes
 
         prev_plan = plan(
             "SELECT rating FROM impressions WHERE actor=? AND query_hash=? AND rating IS NOT NULL ORDER BY rowid DESC LIMIT 1",
@@ -969,3 +983,176 @@ def test_generic_provenance_words_do_not_open_the_lexical_gate(tmp_path):
         res = focus.run(path, "alpha", "context",
                         dict(query=query, results=hits, depth=4, budget=4000, ms=1))
         assert [h["id"] for h in res["results"]] == [expected], query
+
+
+def test_metrics_sql_aggregation_matches_reference_across_edge_cases(tmp_path):
+    path = tmp_path / "focus.sqlite"
+    focus.run(path, "seed", "preferences", dict(depth=2))
+
+    now = int(time.time())
+    old_ts = now - focus._METRICS_WINDOW_SECONDS - 600
+    rows = []
+
+    def add(actor, ts, count, size, ms, rating=None):
+        rows.append((f"id-{len(rows)}", actor, ts, count, size, ms, rating, "qh"))
+
+    # Actor with only expired rows -> empty metrics.
+    add("expired_only", old_ts, 0, 500, 999, "helpful")
+
+    # Percentile boundary sizes: 1, 2, 19, 20, 21.
+    for size in (1, 2, 19, 20, 21):
+        actor = f"n_{size}"
+        for i in range(size):
+            add(actor, now - i, i % 2, 10 + i, (size - i) * 10, "helpful" if i == 0 else None)
+
+    # Rich actor: ties, NULL ms, abstentions, all standard ratings, empty string, custom rating, expired rows.
+    rating_cycle = (
+        None,
+        "",
+        "helpful",
+        "saved_repeat",
+        "missed",
+        "irrelevant",
+        "stale",
+        "custom_tag",
+    )
+    for i in range(105):
+        ms = None if i % 25 == 0 else (i % 17) * 5
+        add(
+            "mixed",
+            now - i * 100,
+            0 if i % 3 == 0 else (i % 4) + 1,
+            25 * (i % 7),
+            ms,
+            rating_cycle[i % len(rating_cycle)],
+        )
+    for i in range(20):
+        add("mixed", old_ts - i, 0, 9999, 99999, "stale")
+
+    with sqlite3.connect(path) as db:
+        db.executemany("INSERT INTO impressions VALUES(?,?,?,?,?,?,?,?)", rows)
+
+    def reference_metrics(actor):
+        with sqlite3.connect(path) as db:
+            fetched = db.execute(
+                """SELECT rating, count, bytes, ms FROM impressions
+                   WHERE actor=? AND ts >= ?
+                   ORDER BY ms""",
+                (actor, now - focus._METRICS_WINDOW_SECONDS),
+            ).fetchall()
+        ratings = {}
+        for rating, *_ in fetched:
+            if rating:
+                ratings[rating] = ratings.get(rating, 0) + 1
+        return {
+            "calls": len(fetched),
+            "ratings": ratings,
+            "days": 90,
+            "abstained": sum(r[1] == 0 for r in fetched),
+            "bytes": sum(r[2] for r in fetched),
+            "p95_ms": fetched[(95 * len(fetched) - 1) // 100][3] if fetched else None,
+        }
+
+    for actor in ("missing_actor", "expired_only", "n_1", "n_2", "n_19", "n_20", "n_21", "mixed"):
+        assert focus.run(path, actor, "metrics", {}) == reference_metrics(actor), actor
+
+
+def test_metrics_legacy_index_migration_and_readonly_compat(tmp_path):
+    path = tmp_path / "legacy-focus.sqlite"
+    now = int(time.time())
+    with sqlite3.connect(path) as db:
+        db.executescript(
+            """
+            CREATE TABLE impressions(
+              id TEXT PRIMARY KEY, actor TEXT, ts INTEGER, count INTEGER, bytes INTEGER,
+              ms INTEGER, rating TEXT, query_hash TEXT);
+            CREATE TABLE seen(
+              actor TEXT, session TEXT, item TEXT, ts INTEGER, PRIMARY KEY(actor,session,item));
+            CREATE TABLE limits(actor TEXT PRIMARY KEY, depth INTEGER, budget INTEGER);
+            CREATE INDEX idx_impressions_ts ON impressions(ts, actor, count, bytes, rating);
+            CREATE INDEX idx_impressions_actor_ms ON impressions(actor, ms, ts, rating, count, bytes);
+            """
+        )
+        db.executemany(
+            "INSERT INTO impressions VALUES(?,?,?,?,?,?,?,?)",
+            [
+                ("r1", "alpha", now - 10, 0, 0, 12, None, "q1"),
+                ("r2", "alpha", now - 5, 2, 120, 45, "helpful", "q2"),
+                ("old", "alpha", now - focus._METRICS_WINDOW_SECONDS - 50, 1, 900, 999, "stale", "q3"),
+            ],
+        )
+
+    expected = {
+        "calls": 2,
+        "ratings": {"helpful": 1},
+        "days": 90,
+        "abstained": 1,
+        "bytes": 120,
+        "p95_ms": 45,
+    }
+    # Read-only metrics works before migration without altering schema.
+    assert focus.run(path, "alpha", "metrics", {}) == expected
+    with sqlite3.connect(path) as db:
+        indexes_before = {
+            r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+    assert "idx_impressions_actor_ms" in indexes_before
+    assert "idx_impressions_actor_ts" not in indexes_before
+
+    # Next write initializes the new index and drops the legacy ms-first index.
+    focus.run(path, "alpha", "preferences", dict(depth=2))
+    with sqlite3.connect(path) as db:
+        indexes_after = {
+            r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+    assert "idx_impressions_actor_ts" in indexes_after
+    assert "idx_impressions_actor_ms" not in indexes_after
+    assert focus.run(path, "alpha", "metrics", {}) == expected
+
+
+def test_metrics_bounded_memory_without_streaming_rows(tmp_path):
+    path = tmp_path / "scale-focus.sqlite"
+    focus.run(path, "alpha", "preferences", dict(depth=2))
+
+    now = int(time.time())
+    old_ts = now - focus._METRICS_WINDOW_SECONDS - 1000
+    recent_n = 10_000
+    old_n = 10_000
+    rows = [
+        (
+            f"r-{i}",
+            "alpha",
+            now - (i % 100_000),
+            0 if i % 4 == 0 else 2,
+            100,
+            (i % 100) + 1,
+            "helpful" if i % 10 == 0 else None,
+            "qh",
+        )
+        for i in range(recent_n)
+    ]
+    rows.extend(
+        (f"o-{i}", "alpha", old_ts - i, 0, 500, 9999, "stale", "qh")
+        for i in range(old_n)
+    )
+    with sqlite3.connect(path) as db:
+        db.executemany("INSERT INTO impressions VALUES(?,?,?,?,?,?,?,?)", rows)
+
+    # Warm up connection/module caches, then assert peak Python heap stays tiny.
+    first = focus.run(path, "alpha", "metrics", {})
+    tracemalloc.start()
+    try:
+        result = focus.run(path, "alpha", "metrics", {})
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result == first == {
+        "calls": recent_n,
+        "ratings": {"helpful": recent_n // 10},
+        "days": 90,
+        "abstained": recent_n // 4,
+        "bytes": recent_n * 100,
+        "p95_ms": 95,
+    }
+    assert peak_bytes < 256 * 1024, f"Expected bounded Python memory, got {peak_bytes} bytes"

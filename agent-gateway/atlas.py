@@ -41,8 +41,9 @@ def _norm(value: str) -> str:
 
 
 _SQL_CHUNK = 400
+MAX_INGEST_ITEMS = 100
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 _SCHEMA_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS sources(
@@ -82,6 +83,32 @@ _SCHEMA_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS records_kind_time ON records(kind, occurred_at DESC, id)",
     "CREATE INDEX IF NOT EXISTS sources_category_time ON sources(category, occurred_at DESC, id)",
     "CREATE INDEX IF NOT EXISTS entities_active_name ON entities(type, name COLLATE NOCASE) WHERE merged_into IS NULL",
+    """CREATE VIRTUAL TABLE IF NOT EXISTS sources_fts USING fts5(
+        title, text, content='sources', content_rowid='rowid',
+        tokenize="unicode61 tokenchars '_'")""",
+    """CREATE TRIGGER IF NOT EXISTS sources_fts_ai AFTER INSERT ON sources BEGIN
+        INSERT INTO sources_fts(rowid, title, text) VALUES (new.rowid, new.title, new.text);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS sources_fts_ad AFTER DELETE ON sources BEGIN
+        INSERT INTO sources_fts(sources_fts, rowid, title, text) VALUES ('delete', old.rowid, old.title, old.text);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS sources_fts_au AFTER UPDATE OF title, text ON sources BEGIN
+        INSERT INTO sources_fts(sources_fts, rowid, title, text) VALUES ('delete', old.rowid, old.title, old.text);
+        INSERT INTO sources_fts(rowid, title, text) VALUES (new.rowid, new.title, new.text);
+    END""",
+    """CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
+        title, text, content='records', content_rowid='rowid',
+        tokenize="unicode61 tokenchars '_'")""",
+    """CREATE TRIGGER IF NOT EXISTS records_fts_ai AFTER INSERT ON records BEGIN
+        INSERT INTO records_fts(rowid, title, text) VALUES (new.rowid, new.title, new.text);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS records_fts_ad AFTER DELETE ON records BEGIN
+        INSERT INTO records_fts(records_fts, rowid, title, text) VALUES ('delete', old.rowid, old.title, old.text);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS records_fts_au AFTER UPDATE OF title, text ON records BEGIN
+        INSERT INTO records_fts(records_fts, rowid, title, text) VALUES ('delete', old.rowid, old.title, old.text);
+        INSERT INTO records_fts(rowid, title, text) VALUES (new.rowid, new.title, new.text);
+    END""",
 )
 
 
@@ -124,9 +151,17 @@ def _ensure_schema(db, path=None):
         if db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
             db.execute("BEGIN IMMEDIATE")
             try:
-                if db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version < _SCHEMA_VERSION:
                     for stmt in _SCHEMA_STATEMENTS:
                         db.execute(stmt)
+                    if version < 3:
+                        db.execute(
+                            "INSERT INTO sources_fts(sources_fts) VALUES('rebuild')"
+                        )
+                        db.execute(
+                            "INSERT INTO records_fts(records_fts) VALUES('rebuild')"
+                        )
                     db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
                 db.execute("COMMIT")
             except BaseException:
@@ -251,19 +286,74 @@ def _stored_time(value):
     return parsed.astimezone(timezone.utc)
 
 
-def _like_clause(terms):
-    parts, params = [], []
-    for term in sorted(terms):
-        pattern = (
-            "%"
-            + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            + "%"
-        )
-        parts.append(
-            "(lower(title) LIKE ? ESCAPE '\\' OR lower(text) LIKE ? ESCAPE '\\')"
-        )
-        params.extend((pattern, pattern))
-    return " OR ".join(parts), params
+_WORD_CHAR_RE = re.compile(r"\w", re.UNICODE)
+
+
+def _fts_match_query(terms) -> str:
+    return " OR ".join(f'"{term}"' for term in sorted(terms))
+
+
+_PLAN_FTS_QUERY = _fts_match_query(_OPPORTUNITY_PLAN_TERMS)
+
+
+def _fold_text(value: str) -> str:
+    if value.isascii():
+        return value.lower()
+    return unicodedata.normalize("NFKC", value).casefold()
+
+
+def _has_word(haystack: str, needle: str, is_ascii: bool) -> bool:
+    n = len(needle)
+    h_len = len(haystack)
+    start = 0
+    while True:
+        idx = haystack.find(needle, start)
+        if idx == -1:
+            return False
+        if idx == 0:
+            before_ok = True
+        else:
+            prev = haystack[idx - 1]
+            before_ok = (
+                not (prev.isalnum() or prev == "_")
+                if is_ascii
+                else not _WORD_CHAR_RE.match(prev)
+            )
+        after_idx = idx + n
+        if after_idx == h_len:
+            after_ok = True
+        else:
+            nxt = haystack[after_idx]
+            after_ok = (
+                not (nxt.isalnum() or nxt == "_")
+                if is_ascii
+                else not _WORD_CHAR_RE.match(nxt)
+            )
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
+
+
+def _matched_terms(title_folded, title_ascii, text_folded, text_ascii, target_terms):
+    return {
+        term
+        for term in target_terms
+        if _has_word(title_folded, term, title_ascii)
+        or _has_word(text_folded, term, text_ascii)
+    }
+
+
+def _has_phrase(title_folded, text_folded, phrase_re, first_word, last_word) -> bool:
+    if phrase_re.search(title_folded) or phrase_re.search(text_folded):
+        return True
+    if (
+        title_folded
+        and text_folded
+        and first_word in title_folded
+        and last_word in text_folded
+    ):
+        return bool(phrase_re.search(f"{title_folded} {text_folded}"))
+    return False
 
 
 def _candidate_ref(key):
@@ -276,13 +366,8 @@ def _opportunity_candidates(db, terms):
     candidates = []
     seen = set()
 
-    def add_records(where, params, order="occurred_at DESC,id", suffix=""):
-        for rid, kind, title, text, occurred, cat, sid in db.execute(
-            "SELECT id,kind,title,text,occurred_at,source_category,source_id FROM records "
-            + where
-            + f" ORDER BY {order}{suffix}",
-            params,
-        ):
+    def _add_record_rows(rows):
+        for rid, kind, title, text, occurred, created_by, cat, sid in rows:
             key = ("record", rid)
             if key in seen:
                 continue
@@ -296,18 +381,14 @@ def _opportunity_candidates(db, terms):
                     "title": title,
                     "text": text,
                     "occurred_at": occurred,
+                    "created_by": created_by,
                     "category": cat,
                     "source_id": sid,
                 }
             )
 
-    def add_sources(where, params, order="occurred_at DESC,category,id", suffix=""):
-        for cat, sid, title, text, occurred in db.execute(
-            "SELECT category,id,title,text,occurred_at FROM sources "
-            + where
-            + f" ORDER BY {order}{suffix}",
-            params,
-        ):
+    def _add_source_rows(rows):
+        for cat, sid, title, text, url, occurred, ingested_by in rows:
             key = ("source", cat, sid)
             if key in seen:
                 continue
@@ -320,33 +401,70 @@ def _opportunity_candidates(db, terms):
                     "kind": None,
                     "title": title,
                     "text": text,
+                    "url": url,
                     "occurred_at": occurred,
+                    "ingested_by": ingested_by,
                     "category": cat,
                     "source_id": sid,
                 }
             )
 
+    def add_records(where, params, order="occurred_at DESC,id", suffix=""):
+        _add_record_rows(
+            db.execute(
+                "SELECT id,kind,title,text,occurred_at,created_by,source_category,source_id FROM records "
+                + where
+                + f" ORDER BY {order}{suffix}",
+                params,
+            )
+        )
+
+    def add_sources(where, params, order="occurred_at DESC,category,id", suffix=""):
+        _add_source_rows(
+            db.execute(
+                "SELECT category,id,title,text,url,occurred_at,ingested_by FROM sources "
+                + where
+                + f" ORDER BY {order}{suffix}",
+                params,
+            )
+        )
+
+    def add_records_fts(fts_query, order="r.occurred_at DESC,r.id", suffix=""):
+        _add_record_rows(
+            db.execute(
+                "SELECT r.id,r.kind,r.title,r.text,r.occurred_at,r.created_by,r.source_category,r.source_id "
+                "FROM records_fts f JOIN records r ON r.rowid=f.rowid "
+                f"WHERE records_fts MATCH ? ORDER BY {order}{suffix}",
+                (fts_query,),
+            )
+        )
+
+    def add_sources_fts(fts_query, order="s.occurred_at DESC,s.category,s.id", suffix=""):
+        _add_source_rows(
+            db.execute(
+                "SELECT s.category,s.id,s.title,s.text,s.url,s.occurred_at,s.ingested_by "
+                "FROM sources_fts f JOIN sources s ON s.rowid=f.rowid "
+                f"WHERE sources_fts MATCH ? ORDER BY {order}{suffix}",
+                (fts_query,),
+            )
+        )
+
     if terms:
-        clause, params = _like_clause(terms)
-        add_records(f"WHERE {clause}", params, suffix=" LIMIT 2000")
-        add_sources(f"WHERE {clause}", params, suffix=" LIMIT 2000")
+        fts_query = _fts_match_query(terms)
+        add_records_fts(fts_query, suffix=" LIMIT 2000")
+        add_sources_fts(fts_query, suffix=" LIMIT 2000")
     else:
         add_records("", (), suffix=" LIMIT 100")
         add_sources("", (), suffix=" LIMIT 100")
         add_records("WHERE kind='opportunity'", (), suffix=" LIMIT 1000")
-        clause, params = _like_clause(_OPPORTUNITY_PLAN_TERMS)
-        add_records(
-            f"WHERE {clause}", params, order="occurred_at ASC,id", suffix=" LIMIT 1000"
+        add_records_fts(
+            _PLAN_FTS_QUERY, order="r.occurred_at ASC,r.id", suffix=" LIMIT 1000"
         )
-        add_sources(
-            f"WHERE {clause}",
-            params,
-            order="occurred_at ASC,category,id",
+        add_sources_fts(
+            _PLAN_FTS_QUERY,
+            order="s.occurred_at ASC,s.category,s.id",
             suffix=" LIMIT 1000",
         )
-    for candidate in candidates:
-        candidate["norm"] = _norm(f"{candidate['title']} {candidate['text']}")
-        candidate["words"] = set(candidate["norm"].split())
     return candidates
 
 
@@ -551,25 +669,20 @@ def _source_rows(db, where="", params=(), limit=50):
     return _hydrate_source_rows(db, rows)
 
 
-def _source_rows_by_keys(db, keys):
-    unique_keys = list(dict.fromkeys(keys))
-    if not unique_keys:
+def _entity_names_by_id(db, entity_ids):
+    unique_ids = sorted(entity_ids)
+    if not unique_ids:
         return {}
-    rows = []
-    for start in range(0, len(unique_keys), _SQL_CHUNK):
-        chunk = unique_keys[start : start + _SQL_CHUNK]
-        marks = ",".join("(?,?)" for _ in chunk)
-        flat = [part for pair in chunk for part in pair]
-        rows.extend(
-            db.execute(
-                "SELECT category,id,title,text,url,occurred_at,ingested_by "
-                f"FROM sources WHERE (category,id) IN (VALUES {marks})",
-                flat,
-            ).fetchall()
-        )
-    return {
-        (item["category"], item["id"]): item for item in _hydrate_source_rows(db, rows)
-    }
+    names = {}
+    for start in range(0, len(unique_ids), _SQL_CHUNK):
+        chunk = unique_ids[start : start + _SQL_CHUNK]
+        marks = ",".join("?" * len(chunk))
+        for eid, name in db.execute(
+            f"SELECT id,name FROM entities WHERE id IN ({marks})",
+            chunk,
+        ):
+            names[eid] = name
+    return names
 
 
 def _hydrate_record_rows(db, rows):
@@ -612,24 +725,6 @@ def _record_rows(db, where="", params=(), limit=50):
         (*params, limit),
     ).fetchall()
     return _hydrate_record_rows(db, rows)
-
-
-def _record_rows_by_ids(db, rids):
-    unique_rids = list(dict.fromkeys(rids))
-    if not unique_rids:
-        return {}
-    rows = []
-    for start in range(0, len(unique_rids), _SQL_CHUNK):
-        chunk = unique_rids[start : start + _SQL_CHUNK]
-        marks = ",".join("?" * len(chunk))
-        rows.extend(
-            db.execute(
-                "SELECT id,kind,title,text,occurred_at,created_by,source_category,source_id "
-                f"FROM records WHERE id IN ({marks})",
-                chunk,
-            ).fetchall()
-        )
-    return {item["id"]: item for item in _hydrate_record_rows(db, rows)}
 
 
 def _list_entities(db, kind, limit):
@@ -728,6 +823,20 @@ def run(path, actor, action, args):
         db.execute("PRAGMA foreign_keys=ON")
         _ensure_schema(db, path)
         if action == "ingest":
+            if "items" in args:
+                items = args["items"]
+                if not isinstance(items, list) or len(items) > MAX_INGEST_ITEMS:
+                    raise ValueError(
+                        f"items must be a list of at most {MAX_INGEST_ITEMS} objects"
+                    )
+                created = 0
+                for item in items:
+                    if not isinstance(item, dict):
+                        raise ValueError("each item must be an object")
+                    _, _, existing = _ingest(db, actor, item)
+                    if existing is None:
+                        created += 1
+                return {"ingested": len(items), "created": created}
             category, sid, existing = _ingest(db, actor, args)
             return {
                 "source": _source_rows(
@@ -1083,49 +1192,110 @@ def run(path, actor, action, args):
             query = args.get("query", "")
             if not isinstance(query, str):
                 raise ValueError("query must be a string")
-            terms = set(_norm(query).split())
+            query_norm = _norm(query)
+            query_words = query_norm.split()
+            terms = set(query_words)
             limit = _limit(args.get("limit"), default=20)
             if len(terms) > 16:
                 raise ValueError("Use at most 16 terms")
             candidates = _opportunity_candidates(db, terms)
-            _candidate_entity_ids(db, candidates)
-            focus_terms = terms or _OPPORTUNITY_NEED_TERMS
-            term_counts = {}
-            term_examples = {}
-            for candidate in candidates:
-                for term in focus_terms & candidate["words"]:
-                    term_counts[term] = term_counts.get(term, 0) + 1
-                    term_examples.setdefault(term, []).append(candidate["key"])
+            if not candidates:
+                return {"items": []}
             rec_max = db.execute("SELECT MAX(occurred_at) FROM records").fetchone()[0]
             src_max = db.execute("SELECT MAX(occurred_at) FROM sources").fetchone()[0]
             reference_raw = max(
                 (v for v in (rec_max, src_max) if v is not None), default=None
             )
             reference = _stored_time(reference_raw) or datetime.now(timezone.utc)
-            scored = []
+            focus_terms = terms or _OPPORTUNITY_NEED_TERMS
+            extra_plan_terms = _OPPORTUNITY_PLAN_TERMS - focus_terms
+            phrase_re = (
+                re.compile(
+                    r"\W+".join(re.escape(w) for w in query_words), re.UNICODE
+                )
+                if len(terms) > 1
+                else None
+            )
+            first_qword = query_words[0] if phrase_re is not None else ""
+            last_qword = query_words[-1] if phrase_re is not None else ""
+            term_counts = {}
+            term_examples = {}
+            prepared = []
             for candidate in candidates:
-                matched = sorted(terms & candidate["words"]) if terms else []
-                if terms and not matched:
+                title_folded = _fold_text(candidate["title"])
+                text_folded = _fold_text(candidate["text"])
+                title_ascii = title_folded.isascii()
+                text_ascii = text_folded.isascii()
+                focus_hits = _matched_terms(
+                    title_folded, title_ascii, text_folded, text_ascii, focus_terms
+                )
+                if terms and not focus_hits:
                     continue
+                for term in focus_hits:
+                    term_counts[term] = term_counts.get(term, 0) + 1
+                    examples = term_examples.setdefault(term, [])
+                    if len(examples) < 3:
+                        examples.append(candidate["key"])
+                occurred_dt = _stored_time(candidate["occurred_at"])
+                age_days = (reference - occurred_dt).days if occurred_dt else 0
+                if age_days >= _STALE_PLAN_DAYS:
+                    plan_hits = focus_hits & _OPPORTUNITY_PLAN_TERMS
+                    if extra_plan_terms:
+                        plan_hits = plan_hits | _matched_terms(
+                            title_folded,
+                            title_ascii,
+                            text_folded,
+                            text_ascii,
+                            extra_plan_terms,
+                        )
+                    plan_terms = sorted(plan_hits)
+                else:
+                    plan_terms = []
+                has_phrase = (
+                    _has_phrase(
+                        title_folded,
+                        text_folded,
+                        phrase_re,
+                        first_qword,
+                        last_qword,
+                    )
+                    if phrase_re is not None
+                    else False
+                )
+                prepared.append(
+                    (
+                        candidate,
+                        sorted(focus_hits) if terms else [],
+                        sorted(focus_hits) if not terms else [],
+                        plan_terms,
+                        age_days,
+                        has_phrase,
+                    )
+                )
+            if not prepared:
+                return {"items": []}
+            _candidate_entity_ids(db, [item[0] for item in prepared])
+            scored = []
+            for (
+                candidate,
+                matched,
+                need_terms,
+                plan_terms,
+                age_days,
+                has_phrase,
+            ) in prepared:
                 score = float(len(matched))
-                if len(terms) > 1 and _norm(query) in candidate["norm"]:
+                if has_phrase:
                     score += 1.0
                 signals = []
                 if candidate.get("kind") == "opportunity":
                     score += 2.0
                     signals.append("explicit_opportunity")
-                plan_terms = sorted(_OPPORTUNITY_PLAN_TERMS & candidate["words"])
-                occurred_dt = _stored_time(candidate["occurred_at"])
-                age_days = (reference - occurred_dt).days if occurred_dt else 0
                 if plan_terms and age_days >= _STALE_PLAN_DAYS:
                     signals.append("stale_plan")
                     score += 1.0
 
-                repeated_sources = (
-                    matched
-                    if terms
-                    else sorted(_OPPORTUNITY_NEED_TERMS & candidate["words"])
-                )
+                repeated_sources = matched if terms else need_terms
                 repeated_terms = [
                     term for term in repeated_sources if term_counts.get(term, 0) >= 3
                 ]
@@ -1143,7 +1313,7 @@ def run(path, actor, action, args):
                             "count": term_counts[term],
                             "examples": [
                                 _candidate_ref(key)
-                                for key in term_examples.get(term, [])[:3]
+                                for key in term_examples.get(term, [])
                             ],
                         }
                         for term in repeated_terms
@@ -1170,29 +1340,59 @@ def run(path, actor, action, args):
                 and entry["candidate"]["project_ids"]
             ]
             _later_project_mentions_batch(db, stale_entries)
-            record_map = _record_rows_by_ids(
-                db,
-                [
-                    entry["candidate"]["id"]
-                    for entry in winners
-                    if entry["candidate"]["entry_type"] == "record"
-                ],
-            )
-            source_map = _source_rows_by_keys(
-                db,
-                [
-                    (entry["candidate"]["category"], entry["candidate"]["source_id"])
-                    for entry in winners
-                    if entry["candidate"]["entry_type"] == "source"
-                ],
-            )
+            winner_entity_ids = {
+                eid
+                for entry in winners
+                for eid in (
+                    entry["candidate"]["person_ids"]
+                    | entry["candidate"]["project_ids"]
+                )
+            }
+            entity_names = _entity_names_by_id(db, winner_entity_ids)
             items = []
             for entry in winners:
                 candidate = entry["candidate"]
+                people = sorted(
+                    entity_names[eid]
+                    for eid in candidate["person_ids"]
+                    if eid in entity_names
+                )
+                projects = sorted(
+                    entity_names[eid]
+                    for eid in candidate["project_ids"]
+                    if eid in entity_names
+                )
                 if candidate["entry_type"] == "record":
-                    item = record_map[candidate["id"]]
+                    item = {
+                        "id": candidate["id"],
+                        "kind": candidate["kind"],
+                        "title": candidate["title"][:300],
+                        "text": candidate["text"][:1200],
+                        "occurred_at": candidate["occurred_at"],
+                        "recorded_by": candidate["created_by"],
+                        "source": (
+                            {
+                                "category": candidate["category"],
+                                "id": candidate["source_id"],
+                            }
+                            if candidate["category"]
+                            else None
+                        ),
+                        "people": people,
+                        "projects": projects,
+                    }
                 else:
-                    item = source_map[(candidate["category"], candidate["source_id"])]
+                    item = {
+                        "category": candidate["category"],
+                        "id": candidate["source_id"],
+                        "title": candidate["title"][:300],
+                        "text": candidate["text"][:1200],
+                        "url": candidate["url"],
+                        "occurred_at": candidate["occurred_at"],
+                        "ingested_by": candidate["ingested_by"],
+                        "people": people,
+                        "projects": projects,
+                    }
                 items.append(
                     {
                         **item,
