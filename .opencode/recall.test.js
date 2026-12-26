@@ -26,7 +26,7 @@ test("OpenCode scopes recall and stores without idle or compaction requests", as
   assert.equal(requests.length, 3);
 });
 
-test("memory_read/thread/open/history use bounded paging, encode ids, and reject invalid input before fetching", async (t) => {
+test("memory_read/thread/open/history/related use bounded paging, encode ids, and reject invalid input before fetching", async (t) => {
   process.env.MEMORY_GATEWAY_TOKEN = "test";
   const previousUrl = process.env.MEMORY_GATEWAY_URL;
   process.env.MEMORY_GATEWAY_URL = "http://127.0.0.1:3112";
@@ -44,15 +44,22 @@ test("memory_read/thread/open/history use bounded paging, encode ids, and reject
     truncated: true,
     broken_link: true,
   };
+  const relatedPayload = {
+    requested: { category: "agent", id: "2" },
+    related_to: [{ category: "code", id: "10", summary: "Outgoing link" }],
+    referenced_by: [{ category: "agent", id: "11", summary: "Incoming backlink" }],
+    truncated: false,
+  };
   const urls = [];
   t.mock.method(globalThis, "fetch", async (url) => {
     const target = String(url);
     urls.push(target);
     if (target.includes("/history?")) return Response.json(historyPayload);
+    if (target.includes("/related?")) return Response.json(relatedPayload);
     return Response.json({ text: "slice", url: "https://dashboard.example/m/1" });
   });
   const { tool } = await MemoryHubPlugin({});
-  for (const name of ["memory_get", "memory_read", "memory_thread", "memory_open", "memory_history"]) {
+  for (const name of ["memory_get", "memory_read", "memory_thread", "memory_open", "memory_history", "memory_related"]) {
     assert.ok(tool[name], name);
   }
   await assert.rejects(tool.memory_recent.execute({}), /project is required/);
@@ -72,9 +79,23 @@ test("memory_read/thread/open/history use bounded paging, encode ids, and reject
   assert.equal(urls.at(-1), "http://127.0.0.1:3112/v1/memories/agent/2/history?max_hops=20");
   assert.deepEqual(historyDefault, historyPayload);
 
-  const historyCustom = JSON.parse(await tool.memory_history.execute({ category: "agent", memoryId: "a/b", maxHops: 5 }));
-  assert.equal(urls.at(-1), "http://127.0.0.1:3112/v1/memories/agent/a%2Fb/history?max_hops=5");
+  await tool.memory_history.execute({ category: "agent", memoryId: "2", includeDiff: false });
+  assert.equal(urls.at(-1), "http://127.0.0.1:3112/v1/memories/agent/2/history?max_hops=20");
+
+  const historyCustom = JSON.parse(await tool.memory_history.execute({ category: "agent", memoryId: "a/b", maxHops: 5, includeDiff: true }));
+  assert.equal(urls.at(-1), "http://127.0.0.1:3112/v1/memories/agent/a%2Fb/history?max_hops=5&include_diff=true");
   assert.deepEqual(historyCustom, historyPayload);
+
+  const relatedDefault = JSON.parse(await tool.memory_related.execute({ category: "agent", memoryId: "2" }));
+  assert.equal(urls.at(-1), "http://127.0.0.1:3112/v1/memories/agent/2/related?limit=20");
+  assert.deepEqual(relatedDefault, relatedPayload);
+
+  await tool.memory_related.execute({ category: "agent", memoryId: "2", includeInactive: false });
+  assert.equal(urls.at(-1), "http://127.0.0.1:3112/v1/memories/agent/2/related?limit=20");
+
+  const relatedCustom = JSON.parse(await tool.memory_related.execute({ category: "agent", memoryId: "a/b", limit: 5, includeInactive: true }));
+  assert.equal(urls.at(-1), "http://127.0.0.1:3112/v1/memories/agent/a%2Fb/related?limit=5&include_inactive=true");
+  assert.deepEqual(relatedCustom, relatedPayload);
 
   const sent = urls.length;
   await assert.rejects(tool.memory_read.execute({ category: "agent", memoryId: "1", limit: 16001 }), /between 1 and 16000/);
@@ -94,6 +115,21 @@ test("memory_read/thread/open/history use bounded paging, encode ids, and reject
   await assert.rejects(tool.memory_history.execute({ category: "agent", memoryId: "1", maxHops: 1.5 }), /between 1 and 50/);
   await assert.rejects(tool.memory_history.execute({ category: "agent", memoryId: "1", maxHops: "5" }), /between 1 and 50/);
   await assert.rejects(tool.memory_history.execute({ category: "agent", memoryId: "1", maxHops: null }), /between 1 and 50/);
+  await assert.rejects(tool.memory_history.execute({ category: "agent", memoryId: "1", includeDiff: "true" }), /boolean/);
+  await assert.rejects(tool.memory_history.execute({ category: "agent", memoryId: "1", includeDiff: 1 }), /boolean/);
+  await assert.rejects(tool.memory_history.execute({ category: "agent", memoryId: "1", includeDiff: null }), /boolean/);
+  await assert.rejects(tool.memory_related.execute({ category: "", memoryId: "1" }));
+  await assert.rejects(tool.memory_related.execute({ category: "   ", memoryId: "1" }));
+  await assert.rejects(tool.memory_related.execute({ category: "agent", memoryId: "" }));
+  await assert.rejects(tool.memory_related.execute({ category: "agent", memoryId: "   " }));
+  await assert.rejects(tool.memory_related.execute({ category: "agent", memoryId: "1", limit: 0 }), /between 1 and 50/);
+  await assert.rejects(tool.memory_related.execute({ category: "agent", memoryId: "1", limit: 51 }), /between 1 and 50/);
+  await assert.rejects(tool.memory_related.execute({ category: "agent", memoryId: "1", limit: 1.5 }), /between 1 and 50/);
+  await assert.rejects(tool.memory_related.execute({ category: "agent", memoryId: "1", limit: "5" }), /between 1 and 50/);
+  await assert.rejects(tool.memory_related.execute({ category: "agent", memoryId: "1", limit: null }), /between 1 and 50/);
+  await assert.rejects(tool.memory_related.execute({ category: "agent", memoryId: "1", includeInactive: "true" }), /boolean/);
+  await assert.rejects(tool.memory_related.execute({ category: "agent", memoryId: "1", includeInactive: 1 }), /boolean/);
+  await assert.rejects(tool.memory_related.execute({ category: "agent", memoryId: "1", includeInactive: null }), /boolean/);
   assert.equal(urls.length, sent);
 });
 
