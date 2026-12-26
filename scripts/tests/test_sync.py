@@ -447,3 +447,31 @@ def test_sync_computes_digest_once_per_changed_item():
     with sqlite3.connect(":memory:") as db:
         assert mod["sync"](db, "contacts", payload, False, lambda a, x: None) == 5
     assert item_digest_calls == 5
+
+
+def test_rejected_item_does_not_block_good_items_or_cancellations(tmp_path):
+    mod = runpy.run_path(str(Path(__file__).parents[1] / "hub-sync.py"))
+    stored = set()
+
+    def send(action, item):
+        if action == "forget":
+            stored.discard(item["id"])
+            return
+        items = item.get("items", [item])
+        if any("" in i["people"] for i in items):
+            raise mod["HubError"]("rejected", status=422)
+        stored.update(i["id"] for i in items)
+
+    def export(*events):
+        return "BEGIN:VCALENDAR\nVERSION:2.0\n" + "".join(
+            f"BEGIN:VEVENT\nUID:{uid}\nSUMMARY:{uid}\n{extra}END:VEVENT\n" for uid, extra in events
+        ) + "END:VCALENDAR\n"
+
+    with sqlite3.connect(tmp_path / "x.sqlite") as db:
+        mod["sync"](db, "s", export(("gone", "")), False, send)
+        gone = set(stored)
+        content = export(("good", ""), ("bad", "ATTENDEE:mailto:\n"), ("gone", "STATUS:CANCELLED\n"))
+        with pytest.raises(mod["HubError"]):
+            mod["sync"](db, "s", content, False, send)
+        assert len(stored) == 1 and not stored & gone
+        assert db.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 1

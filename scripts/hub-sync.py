@@ -148,31 +148,25 @@ def sync(db, source, content, prune, send=post):
             raise ValueError("Duplicate export identity")
         seen.add(key)
     pending_ingests = []
-    pending_forgets = []
+    cancelled = []
     for ref, item in entries:
         key = ref["category"], ref["id"]
         old = previous.pop(key, None)
         if item is None:
             if old is None:
                 continue
-            pending_forgets.append((ref, (source, *key)))
+            cancelled.append((ref, (source, *key)))
         else:
             checksum = digest(item)
             if old == checksum:
                 continue
             pending_ingests.append((item, (source, *key, checksum)))
-    if prune and seen:
-        for cat, mid in previous:
-            pending_forgets.append((dict(category=cat, id=mid), (source, cat, mid)))
-    for batch_items, batch_rows in _ingest_batches(pending_ingests):
-        send("ingest", {"items": batch_items})
-        db.executemany("INSERT OR REPLACE INTO exports VALUES(?,?,?,?)", batch_rows)
-        db.commit()
-        changes += len(batch_rows)
-    if pending_forgets:
+
+    def forget(pending):
+        nonlocal changes
         deleted_rows = []
         try:
-            for ref, row in pending_forgets:
+            for ref, row in pending:
                 send("forget", ref)
                 deleted_rows.append(row)
                 changes += 1
@@ -183,6 +177,30 @@ def sync(db, source, content, prune, send=post):
                     deleted_rows,
                 )
                 db.commit()
+
+    def checkpoint(rows):
+        nonlocal changes
+        db.executemany("INSERT OR REPLACE INTO exports VALUES(?,?,?,?)", rows)
+        db.commit()
+        changes += len(rows)
+
+    # Cancellations go first so a rejected item cannot keep them pending forever.
+    forget(cancelled)
+    for batch_items, batch_rows in _ingest_batches(pending_ingests):
+        try:
+            send("ingest", {"items": batch_items})
+        except HubError as exc:
+            if exc.status != 422:
+                raise
+            # One invalid item rejects the whole batch. Send singly so the
+            # items before it are still stored.
+            for item, row in zip(batch_items, batch_rows):
+                send("ingest", item)
+                checkpoint([row])
+        else:
+            checkpoint(batch_rows)
+    if prune and seen:
+        forget([(dict(category=cat, id=mid), (source, cat, mid)) for cat, mid in previous])
     return changes
 
 
