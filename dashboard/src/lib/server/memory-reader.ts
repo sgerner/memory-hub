@@ -73,8 +73,11 @@ export type MemoryReaderData = {
 	relatedStream: Promise<RelatedLoadResult> | null;
 	/** True when ?compare=previous was requested. */
 	comparePrevious: boolean;
-	/** Populated only when ?compare=previous is set and the memory supersedes a valid predecessor. */
-	previousComparison: PreviousRevisionComparison | null;
+	/**
+	 * Streamed predecessor comparison promise when ?compare=previous is set and
+	 * the memory supersedes a valid predecessor; null otherwise.
+	 */
+	comparisonStream: Promise<PreviousRevisionComparison> | null;
 };
 
 const enc = (value: string): string => encodeURIComponent(String(value));
@@ -217,36 +220,37 @@ export async function loadMemoryReader(
 
 	const comparePrevious = searchParams.get('compare') === 'previous';
 	const supersedes = supersessionTarget(memory, 'supersedes');
-	let previousComparison: PreviousRevisionComparison | null = null;
+	let comparisonStream: Promise<PreviousRevisionComparison> | null = null;
 	if (comparePrevious && supersedes) {
-		try {
-			const rawPrevious = await get<unknown>(
-				`/v1/memories/${enc(supersedes.category)}/${enc(supersedes.id)}`
-			);
-			const previous = normalizeMemory(rawPrevious, supersedes.category, supersedes.id);
-			if (previous.category !== supersedes.category || previous.id !== supersedes.id) {
-				previousComparison = {
-					target: supersedes,
-					previous: null,
-					unavailable: true,
-					diff: null
-				};
-			} else {
-				previousComparison = {
+		comparisonStream = (async (): Promise<PreviousRevisionComparison> => {
+			try {
+				const rawPrevious = await get<unknown>(
+					`/v1/memories/${enc(supersedes.category)}/${enc(supersedes.id)}`
+				);
+				const previous = normalizeMemory(rawPrevious, supersedes.category, supersedes.id);
+				if (previous.category !== supersedes.category || previous.id !== supersedes.id) {
+					return {
+						target: supersedes,
+						previous: null,
+						unavailable: true,
+						diff: null
+					};
+				}
+				return {
 					target: supersedes,
 					previous,
 					unavailable: false,
 					diff: computeLineDiff(previous.document, memory.document)
 				};
+			} catch {
+				return {
+					target: supersedes,
+					previous: null,
+					unavailable: true,
+					diff: null
+				};
 			}
-		} catch {
-			previousComparison = {
-				target: supersedes,
-				previous: null,
-				unavailable: true,
-				diff: null
-			};
-		}
+		})();
 	}
 
 	return {
@@ -265,6 +269,6 @@ export async function loadMemoryReader(
 		historyStream,
 		relatedStream,
 		comparePrevious,
-		previousComparison
+		comparisonStream
 	};
 }

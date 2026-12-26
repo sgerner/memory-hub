@@ -513,68 +513,90 @@
 					</div>
 				{/if}
 
-				{#if data.comparePrevious && data.previousComparison}
-					{@const comparison = data.previousComparison}
-					<section
-						aria-labelledby="revision-diff-heading"
-						class="mb-8 rounded-md border border-surface-800 bg-surface-950/60 p-4"
-					>
-						<div class="mb-3 flex flex-wrap items-baseline justify-between gap-2 border-b border-surface-800 pb-3">
-							<div class="flex flex-wrap items-baseline gap-2">
+				{#if data.comparePrevious && data.comparisonStream}
+					{#await data.comparisonStream}
+						<section
+							aria-labelledby="revision-diff-heading"
+							aria-busy="true"
+							class="mb-8 rounded-md border border-surface-800 bg-surface-950/60 p-4"
+						>
+							<div class="mb-3 flex flex-wrap items-baseline justify-between gap-2 border-b border-surface-800 pb-3">
 								<h2 id="revision-diff-heading" class="text-sm font-semibold text-surface-100">
-									Changes from {comparison.target.label}
+									{predecessorTarget ? `Changes from ${predecessorTarget.label}` : 'Changes from previous revision'}
 								</h2>
-								{#if comparison.diff && !comparison.diff.identical}
-									<span class="font-mono text-xs text-success-300">+{comparison.diff.addedCount}</span>
-									<span class="font-mono text-xs text-error-300">-{comparison.diff.removedCount}</span>
+								{#if predecessorTarget}
+									<a
+										class="text-xs font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+										href={predecessorTarget.href}
+									>
+										Open previous revision <span aria-hidden="true">→</span>
+									</a>
 								{/if}
 							</div>
-							<a
-								class="text-xs font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
-								href={comparison.target.href}
-							>
-								Open previous revision <span aria-hidden="true">→</span>
-							</a>
-						</div>
-
-						{#if comparison.unavailable}
-							<p class="border-l-2 border-warning-500 pl-3 text-sm leading-relaxed text-warning-300" role="note">
-								Previous revision ({comparison.target.label}) is unavailable or could not be loaded. The current document below is unaffected.
-							</p>
-						{:else if comparison.diff?.identical}
-							<p class="text-sm text-surface-400">
-								No text changes compared to {comparison.target.label}.
-							</p>
-						{:else if comparison.diff?.clipped && !comparison.diff.lines.length}
-							<p class="text-sm text-warning-300" role="note">
-								No changes in the compared portion. These documents are too long to compare in full.
-							</p>
-						{:else if comparison.diff}
-							{#if comparison.diff.clipped}
-								<p class="mb-3 border-l-2 border-warning-500 pl-3 text-xs leading-relaxed text-warning-300" role="note">
-									Diff output was clipped to stay within display bounds.
-								</p>
-							{/if}
-							<div class="overflow-x-auto rounded border border-surface-800 bg-surface-950 font-mono text-xs leading-relaxed">
-								{#each comparison.diff.lines as line, index (`${index}:${line.kind}`)}
-									{#if line.kind === 'hunk'}
-										<div class="border-y border-surface-800/80 bg-surface-900/80 px-3 py-1 text-surface-400 first:border-t-0">
-											{line.text}
-										</div>
-									{:else}
-										<div
-											class="grid grid-cols-[2.5rem_2.5rem_1.25rem_minmax(0,1fr)] gap-x-2 px-3 py-0.5 {line.kind === 'added' ? 'bg-success-950/45 text-success-200' : line.kind === 'removed' ? 'bg-error-950/45 text-error-200' : 'text-surface-300'}"
-										>
-											<span class="select-none text-right text-surface-500">{line.oldLineNumber ?? ''}</span>
-											<span class="select-none text-right text-surface-500">{line.newLineNumber ?? ''}</span>
-											<span class="select-none font-semibold" aria-hidden="true">{line.kind === 'added' ? '+' : line.kind === 'removed' ? '-' : ' '}</span>
-											<span class="whitespace-pre-wrap wrap-anywhere">{#if line.kind !== 'context'}<span class="sr-only">{line.kind + ': '}</span>{/if}{line.text}</span>
-										</div>
+							<p class="text-sm text-surface-400">Loading comparison…</p>
+						</section>
+					{:then comparison}
+						<section
+							aria-labelledby="revision-diff-heading"
+							class="mb-8 rounded-md border border-surface-800 bg-surface-950/60 p-4"
+						>
+							<div class="mb-3 flex flex-wrap items-baseline justify-between gap-2 border-b border-surface-800 pb-3">
+								<div class="flex flex-wrap items-baseline gap-2">
+									<h2 id="revision-diff-heading" class="text-sm font-semibold text-surface-100">
+										Changes from {comparison.target.label}
+									</h2>
+									{#if comparison.diff && !comparison.diff.identical}
+										<span class="font-mono text-xs text-success-300">+{comparison.diff.addedCount}</span>
+										<span class="font-mono text-xs text-error-300">-{comparison.diff.removedCount}</span>
 									{/if}
-								{/each}
+								</div>
+								<a
+									class="text-xs font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+									href={comparison.target.href}
+								>
+									Open previous revision <span aria-hidden="true">→</span>
+								</a>
 							</div>
-						{/if}
-					</section>
+
+							{#if comparison.unavailable}
+								<p class="border-l-2 border-warning-500 pl-3 text-sm leading-relaxed text-warning-300" role="note">
+									Previous revision ({comparison.target.label}) is unavailable or could not be loaded. The current document below is unaffected.
+								</p>
+							{:else if comparison.diff?.identical}
+								<p class="text-sm text-surface-400">
+									No text changes compared to {comparison.target.label}.
+								</p>
+							{:else if comparison.diff?.clipped && !comparison.diff.lines.length}
+								<p class="text-sm text-warning-300" role="note">
+									No changes in the compared portion. These documents are too long to compare in full.
+								</p>
+							{:else if comparison.diff}
+								{#if comparison.diff.clipped}
+									<p class="mb-3 border-l-2 border-warning-500 pl-3 text-xs leading-relaxed text-warning-300" role="note">
+										Diff output was clipped to stay within display bounds.
+									</p>
+								{/if}
+								<div class="overflow-x-auto rounded border border-surface-800 bg-surface-950 font-mono text-xs leading-relaxed">
+									{#each comparison.diff.lines as line, index (`${index}:${line.kind}`)}
+										{#if line.kind === 'hunk'}
+											<div class="border-y border-surface-800/80 bg-surface-900/80 px-3 py-1 text-surface-400 first:border-t-0">
+												{line.text}
+											</div>
+										{:else}
+											<div
+												class="grid grid-cols-[2.5rem_2.5rem_1.25rem_minmax(0,1fr)] gap-x-2 px-3 py-0.5 {line.kind === 'added' ? 'bg-success-950/45 text-success-200' : line.kind === 'removed' ? 'bg-error-950/45 text-error-200' : 'text-surface-300'}"
+											>
+												<span class="select-none text-right text-surface-500">{line.oldLineNumber ?? ''}</span>
+												<span class="select-none text-right text-surface-500">{line.newLineNumber ?? ''}</span>
+												<span class="select-none font-semibold" aria-hidden="true">{line.kind === 'added' ? '+' : line.kind === 'removed' ? '-' : ' '}</span>
+												<span class="whitespace-pre-wrap wrap-anywhere">{#if line.kind !== 'context'}<span class="sr-only">{line.kind + ': '}</span>{/if}{line.text}</span>
+											</div>
+										{/if}
+									{/each}
+								</div>
+							{/if}
+						</section>
+					{/await}
 				{/if}
 
 				<article aria-label={`Source document: ${data.title}`}>
