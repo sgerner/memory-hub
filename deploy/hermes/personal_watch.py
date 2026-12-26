@@ -259,21 +259,30 @@ def inbox(account):
         return None
 
 
-def briefing(mode, dry, now, out, candidates):
-    """Only fresh, bounded observations. Never give the model a reservation or raw evidence."""
-    from personal_receipts import current
-
-    key = None
-    if not dry:
-        try:
-            key = current(home, mode, now)
-        except Exception:
-            # A manual invocation or a changed scheduler schema cannot acknowledge a selection.
-            pass
+def _receipt_key(mode, dry, now):
+    if dry:
+        return None
     try:
-        page = (
-            call("outcomes", "reserve", token=key) if key else call("outcomes", "brief")
-        )
+        from personal_receipts import current
+
+        return current(home, mode, now)
+    except Exception:
+        # A manual invocation or a changed scheduler schema cannot acknowledge a selection.
+        return None
+
+
+def briefing(mode, dry, now, out, candidates, outcomes_future=None, receipt_key=None):
+    """Only fresh, bounded observations. Never give the model a reservation or raw evidence."""
+    key = _receipt_key(mode, dry, now) if outcomes_future is None else receipt_key
+    try:
+        if outcomes_future is not None:
+            page = outcomes_future.result()
+        else:
+            page = (
+                call("outcomes", "reserve", token=key)
+                if key
+                else call("outcomes", "brief")
+            )
         suggestions = [
             {
                 "title": clean(i["title"]),
@@ -315,19 +324,39 @@ def briefing(mode, dry, now, out, candidates):
 
 def run(mode, dry=False):
     urgent = mode == "alert"
+    outcome_brief = not urgent and (home / ".outcome-brief").is_file()
     path = home / ".watch-state"
     old = json.loads(path.read_text()) if path.exists() else {}
     now = time.time()
     state = {k: v for k, v in old.items() if now - v < 8 * 86400}
     out = {"mode": mode, "untrusted_headers": [], "unavailable": []}
-    try:
-        accounts = call("mail", "accounts")["accounts"]
-    except Exception:
-        accounts = []
-        out["unavailable"].append("mail service")
+    receipt_key = _receipt_key(mode, dry, now) if outcome_brief else None
+    outcomes_future = None
+    radar_future = None
+    work_future = None
+    ops_future = None
     candidates = []
-    with concurrent.futures.ThreadPoolExecutor(5) as pool:
-        for account, rows in zip(accounts, pool.map(inbox, accounts)):
+    max_workers = 5 if urgent else DEFAULT_POOL_SIZE
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        accounts_future = pool.submit(call, "mail", "accounts")
+        if outcome_brief:
+            outcomes_future = (
+                pool.submit(call, "outcomes", "reserve", token=receipt_key)
+                if receipt_key
+                else pool.submit(call, "outcomes", "brief")
+            )
+        elif not urgent:
+            radar_future = pool.submit(call, "radar", "digest", limit=3)
+            work_future = pool.submit(call, "work", "brief", limit=12)
+            ops_future = pool.submit(call, "operations", "ready")
+        try:
+            accounts = accounts_future.result()["accounts"]
+        except Exception:
+            accounts = []
+            out["unavailable"].append("mail service")
+        inbox_futures = [pool.submit(inbox, account) for account in accounts]
+        for account, future in zip(accounts, inbox_futures):
+            rows = future.result()
             if rows is None:
                 out["unavailable"].append(account)
                 continue
@@ -336,58 +365,70 @@ def run(mode, dry=False):
                     candidates.append((key, row))
                 elif urgent:
                     state[key] = now
-    candidates.sort(key=lambda pair: (pair[1]["seen"], pair[1]["hours_old"] or 0))
-    if not urgent and (home / ".outcome-brief").is_file():
-        return briefing(mode, dry, now, out, candidates)
-    out["filtered_count"] = len(candidates)
-    selected = candidates[:24]
-    out["untrusted_headers"] = [row for _, row in selected]
-    if urgent:
-        # Leave overflow eligible for the next alert.
-        state.update((key, now) for key, _ in selected)
-        failures = hashlib.sha256(str(sorted(out["unavailable"])).encode()).hexdigest()
-        if not out["unavailable"] or now - old.get(failures, 0) < 86400:
-            out["unavailable"] = []
+        candidates.sort(key=lambda pair: (pair[1]["seen"], pair[1]["hours_old"] or 0))
+        if outcome_brief:
+            return briefing(
+                mode,
+                dry,
+                now,
+                out,
+                candidates,
+                outcomes_future=outcomes_future,
+                receipt_key=receipt_key,
+            )
+        out["filtered_count"] = len(candidates)
+        selected = candidates[:24]
+        out["untrusted_headers"] = [row for _, row in selected]
+        if urgent:
+            # Leave overflow eligible for the next alert.
+            state.update((key, now) for key, _ in selected)
+            failures = hashlib.sha256(
+                str(sorted(out["unavailable"])).encode()
+            ).hexdigest()
+            if not out["unavailable"] or now - old.get(failures, 0) < 86400:
+                out["unavailable"] = []
+            else:
+                state[failures] = now
+            if not dry:
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(state))
+                tmp.replace(path)
         else:
-            state[failures] = now
-        if not dry:
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state))
-            tmp.replace(path)
-    else:
-        try:
-            radar = call("radar", "digest", limit=3)
-            review_path = home / ".watch-reviews"
-            seen = json.loads(review_path.read_text()) if review_path.exists() else {}
-            seen = {key: ts for key, ts in seen.items() if now - ts < 7 * 86400}
-            suggestions = []
-            for row in radar["items"][:3]:
-                key = hashlib.sha256(
-                    json.dumps(
-                        [row.get("id", row["title"]), row.get("evidence_count")]
-                    ).encode()
-                ).hexdigest()
-                if key not in seen:
-                    suggestions.append(
-                        {"title": clean(row["title"]), "kind": row["kind"]}
-                    )
-                    seen[key] = now
-            out["reviews"] = len(suggestions)
-            out["untrusted_suggestions"] = suggestions
-            if suggestions and not dry:
-                tmp = review_path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(seen))
-                tmp.replace(review_path)
-        except Exception:
-            out["unavailable"].append("review queue")
-        try:
-            out["work"] = call("work", "brief", limit=12)
-        except Exception:
-            out["unavailable"].append("work")
-        try:
-            out["ready"] = call("operations", "ready").get("status")
-        except Exception:
-            out["unavailable"].append("gateway")
+            try:
+                radar = radar_future.result()
+                review_path = home / ".watch-reviews"
+                seen = (
+                    json.loads(review_path.read_text()) if review_path.exists() else {}
+                )
+                seen = {key: ts for key, ts in seen.items() if now - ts < 7 * 86400}
+                suggestions = []
+                for row in radar["items"][:3]:
+                    key = hashlib.sha256(
+                        json.dumps(
+                            [row.get("id", row["title"]), row.get("evidence_count")]
+                        ).encode()
+                    ).hexdigest()
+                    if key not in seen:
+                        suggestions.append(
+                            {"title": clean(row["title"]), "kind": row["kind"]}
+                        )
+                        seen[key] = now
+                out["reviews"] = len(suggestions)
+                out["untrusted_suggestions"] = suggestions
+                if suggestions and not dry:
+                    tmp = review_path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(seen))
+                    tmp.replace(review_path)
+            except Exception:
+                out["unavailable"].append("review queue")
+            try:
+                out["work"] = work_future.result()
+            except Exception:
+                out["unavailable"].append("work")
+            try:
+                out["ready"] = ops_future.result().get("status")
+            except Exception:
+                out["unavailable"].append("gateway")
     out["wakeAgent"] = bool(
         out["untrusted_headers"]
         or out["unavailable"]
