@@ -180,6 +180,9 @@ INTERNAL_METADATA_KEYS = [
     "embedding_attempts",
     "embedding_error",
 ]
+EMBEDDING_QUEUE_INDEX_PREDICATE_SQL = (
+    "(embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')"
+)
 ALLOWED_FILTER_OPERATORS = ("=", "!=", ">", ">=", "<", "<=", "in", "contains")
 DISALLOWED_FILTER_KEYS = {"id", "document", "document_tsv", "embedding", *INTERNAL_METADATA_KEYS}
 SAFE_METADATA_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
@@ -690,7 +693,7 @@ def ensure_vector_indexes():
                             (
                                 f"{table_name}_embedding_queue_id_idx",
                                 f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (id DESC) "
-                                "WHERE (embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')",
+                                f"WHERE {EMBEDDING_QUEUE_INDEX_PREDICATE_SQL}",
                             )
                         )
                     if "needs_enrichment" in existing_cols:
@@ -1934,13 +1937,15 @@ def build_queue_status_query(
         existing_cols = tables_columns[table_name]
 
         if "embedding" in existing_cols:
-            embedding_conditions = ["embedding IS NULL"]
             if "embedding_status" in existing_cols:
-                embedding_conditions[0] = "(embedding IS NULL AND COALESCE(LOWER(embedding_status), 'pending') != 'failed')"
-                embedding_conditions.append(
-                    "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR LOWER(embedding_status) IS NULL)"
-                )
-            embedding_expr = f"(SELECT COUNT(*) FROM {table_name} WHERE {' OR '.join(embedding_conditions)})"
+                embedding_conditions = [
+                    "(embedding IS NULL AND COALESCE(LOWER(embedding_status), 'pending') != 'failed')",
+                    "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL)",
+                ]
+                embedding_where = f"{EMBEDDING_QUEUE_INDEX_PREDICATE_SQL} AND ({' OR '.join(embedding_conditions)})"
+            else:
+                embedding_where = "embedding IS NULL"
+            embedding_expr = f"(SELECT COUNT(*) FROM {table_name} WHERE {embedding_where})"
         else:
             embedding_expr = "0"
 
