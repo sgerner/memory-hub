@@ -2,11 +2,9 @@
 
 from datetime import datetime, timedelta, timezone
 import json
-import os
 from pathlib import Path
 import shutil
 import sqlite3
-import stat
 import subprocess
 import sys
 
@@ -182,7 +180,6 @@ def test_unreadable_work_and_excess_volume_are_partial(tmp_path, monkeypatch):
     (tmp_path / "state/work.sqlite").write_text("unavailable")
     result = tasks.collect(tmp_path, now=NOW)
     assert result["state"] == "partial" and not result["items"]
-    assert not tasks._trusted_cache_path(tmp_path / "state/work.sqlite").exists()
 
 
 def test_trusted_retains_terminal_mindwtr_links_and_skips_terminal_titles(tmp_path, monkeypatch):
@@ -206,6 +203,7 @@ def test_trusted_retains_terminal_mindwtr_links_and_skips_terminal_titles(tmp_pa
         for wid, ev in [
             ("dict-task", json.dumps([{"category": "task", "id": "t3"}])),
             ("dict-mindwtr", json.dumps([{"category": "mindwtr", "id": "t4"}])),
+            ("escaped", r'["\u0074ask:t8"]'),
         ]:
             conn.execute(
                 """INSERT INTO work_items
@@ -219,125 +217,13 @@ def test_trusted_retains_terminal_mindwtr_links_and_skips_terminal_titles(tmp_pa
             )
 
     links, titles = tasks._trusted(db)
-    assert links == {"t1", "t2", "t3", "t4", "t5", "t6"}
+    assert links == {"t1", "t2", "t3", "t4", "t5", "t6", "t8"}
     assert titles == {("open tracked item", "2026-12-20")}
 
-    setup(tmp_path, monkeypatch, [row(f"t{i}") for i in range(1, 8)])
+    setup(tmp_path, monkeypatch, [row(f"t{i}") for i in range(1, 9)])
     result = tasks.collect(tmp_path, now=NOW)
     assert [item["key"] for item in result["items"]] == ["t7"]
-    assert result["metrics"]["linked"] == 6
-
-
-def test_trusted_wal_cache_hit_write_and_checkpoint_invalidation(tmp_path, monkeypatch):
-    state = tmp_path / "state"
-    state.mkdir()
-    db = state / "work.sqlite"
-    work_items.run(str(db), "operator", "create", dict(
-        kind="task", title="Initial item", due_date="2026-12-20", evidence_pointers=["task:init1"],
-    ))
-
-    # Keep a WAL writer open with autocheckpoint disabled so subsequent writes only touch -wal.
-    writer = sqlite3.connect(db)
-    try:
-        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
-        writer.execute("PRAGMA wal_autocheckpoint=0")
-
-        links1, titles1 = tasks._trusted(db)
-        assert links1 == {"init1"}
-        assert titles1 == {("initial item", "2026-12-20")}
-
-        cache_path = tasks._trusted_cache_path(db)
-        assert cache_path.exists()
-        assert stat.S_IMODE(os.stat(cache_path).st_mode) == 0o600
-
-        # Cache hit: unchanged work.sqlite + work.sqlite-wal skips SQLite completely.
-        real_connect = tasks.sqlite3.connect
-        monkeypatch.setattr(tasks.sqlite3, "connect", lambda *a, **kw: pytest.fail("expected cache hit"))
-        assert tasks._trusted(db) == (links1, titles1)
-        monkeypatch.setattr(tasks.sqlite3, "connect", real_connect)
-
-        # WAL write invalidation: append a row into work.sqlite-wal without checkpointing.
-        db_stat_before = os.stat(db)
-        writer.execute(
-            """INSERT INTO work_items
-               (id, kind, title, description, status, owner, due_date, next_step,
-                evidence_json, tags_json, metadata_json, priority_json, version,
-                created_by, updated_by, created_at, updated_at, idempotency_key)
-               VALUES ('wal-1', 'task', 'WAL Added', '', 'open', 'operator', '2026-12-21', NULL,
-                       '["task:wal1"]', '[]', '{}', '{}', 1, 'operator', 'operator',
-                       '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z', NULL)"""
-        )
-        writer.commit()
-        wal_path = db.with_name(f"{db.name}-wal")
-        assert wal_path.exists() and os.stat(wal_path).st_size > 0
-        assert (os.stat(db).st_mtime_ns, os.stat(db).st_size) == (db_stat_before.st_mtime_ns, db_stat_before.st_size)
-
-        links2, titles2 = tasks._trusted(db)
-        assert links2 == {"init1", "wal1"}
-        assert titles2 == {("initial item", "2026-12-20"), ("wal added", "2026-12-21")}
-
-        # Second read after WAL write hits cache again.
-        monkeypatch.setattr(tasks.sqlite3, "connect", lambda *a, **kw: pytest.fail("expected cache hit"))
-        assert tasks._trusted(db) == (links2, titles2)
-        monkeypatch.setattr(tasks.sqlite3, "connect", real_connect)
-
-        # WAL checkpoint invalidation: TRUNCATE flushes WAL to main DB and shrinks -wal.
-        stat_before_ckpt = tasks._trusted_stat(db)
-        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        assert tasks._trusted_stat(db) != stat_before_ckpt
-
-        connect_calls = []
-
-        def tracked_connect(*args, **kwargs):
-            connect_calls.append(args)
-            return real_connect(*args, **kwargs)
-
-        monkeypatch.setattr(tasks.sqlite3, "connect", tracked_connect)
-        assert tasks._trusted(db) == (links2, titles2)
-        assert len(connect_calls) == 1
-
-        # Post-checkpoint read is cached again.
-        assert tasks._trusted(db) == (links2, titles2)
-        assert len(connect_calls) == 1
-    finally:
-        writer.close()
-
-
-def test_trusted_corrupt_cache_missing_db_and_concurrent_change(tmp_path, monkeypatch):
-    missing = tmp_path / "missing" / "work.sqlite"
-    assert tasks._trusted(missing) == (set(), set())
-    assert not tasks._trusted_cache_path(missing).exists()
-
-    state = tmp_path / "state"
-    state.mkdir()
-    db = state / "work.sqlite"
-    work_items.run(str(db), "operator", "create", dict(
-        kind="task", title="Fallback item", due_date="2026-12-20", evidence_pointers=["task:fb1"],
-    ))
-    cache_path = tasks._trusted_cache_path(db)
-    stat_key = tasks._trusted_stat(db)
-
-    for bad_payload in [
-        "{not valid json",
-        json.dumps({"stat": stat_key, "links": "not-a-list", "titles": []}),
-        json.dumps({"stat": stat_key, "links": [123], "titles": []}),
-        json.dumps({"stat": stat_key, "links": [], "titles": [["missing-due"]]}),
-    ]:
-        cache_path.write_text(bad_payload, encoding="utf-8")
-        links, titles = tasks._trusted(db)
-        assert links == {"fb1"}
-        assert titles == {("fallback item", "2026-12-20")}
-        # Cache is healed with a valid payload.
-        assert tasks._load_trusted_cache(cache_path, stat_key) == (links, titles)
-
-    # Concurrent stat change during read skips persisting a potentially stale cache.
-    cache_path.unlink()
-    stats = iter(["1:100:10|none", "1:200:20|none"])
-    monkeypatch.setattr(tasks, "_trusted_stat", lambda _p: next(stats))
-    links, titles = tasks._trusted(db)
-    assert links == {"fb1"}
-    assert titles == {("fallback item", "2026-12-20")}
-    assert not cache_path.exists()
+    assert result["metrics"]["linked"] == 7
 
 
 def run_reader(tmp_path):
