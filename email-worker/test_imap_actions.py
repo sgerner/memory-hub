@@ -949,12 +949,13 @@ class FolderCacheAndRPCTests(unittest.TestCase):
         Provider(acct).archive(identity_for(uid=8, message_id="msg-8@example.test"))
 
         self.assertEqual(moved["identity"]["folder"], "Archive")
-        self.assertEqual(len(fake.calls_named("list_folders")), 1)
+        # list() and flag() share one LIST; move() and archive() always LIST.
+        self.assertEqual(len(fake.calls_named("list_folders")), 3)
 
         # Clearing pooled connections also clears the folder cache.
         imap_actions.close_pooled_connections()
         Provider(acct).list("INBOX", limit=5)
-        self.assertEqual(len(fake.calls_named("list_folders")), 2)
+        self.assertEqual(len(fake.calls_named("list_folders")), 4)
 
     def test_folder_cache_ttl_expiry_refreshes(self):
         fake = self._make_pooled_fake()
@@ -1004,48 +1005,27 @@ class FolderCacheAndRPCTests(unittest.TestCase):
         self.assertEqual(flagged["identity"]["folder"], "FollowUp")
         self.assertEqual(len(fake.calls_named("list_folders")), 3)
 
-        # Add a new move destination and verify move() refreshes once on miss.
-        fake.folders["Done"] = {
-            "flags": [], "uidvalidity": 72, "messages": {}, "next_uid": 200,
-        }
-        moved = Provider(acct).move(
-            identity_for(folder="FollowUp", uid=15, uidvalidity="71",
-                         message_id="msg-15@example.test"),
-            "Done",
-        )
-        self.assertEqual(moved["identity"]["folder"], "Done")
-        self.assertEqual(len(fake.calls_named("list_folders")), 4)
-
-        # Add the configured archive folder and verify archive() refreshes once on miss.
-        fake.folders["NewArchive"] = {
-            "flags": [], "uidvalidity": 73, "messages": {}, "next_uid": 300,
-        }
-        archived = Provider(acct).archive(identity_for())
-        self.assertEqual(archived["identity"]["folder"], "NewArchive")
-        self.assertEqual(len(fake.calls_named("list_folders")), 5)
-
         # A genuinely missing folder refreshes once against a warm cache and raises.
         with self.assertRaises(imap_actions.FolderNotFoundError):
             Provider(acct).list("StillMissing", limit=5)
-        self.assertEqual(len(fake.calls_named("list_folders")), 6)
+        self.assertEqual(len(fake.calls_named("list_folders")), 4)
 
-    def test_archive_gmail_all_mail_cache_miss_refreshes_once(self):
-        fake = self._make_pooled_fake(folders={"INBOX": ([b"\\Inbox"], 99)})
-        fake.add_message("INBOX", 7, "msg-7@example.test")
-        self._run_with_pool(lambda: fake)
-        acct = account(host="imap.gmail.com")
+    def test_move_and_archive_check_protected_folders_against_live_list(self):
+        for action in ("move", "archive"):
+            with self.subTest(action=action):
+                imap_actions.close_pooled_connections()
+                fake = self._make_pooled_fake()
+                fake.add_message("INBOX", 7, "msg-7@example.test")
+                self._run_with_pool(lambda: fake)
+                provider = Provider(account(archive_folder="Archive"))
+                provider.list("INBOX", limit=5)
 
-        # Warm the cache when All Mail is not yet listed.
-        Provider(acct).list("INBOX", limit=5)
-        self.assertEqual(len(fake.calls_named("list_folders")), 1)
-
-        # All Mail appears; archive() catches ArchiveNotConfiguredError and refreshes once.
-        fake.folders["[Gmail]/All Mail"] = {
-            "flags": [b"\\All"], "uidvalidity": 77, "messages": {}, "next_uid": 1000,
-        }
-        archived = Provider(acct).archive(identity_for())
-        self.assertEqual(archived["identity"]["folder"], "[Gmail]/All Mail")
-        self.assertEqual(len(fake.calls_named("list_folders")), 2)
+                # The destination becomes Trash while the cache is still warm.
+                fake.folders["Archive"]["flags"] = [b"\\Trash"]
+                args = ("Archive",) if action == "move" else ()
+                with self.assertRaises(imap_actions.FolderNotFoundError):
+                    getattr(provider, action)(identity_for(), *args)
+                self.assertEqual(fake.calls_named("move"), [])
 
     def test_unpooled_clients_do_not_share_folder_cache(self):
         fake1 = standard_fake()
@@ -1075,8 +1055,8 @@ class FolderCacheAndRPCTests(unittest.TestCase):
         self.assertEqual(result["identity"]["uid"], 1000)
 
         # Warm pooled move with folder_status + COPYUID:
-        # NOOP + SELECT(INBOX, rw) + FETCH([7]) + STATUS(Archive) + MOVE + SELECT(Archive, ro) + FETCH([1000])
-        self.assertEqual(fake.calls_named("list_folders"), [])
+        # NOOP + LIST + STATUS(Archive) + SELECT(INBOX, rw) + FETCH([7]) + MOVE
+        # + SELECT(Archive, ro) + FETCH([1000]); verification is last before MOVE.
         self.assertEqual(
             fake.calls_named("select_folder"),
             [("select_folder", "INBOX", False), ("select_folder", "Archive", True)],
@@ -1094,10 +1074,11 @@ class FolderCacheAndRPCTests(unittest.TestCase):
         )
         self.assertEqual(
             [call[0] for call in fake.calls],
-            ["noop", "select_folder", "fetch", "folder_status", "move", "select_folder", "fetch"],
+            ["noop", "list_folders", "folder_status", "select_folder", "fetch", "move",
+             "select_folder", "fetch"],
         )
 
-    def test_move_re_verifies_source_when_folder_status_fails_or_missing(self):
+    def test_move_verifies_source_after_watermark_when_folder_status_unusable(self):
         for mode in ("raises", "missing"):
             with self.subTest(mode=mode):
                 imap_actions.close_pooled_connections()
@@ -1115,7 +1096,6 @@ class FolderCacheAndRPCTests(unittest.TestCase):
                 self.assertEqual(
                     fake.calls_named("select_folder"),
                     [
-                        ("select_folder", "INBOX", False),
                         ("select_folder", "Archive", True),
                         ("select_folder", "INBOX", False),
                         ("select_folder", "Archive", True),
@@ -1124,7 +1104,6 @@ class FolderCacheAndRPCTests(unittest.TestCase):
                 self.assertEqual(
                     fake.calls_named("fetch"),
                     [
-                        ("fetch", [7], imap_actions._FETCH_ITEMS),
                         ("fetch", [7], imap_actions._FETCH_ITEMS),
                         ("fetch", [1000], imap_actions._FETCH_ITEMS),
                     ],
@@ -1156,10 +1135,11 @@ class FolderCacheAndRPCTests(unittest.TestCase):
         self.assertEqual(len(fetch_calls), 2)
         self.assertEqual(fetch_calls[0], ("fetch", [7], imap_actions._FETCH_ITEMS))
         self.assertEqual(fetch_calls[1], ("fetch", list(range(1000, 1051)), imap_actions._FETCH_ITEMS))
-        # Total warm RPCs: noop + select + fetch + folder_status + move + select + search + 1 batched fetch = 8.
+        # Destination candidates cost one search and one batched fetch.
         self.assertEqual(
             [call[0] for call in fake.calls],
-            ["noop", "select_folder", "fetch", "folder_status", "move", "select_folder", "search", "fetch"],
+            ["noop", "list_folders", "folder_status", "select_folder", "fetch", "move",
+             "select_folder", "search", "fetch"],
         )
 
     def test_move_without_copyuid_chunks_large_candidate_batches(self):
@@ -1202,7 +1182,7 @@ class FolderCacheAndRPCTests(unittest.TestCase):
         self.assertEqual(result["identity"]["uid"], 1000)
 
         # All 5 header-search candidates (901..904, 1000) are fetched in one batch.
-        dest_fetches = [uids for _, uids, _ in fake.calls_named("fetch")[2:]]
+        dest_fetches = [uids for _, uids, _ in fake.calls_named("fetch")[1:]]
         self.assertEqual(dest_fetches, [[901, 902, 903, 904, 1000]])
 
     def test_move_without_copyuid_batched_duplicate_message_id_raises(self):

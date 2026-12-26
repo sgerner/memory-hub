@@ -530,7 +530,7 @@ class Provider:
             client, use_cache=True)
         try:
             return resolver(entries)
-        except (FolderNotFoundError, ArchiveNotConfiguredError):
+        except FolderNotFoundError:
             if not from_cache:
                 raise
         entries, _from_cache = self._folder_entries_with_source(
@@ -881,14 +881,10 @@ class Provider:
         destination = _validate_folder_value(folder, "destination folder")
         with self._connect() as client:
             try:
-                entries, source_entry, dest_entry = self._with_folder_entries(
-                    client,
-                    lambda entries: (
-                        entries,
-                        self._resolve_folder(entries, normalized["folder"]),
-                        self._resolve_folder(entries, destination),
-                    ),
-                )
+                # Live LIST: the protected-folder check must not use cached flags.
+                entries = self._folder_entries(client)
+                source_entry = self._resolve_folder(entries, normalized["folder"])
+                dest_entry = self._resolve_folder(entries, destination)
                 return self._move_on_client(
                     client, normalized, source_entry, dest_entry, entries)
             except ProviderError:
@@ -901,22 +897,18 @@ class Provider:
         normalized = self._normalize_identity(identity)
         with self._connect() as client:
             try:
-                def _resolve_archive(entries):
-                    source_entry = self._resolve_folder(entries, normalized["folder"])
-                    if self._archive_folder is not None:
-                        dest_entry = self._resolve_folder(entries, self._archive_folder)
-                    elif self._is_gmail(entries):
-                        dest_entry = self._find_all_mail(entries)
-                        if dest_entry is None:
-                            raise ArchiveNotConfiguredError(
-                                "Gmail All Mail folder not found for account")
-                    else:
+                entries = self._folder_entries(client)  # Live, as in move().
+                source_entry = self._resolve_folder(entries, normalized["folder"])
+                if self._archive_folder is not None:
+                    dest_entry = self._resolve_folder(entries, self._archive_folder)
+                elif self._is_gmail(entries):
+                    dest_entry = self._find_all_mail(entries)
+                    if dest_entry is None:
                         raise ArchiveNotConfiguredError(
-                            "archive_folder is not configured for account")
-                    return entries, source_entry, dest_entry
-
-                entries, source_entry, dest_entry = self._with_folder_entries(
-                    client, _resolve_archive)
+                            "Gmail All Mail folder not found for account")
+                else:
+                    raise ArchiveNotConfiguredError(
+                        "archive_folder is not configured for account")
 
                 if source_entry["name"] == dest_entry["name"]:
                     if self._is_gmail(entries) and _is_all_mail(source_entry):
@@ -976,15 +968,12 @@ class Provider:
             raise InvalidIdentityError("destination folder is the source folder")
         self._validate_destination(dest_entry, entries)
 
-        # Verify source read-write against the identity, then capture an
-        # optional destination UIDNEXT watermark without running SEARCH so a
-        # post-move UID can be mapped even when the server omits COPYUID.
+        # Capture an optional destination UIDNEXT watermark without running
+        # SEARCH so a post-move UID can be mapped even when the server omits
+        # COPYUID. Then verify the source read-write, immediately before moving
+        # (this also reselects it if the watermark had to select dest).
+        dest_watermark = self._destination_watermark(client, dest)
         self._verify_message(client, identity, source, readonly=False)
-        dest_watermark, selection_changed = self._destination_watermark(client, dest)
-        if selection_changed:
-            # _destination_watermark() fell back to selecting dest; re-verify
-            # in the writable source selection immediately before moving.
-            self._verify_message(client, identity, source, readonly=False)
 
         copyuid = None
         if self._has_move_capability(client):
@@ -1035,12 +1024,12 @@ class Provider:
                     uidnext = self._selected_optional_int(
                         status, "UIDNEXT", minimum=1)
                     if validity is not None and uidnext is not None:
-                        return (validity, uidnext), False
+                        return validity, uidnext
             except Exception:
                 pass
         validity, uidnext, _exists = self._select_metadata(
             client, folder, readonly=True)
-        return (validity, uidnext), True
+        return validity, uidnext
 
     def _match_candidates_by_message_id(self, client, candidates, message_id, seen):
         unseen = []
