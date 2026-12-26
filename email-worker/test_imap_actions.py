@@ -93,6 +93,7 @@ class FakeIMAPClient:
         return self.move_capable if capability == "MOVE" else True
 
     def list_folders(self):
+        self.calls.append(("list_folders",))
         return [
             (list(box["flags"]), b"/", name)
             for name, box in self.folders.items()
@@ -884,6 +885,348 @@ class PoolTests(unittest.TestCase):
             self.assertEqual(flags, [])
             self.assertEqual(raw_data[b"X-GM-THRID"], 4242)
             self.assertIn(b"RFC822.HEADER", raw_data)
+
+
+class FolderCacheAndRPCTests(unittest.TestCase):
+    def setUp(self):
+        imap_actions.close_pooled_connections()
+        self.addCleanup(imap_actions.close_pooled_connections)
+
+    def _run_with_pool(self, factory):
+        def open_fn(host, port, ssl=True, timeout=None, client_factory=None):
+            return factory()
+        patches = [
+            patch.object(imap_actions, "_REAL_IMAPCLIENT", factory),
+            patch.object(imap_actions, "IMAPClient", factory),
+            patch.object(worker, "IMAPClient", factory),
+            patch.object(imap_actions, "_REAL_OPEN_IMAP_CLIENT", open_fn),
+            patch.object(worker, "open_imap_client", open_fn),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def _make_pooled_fake(folders=None, with_folder_status=True, **kwargs):
+        class PooledFake(FakeIMAPClient):
+            def __init__(self):
+                super().__init__(
+                    folders=folders or {
+                        "INBOX": ([b"\\Inbox"], 99),
+                        "Archive": ([], 55),
+                        "Sent": ([b"\\Sent"], 56),
+                    },
+                    **kwargs,
+                )
+
+            def noop(self):
+                self.calls.append(("noop",))
+                return (b"OK", [])
+
+        fake = PooledFake()
+        if with_folder_status:
+            def folder_status(folder, what):
+                fake.calls.append(("folder_status", folder, list(what)))
+                box = fake.folders[folder]
+                return {
+                    b"UIDVALIDITY": box["uidvalidity"],
+                    b"UIDNEXT": box["next_uid"],
+                }
+            fake.folder_status = folder_status
+        return fake
+
+    def test_folder_cache_hits_across_providers_and_clears_on_close(self):
+        fake = self._make_pooled_fake()
+        fake.add_message("INBOX", 7, "msg-7@example.test")
+        fake.add_message("INBOX", 8, "msg-8@example.test")
+        self._run_with_pool(lambda: fake)
+        acct = account(archive_folder="Archive")
+
+        # Separate Provider instances (as constructed per HTTP request) share the folder cache.
+        Provider(acct).list("INBOX", limit=5)
+        Provider(acct).flag(identity_for(uid=7, message_id="msg-7@example.test"), "seen", True)
+        moved = Provider(acct).move(identity_for(uid=7, message_id="msg-7@example.test"), "Archive")
+        Provider(acct).archive(identity_for(uid=8, message_id="msg-8@example.test"))
+
+        self.assertEqual(moved["identity"]["folder"], "Archive")
+        self.assertEqual(len(fake.calls_named("list_folders")), 1)
+
+        # Clearing pooled connections also clears the folder cache.
+        imap_actions.close_pooled_connections()
+        Provider(acct).list("INBOX", limit=5)
+        self.assertEqual(len(fake.calls_named("list_folders")), 2)
+
+    def test_folder_cache_ttl_expiry_refreshes(self):
+        fake = self._make_pooled_fake()
+        fake.add_message("INBOX", 7, "msg-7@example.test")
+        self._run_with_pool(lambda: fake)
+        acct = account()
+
+        Provider(acct).list("INBOX", limit=5)
+        Provider(acct).list("INBOX", limit=5)
+        self.assertEqual(len(fake.calls_named("list_folders")), 1)
+
+        with patch.object(imap_actions, "_FOLDER_CACHE_TTL_SECONDS", 0.0):
+            Provider(acct).list("INBOX", limit=5)
+        self.assertEqual(len(fake.calls_named("list_folders")), 2)
+
+    def test_folder_cache_miss_refreshes_once_for_newly_added_folders(self):
+        fake = self._make_pooled_fake()
+        fake.add_message("INBOX", 7, "msg-7@example.test")
+        self._run_with_pool(lambda: fake)
+        acct = account(archive_folder="NewArchive")
+
+        # Warm the cache before new folders exist.
+        Provider(acct).list("INBOX", limit=5)
+        self.assertEqual(len(fake.calls_named("list_folders")), 1)
+
+        # Add a new folder and verify list() refreshes once and caches the update.
+        fake.folders["Projects"] = {
+            "flags": [], "uidvalidity": 70, "messages": {}, "next_uid": 100,
+        }
+        fake.add_message("Projects", 12, "msg-12@example.test")
+        msgs = Provider(acct).list("Projects", limit=5)
+        self.assertEqual([m["uid"] for m in msgs], [12])
+        self.assertEqual(len(fake.calls_named("list_folders")), 2)
+        Provider(acct).list("Projects", limit=5)
+        self.assertEqual(len(fake.calls_named("list_folders")), 2)
+
+        # Add another folder and verify flag() refreshes once on miss.
+        fake.folders["FollowUp"] = {
+            "flags": [], "uidvalidity": 71, "messages": {}, "next_uid": 100,
+        }
+        fake.add_message("FollowUp", 15, "msg-15@example.test")
+        flagged = Provider(acct).flag(
+            identity_for(folder="FollowUp", uid=15, uidvalidity="71",
+                         message_id="msg-15@example.test"),
+            "flagged", True,
+        )
+        self.assertEqual(flagged["identity"]["folder"], "FollowUp")
+        self.assertEqual(len(fake.calls_named("list_folders")), 3)
+
+        # Add a new move destination and verify move() refreshes once on miss.
+        fake.folders["Done"] = {
+            "flags": [], "uidvalidity": 72, "messages": {}, "next_uid": 200,
+        }
+        moved = Provider(acct).move(
+            identity_for(folder="FollowUp", uid=15, uidvalidity="71",
+                         message_id="msg-15@example.test"),
+            "Done",
+        )
+        self.assertEqual(moved["identity"]["folder"], "Done")
+        self.assertEqual(len(fake.calls_named("list_folders")), 4)
+
+        # Add the configured archive folder and verify archive() refreshes once on miss.
+        fake.folders["NewArchive"] = {
+            "flags": [], "uidvalidity": 73, "messages": {}, "next_uid": 300,
+        }
+        archived = Provider(acct).archive(identity_for())
+        self.assertEqual(archived["identity"]["folder"], "NewArchive")
+        self.assertEqual(len(fake.calls_named("list_folders")), 5)
+
+        # A genuinely missing folder refreshes once against a warm cache and raises.
+        with self.assertRaises(imap_actions.FolderNotFoundError):
+            Provider(acct).list("StillMissing", limit=5)
+        self.assertEqual(len(fake.calls_named("list_folders")), 6)
+
+    def test_archive_gmail_all_mail_cache_miss_refreshes_once(self):
+        fake = self._make_pooled_fake(folders={"INBOX": ([b"\\Inbox"], 99)})
+        fake.add_message("INBOX", 7, "msg-7@example.test")
+        self._run_with_pool(lambda: fake)
+        acct = account(host="imap.gmail.com")
+
+        # Warm the cache when All Mail is not yet listed.
+        Provider(acct).list("INBOX", limit=5)
+        self.assertEqual(len(fake.calls_named("list_folders")), 1)
+
+        # All Mail appears; archive() catches ArchiveNotConfiguredError and refreshes once.
+        fake.folders["[Gmail]/All Mail"] = {
+            "flags": [b"\\All"], "uidvalidity": 77, "messages": {}, "next_uid": 1000,
+        }
+        archived = Provider(acct).archive(identity_for())
+        self.assertEqual(archived["identity"]["folder"], "[Gmail]/All Mail")
+        self.assertEqual(len(fake.calls_named("list_folders")), 2)
+
+    def test_unpooled_clients_do_not_share_folder_cache(self):
+        fake1 = standard_fake()
+        fake2 = FakeIMAPClient(folders={"INBOX": ([b"\\Inbox"], 99)})
+        fake2.add_message("INBOX", 7, "msg-7@example.test")
+
+        with patch.object(worker, "validate_imap_host", lambda host, port: host):
+            with patch.object(imap_actions, "IMAPClient", lambda *a, **kw: fake1):
+                Provider(account()).list("Archive", limit=5)
+            with patch.object(imap_actions, "IMAPClient", lambda *a, **kw: fake2):
+                with self.assertRaises(imap_actions.FolderNotFoundError):
+                    Provider(account()).list("Archive", limit=5)
+        self.assertEqual(len(fake1.calls_named("list_folders")), 1)
+        self.assertEqual(len(fake2.calls_named("list_folders")), 1)
+
+    def test_move_single_pre_verification_and_exact_rpc_count_with_folder_status(self):
+        fake = self._make_pooled_fake(with_folder_status=True)
+        fake.add_message("INBOX", 7, "msg-7@example.test")
+        self._run_with_pool(lambda: fake)
+        acct = account()
+
+        # Warm the connection pool and folder cache.
+        Provider(acct).list("INBOX", limit=5)
+        fake.calls.clear()
+
+        result = Provider(acct).move(identity_for(), "Archive")
+        self.assertEqual(result["identity"]["uid"], 1000)
+
+        # Warm pooled move with folder_status + COPYUID:
+        # NOOP + SELECT(INBOX, rw) + FETCH([7]) + STATUS(Archive) + MOVE + SELECT(Archive, ro) + FETCH([1000])
+        self.assertEqual(fake.calls_named("list_folders"), [])
+        self.assertEqual(
+            fake.calls_named("select_folder"),
+            [("select_folder", "INBOX", False), ("select_folder", "Archive", True)],
+        )
+        self.assertEqual(
+            fake.calls_named("fetch"),
+            [
+                ("fetch", [7], imap_actions._FETCH_ITEMS),
+                ("fetch", [1000], imap_actions._FETCH_ITEMS),
+            ],
+        )
+        self.assertEqual(
+            fake.calls_named("folder_status"),
+            [("folder_status", "Archive", ["UIDNEXT", "UIDVALIDITY"])],
+        )
+        self.assertEqual(
+            [call[0] for call in fake.calls],
+            ["noop", "select_folder", "fetch", "folder_status", "move", "select_folder", "fetch"],
+        )
+
+    def test_move_re_verifies_source_when_folder_status_fails_or_missing(self):
+        for mode in ("raises", "missing"):
+            with self.subTest(mode=mode):
+                imap_actions.close_pooled_connections()
+                fake = self._make_pooled_fake(with_folder_status=False)
+                fake.add_message("INBOX", 7, "msg-7@example.test")
+                if mode == "raises":
+                    def broken_status(folder, what):
+                        fake.calls.append(("folder_status", folder, list(what)))
+                        raise RuntimeError("STATUS unsupported")
+                    fake.folder_status = broken_status
+                self._run_with_pool(lambda: fake)
+
+                result = Provider(account()).move(identity_for(), "Archive")
+                self.assertEqual(result["identity"]["uid"], 1000)
+                self.assertEqual(
+                    fake.calls_named("select_folder"),
+                    [
+                        ("select_folder", "INBOX", False),
+                        ("select_folder", "Archive", True),
+                        ("select_folder", "INBOX", False),
+                        ("select_folder", "Archive", True),
+                    ],
+                )
+                self.assertEqual(
+                    fake.calls_named("fetch"),
+                    [
+                        ("fetch", [7], imap_actions._FETCH_ITEMS),
+                        ("fetch", [7], imap_actions._FETCH_ITEMS),
+                        ("fetch", [1000], imap_actions._FETCH_ITEMS),
+                    ],
+                )
+
+    def test_move_without_copyuid_batches_uidnext_candidate_fetches(self):
+        fake = self._make_pooled_fake(with_folder_status=True, return_copyuid=False)
+        fake.add_message("INBOX", 7, "msg-7@example.test")
+        orig_move = fake.move
+
+        def concurrent_move(uids, folder):
+            # Simulate 50 concurrent messages arriving in Archive alongside the move.
+            for offset in range(50):
+                fake.add_message(folder, 1000 + offset, f"decoy-{offset}@example.test")
+            return orig_move(uids, folder)
+
+        fake.move = concurrent_move
+        self._run_with_pool(lambda: fake)
+        acct = account()
+
+        Provider(acct).list("INBOX", limit=5)
+        fake.calls.clear()
+
+        result = Provider(acct).move(identity_for(), "Archive")
+        self.assertEqual(result["identity"]["uid"], 1050)
+
+        # 51 destination candidates (1000..1050) are fetched in a single batched FETCH.
+        fetch_calls = fake.calls_named("fetch")
+        self.assertEqual(len(fetch_calls), 2)
+        self.assertEqual(fetch_calls[0], ("fetch", [7], imap_actions._FETCH_ITEMS))
+        self.assertEqual(fetch_calls[1], ("fetch", list(range(1000, 1051)), imap_actions._FETCH_ITEMS))
+        # Total warm RPCs: noop + select + fetch + folder_status + move + select + search + 1 batched fetch = 8.
+        self.assertEqual(
+            [call[0] for call in fake.calls],
+            ["noop", "select_folder", "fetch", "folder_status", "move", "select_folder", "search", "fetch"],
+        )
+
+    def test_move_without_copyuid_chunks_large_candidate_batches(self):
+        fake = self._make_pooled_fake(with_folder_status=True, return_copyuid=False)
+        fake.add_message("INBOX", 7, "msg-7@example.test")
+        orig_move = fake.move
+
+        def concurrent_move(uids, folder):
+            for offset in range(24):
+                fake.add_message(folder, 1000 + offset, f"decoy-{offset}@example.test")
+            return orig_move(uids, folder)
+
+        fake.move = concurrent_move
+        self._run_with_pool(lambda: fake)
+
+        with patch.object(imap_actions, "_MOVE_LOCATE_FETCH_BATCH_SIZE", 10):
+            result = Provider(account()).move(identity_for(), "Archive")
+
+        self.assertEqual(result["identity"]["uid"], 1024)
+        dest_fetches = [uids for _, uids, _ in fake.calls_named("fetch")[1:]]
+        self.assertEqual(
+            [len(batch) for batch in dest_fetches],
+            [10, 10, 5],
+        )
+
+    def test_move_without_copyuid_batches_header_search_fallback(self):
+        fake = self._make_pooled_fake(
+            with_folder_status=False, return_copyuid=False, include_uidnext=False,
+        )
+        fake.add_message("INBOX", 7, "msg-7@example.test")
+        # Add decoys whose headers contain the needle in Subject so fake HEADER search returns them.
+        for uid in (901, 902, 903, 904):
+            fake.add_message(
+                "Archive", uid, f"other-{uid}@example.test",
+                subject="Re: msg-7@example.test",
+            )
+        self._run_with_pool(lambda: fake)
+
+        result = Provider(account()).move(identity_for(), "Archive")
+        self.assertEqual(result["identity"]["uid"], 1000)
+
+        # All 5 header-search candidates (901..904, 1000) are fetched in one batch.
+        dest_fetches = [uids for _, uids, _ in fake.calls_named("fetch")[2:]]
+        self.assertEqual(dest_fetches, [[901, 902, 903, 904, 1000]])
+
+    def test_move_without_copyuid_batched_duplicate_message_id_raises(self):
+        fake = self._make_pooled_fake(with_folder_status=True, return_copyuid=False)
+        fake.add_message("INBOX", 7, "msg-7@example.test")
+        fake.extra_duplicate_on_move = True
+        self._run_with_pool(lambda: fake)
+
+        with self.assertRaises(imap_actions.MoveMappingError):
+            Provider(account()).move(identity_for(), "Archive")
+
+    def test_fetch_one_from_data_fallback_parses_headers_without_worker_parser(self):
+        prov = Provider(account())
+        data = {
+            b"RFC822.HEADER": headers_bytes("fallback-1@example.test", subject="Fallback", sender="a@b.test"),
+            b"FLAGS": [b"\\Seen"],
+        }
+        with patch.object(worker, "parse_message_headers", None):
+            summary, flags = prov._fetch_one_from_data(42, data)
+        self.assertEqual(summary["uid"], 42)
+        self.assertEqual(summary["message_id"], "fallback-1@example.test")
+        self.assertEqual(summary["subject"], "Fallback")
+        self.assertEqual(summary["from"], "a@b.test")
+        self.assertEqual(flags, ["\\Seen"])
 
 
 if __name__ == "__main__":
