@@ -17,6 +17,15 @@ MAX_OUTPUT = 1024 * 1024
 SAFE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 TERMINAL = {"done", "completed", "complete", "closed", "cancelled", "canceled",
             "archived", "accepted", "decided", "rejected"}
+# Terminal rows matter only for their task links. JSON can spell those words with
+# \\u escapes, so keep escaped rows for the real parser too.
+_TRUSTED_SQL = (
+    "SELECT title,due_date,status,evidence_json,metadata_json FROM work_items "
+    f"WHERE status NOT IN ({', '.join(repr(s) for s in sorted(TERMINAL))}) "
+    "OR instr(evidence_json, 'task') OR instr(evidence_json, 'mindwtr') "
+    "OR instr(metadata_json, 'mindwtr') "
+    r"OR instr(evidence_json, '\u') OR instr(metadata_json, '\u')"
+)
 INVALID = (ValueError, TypeError, KeyError, OverflowError, RecursionError, AttributeError)
 
 # This program is a constant, including the directory and file selection.
@@ -170,9 +179,7 @@ def _trusted(path):
     if not path.exists():
         return links, titles
     with closing(sqlite3.connect(path.absolute().as_uri()+"?mode=ro", uri=True, timeout=2)) as db:
-        for title, due, status, evidence, metadata in db.execute(
-            "SELECT title,due_date,status,evidence_json,metadata_json FROM work_items"
-        ):
+        for title, due, status, evidence, metadata in db.execute(_TRUSTED_SQL):
             if status not in TERMINAL:
                 titles.add((_title(title).casefold(), due[:10] if due else None))
             for ref in json.loads(evidence):
