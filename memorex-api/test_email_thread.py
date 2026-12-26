@@ -359,7 +359,8 @@ class EmailThreadPostgresTests(unittest.TestCase):
                 )
                 cur.execute(
                     "CREATE INDEX memory_emails_mail_lookup_idx ON memory_emails "
-                    "(account, lower(btrim(coalesce(message_id, ''), ' <>')))"
+                    "(account, lower(btrim(coalesce(message_id, ''), ' <>'))) "
+                    "WHERE btrim(coalesce(message_id, ''), ' <>') <> ''"
                 )
                 cur.execute(
                     "CREATE INDEX memory_emails_thread_parents_gin_idx ON memory_emails "
