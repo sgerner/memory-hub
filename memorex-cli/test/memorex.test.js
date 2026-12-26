@@ -972,3 +972,22 @@ test("memorex supersede forwards --retention, --importance, and --confidence and
   }
 });
 
+test("MCP plugin scripts keep boundedLifecycleStatus parity with memorex-cli", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const extractHelper = (src) => {
+    const match = src.match(/function boundedLifecycleStatus\(value\) \{[\s\S]*?\n\}/);
+    assert.ok(match, "boundedLifecycleStatus helper not found");
+    return match[0];
+  };
+  const cliHelper = extractHelper(await readFile(cliPath, "utf8"));
+  const memoryHubHelper = extractHelper(
+    await readFile(path.resolve(__dirname, "../../plugins/memory-hub/scripts/memory-hub-mcp.mjs"), "utf8"),
+  );
+  const antigravityHelper = extractHelper(
+    await readFile(path.resolve(__dirname, "../../plugins/antigravity-memory-hub/scripts/memory-hub-mcp.mjs"), "utf8"),
+  );
+  assert.equal(memoryHubHelper, cliHelper);
+  assert.equal(antigravityHelper, cliHelper);
+});
+
+

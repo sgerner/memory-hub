@@ -672,6 +672,31 @@ def _resolve_lifecycle_actor(raw_status: str, metadata: dict[str, Any] | None) -
     )
 
 
+def _lifecycle_provenance_token(metadata: dict[str, Any] | None) -> tuple[str, str]:
+    if not isinstance(metadata, dict):
+        return "active", ""
+    effective_status = lifecycle_status_for({"metadata": metadata})
+    raw_status = _clean_provenance_string(effective_status).lower() or "active"
+    status = _clip_text(raw_status, PROVENANCE_MAX_TOKEN_LEN)
+    lifecycle_actor = _clip_text(_resolve_lifecycle_actor(raw_status, metadata), PROVENANCE_MAX_TOKEN_LEN)
+    reason = _clip_text(_resolve_lifecycle_reason(raw_status, metadata), PROVENANCE_MAX_REASON_LEN)
+    if raw_status == "expired":
+        return raw_status, "expired"
+    if raw_status == "active":
+        if reason:
+            if lifecycle_actor:
+                return raw_status, f"restored by {lifecycle_actor}: {reason}"
+            return raw_status, f"restored: {reason}"
+        return raw_status, ""
+    if lifecycle_actor and reason:
+        return raw_status, f"{status} by {lifecycle_actor}: {reason}"
+    if reason:
+        return raw_status, f"{status}: {reason}"
+    if lifecycle_actor:
+        return raw_status, f"{status} by {lifecycle_actor}"
+    return raw_status, status
+
+
 def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[str]:
     if not isinstance(metadata, dict):
         return []
@@ -787,26 +812,9 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
     if related_links:
         push_token(f"related: {len(related_links)}")
 
-    effective_status = lifecycle_status_for({"metadata": metadata})
-    raw_status = _clean_provenance_string(effective_status).lower() or "active"
-    status = _clip_text(raw_status, PROVENANCE_MAX_TOKEN_LEN)
-    lifecycle_actor = _clip_text(_resolve_lifecycle_actor(raw_status, metadata), PROVENANCE_MAX_TOKEN_LEN)
-    reason = _clip_text(_resolve_lifecycle_reason(raw_status, metadata), PROVENANCE_MAX_REASON_LEN)
-    if raw_status == "expired":
-        push_token("expired")
-    elif raw_status == "active":
-        if reason:
-            if lifecycle_actor:
-                push_token(f"restored by {lifecycle_actor}: {reason}")
-            else:
-                push_token(f"restored: {reason}")
-    else:
-        if lifecycle_actor and reason:
-            push_token(f"{status} by {lifecycle_actor}: {reason}")
-        elif reason:
-            push_token(f"{status}: {reason}")
-        elif lifecycle_actor:
-            push_token(f"{status} by {lifecycle_actor}")
+    _, lifecycle_token = _lifecycle_provenance_token(metadata)
+    if lifecycle_token:
+        push_token(lifecycle_token)
 
     return tokens
 
@@ -814,7 +822,20 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
 def format_provenance(
     category: Any, metadata: dict[str, Any] | None, limit: int = PROVENANCE_MAX_LEN
 ) -> str:
-    joined = " · ".join(provenance_tokens(category, metadata))
+    tokens = provenance_tokens(category, metadata)
+    joined = " · ".join(tokens)
+    if len(joined) <= limit:
+        return joined
+    raw_status, lifecycle_token = _lifecycle_provenance_token(metadata)
+    if raw_status != "active" and lifecycle_token and tokens and tokens[-1] == lifecycle_token:
+        prefix = " · ".join(tokens[:-1])
+        if not prefix:
+            return _clip_text(lifecycle_token, limit)
+        sep = " · "
+        prefix_budget = limit - len(sep) - len(lifecycle_token)
+        if prefix_budget >= 2:
+            return f"{_clip_text(prefix, prefix_budget)}{sep}{lifecycle_token}"
+        return _clip_text(lifecycle_token, limit)
     return _clip_text(joined, limit)
 
 
@@ -960,6 +981,10 @@ def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[
         "id": row["id"],
         "summary": summary if len(summary) <= 260 else summary[:259] + "…",
     }
+    lifecycle_status = lifecycle_status_for(row)
+    cleaned_status = _clean_provenance_string(lifecycle_status)
+    if cleaned_status and cleaned_status.lower() != "active":
+        hit["lifecycle_status"] = cleaned_status
     provenance = format_provenance(row.get("category"), meta)
     if provenance:
         hit["provenance"] = provenance

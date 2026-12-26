@@ -337,6 +337,13 @@ function boundedRecordedAt(value) {
   }
 }
 
+function boundedLifecycleStatus(value) {
+  if (typeof value !== "string") return "";
+  const text = value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/gu, " ").trim();
+  if (!text || text.toLowerCase() === "active") return "";
+  return text;
+}
+
 function compactHit(row) {
   const category = row.category;
   const id = row?.id ?? row?.memory_id;
@@ -350,6 +357,14 @@ function compactHit(row) {
   const chars = [...flattened];
   const summary = chars.length > 260 ? `${chars.slice(0, 259).join("")}…` : flattened;
   const hit = { category, id, summary };
+  const lifecycleStatus = boundedLifecycleStatus(
+    typeof row.lifecycle_status === "string" && row.lifecycle_status.trim()
+      ? row.lifecycle_status
+      : metadata.lifecycle_status,
+  );
+  if (lifecycleStatus) {
+    hit.lifecycle_status = lifecycleStatus;
+  }
   if (row.explanation && typeof row.explanation === "object") {
     hit.explanation = row.explanation;
   }
