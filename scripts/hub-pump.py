@@ -9,8 +9,11 @@ import json
 from functools import cache
 import os
 import re
+import secrets
 import sqlite3
-from contextlib import closing
+import tempfile
+import threading
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone, timedelta
 import subprocess
 import sys
@@ -19,9 +22,21 @@ from pathlib import Path
 CATEGORIES = ("agent", "emails", "documents", "obsidian", "code")
 ROOT = Path(__file__).resolve().parent
 MAX_WORKERS = 6
+MAX_ATLAS_INGEST_ITEMS = 100
+MAX_ATLAS_INGEST_BYTES = 400 * 1024
+_ATLAS_INGEST_ENVELOPE_BYTES = len(b'{"action": "ingest", "args": {"items": []}}')
 MAX_RADAR_SCAN_ITEMS = 100
 MAX_RADAR_SCAN_BYTES = 400 * 1024
 _RADAR_SCAN_ENVELOPE_BYTES = len(b'{"action": "scan", "args": {"items": []}}')
+_PSQL_CMD = [
+    "docker",
+    "exec",
+    "-i",
+    "memory-db",
+    "sh",
+    "-ec",
+    'exec psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+]
 _DELIVERY_ERRORS = (
     ValueError,
     TypeError,
@@ -31,17 +46,136 @@ _DELIVERY_ERRORS = (
 )
 
 
+class _PsqlSession:
+    """Lazy persistent `docker exec ... psql` subprocess reused across a pump tick."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc = None
+        self._stderr = None
+        self._counter = 0
+
+    def _start(self):
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        self.close()
+        self._stderr = tempfile.TemporaryFile()
+        try:
+            self._proc = subprocess.Popen(
+                _PSQL_CMD,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._stderr,
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        proc, self._proc = self._proc, None
+        stderr_file, self._stderr = self._stderr, None
+        if proc is not None:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            if proc.stdout and not proc.stdout.closed:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+        if stderr_file is not None:
+            try:
+                stderr_file.close()
+            except OSError:
+                pass
+
+    def _read_stderr(self, offset=0):
+        if self._stderr is None:
+            return ""
+        try:
+            self._stderr.seek(offset)
+            return self._stderr.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    def query(self, statement):
+        with self._lock:
+            self._start()
+            self._counter += 1
+            sentinel = (
+                f"__HUB_PUMP_END_{os.getpid()}_{self._counter}_{secrets.token_hex(8)}__"
+            )
+            sentinel_line = (sentinel + "\n").encode("utf-8")
+            body = statement.rstrip()
+            if body and not body.endswith(";"):
+                body += "\n;"
+            payload = f"{body}\n\\echo {sentinel}\n".encode("utf-8")
+            err_offset = self._stderr.seek(0, os.SEEK_END) if self._stderr else 0
+            proc = self._proc
+            lines = []
+            try:
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+                while True:
+                    raw = proc.stdout.readline()
+                    if not raw:
+                        rc = proc.wait() or 1
+                        err = self._read_stderr(err_offset)
+                        self.close()
+                        raise subprocess.CalledProcessError(
+                            rc,
+                            _PSQL_CMD,
+                            output="\n".join(lines),
+                            stderr=err,
+                        )
+                    if raw == sentinel_line:
+                        return lines
+                    if raw.endswith(b"\n"):
+                        raw = raw[:-1]
+                    lines.append(raw.decode("utf-8"))
+            except subprocess.CalledProcessError:
+                raise
+            except (OSError, ValueError):
+                err = self._read_stderr(err_offset)
+                rc = proc.poll()
+                self.close()
+                raise subprocess.CalledProcessError(
+                    rc or 1,
+                    _PSQL_CMD,
+                    output="\n".join(lines),
+                    stderr=err,
+                )
+
+
+_SQL_SESSION = None
+
+
+@contextmanager
+def sql_session():
+    """Reuse a single lazy `psql` subprocess for all `sql()` calls in this block."""
+    global _SQL_SESSION
+    prev = _SQL_SESSION
+    session = _PsqlSession()
+    _SQL_SESSION = session
+    try:
+        yield session
+    finally:
+        _SQL_SESSION = prev
+        session.close()
+
+
 def sql(statement):
+    if _SQL_SESSION is not None:
+        return _SQL_SESSION.query(statement)
     output = subprocess.run(
-        [
-            "docker",
-            "exec",
-            "-i",
-            "memory-db",
-            "sh",
-            "-ec",
-            'exec psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
-        ],
+        _PSQL_CMD,
         input=statement,
         text=True,
         capture_output=True,
@@ -343,6 +477,53 @@ def deliver(event, row=_UNSET):
         call("radar", "scan", items=[item])
 
 
+def _chunk_payload_items(
+    entries,
+    get_item,
+    *,
+    max_items,
+    max_bytes,
+    envelope_bytes,
+):
+    """Pack entries into count- and byte-bounded JSON array chunks."""
+    chunks = []
+    current = []
+    current_bytes = envelope_bytes
+    for entry in entries:
+        item = get_item(entry)
+        item_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+        sep_bytes = 2 if current else 0
+        if current and (
+            len(current) >= max_items
+            or current_bytes + sep_bytes + item_bytes > max_bytes
+        ):
+            chunks.append(current)
+            current = [entry]
+            current_bytes = envelope_bytes + item_bytes
+        else:
+            current.append(entry)
+            current_bytes += sep_bytes + item_bytes
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _chunk_atlas_items(
+    pending_items,
+    *,
+    max_items=MAX_ATLAS_INGEST_ITEMS,
+    max_bytes=MAX_ATLAS_INGEST_BYTES,
+):
+    """Pack (index, source, radar_item) tuples into count- and byte-bounded Atlas ingest chunks."""
+    return _chunk_payload_items(
+        pending_items,
+        lambda entry: entry[1],
+        max_items=max_items,
+        max_bytes=max_bytes,
+        envelope_bytes=_ATLAS_INGEST_ENVELOPE_BYTES,
+    )
+
+
 def _chunk_radar_items(
     pending_items,
     *,
@@ -350,25 +531,13 @@ def _chunk_radar_items(
     max_bytes=MAX_RADAR_SCAN_BYTES,
 ):
     """Pack (index, revision, item) tuples into count- and byte-bounded radar scan chunks."""
-    chunks = []
-    current = []
-    current_bytes = _RADAR_SCAN_ENVELOPE_BYTES
-    for entry in pending_items:
-        item = entry[2]
-        item_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
-        sep_bytes = 2 if current else 0
-        if current and (
-            len(current) >= max_items or current_bytes + sep_bytes + item_bytes > max_bytes
-        ):
-            chunks.append(current)
-            current = [entry]
-            current_bytes = _RADAR_SCAN_ENVELOPE_BYTES + item_bytes
-        else:
-            current.append(entry)
-            current_bytes += sep_bytes + item_bytes
-    if current:
-        chunks.append(current)
-    return chunks
+    return _chunk_payload_items(
+        pending_items,
+        lambda entry: entry[2],
+        max_items=max_items,
+        max_bytes=max_bytes,
+        envelope_bytes=_RADAR_SCAN_ENVELOPE_BYTES,
+    )
 
 
 def mail_date(value):
@@ -522,10 +691,55 @@ def history(home, size):
     return total
 
 
+def _prefetch_rows(ids_by_cat):
+    prefetched = {}
+    if not ids_by_cat:
+        return prefetched
+    if len(ids_by_cat) > 1:
+        union_parts = []
+        for cat, mids in ids_by_cat.items():
+            id_list = ",".join(str(mid) for mid in sorted(mids))
+            union_parts.append(
+                f"SELECT json_build_object('category','{cat}','id',t.id,"
+                f"'body',left(document,6000),'meta',"
+                f"(SELECT row_to_json(m) FROM (SELECT {columns(cat)}) m)) "
+                f"FROM memory_{cat} t WHERE id IN ({id_list})"
+            )
+        try:
+            fetched = sql(" UNION ALL ".join(union_parts) + ";")
+            by_cat = {cat: {} for cat in ids_by_cat}
+            for line in fetched:
+                data = json.loads(line)
+                cat = data.pop("category")
+                if cat in by_cat:
+                    by_cat[cat][int(data["id"])] = data
+            return by_cat
+        except (ValueError, KeyError, TypeError, subprocess.SubprocessError, OSError):
+            pass
+    for cat, mids in ids_by_cat.items():
+        id_list = ",".join(str(mid) for mid in sorted(mids))
+        try:
+            fetched = sql(
+                f"""SELECT json_build_object('id',t.id,'body',left(document,6000),'meta',
+                (SELECT row_to_json(m) FROM (SELECT {columns(cat)}) m))
+                FROM memory_{cat} t WHERE id IN ({id_list});"""
+            )
+            cat_rows = {}
+            for line in fetched:
+                data = json.loads(line)
+                cat_rows[int(data["id"])] = data
+            prefetched[cat] = cat_rows
+        except (ValueError, KeyError, TypeError, subprocess.SubprocessError, OSError):
+            pass
+    return prefetched
+
+
 def process(limit):
     rows = sql(f"""SELECT row_to_json(p) FROM hub_pending p
         WHERE due<=now() ORDER BY due,revision LIMIT {limit}""")
     events = [json.loads(line) for line in rows]
+    if not events:
+        return {"processed": 0, "failed": 0}
     ids_by_cat = {}
     for event in events:
         cat = event.get("category")
@@ -537,56 +751,102 @@ def process(limit):
             continue
         ids_by_cat.setdefault(cat, set()).add(mid)
 
-    prefetched = {}
-    for cat, mids in ids_by_cat.items():
-        id_list = ",".join(str(mid) for mid in sorted(mids))
-        try:
-            fetched = sql(f"""SELECT json_build_object('id',t.id,'body',left(document,6000),'meta',
-                (SELECT row_to_json(m) FROM (SELECT {columns(cat)}) m))
-                FROM memory_{cat} t WHERE id IN ({id_list});""")
-            cat_rows = {}
-            for line in fetched:
-                data = json.loads(line)
-                cat_rows[int(data["id"])] = data
-            prefetched[cat] = cat_rows
-        except (ValueError, KeyError, TypeError, subprocess.SubprocessError, OSError):
-            pass
+    prefetched = _prefetch_rows(ids_by_cat)
 
     delivery_errors = _DELIVERY_ERRORS + (HubError,)
     outcomes = [None] * len(events)
+    pending_forgets = []
+    pending_ingests = []
     pending_radar = []
 
-    def _run_primary(idx, event):
+    for idx, event in enumerate(events):
         cat = event.get("category")
-        prefetched_row = _UNSET
-        if cat in prefetched:
-            try:
-                mid = int(event["source_id"])
-            except (KeyError, TypeError, ValueError):
-                pass
-            else:
-                prefetched_row = prefetched[cat].get(mid)
+        if cat not in CATEGORIES:
+            outcomes[idx] = "failed"
+            continue
         try:
-            item = _deliver_primary(event, row=prefetched_row)
+            mid = int(event["source_id"])
+        except (KeyError, TypeError, ValueError):
+            outcomes[idx] = "failed"
+            continue
+        ref = dict(category=cat, id=str(mid))
+        if cat in prefetched:
+            row = prefetched[cat].get(mid)
+        else:
+            try:
+                fetched = sql(
+                    f"""SELECT json_build_object('body',left(document,6000),'meta',
+                    (SELECT row_to_json(m) FROM (SELECT {columns(cat)}) m))
+                    FROM memory_{cat} t WHERE id={mid};"""
+                )
+                row = json.loads(fetched[0]) if fetched else None
+            except delivery_errors:
+                outcomes[idx] = "failed"
+                continue
+        if not row or row["meta"]["lifecycle_status"] not in (None, "active"):
+            pending_forgets.append((idx, ref))
+            continue
+        try:
+            source, item = normalize(row, ref)
         except delivery_errors:
-            return idx, "failed", None
-        if item is not None:
-            return idx, "radar", item
-        return idx, "succeeded", None
+            outcomes[idx] = "failed"
+            continue
+        radar_item = None
+        if _should_radar_scan(event, row, cat):
+            if "revision" in event:
+                item["source_revision"] = int(event["revision"])
+            radar_item = item
+        pending_ingests.append((idx, source, radar_item))
 
-    if events:
-        workers = min(MAX_WORKERS, len(events))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [
-                pool.submit(_run_primary, idx, event)
-                for idx, event in enumerate(events)
-            ]
-            for fut in futures:
-                idx, status, item = fut.result()
-                if status == "radar":
-                    pending_radar.append((idx, int(events[idx]["revision"]), item))
-                else:
+    def _run_forget(entry):
+        idx, ref = entry
+        try:
+            for tool in ("radar", "atlas"):
+                call(tool, "forget", **ref)
+        except delivery_errors:
+            return idx, "failed"
+        return idx, "succeeded"
+
+    if pending_forgets:
+        if len(pending_forgets) == 1:
+            idx, status = _run_forget(pending_forgets[0])
+            outcomes[idx] = status
+        else:
+            workers = min(MAX_WORKERS, len(pending_forgets))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for idx, status in pool.map(_run_forget, pending_forgets):
                     outcomes[idx] = status
+
+    def _record_ingest_ok(idx, radar_item):
+        if radar_item is not None:
+            pending_radar.append((idx, int(events[idx]["revision"]), radar_item))
+        else:
+            outcomes[idx] = "succeeded"
+
+    if pending_ingests:
+        for chunk in _chunk_atlas_items(pending_ingests):
+            if len(chunk) == 1:
+                idx, source, radar_item = chunk[0]
+                try:
+                    call("atlas", "ingest", **source)
+                except delivery_errors:
+                    outcomes[idx] = "failed"
+                else:
+                    _record_ingest_ok(idx, radar_item)
+                continue
+            try:
+                call("atlas", "ingest", items=[source for _, source, _ in chunk])
+            except delivery_errors:
+                for idx, source, radar_item in chunk:
+                    try:
+                        call("atlas", "ingest", **source)
+                    except delivery_errors:
+                        outcomes[idx] = "failed"
+                    else:
+                        _record_ingest_ok(idx, radar_item)
+            else:
+                for idx, _source, radar_item in chunk:
+                    _record_ingest_ok(idx, radar_item)
 
     if pending_radar:
         chunks = _chunk_radar_items(pending_radar)
@@ -619,20 +879,23 @@ def process(limit):
         if status == "failed"
     ]
 
+    updates = []
     if succeeded:
-        sql(
+        updates.append(
             "DELETE FROM hub_pending WHERE revision IN ("
             + ",".join(succeeded)
             + ")"
         )
     if failed_revs:
-        sql(
+        updates.append(
             "UPDATE hub_pending SET attempts=attempts+1, "
             "due=now()+interval '1 minute' * (1 << least(attempts,10)) "
             "WHERE revision IN ("
             + ",".join(failed_revs)
             + ")"
         )
+    if updates:
+        sql(";\n".join(updates))
     return {"processed": len(events), "failed": len(failed_revs)}
 
 
@@ -686,49 +949,51 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        if args.repair_dates:
-            repair_dates(home)
-        if args.install:
-            install_outbox()
-        if args.seed:
-            for cat in CATEGORIES:
-                if not table_exists(f"memory_{cat}"):
-                    continue
-                active = (
-                    "WHERE lifecycle_status IS NULL OR lifecycle_status='active'"
-                    if "t.lifecycle_status" in columns(cat)
-                    else ""
+        with sql_session():
+            if args.repair_dates:
+                repair_dates(home)
+            if args.install:
+                install_outbox()
+            if args.seed:
+                for cat in CATEGORIES:
+                    if not table_exists(f"memory_{cat}"):
+                        continue
+                    active = (
+                        "WHERE lifecycle_status IS NULL OR lifecycle_status='active'"
+                        if "t.lifecycle_status" in columns(cat)
+                        else ""
+                    )
+                    sql(f"""INSERT INTO hub_pending(category,source_id,historical)
+                        SELECT '{cat}',id,true FROM memory_{cat} {active} ORDER BY id DESC LIMIT {args.seed}
+                        ON CONFLICT DO NOTHING""")
+            if args.limit:
+                token = os.environ.get("HUB_AGENT_TOKEN", "").strip()
+                if not token:
+                    operator_client = home / "clients/operator"
+                    try:
+                        token = operator_client.read_text().strip()
+                    except OSError:
+                        token = ""
+                if not token:
+                    print(
+                        f"Missing HUB_AGENT_TOKEN and {home / 'clients/operator'}",
+                        file=sys.stderr,
+                    )
+                    sys.exit(2)
+                os.environ["HUB_AGENT_TOKEN"] = token
+                os.environ["HUB_AGENT_URL"] = (
+                    os.environ.get("HUB_AGENT_URL", "").strip() or _AGENT.DEFAULT_URL
                 )
-                sql(f"""INSERT INTO hub_pending(category,source_id,historical)
-                    SELECT '{cat}',id,true FROM memory_{cat} {active} ORDER BY id DESC LIMIT {args.seed}
-                    ON CONFLICT DO NOTHING""")
+            if args.history_batches or args.limit:
+                reconcile_triggers()
+            for _ in range(args.history_batches):
+                count = history(home, 1000)
+                print("Indexed", count, flush=True)
+                if not count:
+                    break
+            if args.limit:
+                result = process(args.limit)
         if args.limit:
-            token = os.environ.get("HUB_AGENT_TOKEN", "").strip()
-            if not token:
-                operator_client = home / "clients/operator"
-                try:
-                    token = operator_client.read_text().strip()
-                except OSError:
-                    token = ""
-            if not token:
-                print(
-                    f"Missing HUB_AGENT_TOKEN and {home / 'clients/operator'}",
-                    file=sys.stderr,
-                )
-                sys.exit(2)
-            os.environ["HUB_AGENT_TOKEN"] = token
-            os.environ["HUB_AGENT_URL"] = (
-                os.environ.get("HUB_AGENT_URL", "").strip() or _AGENT.DEFAULT_URL
-            )
-        if args.history_batches or args.limit:
-            reconcile_triggers()
-        for _ in range(args.history_batches):
-            count = history(home, 1000)
-            print("Indexed", count, flush=True)
-            if not count:
-                break
-        if args.limit:
-            result = process(args.limit)
             result["monitors"] = research()
             print(json.dumps(result))
             if result["failed"]:

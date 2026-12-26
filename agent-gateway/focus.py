@@ -21,8 +21,9 @@ _SCHEMA_SQL = """
   CREATE INDEX IF NOT EXISTS idx_seen_ts ON seen(ts);
   CREATE INDEX IF NOT EXISTS idx_impressions_ts
     ON impressions(ts, actor, count, bytes, rating);
-  CREATE INDEX IF NOT EXISTS idx_impressions_actor_ms
-    ON impressions(actor, ms, ts, rating, count, bytes);
+  CREATE INDEX IF NOT EXISTS idx_impressions_actor_ts
+    ON impressions(actor, ts, ms, count, bytes, rating);
+  DROP INDEX IF EXISTS idx_impressions_actor_ms;
   CREATE INDEX IF NOT EXISTS idx_impressions_actor_query_rated
     ON impressions(actor, query_hash) WHERE rating IS NOT NULL;
 """
@@ -35,8 +36,45 @@ _PRUNE_EVERY_WRITES = 200
 _PRUNE_EVERY_SECONDS = 300.0
 
 
+_METRICS_DAYS = 90
+_METRICS_WINDOW_SECONDS = _METRICS_DAYS * 86400
+_RATINGS = ("helpful", "saved_repeat", "missed", "irrelevant", "stale")
+_METRICS_SQL = """
+    WITH totals AS MATERIALIZED (
+        SELECT COUNT(*) AS calls,
+               COUNT(*) FILTER (WHERE count = 0) AS abstained,
+               COALESCE(SUM(bytes), 0) AS bytes,
+               COUNT(*) FILTER (WHERE rating = 'helpful') AS helpful,
+               COUNT(*) FILTER (WHERE rating = 'saved_repeat') AS saved_repeat,
+               COUNT(*) FILTER (WHERE rating = 'missed') AS missed,
+               COUNT(*) FILTER (WHERE rating = 'irrelevant') AS irrelevant,
+               COUNT(*) FILTER (WHERE rating = 'stale') AS stale,
+               COUNT(*) FILTER (WHERE rating IS NOT NULL AND rating != '') AS rated
+        FROM impressions
+        WHERE actor = ? AND ts >= ?
+    )
+    SELECT t.calls,
+           t.abstained,
+           t.bytes,
+           t.helpful,
+           t.saved_repeat,
+           t.missed,
+           t.irrelevant,
+           t.stale,
+           t.rated,
+           CASE WHEN t.calls > 0 THEN (
+               SELECT ms
+               FROM impressions
+               WHERE actor = ? AND ts >= ?
+               ORDER BY ms DESC
+               LIMIT 1 OFFSET (SELECT calls - 1 - (95 * calls - 1) / 100 FROM totals)
+           ) END AS p95_ms
+    FROM totals t
+"""
+
+
 def _empty_metrics():
-    return {"calls": 0, "ratings": {}, "days": 90, "abstained": 0, "bytes": 0, "p95_ms": None}
+    return {"calls": 0, "ratings": {}, "days": _METRICS_DAYS, "abstained": 0, "bytes": 0, "p95_ms": None}
 
 
 def _file_key(path: Path):
@@ -95,29 +133,39 @@ def _connect_readonly(path: Path):
 def _metrics(path: Path, actor):
     if not path.is_file():
         return _empty_metrics()
+    cutoff = int(time.time()) - _METRICS_WINDOW_SECONDS
     with closing(_connect_readonly(path)) as db:
         has_table = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='impressions'"
         ).fetchone() is not None
         if not has_table:
             return _empty_metrics()
-        rows = db.execute(
-            """SELECT rating,count,bytes,ms FROM impressions
-               WHERE actor=? AND ts >= unixepoch()-7776000
-               ORDER BY ms""",
-            (actor,),
-        ).fetchall()
-    ratings = {}
-    for rating, *_ in rows:
-        if rating:
-            ratings[rating] = ratings.get(rating, 0) + 1
+        row = db.execute(_METRICS_SQL, (actor, cutoff, actor, cutoff)).fetchone()
+        calls, abstained, total_bytes, *rating_counts, rated, p95_ms = row
+        ratings = {
+            name: count
+            for name, count in zip(_RATINGS, rating_counts)
+            if count
+        }
+        if rated > sum(rating_counts):
+            for rating, count in db.execute(
+                """SELECT rating, COUNT(*)
+                   FROM impressions
+                   WHERE actor = ? AND ts >= ?
+                     AND rating IS NOT NULL AND rating != ''
+                     AND rating NOT IN ('helpful', 'saved_repeat', 'missed', 'irrelevant', 'stale')
+                   GROUP BY rating""",
+                (actor, cutoff),
+            ):
+                if rating:
+                    ratings[rating] = count
     return {
-        "calls": len(rows),
+        "calls": calls,
         "ratings": ratings,
-        "days": 90,
-        "abstained": sum(r[1] == 0 for r in rows),
-        "bytes": sum(r[2] for r in rows),
-        "p95_ms": rows[(95 * len(rows) - 1) // 100][3] if rows else None,
+        "days": _METRICS_DAYS,
+        "abstained": abstained,
+        "bytes": total_bytes,
+        "p95_ms": p95_ms,
     }
 
 
@@ -304,7 +352,7 @@ def run(path, actor, action, args):
                 db.execute("INSERT OR REPLACE INTO limits VALUES(?,?,?)", (actor, depth, budget))
                 return {"depth": depth, "budget": budget}
             if action == "rate":
-                if args["rating"] not in ("helpful", "saved_repeat", "missed", "irrelevant", "stale"):
+                if args["rating"] not in _RATINGS:
                     raise ValueError
                 if _should_prune(file_key, "impressions"):
                     db.execute("DELETE FROM impressions WHERE ts < unixepoch()-7776000")
