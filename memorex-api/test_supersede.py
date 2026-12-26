@@ -515,6 +515,364 @@ class UpdateSupersessionGuardTests(unittest.TestCase):
         self.assertEqual(db.committed_tables["memory_agent"][7]["lifecycle_status"], "archived")
         self.assertEqual(db.committed_tables["memory_agent"][7]["superseded_by_id"], "100")
 
+    def test_update_rejects_content_edit_on_superseded_memory_with_409(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    7: {
+                        "id": 7,
+                        "document": "original fact",
+                        "embedding_status": "ready",
+                        "lifecycle_status": "archived",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "42",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.update(
+                    api.MemoryUpdate(
+                        id="7",
+                        category="agent",
+                        content="rewritten fact",
+                        metadata={"needs_enrichment": True, "modified_by": "bob"},
+                    ),
+                    token="test",
+                )
+
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertIn("agent/42", str(ctx.exception.detail))
+        self.assertIn("content", str(ctx.exception.detail).lower())
+        conn = db.connections[0]
+        self.assertEqual(conn.rollback_count, 1)
+        self.assertTrue(any("FOR UPDATE" in sql for sql, _ in conn.statements))
+        self.assertFalse(any(sql.startswith("UPDATE ") for sql, _ in conn.statements))
+        row = db.committed_tables["memory_agent"][7]
+        self.assertEqual(row["document"], "original fact")
+        self.assertEqual(row["embedding_status"], "ready")
+        self.assertNotIn("needs_enrichment", row)
+        invalidate.assert_not_called()
+
+    def test_update_rejects_embedding_text_edit_on_superseded_memory_with_409(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_documents": {
+                    5: {
+                        "id": 5,
+                        "document": "original doc",
+                        "embedding_status": "ready",
+                        "lifecycle_status": "archived",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "99",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.update(
+                    api.MemoryUpdate(
+                        id="5",
+                        category="documents",
+                        embedding_text="custom override text",
+                    ),
+                    token="test",
+                )
+
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertIn("agent/99", str(ctx.exception.detail))
+        self.assertIn("content", str(ctx.exception.detail).lower())
+        conn = db.connections[0]
+        self.assertEqual(conn.rollback_count, 1)
+        self.assertTrue(any("FOR UPDATE" in sql for sql, _ in conn.statements))
+        self.assertFalse(any(sql.startswith("UPDATE ") for sql, _ in conn.statements))
+        row = db.committed_tables["memory_documents"][5]
+        self.assertEqual(row["embedding_status"], "ready")
+        self.assertNotIn("embedding_source_text", row)
+        invalidate.assert_not_called()
+
+    def test_update_rejects_rearchiving_superseded_memory_with_409(self):
+        for archived_val in ("archived", "ARCHIVED", "  archived  "):
+            with self.subTest(archived_val=archived_val):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                db = FakeTransactionalDB(
+                    tables={
+                        "memory_agent": {
+                            7: {
+                                "id": 7,
+                                "document": "original fact",
+                                "lifecycle_status": "archived",
+                                "archive_reason": "superseded by newer policy",
+                                "archived_by": "alice",
+                                "archived_at": "2026-01-01T00:00:00Z",
+                                "superseded_by_category": "agent",
+                                "superseded_by_id": "42",
+                            }
+                        }
+                    }
+                )
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+                    patch.object(api, "invalidate_search_cache") as invalidate,
+                ):
+                    with self.assertRaises(api.HTTPException) as ctx:
+                        api.update(
+                            api.MemoryUpdate(
+                                id="7",
+                                category="agent",
+                                metadata={
+                                    "lifecycle_status": archived_val,
+                                    "archive_reason": "overwritten reason",
+                                    "archived_by": "mallory",
+                                    "archived_at": "2026-02-02T00:00:00Z",
+                                },
+                            ),
+                            token="test",
+                        )
+
+                self.assertEqual(ctx.exception.status_code, 409)
+                self.assertIn("agent/42", str(ctx.exception.detail))
+                self.assertIn("re-archived", str(ctx.exception.detail).lower())
+                conn = db.connections[0]
+                self.assertEqual(conn.rollback_count, 1)
+                self.assertTrue(any("FOR UPDATE" in sql for sql, _ in conn.statements))
+                self.assertFalse(any(sql.startswith("UPDATE ") for sql, _ in conn.statements))
+                row = db.committed_tables["memory_agent"][7]
+                self.assertEqual(row["archive_reason"], "superseded by newer policy")
+                self.assertEqual(row["archived_by"], "alice")
+                self.assertEqual(row["archived_at"], "2026-01-01T00:00:00Z")
+                invalidate.assert_not_called()
+
+    def test_update_blocked_mutation_precedence_on_superseded_memory(self):
+        cases = [
+            (
+                "restore_over_content",
+                api.MemoryUpdate(
+                    id="7",
+                    category="agent",
+                    content="rewritten",
+                    metadata={"lifecycle_status": "active"},
+                ),
+                "cannot be restored",
+            ),
+            (
+                "content_over_rearchive",
+                api.MemoryUpdate(
+                    id="7",
+                    category="agent",
+                    content="rewritten",
+                    metadata={"lifecycle_status": "archived"},
+                ),
+                "cannot have its content edited",
+            ),
+        ]
+        for label, payload, expected_phrase in cases:
+            with self.subTest(label=label):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                db = FakeTransactionalDB(
+                    tables={
+                        "memory_agent": {
+                            7: {
+                                "id": 7,
+                                "document": "old fact",
+                                "lifecycle_status": "archived",
+                                "superseded_by_category": "agent",
+                                "superseded_by_id": "42",
+                            }
+                        }
+                    }
+                )
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+                    patch.object(api, "invalidate_search_cache") as invalidate,
+                ):
+                    with self.assertRaises(api.HTTPException) as ctx:
+                        api.update(payload, token="test")
+                self.assertEqual(ctx.exception.status_code, 409)
+                self.assertIn("agent/42", str(ctx.exception.detail))
+                self.assertIn(expected_phrase, str(ctx.exception.detail))
+                invalidate.assert_not_called()
+
+    def test_update_allows_metadata_only_patch_on_superseded_memory(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    7: {
+                        "id": 7,
+                        "document": "old fact",
+                        "lifecycle_status": "archived",
+                        "archive_reason": "superseded",
+                        "archived_by": "alice",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "42",
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.update(
+                api.MemoryUpdate(
+                    id="7",
+                    category="agent",
+                    metadata={"tag": "cataloged", "modified_by": "bob"},
+                ),
+                token="test",
+            )
+        self.assertEqual(result, {"success": True, "embedding_queued": False})
+        row = db.committed_tables["memory_agent"][7]
+        self.assertEqual(row["tag"], "cataloged")
+        self.assertEqual(row["modified_by"], "bob")
+        self.assertEqual(row["document"], "old fact")
+        self.assertEqual(row["archive_reason"], "superseded")
+        self.assertEqual(row["archived_by"], "alice")
+        invalidate.assert_called_once()
+
+    def test_update_allows_content_edit_and_archive_on_non_superseded_memory(self):
+        for superseded_val in (None, "", "   "):
+            with self.subTest(superseded_val=superseded_val):
+                with api.schema_cache_lock:
+                    api.schema_cache.clear()
+                row = {
+                    "id": 11,
+                    "document": "editable fact",
+                    "lifecycle_status": "active",
+                }
+                if superseded_val is not None:
+                    row["superseded_by_id"] = superseded_val
+                    row["superseded_by_category"] = ""
+                db = FakeTransactionalDB(tables={"memory_agent": {11: row}})
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+                    patch.object(api, "invalidate_search_cache") as invalidate,
+                ):
+                    edit_res = api.update(
+                        api.MemoryUpdate(
+                            id="11",
+                            category="agent",
+                            content="updated fact",
+                        ),
+                        token="test",
+                    )
+                    archive_res = api.update(
+                        api.MemoryUpdate(
+                            id="11",
+                            category="agent",
+                            metadata={"lifecycle_status": "archived", "archive_reason": "done"},
+                        ),
+                        token="test",
+                    )
+                self.assertEqual(edit_res, {"success": True, "embedding_queued": True})
+                self.assertEqual(archive_res, {"success": True, "embedding_queued": False})
+                committed = db.committed_tables["memory_agent"][11]
+                self.assertEqual(committed["document"], "updated fact")
+                self.assertEqual(committed["lifecycle_status"], "archived")
+                self.assertEqual(committed["archive_reason"], "done")
+                self.assertEqual(invalidate.call_count, 2)
+
+    def test_concurrent_supersede_and_content_edit_rejects_edit_with_409(self):
+        supersede_locked = threading.Event()
+        release_supersede = threading.Event()
+        lock_calls = 0
+
+        def on_row_locked(table_name, row_id):
+            nonlocal lock_calls
+            lock_calls += 1
+            if lock_calls == 1:
+                supersede_locked.set()
+                release_supersede.wait(timeout=5)
+
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    7: {
+                        "id": 7,
+                        "document": "active fact",
+                        "embedding_status": "ready",
+                        "lifecycle_status": "active",
+                        "superseded_by_category": "",
+                        "superseded_by_id": "",
+                    }
+                }
+            },
+            on_row_locked=on_row_locked,
+        )
+        edit_outcome: list[tuple[str, object]] = []
+
+        def run_supersede():
+            api.supersede(
+                api.MemorySupersede(
+                    previous_category="agent",
+                    previous_id="7",
+                    content="new head",
+                    category="agent",
+                    metadata={"lifecycle_status": "active"},
+                    previous_metadata={"lifecycle_status": "archived"},
+                ),
+                token="test",
+            )
+
+        def run_content_edit():
+            try:
+                res = api.update(
+                    api.MemoryUpdate(
+                        id="7",
+                        category="agent",
+                        content="stale concurrent edit",
+                        metadata={"needs_enrichment": True},
+                    ),
+                    token="test",
+                )
+                edit_outcome.append(("ok", res))
+            except api.HTTPException as exc:
+                edit_outcome.append(("err", exc))
+
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            t1 = threading.Thread(target=run_supersede)
+            t2 = threading.Thread(target=run_content_edit)
+            t1.start()
+            self.assertTrue(supersede_locked.wait(timeout=5))
+            t2.start()
+            t2.join(timeout=0.05)
+            self.assertTrue(t2.is_alive())
+            release_supersede.set()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+        self.assertEqual(len(edit_outcome), 1)
+        self.assertEqual(edit_outcome[0][0], "err")
+        exc = edit_outcome[0][1]
+        self.assertEqual(exc.status_code, 409)
+        self.assertIn("agent/100", str(exc.detail))
+        self.assertIn("content", str(exc.detail).lower())
+        row = db.committed_tables["memory_agent"][7]
+        self.assertEqual(row["document"], "active fact")
+        self.assertEqual(row["embedding_status"], "ready")
+        self.assertEqual(row["superseded_by_id"], "100")
+        self.assertNotIn("needs_enrichment", row)
+
 
 class SupersedeTests(unittest.TestCase):
     def setUp(self):
