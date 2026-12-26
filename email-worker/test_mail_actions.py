@@ -1910,3 +1910,214 @@ def test_handler_http11_closes_connection_on_unconsumed_body(client, monkeypatch
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_journal_connection_reused_across_requests_without_reinit(client, monkeypatch):
+    mail._close_journal_conn()
+    real_connect = sqlite3.connect
+    real_init = mail._init_journal
+    connect_calls = []
+    init_calls = []
+
+    def counting_connect(*args, **kwargs):
+        connect_calls.append((args, kwargs))
+        return real_connect(*args, **kwargs)
+
+    def counting_init(db):
+        init_calls.append(db)
+        return real_init(db)
+
+    monkeypatch.setattr(mail.sqlite3, "connect", counting_connect)
+    monkeypatch.setattr(mail, "_init_journal", counting_init)
+
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    call("flag", request_id="reuse-1", memory_id="4", flag="seen", enabled=True)
+    first_conn = mail._JOURNAL_CONN
+    assert first_conn is not None
+    assert len(connect_calls) == 1
+    assert len(init_calls) == 1
+
+    call("flag", request_id="reuse-2", memory_id="4", flag="seen", enabled=False)
+    call("history")
+    mail.reconcile_pending_accounts()
+
+    assert mail._JOURNAL_CONN is first_conn
+    assert len(connect_calls) == 1
+    assert len(init_calls) == 1
+
+    # Public journal() still returns an independent handle safe for closing(journal()).
+    with mail.closing(mail.journal()) as fresh:
+        assert fresh is not first_conn
+        assert fresh.execute("SELECT COUNT(*) FROM actions").fetchone()[0] == 2
+    assert call("history")["actions"]
+    assert mail._JOURNAL_CONN is first_conn
+
+
+def test_journal_path_change_closes_old_handle_and_opens_new_connection(client, monkeypatch, tmp_path):
+    mail._close_journal_conn()
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    call("flag", request_id="swap-1", memory_id="4", flag="seen", enabled=True)
+    old_conn = mail._JOURNAL_CONN
+    assert old_conn is not None
+
+    second_path = str(tmp_path / "second-journal.sqlite")
+    monkeypatch.setattr(mail, "JOURNAL", second_path)
+
+    hist = call("history")
+    assert hist == {"actions": []}
+    new_conn = mail._JOURNAL_CONN
+    assert new_conn is not None
+    assert new_conn is not old_conn
+    assert mail._JOURNAL_PATH == second_path
+
+    with pytest.raises(sqlite3.ProgrammingError):
+        old_conn.execute("SELECT 1")
+
+
+def test_failed_sql_rolls_back_and_leaves_reused_connection_usable(client):
+    mail._close_journal_conn()
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    first = call("flag", request_id="rb-1", memory_id="4", flag="seen", enabled=True)
+    reused_conn = mail._JOURNAL_CONN
+    assert reused_conn is not None
+
+    # IntegrityError inside a multi-statement write rolls back cleanly and keeps the handle usable.
+    with pytest.raises(sqlite3.IntegrityError):
+        with mail.JOURNAL_LOCK, mail._journal_conn() as db, db:
+            db.execute(
+                """INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status)
+                   VALUES('temp-row','agent','one','flag','temp-req','fp','memory:4','pending')"""
+            )
+            db.execute(
+                """INSERT INTO actions(action_id,actor,account,action,request_id,fingerprint,target,status)
+                   VALUES(?,'agent','one','flag','dup-req','fp','memory:4','pending')""",
+                (first["action_id"],),
+            )
+
+    assert mail._JOURNAL_CONN is reused_conn
+    assert not reused_conn.in_transaction
+    with mail.JOURNAL_LOCK, mail._journal_conn() as db:
+        assert db.execute("SELECT 1 FROM actions WHERE action_id='temp-row'").fetchone() is None
+
+    second = call("flag", request_id="rb-2", memory_id="4", flag="seen", enabled=False)
+    assert second["status"] == "completed"
+    assert mail._JOURNAL_CONN is reused_conn
+
+    # Connection-level DatabaseError closes and resets the cached handle so the next call recovers.
+    with pytest.raises(sqlite3.OperationalError):
+        with mail.JOURNAL_LOCK, mail._journal_conn() as db:
+            db.execute("SELECT * FROM nonexistent_table")
+
+    assert mail._JOURNAL_CONN is None
+    with pytest.raises(sqlite3.ProgrammingError):
+        reused_conn.execute("SELECT 1")
+
+    actions = call("history")["actions"]
+    assert len(actions) == 2
+    assert mail._JOURNAL_CONN is not None
+    assert mail._JOURNAL_CONN is not reused_conn
+
+
+def test_journal_query_plans_use_targeted_indexes(client):
+    mail._close_journal_conn()
+    call("history")
+    with mail.JOURNAL_LOCK, mail._journal_conn() as db:
+        plans = {
+            "pending_relocation": [
+                r["detail"]
+                for r in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT 1 FROM actions "
+                    "WHERE account=? AND target=? AND relocation IS NOT NULL",
+                    ("one", "memory:4"),
+                ).fetchall()
+            ],
+            "duplicate_send": [
+                r["detail"]
+                for r in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT 1 FROM actions "
+                    "WHERE account=? AND action='send' AND status <> 'rejected' AND target=?",
+                    ("one", "draft:abc"),
+                ).fetchall()
+            ],
+            "reversal_clear": [
+                r["detail"]
+                for r in db.execute(
+                    "EXPLAIN QUERY PLAN UPDATE actions SET reversal=NULL "
+                    "WHERE account=? AND target=?",
+                    ("one", "memory:4"),
+                ).fetchall()
+            ],
+            "reconcile_pending_accounts": [
+                r["detail"]
+                for r in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT DISTINCT account FROM actions "
+                    "WHERE relocation IS NOT NULL ORDER BY account"
+                ).fetchall()
+            ],
+            "reconcile_one": [
+                r["detail"]
+                for r in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT action_id, relocation FROM actions "
+                    "WHERE account=? AND relocation IS NOT NULL "
+                    "ORDER BY sync_attempts, rowid LIMIT 1",
+                    ("one",),
+                ).fetchall()
+            ],
+            "reconcile_one_inflight": [
+                r["detail"]
+                for r in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT action_id, relocation FROM actions "
+                    "WHERE account=? AND relocation IS NOT NULL AND action_id NOT IN (?,?) "
+                    "ORDER BY sync_attempts, rowid LIMIT 1",
+                    ("one", "a1", "a2"),
+                ).fetchall()
+            ],
+            "history": [
+                r["detail"]
+                for r in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT action_id, actor, account, action, status, "
+                    "created_at, target, (reversal IS NOT NULL AND status='completed') AS undoable, "
+                    "result FROM actions WHERE account IN (?) AND (actor=? OR ?='dashboard') "
+                    "ORDER BY rowid DESC LIMIT ?",
+                    ("one", "agent", "agent", 20),
+                ).fetchall()
+            ],
+        }
+
+    assert any("SEARCH actions USING INDEX idx_actions_account_target" in d for d in plans["pending_relocation"])
+    assert any("SEARCH actions USING INDEX idx_actions_account_target" in d for d in plans["duplicate_send"])
+    assert any("SEARCH actions USING INDEX idx_actions_account_target" in d for d in plans["reversal_clear"])
+    assert any("idx_actions_relocation_pending" in d for d in plans["reconcile_pending_accounts"])
+    assert any("SEARCH actions USING INDEX idx_actions_relocation_pending" in d for d in plans["reconcile_one"])
+    assert any("SEARCH actions USING INDEX idx_actions_relocation_pending" in d for d in plans["reconcile_one_inflight"])
+    assert any("SEARCH actions USING INDEX idx_actions_account" in d for d in plans["history"])
+    for name, details in plans.items():
+        assert "SCAN actions" not in details, f"unindexed table scan in {name}: {details}"
+
+
+def test_backup_runs_integrity_check_outside_journal_lock(client, monkeypatch):
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    call("flag", request_id="bk-lock-1", memory_id="4", flag="seen", enabled=True)
+
+    observed = {}
+    real_connect = sqlite3.connect
+
+    class ObservingConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if "integrity_check" in sql.lower():
+                observed["integrity_check_locked"] = mail.JOURNAL_LOCK.locked()
+            return super().execute(sql, *args, **kwargs)
+
+    def patched_connect(database, *args, **kwargs):
+        if "mail-journal-backup-" in str(database):
+            kwargs.setdefault("factory", ObservingConnection)
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(mail.sqlite3, "connect", patched_connect)
+
+    snap = mail.backup_journal()
+    try:
+        assert observed.get("integrity_check_locked") is False
+    finally:
+        os.unlink(snap)
+
