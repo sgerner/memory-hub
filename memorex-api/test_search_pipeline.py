@@ -5615,4 +5615,67 @@ class TestPr1PerformanceOptimizations(unittest.TestCase):
         self.assertEqual(double_captured["count"], 8)
 
 
+class TestSearchRecencyDecayValidation(unittest.TestCase):
+    def test_search_query_models_and_endpoints_validate_recency_decay(self):
+        for valid in (None, 7, 7.0, 0.5):
+            sq = main.SearchQuery(query="hello", category="agent", recency_decay=valid)
+            msq = main.MultiSearchQuery(query="hello", categories=["agent"], recency_decay=valid)
+            expected = None if valid is None else float(valid)
+            self.assertEqual(sq.recency_decay, expected)
+            self.assertEqual(msq.recency_decay, expected)
+
+        for invalid in (0, 0.0, -7.0, float("nan"), float("inf"), float("-inf"), True, False, "7.0", ""):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(Exception):
+                    main.SearchQuery(query="hello", category="agent", recency_decay=invalid)
+                with self.assertRaises(Exception):
+                    main.MultiSearchQuery(query="hello", categories=["agent"], recency_decay=invalid)
+
+        headers = {"Authorization": "Bearer test"}
+        client = TestClient(main.app)
+        for endpoint, base_payload in (
+            ("/search", {"query": "hello", "category": "agent"}),
+            ("/search-multi", {"query": "hello", "categories": ["agent"]}),
+        ):
+            for invalid in (0, 0.0, -7.0, True, False, "7.0", "", 10**400):
+                resp = client.post(
+                    endpoint,
+                    headers=headers,
+                    json={**base_payload, "recency_decay": invalid},
+                )
+                self.assertEqual(resp.status_code, 422, f"{endpoint} should reject {invalid!r}")
+
+            for raw_token in ("NaN", "Infinity", "-Infinity"):
+                raw_base = (
+                    '{"query": "hello", "category": "agent"'
+                    if endpoint == "/search"
+                    else '{"query": "hello", "categories": ["agent"]'
+                )
+                resp = client.post(
+                    endpoint,
+                    headers={**headers, "Content-Type": "application/json"},
+                    content=f'{raw_base}, "recency_decay": {raw_token}}}',
+                )
+                self.assertEqual(resp.status_code, 422, f"{endpoint} should reject raw {raw_token}")
+
+    def test_combine_candidates_ignores_non_positive_or_non_finite_recency_decay(self):
+        old_ts = str(time.time() - (30 * 86400))
+        rows = [{"id": 1, "category": "agent", "distance": 0.2, "lexical_rank": 0.0, "created_at": old_ts}]
+
+        for bad_decay in (None, 0, 0.0, -7.0, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(recency_decay=bad_decay):
+                combined = main.combine_candidates("agent", rows, 5, recency_decay=bad_decay, explain=True)
+                self.assertEqual(combined[0]["_recency_multiplier"], 1.0)
+                self.assertEqual(combined[0]["explanation"]["recency_multiplier"], 1.0)
+
+        decayed = main.combine_candidates("agent", rows, 5, recency_decay=7.0, explain=True)
+        self.assertLess(decayed[0]["_recency_multiplier"], 0.1)
+        self.assertAlmostEqual(
+            decayed[0]["explanation"]["recency_multiplier"],
+            decayed[0]["_recency_multiplier"],
+            places=9,
+        )
+
+
+
 

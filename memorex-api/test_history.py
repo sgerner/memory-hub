@@ -543,6 +543,209 @@ class MemoryHistoryEndpointTests(unittest.TestCase):
             self.assertEqual([i["id"] for i in body["items"]], ["1", "2"])
             self.assertEqual(len(db.connections), 1)
 
+    def test_allowed_categories_stops_forward_and_backward_traversal_without_querying_disallowed_tables(self):
+        db = FakeHistoryDB(
+            tables={
+                "memory_emails": {
+                    99: {
+                        "id": 99,
+                        "document": "private email body",
+                        "lifecycle_status": "archived",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "1",
+                    }
+                },
+                "memory_agent": {
+                    1: {
+                        "id": 1,
+                        "document": "coding agent memory",
+                        "lifecycle_status": "active",
+                        "supersedes_category": "emails",
+                        "supersedes_id": "99",
+                        "superseded_by_category": "obsidian",
+                        "superseded_by_id": "7",
+                    }
+                },
+                "memory_obsidian": {
+                    7: {
+                        "id": 7,
+                        "document": "private obsidian note",
+                        "lifecycle_status": "active",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "1",
+                    }
+                },
+            }
+        )
+
+        result = self._run_history(db, "agent", "1", allowed_categories="agent,code")
+        self.assertTrue(result["success"])
+        self.assertEqual([(item["category"], item["id"]) for item in result["items"]], [("agent", "1")])
+        self.assertEqual(result["requested"], {"category": "agent", "id": "1"})
+        self.assertEqual(result["requested_index"], 0)
+        self.assertEqual(result["count"], 1)
+        self.assertFalse(result["truncated"])
+        self.assertTrue(result["broken_link"])
+
+        # Zero SQL statements (to_regclass, information_schema, or SELECT) touch disallowed tables.
+        for sql, params in db.all_statements:
+            self.assertNotIn("memory_emails", sql)
+            self.assertNotIn("memory_obsidian", sql)
+            for param in params:
+                self.assertNotEqual(param, "memory_emails")
+                self.assertNotEqual(param, "memory_obsidian")
+
+    def test_allowed_categories_preserves_backward_hop_budget_when_forward_hop_is_disallowed(self):
+        db = FakeHistoryDB(
+            tables={
+                "memory_agent": {
+                    1: {
+                        "id": 1,
+                        "document": "v1",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "2",
+                    },
+                    2: {
+                        "id": 2,
+                        "document": "v2",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "1",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "3",
+                    },
+                    3: {
+                        "id": 3,
+                        "document": "v3",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "2",
+                        "superseded_by_category": "obsidian",
+                        "superseded_by_id": "4",
+                    },
+                },
+                "memory_obsidian": {
+                    4: {
+                        "id": 4,
+                        "document": "private v4",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "3",
+                        "superseded_by_category": "obsidian",
+                        "superseded_by_id": "5",
+                    },
+                    5: {
+                        "id": 5,
+                        "document": "private v5",
+                        "supersedes_category": "obsidian",
+                        "supersedes_id": "4",
+                    },
+                },
+            }
+        )
+
+        result = self._run_history(db, "agent", "3", max_hops=2, allowed_categories="agent,code")
+        self.assertEqual([(item["category"], item["id"]) for item in result["items"]], [("agent", "1"), ("agent", "2"), ("agent", "3")])
+        self.assertEqual(result["requested_index"], 2)
+        self.assertEqual(result["count"], 3)
+        self.assertFalse(result["truncated"])
+        self.assertTrue(result["broken_link"])
+
+        for sql, params in db.all_statements:
+            self.assertNotIn("memory_obsidian", sql)
+            for param in params:
+                self.assertNotEqual(param, "memory_obsidian")
+
+    def test_allowed_categories_ignores_categories_the_backend_does_not_enable(self):
+        db = FakeHistoryDB(tables={"memory_agent": {1: {"id": 1, "document": "exists"}}})
+        result = self._run_history(db, "agent", "1", allowed_categories="agent,unknown_cat")
+        self.assertEqual(result["count"], 1)
+
+    def test_allowed_categories_validation_errors_return_422(self):
+        db = FakeHistoryDB(tables={"memory_agent": {1: {"id": 1, "document": "exists"}}})
+
+        # Empty or whitespace-only allowlist
+        for bad_allowlist in ("", "   ", " , , "):
+            with self.subTest(bad_allowlist=bad_allowlist):
+                with self.assertRaises(api.HTTPException) as ctx:
+                    self._run_history(db, "agent", "1", allowed_categories=bad_allowlist)
+                self.assertEqual(ctx.exception.status_code, 422)
+
+        # Allowlist with no category enabled on this backend
+        with self.assertRaises(api.HTTPException) as ctx:
+            self._run_history(db, "agent", "1", allowed_categories="unknown_cat")
+        self.assertEqual(ctx.exception.status_code, 422)
+
+        # Starting category excluded from allowlist
+        with self.assertRaises(api.HTTPException) as ctx:
+            self._run_history(db, "agent", "1", allowed_categories="code")
+        self.assertEqual(ctx.exception.status_code, 422)
+
+        # Link-hint supersedes_category excluded from allowlist
+        with self.assertRaises(api.HTTPException) as ctx:
+            self._run_history(
+                db,
+                "agent",
+                "1",
+                include_start=False,
+                supersedes_category="emails",
+                supersedes_id="99",
+                allowed_categories="agent,code",
+            )
+        self.assertEqual(ctx.exception.status_code, 422)
+
+        # Link-hint superseded_by_category excluded from allowlist
+        with self.assertRaises(api.HTTPException) as ctx:
+            self._run_history(
+                db,
+                "agent",
+                "1",
+                include_start=False,
+                superseded_by_category="obsidian",
+                superseded_by_id="7",
+                allowed_categories="agent,code",
+            )
+        self.assertEqual(ctx.exception.status_code, 422)
+
+        # No DB connection should have been opened for any 422 validation error
+        self.assertEqual(len(db.connections), 0)
+
+    def test_http_route_supports_allowed_categories_query_param(self):
+        db = FakeHistoryDB(
+            tables={
+                "memory_emails": {
+                    99: {"id": 99, "document": "secret email", "superseded_by_category": "agent", "superseded_by_id": "1"}
+                },
+                "memory_agent": {
+                    1: {
+                        "id": 1,
+                        "document": "allowed agent",
+                        "supersedes_category": "emails",
+                        "supersedes_id": "99",
+                        "superseded_by_category": "obsidian",
+                        "superseded_by_id": "7",
+                    }
+                },
+                "memory_obsidian": {
+                    7: {"id": 7, "document": "secret note", "supersedes_category": "agent", "supersedes_id": "1"}
+                },
+            }
+        )
+        with patch.object(api, "get_db_connection", side_effect=db.connection):
+            client = TestClient(api.app)
+            resp = client.get(
+                "/memories/agent/1/history?allowed_categories=agent,code",
+                headers={"Authorization": "Bearer test"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertEqual([(i["category"], i["id"]) for i in body["items"]], [("agent", "1")])
+            self.assertEqual(body["requested_index"], 0)
+            self.assertTrue(body["broken_link"])
+
+            bad = client.get(
+                "/memories/agent/1/history?allowed_categories=code",
+                headers={"Authorization": "Bearer test"},
+            )
+            self.assertEqual(bad.status_code, 422)
+
 
 if __name__ == "__main__":
     unittest.main()

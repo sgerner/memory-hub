@@ -843,3 +843,132 @@ test("memorex batch validates subcommand flags before calling gateway and suppor
     await gateway.close();
   }
 });
+
+test("memorex supersede forwards --retention, --importance, and --confidence and rejects non-numeric scores locally", async () => {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      const parsed = body ? JSON.parse(body) : null;
+      requests.push({ method: req.method, url: req.url, body: parsed });
+      if (
+        (parsed?.importance !== undefined && (parsed.importance < 0 || parsed.importance > 1)) ||
+        (parsed?.confidence !== undefined && (parsed.confidence < 0 || parsed.confidence > 1)) ||
+        (parsed?.retention !== undefined && !["ephemeral", "normal", "durable"].includes(parsed.retention))
+      ) {
+        res.writeHead(422, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ detail: "validation error" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, id: 101 }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const url = `http://127.0.0.1:${port}`;
+  try {
+    // Explicit retention, importance, and confidence are posted.
+    const { stdout } = await execFileAsync(process.execPath, [
+      cliPath,
+      "supersede",
+      "agent",
+      "42",
+      "updated durable decision",
+      "--retention",
+      "durable",
+      "--importance",
+      "0.95",
+      "--confidence",
+      "0.9",
+      "--url",
+      url,
+      "--token",
+      "test-token",
+    ]);
+    assert.equal(JSON.parse(stdout).ok, true);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url, "/v1/memories/supersede");
+    assert.equal(requests[0].body.retention, "durable");
+    assert.equal(requests[0].body.importance, 0.95);
+    assert.equal(requests[0].body.confidence, 0.9);
+
+    // Zero score values are preserved as numeric 0.
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "supersede",
+      "agent",
+      "43",
+      "zero scored",
+      "--importance",
+      "0",
+      "--confidence",
+      "0",
+      "--url",
+      url,
+      "--token",
+      "test-token",
+    ]);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].body.importance, 0);
+    assert.equal(requests[1].body.confidence, 0);
+
+    // Omitting the flags leaves them undefined so gateway defaults apply.
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "supersede",
+      "agent",
+      "44",
+      "default supersede",
+      "--url",
+      url,
+      "--token",
+      "test-token",
+    ]);
+    assert.equal(requests.length, 3);
+    assert.equal("importance" in requests[2].body, false);
+    assert.equal("confidence" in requests[2].body, false);
+    assert.equal("retention" in requests[2].body, false);
+
+    // Non-numeric --importance and --confidence fail locally without sending an HTTP request.
+    for (const [flag, badValue] of [["--importance", "not-a-number"], ["--confidence", "high"]]) {
+      await assert.rejects(
+        execFileAsync(process.execPath, [
+          cliPath,
+          "supersede",
+          "agent",
+          "45",
+          "bad score",
+          flag,
+          badValue,
+          "--url",
+          url,
+          "--token",
+          "test-token",
+        ]),
+        (error) => {
+          assert.equal(error.code, 1);
+          assert.match(error.stderr, new RegExp(`${flag} must be a number`));
+          return true;
+        },
+      );
+    }
+    assert.equal(requests.length, 3);
+
+    // Out-of-range scores fail locally, like store.
+    await assert.rejects(
+      execFileAsync(process.execPath, [
+        cliPath, "supersede", "agent", "46", "out of range", "--importance", "1.5",
+        "--url", url, "--token", "test-token",
+      ]),
+      /--importance must be between 0 and 1/,
+    );
+    assert.equal(requests.length, 3);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+

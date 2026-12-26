@@ -5,6 +5,7 @@ import {
 	attachmentHref,
 	buildProvenanceDetails,
 	clip,
+	computeLineDiff,
 	formatBytes,
 	formatHistoryAuditLine,
 	hasSupersessionLink,
@@ -242,10 +243,13 @@ test('buildProvenanceDetails links supersession targets and promotes audit field
 			superseded_by_id: '4905',
 			supersedes_id: '4610',
 			archived_at: '2026-12-11T14:14:00Z',
+			archived_by: 'alice',
 			archive_reason: 'Superseded by updated proxy configuration',
 			forgotten_at: '2026-12-11T15:00:00Z',
+			forgotten_by: 'sgerner',
 			forget_reason: 'Outdated credential reference',
 			restored_at: '2026-12-12T08:00:00Z',
+			restored_by: 'dashboard',
 			restore_reason: 'Needed for audit comparison'
 		}
 	});
@@ -265,10 +269,13 @@ test('buildProvenanceDetails links supersession targets and promotes audit field
 	});
 
 	assert.ok(details.some((d) => d.label === 'Archived' && d.value.includes('Dec 11, 2026')));
+	assert.ok(details.some((d) => d.label === 'Archived by' && d.value === 'alice'));
 	assert.ok(details.some((d) => d.label === 'Archive reason' && d.value === 'Superseded by updated proxy configuration'));
 	assert.ok(details.some((d) => d.label === 'Forgotten' && d.value.includes('Dec 11, 2026')));
+	assert.ok(details.some((d) => d.label === 'Forgotten by' && d.value === 'sgerner'));
 	assert.ok(details.some((d) => d.label === 'Forget reason' && d.value === 'Outdated credential reference'));
 	assert.ok(details.some((d) => d.label === 'Restored' && d.value.includes('Dec 12, 2026')));
+	assert.ok(details.some((d) => d.label === 'Restored by' && d.value === 'dashboard'));
 	assert.ok(details.some((d) => d.label === 'Restore reason' && d.value === 'Needed for audit comparison'));
 	assert.ok(!details.some((d) => d.label === 'superseded by category'));
 	assert.ok(!details.some((d) => d.label === 'supersedes category'));
@@ -811,4 +818,174 @@ test('memoryLifecycleStatus, normalizeMemory, buildProvenanceDetails, and normal
 	assert.equal(history.items[0].lifecycleStatus, 'expired');
 	assert.equal(history.items[0].lifecycleReason, undefined);
 	assert.equal(history.head?.lifecycleStatus, 'expired');
+});
+
+test('normalizeHistory and spliced startMemory prefer lifecycle_actor and transition actors over modified_by', () => {
+	const startRestoredPatched = {
+		category: 'agent',
+		id: 'mem_restored',
+		document: 'Restored then patched memory.',
+		metadata: {
+			lifecycle_status: 'active',
+			recorded_at: '2026-12-18T00:00:00Z',
+			created_by: 'codex',
+			restored_by: 'alice',
+			modified_by: 'bob',
+			restore_reason: 'Still needed'
+		}
+	};
+
+	const history = normalizeHistory(
+		{
+			items: [
+				{
+					category: 'agent',
+					id: 'mem_archived',
+					lifecycle_status: 'archived',
+					recorded_at: '2026-12-10',
+					summary: 'Archived then patched.',
+					created_by: 'codex',
+					modified_by: 'bob',
+					lifecycle_actor: 'alice',
+					lifecycle_reason: 'Replaced by v2'
+				},
+				{
+					category: 'agent',
+					id: 'mem_forgotten',
+					lifecycle_status: 'forgotten',
+					recorded_at: '2026-12-11',
+					summary: 'Forgotten then patched.',
+					created_by: 'codex',
+					modified_by: 'bob',
+					lifecycle_actor: 'alice',
+					lifecycle_reason: 'Leaked token'
+				},
+				{
+					category: 'agent',
+					id: 'mem_patched_only',
+					lifecycle_status: 'active',
+					recorded_at: '2026-12-12',
+					summary: 'Active patched without restore.',
+					created_by: 'codex',
+					modified_by: 'bob'
+				}
+			],
+			requested_index: 3,
+			head: { category: 'agent', id: 'mem_restored', lifecycle_status: 'active' }
+		},
+		'agent',
+		'mem_restored',
+		startRestoredPatched
+	);
+
+	assert.equal(history.items[0].actor, 'alice');
+	assert.equal(formatHistoryAuditLine(history.items[0]), 'by alice · Replaced by v2');
+
+	assert.equal(history.items[1].actor, 'alice');
+	assert.equal(formatHistoryAuditLine(history.items[1]), 'by alice · Leaked token');
+
+	assert.equal(history.items[2].actor, 'bob');
+	assert.equal(formatHistoryAuditLine(history.items[2]), 'by bob');
+
+	assert.equal(history.items[3].actor, 'alice');
+	assert.equal(formatHistoryAuditLine(history.items[3]), 'by alice · Still needed');
+
+	// Spliced archived-then-patched and forgotten-then-patched startMemory records
+	const archivedStart = normalizeHistory(
+		{ items: [], requested_index: 0 },
+		'agent',
+		'mem_arc_start',
+		{
+			category: 'agent',
+			id: 'mem_arc_start',
+			document: 'Archived memory.',
+			metadata: {
+				lifecycle_status: 'archived',
+				archived_by: 'alice',
+				modified_by: 'bob',
+				archive_reason: 'Replaced by v2'
+			}
+		}
+	);
+	assert.equal(archivedStart.items[0].actor, 'alice');
+	assert.equal(formatHistoryAuditLine(archivedStart.items[0]), 'by alice · Replaced by v2');
+
+	const forgottenStart = normalizeHistory(
+		{ items: [], requested_index: 0 },
+		'agent',
+		'mem_fgt_start',
+		{
+			category: 'agent',
+			id: 'mem_fgt_start',
+			document: 'Forgotten memory.',
+			metadata: {
+				lifecycle_status: 'forgotten',
+				forgotten_by: 'alice',
+				modified_by: 'bob',
+				forget_reason: 'Leaked token'
+			}
+		}
+	);
+	assert.equal(forgottenStart.items[0].actor, 'alice');
+	assert.equal(formatHistoryAuditLine(forgottenStart.items[0]), 'by alice · Leaked token');
+});
+
+test('computeLineDiff handles identical text, changes with hunks, and input/output clipping', () => {
+	// Identical text (including CRLF normalization)
+	const same = computeLineDiff('a\r\nb\nc', 'a\nb\nc');
+	assert.equal(same.identical, true);
+	assert.equal(same.clipped, false);
+	assert.equal(same.addedCount, 0);
+	assert.equal(same.removedCount, 0);
+	assert.deepEqual(same.lines, []);
+
+	// Simple line replacement with context
+	const simple = computeLineDiff('header\nold line\nfooter', 'header\nnew line\nfooter');
+	assert.equal(simple.identical, false);
+	assert.equal(simple.clipped, false);
+	assert.equal(simple.addedCount, 1);
+	assert.equal(simple.removedCount, 1);
+	assert.deepEqual(
+		simple.lines.map((l) => [l.kind, l.text, l.oldLineNumber, l.newLineNumber]),
+		[
+			['hunk', '@@ -1,3 +1,3 @@', null, null],
+			['context', 'header', 1, 1],
+			['removed', 'old line', 2, null],
+			['added', 'new line', null, 2],
+			['context', 'footer', 3, 3]
+		]
+	);
+
+	// Collapses long unchanged spans into separate hunks
+	const prevLong = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
+	const currLong = [...prevLong];
+	currLong[1] = 'line 2 changed';
+	currLong[18] = 'line 19 changed';
+	const multiHunk = computeLineDiff(prevLong.join('\n'), currLong.join('\n'), { contextLines: 1 });
+	const hunks = multiHunk.lines.filter((l) => l.kind === 'hunk');
+	assert.equal(hunks.length, 2);
+	assert.equal(multiHunk.addedCount, 2);
+	assert.equal(multiHunk.removedCount, 2);
+
+	// Clips output lines when exceeding maxOutputLines
+	const manyOld = Array.from({ length: 30 }, (_, i) => `old ${i}`).join('\n');
+	const manyNew = Array.from({ length: 30 }, (_, i) => `new ${i}`).join('\n');
+	const lineClipped = computeLineDiff(manyOld, manyNew, { maxOutputLines: 10 });
+	assert.equal(lineClipped.clipped, true);
+	assert.equal(lineClipped.lines.length, 10);
+
+	// Clips output chars when exceeding maxOutputChars
+	const charClipped = computeLineDiff('a'.repeat(50), 'b'.repeat(50), { maxOutputChars: 30 });
+	assert.equal(charClipped.clipped, true);
+	assert.ok(charClipped.lines.length >= 1);
+
+	// Clips input lines when exceeding maxInputLines
+	const inputClipped = computeLineDiff(
+		Array.from({ length: 25 }, (_, i) => `a${i}`).join('\n'),
+		Array.from({ length: 25 }, (_, i) => `b${i}`).join('\n'),
+		{ maxInputLines: 5 }
+	);
+	assert.equal(inputClipped.clipped, true);
+	assert.equal(inputClipped.addedCount, 5);
+	assert.equal(inputClipped.removedCount, 5);
 });

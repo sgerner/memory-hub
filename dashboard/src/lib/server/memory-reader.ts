@@ -2,6 +2,7 @@ import { error } from '@sveltejs/kit';
 import {
 	THREAD_LIMIT,
 	buildProvenanceDetails,
+	computeLineDiff,
 	hasSupersessionLink,
 	memoryTitle,
 	normalizeAttachments,
@@ -15,7 +16,9 @@ import {
 	type Attachment,
 	type ReaderMemory,
 	type RelatedMemoryLink,
+	type RevisionDiff,
 	type RevisionHistory,
+	type SupersessionTarget,
 	type ThreadPage
 } from '../memory-reader.ts';
 import { formatMemoryDate, parseMemoryDate } from '../provenance.ts';
@@ -26,6 +29,13 @@ export type GatewayGet = <T>(path: string) => Promise<T>;
 export type HistoryLoadResult = {
 	history: RevisionHistory | null;
 	historyUnavailable: boolean;
+};
+
+export type PreviousRevisionComparison = {
+	target: SupersessionTarget;
+	previous: ReaderMemory | null;
+	unavailable: boolean;
+	diff: RevisionDiff | null;
 };
 
 export type MemoryReaderData = {
@@ -49,6 +59,10 @@ export type MemoryReaderData = {
 	 * null for unlinked memories so no /history request is issued.
 	 */
 	historyStream: Promise<HistoryLoadResult> | null;
+	/** True when ?compare=previous was requested. */
+	comparePrevious: boolean;
+	/** Populated only when ?compare=previous is set and the memory supersedes a valid predecessor. */
+	previousComparison: PreviousRevisionComparison | null;
 };
 
 const enc = (value: string): string => encodeURIComponent(String(value));
@@ -171,6 +185,40 @@ export async function loadMemoryReader(
 		})();
 	}
 
+	const comparePrevious = searchParams.get('compare') === 'previous';
+	const supersedes = supersessionTarget(memory, 'supersedes');
+	let previousComparison: PreviousRevisionComparison | null = null;
+	if (comparePrevious && supersedes) {
+		try {
+			const rawPrevious = await get<unknown>(
+				`/v1/memories/${enc(supersedes.category)}/${enc(supersedes.id)}`
+			);
+			const previous = normalizeMemory(rawPrevious, supersedes.category, supersedes.id);
+			if (previous.category !== supersedes.category || previous.id !== supersedes.id) {
+				previousComparison = {
+					target: supersedes,
+					previous: null,
+					unavailable: true,
+					diff: null
+				};
+			} else {
+				previousComparison = {
+					target: supersedes,
+					previous,
+					unavailable: false,
+					diff: computeLineDiff(previous.document, memory.document)
+				};
+			}
+		} catch {
+			previousComparison = {
+				target: supersedes,
+				previous: null,
+				unavailable: true,
+				diff: null
+			};
+		}
+	}
+
 	return {
 		memory,
 		title: memoryTitle(memory),
@@ -184,6 +232,8 @@ export async function loadMemoryReader(
 		threadUnavailable,
 		attachments,
 		attachmentsUnavailable,
-		historyStream
+		historyStream,
+		comparePrevious,
+		previousComparison
 	};
 }

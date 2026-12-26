@@ -8,6 +8,7 @@
 		formatHistoryAuditLine,
 		isValidMemoryKind,
 		isValidRetentionTier,
+		memoryHref,
 		memoryLifecycleStatus,
 		supersessionTarget,
 		type MemoryKind,
@@ -31,6 +32,11 @@
 		Boolean(String(data.memory.metadata.superseded_by_id ?? '').trim())
 	);
 	const replacementTarget = $derived(supersessionTarget(data.memory, 'superseded_by'));
+	const predecessorTarget = $derived(supersessionTarget(data.memory, 'supersedes'));
+	const baseMemoryHref = $derived(memoryHref(data.memory.category, data.memory.id));
+	const compareToggleHref = $derived(
+		data.comparePrevious ? baseMemoryHref : `${baseMemoryHref}?compare=previous`
+	);
 	const badgeClassForStatus = (status: string) =>
 		status === 'active'
 			? 'badge preset-tonal-success'
@@ -68,11 +74,17 @@
 			? (String(data.memory.metadata.memory_kind) as MemoryKind)
 			: 'fact'
 	);
-	const defaultRetention = $derived<RetentionTier>(
-		isValidRetentionTier(String(data.memory.metadata.retention ?? ''))
-			? (String(data.memory.metadata.retention) as RetentionTier)
-			: 'normal'
+	const canSupersede = $derived(
+		(lifecycle === 'active' || lifecycle === 'expired') && !isSuperseded
 	);
+	const defaultRetention = $derived.by<RetentionTier>(() => {
+		const raw = String(data.memory.metadata.retention ?? '');
+		if (isValidRetentionTier(raw)) {
+			if (lifecycle === 'expired' && raw === 'ephemeral') return 'normal';
+			return raw;
+		}
+		return 'normal';
+	});
 
 	const supersedeError = $derived(
 		form?.operation === 'supersede' && Boolean(form.error) ? form : null
@@ -121,7 +133,7 @@
 	let trackedMemoryKey = '';
 
 	const supersedeOpen = $derived(
-		lifecycle === 'active' && !isSuperseded && (supersedeOpenOverride ?? Boolean(supersedeError))
+		canSupersede && (supersedeOpenOverride ?? Boolean(supersedeError))
 	);
 
 	$effect(() => {
@@ -293,7 +305,7 @@
 						Open replacement <span aria-hidden="true">→</span>
 					</a>
 				{/if}
-				{#if lifecycle === 'active' && !isSuperseded}
+				{#if canSupersede}
 					<button
 						bind:this={supersedeTriggerEl}
 						type="button"
@@ -340,7 +352,11 @@
 				class="mt-6 flex items-start gap-3 rounded-r-md border border-warning-700/40 border-l-4 border-l-warning-400 bg-warning-950/35 px-4 py-3"
 			>
 				<p class="text-sm text-warning-200">
-					Expired ephemeral memory: this record passed its ephemeral recall window and is read-only. Original file downloads and in-place restore are unavailable.
+					{#if isSuperseded}
+						Expired ephemeral memory: this record passed its ephemeral recall window and has already been superseded. Original file downloads and in-place restore are unavailable.
+					{:else}
+						Expired ephemeral memory: this record passed its ephemeral recall window. Original file downloads and in-place restore are unavailable, but you can supersede it into an active memory with a longer retention tier.
+					{/if}
 				</p>
 			</div>
 		{/if}
@@ -434,7 +450,7 @@
 										bind:value={() => draftRetention ?? initialRetention, (v) => (draftRetention = v)}
 									>
 										{#each RETENTION_TIERS as option}
-											<option value={option}>{option}</option>
+											<option value={option} selected={option === (draftRetention ?? initialRetention)}>{option}</option>
 										{/each}
 									</select>
 								</label>
@@ -472,6 +488,90 @@
 								</button>
 							</div>
 						</form>
+					</section>
+				{/if}
+
+				{#if predecessorTarget}
+					<div class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-md border border-surface-800 bg-surface-950/40 px-4 py-3">
+						<p class="text-sm text-surface-300">
+							Supersedes
+							<a
+								class="font-mono text-primary-300 underline underline-offset-2 transition-colors hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+								href={predecessorTarget.href}
+							>
+								{predecessorTarget.label}
+							</a>
+						</p>
+						<a
+							class="btn min-h-10 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 {data.comparePrevious ? 'preset-tonal-primary ring-1 ring-primary-400/60' : 'preset-tonal-surface border border-surface-700 hover:border-surface-500'}"
+							href={compareToggleHref}
+						>
+							{data.comparePrevious ? 'Hide diff' : 'Compare with previous'}
+						</a>
+					</div>
+				{/if}
+
+				{#if data.comparePrevious && data.previousComparison}
+					{@const comparison = data.previousComparison}
+					<section
+						aria-labelledby="revision-diff-heading"
+						class="mb-8 rounded-md border border-surface-800 bg-surface-950/60 p-4"
+					>
+						<div class="mb-3 flex flex-wrap items-baseline justify-between gap-2 border-b border-surface-800 pb-3">
+							<div class="flex flex-wrap items-baseline gap-2">
+								<h2 id="revision-diff-heading" class="text-sm font-semibold text-surface-100">
+									Changes from {comparison.target.label}
+								</h2>
+								{#if comparison.diff && !comparison.diff.identical}
+									<span class="font-mono text-xs text-success-300">+{comparison.diff.addedCount}</span>
+									<span class="font-mono text-xs text-error-300">-{comparison.diff.removedCount}</span>
+								{/if}
+							</div>
+							<a
+								class="text-xs font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+								href={comparison.target.href}
+							>
+								Open previous revision <span aria-hidden="true">→</span>
+							</a>
+						</div>
+
+						{#if comparison.unavailable}
+							<p class="border-l-2 border-warning-500 pl-3 text-sm leading-relaxed text-warning-300" role="note">
+								Previous revision ({comparison.target.label}) is unavailable or could not be loaded. The current document below is unaffected.
+							</p>
+						{:else if comparison.diff?.identical}
+							<p class="text-sm text-surface-400">
+								No text changes compared to {comparison.target.label}.
+							</p>
+						{:else if comparison.diff?.clipped && !comparison.diff.lines.length}
+							<p class="text-sm text-warning-300" role="note">
+								No changes in the compared portion. These documents are too long to compare in full.
+							</p>
+						{:else if comparison.diff}
+							{#if comparison.diff.clipped}
+								<p class="mb-3 border-l-2 border-warning-500 pl-3 text-xs leading-relaxed text-warning-300" role="note">
+									Diff output was clipped to stay within display bounds.
+								</p>
+							{/if}
+							<div class="overflow-x-auto rounded border border-surface-800 bg-surface-950 font-mono text-xs leading-relaxed">
+								{#each comparison.diff.lines as line, index (`${index}:${line.kind}`)}
+									{#if line.kind === 'hunk'}
+										<div class="border-y border-surface-800/80 bg-surface-900/80 px-3 py-1 text-surface-400 first:border-t-0">
+											{line.text}
+										</div>
+									{:else}
+										<div
+											class="grid grid-cols-[2.5rem_2.5rem_1.25rem_minmax(0,1fr)] gap-x-2 px-3 py-0.5 {line.kind === 'added' ? 'bg-success-950/45 text-success-200' : line.kind === 'removed' ? 'bg-error-950/45 text-error-200' : 'text-surface-300'}"
+										>
+											<span class="select-none text-right text-surface-500">{line.oldLineNumber ?? ''}</span>
+											<span class="select-none text-right text-surface-500">{line.newLineNumber ?? ''}</span>
+											<span class="select-none font-semibold" aria-hidden="true">{line.kind === 'added' ? '+' : line.kind === 'removed' ? '-' : ' '}</span>
+											<span class="whitespace-pre-wrap wrap-anywhere">{#if line.kind !== 'context'}<span class="sr-only">{line.kind + ': '}</span>{/if}{line.text}</span>
+										</div>
+									{/if}
+								{/each}
+							</div>
+						{/if}
 					</section>
 				{/if}
 
