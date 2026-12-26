@@ -314,10 +314,14 @@ function textOutput(value) {
   const rows = Array.isArray(value) ? value : history ? value.items : value?.results;
   if (Array.isArray(rows) && rows.every(isHitRow)) {
     const lines = rows.flatMap(row => {
+      const lifecycleStatus = cleanText(row.lifecycle_status)
+        || (isRecord(row.metadata) ? cleanText(row.metadata.lifecycle_status) : "");
+      const showLifecycleStatus = Boolean(lifecycleStatus)
+        && (history || lifecycleStatus.toLowerCase() !== "active");
       const summaryLine = [
         `[${row.category}/${hitRowId(row)}]`,
         hitRowField(row, "recorded_at"),
-        history && cleanText(row.lifecycle_status) ? `[${cleanText(row.lifecycle_status)}]` : "",
+        showLifecycleStatus ? `[${lifecycleStatus}]` : "",
         hitRowText(row),
         row.clipped ? "[clipped]" : "",
         (history && formatHistoryAudit(row)) || hitRowField(row, "provenance"),

@@ -1553,3 +1553,66 @@ test("history text marks a clipped source even when no diff lines are visible", 
   const output = await render({ items: [{ category: "agent", id: "2", summary: "same prefix", diff_clipped: true }] }, "text");
   assert.match(output, /\[diff clipped\]/);
 });
+
+test("textOutput renders non-active lifecycle_status badges on compact and full recall rows while omitting [active]", async () => {
+  const compactEnvelope = {
+    results: [
+      { category: "agent", id: "1", recorded_at: "2026-11-01", summary: "Active compact fact" },
+      { category: "agent", id: "2", recorded_at: "2026-10-01", lifecycle_status: "active", summary: "Explicit active fact" },
+      { category: "agent", id: "3", recorded_at: "2026-09-01", lifecycle_status: "superseded", summary: "Old decision" },
+      { category: "agent", id: "4", recorded_at: "2026-08-01", lifecycle_status: "archived", summary: "Archived decision" },
+      { category: "agent", id: "5", recorded_at: "2026-07-01", lifecycle_status: "forgotten", summary: "Forgotten note" },
+      { category: "agent", id: "6", recorded_at: "2026-06-01", lifecycle_status: "expired", summary: "Expired ephemeral note" },
+    ],
+  };
+
+  const compactText = await render(compactEnvelope, "text");
+  assert.deepEqual(compactText.split("\n"), [
+    "[agent/1] 2026-11-01 Active compact fact",
+    "[agent/2] 2026-10-01 Explicit active fact",
+    "[agent/3] 2026-09-01 [superseded] Old decision",
+    "[agent/4] 2026-08-01 [archived] Archived decision",
+    "[agent/5] 2026-07-01 [forgotten] Forgotten note",
+    "[agent/6] 2026-06-01 [expired] Expired ephemeral note",
+  ]);
+
+  const fullEnvelope = {
+    results: [
+      {
+        category: "agent",
+        id: "10",
+        lifecycle_status: "active",
+        document: "Active full recall document",
+        metadata: { recorded_at: "2026-11-02", lifecycle_status: "active" },
+      },
+      {
+        category: "agent",
+        id: "11",
+        lifecycle_status: "superseded",
+        document: "Superseded full recall document",
+        metadata: { recorded_at: "2026-10-02", lifecycle_status: "active" },
+      },
+      {
+        category: "agent",
+        id: "12",
+        document: "Metadata-only archived full document",
+        metadata: { recorded_at: "2026-09-02", lifecycle_status: "archived" },
+      },
+      {
+        category: "agent",
+        id: "13",
+        document: "Metadata-only active full document",
+        metadata: { recorded_at: "2026-08-02", lifecycle_status: "active" },
+      },
+    ],
+  };
+
+  const fullText = await render(fullEnvelope, "text");
+  assert.deepEqual(fullText.split("\n"), [
+    "[agent/10] 2026-11-02 Active full recall document",
+    "[agent/11] 2026-10-02 [superseded] Superseded full recall document",
+    "[agent/12] 2026-09-02 [archived] Metadata-only archived full document",
+    "[agent/13] 2026-08-02 Metadata-only active full document",
+  ]);
+});
+

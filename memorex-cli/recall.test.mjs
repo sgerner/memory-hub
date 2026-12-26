@@ -1002,3 +1002,70 @@ for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
     assert.equal(calls.length, callsBeforeInvalid);
   });
 }
+
+test("CLI and both MCP adapters preserve non-active lifecycle_status in compact recall/context and omit active", async t => {
+  const rows = [
+    { category: "agent", id: "a1", summary: "Active hit", lifecycle_status: "active" },
+    { category: "agent", id: "a2", summary: "Implicit active hit" },
+    { category: "agent", id: "s1", summary: "Superseded hit", lifecycle_status: "superseded" },
+    { category: "agent", id: "r1", summary: "Archived hit", lifecycle_status: " archived \n" },
+    { category: "agent", id: "f1", summary: "Forgotten hit", lifecycle_status: "forgotten" },
+    { category: "agent", id: "e1", summary: "Expired hit", lifecycle_status: "expired" },
+    { category: "agent", id: "m1", summary: "Metadata fallback hit", metadata: { lifecycle_status: "archived" } },
+  ];
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain */ }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ results: rows, searched_categories: ["agent"] }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const url = "http://127.0.0.1:" + server.address().port;
+  const env = {
+    PATH: process.env.PATH,
+    MEMORY_GATEWAY_URL: url,
+    MEMORY_GATEWAY_TOKEN: "test",
+    MEMOREX_URL: url,
+    MEMOREX_TOKEN: "test",
+    MEMOREX_CONFIG: "/nonexistent/memorex/config.json",
+  };
+
+  const assertStatuses = (results, label) => {
+    const byId = Object.fromEntries(results.map(hit => [hit.id, hit]));
+    assert.equal("lifecycle_status" in byId.a1, false, `${label}: active should omit lifecycle_status`);
+    assert.equal("lifecycle_status" in byId.a2, false, `${label}: implicit active should omit lifecycle_status`);
+    assert.equal(byId.s1.lifecycle_status, "superseded", `${label}: superseded`);
+    assert.equal(byId.r1.lifecycle_status, "archived", `${label}: cleaned archived`);
+    assert.equal(byId.f1.lifecycle_status, "forgotten", `${label}: forgotten`);
+    assert.equal(byId.e1.lifecycle_status, "expired", `${label}: expired`);
+    assert.equal(byId.m1.lifecycle_status, "archived", `${label}: metadata fallback archived`);
+  };
+
+  // CLI recall and context
+  const recallOut = await run(process.execPath, [cli, "recall", "history", "--category", "agent", "--inactive"], { env });
+  assertStatuses(JSON.parse(recallOut.stdout).results, "memorex recall");
+
+  const contextOut = await run(process.execPath, [cli, "context", "history", "--category", "agent", "--inactive"], { env });
+  assertStatuses(JSON.parse(contextOut.stdout).results, "memorex context");
+
+  // Both MCP plugin bridges
+  for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    try {
+      const res = await client.callTool({
+        name: "memory_recall",
+        arguments: { query: "history", categories: ["agent"], includeInactive: true },
+      });
+      assert.ok(!res.isError, res.content[0].text);
+      assertStatuses(JSON.parse(res.content[0].text).results, plugin);
+    } finally {
+      await client.close();
+    }
+  }
+});
+
