@@ -4312,7 +4312,8 @@ def test_compact_hit_provenance_includes_superseded_by_and_cross_category_prefix
             },
         }
     )
-    assert cross_cat_archived["provenance"] == "supersedes: obsidian/#abcdef · superseded by: agent/#998877"
+    assert cross_cat_archived["provenance"] == "supersedes: obsidian/#abcdef · superseded by: agent/#998877 · archived"
+    assert cross_cat_archived["lifecycle_status"] == "archived"
 
 
 def test_memory_history_rest_and_mcp_traverses_multi_hop_cross_category_chain(monkeypatch):
@@ -9308,3 +9309,137 @@ def test_derived_superseded_status_across_gateway_endpoints(monkeypatch):
         assert history_missing["items"][0]["lifecycle_status"] == "superseded"
         assert history_missing["items"][0]["lifecycle_reason"] == "Replaced by sup-current"
         assert "restored" not in history_missing["items"][0]["provenance"].lower()
+
+
+def test_compact_hit_lifecycle_status_for_active_and_inactive_states(monkeypatch):
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "7")
+    module = app(monkeypatch)
+    expired_ts = str(int(module.time.time() - 30 * 86400))
+
+    # Active hits (implicit, explicit, or uppercase) omit lifecycle_status
+    for idx, meta in enumerate(
+        [
+            {},
+            {"lifecycle_status": "active"},
+            {"lifecycle_status": "  ACTIVE  "},
+        ],
+        start=1,
+    ):
+        hit = module.compact_hit(
+            {"category": "agent", "id": f"active-{idx}", "document": "Current fact", "metadata": meta}
+        )
+        assert "lifecycle_status" not in hit
+
+    # Inactive hits emit their resolved lifecycle_status
+    cases = [
+        ("sup-1", {"lifecycle_status": "active", "superseded_by_id": "new-1"}, "superseded"),
+        ("arch-1", {"lifecycle_status": "archived"}, "archived"),
+        ("forg-1", {"lifecycle_status": "forgotten"}, "forgotten"),
+        ("exp-1", {"lifecycle_status": "active", "retention": "ephemeral", "created_at": expired_ts}, "expired"),
+    ]
+    for mem_id, meta, expected_status in cases:
+        hit = module.compact_hit(
+            {"category": "agent", "id": mem_id, "document": f"Fact {mem_id}", "metadata": meta}
+        )
+        assert hit["lifecycle_status"] == expected_status
+        assert expected_status in hit["provenance"]
+
+
+def test_provenance_tokens_bare_status_and_format_provenance_clipping_preserves_inactive_status(monkeypatch):
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "7")
+    module = app(monkeypatch)
+    expired_ts = str(int(module.time.time() - 30 * 86400))
+
+    # Bare non-active status tokens are emitted even when actor and reason are absent
+    assert "superseded" in module.provenance_tokens("agent", {"superseded_by_id": "new-1"})
+    assert "archived" in module.provenance_tokens("agent", {"lifecycle_status": "archived"})
+    assert "forgotten" in module.provenance_tokens("agent", {"lifecycle_status": "forgotten"})
+    assert "expired" in module.provenance_tokens(
+        "agent", {"lifecycle_status": "active", "retention": "ephemeral", "created_at": expired_ts}
+    )
+    assert "quarantined" in module.provenance_tokens("agent", {"lifecycle_status": "quarantined"})
+
+    # format_provenance preserves non-active lifecycle status even when metadata exceeds PROVENANCE_MAX_LEN (140)
+    long_base = {
+        "memory_kind": "decision",
+        "repo": "organization-name/very-long-repository-name-here",
+        "path": "services/authentication/internal/handlers/session_validation_middleware.py",
+        "file_path": "/mnt/user/documents/projects/2026/infrastructure/reverse-proxy/migration-guide.pdf",
+        "sender": "Very Long Automated Notification Service <notifications@example.org>",
+        "source": "custom-plugin-source",
+        "created_by": "agent-user",
+    }
+    for meta_extra, expected_token in [
+        ({"superseded_by_id": "next-99"}, "superseded"),
+        ({"lifecycle_status": "archived"}, "archived"),
+        ({"lifecycle_status": "forgotten"}, "forgotten"),
+        ({"lifecycle_status": "active", "retention": "ephemeral", "created_at": expired_ts}, "expired"),
+        (
+            {
+                "lifecycle_status": "archived",
+                "modified_by": "dashboard",
+                "archive_reason": "Replaced after migration to new cluster",
+            },
+            "archived by dashboard: Replaced after migration to new cluster",
+        ),
+    ]:
+        prov = module.format_provenance("agent", {**long_base, **meta_extra})
+        assert len(prov) <= module.PROVENANCE_MAX_LEN
+        assert prov.endswith(f" · {expected_token}")
+
+
+def test_compact_recall_dedup_keeps_distinguishable_active_and_inactive_hits(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    shared_text = "Use PostgreSQL 16 with pgvector for semantic indexing."
+    rows = [
+        {
+            "id": "mem-active",
+            "document": shared_text,
+            "score": 0.95,
+            "metadata": {"project": "alpha", "lifecycle_status": "active"},
+        },
+        {
+            "id": "mem-superseded",
+            "document": shared_text,
+            "score": 0.92,
+            "metadata": {"project": "alpha", "lifecycle_status": "active", "superseded_by_id": "mem-active"},
+        },
+        {
+            "id": "mem-archived",
+            "document": shared_text,
+            "score": 0.90,
+            "metadata": {"project": "alpha", "lifecycle_status": "archived"},
+        },
+    ]
+
+    class DedupRecallBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/search":
+                return {"results": [{**r, "category": payload["category"]} for r in rows]}
+            return await super().post(path, payload)
+
+    module.service.backend = DedupRecallBackend()
+
+    with TestClient(module.app) as client:
+        resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "pgvector",
+                "categories": ["agent"],
+                "project": "alpha",
+                "compact": True,
+                "include_inactive": True,
+                "limit": 10,
+            },
+        )
+        assert resp.status_code == 200
+        results = resp.json()["results"]
+        by_id = {hit["id"]: hit for hit in results}
+        assert set(by_id) == {"mem-active", "mem-superseded", "mem-archived"}
+        assert "lifecycle_status" not in by_id["mem-active"]
+        assert by_id["mem-superseded"]["lifecycle_status"] == "superseded"
+        assert by_id["mem-archived"]["lifecycle_status"] == "archived"
+
