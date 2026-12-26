@@ -27,6 +27,8 @@ NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3-super-120b-a12b").st
 
 MEMORY_PAGE_SIZE = 250
 MAX_MEMORY_PAGES = 100
+MAX_CANDIDATE_PAGES = 4
+MAX_SYNTHESIS_DEDUP_PAGES = 2
 MIN_REFLECTION_GROUP_SIZE = 5
 REFLECTION_BATCH_SIZE = 20
 MAX_SYNTHESIS_BATCHES_PER_PASS = 5
@@ -90,6 +92,7 @@ def get_memories(
     source=None,
     exclude_source=None,
     exclude_retention=None,
+    has_scope=None,
     document_max_chars=1000,
     session=None,
 ):
@@ -112,6 +115,8 @@ def get_memories(
             params["exclude_source"] = exclude_source
         if exclude_retention is not None:
             params["exclude_retention"] = exclude_retention
+        if has_scope is not None:
+            params["has_scope"] = str(has_scope).lower() if isinstance(has_scope, bool) else has_scope
         if before_id is not None:
             params["before_id"] = before_id
         resp = active_session.get(
@@ -323,27 +328,23 @@ async def reflection_pass():
     candidates = await asyncio.to_thread(
         get_memories,
         "agent",
+        max_pages=MAX_CANDIDATE_PAGES,
         reflected="false",
         exclude_source="reflection_worker",
         exclude_retention="ephemeral",
+        has_scope="true",
         document_max_chars=1000,
     )
     if not candidates:
         return
 
-    has_synthesis_rows = any(
-        (memory.get("metadata") or {}).get("source") == "reflection_worker"
-        for memory in candidates
+    synthesis_rows = await asyncio.to_thread(
+        get_memories,
+        "agent",
+        max_pages=MAX_SYNTHESIS_DEDUP_PAGES,
+        source="reflection_worker",
+        document_max_chars=1,
     )
-    if has_synthesis_rows:
-        synthesis_rows = candidates
-    else:
-        synthesis_rows = await asyncio.to_thread(
-            get_memories,
-            "agent",
-            source="reflection_worker",
-            document_max_chars=1,
-        )
 
     synthesized_ids = synthesized_memory_ids(synthesis_rows)
     backfill_ids = [memory["id"] for memory in unreflected_synthesized_memories(candidates, synthesized_ids)]
