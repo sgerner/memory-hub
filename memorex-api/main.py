@@ -2416,6 +2416,20 @@ def sanitize_metadata_columns(
             sanitized[safe_key] = normalize_metadata_value(v)
     return sanitized
 
+VALID_LIFECYCLE_STATUSES = frozenset({"active", "archived", "forgotten", "superseded", "expired"})
+
+def normalize_lifecycle_status(lifecycle_status: Optional[str]) -> Optional[str]:
+    if lifecycle_status is None:
+        return None
+    if not isinstance(lifecycle_status, str):
+        raise ValueError("lifecycle_status must be one of: active, archived, forgotten, superseded, expired")
+    normalized = lifecycle_status.strip().lower()
+    if not normalized:
+        return None
+    if normalized not in VALID_LIFECYCLE_STATUSES:
+        raise ValueError("lifecycle_status must be one of: active, archived, forgotten, superseded, expired")
+    return normalized
+
 def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, alias: str = "t") -> Optional[str]:
     if include_inactive:
         return None
@@ -2427,6 +2441,56 @@ def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, ali
     if not clauses:
         return None
     return " AND ".join(clauses)
+
+def lifecycle_status_predicate(
+    existing_cols: set[str],
+    lifecycle_status: str,
+    alias: str = "t",
+) -> tuple[list[str], list[Any], bool]:
+    """Translate a normalized five-state lifecycle_status into SQL clauses, params, and unsatisfiable flag."""
+    clauses: list[str] = []
+    vals: list[Any] = []
+    if lifecycle_status == "active":
+        if EPHEMERAL_RECALL_DAYS and {"retention", "created_at"} <= existing_cols:
+            clauses.append(
+                f"({alias}.retention IS DISTINCT FROM 'ephemeral' OR CASE "
+                f"WHEN {alias}.created_at ~ '^[0-9]{{1,12}}([.][0-9]+)?$' "
+                f"THEN {alias}.created_at::double precision >= extract(epoch from now()) - %s "
+                "ELSE TRUE END)"
+            )
+            vals.append(EPHEMERAL_RECALL_DAYS * 86400)
+        lifecycle_clause = active_lifecycle_clause(existing_cols, False, alias=alias)
+        if lifecycle_clause:
+            clauses.append(lifecycle_clause)
+        return clauses, vals, False
+    if lifecycle_status in ("archived", "forgotten"):
+        if "lifecycle_status" not in existing_cols:
+            return [], [], True
+        clauses.append(f"{alias}.lifecycle_status = %s")
+        vals.append(lifecycle_status)
+        return clauses, vals, False
+    if lifecycle_status == "superseded":
+        if "superseded_by_id" not in existing_cols:
+            return [], [], True
+        if "lifecycle_status" in existing_cols:
+            clauses.append(f"({alias}.lifecycle_status IS NULL OR {alias}.lifecycle_status = 'active')")
+        clauses.append(f"({alias}.superseded_by_id IS NOT NULL AND btrim({alias}.superseded_by_id) <> '')")
+        return clauses, vals, False
+    if lifecycle_status == "expired":
+        if not EPHEMERAL_RECALL_DAYS or EPHEMERAL_RECALL_DAYS <= 0 or not ({"retention", "created_at"} <= existing_cols):
+            return [], [], True
+        lifecycle_clause = active_lifecycle_clause(existing_cols, False, alias=alias)
+        if lifecycle_clause:
+            clauses.append(lifecycle_clause)
+        clauses.append(f"{alias}.retention = 'ephemeral'")
+        clauses.append(
+            f"(CASE WHEN {alias}.created_at ~ '^[0-9]{{1,12}}([.][0-9]+)?$' "
+            f"THEN {alias}.created_at::double precision < extract(epoch from now()) - %s "
+            "ELSE FALSE END)"
+        )
+        vals.append(EPHEMERAL_RECALL_DAYS * 86400)
+        return clauses, vals, False
+    raise ValueError("lifecycle_status must be one of: active, archived, forgotten, superseded, expired")
 
 NUMERIC_METADATA_REGEX = r"^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]{1,4})?$"
 NUMERIC_METADATA_PATTERN = re.compile(NUMERIC_METADATA_REGEX)
@@ -2518,7 +2582,7 @@ def project_key_expressions_sql(existing_cols: set[str], alias: str = "") -> Opt
     return f"md5({_project_key_sql(basename_scope)})", f"md5({_project_key_sql(full_scope)})"
 
 
-def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t", include_inactive: bool = True, project: Optional[str] = None) -> tuple[str, list[Any]]:
+def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t", include_inactive: bool = True, project: Optional[str] = None, lifecycle_status: Optional[str] = None) -> tuple[str, list[Any]]:
     where_clauses: list[str] = []
     where_vals: list[Any] = []
     unsatisfiable = False
@@ -2653,18 +2717,28 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
 
     if unsatisfiable:
         return ("WHERE FALSE", [])
-    if not include_inactive and EPHEMERAL_RECALL_DAYS and {"retention", "created_at"} <= existing_cols:
-        # The backend writes Unix seconds as text. Preserve undated legacy rows.
-        where_clauses.append(
-            f"({alias}.retention IS DISTINCT FROM 'ephemeral' OR CASE "
-            f"WHEN {alias}.created_at ~ '^[0-9]{{1,12}}([.][0-9]+)?$' "
-            f"THEN {alias}.created_at::double precision >= extract(epoch from now()) - %s "
-            "ELSE TRUE END)"
+    normalized_lifecycle_status = normalize_lifecycle_status(lifecycle_status)
+    if normalized_lifecycle_status is not None:
+        status_clauses, status_vals, status_unsatisfiable = lifecycle_status_predicate(
+            existing_cols, normalized_lifecycle_status, alias=alias
         )
-        where_vals.append(EPHEMERAL_RECALL_DAYS * 86400)
-    lifecycle_clause = active_lifecycle_clause(existing_cols, include_inactive, alias=alias)
-    if lifecycle_clause:
-        where_clauses.append(lifecycle_clause)
+        if status_unsatisfiable:
+            return ("WHERE FALSE", [])
+        where_clauses.extend(status_clauses)
+        where_vals.extend(status_vals)
+    else:
+        if not include_inactive and EPHEMERAL_RECALL_DAYS and {"retention", "created_at"} <= existing_cols:
+            # The backend writes Unix seconds as text. Preserve undated legacy rows.
+            where_clauses.append(
+                f"({alias}.retention IS DISTINCT FROM 'ephemeral' OR CASE "
+                f"WHEN {alias}.created_at ~ '^[0-9]{{1,12}}([.][0-9]+)?$' "
+                f"THEN {alias}.created_at::double precision >= extract(epoch from now()) - %s "
+                "ELSE TRUE END)"
+            )
+            where_vals.append(EPHEMERAL_RECALL_DAYS * 86400)
+        lifecycle_clause = active_lifecycle_clause(existing_cols, include_inactive, alias=alias)
+        if lifecycle_clause:
+            where_clauses.append(lifecycle_clause)
     return ("WHERE " + " AND ".join(where_clauses), where_vals) if where_clauses else ("", [])
 
 def _iter_lexical_tokens(text: str) -> Iterable[str]:
@@ -5147,6 +5221,7 @@ def get_memories_endpoint(
     exclude_retention: Optional[str] = None,
     project: Optional[str] = None,
     has_scope: Optional[bool] = None,
+    lifecycle_status: Optional[str] = None,
     token: str = Depends(verify_token),
 ):
     try:
@@ -5178,6 +5253,10 @@ def get_memories_endpoint(
                     status_code=422,
                     detail="reflected must be 'true' or 'false'",
                 )
+        try:
+            normalized_lifecycle_status = normalize_lifecycle_status(lifecycle_status)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         offset = max(0, int(offset))
         table_name = table_for(category)
 
@@ -5281,6 +5360,7 @@ def get_memories_endpoint(
                     alias="t",
                     include_inactive=include_inactive,
                     project=project,
+                    lifecycle_status=normalized_lifecycle_status,
                 )
                 if metadata_where_sql:
                     where_clauses.append(metadata_where_sql.removeprefix("WHERE "))
@@ -5904,6 +5984,34 @@ def _is_reactivating_lifecycle_status(sanitized_metadata: Dict[str, Any]) -> boo
     return cleaned == "" or cleaned == "active"
 
 
+def _is_archiving_lifecycle_status(sanitized_metadata: Dict[str, Any]) -> bool:
+    if "lifecycle_status" not in sanitized_metadata:
+        return False
+    val = sanitized_metadata["lifecycle_status"]
+    if val is None:
+        return False
+    return str(val).strip().lower() == "archived"
+
+
+_SUPERSEDED_MUTATION_ACTIONS = {
+    "restore": "cannot be restored",
+    "edit_content": "cannot have its content edited",
+    "rearchive": "cannot be re-archived",
+}
+
+
+def _blocked_superseded_mutation(
+    data: MemoryUpdate, sanitized_metadata: Dict[str, Any]
+) -> Optional[str]:
+    if _is_reactivating_lifecycle_status(sanitized_metadata):
+        return "restore"
+    if data.content is not None or data.embedding_text is not None:
+        return "edit_content"
+    if _is_archiving_lifecycle_status(sanitized_metadata):
+        return "rearchive"
+    return None
+
+
 @app.post("/update")
 @app.post("/cascade-update")
 def update(data: MemoryUpdate, token: str = Depends(verify_token)):
@@ -5959,7 +6067,7 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                 set_vals.extend(["pending", embedding_source_override, now_str, None, None, now_str, 0, None])
                 
             sanitized_metadata = sanitize_metadata_columns(metadata, category=data.category)
-            is_reactivating = _is_reactivating_lifecycle_status(sanitized_metadata)
+            blocked_mutation = _blocked_superseded_mutation(data, sanitized_metadata)
             for safe_key, val in sanitized_metadata.items():
                 set_clauses.append(f"{safe_key} = %s")
                 set_vals.append(val)
@@ -5985,20 +6093,8 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
             for attempt in range(2):
                 try:
                     with conn.cursor() as cur:
-                        if is_reactivating:
+                        if blocked_mutation is not None:
                             cols = existing_columns(cur, table_name)
-                            if "superseded_by_id" not in cols:
-                                cur.execute(
-                                    "SELECT column_name FROM information_schema.columns WHERE table_name=%s",
-                                    (table_name,),
-                                )
-                                refreshed_cols = {row["column_name"] for row in cur.fetchall()}
-                                if refreshed_cols:
-                                    cols = refreshed_cols
-                                    with schema_cache_lock:
-                                        prior = schema_cache.get(table_name)
-                                        lexical_ready = prior[1] if prior else False
-                                        schema_cache[table_name] = (set(cols), lexical_ready)
                             if "superseded_by_id" in cols:
                                 select_cols = (
                                     "superseded_by_category, superseded_by_id"
@@ -6025,7 +6121,7 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                                         detail=(
                                             f"Memory {data.category}/{data.id} has already been superseded by "
                                             f"{existing_superseded_by_category}/{existing_superseded_by_id} "
-                                            f"and cannot be restored"
+                                            f"and {_SUPERSEDED_MUTATION_ACTIONS[blocked_mutation]}"
                                         ),
                                     )
                         cur.execute(f"UPDATE {table_name} SET {set_sql} WHERE id = %s{guard}", set_vals)
@@ -6283,16 +6379,202 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
         logger.error(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
 
+def _parse_supersession_link_ref(
+    row: Dict[str, Any],
+    category_key: str,
+    id_key: str,
+    default_category: str,
+    self_key: tuple[str, int],
+) -> Optional[tuple[str, str, int]]:
+    raw_id = str(row.get(id_key) or "").strip()
+    if not raw_id:
+        return None
+    category = str(row.get(category_key) or "").strip() or default_category
+    try:
+        table_name = table_for(category)
+        parsed_id = parse_memory_id(raw_id)
+    except HTTPException:
+        return None
+    if (category, parsed_id) == self_key:
+        return None
+    return (category, table_name, parsed_id)
+
+
 @app.post("/delete")
 def delete_item(data: MemoryDelete, token: str = Depends(verify_token)):
     try:
+        table_name = table_for(data.category)
+        memory_id = parse_memory_id(data.id)
+        touched_categories: list[str] = [data.category]
         with get_db_connection() as conn:
-            table_name = table_for(data.category)
             with conn.cursor() as cur:
-                cur.execute(f"DELETE FROM {table_name} WHERE id = %s", [data.id])
+                cur.execute("SELECT to_regclass(%s)", (table_name,))
+                regclass_row = cur.fetchone()
+                if not regclass_row or not regclass_row["to_regclass"]:
+                    raise HTTPException(status_code=404, detail="Memory not found")
+
+                cols = existing_columns(cur, table_name)
+                link_cols = [
+                    col
+                    for col in (
+                        "supersedes_category",
+                        "supersedes_id",
+                        "superseded_by_category",
+                        "superseded_by_id",
+                    )
+                    if col in cols
+                ]
+
+                if link_cols:
+                    # Deleting adjacent records locks them in opposite order; serialize link repair.
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("memorex:delete-links",))
+                    cur.execute(
+                        f"SELECT {', '.join(link_cols)} FROM {table_name} WHERE id = %s FOR UPDATE",
+                        (memory_id,),
+                    )
+                    target_row = cur.fetchone()
+                    if not target_row:
+                        raise HTTPException(status_code=404, detail="Memory not found")
+
+                    self_key = (data.category, memory_id)
+                    pred_ref = _parse_supersession_link_ref(
+                        target_row,
+                        "supersedes_category",
+                        "supersedes_id",
+                        data.category,
+                        self_key,
+                    )
+                    succ_ref = _parse_supersession_link_ref(
+                        target_row,
+                        "superseded_by_category",
+                        "superseded_by_id",
+                        data.category,
+                        self_key,
+                    )
+
+                    # Verify neighbor tables and lock distinct neighbor rows in deterministic
+                    # order before issuing any updates.
+                    table_exists_cache: dict[str, bool] = {table_name: True}
+                    neighbor_exists: dict[tuple[str, int], bool] = {}
+                    neighbor_rows: dict[tuple[str, int], dict] = {}
+                    neighbor_cols_map: dict[str, set[str]] = {table_name: cols}
+                    candidate_refs = [ref for ref in (pred_ref, succ_ref) if ref is not None]
+                    distinct_neighbors = sorted(
+                        {(ref[1], ref[2], ref[0]) for ref in candidate_refs},
+                        key=lambda item: (item[0], item[1]),
+                    )
+                    for n_table, n_id, n_cat in distinct_neighbors:
+                        if n_table not in table_exists_cache:
+                            cur.execute("SELECT to_regclass(%s)", (n_table,))
+                            n_reg = cur.fetchone()
+                            table_exists_cache[n_table] = bool(n_reg and n_reg["to_regclass"])
+                        if not table_exists_cache[n_table]:
+                            neighbor_exists[(n_cat, n_id)] = False
+                            continue
+                        if n_table not in neighbor_cols_map:
+                            neighbor_cols_map[n_table] = existing_columns(cur, n_table)
+                        back_cols = [
+                            col
+                            for col in (
+                                "supersedes_category",
+                                "supersedes_id",
+                                "superseded_by_category",
+                                "superseded_by_id",
+                            )
+                            if col in neighbor_cols_map[n_table]
+                        ]
+                        cur.execute(
+                            f"SELECT {', '.join(['id', *back_cols])} FROM {n_table} WHERE id = %s FOR UPDATE",
+                            (n_id,),
+                        )
+                        neighbor_row = cur.fetchone()
+                        if neighbor_row is not None:
+                            neighbor_exists[(n_cat, n_id)] = True
+                            neighbor_rows[(n_cat, n_id)] = neighbor_row
+                        else:
+                            neighbor_exists[(n_cat, n_id)] = False
+
+                    pred = (
+                        pred_ref
+                        if pred_ref is not None and neighbor_exists.get((pred_ref[0], pred_ref[2]), False)
+                        else None
+                    )
+                    succ = (
+                        succ_ref
+                        if succ_ref is not None and neighbor_exists.get((succ_ref[0], succ_ref[2]), False)
+                        else None
+                    )
+
+                    # Only rewrite a neighbour pointer that names the deleted record. A stray
+                    # one-sided link on the target must not erase the neighbour's real link.
+                    def points_back(ref: tuple[str, str, int], category_key: str, id_key: str) -> bool:
+                        back = _parse_supersession_link_ref(
+                            neighbor_rows[(ref[0], ref[2])], category_key, id_key, ref[0], (ref[0], ref[2])
+                        )
+                        return back is not None and (back[0], back[2]) == self_key
+
+                    if pred is not None and points_back(pred, "superseded_by_category", "superseded_by_id"):
+                        pred_cat, pred_table, pred_id = pred
+                        pred_cols = neighbor_cols_map.get(pred_table, set())
+                        new_forward = succ if (succ is not None and (succ[0], succ[2]) != (pred_cat, pred_id)) else None
+                        if (
+                            new_forward is not None
+                            and new_forward[0] != pred_cat
+                            and "superseded_by_category" not in pred_cols
+                        ):
+                            new_forward = None
+                        pred_sets: list[str] = []
+                        pred_vals: list[Any] = []
+                        if "superseded_by_id" in pred_cols:
+                            pred_sets.append("superseded_by_id = %s")
+                            pred_vals.append(str(new_forward[2]) if new_forward is not None else None)
+                        if "superseded_by_category" in pred_cols:
+                            pred_sets.append("superseded_by_category = %s")
+                            pred_vals.append(new_forward[0] if new_forward is not None else None)
+                        if pred_sets:
+                            pred_vals.append(pred_id)
+                            cur.execute(
+                                f"UPDATE {pred_table} SET {', '.join(pred_sets)} WHERE id = %s",
+                                pred_vals,
+                            )
+                            if pred_cat not in touched_categories:
+                                touched_categories.append(pred_cat)
+
+                    if succ is not None and points_back(succ, "supersedes_category", "supersedes_id"):
+                        succ_cat, succ_table, succ_id = succ
+                        succ_cols = neighbor_cols_map.get(succ_table, set())
+                        new_backward = pred if (pred is not None and (pred[0], pred[2]) != (succ_cat, succ_id)) else None
+                        if (
+                            new_backward is not None
+                            and new_backward[0] != succ_cat
+                            and "supersedes_category" not in succ_cols
+                        ):
+                            new_backward = None
+                        succ_sets: list[str] = []
+                        succ_vals: list[Any] = []
+                        if "supersedes_id" in succ_cols:
+                            succ_sets.append("supersedes_id = %s")
+                            succ_vals.append(str(new_backward[2]) if new_backward is not None else None)
+                        if "supersedes_category" in succ_cols:
+                            succ_sets.append("supersedes_category = %s")
+                            succ_vals.append(new_backward[0] if new_backward is not None else None)
+                        if succ_sets:
+                            succ_vals.append(succ_id)
+                            cur.execute(
+                                f"UPDATE {succ_table} SET {', '.join(succ_sets)} WHERE id = %s",
+                                succ_vals,
+                            )
+                            if succ_cat not in touched_categories:
+                                touched_categories.append(succ_cat)
+
+                cur.execute(f"DELETE FROM {table_name} WHERE id = %s", (memory_id,))
+                if cur.rowcount == 0:
+                    raise HTTPException(status_code=404, detail="Memory not found")
             conn.commit()
-        invalidate_search_cache(data.category)
+        invalidate_search_cache(touched_categories)
         return {"success": True}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /delete: {e}")
         traceback.print_exc()

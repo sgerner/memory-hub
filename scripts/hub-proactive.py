@@ -2,6 +2,7 @@
 """Reconcile the personal pilot on the existing event pump. Logs are content-free."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -49,6 +50,7 @@ INDEXED = {
     "renewals",
     "replies",
 }
+MAX_WORKERS = 4
 
 
 def query(statement):
@@ -100,6 +102,7 @@ def tick(home, *, now, sql=query, force=False, drafts=False, pump_ok=True, herme
             hub_replies.collect(home, now=now, sql=sql, dispatch=drafts)
         ],
     }
+    due = []
     for feeds, interval in INTERVALS.items():
         name = feeds[0]
         previous = min((coverage.get(feed, {}).get("checked", 0) for feed in feeds))
@@ -109,33 +112,47 @@ def tick(home, *, now, sql=query, force=False, drafts=False, pump_ok=True, herme
             interval = min(interval, 120)
         if not (force or disrupted or changed) and 0 <= stamp - previous < interval:
             continue
-        updates = {}
-        if not disrupted:
-            try:
-                snapshots = collectors[name]()
-                if len(snapshots) != len(feeds) or {
-                    s["feed"] for s in snapshots
-                } != set(feeds):
-                    raise ValueError
-                updates = {s["feed"]: s for s in snapshots}
-            except Exception as exc:
-                result["errors"][name] = type(exc).__name__
-        for feed in feeds:
-            failure = dict(
-                feed=feed,
-                state="offline",
-                reason=(
-                    "The source pump is behind. Review after it has caught up."
-                    if disrupted
-                    else "The check did not finish. Earlier evidence has been retained."
-                ),
-            )
-            try:
-                ack = call("publish", **updates.get(feed, failure))
-            except Exception as exc:
-                result["errors"][feed] = type(exc).__name__
-                ack = call("publish", **failure)
-            result["checked"][feed] = [ack["state"], ack["observed"]]
+        due.append((feeds, name, disrupted))
+
+    # Publish each group as soon as it and every earlier one finishes. "replies"
+    # stays on this thread, after the pool: it can wait 300 seconds on Hermes, and
+    # closing its flock descriptor on outcomes.sqlite would drop the SQLite locks
+    # of any concurrent connection in this process.
+    parallel = [name for _, name, off in due if not off and name != "replies"]
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        futures = {name: pool.submit(collectors[name]) for name in parallel}
+        for feeds, name, disrupted in due:
+            updates = {}
+            if not disrupted:
+                try:
+                    snapshots = (
+                        futures[name].result()
+                        if name in futures
+                        else collectors[name]()
+                    )
+                    if len(snapshots) != len(feeds) or {
+                        s["feed"] for s in snapshots
+                    } != set(feeds):
+                        raise ValueError
+                    updates = {s["feed"]: s for s in snapshots}
+                except Exception as exc:
+                    result["errors"][name] = type(exc).__name__
+            for feed in feeds:
+                failure = dict(
+                    feed=feed,
+                    state="offline",
+                    reason=(
+                        "The source pump is behind. Review after it has caught up."
+                        if disrupted
+                        else "The check did not finish. Earlier evidence has been retained."
+                    ),
+                )
+                try:
+                    ack = call("publish", **updates.get(feed, failure))
+                except Exception as exc:
+                    result["errors"][feed] = type(exc).__name__
+                    ack = call("publish", **failure)
+                result["checked"][feed] = [ack["state"], ack["observed"]]
     return result
 
 

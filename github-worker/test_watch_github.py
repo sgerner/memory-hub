@@ -2899,6 +2899,13 @@ class GitHubWorkerTests(unittest.TestCase):
             # Only repo_issues_since_101 + indexed issues should be persisted.
             self.assertEqual(len(persisted), indexed + 1)
             self.assertFalse((state_path.parent / "state.pending").exists())
+    def test_update_of_superseded_memory_is_not_a_failure(self):
+        response = _FakeResponse(409, {"detail": "already been superseded"})
+        with patch.object(worker.memory_session, "post", return_value=response) as post:
+            result = worker.push_to_memory("u1", "t", "hello", "code", {}, 1000, "42")
+        self.assertEqual((result.status, result.memory_id), (worker.PUSH_OK, "42"))
+        post.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

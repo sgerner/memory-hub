@@ -672,6 +672,31 @@ def _resolve_lifecycle_actor(raw_status: str, metadata: dict[str, Any] | None) -
     )
 
 
+def _lifecycle_provenance_token(metadata: dict[str, Any] | None) -> tuple[str, str]:
+    if not isinstance(metadata, dict):
+        return "active", ""
+    effective_status = lifecycle_status_for({"metadata": metadata})
+    raw_status = _clean_provenance_string(effective_status).lower() or "active"
+    status = _clip_text(raw_status, PROVENANCE_MAX_TOKEN_LEN)
+    lifecycle_actor = _clip_text(_resolve_lifecycle_actor(raw_status, metadata), PROVENANCE_MAX_TOKEN_LEN)
+    reason = _clip_text(_resolve_lifecycle_reason(raw_status, metadata), PROVENANCE_MAX_REASON_LEN)
+    if raw_status == "expired":
+        return raw_status, "expired"
+    if raw_status == "active":
+        if reason:
+            if lifecycle_actor:
+                return raw_status, f"restored by {lifecycle_actor}: {reason}"
+            return raw_status, f"restored: {reason}"
+        return raw_status, ""
+    if lifecycle_actor and reason:
+        return raw_status, f"{status} by {lifecycle_actor}: {reason}"
+    if reason:
+        return raw_status, f"{status}: {reason}"
+    if lifecycle_actor:
+        return raw_status, f"{status} by {lifecycle_actor}"
+    return raw_status, status
+
+
 def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[str]:
     if not isinstance(metadata, dict):
         return []
@@ -787,26 +812,9 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
     if related_links:
         push_token(f"related: {len(related_links)}")
 
-    effective_status = lifecycle_status_for({"metadata": metadata})
-    raw_status = _clean_provenance_string(effective_status).lower() or "active"
-    status = _clip_text(raw_status, PROVENANCE_MAX_TOKEN_LEN)
-    lifecycle_actor = _clip_text(_resolve_lifecycle_actor(raw_status, metadata), PROVENANCE_MAX_TOKEN_LEN)
-    reason = _clip_text(_resolve_lifecycle_reason(raw_status, metadata), PROVENANCE_MAX_REASON_LEN)
-    if raw_status == "expired":
-        push_token("expired")
-    elif raw_status == "active":
-        if reason:
-            if lifecycle_actor:
-                push_token(f"restored by {lifecycle_actor}: {reason}")
-            else:
-                push_token(f"restored: {reason}")
-    else:
-        if lifecycle_actor and reason:
-            push_token(f"{status} by {lifecycle_actor}: {reason}")
-        elif reason:
-            push_token(f"{status}: {reason}")
-        elif lifecycle_actor:
-            push_token(f"{status} by {lifecycle_actor}")
+    _, lifecycle_token = _lifecycle_provenance_token(metadata)
+    if lifecycle_token:
+        push_token(lifecycle_token)
 
     return tokens
 
@@ -814,7 +822,16 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
 def format_provenance(
     category: Any, metadata: dict[str, Any] | None, limit: int = PROVENANCE_MAX_LEN
 ) -> str:
-    joined = " · ".join(provenance_tokens(category, metadata))
+    tokens = provenance_tokens(category, metadata)
+    joined = " · ".join(tokens)
+    if len(joined) <= limit:
+        return joined
+    raw_status, lifecycle_token = _lifecycle_provenance_token(metadata)
+    if raw_status != "active" and len(tokens) > 1 and tokens[-1] == lifecycle_token:
+        # Keep the status visible without letting a long reason displace the locators.
+        prefix = " · ".join(tokens[:-1])
+        tail = _clip_text(lifecycle_token, max(limit // 2, limit - 3 - len(prefix)))
+        return f"{_clip_text(prefix, limit - 3 - len(tail))} · {tail}"
     return _clip_text(joined, limit)
 
 
@@ -960,6 +977,10 @@ def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[
         "id": row["id"],
         "summary": summary if len(summary) <= 260 else summary[:259] + "…",
     }
+    lifecycle_status = lifecycle_status_for(row)
+    cleaned_status = _clean_provenance_string(lifecycle_status)
+    if cleaned_status and cleaned_status.lower() != "active":
+        hit["lifecycle_status"] = cleaned_status
     provenance = format_provenance(row.get("category"), meta)
     if provenance:
         hit["provenance"] = provenance
@@ -1252,6 +1273,23 @@ def is_expired_ephemeral(memory: dict[str, Any], *, now: float | None = None) ->
         return False
     current_time = time.time() if now is None else now
     return created_at < current_time - (EPHEMERAL_RECALL_DAYS * 86400)
+
+
+VALID_LIFECYCLE_STATUSES = frozenset({"active", "archived", "forgotten", "superseded", "expired"})
+
+
+def normalize_lifecycle_status(lifecycle_status: str | None) -> str | None:
+    if lifecycle_status is None:
+        return None
+    normalized = lifecycle_status.strip().lower()
+    if not normalized:
+        return None
+    if normalized not in VALID_LIFECYCLE_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="lifecycle_status must be one of: active, archived, forgotten, superseded, expired",
+        )
+    return normalized
 
 
 def is_inactive_memory(memory: dict[str, Any], *, now: float | None = None) -> bool:
@@ -1632,31 +1670,61 @@ class MemoryService:
         include_inactive: bool = False,
         offset: int = 0,
         document_max_chars: int | None = None,
+        lifecycle_status: str | None = None,
+        project: str | None = None,
     ) -> dict[str, Any]:
+        normalized_status = normalize_lifecycle_status(lifecycle_status)
+        normalized_project: str | None = None
+        if project is not None:
+            normalized_project = project.strip()
+            if not 1 <= len(normalized_project) <= 200:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="project must be 1 to 200 characters",
+                )
+        effective_include_inactive = (
+            True if (normalized_status is not None and normalized_status != "active") else include_inactive
+        )
         params: dict[str, Any] = {
             "limit": limit,
             "offset": offset,
-            "include_inactive": include_inactive,
+            "include_inactive": effective_include_inactive,
         }
         if document_max_chars is not None:
             params["document_max_chars"] = document_max_chars
+        if normalized_status is not None:
+            params["lifecycle_status"] = normalized_status
+        if normalized_project is not None:
+            params["project"] = normalized_project
         result = await self.backend.get(
             f"/memories/{category}",
             params,
         )
         memories = []
         for memory in result.get("memories", []):
-            if include_inactive or not is_inactive_memory(memory):
-                record = {"category": category, **memory}
-                record["lifecycle_status"] = lifecycle_status_for(record)
-                memories.append(record)
-        return {
+            record = {"category": category, **memory}
+            resolved_status = lifecycle_status_for(record)
+            if normalized_status is not None:
+                if resolved_status.lower() != normalized_status:
+                    continue
+            elif not include_inactive and resolved_status != "active":
+                continue
+            if normalized_project is not None and not matches_project(record, normalized_project):
+                continue
+            record["lifecycle_status"] = resolved_status
+            memories.append(record)
+        response: dict[str, Any] = {
             "memories": memories,
             "category": category,
             "limit": limit,
             "offset": offset,
             "include_inactive": include_inactive,
         }
+        if normalized_status is not None:
+            response["lifecycle_status"] = normalized_status
+        if normalized_project is not None:
+            response["project"] = normalized_project
+        return response
 
     async def recent(self, project: str, limit: int) -> dict[str, Any]:
         project = project.strip()
@@ -2352,14 +2420,23 @@ async def memory_list(
     limit: int = 25,
     offset: int = 0,
     include_inactive: bool = False,
+    lifecycle_status: str | None = None,
+    project: str | None = None,
 ) -> dict[str, Any]:
-    """List recent memories in a category with simple pagination for inspection workflows."""
+    """List recent memories in a category with simple pagination and optional lifecycle_status/project filters for inspection workflows."""
     require_category(category)
     if limit < 1 or limit > 250:
         raise ValueError("limit must be between 1 and 250")
     if offset < 0:
         raise ValueError("offset must be zero or greater")
-    return await service.list_memories(category, limit, include_inactive, offset)
+    return await service.list_memories(
+        category,
+        limit,
+        include_inactive,
+        offset,
+        lifecycle_status=lifecycle_status,
+        project=project,
+    )
 
 
 @mcp.tool()
@@ -2914,6 +2991,8 @@ async def list_memories(
     include_inactive: bool = False,
     offset: int = 0,
     document_max_chars: int | None = None,
+    lifecycle_status: str | None = None,
+    project: str | None = None,
 ) -> dict[str, Any]:
     require_category(category)
     if limit < 1 or limit > 250:
@@ -2932,7 +3011,13 @@ async def list_memories(
             detail="document_max_chars must be between 1 and 500000",
         )
     return await service.list_memories(
-        category, limit, include_inactive, offset, document_max_chars=document_max_chars
+        category,
+        limit,
+        include_inactive,
+        offset,
+        document_max_chars=document_max_chars,
+        lifecycle_status=lifecycle_status,
+        project=project,
     )
 
 

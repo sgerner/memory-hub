@@ -118,7 +118,7 @@ for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
   });
 }
 
-test("both MCP adapters expose bounded memory_read/memory_thread/memory_open/memory_history alongside memory_get", async t => {
+test("both MCP adapters expose bounded memory_read/memory_thread/memory_open/memory_history/memory_related alongside memory_get", async t => {
   const paths = [];
   const historyPayload = {
     category: "agent",
@@ -130,6 +130,12 @@ test("both MCP adapters expose bounded memory_read/memory_thread/memory_open/mem
     truncated: true,
     broken_link: true,
   };
+  const relatedPayload = {
+    requested: { category: "agent", id: "2" },
+    related_to: [{ category: "code", id: "10", summary: "Outgoing link" }],
+    referenced_by: [{ category: "agent", id: "11", summary: "Incoming backlink" }],
+    truncated: false,
+  };
   const server = createServer((req, res) => {
     paths.push(req.url);
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -137,6 +143,7 @@ test("both MCP adapters expose bounded memory_read/memory_thread/memory_open/mem
     else if (req.url.includes("/thread?")) res.end(JSON.stringify({ messages: [{ id: "9" }], total: 12 }));
     else if (req.url.endsWith("/open")) res.end(JSON.stringify({ url: "https://dashboard.example/m/1", category: "agent", id: "1" }));
     else if (req.url.includes("/history?")) res.end(JSON.stringify(historyPayload));
+    else if (req.url.includes("/related?")) res.end(JSON.stringify(relatedPayload));
     else res.end(JSON.stringify({ ok: true }));
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -153,7 +160,7 @@ test("both MCP adapters expose bounded memory_read/memory_thread/memory_open/mem
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
     try {
       const tools = (await client.listTools()).tools.map(tool => tool.name);
-      for (const name of ["memory_get", "memory_read", "memory_thread", "memory_recent", "memory_open", "memory_history"]) {
+      for (const name of ["memory_get", "memory_read", "memory_thread", "memory_recent", "memory_open", "memory_history", "memory_related"]) {
         assert.ok(tools.includes(name), plugin + " missing " + name);
       }
       const call = (args, name) => client.callTool({ name, arguments: args });
@@ -179,10 +186,28 @@ test("both MCP adapters expose bounded memory_read/memory_thread/memory_open/mem
       assert.equal(paths.at(-1), "/v1/memories/agent/2/history?max_hops=20");
       assert.deepEqual(JSON.parse(historyDefault.content[0].text), historyPayload);
 
-      const historyCustom = await call({ category: "agent", memoryId: "a/b", maxHops: 5 }, "memory_history");
+      const historyDiffFalse = await call({ category: "agent", memoryId: "2", includeDiff: false }, "memory_history");
+      assert.ok(!historyDiffFalse.isError, historyDiffFalse.content[0].text);
+      assert.equal(paths.at(-1), "/v1/memories/agent/2/history?max_hops=20");
+
+      const historyCustom = await call({ category: "agent", memoryId: "a/b", maxHops: 5, includeDiff: true }, "memory_history");
       assert.ok(!historyCustom.isError, historyCustom.content[0].text);
-      assert.equal(paths.at(-1), "/v1/memories/agent/a%2Fb/history?max_hops=5");
+      assert.equal(paths.at(-1), "/v1/memories/agent/a%2Fb/history?max_hops=5&include_diff=true");
       assert.deepEqual(JSON.parse(historyCustom.content[0].text), historyPayload);
+
+      const relatedDefault = await call({ category: "agent", memoryId: "2" }, "memory_related");
+      assert.ok(!relatedDefault.isError, relatedDefault.content[0].text);
+      assert.equal(paths.at(-1), "/v1/memories/agent/2/related?limit=20");
+      assert.deepEqual(JSON.parse(relatedDefault.content[0].text), relatedPayload);
+
+      const relatedInactiveFalse = await call({ category: "agent", memoryId: "2", includeInactive: false }, "memory_related");
+      assert.ok(!relatedInactiveFalse.isError, relatedInactiveFalse.content[0].text);
+      assert.equal(paths.at(-1), "/v1/memories/agent/2/related?limit=20");
+
+      const relatedCustom = await call({ category: "agent", memoryId: "a/b", limit: 5, includeInactive: true }, "memory_related");
+      assert.ok(!relatedCustom.isError, relatedCustom.content[0].text);
+      assert.equal(paths.at(-1), "/v1/memories/agent/a%2Fb/related?limit=5&include_inactive=true");
+      assert.deepEqual(JSON.parse(relatedCustom.content[0].text), relatedPayload);
 
       await call({ category: "agent", memoryId: "1", includeInactive: true }, "memory_read");
       assert.equal(paths.at(-1), "/v1/memories/agent/1/read?offset=0&limit=4000&include_inactive=true");
@@ -204,6 +229,18 @@ test("both MCP adapters expose bounded memory_read/memory_thread/memory_open/mem
       assert.ok((await call({ category: "agent", memoryId: "1", maxHops: 51 }, "memory_history")).isError);
       assert.ok((await call({ category: "agent", memoryId: "1", maxHops: 1.5 }, "memory_history")).isError);
       assert.ok((await call({ category: "agent", memoryId: "1", maxHops: "5" }, "memory_history")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "1", includeDiff: "true" }, "memory_history")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "1", includeDiff: 1 }, "memory_history")).isError);
+      assert.ok((await call({ category: "", memoryId: "1" }, "memory_related")).isError);
+      assert.ok((await call({ category: "   ", memoryId: "1" }, "memory_related")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "" }, "memory_related")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "   " }, "memory_related")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "1", limit: 0 }, "memory_related")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "1", limit: 51 }, "memory_related")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "1", limit: 1.5 }, "memory_related")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "1", limit: "5" }, "memory_related")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "1", includeInactive: "true" }, "memory_related")).isError);
+      assert.ok((await call({ category: "agent", memoryId: "1", includeInactive: 1 }, "memory_related")).isError);
       assert.equal(paths.length, sent);
     } finally {
       await client.close();
@@ -1001,4 +1038,124 @@ for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
     assert.ok(badConfidence.isError, `${plugin} should reject confidence < 0`);
     assert.equal(calls.length, callsBeforeInvalid);
   });
+
+  test(plugin + " MCP memory_list serializes optional lifecycleStatus and project", async (t) => {
+    const urls = [];
+    const server = createServer((req, res) => {
+      urls.push(req.url);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ memories: [], category: "agent", limit: 25, offset: 0, include_inactive: false }));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    const url = "http://127.0.0.1:" + server.address().port;
+    const env = {
+      PATH: process.env.PATH,
+      MEMORY_HUB_PROJECT: "demo",
+      MEMORY_GATEWAY_URL: url,
+      MEMORY_GATEWAY_TOKEN: "test",
+    };
+
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    t.after(() => client.close());
+
+    const call = (args) => client.callTool({ name: "memory_list", arguments: args });
+
+    // Omitting optional filters preserves default unscoped active listing
+    const defaultRes = await call({ category: "agent" });
+    assert.ok(!defaultRes.isError, defaultRes.content[0].text);
+    assert.equal(urls.at(-1), "/v1/memories/agent?limit=25&offset=0&include_inactive=false");
+
+    // Passing lifecycleStatus and project serializes both query parameters
+    const filteredRes = await call({
+      category: "agent",
+      limit: 10,
+      offset: 5,
+      lifecycleStatus: "superseded",
+      project: "memory-hub",
+    });
+    assert.ok(!filteredRes.isError, filteredRes.content[0].text);
+    assert.equal(
+      urls.at(-1),
+      "/v1/memories/agent?limit=10&offset=5&include_inactive=false&lifecycle_status=superseded&project=memory-hub",
+    );
+
+    // Invalid lifecycleStatus is rejected by schema before calling gateway
+    const countBefore = urls.length;
+    const invalidRes = await call({ category: "agent", lifecycleStatus: "deleted" });
+    assert.ok(invalidRes.isError, `${plugin} should reject invalid lifecycleStatus`);
+    assert.equal(urls.length, countBefore);
+  });
 }
+
+test("CLI and both MCP adapters preserve non-active lifecycle_status in compact recall/context and omit active", async t => {
+  const rows = [
+    { category: "agent", id: "a1", summary: "Active hit", lifecycle_status: "active" },
+    { category: "agent", id: "a2", summary: "Implicit active hit" },
+    { category: "agent", id: "s1", summary: "Superseded hit", lifecycle_status: "superseded" },
+    { category: "agent", id: "r1", summary: "Archived hit", lifecycle_status: " archived \n" },
+    { category: "agent", id: "f1", summary: "Forgotten hit", lifecycle_status: "forgotten" },
+    { category: "agent", id: "e1", summary: "Expired hit", lifecycle_status: "expired" },
+    { category: "agent", id: "m1", summary: "Metadata fallback hit", metadata: { lifecycle_status: "archived" } },
+  ];
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain */ }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ results: rows, searched_categories: ["agent"] }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const url = "http://127.0.0.1:" + server.address().port;
+  const env = {
+    PATH: process.env.PATH,
+    MEMORY_GATEWAY_URL: url,
+    MEMORY_GATEWAY_TOKEN: "test",
+    MEMOREX_URL: url,
+    MEMOREX_TOKEN: "test",
+    MEMOREX_CONFIG: "/nonexistent/memorex/config.json",
+  };
+
+  const assertStatuses = (results, label) => {
+    const byId = Object.fromEntries(results.map(hit => [hit.id, hit]));
+    assert.equal("lifecycle_status" in byId.a1, false, `${label}: active should omit lifecycle_status`);
+    assert.equal("lifecycle_status" in byId.a2, false, `${label}: implicit active should omit lifecycle_status`);
+    assert.equal(byId.s1.lifecycle_status, "superseded", `${label}: superseded`);
+    assert.equal(byId.r1.lifecycle_status, "archived", `${label}: cleaned archived`);
+    assert.equal(byId.f1.lifecycle_status, "forgotten", `${label}: forgotten`);
+    assert.equal(byId.e1.lifecycle_status, "expired", `${label}: expired`);
+    assert.equal(byId.m1.lifecycle_status, "archived", `${label}: metadata fallback archived`);
+  };
+
+  // CLI recall and context
+  const recallOut = await run(process.execPath, [cli, "recall", "history", "--category", "agent", "--inactive"], { env });
+  assertStatuses(JSON.parse(recallOut.stdout).results, "memorex recall");
+
+  const contextOut = await run(process.execPath, [cli, "context", "history", "--category", "agent", "--inactive"], { env });
+  assertStatuses(JSON.parse(contextOut.stdout).results, "memorex context");
+
+  // Both MCP plugin bridges
+  for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    try {
+      const res = await client.callTool({
+        name: "memory_recall",
+        arguments: { query: "history", categories: ["agent"], includeInactive: true },
+      });
+      assert.ok(!res.isError, res.content[0].text);
+      assertStatuses(JSON.parse(res.content[0].text).results, plugin);
+    } finally {
+      await client.close();
+    }
+  }
+});
+

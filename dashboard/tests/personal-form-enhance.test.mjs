@@ -391,7 +391,7 @@ test('personal forms enhance in place with intent-based invalidation and expecte
 	);
 	t.after(async () => {
 		await stopProcess(chromeProc);
-		await rm(chromeProfileDir, { recursive: true, force: true });
+		await rm(chromeProfileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 	});
 
 	const wsUrl = await waitForDevToolsWebSocket(debugPort, chromeProc);

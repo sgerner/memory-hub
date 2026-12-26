@@ -736,3 +736,33 @@ def test_history_and_idempotency_store_canonical_fields_and_prune_expired(tmp_pa
     assert {"k-new", "k-prune"}.issubset(keys)
 
 
+def test_sort_indexes_reach_existing_databases(tmp_path):
+    import sqlite3
+    import work_items
+
+    db = str(tmp_path / "existing.sqlite")
+    with sqlite3.connect(db) as raw:  # a v3 database from before the sort index
+        raw.executescript(work_items._SCHEMA)
+        raw.execute("DROP INDEX idx_work_items_updated_at")
+        raw.execute("PRAGMA user_version = 3")
+    ids = [create(db, title=f"row {n}", due_date=due)["item"]["id"]
+           for n, due in enumerate((None, "2026-06-15", "2026-03-01", None))]
+    listed = lambda **args: [i["id"] for i in run(db, "x", "list", args)["items"]]
+    assert listed(sort="due_date") == [ids[2], ids[1], ids[0], ids[3]]
+    assert listed(sort="-due_date") == [ids[1], ids[2], ids[0], ids[3]]
+    assert listed(sort="-updated_at") == ids[::-1]
+    assert listed(sort="-updated_at", search="row") == ids[::-1]
+
+    conn = work_items._connect(db)
+    try:
+        statements = []
+        conn.set_trace_callback(statements.append)
+        for sort, index in (("-updated_at", "idx_work_items_updated_at"),
+                            ("due_date", "idx_work_items_due")):
+            statements.clear()
+            work_items._do_list(conn, {}, {"sort": sort})
+            query = next(s for s in statements if "ORDER BY" in s)
+            plan = " ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query))
+            assert index in plan and "TEMP B-TREE" not in plan, plan
+    finally:
+        conn.close()

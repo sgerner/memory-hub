@@ -348,9 +348,11 @@ class SchemaCacheWriteTests(unittest.TestCase):
         after = metrics["after"]
 
         # Before: each write ran CREATE TABLE + information_schema + INSERT/UPDATE (3 SQL, 2 commits)
-        # and evicted schema_cache, causing each interleaved table_search_metadata to run 3 catalog SQLs.
-        self.assertEqual(before["write_sql_count"], 3000)
-        self.assertEqual(before["search_metadata_sql_count"], 3000)
+        # and evicted schema_cache. Content updates then re-check existing_columns() for the
+        # supersession guard (+500 write SQL, which warms the column cache and avoids 500
+        # information_schema queries in the following table_search_metadata call; total stays 6000).
+        self.assertEqual(before["write_sql_count"], 3500)
+        self.assertEqual(before["search_metadata_sql_count"], 2500)
         self.assertEqual(before["total_sql_count"], 6000)
         self.assertEqual(before["commit_count"], 2000)
 

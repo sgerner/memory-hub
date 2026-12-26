@@ -128,6 +128,7 @@ CREATE INDEX IF NOT EXISTS idx_work_items_kind ON work_items(kind);
 CREATE INDEX IF NOT EXISTS idx_work_items_status ON work_items(status);
 CREATE INDEX IF NOT EXISTS idx_work_items_owner ON work_items(owner);
 CREATE INDEX IF NOT EXISTS idx_work_items_due ON work_items(due_date);
+CREATE INDEX IF NOT EXISTS idx_work_items_updated_at ON work_items(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_work_items_brief_unresolved
     ON work_items(owner)
     WHERE status NOT IN ({_BRIEF_TERMINAL_STATUSES_SQL});
@@ -933,6 +934,10 @@ def _ensure_initialized(conn, path: Path):
                 "CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created_at"
                 " ON idempotency_keys(created_at)"
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_work_items_updated_at"
+                " ON work_items(updated_at DESC)"
+            )
         key = _file_key(path)
         if key is not None:
             _INITIALIZED.add(key)
@@ -1332,10 +1337,10 @@ def _do_list(conn, fields, specials):
     if sort_col == "created_at":
         order = "rowid ASC" if not descending else "rowid DESC"
     else:
-        order = (
-            f"CASE WHEN {sort_col} IS NULL THEN 1 ELSE 0 END ASC, "
-            f"{sort_col} {direction}, rowid ASC"
-        )
+        # When searching, unary + keeps SQLite from walking the whole sort
+        # index to find a few matching rows.
+        column = f"+{sort_col}" if specials.get("search") else sort_col
+        order = f"{column} {direction} NULLS LAST, rowid ASC"
     rows = conn.execute(
         f"SELECT * FROM work_items {where} ORDER BY {order} LIMIT ? OFFSET ?",
         [*params, limit, offset],

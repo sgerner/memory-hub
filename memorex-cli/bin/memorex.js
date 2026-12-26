@@ -36,7 +36,7 @@ function usage() {
   memorex queue
   memorex recall <query> [--project <name>] [--profile coding|personal|email|all] [--category <name> ...] [--limit <number>] [--full] [--inactive] [--explain] [--min-score <0..1>] [--recency-decay <number>] [--filter key:op:value] [--filter-json <json>]
   memorex recent [--project <name>] [--limit <number>]
-  memorex list <category> [--limit <number>] [--offset <number>] [--inactive]
+  memorex list <category> [--limit <number>] [--offset <number>] [--inactive] [--status <state>] [--project <name>]
   memorex get <category> <id>
   memorex read <category> <id> [--offset <number>] [--limit <number>] [--inactive]
   memorex thread <category> <id> [--offset <number>] [--limit <number>]
@@ -124,7 +124,7 @@ const COMMAND_OPTIONS = Object.freeze({
   recall: new Set(RECALL_OPTIONS),
   context: new Set(RECALL_OPTIONS),
   recent: new Set([...GLOBAL_OPTIONS, "max-tokens", "project", "limit"]),
-  list: new Set([...GLOBAL_OPTIONS, "max-tokens", "limit", "offset", "inactive"]),
+  list: new Set([...GLOBAL_OPTIONS, "max-tokens", "limit", "offset", "inactive", "status", "project"]),
   get: new Set([...GLOBAL_OPTIONS, "max-tokens"]),
   read: new Set([...GLOBAL_OPTIONS, "max-tokens", "offset", "limit", "inactive"]),
   thread: new Set([...GLOBAL_OPTIONS, "max-tokens", "offset", "limit"]),
@@ -681,6 +681,13 @@ function boundedRecordedAt(value) {
   }
 }
 
+function boundedLifecycleStatus(value) {
+  if (typeof value !== "string") return "";
+  const text = value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/gu, " ").trim();
+  if (!text || text.toLowerCase() === "active") return "";
+  return text;
+}
+
 function compactHit(row) {
   const category = row.category;
   const id = row?.id ?? row?.memory_id;
@@ -694,6 +701,14 @@ function compactHit(row) {
   const chars = [...flattened];
   const summary = chars.length > 260 ? `${chars.slice(0, 259).join("")}…` : flattened;
   const hit = { category, id, summary };
+  const lifecycleStatus = boundedLifecycleStatus(
+    typeof row.lifecycle_status === "string" && row.lifecycle_status.trim()
+      ? row.lifecycle_status
+      : meta.lifecycle_status,
+  );
+  if (lifecycleStatus) {
+    hit.lifecycle_status = lifecycleStatus;
+  }
   const provenance = boundedProvenance(row.provenance);
   if (provenance) {
     hit.provenance = provenance;
@@ -1008,15 +1023,27 @@ async function runMemory(args, { positional, options, filterArgs }) {
       result = await request(`/v1/recent?${new URLSearchParams({ project, limit: String(limit) })}`, "GET", undefined, config);
       break;
     }
-    case "list":
+    case "list": {
       if (!positional[0]) throw new Error("list requires a category");
+      const params = new URLSearchParams({
+        limit: String(optionNumber(options, "limit", 25)),
+        offset: String(optionNumber(options, "offset", 0)),
+        include_inactive: String(Boolean(options.inactive)),
+      });
+      if (options.status !== undefined) {
+        params.set("lifecycle_status", options.status);
+      }
+      if (options.project !== undefined) {
+        params.set("project", options.project);
+      }
       result = await request(
-        `/v1/memories/${encodeURIComponent(positional[0])}?limit=${encodeURIComponent(optionNumber(options, "limit", 25))}&offset=${encodeURIComponent(optionNumber(options, "offset", 0))}&include_inactive=${Boolean(options.inactive)}`,
+        `/v1/memories/${encodeURIComponent(positional[0])}?${params}`,
         "GET",
         undefined,
         config,
       );
       break;
+    }
     case "get":
       if (!positional[0] || !positional[1]) throw new Error("get requires category and id");
       result = await request(
