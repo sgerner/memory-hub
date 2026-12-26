@@ -103,62 +103,86 @@ _TERMINAL_STATUSES = _DONE_STATUSES + _CANCELLED_STATUSES + ("archived",)
 _BRIEF_TERMINAL_STATUSES = _TERMINAL_STATUSES + ("accepted", "decided", "rejected")
 _BRIEF_TERMINAL_STATUSES_SQL = ", ".join(f"'{s}'" for s in _BRIEF_TERMINAL_STATUSES)
 
-_SCHEMA = f"""
-CREATE TABLE IF NOT EXISTS work_items (
-    id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    title TEXT NOT NULL,
-    description TEXT NOT NULL,
-    status TEXT NOT NULL,
-    owner TEXT NOT NULL,
-    due_date TEXT,
-    next_step TEXT,
-    evidence_json TEXT NOT NULL,
-    tags_json TEXT NOT NULL,
-    metadata_json TEXT NOT NULL,
-    priority_json TEXT NOT NULL,
-    version INTEGER NOT NULL,
-    created_by TEXT NOT NULL,
-    updated_by TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    idempotency_key TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_work_items_kind ON work_items(kind);
-CREATE INDEX IF NOT EXISTS idx_work_items_status ON work_items(status);
-CREATE INDEX IF NOT EXISTS idx_work_items_owner ON work_items(owner);
-CREATE INDEX IF NOT EXISTS idx_work_items_due ON work_items(due_date);
-CREATE INDEX IF NOT EXISTS idx_work_items_brief_unresolved
-    ON work_items(owner)
-    WHERE status NOT IN ({_BRIEF_TERMINAL_STATUSES_SQL});
-CREATE TABLE IF NOT EXISTS work_item_history (
-    item_id TEXT NOT NULL,
-    version INTEGER NOT NULL,
-    actor TEXT NOT NULL,
-    action TEXT NOT NULL,
-    snapshot_json TEXT NOT NULL,
-    changed_fields_json TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (item_id, version)
-);
-CREATE INDEX IF NOT EXISTS idx_work_item_history_created_at
-    ON work_item_history(created_at);
-CREATE TABLE IF NOT EXISTS idempotency_keys (
-    key TEXT PRIMARY KEY,
-    actor TEXT NOT NULL,
-    action TEXT NOT NULL,
-    fingerprint TEXT NOT NULL,
-    item_id TEXT NOT NULL,
-    result_json TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created_at
-    ON idempotency_keys(created_at);
-"""
-_SCHEMA_VERSION = 3
-_SCHEMA_STATEMENTS = tuple(
-    stmt.strip() for stmt in _SCHEMA.split(";") if stmt.strip()
+_SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS work_items (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        status TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        due_date TEXT,
+        next_step TEXT,
+        evidence_json TEXT NOT NULL,
+        tags_json TEXT NOT NULL,
+        metadata_json TEXT NOT NULL,
+        priority_json TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        created_by TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        idempotency_key TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_work_items_kind ON work_items(kind)",
+    "CREATE INDEX IF NOT EXISTS idx_work_items_status ON work_items(status)",
+    "CREATE INDEX IF NOT EXISTS idx_work_items_owner ON work_items(owner)",
+    "CREATE INDEX IF NOT EXISTS idx_work_items_due ON work_items(due_date)",
+    "CREATE INDEX IF NOT EXISTS idx_work_items_updated_at ON work_items(updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_work_items_status_due ON work_items(status, due_date)",
+    f"""CREATE INDEX IF NOT EXISTS idx_work_items_brief_unresolved
+        ON work_items(owner)
+        WHERE status NOT IN ({_BRIEF_TERMINAL_STATUSES_SQL})""",
+    """CREATE VIRTUAL TABLE IF NOT EXISTS work_items_fts USING fts5(
+        title,
+        description,
+        next_step,
+        owner,
+        id,
+        content='work_items',
+        content_rowid='rowid',
+        tokenize='trigram'
+    )""",
+    """CREATE TRIGGER IF NOT EXISTS work_items_fts_ai AFTER INSERT ON work_items BEGIN
+        INSERT INTO work_items_fts(rowid, title, description, next_step, owner, id)
+        VALUES (new.rowid, new.title, new.description, new.next_step, new.owner, new.id);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS work_items_fts_ad AFTER DELETE ON work_items BEGIN
+        INSERT INTO work_items_fts(work_items_fts, rowid, title, description, next_step, owner, id)
+        VALUES ('delete', old.rowid, old.title, old.description, old.next_step, old.owner, old.id);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS work_items_fts_au AFTER UPDATE OF title, description, next_step, owner, id ON work_items BEGIN
+        INSERT INTO work_items_fts(work_items_fts, rowid, title, description, next_step, owner, id)
+        VALUES ('delete', old.rowid, old.title, old.description, old.next_step, old.owner, old.id);
+        INSERT INTO work_items_fts(rowid, title, description, next_step, owner, id)
+        VALUES (new.rowid, new.title, new.description, new.next_step, new.owner, new.id);
+    END""",
+    """CREATE TABLE IF NOT EXISTS work_item_history (
+        item_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        action TEXT NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        changed_fields_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (item_id, version)
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_work_item_history_created_at
+        ON work_item_history(created_at)""",
+    """CREATE TABLE IF NOT EXISTS idempotency_keys (
+        key TEXT PRIMARY KEY,
+        actor TEXT NOT NULL,
+        action TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        result_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created_at
+        ON idempotency_keys(created_at)""",
 )
+_SCHEMA = ";\n".join(_SCHEMA_STATEMENTS) + ";\n"
+_SCHEMA_VERSION = 4
 _INIT_LOCK = threading.Lock()
 _INITIALIZED = set()
 _PRUNE_LOCK = threading.Lock()
@@ -920,9 +944,14 @@ def _ensure_initialized(conn, path: Path):
         if conn.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if conn.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version < _SCHEMA_VERSION:
                     for stmt in _SCHEMA_STATEMENTS:
                         conn.execute(stmt)
+                    if version < 4:
+                        conn.execute(
+                            "INSERT INTO work_items_fts(work_items_fts) VALUES('rebuild')"
+                        )
                     conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
                 conn.execute("COMMIT")
             except BaseException:
@@ -959,7 +988,8 @@ def _connect(db):
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         if path is None:
-            conn.executescript(_SCHEMA)
+            for stmt in _SCHEMA_STATEMENTS:
+                conn.execute(stmt)
         else:
             _ensure_initialized(conn, path)
     except ValueError:
@@ -1239,27 +1269,28 @@ def _do_list(conn, fields, specials):
 
     conditions = []
     params = []
+    use_fts = False
 
     if fields.get("kind") is not None:
-        conditions.append("kind = ?")
+        conditions.append("w.kind = ?")
         params.append(_normalize_kind(fields["kind"]))
 
     if fields.get("status") is not None:
         status = _normalize_status(fields["status"])
         if status in _DONE_STATUSES:
             placeholders = ", ".join("?" for _ in _DONE_STATUSES)
-            conditions.append(f"status IN ({placeholders})")
+            conditions.append(f"w.status IN ({placeholders})")
             params.extend(_DONE_STATUSES)
         elif status in _CANCELLED_STATUSES:
             placeholders = ", ".join("?" for _ in _CANCELLED_STATUSES)
-            conditions.append(f"status IN ({placeholders})")
+            conditions.append(f"w.status IN ({placeholders})")
             params.extend(_CANCELLED_STATUSES)
         else:
-            conditions.append("status = ?")
+            conditions.append("w.status = ?")
             params.append(status)
 
     if fields.get("owner") is not None:
-        conditions.append("owner = ?")
+        conditions.append("w.owner = ?")
         params.append(_normalize_owner(fields["owner"]))
 
     search = specials.get("search")
@@ -1270,14 +1301,20 @@ def _do_list(conn, fields, specials):
         if len(term) > MAX_SEARCH_LEN:
             _fail("search is too long")
         if term:
-            escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            pattern = f"%{escaped}%"
-            conditions.append(
-                "(title LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\'"
-                " OR next_step LIKE ? ESCAPE '\\' OR owner LIKE ? ESCAPE '\\'"
-                " OR id LIKE ? ESCAPE '\\')"
-            )
-            params.extend([pattern] * 5)
+            if len(term) >= 3:
+                use_fts = True
+                fts_term = '"' + term.replace('"', '""') + '"'
+                conditions.append("work_items_fts MATCH ?")
+                params.append(fts_term)
+            else:
+                escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                pattern = f"%{escaped}%"
+                conditions.append(
+                    "(w.title LIKE ? ESCAPE '\\' OR w.description LIKE ? ESCAPE '\\'"
+                    " OR w.next_step LIKE ? ESCAPE '\\' OR w.owner LIKE ? ESCAPE '\\'"
+                    " OR w.id LIKE ? ESCAPE '\\')"
+                )
+                params.extend([pattern] * 5)
 
     overdue = specials.get("overdue")
     if overdue is not None:
@@ -1287,8 +1324,8 @@ def _do_list(conn, fields, specials):
             today = date.today().isoformat()
             placeholders = ", ".join("?" for _ in _TERMINAL_STATUSES)
             conditions.append(
-                f"due_date IS NOT NULL AND due_date < ?"
-                f" AND status NOT IN ({placeholders})"
+                f"w.due_date IS NOT NULL AND w.due_date < ?"
+                f" AND w.status NOT IN ({placeholders})"
             )
             params.append(today)
             params.extend(_TERMINAL_STATUSES)
@@ -1302,44 +1339,64 @@ def _do_list(conn, fields, specials):
 
     exact = _due_date_param("due_exact")
     if exact is not None:
-        conditions.append("due_date >= ? AND due_date < ?")
+        conditions.append("w.due_date >= ? AND w.due_date < ?")
         params.extend((exact, _next_day(exact)))
     before = _due_date_param("due_before")
     if before is not None:
-        conditions.append("due_date < ?")
+        conditions.append("w.due_date < ?")
         params.append(before)
     on_before = _due_date_param("due_on_or_before")
     if on_before is not None:
-        conditions.append("due_date < ?")
+        conditions.append("w.due_date < ?")
         params.append(_next_day(on_before))
     after = _due_date_param("due_after")
     if after is not None:
-        conditions.append("due_date >= ?")
+        conditions.append("w.due_date >= ?")
         params.append(_next_day(after))
     on_after = _due_date_param("due_on_or_after")
     if on_after is not None:
-        conditions.append("due_date >= ?")
+        conditions.append("w.due_date >= ?")
         params.append(on_after)
 
     sort_col, descending = _parse_sort(specials.get("sort"))
 
+    from_clause = (
+        "FROM work_items w JOIN work_items_fts ON work_items_fts.rowid = w.rowid"
+        if use_fts
+        else "FROM work_items w"
+    )
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-    total = conn.execute(
-        f"SELECT COUNT(*) FROM work_items {where}", params
-    ).fetchone()[0]
 
     direction = "DESC" if descending else "ASC"
     if sort_col == "created_at":
-        order = "rowid ASC" if not descending else "rowid DESC"
+        order = "w.rowid ASC" if not descending else "w.rowid DESC"
+    elif sort_col == "due_date":
+        order = f"w.due_date {direction} NULLS LAST, w.rowid ASC"
     else:
-        order = (
-            f"CASE WHEN {sort_col} IS NULL THEN 1 ELSE 0 END ASC, "
-            f"{sort_col} {direction}, rowid ASC"
-        )
-    rows = conn.execute(
-        f"SELECT * FROM work_items {where} ORDER BY {order} LIMIT ? OFFSET ?",
-        [*params, limit, offset],
-    ).fetchall()
+        order = f"w.{sort_col} {direction}, w.rowid ASC"
+
+    if use_fts:
+        rows = conn.execute(
+            f"SELECT w.*, COUNT(*) OVER () AS _total_count {from_clause}"
+            f" {where} ORDER BY {order} LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+        if rows:
+            total = rows[0]["_total_count"]
+        elif offset > 0:
+            total = conn.execute(
+                f"SELECT COUNT(*) {from_clause} {where}", params
+            ).fetchone()[0]
+        else:
+            total = 0
+    else:
+        total = conn.execute(
+            f"SELECT COUNT(*) {from_clause} {where}", params
+        ).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT w.* {from_clause} {where} ORDER BY {order} LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
     items = [_row_to_item(row) for row in rows]
     return {
         "items": items,

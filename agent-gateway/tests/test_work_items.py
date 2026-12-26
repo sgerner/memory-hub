@@ -736,3 +736,249 @@ def test_history_and_idempotency_store_canonical_fields_and_prune_expired(tmp_pa
     assert {"k-new", "k-prune"}.issubset(keys)
 
 
+def test_fts5_search_special_chars_columns_and_trigger_sync(db):
+    import sqlite3
+
+    a = create(
+        db,
+        title='Quote "alpha-beta" *star* OR NOT (test)',
+        description="Deeply nested description_token",
+        next_step="Followup:step-99",
+        owner="owner_zulu",
+    )["item"]
+    b = create(
+        db,
+        title="Plain item",
+        description="Nothing special here",
+        next_step=None,
+        owner="alice",
+    )["item"]
+
+    # Matches across all 5 indexed columns (case-insensitive substring)
+    assert [i["id"] for i in run(db, "x", "list", {"search": "ALPHA-BETA"})["items"]] == [a["id"]]
+    assert [i["id"] for i in run(db, "x", "list", {"search": '"alpha-beta"'})["items"]] == [a["id"]]
+    assert [i["id"] for i in run(db, "x", "list", {"search": "*star* OR NOT"})["items"]] == [a["id"]]
+    assert [i["id"] for i in run(db, "x", "list", {"search": "(test)"})["items"]] == [a["id"]]
+    assert [i["id"] for i in run(db, "x", "list", {"search": "description_token"})["items"]] == [a["id"]]
+    assert [i["id"] for i in run(db, "x", "list", {"search": "Followup:step-99"})["items"]] == [a["id"]]
+    assert [i["id"] for i in run(db, "x", "list", {"search": "owner_zulu"})["items"]] == [a["id"]]
+    assert [i["id"] for i in run(db, "x", "list", {"search": b["id"][:10]})["items"]] == [b["id"]]
+
+    # Combined FTS search + filters + sorting (verifies no ambiguous column errors)
+    combined = run(db, "x", "list", {
+        "search": "alpha-beta",
+        "owner": "owner_zulu",
+        "status": "open",
+        "sort": "-updated_at",
+    })
+    assert [i["id"] for i in combined["items"]] == [a["id"]]
+    assert combined["total"] == 1
+
+    # Post-update sync (including NULL <-> non-NULL on next_step)
+    run(db, "alice", "update", {
+        "id": a["id"],
+        "expected_version": 1,
+        "title": "Renamed phoenix title",
+        "next_step": None,
+    })
+    assert run(db, "x", "list", {"search": "alpha-beta"})["items"] == []
+    assert run(db, "x", "list", {"search": "Followup:step-99"})["items"] == []
+    assert [i["id"] for i in run(db, "x", "list", {"search": "phoenix"})["items"]] == [a["id"]]
+
+    run(db, "alice", "update", {
+        "id": b["id"],
+        "expected_version": 1,
+        "next_step": "Added nebular step",
+    })
+    assert [i["id"] for i in run(db, "x", "list", {"search": "nebular"})["items"]] == [b["id"]]
+
+    # Verify FTS5 integrity and AFTER DELETE trigger sync
+    with sqlite3.connect(db) as raw:
+        raw.execute("INSERT INTO work_items_fts(work_items_fts) VALUES('integrity-check')")
+        raw.execute("DELETE FROM work_items WHERE id = ?", (b["id"],))
+        raw.commit()
+        raw.execute("INSERT INTO work_items_fts(work_items_fts) VALUES('integrity-check')")
+    assert run(db, "x", "list", {"search": "nebular"})["items"] == []
+
+    # :memory: initializes work_items_fts cleanly
+    assert run(":memory:", "alice", "list", {"search": "anything"})["total"] == 0
+
+
+def test_short_search_uses_like_fallback_and_escapes_wildcards(db):
+    a = create(db, title="Q1 100% target", description="A_B", next_step="x\\y", owner="jo")["item"]
+    b = create(db, title="Q2 plain", description="ACB", next_step="z", owner="alice")["item"]
+
+    # 1-char and 2-char searches use LIKE fallback
+    assert [i["id"] for i in run(db, "x", "list", {"search": "Q1"})["items"]] == [a["id"]]
+    assert [i["id"] for i in run(db, "x", "list", {"search": "jo"})["items"]] == [a["id"]]
+    assert [i["id"] for i in run(db, "x", "list", {"search": "Q2"})["items"]] == [b["id"]]
+    # LIKE special chars must be escaped literally
+    assert [i["id"] for i in run(db, "x", "list", {"search": "%"})["items"]] == [a["id"]]
+    assert [i["id"] for i in run(db, "x", "list", {"search": "_"})["items"]] == [a["id"]]
+    assert [i["id"] for i in run(db, "x", "list", {"search": "\\"})["items"]] == [a["id"]]
+
+
+def test_fts_search_pagination_and_out_of_range_offset_totals(db, monkeypatch):
+    import sqlite3
+    import work_items
+
+    items = [create(db, title=f"Widget batch {i}")["item"] for i in range(3)]
+
+    # Single-pass window count on non-empty page
+    page = run(db, "x", "list", {"search": "Widget", "limit": 2, "offset": 1})
+    assert [i["id"] for i in page["items"]] == [items[1]["id"], items[2]["id"]]
+    assert page["total"] == 3
+    assert page["count"] == 2
+    assert page["has_more"] is False
+
+    # Out-of-range offset still returns accurate total via fallback COUNT(*)
+    past_end = run(db, "x", "list", {"search": "Widget", "limit": 2, "offset": 10})
+    assert past_end["items"] == []
+    assert past_end["total"] == 3
+    assert past_end["count"] == 0
+    assert past_end["has_more"] is False
+
+    # Zero matches with offset=0 returns total=0 without a second SELECT
+    traced_sql = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(traced_sql.append)
+        return conn
+
+    monkeypatch.setattr(work_items.sqlite3, "connect", tracing_connect)
+    empty = run(db, "x", "list", {"search": "nonexistent_term_xyz", "limit": 10, "offset": 0})
+    assert empty["items"] == []
+    assert empty["total"] == 0
+    assert empty["has_more"] is False
+    select_stmts = [
+        s for s in traced_sql
+        if s.strip().upper().startswith("SELECT ") and "work_items_fts_config" not in s
+    ]
+    assert len(select_stmts) == 1, select_stmts
+
+
+def test_schema_v3_migrates_to_v4_and_backfills_fts(tmp_path, monkeypatch):
+    import sqlite3
+    import work_items
+
+    v3_db = tmp_path / "v3_work.sqlite"
+    with sqlite3.connect(str(v3_db)) as raw:
+        for stmt in work_items._SCHEMA_STATEMENTS:
+            if any(
+                name in stmt
+                for name in (
+                    "work_items_fts",
+                    "idx_work_items_updated_at",
+                    "idx_work_items_status_due",
+                )
+            ):
+                continue
+            raw.execute(stmt)
+        raw.execute(
+            """INSERT INTO work_items (
+                id, kind, title, description, status, owner, due_date, next_step,
+                evidence_json, tags_json, metadata_json, priority_json, version,
+                created_by, updated_by, created_at, updated_at, idempotency_key
+            ) VALUES
+                ('legacy-1', 'commitment', 'Legacy quarterly audit', 'Pre-migration body',
+                 'open', 'alice', '2026-05-01', 'Verify FTS backfill',
+                 '[]', '[]', '{}', '{}', 1, 'alice', 'alice',
+                 '2026-01-01T00:00:00+00:00', '2026-01-02T00:00:00+00:00', NULL),
+                ('legacy-2', 'objective', 'Null next_step row', 'Another legacy item',
+                 'open', 'bob', NULL, NULL,
+                 '[]', '[]', '{}', '{}', 1, 'bob', 'bob',
+                 '2026-01-01T00:00:00+00:00', '2026-01-03T00:00:00+00:00', NULL)
+            """
+        )
+        raw.execute("PRAGMA user_version = 3")
+        raw.commit()
+
+    # First read migrates v3 -> v4, backfills work_items_fts, and finds legacy rows
+    found = work_items.run(str(v3_db), "alice", "list", {"search": "quarterly audit"})
+    assert [i["id"] for i in found["items"]] == ["legacy-1"]
+    assert found["total"] == 1
+
+    found_null_step = work_items.run(str(v3_db), "alice", "list", {"search": "Another legacy"})
+    assert [i["id"] for i in found_null_step["items"]] == ["legacy-2"]
+
+    with sqlite3.connect(str(v3_db)) as raw:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 4
+        indexes = {
+            r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "idx_work_items_updated_at" in indexes
+        assert "idx_work_items_status_due" in indexes
+        raw.execute("INSERT INTO work_items_fts(work_items_fts) VALUES('integrity-check')")
+
+    # Subsequent reads skip DDL
+    traced_sql = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(traced_sql.append)
+        return conn
+
+    monkeypatch.setattr(work_items.sqlite3, "connect", tracing_connect)
+    work_items.run(str(v3_db), "alice", "list", {"sort": "-updated_at"})
+    upper_sql = [s.strip().upper() for s in traced_sql]
+    assert not any(s.startswith("CREATE ") for s in upper_sql), traced_sql
+
+
+def test_list_query_plans_and_due_date_nulls_last(db):
+    import sqlite3
+    import work_items
+
+    a = create(db, title="No due", status="open", due_date=None)["item"]
+    b = create(db, title="Later due", status="open", due_date="2026-06-15")["item"]
+    c = create(db, title="Earlier due", status="open", due_date="2026-03-01")["item"]
+    d = create(db, title="Second no due", status="open", due_date=None)["item"]
+
+    asc = run(db, "x", "list", {"status": "open", "sort": "due_date"})
+    assert [i["id"] for i in asc["items"]] == [c["id"], b["id"], a["id"], d["id"]]
+    desc = run(db, "x", "list", {"status": "open", "sort": "-due_date"})
+    assert [i["id"] for i in desc["items"]] == [b["id"], c["id"], a["id"], d["id"]]
+
+    def explain(sql, params=()):
+        with sqlite3.connect(db) as raw:
+            return [row[3] for row in raw.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()]
+
+    # Capture exact SQL executed by _do_list for each target query shape
+    def capture_selects(args):
+        captured = []
+        conn = work_items._connect(db)
+        try:
+            conn.set_trace_callback(captured.append)
+            work_items._do_list(conn, {k: v for k, v in args.items() if k in ("kind", "status", "owner")},
+                                {k: v for k, v in args.items() if k not in ("kind", "status", "owner")})
+        finally:
+            conn.close()
+        return [
+            s for s in captured
+            if s.strip().upper().startswith("SELECT ") and "work_items_fts_config" not in s
+        ]
+
+    # 1. 3+ char search uses work_items_fts
+    search_sqls = capture_selects({"search": "Earlier"})
+    assert len(search_sqls) == 1
+    search_plan = explain(search_sqls[0])
+    assert any("work_items_fts" in line for line in search_plan), search_plan
+
+    # 2. sort="-updated_at" scans idx_work_items_updated_at without temp B-tree
+    updated_sqls = capture_selects({"sort": "-updated_at"})
+    updated_select = [s for s in updated_sqls if "ORDER BY" in s.upper()][0]
+    updated_plan = explain(updated_select)
+    assert any("idx_work_items_updated_at" in line for line in updated_plan), updated_plan
+    assert not any("TEMP B-TREE" in line for line in updated_plan), updated_plan
+
+    # 3. status="open" + sort="due_date" uses idx_work_items_status_due without temp B-tree
+    due_sqls = capture_selects({"status": "open", "sort": "due_date"})
+    due_select = [s for s in due_sqls if "ORDER BY" in s.upper()][0]
+    due_plan = explain(due_select)
+    assert any("idx_work_items_status_due" in line for line in due_plan), due_plan
+    assert not any("TEMP B-TREE" in line for line in due_plan), due_plan
+
+
+
