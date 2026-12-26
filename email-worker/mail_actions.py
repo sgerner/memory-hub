@@ -22,6 +22,8 @@ import ingest_emails as worker
 JOURNAL = "/journal/actions.sqlite"
 POLICY = "/etc/mail-actions.json"
 JOURNAL_LOCK = threading.Lock()
+_JOURNAL_CONN = None
+_JOURNAL_PATH = None
 class _KeyedLocks:
     def __init__(self):
         self._guard = threading.Lock()
@@ -434,8 +436,7 @@ def inbox(client, account, data, limit, gmail=False):
     return page
 
 
-def journal():
-    db = sqlite3.connect(JOURNAL, timeout=30)
+def _init_journal(db):
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA busy_timeout=5000")
@@ -443,7 +444,78 @@ def journal():
         action_id TEXT PRIMARY KEY, actor TEXT, account TEXT, action TEXT, request_id TEXT,
         fingerprint TEXT, target TEXT, status TEXT, result TEXT, reversal TEXT, relocation TEXT, sync_attempts INTEGER DEFAULT 0,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(actor, request_id))""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_actions_account_target ON actions(account, target)")
+    db.execute("""CREATE INDEX IF NOT EXISTS idx_actions_relocation_pending
+        ON actions(account, sync_attempts) WHERE relocation IS NOT NULL""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_actions_account ON actions(account)")
+    db.commit()
     return db
+
+
+def _close_journal_conn():
+    global _JOURNAL_CONN, _JOURNAL_PATH
+    conn = _JOURNAL_CONN
+    _JOURNAL_CONN = None
+    _JOURNAL_PATH = None
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@contextmanager
+def _journal_conn():
+    """Yield the process-scoped SQLite connection. Caller must hold JOURNAL_LOCK."""
+    global _JOURNAL_CONN, _JOURNAL_PATH
+    path = os.fspath(JOURNAL)
+    if _JOURNAL_CONN is None or _JOURNAL_PATH != path:
+        _close_journal_conn()
+        conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
+        try:
+            _init_journal(conn)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        _JOURNAL_CONN = conn
+        _JOURNAL_PATH = path
+    conn = _JOURNAL_CONN
+    try:
+        yield conn
+    except sqlite3.IntegrityError:
+        if conn.in_transaction:
+            try:
+                conn.rollback()
+            except Exception:
+                _close_journal_conn()
+        raise
+    except sqlite3.DatabaseError:
+        if conn.in_transaction:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        _close_journal_conn()
+        raise
+    except Exception:
+        if conn.in_transaction:
+            try:
+                conn.rollback()
+            except Exception:
+                _close_journal_conn()
+        raise
+
+
+def journal():
+    db = sqlite3.connect(JOURNAL, timeout=30)
+    try:
+        return _init_journal(db)
+    except Exception:
+        db.close()
+        raise
 
 
 def backup_journal():
@@ -451,8 +523,9 @@ def backup_journal():
     os.close(fd)
     try:
         os.chmod(tmp_path, 0o600)
-        with JOURNAL_LOCK, closing(journal()) as src, closing(sqlite3.connect(tmp_path)) as dst:
-            src.backup(dst)
+        with closing(sqlite3.connect(tmp_path)) as dst:
+            with JOURNAL_LOCK, _journal_conn() as src:
+                src.backup(dst)
             check = dst.execute("PRAGMA integrity_check").fetchall()
             if check != [("ok",)]:
                 raise Error(500, "Journal backup integrity check failed")
@@ -479,7 +552,7 @@ def _reconcile_one(account, action_id=None, claimed=False):
     # starve subsequent messages.
     row_action_id = action_id if claimed else None
     try:
-        with JOURNAL_LOCK, closing(journal()) as db:
+        with JOURNAL_LOCK, _journal_conn() as db:
             if action_id is not None:
                 if not claimed and action_id in _IN_FLIGHT_RELOCATIONS:
                     return "empty"
@@ -526,13 +599,13 @@ def _reconcile_one(account, action_id=None, claimed=False):
             backend("relocate", **relocation_payload)
         except Exception as exc:
             if _is_permanent_relocate_error(exc):
-                with JOURNAL_LOCK, closing(journal()) as db, db:
+                with JOURNAL_LOCK, _journal_conn() as db, db:
                     db.execute(
                         "UPDATE actions SET status='sync_failed', relocation=NULL, reversal=NULL WHERE action_id=?",
                         (row_action_id,))
                 return "sync_failed"
             return "transient"
-        with JOURNAL_LOCK, closing(journal()) as db, db:
+        with JOURNAL_LOCK, _journal_conn() as db, db:
             db.execute("UPDATE actions SET status='completed', relocation=NULL WHERE action_id=?",
                        (row_action_id,))
         return "completed"
@@ -559,7 +632,7 @@ def reconcile(account, action_id=None, limit=None):
 
 
 def reconcile_pending_accounts(limit=None):
-    with JOURNAL_LOCK, closing(journal()) as db:
+    with JOURNAL_LOCK, _journal_conn() as db:
         accounts = [row[0] for row in db.execute(
             "SELECT DISTINCT account FROM actions WHERE relocation IS NOT NULL ORDER BY account")]
     for account in accounts:
@@ -685,7 +758,7 @@ def write(actor, allowed, account, config, action, data):
         reversal = current = expected = None
         undo_action_id = None
         mid = data.get("reply_to_id") if action == "draft" else data.get("memory_id")
-        with JOURNAL_LOCK, closing(journal()) as db:
+        with JOURNAL_LOCK, _journal_conn() as db:
             old = db.execute("SELECT * FROM actions WHERE actor=? AND request_id=?", (actor, request_id)).fetchone()
             if old:
                 if old["fingerprint"] == fingerprint and old["status"] == "completed":
@@ -718,7 +791,7 @@ def write(actor, allowed, account, config, action, data):
         result = None
         with (_TARGET_LOCKS.acquire((account, target)) if target else nullcontext()):
             if action == "undo":
-                with JOURNAL_LOCK, closing(journal()) as db:
+                with JOURNAL_LOCK, _journal_conn() as db:
                     row = db.execute("SELECT * FROM actions WHERE account=? AND action_id=? AND reversal IS NOT NULL AND status='completed'",
                                      (account, undo_action_id)).fetchone()
                     if not row or (actor != "dashboard" and row["actor"] != actor) or row["action"] not in allowed:
@@ -731,7 +804,7 @@ def write(actor, allowed, account, config, action, data):
                 if current != expected:
                     raise Error(409, "Mailbox location changed")
             elif action in ("move", "archive", "flag"):
-                with JOURNAL_LOCK, closing(journal()) as db:
+                with JOURNAL_LOCK, _journal_conn() as db:
                     if db.execute("SELECT 1 FROM actions WHERE account=? AND target=? AND relocation IS NOT NULL",
                                   (account, target)).fetchone():
                         raise Error(409, "Mailbox location update pending")
@@ -739,13 +812,13 @@ def write(actor, allowed, account, config, action, data):
             elif mid is not None:
                 current = identity(account, mid)
                 memory_target = "memory:" + str(mid)
-                with JOURNAL_LOCK, closing(journal()) as db:
+                with JOURNAL_LOCK, _journal_conn() as db:
                     if db.execute("SELECT 1 FROM actions WHERE account=? AND target=? AND relocation IS NOT NULL",
                                   (account, memory_target)).fetchone():
                         raise Error(409, "Mailbox location update pending")
             if action == "send":
                 version = field(data, "version", 1024)
-                with JOURNAL_LOCK, closing(journal()) as db:
+                with JOURNAL_LOCK, _journal_conn() as db:
                     if db.execute("SELECT 1 FROM actions WHERE account=? AND action='send' AND status <> 'rejected' AND target=?",
                                   (account, target)).fetchone():
                         raise Error(409, "Send already attempted for this draft")
@@ -754,7 +827,7 @@ def write(actor, allowed, account, config, action, data):
             client = provider(account, config, action in ("draft", "send"))
             key = uuid.uuid4().hex
             try:
-                with JOURNAL_LOCK, closing(journal()) as db, db:
+                with JOURNAL_LOCK, _journal_conn() as db, db:
                     if action == "send" and db.execute(
                             "SELECT 1 FROM actions WHERE account=? AND action='send' AND status <> 'rejected' AND target=?",
                             (account, target)).fetchone():
@@ -781,14 +854,14 @@ def write(actor, allowed, account, config, action, data):
                     if action != "undo" and outcome.get("undo"):
                         undo = json.dumps([mid, after, outcome["undo"]])
                 with JOURNAL_LOCK:
-                    with closing(journal()) as db, db:
+                    with _journal_conn() as db, db:
                         db.execute("UPDATE actions SET reversal=NULL WHERE account=? AND target=?", (account, target))
                         db.execute("UPDATE actions SET status=?,result=?,reversal=?,relocation=? WHERE action_id=?",
                                    ("sync_pending" if relocation else "completed", json.dumps(result), undo, relocation, key))
                     if relocation:
                         _IN_FLIGHT_RELOCATIONS.add(key)
             except Exception as exc:
-                with JOURNAL_LOCK, closing(journal()) as db, db:
+                with JOURNAL_LOCK, _journal_conn() as db, db:
                     db.execute("UPDATE actions SET status=? WHERE action_id=?",
                                ("rejected" if isinstance(exc, Error) else "uncertain", key))
                 if isinstance(exc, Error):
@@ -834,7 +907,7 @@ def dispatch(action, data, actor, grants, policy):
                  ("account" not in data or data["account"] == name)]
         if not names:
             raise Error(403, "Access denied")
-        with JOURNAL_LOCK, closing(journal()) as db:
+        with JOURNAL_LOCK, _journal_conn() as db:
             result = history(db, actor, names, limit)
         trigger_reconcile()
         return result
@@ -996,7 +1069,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def startup():
-    with JOURNAL_LOCK, closing(journal()) as db, db:
+    with JOURNAL_LOCK, _journal_conn() as db, db:
         db.execute("UPDATE actions SET status='uncertain' WHERE status='pending'")
     reconcile_pending_accounts()
     return start_reconciler()
