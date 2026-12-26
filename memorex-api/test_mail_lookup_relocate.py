@@ -352,6 +352,51 @@ class MailReplayLookupRelocateMockTests(unittest.TestCase):
             self.assertEqual(deleted["deleted_ids"], [first["memory"]["id"]])
             self.assertEqual([r["account"] for r in rows], ["other@example.test"])
 
+    def test_remember_dedup_query_includes_partial_index_predicate(self):
+        executed = []
+
+        class RecordingCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=None):
+                executed.append((" ".join(sql.split()), list(params or [])))
+
+            def fetchone(self):
+                last_sql = executed[-1][0] if executed else ""
+                if last_sql.startswith("SELECT id FROM memory_emails"):
+                    return {"id": 42}
+                return None
+
+        conn = MagicMock()
+        conn.cursor.side_effect = lambda: RecordingCursor()
+
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "_ensure_table"), \
+             patch.object(api, "existing_columns", return_value=set(FULL_COLS)), \
+             patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+            result = api.remember(api.MemoryCreate(
+                content="hello world",
+                category="emails",
+                metadata=dict(
+                    account="mine@example.test",
+                    folder="INBOX",
+                    uid="10",
+                    uidvalidity="11",
+                    message_id="<Abc-123@Example.com>",
+                ),
+            ))
+
+        self.assertTrue(result["memory"]["deduplicated"])
+        self.assertEqual(result["memory"]["id"], 42)
+        dedup_queries = [sql for sql, _ in executed if sql.startswith("SELECT id FROM memory_emails")]
+        self.assertEqual(len(dedup_queries), 1)
+        self.assertIn("btrim(coalesce(message_id, ''), ' <>') <> ''", dedup_queries[0])
+
 
 def _pg_conn():
     import psycopg2
@@ -554,7 +599,8 @@ class MailPostgresTests(unittest.TestCase):
             )
             cur.execute(
                 "CREATE INDEX memory_emails_mail_lookup_idx ON memory_emails "
-                "(account, lower(btrim(coalesce(message_id, ''), ' <>')))"
+                "(account, lower(btrim(coalesce(message_id, ''), ' <>'))) "
+                "WHERE btrim(coalesce(message_id, ''), ' <>') <> ''"
             )
             cur.execute(
                 "CREATE INDEX memory_emails_account_date_idx ON memory_emails (account, date)"
@@ -630,6 +676,7 @@ class MailPostgresTests(unittest.TestCase):
                 cur.execute(
                     "EXPLAIN SELECT id FROM memory_emails "
                     "WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s "
+                    "AND btrim(coalesce(message_id, ''), ' <>') <> '' "
                     "ORDER BY id DESC LIMIT 1",
                     ("mine@example.test", "abc-123@example.com"),
                 )
@@ -638,7 +685,8 @@ class MailPostgresTests(unittest.TestCase):
 
                 cur.execute(
                     "EXPLAIN DELETE FROM memory_emails "
-                    "WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s RETURNING id",
+                    "WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s "
+                    "AND btrim(coalesce(message_id, ''), ' <>') <> '' RETURNING id",
                     ("mine@example.test", "abc-123@example.com"),
                 )
                 delete_plan = "\n".join(row["QUERY PLAN"] for row in cur.fetchall())
