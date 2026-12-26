@@ -41,6 +41,7 @@ def _norm(value: str) -> str:
 
 
 _SQL_CHUNK = 400
+MAX_INGEST_ITEMS = 100
 
 _SCHEMA_VERSION = 3
 
@@ -822,6 +823,20 @@ def run(path, actor, action, args):
         db.execute("PRAGMA foreign_keys=ON")
         _ensure_schema(db, path)
         if action == "ingest":
+            if "items" in args:
+                items = args["items"]
+                if not isinstance(items, list) or len(items) > MAX_INGEST_ITEMS:
+                    raise ValueError(
+                        f"items must be a list of at most {MAX_INGEST_ITEMS} objects"
+                    )
+                created = 0
+                for item in items:
+                    if not isinstance(item, dict):
+                        raise ValueError("each item must be an object")
+                    _, _, existing = _ingest(db, actor, item)
+                    if existing is None:
+                        created += 1
+                return {"ingested": len(items), "created": created}
             category, sid, existing = _ingest(db, actor, args)
             return {
                 "source": _source_rows(

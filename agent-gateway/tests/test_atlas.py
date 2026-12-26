@@ -1279,4 +1279,70 @@ def test_opportunities_uses_fts_without_table_scans_or_winner_reloads(
         assert by_id["r1"]["projects"] == ["Atlas"]
 
 
+def test_run_ingest_batch_items_is_atomic_and_idempotent(tmp_path):
+    path = tmp_path / "atlas.sqlite"
+    batch = [
+        {
+            "category": "documents",
+            "id": "b1",
+            "title": "Plan A",
+            "text": "Riley owns Alpha.",
+            "occurred_at": "2026-03-01T00:00:00Z",
+            "people": ["Riley"],
+            "projects": ["Alpha"],
+        },
+        {
+            "category": "emails",
+            "id": "b2",
+            "title": "Plan B",
+            "text": "Morgan owns Beta.",
+            "occurred_at": "2026-03-02T00:00:00Z",
+            "people": ["Morgan"],
+            "projects": ["Beta"],
+        },
+    ]
+    first = atlas.run(path, "operator", "ingest", {"items": batch})
+    assert first == {"ingested": 2, "created": 2}
+    replay = atlas.run(path, "operator", "ingest", {"items": batch})
+    assert replay == {"ingested": 2, "created": 0}
+    assert atlas.run(path, "operator", "ingest", {"items": []}) == {
+        "ingested": 0,
+        "created": 0,
+    }
+
+    # Invalid item in a batch rolls back the entire transaction.
+    with pytest.raises(ValueError):
+        atlas.run(
+            path,
+            "operator",
+            "ingest",
+            {
+                "items": [
+                    {
+                        "category": "documents",
+                        "id": "b3",
+                        "title": "Valid",
+                        "text": "Should roll back",
+                    },
+                    {"category": "documents", "id": "b4"},
+                ]
+            },
+        )
+    sources = atlas.run(path, "operator", "sources", {})["items"]
+    assert {s["id"] for s in sources} == {"b1", "b2"}
+
+    # Non-list, non-dict items, and oversized batches are rejected.
+    with pytest.raises(ValueError):
+        atlas.run(path, "operator", "ingest", {"items": "not-a-list"})
+    with pytest.raises(ValueError):
+        atlas.run(path, "operator", "ingest", {"items": ["not-a-dict"]})
+    with pytest.raises(ValueError):
+        atlas.run(
+            path,
+            "operator",
+            "ingest",
+            {"items": [batch[0]] * (atlas.MAX_INGEST_ITEMS + 1)},
+        )
+
+
 
