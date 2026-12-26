@@ -5396,6 +5396,7 @@ def get_memory_history_endpoint(
     supersedes_id: Optional[str] = None,
     superseded_by_category: Optional[str] = None,
     superseded_by_id: Optional[str] = None,
+    allowed_categories: Optional[str] = None,
     token: str = Depends(verify_token),
 ):
     if isinstance(max_hops, bool) or not 1 <= max_hops <= 50:
@@ -5403,7 +5404,22 @@ def get_memory_history_endpoint(
     if isinstance(document_limit, bool) or not 1 <= document_limit <= 16000:
         raise HTTPException(status_code=422, detail="document_limit must be between 1 and 16000")
 
+    if allowed_categories is None:
+        active_allowed_categories = set(ALLOWED_CATEGORIES)
+    else:
+        # The allowlist only narrows: a gateway may enable categories this backend does not.
+        active_allowed_categories = ALLOWED_CATEGORIES & {
+            entry.strip() for entry in allowed_categories.split(",")
+        }
+        if not active_allowed_categories:
+            raise HTTPException(
+                status_code=422,
+                detail="allowed_categories must contain at least one enabled category",
+            )
+
     table_for(category)
+    if category not in active_allowed_categories:
+        raise HTTPException(status_code=422, detail=f"Category is not enabled: {category}")
 
     resolved_supersedes_category: Optional[str] = None
     resolved_supersedes_id: Optional[str] = None
@@ -5418,6 +5434,11 @@ def get_memory_history_endpoint(
             supersedes_category if supersedes_category is not None else category
         )
         table_for(resolved_supersedes_category)
+        if resolved_supersedes_category not in active_allowed_categories:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Category is not enabled: {resolved_supersedes_category}",
+            )
 
     resolved_superseded_by_category: Optional[str] = None
     resolved_superseded_by_id: Optional[str] = None
@@ -5432,6 +5453,11 @@ def get_memory_history_endpoint(
             superseded_by_category if superseded_by_category is not None else category
         )
         table_for(resolved_superseded_by_category)
+        if resolved_superseded_by_category not in active_allowed_categories:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Category is not enabled: {resolved_superseded_by_category}",
+            )
 
     has_link_hints = resolved_supersedes_id is not None or resolved_superseded_by_id is not None
 
@@ -5535,6 +5561,9 @@ def get_memory_history_endpoint(
                             break
                         if len(collected) >= budget:
                             dir_truncated = True
+                            break
+                        if next_cat not in active_allowed_categories:
+                            dir_broken_link = True
                             break
                         try:
                             table_for(next_cat)
