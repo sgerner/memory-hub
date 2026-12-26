@@ -9512,6 +9512,22 @@ def test_provenance_tokens_bare_status_and_format_provenance_clipping_preserves_
         assert len(prov) <= module.PROVENANCE_MAX_LEN
         assert prov.endswith(f" · {expected_token}")
 
+    # A long lifecycle reason is clipped before it can push out the repository and project
+    prov = module.format_provenance(
+        "agent",
+        {
+            "memory_kind": "procedure",
+            "repo": "sgerner/memory-hub",
+            "project": "deploy-notes",
+            "lifecycle_status": "archived",
+            "archived_by": "dashboard-operator-account",
+            "archive_reason": "Replaced by the consolidated deployment runbook after the migration",
+        },
+    )
+    assert len(prov) <= module.PROVENANCE_MAX_LEN
+    assert prov.startswith("procedure · repo: sgerner/memory-hub · project: deploy-notes")
+    assert " · archived by dashboard-operator-account: " in prov
+
 
 def test_compact_recall_dedup_keeps_distinguishable_active_and_inactive_hits(monkeypatch):
     module = app(monkeypatch)

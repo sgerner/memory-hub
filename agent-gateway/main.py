@@ -827,15 +827,11 @@ def format_provenance(
     if len(joined) <= limit:
         return joined
     raw_status, lifecycle_token = _lifecycle_provenance_token(metadata)
-    if raw_status != "active" and lifecycle_token and tokens and tokens[-1] == lifecycle_token:
+    if raw_status != "active" and len(tokens) > 1 and tokens[-1] == lifecycle_token:
+        # Keep the status visible without letting a long reason displace the locators.
         prefix = " · ".join(tokens[:-1])
-        if not prefix:
-            return _clip_text(lifecycle_token, limit)
-        sep = " · "
-        prefix_budget = limit - len(sep) - len(lifecycle_token)
-        if prefix_budget >= 2:
-            return f"{_clip_text(prefix, prefix_budget)}{sep}{lifecycle_token}"
-        return _clip_text(lifecycle_token, limit)
+        tail = _clip_text(lifecycle_token, max(limit // 2, limit - 3 - len(prefix)))
+        return f"{_clip_text(prefix, limit - 3 - len(tail))} · {tail}"
     return _clip_text(joined, limit)
 
 
