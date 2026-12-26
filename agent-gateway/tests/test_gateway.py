@@ -8174,11 +8174,11 @@ def test_derived_superseded_lifecycle_status_precedence_and_provenance(monkeypat
 
     active_sup_tokens = module.provenance_tokens("agent", superseded_active["metadata"])
     assert "superseded by: #mem-ne" in active_sup_tokens
-    assert "superseded by operator" in active_sup_tokens
+    assert not any(t.startswith("superseded by operator") for t in active_sup_tokens)
     assert not any("restored" in t.lower() for t in active_sup_tokens)
 
     missing_sup_tokens = module.provenance_tokens("agent", superseded_missing["metadata"])
-    assert "superseded by operator: Replaced by mem-new" in missing_sup_tokens
+    assert "superseded: Replaced by mem-new" in missing_sup_tokens
     assert not any("restored" in t.lower() for t in missing_sup_tokens)
 
     blank_sup_tokens = module.provenance_tokens("agent", superseded_blank["metadata"])

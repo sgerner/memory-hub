@@ -752,6 +752,8 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
     status = _clip_text(raw_status, PROVENANCE_MAX_TOKEN_LEN)
     modified_by = _clip_text(metadata.get("modified_by"), PROVENANCE_MAX_TOKEN_LEN)
     reason = _clip_text(_resolve_lifecycle_reason(raw_status, metadata), PROVENANCE_MAX_REASON_LEN)
+    if raw_status == "superseded":
+        modified_by = ""  # a derived status: the last editor did not necessarily supersede it
     if raw_status == "expired":
         push_token("expired")
     elif raw_status == "active":
