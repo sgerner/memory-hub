@@ -1,9 +1,7 @@
 """Read-only checks for a proposed reply. Never return other mailbox contents."""
-from datetime import date, datetime, timedelta, timezone
 import email
 from email import policy
 from email.message import EmailMessage
-from email.utils import parsedate_to_datetime
 import re
 from urllib.parse import quote
 
@@ -14,8 +12,6 @@ INDIRECT = ("Cc", "Bcc", "Auto-Submitted", "Precedence", "List-Id", "List-Unsubs
             "Resent-From", "Resent-To", "Mail-Followup-To", "Mail-Reply-To", "Feedback-ID")
 HEADERS = ("Message-ID", "Subject", "From", "Date", "References", "In-Reply-To",
            "To", "Reply-To", "Sender", *INDIRECT)
-_IMAP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
 def _fetch_field(data, key):
@@ -23,45 +19,6 @@ def _fetch_field(data, key):
     if bkey in data:
         return data[bkey]
     return data.get(key)
-
-
-def _since_date(internaldate):
-    """Return RFC 3501 DD-Mon-YYYY string for one day before internaldate, or None."""
-    if internaldate is None:
-        return None
-    parsed_date = None
-    if isinstance(internaldate, datetime):
-        dt = internaldate.astimezone(timezone.utc) if internaldate.tzinfo else internaldate
-        parsed_date = dt.date()
-    elif isinstance(internaldate, date):
-        parsed_date = internaldate
-    elif isinstance(internaldate, (str, bytes)):
-        text = internaldate.decode("utf-8", "ignore") if isinstance(internaldate, bytes) else internaldate
-        text = text.strip()
-        if text:
-            try:
-                dt = datetime.fromisoformat(text)
-            except ValueError:
-                try:
-                    dt = parsedate_to_datetime(text)
-                except (TypeError, ValueError):
-                    dt = None
-            if dt is not None:
-                dt = dt.astimezone(timezone.utc) if dt.tzinfo else dt
-                parsed_date = dt.date()
-    if parsed_date is None:
-        return None
-    target = parsed_date - timedelta(days=1)
-    return f"{target.day:02d}-{_IMAP_MONTHS[target.month - 1]}-{target.year}"
-
-
-def _matching_folders(entries, flag, names, configured):
-    return [
-        e["name"] for e in entries
-        if flag in e["flags_norm"]
-        or e["name"].rsplit(e["delimiter"] or "/", 1)[-1].lower() in names
-        or e["name"] == configured
-    ]
 
 
 def mailbox(msg, field):
@@ -139,16 +96,10 @@ def imap_reply(provider, identity, aliases):
     token = normalized["message_id"]
     with provider._connect() as client:
         client.normalise_times = False  # Retain the UTC offset on INTERNALDATE.
-        entries, entries_from_cache = provider._folder_entries_with_source(client)
+        # Never cached: a new Sent or Drafts folder must be searched immediately.
+        entries = provider._folder_entries(client, force_refresh=True)
         try:
-            try:
-                source = provider._resolve_folder(entries, normalized["folder"])
-            except FolderNotFoundError:
-                if not entries_from_cache:
-                    raise
-                entries = provider._folder_entries(client, force_refresh=True)
-                entries_from_cache = False
-                source = provider._resolve_folder(entries, normalized["folder"])
+            source = provider._resolve_folder(entries, normalized["folder"])
             all_mail = source["name"].lower() != "inbox"
             if all_mail and not worker.is_all_mail_folder(
                     source["flags_raw"], source["name"]):
@@ -164,10 +115,7 @@ def imap_reply(provider, identity, aliases):
 
         if original_flags is None:
             return {"blocked": "partial"}
-        since = _since_date(_fetch_field(source_data, "INTERNALDATE"))
         criteria = ["OR", "HEADER", "In-Reply-To", token, "HEADER", "References", token]
-        if since:
-            criteria = ["SINCE", since, *criteria]
         gmail_thread = None
         if want_gmail_thrid:
             # Gmail may group messages even when a sibling reply doesn't cite
@@ -185,17 +133,17 @@ def imap_reply(provider, identity, aliases):
         elif all_mail and client.search(criteria):
             return {"blocked": "superseded"}
 
+        # Canonical All Mail and INBOX have different UIDs. Verify both by RFC ID.
         if all_mail:
-            # Canonical All Mail and INBOX have different UIDs. Verify both by RFC ID.
             provider._select(client, "INBOX", readonly=True)
-            id_criteria = ["HEADER", "Message-ID", token]
-            if since:
-                id_criteria = ["SINCE", since, *id_criteria]
-            matches = client.search(id_criteria)
-            if len(matches) != 1:
-                return {"blocked": "not_inbox"}
-            uid = matches[0]
+        matches = client.search(["HEADER", "Message-ID", token])
+        if len(matches) != 1:
+            return {"blocked": "not_inbox"}
+        uid = matches[0]
+        if all_mail:
             data = client.fetch([uid], ["RFC822.HEADER", "FLAGS", "INTERNALDATE"])[uid]
+        elif uid != normalized["uid"]:
+            return {"blocked": "identity"}
         else:
             data = source_data
 
@@ -224,11 +172,9 @@ def imap_reply(provider, identity, aliases):
             configured = provider._account.get(setting)
             if setting == "drafts_folder" and not configured:
                 configured = provider._account.get("draft_folder")
-            folders = _matching_folders(entries, flag, names, configured)
-            if (not folders or (configured and configured not in folders)) and entries_from_cache:
-                entries = provider._folder_entries(client, force_refresh=True)
-                entries_from_cache = False
-                folders = _matching_folders(entries, flag, names, configured)
+            folders = [e["name"] for e in entries if flag in e["flags_norm"] or
+                       e["name"].rsplit(e["delimiter"] or "/", 1)[-1].lower() in names
+                       or e["name"] == configured]
             if not folders or len(folders) > 4 or (configured and configured not in folders):
                 return {"blocked": "partial"}
             for folder in folders:
