@@ -112,13 +112,16 @@ def _configure_session_pool(session, pool_size):
     session.mount("http://", adapter)
 
 
+def _effective_push_concurrency():
+    fallback = max(1, int(GITHUB_INDEX_CONCURRENCY))
+    raw = GITHUB_MEMORY_PUSH_CONCURRENCY if GITHUB_MEMORY_PUSH_CONCURRENCY is not None else fallback
+    return max(1, int(raw))
+
+
 github_session = requests.Session()
 memory_session = requests.Session()
 _configure_session_pool(github_session, GITHUB_INDEX_CONCURRENCY)
-_configure_session_pool(
-    memory_session,
-    GITHUB_MEMORY_PUSH_CONCURRENCY if GITHUB_MEMORY_PUSH_CONCURRENCY is not None else GITHUB_INDEX_CONCURRENCY,
-)
+_configure_session_pool(memory_session, _effective_push_concurrency())
 if AGENTMEMORY_TOKEN:
     memory_session.headers.update({"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"})
 
@@ -942,10 +945,7 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
             return files_indexed
 
         blob_concurrency = max(1, int(GITHUB_INDEX_CONCURRENCY))
-        push_concurrency = max(
-            1,
-            int(GITHUB_MEMORY_PUSH_CONCURRENCY if GITHUB_MEMORY_PUSH_CONCURRENCY is not None else blob_concurrency),
-        )
+        push_concurrency = _effective_push_concurrency()
 
         if len(candidates) <= 1 or (blob_concurrency == 1 and push_concurrency == 1):
             for path, sha, file_state_key, previous_memory_id in candidates:
@@ -1184,6 +1184,79 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
     highest_updated_at = since_watermark
     scan_complete = True
     pagination_status = {"complete": False, "not_modified": False, "etag": None}
+    state_lock = threading.Lock()
+    stop_pushing = threading.Event()
+    push_concurrency = _effective_push_concurrency()
+    push_pool = None
+
+    def mark_pending_for(key):
+        with state_lock:
+            state[key] = {"updated_at": None, "memory_id": None, "pending": True}
+            try:
+                _append_pending_key(key)
+            except OSError as exc:
+                logger.warning(
+                    "Could not append pending key %s to sidecar (%s); falling back to immediate state flush",
+                    key,
+                    exc,
+                )
+                active_checkpointer.flush(force=True)
+
+    def apply_push_outcome(issue_id, issue_number, type_str, updated_at, raw_result):
+        nonlocal indexed, scan_complete
+        result = _normalize_push_result(raw_result)
+        if result is None:
+            scan_complete = False
+            return None
+        if result.status == PUSH_OK and result.memory_id:
+            with state_lock:
+                state[issue_id] = {"updated_at": updated_at, "memory_id": result.memory_id}
+                indexed += 1
+                if progress is not None:
+                    progress["discussions_indexed"] = progress.get("discussions_indexed", 0) + 1
+                active_checkpointer.mark_dirty()
+            return None
+        if result.status == PERMANENT_FAILURE:
+            scan_complete = False
+            with state_lock:
+                if state_is_pending(state.get(issue_id)):
+                    state.pop(issue_id, None)
+                    active_checkpointer.mark_dirty()
+                if failed_items is not None:
+                    failed_items.append(
+                        {"key": issue_id, "repo": repo_name, "number": issue_number, "error": result.error}
+                    )
+            logger.error(
+                "Skipping %s #%s in %s after permanent backend error: %s",
+                type_str,
+                issue_number,
+                repo_name,
+                result.error,
+            )
+            return None
+        return TransientWorkerError(
+            result.error or f"Transient memory backend error while indexing {issue_id}"
+        )
+
+    def push_issue_task(candidate):
+        issue_id, _issue_number, _type_str, title, content, metadata, _updated_at, previous_memory_id = candidate
+        if stop_pushing.is_set() or _shutdown_requested:
+            return _TASK_CANCELLED
+        raw_result = push_to_memory(
+            issue_id,
+            title,
+            content,
+            MEMORY_CATEGORY,
+            metadata,
+            settings["content_limit"],
+            memory_id=previous_memory_id,
+            on_before_remember=lambda key=issue_id: mark_pending_for(key),
+        )
+        normalized = _normalize_push_result(raw_result)
+        if normalized is not None and normalized.status not in (PUSH_OK, PERMANENT_FAILURE):
+            stop_pushing.set()
+        return raw_result
+
     try:
         for issues_page in github_api_iter_pages(
             issues_url,
@@ -1198,6 +1271,9 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
             if not isinstance(issues_page, list):
                 scan_complete = False
                 break
+
+            page_candidates = []
+            seen_page_issue_ids = set()
             for issue in issues_page:
                 if _shutdown_requested:
                     scan_complete = False
@@ -1206,6 +1282,9 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
                 updated_at = issue['updated_at']
                 if _is_newer_timestamp(updated_at, highest_updated_at):
                     highest_updated_at = updated_at
+                if issue_id in seen_page_issue_ids:
+                    continue
+                seen_page_issue_ids.add(issue_id)
                 previous = state.get(issue_id)
                 if previous is not None and not state_is_pending(previous) and state_marker(previous, "updated_at") == updated_at:
                     continue
@@ -1225,80 +1304,145 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
                     "url": issue['html_url'],
                     "github_updated_at": updated_at,
                 }
-
-                def mark_pending(key=issue_id):
-                    state[key] = {"updated_at": None, "memory_id": None, "pending": True}
-                    try:
-                        _append_pending_key(key)
-                    except OSError as exc:
-                        logger.warning(
-                            "Could not append pending key %s to sidecar (%s); falling back to immediate state flush",
-                            key,
-                            exc,
-                        )
-                        active_checkpointer.flush(force=True)
-
-                raw_result = push_to_memory(
-                    issue_id,
-                    f"{type_str} #{issue['number']} in {repo_name}",
-                    content,
-                    MEMORY_CATEGORY,
-                    metadata,
-                    settings["content_limit"],
-                    memory_id=state_memory_id(previous),
-                    on_before_remember=mark_pending,
-                )
-                result = _normalize_push_result(raw_result)
-                if result is None:
-                    scan_complete = False
-                    continue
-                if result.status == PUSH_OK and result.memory_id:
-                    state[issue_id] = {"updated_at": updated_at, "memory_id": result.memory_id}
-                    indexed += 1
-                    if progress is not None:
-                        progress["discussions_indexed"] = progress.get("discussions_indexed", 0) + 1
-                    active_checkpointer.mark_dirty()
-                elif result.status == PERMANENT_FAILURE:
-                    scan_complete = False
-                    if state_is_pending(state.get(issue_id)):
-                        state.pop(issue_id, None)
-                        active_checkpointer.mark_dirty()
-                    if failed_items is not None:
-                        failed_items.append(
-                            {"key": issue_id, "repo": repo_name, "number": issue['number'], "error": result.error}
-                        )
-                    logger.error(
-                        "Skipping %s #%s in %s after permanent backend error: %s",
-                        type_str,
+                page_candidates.append(
+                    (
+                        issue_id,
                         issue['number'],
-                        repo_name,
-                        result.error,
+                        type_str,
+                        f"{type_str} #{issue['number']} in {repo_name}",
+                        content,
+                        metadata,
+                        updated_at,
+                        state_memory_id(previous),
                     )
-                else:
-                    raise TransientWorkerError(
-                        result.error or f"Transient memory backend error while indexing {issue_id}"
+                )
+
+            if _shutdown_requested:
+                scan_complete = False
+                break
+
+            if not page_candidates:
+                continue
+
+            if len(page_candidates) <= 1 or push_concurrency == 1:
+                for candidate in page_candidates:
+                    if _shutdown_requested:
+                        scan_complete = False
+                        break
+                    issue_id, issue_number, type_str, title, content, metadata, updated_at, previous_memory_id = candidate
+                    raw_result = push_to_memory(
+                        issue_id,
+                        title,
+                        content,
+                        MEMORY_CATEGORY,
+                        metadata,
+                        settings["content_limit"],
+                        memory_id=previous_memory_id,
+                        on_before_remember=lambda key=issue_id: mark_pending_for(key),
+                    )
+                    transient_err = apply_push_outcome(issue_id, issue_number, type_str, updated_at, raw_result)
+                    if transient_err is not None:
+                        raise transient_err
+            else:
+                if push_pool is None:
+                    push_pool = concurrent.futures.ThreadPoolExecutor(max_workers=push_concurrency)
+
+                candidate_iter = iter(page_candidates)
+                exhausted = False
+                push_futures = {}
+                first_transient_error = None
+
+                while True:
+                    if _shutdown_requested:
+                        stop_pushing.set()
+                        scan_complete = False
+
+                    while (
+                        not exhausted
+                        and not stop_pushing.is_set()
+                        and not _shutdown_requested
+                        and len(push_futures) < push_concurrency
+                    ):
+                        try:
+                            candidate = next(candidate_iter)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        fut = push_pool.submit(push_issue_task, candidate)
+                        push_futures[fut] = candidate
+
+                    if not push_futures:
+                        break
+
+                    done, _ = concurrent.futures.wait(
+                        push_futures,
+                        return_when=concurrent.futures.FIRST_COMPLETED,
                     )
 
-            if not scan_complete and _shutdown_requested:
+                    for fut in done:
+                        candidate = push_futures.pop(fut)
+                        issue_id, issue_number, type_str, _title, _content, _metadata, updated_at, _previous_memory_id = candidate
+                        try:
+                            raw_result = fut.result()
+                        except TransientWorkerError as exc:
+                            stop_pushing.set()
+                            scan_complete = False
+                            if first_transient_error is None:
+                                first_transient_error = exc
+                            continue
+                        except Exception as exc:
+                            scan_complete = False
+                            logger.error(
+                                "Error pushing %s #%s in %s: %s",
+                                type_str,
+                                issue_number,
+                                repo_name,
+                                exc,
+                            )
+                            continue
+
+                        if raw_result is _TASK_CANCELLED:
+                            scan_complete = False
+                            continue
+
+                        transient_err = apply_push_outcome(issue_id, issue_number, type_str, updated_at, raw_result)
+                        if transient_err is not None:
+                            stop_pushing.set()
+                            scan_complete = False
+                            if first_transient_error is None:
+                                first_transient_error = transient_err
+
+                if stop_pushing.is_set() or _shutdown_requested or not exhausted:
+                    scan_complete = False
+                if first_transient_error is not None:
+                    raise first_transient_error
+
+            if _shutdown_requested:
+                scan_complete = False
                 break
 
         if _shutdown_requested or not pagination_status.get("complete", False):
             scan_complete = False
 
-        if scan_complete and highest_updated_at and state.get(watermark_key) != highest_updated_at:
-            state[watermark_key] = highest_updated_at
-            active_checkpointer.mark_dirty()
-
-        response_etag = pagination_status.get("etag")
-        if scan_complete and response_etag:
-            new_etag_entry = {"url": issues_url, "etag": response_etag}
-            if state.get(etag_key) != new_etag_entry:
-                state[etag_key] = new_etag_entry
+        with state_lock:
+            if scan_complete and highest_updated_at and state.get(watermark_key) != highest_updated_at:
+                state[watermark_key] = highest_updated_at
                 active_checkpointer.mark_dirty()
+
+            response_etag = pagination_status.get("etag")
+            if scan_complete and response_etag:
+                new_etag_entry = {"url": issues_url, "etag": response_etag}
+                if state.get(etag_key) != new_etag_entry:
+                    state[etag_key] = new_etag_entry
+                    active_checkpointer.mark_dirty()
 
         return indexed
     finally:
-        active_checkpointer.flush()
+        stop_pushing.set()
+        if push_pool is not None:
+            push_pool.shutdown(wait=True)
+        with state_lock:
+            active_checkpointer.flush()
 
 
 def run_cycle(settings=None, token=None):

@@ -491,7 +491,7 @@ def test_read_actions_use_constant_selects_and_skip_redundant_ddl(
         ("projects", {}, 3),
         ("timeline", {}, 4),
         ("timeline", {"person": "Person 000"}, 5),
-        ("opportunities", {}, 16),
+        ("opportunities", {}, 15),
     ]
     for action, base_args, max_selects in cases:
         res10, sel10, ddl10 = _trace_run(
@@ -937,7 +937,7 @@ def test_user_version_one_atlas_db_upgrades_to_v2_with_alias_covering_index(tmp_
     assert [person["name"] for person in people] == ["Riley"]
 
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == atlas._SCHEMA_VERSION
         indexes_after = {
             row[0]
             for row in db.execute(
@@ -1068,6 +1068,281 @@ def test_atlas_list_queries_use_composite_and_partial_indexes_without_temp_btree
             assert f"SCAN {table}" not in joined, f"{label}: {joined}"
             if label == "aliases_by_type_entity":
                 assert "sqlite_autoindex_aliases_1" not in joined, f"{label}: {joined}"
+
+
+def test_user_version_two_atlas_db_upgrades_to_v3_and_rebuilds_fts(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "v2_atlas.sqlite"
+    v2_schema = """
+      CREATE TABLE sources(
+        category TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
+        url TEXT, occurred_at TEXT NOT NULL, ingested_by TEXT NOT NULL, ingested_at TEXT NOT NULL,
+        PRIMARY KEY(category,id));
+      CREATE TABLE entities(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, name TEXT NOT NULL,
+        normalized TEXT NOT NULL, merged_into INTEGER REFERENCES entities(id),
+        created_from_category TEXT, created_from_id TEXT,
+        UNIQUE(type,normalized));
+      CREATE TABLE aliases(
+        type TEXT NOT NULL, normalized TEXT NOT NULL, alias TEXT NOT NULL,
+        entity_id INTEGER NOT NULL REFERENCES entities(id), PRIMARY KEY(type,normalized));
+      CREATE TABLE source_entities(
+        category TEXT NOT NULL, source_id TEXT NOT NULL, type TEXT NOT NULL,
+        entity_id INTEGER NOT NULL REFERENCES entities(id),
+        PRIMARY KEY(category,source_id,type,entity_id),
+        FOREIGN KEY(category,source_id) REFERENCES sources(category,id) ON DELETE CASCADE);
+      CREATE TABLE records(
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
+        occurred_at TEXT NOT NULL, created_by TEXT NOT NULL,
+        source_category TEXT, source_id TEXT,
+        FOREIGN KEY(source_category,source_id) REFERENCES sources(category,id) ON DELETE SET NULL);
+      CREATE TABLE record_entities(
+        record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+        type TEXT NOT NULL, entity_id INTEGER NOT NULL REFERENCES entities(id),
+        PRIMARY KEY(record_id,type,entity_id));
+      CREATE INDEX alias_entity ON aliases(entity_id);
+      CREATE INDEX alias_type_entity ON aliases(type, entity_id, alias COLLATE NOCASE, normalized);
+      CREATE INDEX linked_entity ON source_entities(entity_id,type);
+      CREATE INDEX sources_time ON sources(occurred_at);
+      CREATE INDEX records_time ON records(occurred_at);
+      CREATE INDEX record_linked_entity ON record_entities(entity_id,type);
+      CREATE INDEX records_source ON records(source_category,source_id);
+      CREATE INDEX entities_created_from ON entities(created_from_category,created_from_id);
+      CREATE INDEX records_kind_time ON records(kind, occurred_at DESC, id);
+      CREATE INDEX sources_category_time ON sources(category, occurred_at DESC, id);
+      CREATE INDEX entities_active_name ON entities(type, name COLLATE NOCASE) WHERE merged_into IS NULL;
+    """
+    with sqlite3.connect(path) as db:
+        db.executescript(v2_schema)
+        db.execute(
+            "INSERT INTO sources VALUES('documents','old-plan','Legacy roadmap','Plan to automate reporting','https://example.test/old','2024-01-15T00:00:00+00:00','alice','2024-01-15T00:00:00+00:00')"
+        )
+        db.execute(
+            "INSERT INTO records VALUES('rec-1','fact','Migration strategy','Strategy for Atlas rollout','2024-02-01T00:00:00+00:00','alice','documents','old-plan')"
+        )
+        db.execute("PRAGMA user_version = 2")
+
+    found = atlas.run(path, "bob", "opportunities", {"query": "Legacy roadmap"})["items"]
+    assert [item["id"] for item in found] == ["old-plan"]
+    assert found[0]["url"] == "https://example.test/old"
+    assert found[0]["ingested_by"] == "alice"
+
+    discovered = atlas.run(path, "bob", "opportunities", {"limit": 10})["items"]
+    assert {"old-plan", "rec-1"}.issubset({item["id"] for item in discovered})
+
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        db.execute("INSERT INTO sources_fts(sources_fts) VALUES('integrity-check')")
+        db.execute("INSERT INTO records_fts(records_fts) VALUES('integrity-check')")
+
+
+def test_opportunities_fts_syncs_on_upsert_and_forget(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "atlas_fts_sync.sqlite"
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "category": "documents",
+            "id": "doc-1",
+            "title": "Alpha_v1 plan",
+            "text": "Not or and near tokens work safely.",
+            "occurred_at": "2025-01-01",
+            "people": ["Riley"],
+            "projects": ["Atlas"],
+        },
+    )
+    assert [
+        item["id"]
+        for item in atlas.run(path, "one", "opportunities", {"query": "alpha_v1"})[
+            "items"
+        ]
+    ] == ["doc-1"]
+    assert [
+        item["id"]
+        for item in atlas.run(
+            path, "one", "opportunities", {"query": "not or and near"}
+        )["items"]
+    ] == ["doc-1"]
+
+    # Upsert updates title/text and refreshes FTS index.
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "category": "documents",
+            "id": "doc-1",
+            "title": "Beta_v2",
+            "text": "roadmap across boundary",
+            "occurred_at": "2025-01-01",
+            "people": ["Riley"],
+            "projects": ["Atlas"],
+        },
+    )
+    assert atlas.run(path, "one", "opportunities", {"query": "alpha_v1"})["items"] == []
+    hits = atlas.run(path, "one", "opportunities", {"query": "beta_v2 roadmap"})["items"]
+    assert [item["id"] for item in hits] == ["doc-1"]
+    # Cross-title/text phrase match ("beta_v2 roadmap") gets +1.0 bonus on top of 2 matched terms + entity bonuses.
+    assert hits[0]["score"] >= 3.0
+
+    # Forget removes from FTS index cleanly.
+    atlas.run(path, "one", "forget", {"category": "documents", "id": "doc-1"})
+    assert atlas.run(path, "one", "opportunities", {"query": "beta_v2"})["items"] == []
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO sources_fts(sources_fts) VALUES('integrity-check')")
+        db.execute("INSERT INTO records_fts(records_fts) VALUES('integrity-check')")
+
+
+def test_opportunities_uses_fts_without_table_scans_or_winner_reloads(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+
+    path = tmp_path / "atlas_opp_plan.sqlite"
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "category": "documents",
+            "id": "s1",
+            "title": "Atlas migration plan",
+            "text": "Need automation for reporting.",
+            "url": "https://example.test/s1",
+            "occurred_at": "2024-01-01",
+            "people": ["Riley"],
+            "projects": ["Atlas"],
+        },
+    )
+    atlas.run(
+        path,
+        "one",
+        "record",
+        {
+            "id": "r1",
+            "kind": "opportunity",
+            "title": "Reporting automation",
+            "text": "Atlas reporting roadmap proposal.",
+            "occurred_at": "2026-03-01",
+            "people": ["Morgan"],
+            "projects": ["Atlas"],
+            "source": {"category": "documents", "id": "s1"},
+        },
+    )
+
+    with sqlite3.connect(path) as db:
+        for sql, table in (
+            (
+                "SELECT r.id,r.kind,r.title,r.text,r.occurred_at,r.created_by,r.source_category,r.source_id "
+                "FROM records_fts f JOIN records r ON r.rowid=f.rowid "
+                "WHERE records_fts MATCH ? ORDER BY r.occurred_at DESC,r.id LIMIT 2000",
+                "records",
+            ),
+            (
+                "SELECT s.category,s.id,s.title,s.text,s.url,s.occurred_at,s.ingested_by "
+                "FROM sources_fts f JOIN sources s ON s.rowid=f.rowid "
+                "WHERE sources_fts MATCH ? ORDER BY s.occurred_at DESC,s.category,s.id LIMIT 2000",
+                "sources",
+            ),
+        ):
+            plan = [
+                row[3]
+                for row in db.execute(f"EXPLAIN QUERY PLAN {sql}", ('"plan"',)).fetchall()
+            ]
+            joined = " | ".join(plan)
+            assert f"SCAN {table}" not in joined, joined
+            assert "VIRTUAL TABLE INDEX" in joined, joined
+
+    for args in ({}, {"query": "Atlas reporting"}):
+        res, selects, ddl = _trace_run(monkeypatch, path, "one", "opportunities", args)
+        assert ddl == []
+        assert len(res["items"]) == 2
+        assert not any("LIKE" in sql.upper() for sql in selects), selects
+        # Winners must be hydrated from memory + entities lookup, never re-selecting records/sources by ID.
+        assert not any("FROM records WHERE id IN" in sql for sql in selects), selects
+        assert not any(
+            "FROM sources WHERE (category,id) IN" in sql for sql in selects
+        ), selects
+        # Verify hydrated fields match exact expected shape.
+        by_id = {item["id"]: item for item in res["items"]}
+        assert by_id["s1"]["url"] == "https://example.test/s1"
+        assert by_id["s1"]["ingested_by"] == "one"
+        assert by_id["s1"]["people"] == ["Riley"]
+        assert by_id["s1"]["projects"] == ["Atlas"]
+        assert by_id["r1"]["recorded_by"] == "one"
+        assert by_id["r1"]["source"] == {"category": "documents", "id": "s1"}
+        assert by_id["r1"]["people"] == ["Morgan"]
+        assert by_id["r1"]["projects"] == ["Atlas"]
+
+
+def test_run_ingest_batch_items_is_atomic_and_idempotent(tmp_path):
+    path = tmp_path / "atlas.sqlite"
+    batch = [
+        {
+            "category": "documents",
+            "id": "b1",
+            "title": "Plan A",
+            "text": "Riley owns Alpha.",
+            "occurred_at": "2026-03-01T00:00:00Z",
+            "people": ["Riley"],
+            "projects": ["Alpha"],
+        },
+        {
+            "category": "emails",
+            "id": "b2",
+            "title": "Plan B",
+            "text": "Morgan owns Beta.",
+            "occurred_at": "2026-03-02T00:00:00Z",
+            "people": ["Morgan"],
+            "projects": ["Beta"],
+        },
+    ]
+    first = atlas.run(path, "operator", "ingest", {"items": batch})
+    assert first == {"ingested": 2, "created": 2}
+    replay = atlas.run(path, "operator", "ingest", {"items": batch})
+    assert replay == {"ingested": 2, "created": 0}
+    assert atlas.run(path, "operator", "ingest", {"items": []}) == {
+        "ingested": 0,
+        "created": 0,
+    }
+
+    # Invalid item in a batch rolls back the entire transaction.
+    with pytest.raises(ValueError):
+        atlas.run(
+            path,
+            "operator",
+            "ingest",
+            {
+                "items": [
+                    {
+                        "category": "documents",
+                        "id": "b3",
+                        "title": "Valid",
+                        "text": "Should roll back",
+                    },
+                    {"category": "documents", "id": "b4"},
+                ]
+            },
+        )
+    sources = atlas.run(path, "operator", "sources", {})["items"]
+    assert {s["id"] for s in sources} == {"b1", "b2"}
+
+    # Non-list, non-dict items, and oversized batches are rejected.
+    with pytest.raises(ValueError):
+        atlas.run(path, "operator", "ingest", {"items": "not-a-list"})
+    with pytest.raises(ValueError):
+        atlas.run(path, "operator", "ingest", {"items": ["not-a-dict"]})
+    with pytest.raises(ValueError):
+        atlas.run(
+            path,
+            "operator",
+            "ingest",
+            {"items": [batch[0]] * (atlas.MAX_INGEST_ITEMS + 1)},
+        )
 
 
 
