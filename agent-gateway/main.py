@@ -928,7 +928,8 @@ class MemoryRecall(BaseModel):
             return None
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("recency_decay must be a positive number")
-        return float(value)
+        # Let Field convert: float() raises OverflowError (HTTP 500) on huge ints.
+        return value
 
     @field_validator("min_score", mode="before")
     @classmethod

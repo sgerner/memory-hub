@@ -5637,7 +5637,7 @@ class TestSearchRecencyDecayValidation(unittest.TestCase):
             ("/search", {"query": "hello", "category": "agent"}),
             ("/search-multi", {"query": "hello", "categories": ["agent"]}),
         ):
-            for invalid in (0, 0.0, -7.0, True, False, "7.0", ""):
+            for invalid in (0, 0.0, -7.0, True, False, "7.0", "", 10**400):
                 resp = client.post(
                     endpoint,
                     headers=headers,

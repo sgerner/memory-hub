@@ -1715,15 +1715,11 @@ def validate_document_max_chars(value: Any) -> Optional[int]:
     return value
 
 
-def validate_recency_decay(value: Any) -> Optional[float]:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+def validate_recency_decay(value: Any) -> Any:
+    if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
         raise ValueError("recency_decay must be a positive number")
-    numeric = float(value)
-    if not math.isfinite(numeric) or numeric <= 0.0:
-        raise ValueError("recency_decay must be a positive finite number")
-    return numeric
+    # Range and finiteness are Field constraints; float() would 500 on huge ints.
+    return value
 
 
 class SearchQuery(BaseModel):
@@ -1751,7 +1747,7 @@ class SearchQuery(BaseModel):
 
     @field_validator("recency_decay", mode="before")
     @classmethod
-    def recency_decay_is_valid(cls, value: Any) -> Optional[float]:
+    def recency_decay_is_valid(cls, value: Any) -> Any:
         return validate_recency_decay(value)
 
 class MultiSearchQuery(BaseModel):

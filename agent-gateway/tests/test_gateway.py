@@ -8069,7 +8069,7 @@ def test_recall_recency_decay_validation(monkeypatch):
     module.service.backend = backend
 
     with TestClient(module.app) as client:
-        for bad in (0, 0.0, -7.0, True, False, "7.0", "", "   "):
+        for bad in (0, 0.0, -7.0, True, False, "7.0", "", "   ", 10**400):
             resp = client.post(
                 "/v1/recall",
                 headers=headers,
