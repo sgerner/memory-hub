@@ -9308,3 +9308,45 @@ def test_derived_superseded_status_across_gateway_endpoints(monkeypatch):
         assert history_missing["items"][0]["lifecycle_status"] == "superseded"
         assert history_missing["items"][0]["lifecycle_reason"] == "Replaced by sup-current"
         assert "restored" not in history_missing["items"][0]["provenance"].lower()
+
+
+def test_purge_memory_propagates_404_via_backend_client(monkeypatch):
+    import json
+
+    module = app(monkeypatch)
+    seen_requests: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        seen_requests.append((request.url.path, body))
+        if request.url.path == "/delete" and body.get("id") == "999":
+            return httpx.Response(404, json={"detail": "Memory not found"})
+        if request.url.path == "/delete" and body.get("id") == "42":
+            return httpx.Response(200, json={"success": True})
+        return httpx.Response(500, json={"detail": "Unexpected request"})
+
+    module.backend.client = httpx.AsyncClient(
+        base_url="http://backend.test",
+        transport=httpx.MockTransport(handler),
+    )
+
+    admin_headers = {"Authorization": "Bearer admin-test"}
+    with TestClient(module.app) as client:
+        missing = client.delete("/v1/memories/agent/999", headers=admin_headers)
+        assert missing.status_code == 404
+        assert missing.json()["detail"] == "Memory not found"
+
+        purged = client.delete("/v1/memories/agent/42", headers=admin_headers)
+        assert purged.status_code == 200
+        assert purged.json() == {
+            "success": True,
+            "category": "agent",
+            "id": "42",
+            "status": "purged",
+        }
+
+    assert seen_requests == [
+        ("/delete", {"category": "agent", "id": "999"}),
+        ("/delete", {"category": "agent", "id": "42"}),
+    ]
+
