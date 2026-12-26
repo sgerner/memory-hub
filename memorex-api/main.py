@@ -5436,6 +5436,9 @@ def get_memory_endpoint(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+_HISTORY_SQL_INT_RE = re.compile(r"^-?[0-9]{1,10}$")
+
+
 def _history_linked_ref(
     current_category: str,
     metadata: Any,
@@ -5451,6 +5454,167 @@ def _history_linked_ref(
     raw_cat_val = metadata.get(category_key)
     raw_category = "" if raw_cat_val is None else str(raw_cat_val).strip()
     return (raw_category or current_category, raw_id)
+
+
+def _build_history_recursive_branch(
+    cte_name: str,
+    table_name: str,
+    category: str,
+    columns: set[str],
+    category_key: str,
+    id_key: str,
+    start_id: int,
+    hop_limit: int,
+) -> tuple[str, list[Any]]:
+    has_cat_col = category_key in columns
+    if has_cat_col:
+        col_list = f"id, {id_key}, {category_key}, hop, path"
+        base_cols = f"t.id, t.{id_key}, t.{category_key}"
+        cat_filter = f" AND TRIM(COALESCE(prev.{category_key}::text, '')) IN ('', %s)"
+    else:
+        col_list = f"id, {id_key}, hop, path"
+        base_cols = f"t.id, t.{id_key}"
+        cat_filter = ""
+
+    next_id_expr = (
+        f"CASE "
+        f"WHEN prev.{id_key} IS NOT NULL AND TRIM(prev.{id_key}::text) ~ '^-?[0-9]{{1,10}}$' "
+        f"THEN CASE "
+        f"WHEN TRIM(prev.{id_key}::text)::bigint BETWEEN -2147483648 AND 2147483647 "
+        f"THEN TRIM(prev.{id_key}::text)::int "
+        f"ELSE NULL END "
+        f"ELSE NULL END"
+    )
+    branch_sql = (
+        f"{cte_name}({col_list}) AS ("
+        f"SELECT {base_cols}, 0 AS hop, ARRAY[t.id] AS path "
+        f"FROM {table_name} t WHERE t.id = %s "
+        f"UNION ALL "
+        f"SELECT {base_cols}, prev.hop + 1, prev.path || t.id "
+        f"FROM {cte_name} prev "
+        f"JOIN {table_name} t ON t.id = ({next_id_expr}) "
+        f"WHERE prev.hop < %s{cat_filter} "
+        f"AND NOT (t.id = ANY(prev.path))"
+        f")"
+    )
+    params: list[Any] = [start_id, hop_limit]
+    if has_cat_col:
+        params.append(category)
+    return branch_sql, params
+
+
+def _build_bidirectional_history_cte(
+    table_name: str,
+    category: str,
+    columns: set[str],
+    metadata_sql: str,
+    start_id: int,
+    max_hops: int,
+    document_limit: int,
+) -> Optional[tuple[str, list[Any], bool, bool]]:
+    has_fwd = "superseded_by_id" in columns
+    has_bwd = "supersedes_id" in columns
+    if not has_fwd and not has_bwd:
+        return None
+
+    ctes: list[str] = []
+    combined_parts: list[str] = []
+    params: list[Any] = []
+    combined_params: list[Any] = []
+
+    if has_fwd:
+        fwd_sql, fwd_params = _build_history_recursive_branch(
+            "fwd",
+            table_name,
+            category,
+            columns,
+            "superseded_by_category",
+            "superseded_by_id",
+            start_id,
+            max_hops,
+        )
+        ctes.append(fwd_sql)
+        params.extend(fwd_params)
+        combined_parts.append(
+            "SELECT id, hop < %s AS explored_fwd, FALSE AS explored_bwd FROM fwd"
+        )
+        combined_params.append(max_hops)
+
+    if has_bwd:
+        bwd_sql, bwd_params = _build_history_recursive_branch(
+            "bwd",
+            table_name,
+            category,
+            columns,
+            "supersedes_category",
+            "supersedes_id",
+            start_id,
+            max_hops,
+        )
+        ctes.append(bwd_sql)
+        params.extend(bwd_params)
+        combined_parts.append(
+            "SELECT id, FALSE AS explored_fwd, hop < %s AS explored_bwd FROM bwd"
+        )
+        combined_params.append(max_hops)
+
+    all_ids_sql = (
+        "all_ids AS ("
+        "SELECT id, BOOL_OR(explored_fwd) AS explored_fwd, BOOL_OR(explored_bwd) AS explored_bwd "
+        f"FROM ({' UNION ALL '.join(combined_parts)}) combined "
+        "GROUP BY id"
+        ")"
+    )
+    ctes.append(all_ids_sql)
+    params.extend(combined_params)
+
+    query = (
+        f"WITH RECURSIVE {', '.join(ctes)} "
+        f"SELECT t.id, "
+        f"SUBSTRING(COALESCE(t.document, '') FROM 1 FOR %s) AS document, "
+        f"{metadata_sql}, "
+        f"a.explored_fwd, a.explored_bwd "
+        f"FROM all_ids a "
+        f"JOIN {table_name} t ON t.id = a.id"
+    )
+    params.append(document_limit)
+    return query, params, has_fwd, has_bwd
+
+
+def _build_unidirectional_history_cte(
+    table_name: str,
+    category: str,
+    columns: set[str],
+    metadata_sql: str,
+    start_id: int,
+    category_key: str,
+    id_key: str,
+    hop_limit: int,
+    document_limit: int,
+) -> Optional[tuple[str, list[Any]]]:
+    if hop_limit <= 0 or id_key not in columns:
+        return None
+    chain_sql, params = _build_history_recursive_branch(
+        "chain",
+        table_name,
+        category,
+        columns,
+        category_key,
+        id_key,
+        start_id,
+        hop_limit,
+    )
+    query = (
+        f"WITH RECURSIVE {chain_sql} "
+        f"SELECT t.id, "
+        f"SUBSTRING(COALESCE(t.document, '') FROM 1 FOR %s) AS document, "
+        f"{metadata_sql}, "
+        f"c.hop < %s AS explored "
+        f"FROM chain c "
+        f"JOIN {table_name} t ON t.id = c.id"
+    )
+    params.extend([document_limit, hop_limit])
+    return query, params
 
 
 @app.get("/memories/{category}/{memory_id}/history")
@@ -5533,12 +5697,37 @@ def get_memory_history_endpoint(
         with get_db_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("SET LOCAL statement_timeout = '4s'")
-                table_cache: Dict[str, Optional[tuple[str, str]]] = {}
+                table_cache: Dict[str, Optional[tuple[str, set[str], str]]] = {}
+                prefetched_rows: Dict[tuple[str, str], Dict[str, Any]] = {}
+                explored_edges: set[tuple[str, str, str]] = set()
 
-                def resolve_table(cat: str) -> Optional[tuple[str, str]]:
+                def _row_to_node(cat: str, row: Dict[str, Any]) -> Dict[str, Any]:
+                    return {
+                        "category": cat,
+                        "id": str(row["id"]),
+                        "document": row["document"],
+                        "metadata": row["metadata"] if isinstance(row["metadata"], dict) else {},
+                    }
+
+                def _evict_missing_table(cat: str, table_name: str) -> None:
+                    with schema_cache_lock:
+                        schema_cache.pop(table_name, None)
+                    table_cache[cat] = None
+                    conn.rollback()
+                    cur.execute("SET LOCAL statement_timeout = '4s'")
+
+                def resolve_table(cat: str) -> Optional[tuple[str, set[str], str]]:
                     if cat in table_cache:
                         return table_cache[cat]
                     table_name = table_for(cat)
+                    with schema_cache_lock:
+                        cached = schema_cache.get(table_name)
+                    if cached is not None and cached[0]:
+                        columns = cached[0]
+                        metadata_sql = metadata_projection_for_columns(columns, "t")
+                        entry = (table_name, columns, metadata_sql)
+                        table_cache[cat] = entry
+                        return entry
                     cur.execute("SELECT to_regclass(%s)", (table_name,))
                     reg_row = cur.fetchone()
                     reg_val = (
@@ -5551,7 +5740,7 @@ def get_memory_history_endpoint(
                         return None
                     columns = existing_columns(cur, table_name)
                     metadata_sql = metadata_projection_for_columns(columns, "t")
-                    entry = (table_name, metadata_sql)
+                    entry = (table_name, columns, metadata_sql)
                     table_cache[cat] = entry
                     return entry
 
@@ -5559,27 +5748,102 @@ def get_memory_history_endpoint(
                     resolved = resolve_table(cat)
                     if resolved is None:
                         return None
-                    table_name, metadata_sql = resolved
+                    table_name, _columns, metadata_sql = resolved
                     query = (
                         f"SELECT id, "
                         f"SUBSTRING(COALESCE(document, '') FROM 1 FOR %s) AS document, "
                         f"{metadata_sql} "
                         f"FROM {table_name} t WHERE id = %s LIMIT 1"
                     )
-                    cur.execute(query, (document_limit, parsed_id))
-                    row = cur.fetchone()
+                    try:
+                        cur.execute(query, (document_limit, parsed_id))
+                        row = cur.fetchone()
+                    except psycopg2.errors.UndefinedTable:
+                        _evict_missing_table(cat, table_name)
+                        return None
                     if not row:
                         return None
-                    return {
-                        "category": cat,
-                        "id": str(row["id"]),
-                        "document": row["document"],
-                        "metadata": row["metadata"] if isinstance(row["metadata"], dict) else {},
-                    }
+                    node = _row_to_node(cat, row)
+                    prefetched_rows[(cat, node["id"])] = node
+                    return node
+
+                def prefetch_bidirectional(cat: str, parsed_id: int) -> Optional[Dict[str, Any]]:
+                    resolved = resolve_table(cat)
+                    if resolved is None:
+                        return None
+                    table_name, columns, metadata_sql = resolved
+                    built = _build_bidirectional_history_cte(
+                        table_name,
+                        cat,
+                        columns,
+                        metadata_sql,
+                        parsed_id,
+                        max_hops,
+                        document_limit,
+                    )
+                    if built is None:
+                        return fetch_row(cat, parsed_id)
+                    query, params, has_fwd, has_bwd = built
+                    try:
+                        cur.execute(query, tuple(params))
+                        rows = cur.fetchall()
+                    except psycopg2.errors.UndefinedTable:
+                        _evict_missing_table(cat, table_name)
+                        return None
+                    for row in rows:
+                        node = _row_to_node(cat, row)
+                        node_id = node["id"]
+                        prefetched_rows[(cat, node_id)] = node
+                        if has_fwd and row.get("explored_fwd"):
+                            explored_edges.add((cat, node_id, "superseded_by_id"))
+                        if has_bwd and row.get("explored_bwd"):
+                            explored_edges.add((cat, node_id, "supersedes_id"))
+                    return prefetched_rows.get((cat, str(parsed_id)))
+
+                def prefetch_unidirectional(
+                    cat: str,
+                    parsed_id: int,
+                    category_key: str,
+                    id_key: str,
+                    remaining_steps: int,
+                ) -> Optional[Dict[str, Any]]:
+                    if remaining_steps <= 1:
+                        return fetch_row(cat, parsed_id)
+                    resolved = resolve_table(cat)
+                    if resolved is None:
+                        return None
+                    table_name, columns, metadata_sql = resolved
+                    built = _build_unidirectional_history_cte(
+                        table_name,
+                        cat,
+                        columns,
+                        metadata_sql,
+                        parsed_id,
+                        category_key,
+                        id_key,
+                        remaining_steps - 1,
+                        document_limit,
+                    )
+                    if built is None:
+                        return fetch_row(cat, parsed_id)
+                    query, params = built
+                    try:
+                        cur.execute(query, tuple(params))
+                        rows = cur.fetchall()
+                    except psycopg2.errors.UndefinedTable:
+                        _evict_missing_table(cat, table_name)
+                        return None
+                    for row in rows:
+                        node = _row_to_node(cat, row)
+                        node_id = node["id"]
+                        prefetched_rows[(cat, node_id)] = node
+                        if row.get("explored"):
+                            explored_edges.add((cat, node_id, id_key))
+                    return prefetched_rows.get((cat, str(parsed_id)))
 
                 if include_start or not has_link_hints:
                     parsed_start_id = parse_memory_id(memory_id)
-                    start_node = fetch_row(category, parsed_start_id)
+                    start_node = prefetch_bidirectional(category, parsed_start_id)
                     if start_node is None:
                         raise HTTPException(status_code=404, detail="Memory not found")
                     start_id = start_node["id"]
@@ -5643,7 +5907,23 @@ def get_memory_history_endpoint(
                         if normalized_key in visited:
                             dir_truncated = True
                             break
-                        nxt = fetch_row(next_cat, parsed_next_id)
+                        nxt = prefetched_rows.get(normalized_key)
+                        if nxt is None:
+                            if (
+                                next_cat == current["category"]
+                                and (current["category"], current["id"], id_key) in explored_edges
+                                and _HISTORY_SQL_INT_RE.fullmatch(next_raw_id)
+                            ):
+                                dir_broken_link = True
+                                break
+                            remaining_steps = budget - len(collected)
+                            nxt = prefetch_unidirectional(
+                                next_cat,
+                                parsed_next_id,
+                                category_key,
+                                id_key,
+                                remaining_steps,
+                            )
                         if nxt is None:
                             dir_broken_link = True
                             break
