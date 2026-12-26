@@ -123,6 +123,9 @@ class FakeCursor:
             self._result = {"to_regclass": exists}
             return
 
+        if normalized.startswith("SELECT pg_advisory_xact_lock"):
+            return
+
         if normalized.startswith("SELECT column_name FROM information_schema.columns"):
             table_name = values[0]
             table = self.conn.working_tables.get(table_name, {})
@@ -2184,6 +2187,31 @@ class DeleteItemTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 422)
         self.assertEqual(len(db.connections), 0)
         invalidate.assert_not_called()
+
+    def test_delete_keeps_neighbor_links_that_point_elsewhere(self):
+        def row(row_id, sup=None, by=None):
+            return {
+                "id": row_id,
+                "supersedes_category": "agent" if sup else None,
+                "supersedes_id": sup,
+                "superseded_by_category": "agent" if by else None,
+                "superseded_by_id": by,
+            }
+
+        # Row 3 claims rows 1 and 4 as neighbours; both really link elsewhere.
+        db = FakeTransactionalDB(
+            tables={"memory_agent": {1: row(1, by="2"), 2: row(2, sup="1"), 3: row(3, sup="1", by="4"), 4: row(4, sup="5")}}
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            api.delete_item(api.MemoryDelete(id="3", category="agent"), token="test")
+        self.assertEqual(db.committed_tables["memory_agent"][1]["superseded_by_id"], "2")
+        self.assertEqual(db.committed_tables["memory_agent"][4]["supersedes_id"], "5")
+        statements = [sql for sql, _ in db.connections[0].statements]
+        advisory = next(i for i, sql in enumerate(statements) if "pg_advisory_xact_lock" in sql)
+        self.assertLess(advisory, next(i for i, sql in enumerate(statements) if sql.endswith("FOR UPDATE")))
 
     def test_delete_legacy_table_without_supersession_columns(self):
         db = FakeTransactionalDB(

@@ -6426,6 +6426,8 @@ def delete_item(data: MemoryDelete, token: str = Depends(verify_token)):
                 ]
 
                 if link_cols:
+                    # Deleting adjacent records locks them in opposite order; serialize link repair.
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("memorex:delete-links",))
                     cur.execute(
                         f"SELECT {', '.join(link_cols)} FROM {table_name} WHERE id = %s FOR UPDATE",
                         (memory_id,),
@@ -6454,6 +6456,7 @@ def delete_item(data: MemoryDelete, token: str = Depends(verify_token)):
                     # order before issuing any updates.
                     table_exists_cache: dict[str, bool] = {table_name: True}
                     neighbor_exists: dict[tuple[str, int], bool] = {}
+                    neighbor_rows: dict[tuple[str, int], dict] = {}
                     neighbor_cols_map: dict[str, set[str]] = {table_name: cols}
                     candidate_refs = [ref for ref in (pred_ref, succ_ref) if ref is not None]
                     distinct_neighbors = sorted(
@@ -6468,14 +6471,26 @@ def delete_item(data: MemoryDelete, token: str = Depends(verify_token)):
                         if not table_exists_cache[n_table]:
                             neighbor_exists[(n_cat, n_id)] = False
                             continue
+                        if n_table not in neighbor_cols_map:
+                            neighbor_cols_map[n_table] = existing_columns(cur, n_table)
+                        back_cols = [
+                            col
+                            for col in (
+                                "supersedes_category",
+                                "supersedes_id",
+                                "superseded_by_category",
+                                "superseded_by_id",
+                            )
+                            if col in neighbor_cols_map[n_table]
+                        ]
                         cur.execute(
-                            f"SELECT id FROM {n_table} WHERE id = %s FOR UPDATE",
+                            f"SELECT {', '.join(['id', *back_cols])} FROM {n_table} WHERE id = %s FOR UPDATE",
                             (n_id,),
                         )
-                        if cur.fetchone() is not None:
+                        neighbor_row = cur.fetchone()
+                        if neighbor_row is not None:
                             neighbor_exists[(n_cat, n_id)] = True
-                            if n_table not in neighbor_cols_map:
-                                neighbor_cols_map[n_table] = existing_columns(cur, n_table)
+                            neighbor_rows[(n_cat, n_id)] = neighbor_row
                         else:
                             neighbor_exists[(n_cat, n_id)] = False
 
@@ -6490,7 +6505,15 @@ def delete_item(data: MemoryDelete, token: str = Depends(verify_token)):
                         else None
                     )
 
-                    if pred is not None:
+                    # Only rewrite a neighbour pointer that names the deleted record. A stray
+                    # one-sided link on the target must not erase the neighbour's real link.
+                    def points_back(ref: tuple[str, str, int], category_key: str, id_key: str) -> bool:
+                        back = _parse_supersession_link_ref(
+                            neighbor_rows[(ref[0], ref[2])], category_key, id_key, ref[0], (ref[0], ref[2])
+                        )
+                        return back is not None and (back[0], back[2]) == self_key
+
+                    if pred is not None and points_back(pred, "superseded_by_category", "superseded_by_id"):
                         pred_cat, pred_table, pred_id = pred
                         pred_cols = neighbor_cols_map.get(pred_table, set())
                         new_forward = succ if (succ is not None and (succ[0], succ[2]) != (pred_cat, pred_id)) else None
@@ -6517,7 +6540,7 @@ def delete_item(data: MemoryDelete, token: str = Depends(verify_token)):
                             if pred_cat not in touched_categories:
                                 touched_categories.append(pred_cat)
 
-                    if succ is not None:
+                    if succ is not None and points_back(succ, "supersedes_category", "supersedes_id"):
                         succ_cat, succ_table, succ_id = succ
                         succ_cols = neighbor_cols_map.get(succ_table, set())
                         new_backward = pred if (pred is not None and (pred[0], pred[2]) != (succ_cat, succ_id)) else None
