@@ -82,6 +82,9 @@ _POOL_MAX_IDLE_PER_KEY = 2
 _POOL_IDLE_TTL_SECONDS = 45.0
 _IMAP_POOL = {}
 _IMAP_POOL_LOCK = threading.Lock()
+_FOLDER_CACHE_TTL_SECONDS = 60.0
+_FOLDER_CACHE = {}
+_FOLDER_CACHE_LOCK = threading.Lock()
 
 
 def _close_imap_connection(ctx, client, entered):
@@ -98,6 +101,8 @@ def close_pooled_connections():
     with _IMAP_POOL_LOCK:
         to_close = [entry for bucket in _IMAP_POOL.values() for entry in bucket]
         _IMAP_POOL.clear()
+    with _FOLDER_CACHE_LOCK:
+        _FOLDER_CACHE.clear()
     for _last_used, client, ctx, entered in to_close:
         _close_imap_connection(ctx, client, entered)
 
@@ -114,6 +119,7 @@ __all__ = [
 ]
 
 _MAX_LIST_LIMIT = 50
+_MOVE_LOCATE_FETCH_BATCH_SIZE = 100
 _FETCH_ITEMS = ["RFC822.HEADER", "FLAGS", "INTERNALDATE"]
 _FLAG_MAP = {"seen": "\\Seen", "flagged": "\\Flagged"}
 _COPYUID_RE = re.compile(r"COPYUID\s+(\d+)\s+([\d:]+)\s+([\d:]+)")
@@ -322,6 +328,21 @@ class Provider:
 
     # -- connection ------------------------------------------------------
 
+    def _use_pool(self):
+        factory = _imap_client_factory()
+        open_client = getattr(worker, "open_imap_client", None)
+        return (
+            _REAL_IMAPCLIENT is not None
+            and factory is _REAL_IMAPCLIENT
+            and _REAL_OPEN_IMAP_CLIENT is not None
+            and open_client is _REAL_OPEN_IMAP_CLIENT
+        )
+
+    def _account_cache_key(self):
+        use_ssl = _parse_bool(self._account.get("ssl"), True)
+        pw_digest = hashlib.sha256(self._password.encode("utf-8")).hexdigest()
+        return (self._name, self._host, self._port, self._user, use_ssl, pw_digest)
+
     @contextlib.contextmanager
     def _connect(self):
         factory = _imap_client_factory()
@@ -331,16 +352,8 @@ class Provider:
         validate = getattr(worker, "validate_imap_host", None)
         timeout = float(getattr(worker, "IMAP_TIMEOUT_SECONDS", 30))
         use_ssl = _parse_bool(self._account.get("ssl"), True)
-        use_pool = (
-            _REAL_IMAPCLIENT is not None
-            and factory is _REAL_IMAPCLIENT
-            and _REAL_OPEN_IMAP_CLIENT is not None
-            and open_client is _REAL_OPEN_IMAP_CLIENT
-        )
-        pool_key = None
-        if use_pool:
-            pw_digest = hashlib.sha256(self._password.encode("utf-8")).hexdigest()
-            pool_key = (self._name, self._host, self._port, self._user, use_ssl, pw_digest)
+        use_pool = self._use_pool()
+        pool_key = self._account_cache_key() if use_pool else None
 
         ctx = client = None
         entered = False
@@ -472,7 +485,18 @@ class Provider:
             "message_id": message_id,
         }
 
-    def _folder_entries(self, client):
+    def _folder_entries_with_source(self, client, force_refresh=False, use_cache=False):
+        cache_enabled = bool(use_cache) and self._use_pool()
+        cache_key = self._account_cache_key() if cache_enabled else None
+        if cache_enabled and not force_refresh:
+            now = time.monotonic()
+            with _FOLDER_CACHE_LOCK:
+                cached = _FOLDER_CACHE.get(cache_key)
+                if cached is not None:
+                    cached_at, cached_entries = cached
+                    if _FOLDER_CACHE_TTL_SECONDS > 0 and now - cached_at < _FOLDER_CACHE_TTL_SECONDS:
+                        return list(cached_entries), True
+                    _FOLDER_CACHE.pop(cache_key, None)
         try:
             listed = client.list_folders()
             entries = []
@@ -491,7 +515,27 @@ class Provider:
             raise
         except Exception as error:
             raise ProviderError(self._sanitize(error)) from error
+        if cache_enabled and _FOLDER_CACHE_TTL_SECONDS > 0:
+            with _FOLDER_CACHE_LOCK:
+                _FOLDER_CACHE[cache_key] = (time.monotonic(), tuple(entries))
+        return entries, False
+
+    def _folder_entries(self, client, force_refresh=False, use_cache=False):
+        entries, _from_cache = self._folder_entries_with_source(
+            client, force_refresh=force_refresh, use_cache=use_cache)
         return entries
+
+    def _with_folder_entries(self, client, resolver):
+        entries, from_cache = self._folder_entries_with_source(
+            client, use_cache=True)
+        try:
+            return resolver(entries)
+        except (FolderNotFoundError, ArchiveNotConfiguredError):
+            if not from_cache:
+                raise
+        entries, _from_cache = self._folder_entries_with_source(
+            client, force_refresh=True, use_cache=True)
+        return resolver(entries)
 
     @staticmethod
     def _resolve_folder(entries, wanted):
@@ -646,26 +690,7 @@ class Provider:
             data = fetched.get(str(uid))
         if not isinstance(data, dict):
             return None
-        parse = getattr(worker, "parse_message_headers", None)
-        if callable(parse):
-            summary = parse(uid, data)
-        else:  # pragma: no cover - worker always provides the parser.
-            import email as _email
-            raw = data.get(b"RFC822.HEADER") or data.get("RFC822.HEADER") or b""
-            if isinstance(raw, str):
-                raw = raw.encode("utf-8", "ignore")
-            msg = _email.message_from_bytes(raw)
-            summary = {
-                "uid": uid,
-                "subject": _clean_str(msg.get("Subject", "")),
-                "from": _clean_str(msg.get("From")),
-                "message_id": _normalize_message_id(msg.get("Message-ID")),
-            }
-        flags_present = b"FLAGS" in data or "FLAGS" in data
-        flags = None
-        if flags_present:
-            raw_flags = data.get(b"FLAGS") if b"FLAGS" in data else data.get("FLAGS")
-            flags = [_clean_str(f).strip() for f in (raw_flags or [])]
+        summary, flags = self._fetch_one_from_data(uid, data)
         if include_raw:
             return summary, flags, data
         return summary, flags
@@ -719,7 +744,8 @@ class Provider:
 
         with self._connect() as client:
             try:
-                entry = self._resolve_folder(self._folder_entries(client), wanted)
+                entry = self._with_folder_entries(
+                    client, lambda entries: self._resolve_folder(entries, wanted))
                 folder_name = entry["name"]
                 validity, uidnext, exists = self._select_metadata(
                     client, folder_name, readonly=True)
@@ -769,8 +795,18 @@ class Provider:
         parse = getattr(worker, "parse_message_headers", None)
         if callable(parse):
             summary = parse(uid, data)
-        else:  # pragma: no cover
-            summary = {"uid": uid, "subject": "", "from": "", "message_id": ""}
+        else:  # pragma: no cover - worker always provides the parser.
+            import email as _email
+            raw = data.get(b"RFC822.HEADER") or data.get("RFC822.HEADER") or b""
+            if isinstance(raw, str):
+                raw = raw.encode("utf-8", "ignore")
+            msg = _email.message_from_bytes(raw)
+            summary = {
+                "uid": uid,
+                "subject": _clean_str(msg.get("Subject", "")),
+                "from": _clean_str(msg.get("From")),
+                "message_id": _normalize_message_id(msg.get("Message-ID")),
+            }
         flags_present = b"FLAGS" in data or "FLAGS" in data
         flags = None
         if flags_present:
@@ -796,8 +832,10 @@ class Provider:
 
         with self._connect() as client:
             try:
-                entry = self._resolve_folder(
-                    self._folder_entries(client), normalized["folder"])
+                entry = self._with_folder_entries(
+                    client,
+                    lambda entries: self._resolve_folder(entries, normalized["folder"]),
+                )
                 folder_name = entry["name"]
                 _summary, flags = self._verify_message(
                     client, normalized, folder_name, readonly=False)
@@ -843,9 +881,14 @@ class Provider:
         destination = _validate_folder_value(folder, "destination folder")
         with self._connect() as client:
             try:
-                entries = self._folder_entries(client)
-                source_entry = self._resolve_folder(entries, normalized["folder"])
-                dest_entry = self._resolve_folder(entries, destination)
+                entries, source_entry, dest_entry = self._with_folder_entries(
+                    client,
+                    lambda entries: (
+                        entries,
+                        self._resolve_folder(entries, normalized["folder"]),
+                        self._resolve_folder(entries, destination),
+                    ),
+                )
                 return self._move_on_client(
                     client, normalized, source_entry, dest_entry, entries)
             except ProviderError:
@@ -858,18 +901,22 @@ class Provider:
         normalized = self._normalize_identity(identity)
         with self._connect() as client:
             try:
-                entries = self._folder_entries(client)
-                source_entry = self._resolve_folder(entries, normalized["folder"])
-                if self._archive_folder is not None:
-                    dest_entry = self._resolve_folder(entries, self._archive_folder)
-                elif self._is_gmail(entries):
-                    dest_entry = self._find_all_mail(entries)
-                    if dest_entry is None:
+                def _resolve_archive(entries):
+                    source_entry = self._resolve_folder(entries, normalized["folder"])
+                    if self._archive_folder is not None:
+                        dest_entry = self._resolve_folder(entries, self._archive_folder)
+                    elif self._is_gmail(entries):
+                        dest_entry = self._find_all_mail(entries)
+                        if dest_entry is None:
+                            raise ArchiveNotConfiguredError(
+                                "Gmail All Mail folder not found for account")
+                    else:
                         raise ArchiveNotConfiguredError(
-                            "Gmail All Mail folder not found for account")
-                else:
-                    raise ArchiveNotConfiguredError(
-                        "archive_folder is not configured for account")
+                            "archive_folder is not configured for account")
+                    return entries, source_entry, dest_entry
+
+                entries, source_entry, dest_entry = self._with_folder_entries(
+                    client, _resolve_archive)
 
                 if source_entry["name"] == dest_entry["name"]:
                     if self._is_gmail(entries) and _is_all_mail(source_entry):
@@ -929,13 +976,15 @@ class Provider:
             raise InvalidIdentityError("destination folder is the source folder")
         self._validate_destination(dest_entry, entries)
 
-        # Verify source against the identity, then capture an optional
-        # destination UIDNEXT watermark without running SEARCH so a post-move
-        # UID can be mapped even when the server omits COPYUID.
-        self._verify_message(client, identity, source, readonly=True)
-        dest_watermark = self._destination_watermark(client, dest)
-        # Re-verify in the writable source selection immediately before moving.
+        # Verify source read-write against the identity, then capture an
+        # optional destination UIDNEXT watermark without running SEARCH so a
+        # post-move UID can be mapped even when the server omits COPYUID.
         self._verify_message(client, identity, source, readonly=False)
+        dest_watermark, selection_changed = self._destination_watermark(client, dest)
+        if selection_changed:
+            # _destination_watermark() fell back to selecting dest; re-verify
+            # in the writable source selection immediately before moving.
+            self._verify_message(client, identity, source, readonly=False)
 
         copyuid = None
         if self._has_move_capability(client):
@@ -986,12 +1035,38 @@ class Provider:
                     uidnext = self._selected_optional_int(
                         status, "UIDNEXT", minimum=1)
                     if validity is not None and uidnext is not None:
-                        return validity, uidnext
+                        return (validity, uidnext), False
             except Exception:
                 pass
         validity, uidnext, _exists = self._select_metadata(
             client, folder, readonly=True)
-        return validity, uidnext
+        return (validity, uidnext), True
+
+    def _match_candidates_by_message_id(self, client, candidates, message_id, seen):
+        unseen = []
+        for candidate in candidates:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            unseen.append(candidate)
+
+        matches = []
+        batch_size = max(1, int(_MOVE_LOCATE_FETCH_BATCH_SIZE))
+        for start in range(0, len(unseen), batch_size):
+            batch = unseen[start:start + batch_size]
+            fetched = client.fetch(batch, _FETCH_ITEMS)
+            if not isinstance(fetched, dict):
+                continue
+            for candidate in batch:
+                data = fetched.get(candidate)
+                if data is None:
+                    data = fetched.get(str(candidate))
+                if not isinstance(data, dict):
+                    continue
+                summary, _flags = self._fetch_one_from_data(candidate, data)
+                if _normalize_message_id(summary.get("message_id")) == message_id:
+                    matches.append(candidate)
+        return matches
 
     def _locate_moved_message(self, client, identity, dest, dest_watermark, copyuid):
         validity = self._select(client, dest, readonly=True)
@@ -1021,17 +1096,8 @@ class Provider:
                     client.search(["UID", f"{dest_before_uidnext}:*"]))
                 if uid >= dest_before_uidnext
             )
-            matches = []
-            for candidate in range_uids:
-                if candidate in seen:
-                    continue
-                seen.add(candidate)
-                fetched = self._fetch_one(client, candidate)
-                if fetched is None:
-                    continue
-                summary, _flags = fetched
-                if _normalize_message_id(summary.get("message_id")) == identity["message_id"]:
-                    matches.append(candidate)
+            matches = self._match_candidates_by_message_id(
+                client, range_uids, identity["message_id"], seen)
             if len(matches) == 1:
                 return matches[0], validity
             if len(matches) > 1:
@@ -1041,17 +1107,12 @@ class Provider:
 
         # Fallback when COPYUID and bounded UIDNEXT range did not yield a
         # unique match: HEADER-search the destination and verify by Message-ID.
-        header_matches = []
-        for candidate in self._search_by_message_id(client, identity):
-            if candidate in seen:
-                continue
-            seen.add(candidate)
-            fetched = self._fetch_one(client, candidate)
-            if fetched is None:
-                continue
-            summary, _flags = fetched
-            if _normalize_message_id(summary.get("message_id")) == identity["message_id"]:
-                header_matches.append(candidate)
+        header_matches = self._match_candidates_by_message_id(
+            client,
+            self._search_by_message_id(client, identity),
+            identity["message_id"],
+            seen,
+        )
         if len(header_matches) == 1:
             return header_matches[0], validity
         raise MoveMappingError(
