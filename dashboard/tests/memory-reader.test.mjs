@@ -1100,7 +1100,7 @@ test('reader view renders opt-in predecessor diff toggle, inline diff panel, and
 		attachmentsUnavailable: false,
 		historyStream: null,
 		comparePrevious: false,
-		previousComparison: null
+		comparisonStream: null
 	};
 
 	// Default view shows toggle link to ?compare=previous without rendering diff panel
@@ -1109,13 +1109,31 @@ test('reader view renders opt-in predecessor diff toggle, inline diff panel, and
 	assert.ok(defaultOut.body.includes('/memories/agent/mem-v2?compare=previous'), 'toggle links to ?compare=previous');
 	assert.ok(!defaultOut.body.includes('id="revision-diff-heading"'), 'default view omits diff panel');
 
+	// Pending comparison stream renders aria-busy loading placeholder without hiding current document
+	const pendingOut = render(ReaderPage, {
+		props: {
+			data: {
+				...baseData,
+				comparePrevious: true,
+				comparisonStream: new Promise(() => {})
+			},
+			form: null
+		}
+	});
+	assert.ok(pendingOut.body.includes('aria-busy="true"'), 'pending comparison marks section aria-busy');
+	assert.ok(pendingOut.body.includes('Loading comparison…'), 'pending comparison renders loading placeholder');
+	assert.ok(
+		pendingOut.body.includes('Rotate tokens every 30 days.'),
+		'current document renders immediately while comparison is streaming'
+	);
+
 	// Compare view renders inline diff panel with added/removed lines and Hide diff link
 	const compareOut = render(ReaderPage, {
 		props: {
 			data: {
 				...baseData,
 				comparePrevious: true,
-				previousComparison: {
+				comparisonStream: {
 					target: {
 						category: 'agent',
 						id: 'mem-v1',
@@ -1161,7 +1179,7 @@ test('reader view renders opt-in predecessor diff toggle, inline diff panel, and
 			data: {
 				...baseData,
 				comparePrevious: true,
-				previousComparison: {
+				comparisonStream: {
 					target: {
 						category: 'agent',
 						id: 'mem-v1',

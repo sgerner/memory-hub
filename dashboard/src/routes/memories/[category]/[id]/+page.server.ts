@@ -18,11 +18,13 @@ export const load: PageServerLoad = async ({ params, url, request }) => {
 		const isRead = method === 'GET' || method === 'HEAD';
 		// Form posts cannot stream, so skip the optional related lookup rather than wait for it.
 		const reader = await loadMemoryReader(get, params.category, params.id, url.searchParams, originals, isRead);
-		const historyStream =
-			!isRead && reader.historyStream
-				? await reader.historyStream
-				: reader.historyStream;
-		return { ...reader, historyStream, originals };
+		const [historyStream, comparisonStream] = !isRead
+			? await Promise.all([
+					reader.historyStream ?? Promise.resolve(null),
+					reader.comparisonStream ?? Promise.resolve(null)
+				])
+			: [reader.historyStream, reader.comparisonStream];
+		return { ...reader, historyStream, comparisonStream, originals };
 	} catch (cause) {
 		// Gateway errors (e.g. 404 for an unknown memory) keep their status.
 		if (isHttpError(cause)) throw cause;

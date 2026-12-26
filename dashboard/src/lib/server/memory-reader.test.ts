@@ -557,40 +557,145 @@ test('loadMemoryReader only fetches predecessor when ?compare=previous is set', 
 	// Default load does not fetch predecessor
 	const defaultData = await loadMemoryReader(get, 'agent', 'mem_v2', params());
 	assert.equal(defaultData.comparePrevious, false);
-	assert.equal(defaultData.previousComparison, null);
+	assert.equal(defaultData.comparisonStream, null);
 	assert.equal(requested.includes('/v1/memories/agent/mem_v1'), false);
 
-	// Opt-in ?compare=previous fetches predecessor and computes diff
+	// Opt-in ?compare=previous streams predecessor fetch and computes diff
 	requested.length = 0;
 	const compareData = await loadMemoryReader(get, 'agent', 'mem_v2', params('compare=previous'));
 	assert.equal(compareData.comparePrevious, true);
 	assert.ok(requested.includes('/v1/memories/agent/mem_v1'));
-	assert.equal(compareData.previousComparison?.unavailable, false);
-	assert.equal(compareData.previousComparison?.target.id, 'mem_v1');
-	assert.equal(compareData.previousComparison?.diff?.identical, false);
-	assert.equal(compareData.previousComparison?.diff?.addedCount, 1);
-	assert.equal(compareData.previousComparison?.diff?.removedCount, 1);
+	assert.ok(compareData.comparisonStream instanceof Promise, 'compare=previous should return a streamed comparison promise');
+	const comparison = await compareData.comparisonStream;
+	assert.equal(comparison.unavailable, false);
+	assert.equal(comparison.target.id, 'mem_v1');
+	assert.equal(comparison.diff?.identical, false);
+	assert.equal(comparison.diff?.addedCount, 1);
+	assert.equal(comparison.diff?.removedCount, 1);
 	assert.ok(
-		compareData.previousComparison?.diff?.lines.some(
+		comparison.diff?.lines.some(
 			(line) => line.kind === 'removed' && line.text === 'Rotate every 90 days.'
 		)
 	);
 	assert.ok(
-		compareData.previousComparison?.diff?.lines.some(
+		comparison.diff?.lines.some(
 			(line) => line.kind === 'added' && line.text === 'Rotate every 30 days.'
 		)
 	);
 });
 
-test('loadMemoryReader degrades gracefully when predecessor is missing or unavailable under ?compare=previous', async () => {
-	const requested: string[] = [];
+test('loadMemoryReader resolves before predecessor fetch settles under ?compare=previous', async () => {
+	let releasePredecessor!: () => void;
+	const predecessorGate = new Promise<void>((resolve) => {
+		releasePredecessor = resolve;
+	});
+
 	const get: GatewayGet = async <T>(path: string): Promise<T> => {
-		requested.push(path);
 		if (path.includes('/history')) {
-			return { items: [], requested_index: 0, broken_link: true } as T;
+			return { items: [], requested_index: 0, head: null } as T;
 		}
-		if (path === '/v1/memories/agent/mem_deleted') {
-			throw Object.assign(new Error('Not found'), { status: 404 });
+		if (path.includes('/related')) {
+			return { related_to: [], referenced_by: [], truncated: false } as T;
+		}
+		if (path === '/v1/memories/agent/mem_v1') {
+			await predecessorGate;
+			return {
+				category: 'agent',
+				id: 'mem_v1',
+				document: 'Rotate every 90 days.',
+				metadata: { lifecycle_status: 'archived' }
+			} as T;
+		}
+		return {
+			category: 'agent',
+			id: 'mem_v2',
+			document: 'Rotate every 30 days.',
+			metadata: {
+				lifecycle_status: 'active',
+				supersedes_category: 'agent',
+				supersedes_id: 'mem_v1'
+			}
+		} as T;
+	};
+
+	const data = await loadMemoryReader(get, 'agent', 'mem_v2', params('compare=previous'));
+	assert.equal(data.memory.document, 'Rotate every 30 days.');
+	assert.equal(data.comparePrevious, true);
+	assert.ok(data.comparisonStream instanceof Promise, 'comparisonStream should be a Promise');
+
+	let settled = false;
+	const tracked = data.comparisonStream.then((res) => {
+		settled = true;
+		return res;
+	});
+	await Promise.resolve();
+	assert.equal(settled, false, 'comparisonStream must not block loadMemoryReader before predecessor settles');
+
+	releasePredecessor();
+	const comparison = await tracked;
+	assert.equal(comparison.unavailable, false);
+	assert.equal(comparison.target.id, 'mem_v1');
+	assert.equal(comparison.diff?.addedCount, 1);
+	assert.equal(comparison.diff?.removedCount, 1);
+});
+
+test('loadMemoryReader degrades gracefully when predecessor is missing or unavailable under ?compare=previous', async () => {
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => {
+		unhandled.push(reason);
+	};
+	process.on('unhandledRejection', onUnhandled);
+
+	try {
+		const requested: string[] = [];
+		const get: GatewayGet = async <T>(path: string): Promise<T> => {
+			requested.push(path);
+			if (path.includes('/history')) {
+				return { items: [], requested_index: 0, broken_link: true } as T;
+			}
+			if (path === '/v1/memories/agent/mem_deleted') {
+				throw Object.assign(new Error('Not found'), { status: 404 });
+			}
+			return {
+				category: 'agent',
+				id: 'mem_v2',
+				document: 'Current body',
+				metadata: {
+					lifecycle_status: 'active',
+					supersedes_id: 'mem_deleted'
+				}
+			} as T;
+		};
+
+		const data = await loadMemoryReader(get, 'agent', 'mem_v2', params('compare=previous'));
+		assert.equal(data.memory.document, 'Current body');
+		assert.equal(data.comparePrevious, true);
+		assert.ok(data.comparisonStream instanceof Promise);
+		const comparison = await data.comparisonStream;
+		assert.equal(comparison.unavailable, true);
+		assert.equal(comparison.previous, null);
+		assert.equal(comparison.diff, null);
+		assert.equal(comparison.target.id, 'mem_deleted');
+		assert.ok(requested.includes('/v1/memories/agent/mem_deleted'));
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.deepEqual(unhandled, []);
+	} finally {
+		process.off('unhandledRejection', onUnhandled);
+	}
+});
+
+test('loadMemoryReader resolves mismatched predecessor response to unavailable inside comparisonStream', async () => {
+	const get: GatewayGet = async <T>(path: string): Promise<T> => {
+		if (path.includes('/history')) {
+			return { items: [], requested_index: 0, head: null } as T;
+		}
+		if (path === '/v1/memories/agent/mem_v1') {
+			return {
+				category: 'agent',
+				id: 'wrong_id',
+				document: 'Wrong document',
+				metadata: { lifecycle_status: 'archived' }
+			} as T;
 		}
 		return {
 			category: 'agent',
@@ -598,19 +703,18 @@ test('loadMemoryReader degrades gracefully when predecessor is missing or unavai
 			document: 'Current body',
 			metadata: {
 				lifecycle_status: 'active',
-				supersedes_id: 'mem_deleted'
+				supersedes_id: 'mem_v1'
 			}
 		} as T;
 	};
 
 	const data = await loadMemoryReader(get, 'agent', 'mem_v2', params('compare=previous'));
-	assert.equal(data.memory.document, 'Current body');
-	assert.equal(data.comparePrevious, true);
-	assert.equal(data.previousComparison?.unavailable, true);
-	assert.equal(data.previousComparison?.previous, null);
-	assert.equal(data.previousComparison?.diff, null);
-	assert.equal(data.previousComparison?.target.id, 'mem_deleted');
-	assert.ok(requested.includes('/v1/memories/agent/mem_deleted'));
+	assert.ok(data.comparisonStream instanceof Promise);
+	const comparison = await data.comparisonStream;
+	assert.equal(comparison.unavailable, true);
+	assert.equal(comparison.previous, null);
+	assert.equal(comparison.diff, null);
+	assert.equal(comparison.target.id, 'mem_v1');
 });
 
 test('loadMemoryReader ignores ?compare=previous when memory has no predecessor', async () => {
@@ -628,5 +732,5 @@ test('loadMemoryReader ignores ?compare=previous when memory has no predecessor'
 	const data = await loadMemoryReader(get, 'agent', 'mem_root', params('compare=previous'));
 	assert.deepEqual(requested, ['/v1/memories/agent/mem_root', '/v1/memories/agent/mem_root/related']);
 	assert.equal(data.comparePrevious, true);
-	assert.equal(data.previousComparison, null);
+	assert.equal(data.comparisonStream, null);
 });
