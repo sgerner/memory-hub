@@ -1428,6 +1428,13 @@ class ObsidianWorkerTests(unittest.TestCase):
         with patch.object(worker.session, "post", return_value=_FakeResponse(500, {"detail": "db error"})):
             self.assertFalse(worker.delete_from_memory("/tmp/obsidian/err.md", memory_id="42"))
 
+    def test_update_of_superseded_memory_is_not_a_failure(self):
+        response = _FakeResponse(409, {"detail": "already been superseded"})
+        with patch.object(worker.session, "post", return_value=response) as post:
+            result = worker.push_to_memory("/data/obsidian/a.md", "hello", 100.0, 1000, "42")
+        self.assertEqual((result.status, result.memory_id), (worker.PUSH_OK, "42"))
+        post.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

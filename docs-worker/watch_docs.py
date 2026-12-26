@@ -692,6 +692,10 @@ def push_to_memory(file_path, content, mtime, content_limit, memory_id=None, on_
             if status_code == 404:
                 logger.warning("Memory %s for %s not found; recreating via /remember", memory_id, filename)
                 memory_id = None
+            elif status_code == 409:
+                # Superseded memories are read-only. Retrying cannot succeed, so keep the replacement.
+                logger.warning("Memory %s for %s was superseded; leaving it unchanged", memory_id, filename)
+                return PushResult(PUSH_OK, str(memory_id), None)
             elif status_code >= 400:
                 detail = _response_error_detail(response, status_code)
                 classification = classify_http_status(status_code)
