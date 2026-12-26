@@ -6283,16 +6283,179 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
         logger.error(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
 
+def _parse_supersession_link_ref(
+    row: Dict[str, Any],
+    category_key: str,
+    id_key: str,
+    default_category: str,
+    self_key: tuple[str, int],
+) -> Optional[tuple[str, str, int]]:
+    raw_id = str(row.get(id_key) or "").strip()
+    if not raw_id:
+        return None
+    category = str(row.get(category_key) or "").strip() or default_category
+    try:
+        table_name = table_for(category)
+        parsed_id = parse_memory_id(raw_id)
+    except HTTPException:
+        return None
+    if (category, parsed_id) == self_key:
+        return None
+    return (category, table_name, parsed_id)
+
+
 @app.post("/delete")
 def delete_item(data: MemoryDelete, token: str = Depends(verify_token)):
     try:
+        table_name = table_for(data.category)
+        memory_id = parse_memory_id(data.id)
+        touched_categories: list[str] = [data.category]
         with get_db_connection() as conn:
-            table_name = table_for(data.category)
             with conn.cursor() as cur:
-                cur.execute(f"DELETE FROM {table_name} WHERE id = %s", [data.id])
+                cur.execute("SELECT to_regclass(%s)", (table_name,))
+                regclass_row = cur.fetchone()
+                if not regclass_row or not regclass_row["to_regclass"]:
+                    raise HTTPException(status_code=404, detail="Memory not found")
+
+                cols = existing_columns(cur, table_name)
+                link_cols = [
+                    col
+                    for col in (
+                        "supersedes_category",
+                        "supersedes_id",
+                        "superseded_by_category",
+                        "superseded_by_id",
+                    )
+                    if col in cols
+                ]
+
+                if link_cols:
+                    cur.execute(
+                        f"SELECT {', '.join(link_cols)} FROM {table_name} WHERE id = %s FOR UPDATE",
+                        (memory_id,),
+                    )
+                    target_row = cur.fetchone()
+                    if not target_row:
+                        raise HTTPException(status_code=404, detail="Memory not found")
+
+                    self_key = (data.category, memory_id)
+                    pred_ref = _parse_supersession_link_ref(
+                        target_row,
+                        "supersedes_category",
+                        "supersedes_id",
+                        data.category,
+                        self_key,
+                    )
+                    succ_ref = _parse_supersession_link_ref(
+                        target_row,
+                        "superseded_by_category",
+                        "superseded_by_id",
+                        data.category,
+                        self_key,
+                    )
+
+                    # Verify neighbor tables and lock distinct neighbor rows in deterministic
+                    # order before issuing any updates.
+                    table_exists_cache: dict[str, bool] = {table_name: True}
+                    neighbor_exists: dict[tuple[str, int], bool] = {}
+                    neighbor_cols_map: dict[str, set[str]] = {table_name: cols}
+                    candidate_refs = [ref for ref in (pred_ref, succ_ref) if ref is not None]
+                    distinct_neighbors = sorted(
+                        {(ref[1], ref[2], ref[0]) for ref in candidate_refs},
+                        key=lambda item: (item[0], item[1]),
+                    )
+                    for n_table, n_id, n_cat in distinct_neighbors:
+                        if n_table not in table_exists_cache:
+                            cur.execute("SELECT to_regclass(%s)", (n_table,))
+                            n_reg = cur.fetchone()
+                            table_exists_cache[n_table] = bool(n_reg and n_reg["to_regclass"])
+                        if not table_exists_cache[n_table]:
+                            neighbor_exists[(n_cat, n_id)] = False
+                            continue
+                        cur.execute(
+                            f"SELECT id FROM {n_table} WHERE id = %s FOR UPDATE",
+                            (n_id,),
+                        )
+                        if cur.fetchone() is not None:
+                            neighbor_exists[(n_cat, n_id)] = True
+                            if n_table not in neighbor_cols_map:
+                                neighbor_cols_map[n_table] = existing_columns(cur, n_table)
+                        else:
+                            neighbor_exists[(n_cat, n_id)] = False
+
+                    pred = (
+                        pred_ref
+                        if pred_ref is not None and neighbor_exists.get((pred_ref[0], pred_ref[2]), False)
+                        else None
+                    )
+                    succ = (
+                        succ_ref
+                        if succ_ref is not None and neighbor_exists.get((succ_ref[0], succ_ref[2]), False)
+                        else None
+                    )
+
+                    if pred is not None:
+                        pred_cat, pred_table, pred_id = pred
+                        pred_cols = neighbor_cols_map.get(pred_table, set())
+                        new_forward = succ if (succ is not None and (succ[0], succ[2]) != (pred_cat, pred_id)) else None
+                        if (
+                            new_forward is not None
+                            and new_forward[0] != pred_cat
+                            and "superseded_by_category" not in pred_cols
+                        ):
+                            new_forward = None
+                        pred_sets: list[str] = []
+                        pred_vals: list[Any] = []
+                        if "superseded_by_id" in pred_cols:
+                            pred_sets.append("superseded_by_id = %s")
+                            pred_vals.append(str(new_forward[2]) if new_forward is not None else None)
+                        if "superseded_by_category" in pred_cols:
+                            pred_sets.append("superseded_by_category = %s")
+                            pred_vals.append(new_forward[0] if new_forward is not None else None)
+                        if pred_sets:
+                            pred_vals.append(pred_id)
+                            cur.execute(
+                                f"UPDATE {pred_table} SET {', '.join(pred_sets)} WHERE id = %s",
+                                pred_vals,
+                            )
+                            if pred_cat not in touched_categories:
+                                touched_categories.append(pred_cat)
+
+                    if succ is not None:
+                        succ_cat, succ_table, succ_id = succ
+                        succ_cols = neighbor_cols_map.get(succ_table, set())
+                        new_backward = pred if (pred is not None and (pred[0], pred[2]) != (succ_cat, succ_id)) else None
+                        if (
+                            new_backward is not None
+                            and new_backward[0] != succ_cat
+                            and "supersedes_category" not in succ_cols
+                        ):
+                            new_backward = None
+                        succ_sets: list[str] = []
+                        succ_vals: list[Any] = []
+                        if "supersedes_id" in succ_cols:
+                            succ_sets.append("supersedes_id = %s")
+                            succ_vals.append(str(new_backward[2]) if new_backward is not None else None)
+                        if "supersedes_category" in succ_cols:
+                            succ_sets.append("supersedes_category = %s")
+                            succ_vals.append(new_backward[0] if new_backward is not None else None)
+                        if succ_sets:
+                            succ_vals.append(succ_id)
+                            cur.execute(
+                                f"UPDATE {succ_table} SET {', '.join(succ_sets)} WHERE id = %s",
+                                succ_vals,
+                            )
+                            if succ_cat not in touched_categories:
+                                touched_categories.append(succ_cat)
+
+                cur.execute(f"DELETE FROM {table_name} WHERE id = %s", (memory_id,))
+                if cur.rowcount == 0:
+                    raise HTTPException(status_code=404, detail="Memory not found")
             conn.commit()
-        invalidate_search_cache(data.category)
+        invalidate_search_cache(touched_categories)
         return {"success": True}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /delete: {e}")
         traceback.print_exc()

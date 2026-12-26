@@ -538,6 +538,9 @@ def delete_from_memory(file_path, memory_id=None):
                 json={"category": MEMORY_CATEGORY, "id": str(results[0]["id"])},
                 timeout=10,
             )
+        if getattr(response, "status_code", None) == 404:
+            logger.info("Memory for %s already deleted (HTTP 404)", os.path.basename(file_path))
+            return True
         response.raise_for_status()
         logger.info("Deleted %s from memory", os.path.basename(file_path))
         return True

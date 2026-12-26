@@ -189,6 +189,19 @@ class FakeCursor:
             self._result = {"id": new_id}
             return
 
+        if normalized.startswith("DELETE FROM "):
+            if self.conn.db.fail_on == "DELETE":
+                raise RuntimeError("Simulated DELETE failure")
+            table_name = normalized.split()[2]
+            row_id = values[0]
+            table = self.conn.working_tables.get(table_name, {})
+            if row_id in table:
+                del table[row_id]
+                self.rowcount = 1
+            else:
+                self.rowcount = 0
+            return
+
         raise AssertionError(f"Unexpected SQL: {normalized}")
 
     def fetchone(self):
@@ -1733,6 +1746,384 @@ class SupersedeTests(unittest.TestCase):
                 self.assertEqual(db.committed_tables["memory_agent"][7]["lifecycle_status"], expected_status)
                 self.assertEqual(db.committed_tables["memory_agent"][7]["superseded_by_id"], "100")
                 invalidate.assert_called_once()
+
+
+class DeleteItemTests(unittest.TestCase):
+    def setUp(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
+
+    def tearDown(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
+
+    def test_delete_returns_404_when_table_missing(self):
+        db = FakeTransactionalDB(tables={})
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.delete_item(api.MemoryDelete(id="1", category="agent"), token="test")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(ctx.exception.detail, "Memory not found")
+        self.assertEqual(db.connections[0].rollback_count, 1)
+        invalidate.assert_not_called()
+
+    def test_delete_returns_404_when_id_missing(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    1: {
+                        "id": 1,
+                        "document": "existing",
+                        "lifecycle_status": "active",
+                        "supersedes_category": None,
+                        "supersedes_id": None,
+                        "superseded_by_category": None,
+                        "superseded_by_id": None,
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.delete_item(api.MemoryDelete(id="999", category="agent"), token="test")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(ctx.exception.detail, "Memory not found")
+        self.assertIn(1, db.committed_tables["memory_agent"])
+        self.assertEqual(db.connections[0].rollback_count, 1)
+        invalidate.assert_not_called()
+
+    def test_delete_returns_404_on_invalid_id(self):
+        db = FakeTransactionalDB(
+            tables={"memory_agent": {1: {"id": 1, "document": "existing"}}}
+        )
+        for bad_id in ("not-a-number", "", "99999999999999999999"):
+            with self.subTest(bad_id=bad_id):
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "invalidate_search_cache") as invalidate,
+                ):
+                    with self.assertRaises(api.HTTPException) as ctx:
+                        api.delete_item(api.MemoryDelete(id=bad_id, category="agent"), token="test")
+                self.assertEqual(ctx.exception.status_code, 404)
+                self.assertEqual(ctx.exception.detail, "Memory not found")
+                invalidate.assert_not_called()
+        self.assertEqual(len(db.connections), 0)
+
+    def test_delete_returns_422_on_invalid_category(self):
+        db = FakeTransactionalDB(tables={})
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.delete_item(api.MemoryDelete(id="1", category="nonexistent_cat"), token="test")
+        self.assertEqual(ctx.exception.status_code, 422)
+        self.assertEqual(len(db.connections), 0)
+        invalidate.assert_not_called()
+
+    def test_delete_legacy_table_without_supersession_columns(self):
+        db = FakeTransactionalDB(
+            tables={"memory_agent": {1: {"id": 1, "document": "legacy row", "lifecycle_status": "active"}}}
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.delete_item(api.MemoryDelete(id="1", category="agent"), token="test")
+            self.assertEqual(result, {"success": True})
+            self.assertNotIn(1, db.committed_tables["memory_agent"])
+            invalidate.assert_called_once_with(["agent"])
+
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.delete_item(api.MemoryDelete(id="1", category="agent"), token="test")
+            self.assertEqual(ctx.exception.status_code, 404)
+
+    def test_delete_head_clears_predecessor_and_allows_restore(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    1: {
+                        "id": 1,
+                        "document": "v1",
+                        "lifecycle_status": "archived",
+                        "supersedes_category": None,
+                        "supersedes_id": None,
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "2",
+                    },
+                    2: {
+                        "id": 2,
+                        "document": "v2",
+                        "lifecycle_status": "active",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "1",
+                        "superseded_by_category": None,
+                        "superseded_by_id": None,
+                    },
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.delete_item(api.MemoryDelete(id="2", category="agent"), token="test")
+            self.assertEqual(result, {"success": True})
+            self.assertNotIn(2, db.committed_tables["memory_agent"])
+            pred = db.committed_tables["memory_agent"][1]
+            self.assertIsNone(pred["superseded_by_id"])
+            self.assertIsNone(pred["superseded_by_category"])
+            # Predecessor lifecycle_status must remain unchanged on delete.
+            self.assertEqual(pred["lifecycle_status"], "archived")
+            invalidate.assert_called_once_with(["agent"])
+
+            # Predecessor can now be restored without 409 Conflict.
+            restore_result = api.update(
+                api.MemoryUpdate(
+                    id="1",
+                    category="agent",
+                    metadata={"lifecycle_status": "active", "restore_reason": "head purged"},
+                ),
+                token="test",
+            )
+            self.assertEqual(restore_result, {"success": True, "embedding_queued": False})
+            self.assertEqual(db.committed_tables["memory_agent"][1]["lifecycle_status"], "active")
+
+    def test_delete_root_clears_successor_backward_link(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    1: {
+                        "id": 1,
+                        "document": "v1",
+                        "lifecycle_status": "archived",
+                        "supersedes_category": None,
+                        "supersedes_id": None,
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "2",
+                    },
+                    2: {
+                        "id": 2,
+                        "document": "v2",
+                        "lifecycle_status": "active",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "1",
+                        "superseded_by_category": None,
+                        "superseded_by_id": None,
+                    },
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.delete_item(api.MemoryDelete(id="1", category="agent"), token="test")
+        self.assertEqual(result, {"success": True})
+        self.assertNotIn(1, db.committed_tables["memory_agent"])
+        succ = db.committed_tables["memory_agent"][2]
+        self.assertIsNone(succ["supersedes_id"])
+        self.assertIsNone(succ["supersedes_category"])
+        self.assertEqual(succ["lifecycle_status"], "active")
+        invalidate.assert_called_once_with(["agent"])
+
+    def test_delete_middle_splices_predecessor_and_successor(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    1: {
+                        "id": 1,
+                        "document": "v1",
+                        "lifecycle_status": "archived",
+                        "supersedes_category": None,
+                        "supersedes_id": None,
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "2",
+                    },
+                    2: {
+                        "id": 2,
+                        "document": "v2",
+                        "lifecycle_status": "archived",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "1",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "3",
+                    },
+                    3: {
+                        "id": 3,
+                        "document": "v3",
+                        "lifecycle_status": "active",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "2",
+                        "superseded_by_category": None,
+                        "superseded_by_id": None,
+                    },
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.delete_item(api.MemoryDelete(id="2", category="agent"), token="test")
+        self.assertEqual(result, {"success": True})
+        self.assertNotIn(2, db.committed_tables["memory_agent"])
+        self.assertEqual(db.committed_tables["memory_agent"][1]["superseded_by_id"], "3")
+        self.assertEqual(db.committed_tables["memory_agent"][1]["superseded_by_category"], "agent")
+        self.assertEqual(db.committed_tables["memory_agent"][3]["supersedes_id"], "1")
+        self.assertEqual(db.committed_tables["memory_agent"][3]["supersedes_category"], "agent")
+        invalidate.assert_called_once_with(["agent"])
+
+    def test_delete_cross_category_middle_splices_and_invalidates_all_categories(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_documents": {
+                    1: {
+                        "id": 1,
+                        "document": "doc v1",
+                        "lifecycle_status": "archived",
+                        "supersedes_category": None,
+                        "supersedes_id": None,
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "2",
+                    }
+                },
+                "memory_agent": {
+                    2: {
+                        "id": 2,
+                        "document": "agent v2",
+                        "lifecycle_status": "archived",
+                        "supersedes_category": "documents",
+                        "supersedes_id": "1",
+                        "superseded_by_category": "code",
+                        "superseded_by_id": "3",
+                    }
+                },
+                "memory_code": {
+                    3: {
+                        "id": 3,
+                        "document": "code v3",
+                        "lifecycle_status": "active",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "2",
+                        "superseded_by_category": None,
+                        "superseded_by_id": None,
+                    }
+                },
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.delete_item(api.MemoryDelete(id="2", category="agent"), token="test")
+            self.assertEqual(result, {"success": True})
+            self.assertNotIn(2, db.committed_tables["memory_agent"])
+            self.assertEqual(db.committed_tables["memory_documents"][1]["superseded_by_category"], "code")
+            self.assertEqual(db.committed_tables["memory_documents"][1]["superseded_by_id"], "3")
+            self.assertEqual(db.committed_tables["memory_code"][3]["supersedes_category"], "documents")
+            self.assertEqual(db.committed_tables["memory_code"][3]["supersedes_id"], "1")
+            invalidate.assert_called_once()
+            invalidated = invalidate.call_args.args[0]
+            self.assertEqual(set(invalidated), {"agent", "documents", "code"})
+
+            # Now purge code/3 (new head) and verify documents/1 becomes restorable.
+            api.delete_item(api.MemoryDelete(id="3", category="code"), token="test")
+            self.assertIsNone(db.committed_tables["memory_documents"][1]["superseded_by_id"])
+            self.assertIsNone(db.committed_tables["memory_documents"][1]["superseded_by_category"])
+            restore_res = api.update(
+                api.MemoryUpdate(
+                    id="1",
+                    category="documents",
+                    metadata={"lifecycle_status": "active"},
+                ),
+                token="test",
+            )
+            self.assertEqual(restore_res, {"success": True, "embedding_queued": False})
+            self.assertEqual(db.committed_tables["memory_documents"][1]["lifecycle_status"], "active")
+
+    def test_delete_with_missing_neighbor_clears_surviving_pointer(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    1: {
+                        "id": 1,
+                        "document": "v1",
+                        "lifecycle_status": "archived",
+                        "supersedes_category": None,
+                        "supersedes_id": None,
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "2",
+                    },
+                    2: {
+                        "id": 2,
+                        "document": "v2",
+                        "lifecycle_status": "archived",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "1",
+                        "superseded_by_category": "code",
+                        "superseded_by_id": "999",
+                    },
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.delete_item(api.MemoryDelete(id="2", category="agent"), token="test")
+        self.assertEqual(result, {"success": True})
+        self.assertNotIn(2, db.committed_tables["memory_agent"])
+        self.assertIsNone(db.committed_tables["memory_agent"][1]["superseded_by_id"])
+        self.assertIsNone(db.committed_tables["memory_agent"][1]["superseded_by_category"])
+        invalidate.assert_called_once_with(["agent"])
+
+    def test_delete_corrupted_two_cycle_clears_pointers_without_self_link(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    1: {
+                        "id": 1,
+                        "document": "node A",
+                        "lifecycle_status": "archived",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "2",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "2",
+                    },
+                    2: {
+                        "id": 2,
+                        "document": "node B",
+                        "lifecycle_status": "archived",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "1",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "1",
+                    },
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.delete_item(api.MemoryDelete(id="2", category="agent"), token="test")
+        self.assertEqual(result, {"success": True})
+        self.assertNotIn(2, db.committed_tables["memory_agent"])
+        node_a = db.committed_tables["memory_agent"][1]
+        self.assertIsNone(node_a["superseded_by_id"])
+        self.assertIsNone(node_a["superseded_by_category"])
+        self.assertIsNone(node_a["supersedes_id"])
+        self.assertIsNone(node_a["supersedes_category"])
+        invalidate.assert_called_once_with(["agent"])
 
 
 if __name__ == "__main__":
