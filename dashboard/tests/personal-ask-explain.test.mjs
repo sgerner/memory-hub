@@ -53,6 +53,76 @@ globalThis.fetch = async (input, init) => {
 		const body = JSON.parse(String(init?.body || '{}'));
 		const args = body.args || {};
 		const hasExplain = Object.hasOwn(args, 'explain');
+		if (args.query === 'rerank-stage-case') {
+			return new Response(JSON.stringify({
+				id: 'imp-rerank-stage',
+				results: [
+					{
+						category: 'code',
+						id: 'rr1',
+						summary: 'Reranked with recency decay applied',
+						provenance: 'repo: acme/api:src/rank.ts',
+						recorded_at: '2026-12-02',
+						explanation: {
+							matched_via: 'hybrid',
+							vector_score: 0.81,
+							text_score: 0.67,
+							recency_multiplier: 0.91,
+							hybrid_score: 0.76,
+							cross_encoder_score: 2.45,
+							rerank_score: 0.838,
+							ranked_by: 'cross_encoder_recency'
+						}
+					},
+					{
+						category: 'agent',
+						id: 'rr2',
+						summary: 'Raw negative logit fallback without normalized rerank_score',
+						provenance: 'agent: ops-review',
+						recorded_at: '2026-12-01',
+						explanation: {
+							matched_via: 'vector',
+							vector_score: 0.55,
+							text_score: 0,
+							recency_multiplier: 1,
+							hybrid_score: 0.55,
+							cross_encoder_score: -1.75,
+							rerank_score: null,
+							ranked_by: 'cross_encoder'
+						}
+					},
+					{
+						category: 'obsidian',
+						id: 'rr3',
+						summary: 'Grounding coverage ranked hit',
+						provenance: 'file: notes/grounding.md',
+						recorded_at: '2026-11-30',
+						explanation: {
+							matched_via: 'lexical',
+							vector_score: 0,
+							text_score: 0.51,
+							recency_multiplier: 1,
+							hybrid_score: 0.51,
+							cross_encoder_score: null,
+							rerank_score: null,
+							ranked_by: 'grounding_coverage',
+							grounded: true,
+							grounding_coverage: 1
+						}
+					}
+				],
+				bytes: 640,
+				depth: 2,
+				explanation: {
+					reranker_applied: true,
+					cache_hit: false,
+					latency_ms: 96
+				}
+			}), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
 		if (args.query === 'fallback-grounding-case') {
 			return new Response(JSON.stringify({
 				id: 'imp-fallback',
@@ -345,6 +415,29 @@ test('Personal Hub Ask renders provenance by default, forwards opt-in explain, a
 	);
 	assert.match(explainHtml, /0\.842/, 'renders vector score inside breakdown');
 	assert.match(explainHtml, /0\.914/, 'renders cross-encoder score inside breakdown');
+	assert.match(explainHtml, /Ranked by/, 'renders Ranked by label in score breakdown');
+	assert.match(explainHtml, /Cross-encoder/, 'renders Cross-encoder stage label in score breakdown');
+	assert.match(explainHtml, /Hybrid/, 'renders Hybrid stage label in score breakdown');
+
+	// 2b. Rerank score, all ranked_by stages, and raw negative cross_encoder_score fallback
+	const rerankStageRes = await fetch(`${baseUrl}/personal?view=Ask`, {
+		method: 'POST',
+		headers: {
+			authorization: authHeader,
+			origin: baseUrl,
+			accept: 'text/html',
+			'content-type': 'application/x-www-form-urlencoded'
+		},
+		body: new URLSearchParams({ intent: 'ask', query: 'rerank-stage-case', explain: 'true' })
+	});
+	assert.equal(rerankStageRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const rerankStageHtml = await rerankStageRes.text();
+	assert.match(rerankStageHtml, /rerank 0\.838/, 'renders normalized rerank_score on row');
+	assert.match(rerankStageHtml, /rerank -1\.750/, 'preserves raw negative cross_encoder_score label on fallback row');
+	assert.match(rerankStageHtml, /<dt[^>]*>Rerank<\/dt>\s*<dd[^>]*text-primary-300[^>]*>0\.838<\/dd>/, 'highlights Rerank metric as final reranked score');
+	assert.match(rerankStageHtml, /Cross-encoder \+ recency/, 'renders cross_encoder_recency stage label');
+	assert.match(rerankStageHtml, /Grounding coverage/, 'renders grounding_coverage stage label');
+	assert.match(rerankStageHtml, /lg:grid-cols-\[repeat\(5,minmax\(0,1fr\)\)_auto\]/, 'preserves 6-column desktop grid when more than 5 metrics render');
 
 	// 3. Embedding fallback + multiword grounding surfaces Lexical fallback warning and 6-column Grounding breakdown
 	const fallbackRes = await fetch(`${baseUrl}/personal?view=Ask`, {

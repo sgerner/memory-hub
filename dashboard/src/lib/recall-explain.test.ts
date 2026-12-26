@@ -181,6 +181,120 @@ test('display the final recency-adjusted score when the raw logit is negative', 
 	assert.equal(score.barWidth, 8);
 });
 
+test('resolveRowScore omits barWidth on raw negative or positive cross_encoder_score fallbacks without rerank_score', () => {
+	const negativeLogit = resolveRowScore({
+		category: 'agent',
+		id: 'neg-1',
+		document: 'Negative logit fallback',
+		distance: 0.2,
+		explanation: {
+			matched_via: 'hybrid',
+			cross_encoder_score: -2.45,
+			ranked_by: 'cross_encoder'
+		}
+	});
+	assert.equal(negativeLogit.badge, 'HYBRID');
+	assert.equal(negativeLogit.label, 'rerank -2.450');
+	assert.equal(negativeLogit.barWidth, null);
+	assert.equal(negativeLogit.barTone, 'primary');
+
+	const positiveLogit = resolveRowScore({
+		category: 'code',
+		id: 'pos-1',
+		document: 'Positive logit fallback',
+		distance: null,
+		explanation: {
+			matched_via: 'lexical',
+			cross_encoder_score: 3.7,
+			rerank_score: null,
+			ranked_by: 'cross_encoder'
+		}
+	});
+	assert.equal(positiveLogit.badge, 'LEXICAL');
+	assert.equal(positiveLogit.label, 'rerank 3.700');
+	assert.equal(positiveLogit.barWidth, null);
+	assert.equal(positiveLogit.barTone, 'muted');
+
+	const nonFiniteRerank = resolveRowScore({
+		category: 'agent',
+		id: 'nan-1',
+		document: 'Non-finite rerank fallback',
+		explanation: {
+			matched_via: 'vector',
+			cross_encoder_score: 0.914,
+			rerank_score: Number.NaN
+		}
+	});
+	assert.equal(nonFiniteRerank.label, 'rerank 0.914');
+	assert.equal(nonFiniteRerank.barWidth, null);
+
+	const zeroRerank = resolveRowScore({
+		category: 'agent',
+		id: 'zero-1',
+		document: 'Zero normalized rerank score',
+		explanation: {
+			matched_via: 'hybrid',
+			cross_encoder_score: -5,
+			rerank_score: 0
+		}
+	});
+	assert.equal(zeroRerank.label, 'rerank 0.000');
+	assert.equal(zeroRerank.barWidth, 0);
+});
+
+test('formatScoreBreakdown appends Rerank and Ranked by metrics and keeps legacy payloads at 5 metrics', () => {
+	const rerankedRecency = formatScoreBreakdown({
+		matched_via: 'hybrid',
+		vector_score: 0.842,
+		text_score: 0.61,
+		recency_multiplier: 0.92,
+		hybrid_score: 0.781,
+		cross_encoder_score: 2.15,
+		rerank_score: 0.824,
+		ranked_by: 'cross_encoder_recency'
+	});
+	assert.deepEqual(rerankedRecency, [
+		{ label: 'Vector', value: '0.842', highlight: false },
+		{ label: 'Lexical', value: '0.610', highlight: false },
+		{ label: 'Recency', value: '0.92', highlight: false },
+		{ label: 'Hybrid', value: '0.781', highlight: false },
+		{ label: 'Cross-encoder', value: '2.150', highlight: false },
+		{ label: 'Rerank', value: '0.824', highlight: true },
+		{ label: 'Ranked by', value: 'Cross-encoder + recency', highlight: false }
+	]);
+
+	for (const [rankedBy, expected] of [
+		['cross_encoder_recency', 'Cross-encoder + recency'],
+		['cross_encoder', 'Cross-encoder'],
+		['grounding_coverage', 'Grounding coverage'],
+		['hybrid', 'Hybrid'],
+		['  custom_ranker  ', 'custom_ranker']
+	] as const) {
+		const metrics = formatScoreBreakdown({
+			vector_score: 0.5,
+			ranked_by: rankedBy
+		});
+		assert.deepEqual(metrics.at(-1), {
+			label: 'Ranked by',
+			value: expected,
+			highlight: false
+		});
+	}
+
+	const blankAndNull = formatScoreBreakdown({
+		vector_score: 0.5,
+		cross_encoder_score: -1.25,
+		rerank_score: null,
+		ranked_by: '   '
+	});
+	assert.equal(blankAndNull.length, 5);
+	assert.deepEqual(blankAndNull[4], {
+		label: 'Cross-encoder',
+		value: '-1.250',
+		highlight: true
+	});
+});
+
 test('formatRecallDiagnostics formats scope and non-zero drop badges while omitting zero-count buckets', () => {
 	const diag = formatRecallDiagnostics({
 		reranker_applied: true,
