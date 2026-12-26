@@ -648,6 +648,9 @@ def _resolve_lifecycle_actor(raw_status: str, metadata: dict[str, Any] | None) -
         if _clean_provenance_string(metadata.get("restore_reason")):
             return _clean_provenance_string(metadata.get("modified_by"))
         return ""
+    if status == "superseded":
+        # Derived, not a recorded transition: never credit the last editor.
+        return _clean_provenance_string(metadata.get("archived_by"))
     if status == "forgotten":
         return (
             _clean_provenance_string(metadata.get("forgotten_by"))

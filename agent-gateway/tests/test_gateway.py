@@ -8348,3 +8348,10 @@ def test_transition_actors_preserved_across_patches_and_legacy_fallbacks(monkeyp
 
 
 
+
+
+def test_derived_superseded_status_is_not_attributed_to_last_editor(monkeypatch):
+    module = app(monkeypatch)
+    metadata = {"modified_by": "patcher", "archive_reason": "Replaced"}
+    assert module._resolve_lifecycle_actor("superseded", metadata) == ""
+    assert module._resolve_lifecycle_actor("superseded", {**metadata, "archived_by": "op"}) == "op"

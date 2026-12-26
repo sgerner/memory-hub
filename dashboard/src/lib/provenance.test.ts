@@ -454,3 +454,13 @@ test('provenanceTokens uses transition actors with modified_by fallback and emit
 		['archived by alice']
 	);
 });
+
+test('does not attribute a derived superseded status to the last editor', () => {
+	const tokens = provenanceTokens({
+		category: 'agent',
+		lifecycle_status: 'superseded',
+		metadata: { modified_by: 'patcher', archive_reason: 'Replaced' }
+	});
+
+	assert.deepEqual(tokens, ['superseded: Replaced']);
+});

@@ -352,7 +352,9 @@ export function provenanceTokens(memory: ProvenanceMemory): string[] {
 	} else {
 		const actorKey = status === 'forgotten' ? 'forgotten_by' : 'archived_by';
 		const actor = clipText(
-			cleanString(metadata[actorKey]) || cleanString(metadata.modified_by),
+			// 'superseded' is derived, not a recorded transition: never credit the last editor.
+			cleanString(metadata[actorKey]) ||
+				(status === 'superseded' ? '' : cleanString(metadata.modified_by)),
 			MAX_TOKEN_LEN
 		);
 		const rawReason =
