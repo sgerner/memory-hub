@@ -17,7 +17,10 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Optional, List, Dict, Any, Iterable, Union
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
-from fastapi import FastAPI, Header, HTTPException, Depends
+from fastapi import FastAPI, Header, HTTPException, Depends, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -180,6 +183,9 @@ INTERNAL_METADATA_KEYS = [
     "embedding_attempts",
     "embedding_error",
 ]
+EMBEDDING_QUEUE_INDEX_PREDICATE_SQL = (
+    "(embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')"
+)
 ALLOWED_FILTER_OPERATORS = ("=", "!=", ">", ">=", "<", "<=", "in", "contains")
 DISALLOWED_FILTER_KEYS = {"id", "document", "document_tsv", "embedding", *INTERNAL_METADATA_KEYS}
 SAFE_METADATA_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
@@ -192,6 +198,28 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Memorex Core API")
+
+
+def _sanitize_validation_errors(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_validation_errors(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_validation_errors(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_validation_errors(v) for v in value)
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def _request_validation_exception_handler(
+    _: Request, exc: RequestValidationError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={"detail": jsonable_encoder(_sanitize_validation_errors(exc.errors()))},
+    )
 
 EMBED_CHUNK_SIZE = int(os.getenv("EMBED_CHUNK_SIZE", "1500"))
 EMBED_CHUNK_OVERLAP = int(os.getenv("EMBED_CHUNK_OVERLAP", "150"))
@@ -275,7 +303,12 @@ def _sigmoid(logit: float) -> float:
 
 def _candidate_recency_multiplier(cand: Dict[str, Any], recency_decay: Optional[float] = None) -> float:
     raw = cand.pop("_recency_multiplier", None)
-    if recency_decay is not None and recency_decay <= 0:
+    if recency_decay is not None and (
+        isinstance(recency_decay, bool)
+        or not isinstance(recency_decay, (int, float))
+        or not math.isfinite(recency_decay)
+        or recency_decay <= 0
+    ):
         return 1.0
     if raw is None and "recency_multiplier" in cand:
         raw = cand.get("recency_multiplier")
@@ -439,7 +472,13 @@ def rerank_candidates(
     if grounding_applies and candidates:
         for cand in candidates:
             grounding_by_candidate[id(cand)] = _candidate_grounding(cand, grounding_terms)
-    decay_requested = bool(recency_decay is not None and recency_decay > 0)
+    decay_requested = bool(
+        recency_decay is not None
+        and not isinstance(recency_decay, bool)
+        and isinstance(recency_decay, (int, float))
+        and math.isfinite(recency_decay)
+        and recency_decay > 0
+    )
     reranker_applied = False
     if reranker_model and candidates:
         max_chars = _effective_reranker_document_max_chars()
@@ -451,6 +490,19 @@ def rerank_candidates(
                 scored_index_set = set(exact_indices[:pool_size])
             else:
                 scored_index_set = set(exact_indices)
+                if grounding_applies:
+                    grounded_indices = [
+                        idx
+                        for idx, cand in enumerate(candidates)
+                        if idx not in scored_index_set and grounding_by_candidate[id(cand)][0]
+                    ]
+                    grounded_indices.sort(
+                        key=lambda idx: (-grounding_by_candidate[id(candidates[idx])][1], idx)
+                    )
+                    for idx in grounded_indices:
+                        if len(scored_index_set) >= pool_size:
+                            break
+                        scored_index_set.add(idx)
                 for idx in range(len(candidates)):
                     if len(scored_index_set) >= pool_size:
                         break
@@ -690,7 +742,7 @@ def ensure_vector_indexes():
                             (
                                 f"{table_name}_embedding_queue_id_idx",
                                 f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (id DESC) "
-                                "WHERE (embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')",
+                                f"WHERE {EMBEDDING_QUEUE_INDEX_PREDICATE_SQL}",
                             )
                         )
                     if "needs_enrichment" in existing_cols:
@@ -1663,6 +1715,13 @@ def validate_document_max_chars(value: Any) -> Optional[int]:
     return value
 
 
+def validate_recency_decay(value: Any) -> Any:
+    if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+        raise ValueError("recency_decay must be a positive number")
+    # Range and finiteness are Field constraints; float() would 500 on huge ints.
+    return value
+
+
 class SearchQuery(BaseModel):
     query: str
     category: str
@@ -1670,7 +1729,7 @@ class SearchQuery(BaseModel):
     metadata: Optional[Dict[str, Any]] = None
     ef_search: Optional[int] = None
     filters: Optional[List[FilterCriteria]] = None
-    recency_decay: Optional[float] = None
+    recency_decay: Optional[float] = Field(default=None, gt=0.0, allow_inf_nan=False)
     include_inactive: bool = True
     project: Optional[str] = None
     explain: bool = False
@@ -1685,6 +1744,11 @@ class SearchQuery(BaseModel):
     @classmethod
     def document_max_chars_is_valid(cls, value: Any) -> Optional[int]:
         return validate_document_max_chars(value)
+
+    @field_validator("recency_decay", mode="before")
+    @classmethod
+    def recency_decay_is_valid(cls, value: Any) -> Any:
+        return validate_recency_decay(value)
 
 class MultiSearchQuery(BaseModel):
     query: str
@@ -1693,7 +1757,7 @@ class MultiSearchQuery(BaseModel):
     metadata: Optional[Dict[str, Any]] = None
     ef_search: Optional[int] = None
     filters: Optional[List[FilterCriteria]] = None
-    recency_decay: Optional[float] = None
+    recency_decay: Optional[float] = Field(default=None, gt=0.0, allow_inf_nan=False)
     include_inactive: bool = True
     project: Optional[str] = None
     explain: bool = False
@@ -1708,6 +1772,11 @@ class MultiSearchQuery(BaseModel):
     @classmethod
     def document_max_chars_is_valid(cls, value: Any) -> Optional[int]:
         return validate_document_max_chars(value)
+
+    @field_validator("recency_decay", mode="before")
+    @classmethod
+    def recency_decay_is_valid(cls, value: Any) -> Optional[float]:
+        return validate_recency_decay(value)
 
 MAIL_GUARD_FIELDS = ("account", "folder", "uid", "uidvalidity", "message_id",
                      "sender", "subject", "date", "thread_headers_version")
@@ -1934,13 +2003,15 @@ def build_queue_status_query(
         existing_cols = tables_columns[table_name]
 
         if "embedding" in existing_cols:
-            embedding_conditions = ["embedding IS NULL"]
             if "embedding_status" in existing_cols:
-                embedding_conditions[0] = "(embedding IS NULL AND COALESCE(LOWER(embedding_status), 'pending') != 'failed')"
-                embedding_conditions.append(
-                    "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR LOWER(embedding_status) IS NULL)"
-                )
-            embedding_expr = f"(SELECT COUNT(*) FROM {table_name} WHERE {' OR '.join(embedding_conditions)})"
+                embedding_conditions = [
+                    "(embedding IS NULL AND COALESCE(LOWER(embedding_status), 'pending') != 'failed')",
+                    "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL)",
+                ]
+                embedding_where = f"{EMBEDDING_QUEUE_INDEX_PREDICATE_SQL} AND ({' OR '.join(embedding_conditions)})"
+            else:
+                embedding_where = "embedding IS NULL"
+            embedding_expr = f"(SELECT COUNT(*) FROM {table_name} WHERE {embedding_where})"
         else:
             embedding_expr = "0"
 
@@ -2743,7 +2814,13 @@ def combine_candidates(
         t_score = text_score(row.get("lexical_rank"), max_rank)
         score = (SEARCH_VECTOR_WEIGHT * v_score) + (SEARCH_TEXT_WEIGHT * t_score)
         recency_multiplier = 1.0
-        if recency_decay and recency_decay > 0:
+        if (
+            recency_decay is not None
+            and not isinstance(recency_decay, bool)
+            and isinstance(recency_decay, (int, float))
+            and math.isfinite(recency_decay)
+            and recency_decay > 0
+        ):
             created_at_str = row.get("created_at")
             if created_at_str:
                 try:
@@ -4057,7 +4134,7 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                                     f"""
                                     SELECT id
                                     FROM {table_name}
-                                    WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s
+                                    WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s AND btrim(coalesce(message_id, ''), ' <>') <> ''
                                     ORDER BY id DESC
                                     LIMIT 1
                                     """,
@@ -5060,6 +5137,7 @@ def get_memories_endpoint(
     exclude_source: Optional[str] = None,
     exclude_retention: Optional[str] = None,
     project: Optional[str] = None,
+    has_scope: Optional[bool] = None,
     token: str = Depends(verify_token),
 ):
     try:
@@ -5175,6 +5253,18 @@ def get_memories_endpoint(
                 if exclude_retention is not None and "retention" in existing_cols:
                     where_clauses.append("(t.retention IS NULL OR t.retention != %s)")
                     where_vals.append(exclude_retention)
+                if has_scope is not None:
+                    scope_fields = [
+                        f"NULLIF(btrim(t.{key}), '')"
+                        for key in ("project", "repo", "repository")
+                        if key in existing_cols
+                    ]
+                    if has_scope:
+                        if not scope_fields:
+                            return {"success": True, "memories": []}
+                        where_clauses.append(f"COALESCE({', '.join(scope_fields)}) IS NOT NULL")
+                    elif scope_fields:
+                        where_clauses.append(f"COALESCE({', '.join(scope_fields)}) IS NULL")
                 metadata_where_sql, metadata_where_vals = build_metadata_where(
                     None,
                     None,
@@ -5365,6 +5455,7 @@ def get_memory_history_endpoint(
     supersedes_id: Optional[str] = None,
     superseded_by_category: Optional[str] = None,
     superseded_by_id: Optional[str] = None,
+    allowed_categories: Optional[str] = None,
     token: str = Depends(verify_token),
 ):
     if isinstance(max_hops, bool) or not 1 <= max_hops <= 50:
@@ -5372,7 +5463,22 @@ def get_memory_history_endpoint(
     if isinstance(document_limit, bool) or not 1 <= document_limit <= 16000:
         raise HTTPException(status_code=422, detail="document_limit must be between 1 and 16000")
 
+    if allowed_categories is None:
+        active_allowed_categories = set(ALLOWED_CATEGORIES)
+    else:
+        # The allowlist only narrows: a gateway may enable categories this backend does not.
+        active_allowed_categories = ALLOWED_CATEGORIES & {
+            entry.strip() for entry in allowed_categories.split(",")
+        }
+        if not active_allowed_categories:
+            raise HTTPException(
+                status_code=422,
+                detail="allowed_categories must contain at least one enabled category",
+            )
+
     table_for(category)
+    if category not in active_allowed_categories:
+        raise HTTPException(status_code=422, detail=f"Category is not enabled: {category}")
 
     resolved_supersedes_category: Optional[str] = None
     resolved_supersedes_id: Optional[str] = None
@@ -5387,6 +5493,11 @@ def get_memory_history_endpoint(
             supersedes_category if supersedes_category is not None else category
         )
         table_for(resolved_supersedes_category)
+        if resolved_supersedes_category not in active_allowed_categories:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Category is not enabled: {resolved_supersedes_category}",
+            )
 
     resolved_superseded_by_category: Optional[str] = None
     resolved_superseded_by_id: Optional[str] = None
@@ -5401,6 +5512,11 @@ def get_memory_history_endpoint(
             superseded_by_category if superseded_by_category is not None else category
         )
         table_for(resolved_superseded_by_category)
+        if resolved_superseded_by_category not in active_allowed_categories:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Category is not enabled: {resolved_superseded_by_category}",
+            )
 
     has_link_hints = resolved_supersedes_id is not None or resolved_superseded_by_id is not None
 
@@ -5504,6 +5620,9 @@ def get_memory_history_endpoint(
                             break
                         if len(collected) >= budget:
                             dir_truncated = True
+                            break
+                        if next_cat not in active_allowed_categories:
+                            dir_broken_link = True
                             break
                         try:
                             table_for(next_cat)

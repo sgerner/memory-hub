@@ -1283,3 +1283,273 @@ test("textOutput formats history value.items with lifecycle status, actor, reaso
   assert.equal(await render({ items: [] }, "text"), "No results");
   assert.equal(await render({ items: [], broken_link: true }, "text"), "[broken history link]");
 });
+
+test("textOutput prefers lifecycle_actor over modified_by and created_by in history items", async () => {
+  const historyPayload = {
+    items: [
+      {
+        category: "agent",
+        id: "mem_restored_patched",
+        lifecycle_status: "active",
+        recorded_at: "2026-12-18",
+        summary: "Restored then patched",
+        created_by: "codex",
+        modified_by: "bob",
+        lifecycle_actor: "alice",
+        lifecycle_reason: "Still needed",
+      },
+      {
+        category: "agent",
+        id: "mem_archived_patched",
+        lifecycle_status: "archived",
+        recorded_at: "2026-12-19",
+        summary: "Archived then patched",
+        created_by: "codex",
+        modified_by: "bob",
+        lifecycle_actor: "alice",
+        lifecycle_reason: "Replaced by v2",
+      },
+      {
+        category: "agent",
+        id: "mem_forgotten_patched",
+        lifecycle_status: "forgotten",
+        recorded_at: "2026-12-20",
+        summary: "Forgotten then patched",
+        created_by: "codex",
+        modified_by: "bob",
+        lifecycle_actor: "alice",
+        lifecycle_reason: "Leaked token",
+      },
+      {
+        category: "agent",
+        id: "mem_active_patched",
+        lifecycle_status: "active",
+        recorded_at: "2026-12-21",
+        summary: "Active patched without restore",
+        created_by: "codex",
+        modified_by: "bob",
+      },
+    ],
+  };
+
+  const text = await render(historyPayload, "text");
+  assert.deepEqual(text.split("\n"), [
+    "[agent/mem_restored_patched] 2026-12-18 [active] Restored then patched (by alice: Still needed)",
+    "[agent/mem_archived_patched] 2026-12-19 [archived] Archived then patched (by alice: Replaced by v2)",
+    "[agent/mem_forgotten_patched] 2026-12-20 [forgotten] Forgotten then patched (by alice: Leaked token)",
+    "[agent/mem_active_patched] 2026-12-21 [active] Active patched without restore (by bob)",
+  ]);
+});
+
+test("render finds maximal hit prefix and clip on large 200-hit envelopes across formats", async () => {
+  const opts = { disallowedSpecial: new Set() };
+  const makeLargeEnvelope = () => ({
+    results: Array.from({ length: 200 }, (_, i) => ({
+      category: "agent",
+      id: i + 1,
+      recorded_at: "2026-12-01",
+      summary: `Hit ${i + 1}: token_${i * 13 + 7} validates schema migration step ${i + 1} with rollback checks.`,
+      explanation: { matched_via: "hybrid", ranked_by: "hybrid", hybrid_score: 0.85 },
+    })),
+    explanation: { reranker_applied: false, dropped: { inactive: 2 } },
+  });
+
+  for (const format of ["compact", "json", "text"]) {
+    const full = await render(makeLargeEnvelope(), format);
+    const fullTokens = countTokens(full + "\n", opts);
+    for (const budget of [
+      Math.floor(fullTokens * 0.05),
+      Math.floor(fullTokens * 0.5),
+      fullTokens - 15,
+    ]) {
+      const output = await render(makeLargeEnvelope(), format, budget);
+      const tokens = countTokens(output + "\n", opts);
+      assert.ok(tokens <= budget, `${format} budget=${budget}: ${tokens} > ${budget}`);
+
+      if (format === "text") {
+        assert.match(output, /\[truncated(?:: omitted=\d+)?\]$/);
+      } else {
+        const parsed = JSON.parse(output);
+        assert.equal(parsed.truncated, true);
+        assert.equal(parsed.omitted_count, 200 - parsed.results.length);
+        assert.equal(parsed.explanation.dropped.token_budget, parsed.omitted_count);
+        assert.ok(parsed.results.length > 0 && parsed.results.length <= 200);
+
+        // Verify maximality: adding one more char (if clipped) or the next whole hit exceeds budget.
+        const last = parsed.results.at(-1);
+        const raw = makeLargeEnvelope();
+        const nextPayload = structuredClone(parsed);
+        if (last.clipped) {
+          const origChars = [...raw.results[parsed.results.length - 1].summary];
+          const keptLen = [...last.summary].length - 1; // exclude trailing "…"
+          assert.ok(keptLen >= 1 && keptLen < origChars.length);
+          nextPayload.results[nextPayload.results.length - 1] = {
+            ...raw.results[parsed.results.length - 1],
+            summary: origChars.slice(0, keptLen + 1).join("") + "…",
+            clipped: true,
+          };
+        } else if (parsed.results.length < 200) {
+          nextPayload.results.push(raw.results[parsed.results.length]);
+          nextPayload.omitted_count = 200 - nextPayload.results.length;
+          nextPayload.explanation.dropped.token_budget = nextPayload.omitted_count;
+        }
+        const nextStr = JSON.stringify(nextPayload, null, format === "json" ? 2 : 0);
+        assert.ok(
+          countTokens(nextStr + "\n", opts) > budget,
+          `${format} budget=${budget}: expected next candidate to exceed budget`,
+        );
+      }
+    }
+  }
+
+  // Non-summary full hits stop cleanly at whole-hit boundary without clipping.
+  const fullHits = {
+    results: Array.from({ length: 20 }, (_, i) => ({
+      category: "code",
+      id: i + 1,
+      document: `export function fn${i}() { return ${i}; } // padding ${"x".repeat(60)}`,
+    })),
+  };
+  const fullHitsStr = await render(fullHits, "compact");
+  const halfBudget = Math.floor(countTokens(fullHitsStr + "\n", opts) * 0.5);
+  const boundedFull = JSON.parse(await render(fullHits, "compact", halfBudget));
+  assert.equal(boundedFull.truncated, true);
+  assert.ok(boundedFull.results.length > 0 && boundedFull.results.length < 20);
+  assert.equal(boundedFull.results.every(r => r.clipped === undefined), true);
+  assert.equal(boundedFull.omitted_count, 20 - boundedFull.results.length);
+});
+
+test("CLI validates numeric flags for --importance, --confidence, --recency-decay, and --offset locally", async t => {
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    calls.push([req.method, req.url, data ? JSON.parse(data) : null]);
+    if (req.url === "/v1/memories") {
+      res.end(JSON.stringify({ id: "mem-1", category: "agent", status: "active" }));
+    } else if (req.url.startsWith("/v1/memories/agent/1/read")) {
+      res.end(JSON.stringify({ id: "1", category: "agent", content: "hello", offset: 0, limit: 4000, total_chars: 5 }));
+    } else if (req.url.startsWith("/v1/memories/agent?")) {
+      res.end(JSON.stringify({ items: [], total: 0 }));
+    } else {
+      res.end(JSON.stringify({ results: [hit], searched_categories: ["agent"] }));
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+
+  const url = "http://127.0.0.1:" + server.address().port;
+  const env = {
+    PATH: process.env.PATH,
+    MEMOREX_CONFIG: "/nonexistent/memorex/config.json",
+    MEMOREX_URL: url,
+    MEMOREX_TOKEN: "memory",
+  };
+  const run = (...args) => promisify(execFile)(process.execPath, [cli, ...args], { env });
+
+  // Omitted --importance / --confidence preserve gateway defaults (keys absent)
+  await run("store", "default note");
+  assert.equal("importance" in calls.at(-1)[2], false);
+  assert.equal("confidence" in calls.at(-1)[2], false);
+
+  // Valid boundary values including "0" and "1" succeed
+  await run("store", "zero note", "--importance", "0", "--confidence", "0");
+  assert.equal(calls.at(-1)[2].importance, 0);
+  assert.equal(calls.at(-1)[2].confidence, 0);
+
+  await run("store", "unit note", "--importance", "1", "--confidence", "0.5");
+  assert.equal(calls.at(-1)[2].importance, 1);
+  assert.equal(calls.at(-1)[2].confidence, 0.5);
+
+  // Valid --recency-decay and omitted --recency-decay succeed
+  await run("recall", "query");
+  assert.equal("recency_decay" in calls.at(-1)[2], false);
+
+  await run("recall", "query", "--recency-decay", "7");
+  assert.equal(calls.at(-1)[2].recency_decay, 7);
+
+  await run("context", "query", "--recency-decay", "0.5");
+  assert.equal(calls.at(-1)[2].recency_decay, 0.5);
+
+  // Valid --offset "0" succeeds on read and list
+  await run("read", "agent", "1", "--offset", "0");
+  assert.match(calls.at(-1)[1], /offset=0/);
+
+  await run("list", "agent", "--offset", "0");
+  assert.match(calls.at(-1)[1], /offset=0/);
+
+  const sentBeforeErrors = calls.length;
+
+  // Invalid --importance and --confidence reject locally without sending requests
+  for (const flag of ["--importance", "--confidence"]) {
+    await assert.rejects(run("store", "bad", flag, ""), /must be a number/);
+    await assert.rejects(run("store", "bad", flag, "   "), /must be a number/);
+    await assert.rejects(run("store", "bad", flag, "abc"), /must be a number/);
+    await assert.rejects(run("store", "bad", flag, "NaN"), /must be a number/);
+    await assert.rejects(run("store", "bad", flag, "Infinity"), /must be a number/);
+    await assert.rejects(run("store", "bad", flag, "-0.1"), /between 0 and 1/);
+    await assert.rejects(run("store", "bad", flag, "1.1"), /between 0 and 1/);
+  }
+
+  // Invalid --recency-decay rejects locally without sending requests
+  for (const cmd of ["recall", "context"]) {
+    await assert.rejects(run(cmd, "query", "--recency-decay", ""), /must be a number/);
+    await assert.rejects(run(cmd, "query", "--recency-decay", "   "), /must be a number/);
+    await assert.rejects(run(cmd, "query", "--recency-decay", "abc"), /must be a number/);
+    await assert.rejects(run(cmd, "query", "--recency-decay", "NaN"), /must be a number/);
+    await assert.rejects(run(cmd, "query", "--recency-decay", "Infinity"), /must be a number/);
+    await assert.rejects(run(cmd, "query", "--recency-decay", "0"), /greater than 0/);
+    await assert.rejects(run(cmd, "query", "--recency-decay", "-7"), /greater than 0/);
+  }
+
+  // Invalid --offset rejects locally without sending requests
+  await assert.rejects(run("read", "agent", "1", "--offset", ""), /must be a number/);
+  await assert.rejects(run("read", "agent", "1", "--offset", "   "), /must be a number/);
+  await assert.rejects(run("read", "agent", "1", "--offset", "abc"), /must be a number/);
+  await assert.rejects(run("read", "agent", "1", "--offset", "-1"), /integer between 0/);
+  await assert.rejects(run("list", "agent", "--offset", ""), /must be a number/);
+  await assert.rejects(run("list", "agent", "--offset", "   "), /must be a number/);
+
+  assert.equal(calls.length, sentBeforeErrors);
+});
+
+test("textOutput prints indented diff lines and [diff clipped] for history items with diff", async () => {
+  const payload = {
+    items: [
+      {
+        category: "agent",
+        id: "v1",
+        lifecycle_status: "archived",
+        recorded_at: "2026-10-12",
+        summary: "Initial policy",
+      },
+      {
+        category: "agent",
+        id: "v2",
+        lifecycle_status: "active",
+        recorded_at: "2026-11-01",
+        summary: "Updated policy",
+        diff: "--- agent/v1\n+++ agent/v2\n@@ -1 +1 @@\n-old\n+new",
+        diff_clipped: true,
+      },
+    ],
+  };
+
+  const text = await render(payload, "text");
+  assert.deepEqual(text.split("\n"), [
+    "[agent/v1] 2026-10-12 [archived] Initial policy",
+    "[agent/v2] 2026-11-01 [active] Updated policy",
+    "  --- agent/v1",
+    "  +++ agent/v2",
+    "  @@ -1 +1 @@",
+    "  -old",
+    "  +new",
+    "  [diff clipped]",
+  ]);
+});
+
+test("history text marks a clipped source even when no diff lines are visible", async () => {
+  const output = await render({ items: [{ category: "agent", id: "2", summary: "same prefix", diff_clipped: true }] }, "text");
+  assert.match(output, /\[diff clipped\]/);
+});

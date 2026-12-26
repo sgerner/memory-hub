@@ -1965,3 +1965,312 @@ def test_ranked_pending_builds_public_items_lazily(db, monkeypatch):
     assert active == 18
     assert expired == 2
     assert len(calls) == 0
+
+
+def test_schema_v1_and_v2_add_covering_indexes_without_version_bump(db, monkeypatch, tmp_path):
+    assert radar.SCHEMA_VERSION == radar._SCHEMA_VERSION == 2
+
+    # Build a v2 DB that already has radar_items_reviewed but lacks the new covering indexes.
+    with sqlite3.connect(db) as conn:
+        for stmt in radar._SCHEMA_STATEMENTS:
+            conn.execute(stmt)
+        conn.execute("ALTER TABLE radar_items ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
+        conn.execute("ALTER TABLE radar_items ADD COLUMN intent TEXT NOT NULL DEFAULT '{}'")
+        conn.execute("CREATE INDEX radar_scope ON radar_items(scope)")
+        conn.execute("ALTER TABLE radar_evidence ADD COLUMN snapshot TEXT")
+        conn.execute(
+            """CREATE TABLE radar_versions (
+                category TEXT NOT NULL, source_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                PRIMARY KEY(category,source_id))"""
+        )
+        conn.execute("CREATE INDEX radar_items_reviewed ON radar_items(status, reviewed_at)")
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+        before = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "radar_items_pending_scope" not in before
+        assert "radar_evidence_stats" not in before
+
+    traced = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(traced.append)
+        return conn
+
+    monkeypatch.setattr(radar.sqlite3, "connect", tracing_connect)
+    radar.run(db, "alice", "inbox", {})
+
+    upper = [s.strip().upper() for s in traced]
+    assert not any("ALTER TABLE" in s for s in upper), traced
+    assert any("RADAR_ITEMS_PENDING_SCOPE" in s for s in upper), traced
+    assert any("RADAR_EVIDENCE_STATS" in s for s in upper), traced
+
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        after = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert {"radar_items_reviewed", "radar_items_pending_scope", "radar_evidence_stats"} <= after
+
+    # Subsequent run must not issue any CREATE statements.
+    traced.clear()
+    radar.run(db, "alice", "inbox", {})
+    assert not any(s.strip().upper().startswith("CREATE ") for s in traced), traced
+
+
+def test_ranked_pending_hydrates_only_page_and_multi_member_unscoped_groups(db, monkeypatch):
+    # Seed 10 scoped items + 2 unscoped singletons + 1 unscoped near-duplicate pair + 1 expired item.
+    scoped_items = [
+        mail(
+            f"sc-{i}",
+            f"Please review quarterly budget packet {i}" + (" urgent today." if i < 2 else "."),
+            thread_id=f"thread-{i}",
+            occurred_at=f"2026-12-16T10:{i:02d}Z",
+        )
+        for i in range(10)
+    ]
+    unscoped_items = [
+        source("u-1", "I will send the annual audit summary to finance today."),
+        source("u-2", "I will send the annual audit summary to finance."),
+        source("u-3", "I will review the vendor contract next week."),
+        source("u-4", "We should check the office lease terms."),
+    ]
+    radar.run(db, "a", "scan", {"items": scoped_items, "now": "2026-12-17T10:00Z"})
+    radar.run(db, "a", "scan", {"items": [unscoped_items[0]], "now": "2026-12-17T10:01Z"})
+    # Insert u-2 directly as a separate pending unscoped row so consolidation forms a 2-member group.
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,scope,intent) "
+            "VALUES ('dup-u2','commitment','I will send the annual audit summary to finance.','dup-u2-key','needs_review','a',?,'','{}')",
+            (radar._now({"now": "2026-12-17T09:00Z"}),),
+        )
+        conn.execute(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+            "VALUES ('dup-u2','notes','n-2','Notes','https://example.test/n2','I will send the annual audit summary to finance.')"
+        )
+        conn.execute(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,scope,intent) "
+            "VALUES ('exp-1','commitment','I will send the old memo.','exp-1-key','expired','a',?,'','{}')",
+            (radar._now({"now": "2026-10-01T00:00Z"}),),
+        )
+        conn.commit()
+    radar.run(db, "a", "scan", {"items": unscoped_items[2:], "now": "2026-12-17T10:02Z"})
+
+    hydrated_calls = []
+    orig_evidence_by_items = radar._evidence_by_items
+
+    def spy_evidence_by_items(conn, item_ids):
+        hydrated_calls.append(list(item_ids))
+        return orig_evidence_by_items(conn, item_ids)
+
+    nd_sizes = []
+    orig_nd = radar._NearDuplicateIndex
+
+    class SpyNearDuplicateIndex(orig_nd):
+        def __init__(self, initial_token_sets=()):
+            items_list = list(initial_token_sets)
+            nd_sizes.append(len(items_list))
+            super().__init__(items_list)
+
+    monkeypatch.setattr(radar, "_evidence_by_items", spy_evidence_by_items)
+    monkeypatch.setattr(radar, "_NearDuplicateIndex", SpyNearDuplicateIndex)
+
+    res = radar.run(db, "a", "inbox", {"limit": 3, "now": "2026-12-17T12:00Z"})
+    assert res["total"] == 14
+    assert res["expired"] == 1
+    assert len(res["items"]) == 3
+    # Only the 4 unscoped non-expired rows should enter _NearDuplicateIndex (not the 10 scoped rows).
+    assert nd_sizes == [4]
+    # _evidence_by_items should only hydrate the 2-member unscoped group and the missing page items,
+    # never all 14 pending items.
+    total_hydrated = sum(len(ids) for ids in hydrated_calls)
+    assert total_hydrated <= 5
+    # Verify multi-member unscoped group was consolidated with duplicate_ids preserved.
+    full = radar.run(db, "a", "inbox", {"limit": 20, "now": "2026-12-17T12:00Z"})
+    merged_card = next(item for item in full["items"] if item["duplicate_ids"])
+    assert merged_card["duplicate_ids"] == ["dup-u2"]
+    assert merged_card["source_count"] == 2
+    assert merged_card["category_count"] == 2
+
+
+def test_scoped_review_skips_duplicate_scan_even_with_resolve_duplicates(db, monkeypatch):
+    items = [
+        mail(
+            f"m-{i}",
+            f"Please review design doc {i}.",
+            thread_id=f"t-{i}",
+            occurred_at=f"2026-12-16T10:{i:02d}Z",
+        )
+        for i in range(6)
+    ]
+    radar.run(db, "alice", "scan", {"items": items, "now": "2026-12-17T10:00Z"})
+    target = radar.run(db, "alice", "inbox", {"now": "2026-12-17T10:00Z"})["items"][0]
+
+    def fail_consolidate(*_args, **_kwargs):
+        raise AssertionError("scoped review must not run _consolidate_rows")
+
+    monkeypatch.setattr(radar, "_consolidate_rows", fail_consolidate)
+
+    seen = []
+    result, statements, _ = _trace_sql(
+        monkeypatch,
+        lambda: radar.run(
+            db,
+            "bob",
+            "review",
+            {
+                "id": target["id"],
+                "decision": "accept",
+                "resolve_duplicates": True,
+                "revision": target["revision"],
+                "now": "2026-12-17T10:05Z",
+            },
+            on_accept=lambda item: seen.append(item) or {"ok": True},
+        ),
+    )
+    assert result["item"]["status"] == "accepted"
+    assert result["duplicate_ids"] == []
+    assert result["accept_result"] == {"ok": True}
+    assert len(seen) == 1
+    assert not any("KIND=" in s.upper().replace(" ", "") for s in statements), statements
+
+
+def test_unscoped_review_resolves_before_write_lock_and_rechecks_concurrent_writes(db, monkeypatch):
+    now = radar._now({"now": "2026-12-17T10:00Z"})
+    radar.run(db, "alice", "inbox", {"now": now})
+    with sqlite3.connect(db) as conn:
+        # Insert two unscoped near-duplicates + one scoped item of the same kind.
+        conn.execute(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,scope,intent) "
+            "VALUES ('u1','commitment','I will send the release checklist to ops today.','k-u1','needs_review','a',?,'','{}')",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,scope,intent) "
+            "VALUES ('u2','commitment','I will send the release checklist to ops.','k-u2','needs_review','a',?,'','{}')",
+            (now - 60,),
+        )
+        conn.execute(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,scope,intent) "
+            "VALUES ('s1','commitment','I will send the release checklist to ops today.','k-s1','needs_review','a',?,'[\"emails\",\"a\",\"t1\",null]','{}')",
+            (now,),
+        )
+        for iid, sid in (("u1", "e1"), ("u2", "e2"), ("s1", "e3")):
+            conn.execute(
+                "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+                "VALUES (?,'emails',?,'Subject','https://example.test','I will send the release checklist to ops.')",
+                (iid, sid),
+            )
+        conn.commit()
+
+    # 1. Uncontended unscoped review: candidate scan must run BEFORE BEGIN IMMEDIATE, not inside it.
+    result, statements, _ = _trace_sql(
+        monkeypatch,
+        lambda: radar.run(
+            db,
+            "bob",
+            "review",
+            {"id": "u1", "decision": "accept", "resolve_duplicates": True, "now": now + 10},
+        ),
+    )
+    assert result["item"]["status"] == "accepted"
+    assert result["duplicate_ids"] == ["u2"]
+    upper = [s.strip().upper() for s in statements]
+    begin_imm_idx = next(i for i, s in enumerate(upper) if s == "BEGIN IMMEDIATE")
+    before_lock = upper[:begin_imm_idx]
+    inside_lock = upper[begin_imm_idx:]
+    assert any("SCOPE=''" in s.replace(" ", "") and "KIND=" in s.replace(" ", "") for s in before_lock), before_lock
+    assert not any("KIND=" in s.replace(" ", "") for s in inside_lock), inside_lock
+    # Scoped item s1 must remain pending.
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT status FROM radar_items WHERE id='s1'").fetchone()[0] == "needs_review"
+
+    # 2. Concurrent write between pre-lock read and BEGIN IMMEDIATE triggers in-transaction fallback.
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,scope,intent) "
+            "VALUES ('c1','commitment','I will publish the quarterly roadmap draft today.','k-c1','needs_review','a',?,'','{}')",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+            "VALUES ('c1','emails','e-c1','Subject','https://example.test','I will publish the quarterly roadmap draft today.')"
+        )
+        conn.commit()
+
+    orig_resolve = radar._resolve_unscoped_review_group
+    resolve_calls = 0
+
+    def inject_concurrent_duplicate(conn, row, ref_now):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        group, evidence = orig_resolve(conn, row, ref_now)
+        if resolve_calls == 1:
+            # Simulate another connection inserting a new unscoped near-duplicate before BEGIN IMMEDIATE.
+            with sqlite3.connect(db) as other:
+                other.execute(
+                    "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,scope,intent) "
+                    "VALUES ('c2','commitment','I will publish the quarterly roadmap draft.','k-c2','needs_review','a',?,'','{}')",
+                    (now - 30,),
+                )
+                other.execute(
+                    "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+                    "VALUES ('c2','notes','n-c2','Notes','https://example.test/c2','I will publish the quarterly roadmap draft.')"
+                )
+                other.commit()
+        return group, evidence
+
+    monkeypatch.setattr(radar, "_resolve_unscoped_review_group", inject_concurrent_duplicate)
+    concurrent_res = radar.run(
+        db, "bob", "review", {"id": "c1", "decision": "dismiss", "resolve_duplicates": True, "now": now + 20}
+    )
+    assert resolve_calls == 2
+    assert concurrent_res["item"]["status"] == "dismissed"
+    assert concurrent_res["duplicate_ids"] == ["c2"]
+    with sqlite3.connect(db) as conn:
+        statuses = dict(conn.execute("SELECT id, status FROM radar_items WHERE id IN ('c1','c2')").fetchall())
+        assert statuses == {"c1": "dismissed", "c2": "dismissed"}
+
+    # 3. Concurrent review of the target item between pre-lock read and BEGIN IMMEDIATE fails cleanly before on_accept.
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,scope,intent) "
+            "VALUES ('r1','commitment','I will archive the old logs tomorrow.','k-r1','needs_review','a',?,'','{}')",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+            "VALUES ('r1','emails','e-r1','Subject','https://example.test','I will archive the old logs tomorrow.')"
+        )
+        conn.commit()
+
+    r_calls = 0
+
+    def inject_concurrent_dismiss(conn, row, ref_now):
+        nonlocal r_calls
+        r_calls += 1
+        group, evidence = orig_resolve(conn, row, ref_now)
+        if r_calls == 1:
+            with sqlite3.connect(db) as other:
+                other.execute(
+                    "UPDATE radar_items SET status='dismissed', reviewed_by='other', reviewed_at=? WHERE id='r1'",
+                    (now + 25,),
+                )
+                other.commit()
+        return group, evidence
+
+    monkeypatch.setattr(radar, "_resolve_unscoped_review_group", inject_concurrent_dismiss)
+    accepted_cb = []
+    with pytest.raises(ValueError, match="unknown or already reviewed item"):
+        radar.run(
+            db,
+            "bob",
+            "review",
+            {"id": "r1", "decision": "accept", "resolve_duplicates": True, "now": now + 30},
+            on_accept=lambda item: accepted_cb.append(item),
+        )
+    assert accepted_cb == []
+

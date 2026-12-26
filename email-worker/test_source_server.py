@@ -757,6 +757,148 @@ class SourceServerTests(unittest.TestCase):
         status, _headers, _body = self.request("GET", "/nope")
         self.assertEqual(status, 404)
 
+    def test_http11_keep_alive_reuse_for_valid_get_requests(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            headers = {"Authorization": "Bearer test-token"}
+            conn.request("GET", "/emails/42/original", headers=headers)
+            r1 = conn.getresponse()
+            body1 = r1.read()
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(body1, ORIGINAL)
+            self.assertIsNone(r1.getheader("Connection"))
+            sock1 = conn.sock
+            self.assertIsNotNone(sock1)
+
+            conn.request("GET", "/emails/42/attachments", headers=headers)
+            r2 = conn.getresponse()
+            r2.read()
+            self.assertEqual(r2.status, 200)
+            self.assertIsNone(r2.getheader("Connection"))
+            self.assertIs(conn.sock, sock1)
+
+            conn.request(
+                "GET",
+                "/emails/42/attachments",
+                headers={**headers, "Content-Length": "0"},
+            )
+            r3 = conn.getresponse()
+            r3.read()
+            self.assertEqual(r3.status, 200)
+            self.assertIsNone(r3.getheader("Connection"))
+            self.assertIs(conn.sock, sock1)
+        finally:
+            conn.close()
+
+    def test_http11_closes_connection_on_401_405_and_unconsumed_body(self):
+        import socket
+
+        # 401 with unread JSON body -> Connection: close and socket closed.
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(
+                "GET",
+                "/emails/42/original",
+                body=b'{"unused":true}',
+                headers={"Authorization": "Bearer wrong", "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 401)
+            self.assertEqual((r.getheader("Connection") or "").lower(), "close")
+            self.assertTrue(r.will_close)
+            self.assertIsNone(conn.sock)
+        finally:
+            conn.close()
+
+        # 405 POST with unread JSON body -> Connection: close and socket closed.
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(
+                "POST",
+                "/emails/42/original",
+                body=b'{"action":"noop"}',
+                headers={"Authorization": "Bearer test-token", "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 405)
+            self.assertEqual((r.getheader("Connection") or "").lower(), "close")
+            self.assertTrue(r.will_close)
+            self.assertIsNone(conn.sock)
+        finally:
+            conn.close()
+
+        # GET with non-zero Content-Length on _send_bytes -> Connection: close.
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(
+                "GET",
+                "/emails/42/original",
+                body=b'{"unexpected":"body"}',
+                headers={"Authorization": "Bearer test-token", "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            body = r.read()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(body, ORIGINAL)
+            self.assertEqual((r.getheader("Connection") or "").lower(), "close")
+            self.assertTrue(r.will_close)
+            self.assertIsNone(conn.sock)
+        finally:
+            conn.close()
+
+        # GET with non-zero Content-Length on _send_json -> Connection: close.
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(
+                "GET",
+                "/emails/42/attachments",
+                body=b'{"unexpected":"body"}',
+                headers={"Authorization": "Bearer test-token", "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 200)
+            self.assertEqual((r.getheader("Connection") or "").lower(), "close")
+            self.assertTrue(r.will_close)
+            self.assertIsNone(conn.sock)
+        finally:
+            conn.close()
+
+        # GET with Transfer-Encoding: chunked -> Connection: close and server closes socket.
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.settimeout(5)
+            sock.sendall(
+                f"GET /emails/42/attachments HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Authorization: Bearer test-token\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"\r\n"
+                f"0\r\n\r\n".encode()
+            )
+            chunks = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        head = b"".join(chunks).split(b"\r\n\r\n", 1)[0].decode("iso-8859-1")
+        self.assertTrue(head.startswith("HTTP/1.1 200 "))
+        self.assertIn("connection: close", head.lower())
+
+    def test_non_ascii_digit_content_length_still_gets_a_response(self):
+        import socket
+
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(
+                b"GET /emails/42/attachments HTTP/1.1\r\nHost: x\r\n"
+                b"Authorization: Bearer test-token\r\nContent-Length: \xb2\r\n\r\n"
+            )
+            head = sock.recv(65536).lower()
+        self.assertTrue(head.startswith(b"http/1.1 200 "), head)
+        self.assertIn(b"connection: close", head)
+
     def test_oversize_original_is_rejected(self):
         with patch.object(source_server, "MAX_ORIGINAL_BYTES", 10):
             status, _headers, _body = self.request("GET", "/emails/42/original")

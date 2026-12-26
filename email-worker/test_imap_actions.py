@@ -858,6 +858,33 @@ class PoolTests(unittest.TestCase):
         with prov._connect() as c2:
             self.assertIsNot(c2, created[0])
 
+    def test_verify_message_include_raw_and_extra_items(self):
+        class ThridFake(FakeIMAPClient):
+            def fetch(self, uids, items):
+                result = super().fetch(uids, items)
+                if "X-GM-THRID" in items:
+                    for data in result.values():
+                        data[b"X-GM-THRID"] = 4242
+                return result
+
+        fake = ThridFake(folders={"INBOX": ([b"\\Inbox"], 99)})
+        fake.add_message("INBOX", 7, "msg-7@example.test")
+        self._run_with_pool(lambda: fake)
+        prov = Provider(account())
+        with prov._connect() as client:
+            norm = prov._normalize_identity(identity_for())
+            summary, flags = prov._verify_message(client, norm, "INBOX", readonly=True)
+            self.assertEqual(summary["message_id"], "msg-7@example.test")
+            self.assertEqual(flags, [])
+            summary, flags, raw_data = prov._verify_message(
+                client, norm, "INBOX", readonly=True,
+                extra_items=["X-GM-THRID"], include_raw=True,
+            )
+            self.assertEqual(summary["message_id"], "msg-7@example.test")
+            self.assertEqual(flags, [])
+            self.assertEqual(raw_data[b"X-GM-THRID"], 4242)
+            self.assertIn(b"RFC822.HEADER", raw_data)
+
 
 if __name__ == "__main__":
     unittest.main()

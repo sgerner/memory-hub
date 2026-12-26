@@ -36,7 +36,10 @@ def test_delivery(monkeypatch):
         return []
 
     def fake_call(tool, action, **args):
-        if args.get("id") == "4":
+        if tool == "atlas" and action == "ingest" and "items" in args:
+            if any(it.get("id") == "4" for it in args["items"]):
+                raise pump["HubError"]("Upstream HTTP 503", status=503)
+        elif args.get("id") == "4":
             raise pump["HubError"]("Upstream HTTP 503", status=503)
         calls.append((tool, action))
 
@@ -56,7 +59,7 @@ def test_delivery(monkeypatch):
     assert calls.index(("radar", "forget")) < calls.index(("atlas", "forget"))
     assert calls[-1] == ("radar", "scan")
     assert written == [
-        "DELETE FROM hub_pending WHERE revision IN (1,2,3)",
+        "DELETE FROM hub_pending WHERE revision IN (1,2,3);\n"
         "UPDATE hub_pending SET attempts=attempts+1, due=now()+interval '1 minute' * (1 << least(attempts,10)) WHERE revision IN (4)",
     ]
 
@@ -334,10 +337,15 @@ def test_process_batch_fallback_and_invalid_event_isolation(monkeypatch):
         written.append(statement)
         return []
 
+    def fake_call(tool, action, **args):
+        if "items" in args:
+            for item in args["items"]:
+                calls.append((tool, action, item["id"]))
+        else:
+            calls.append((tool, action, args["id"]))
+
     monkeypatch.setitem(env, "sql", sql)
-    monkeypatch.setitem(
-        env, "call", lambda tool, action, **args: calls.append((tool, action, args["id"]))
-    )
+    monkeypatch.setitem(env, "call", fake_call)
 
     assert pump["process"](10) == {"processed": 5, "failed": 3}
     assert sorted(calls) == [("atlas", "ingest", "1"), ("atlas", "ingest", "5")]
@@ -345,7 +353,7 @@ def test_process_batch_fallback_and_invalid_event_isolation(monkeypatch):
     assert any("FROM memory_agent" in q and "WHERE id=1" in q for q in selects)
     assert any("FROM memory_agent" in q and "WHERE id=2" in q for q in selects)
     assert written == [
-        "DELETE FROM hub_pending WHERE revision IN (10,14)",
+        "DELETE FROM hub_pending WHERE revision IN (10,14);\n"
         "UPDATE hub_pending SET attempts=attempts+1, due=now()+interval '1 minute' * (1 << least(attempts,10)) WHERE revision IN (11,12,13)",
     ]
 
@@ -451,31 +459,30 @@ def test_history_defers_failed_batch_and_process_isolates_poison_row(
             return [json.dumps(memory_rows[mid]) for mid in sorted(mids)]
 
         written.append(statement)
-        if statement.startswith("UPDATE hub_pending SET attempts=1 WHERE historical AND revision IN ("):
-            revs = parse_revs(statement)
-            for row in pending:
-                if row["historical"] and row["revision"] in revs:
-                    row["attempts"] = 1
-            return []
-        if statement.startswith("DELETE FROM hub_pending WHERE historical AND revision IN ("):
-            revs = parse_revs(statement)
-            pending[:] = [
-                row
-                for row in pending
-                if not (row["historical"] and row["revision"] in revs)
-            ]
-            return []
-        if statement.startswith("DELETE FROM hub_pending WHERE revision IN ("):
-            revs = parse_revs(statement)
-            pending[:] = [row for row in pending if row["revision"] not in revs]
-            return []
-        if statement.startswith("UPDATE hub_pending SET attempts=attempts+1"):
-            revs = parse_revs(statement)
-            for row in pending:
-                if row["revision"] in revs:
-                    row["attempts"] += 1
-            return []
-        raise AssertionError(f"Unexpected SQL: {statement}")
+        for part in (p.strip() for p in statement.split(";") if p.strip()):
+            if part.startswith("UPDATE hub_pending SET attempts=1 WHERE historical AND revision IN ("):
+                revs = parse_revs(part)
+                for row in pending:
+                    if row["historical"] and row["revision"] in revs:
+                        row["attempts"] = 1
+            elif part.startswith("DELETE FROM hub_pending WHERE historical AND revision IN ("):
+                revs = parse_revs(part)
+                pending[:] = [
+                    row
+                    for row in pending
+                    if not (row["historical"] and row["revision"] in revs)
+                ]
+            elif part.startswith("DELETE FROM hub_pending WHERE revision IN ("):
+                revs = parse_revs(part)
+                pending[:] = [row for row in pending if row["revision"] not in revs]
+            elif part.startswith("UPDATE hub_pending SET attempts=attempts+1"):
+                revs = parse_revs(part)
+                for row in pending:
+                    if row["revision"] in revs:
+                        row["attempts"] += 1
+            else:
+                raise AssertionError(f"Unexpected SQL: {part}")
+        return []
 
     monkeypatch.setitem(env, "sql", sql)
 
@@ -505,10 +512,10 @@ def test_history_defers_failed_batch_and_process_isolates_poison_row(
 
     monkeypatch.setitem(env, "call", fake_call)
     assert pump["process"](10) == {"processed": 2, "failed": 1}
-    assert written[-2:] == [
-        "DELETE FROM hub_pending WHERE revision IN (1)",
-        "UPDATE hub_pending SET attempts=attempts+1, due=now()+interval '1 minute' * (1 << least(attempts,10)) WHERE revision IN (2)",
-    ]
+    assert written[-1] == (
+        "DELETE FROM hub_pending WHERE revision IN (1);\n"
+        "UPDATE hub_pending SET attempts=attempts+1, due=now()+interval '1 minute' * (1 << least(attempts,10)) WHERE revision IN (2)"
+    )
     assert radar_scans == []
 
     # Atlas contains both the later historical row (30) and the healthy deferred row (10).
@@ -674,35 +681,54 @@ def test_process_100_events_subprocess_budget(monkeypatch):
                 + "\n",
             )
         if "FROM memory_" in stmt:
-            cat = stmt.split("FROM memory_")[1].split()[0]
-            out_rows = [
-                json.dumps(
-                    dict(
-                        id=e["source_id"],
-                        body="hello",
-                        meta=dict(
-                            created_at="2026-01-01T00:00:00Z",
-                            date="2026-12-14T00:00:00Z",
-                            lifecycle_status=None,
-                            title="t",
-                        ),
+            if "UNION ALL" in stmt:
+                out_rows = [
+                    json.dumps(
+                        dict(
+                            category=e["category"],
+                            id=e["source_id"],
+                            body="hello",
+                            meta=dict(
+                                created_at="2026-01-01T00:00:00Z",
+                                date="2026-12-14T00:00:00Z",
+                                lifecycle_status=None,
+                                title="t",
+                            ),
+                        )
                     )
-                )
-                for e in events
-                if e["category"] == cat
-            ]
+                    for e in events
+                ]
+            else:
+                cat = stmt.split("FROM memory_")[1].split()[0]
+                out_rows = [
+                    json.dumps(
+                        dict(
+                            id=e["source_id"],
+                            body="hello",
+                            meta=dict(
+                                created_at="2026-01-01T00:00:00Z",
+                                date="2026-12-14T00:00:00Z",
+                                lifecycle_status=None,
+                                title="t",
+                            ),
+                        )
+                    )
+                    for e in events
+                    if e["category"] == cat
+                ]
             return subprocess.CompletedProcess(cmd, 0, "\n".join(out_rows) + "\n")
         return subprocess.CompletedProcess(cmd, 0, "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     result = pump["process"](100)
     assert result == {"processed": 100, "failed": 0}
-    assert len(spawns) <= 12
-    # 100 atlas/ingest calls + 1 batched radar/scan call for all 100 eligible items.
-    assert len(http_calls) == 101
+    # 1 hub_pending + 1 pg_attribute + 1 UNION ALL prefetch + 1 DELETE = 4 spawns.
+    assert len(spawns) == 4
+    # 1 batched atlas/ingest call + 1 batched radar/scan call for all 100 eligible items.
+    assert len(http_calls) == 2
     atlas_calls = [u for _, u in http_calls if u.endswith("/tools/atlas")]
     radar_calls = [u for _, u in http_calls if u.endswith("/tools/radar")]
-    assert len(atlas_calls) == 100
+    assert len(atlas_calls) == 1
     assert len(radar_calls) == 1
 
 
@@ -1263,7 +1289,7 @@ def test_process_batches_radar_scan_by_item_limit(monkeypatch):
     def fake_call(tool, action, **args):
         nonlocal atlas_count
         if tool == "atlas" and action == "ingest":
-            atlas_count += 1
+            atlas_count += len(args["items"]) if "items" in args else 1
             return {"ok": True}
         if tool == "radar" and action == "scan":
             radar_batches.append(args["items"])
@@ -1374,7 +1400,7 @@ def test_process_radar_scan_chunk_failure_falls_back_per_item(monkeypatch):
     assert radar_calls[0] == ["1", "2", "3", "4", "5"]
     assert radar_calls[1:] == [["1"], ["2"], ["3"], ["4"], ["5"]]
     assert written == [
-        "DELETE FROM hub_pending WHERE revision IN (1,2,4,5)",
+        "DELETE FROM hub_pending WHERE revision IN (1,2,4,5);\n"
         "UPDATE hub_pending SET attempts=attempts+1, due=now()+interval '1 minute' * (1 << least(attempts,10)) WHERE revision IN (3)",
     ]
 
@@ -1473,13 +1499,14 @@ def test_process_and_research_reuse_pooled_connections_over_loopback(monkeypatch
             if r[0] == "/tools/radar" and r[1] == "scan" and "subscription_id" in r[2]
         ]
 
-        assert len(atlas_ingests) == 25
+        assert len(atlas_ingests) == 1
+        assert len(atlas_ingests[0][2]["items"]) == 25
         assert len(event_radar_scans) == 1
         assert len(event_radar_scans[0][2]["items"]) == 25
         assert len(monitor_radar_scans) == 6
-        # Total requests = 25 atlas + 1 radar scan + 1 research + 6 search + 6 monitor scan = 39.
+        # Total requests = 1 atlas batch + 1 radar scan + 1 research + 6 search + 6 monitor scan = 15.
         # Pooled connections must stay bounded by MAX_WORKERS.
-        assert len(server.requests) == 39
+        assert len(server.requests) == 15
         assert 1 <= server.connection_count <= pump["MAX_WORKERS"]
     finally:
         server.shutdown()
@@ -1509,3 +1536,192 @@ def test_radar_receives_live_provenance_while_atlas_keeps_code(monkeypatch):
         "work", "root@test child@test", 10)
     assert item["occurred_at"] == row["meta"]["date"]
     assert "account" not in calls[-2][1]
+
+
+def test_process_batches_atlas_ingest_by_item_limit_and_bytes(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["process"].__globals__
+    events = [
+        dict(category="agent", source_id=i, revision=i, historical=True)
+        for i in range(1, 151)
+    ]
+    atlas_batches = []
+
+    def fake_sql(statement):
+        if "hub_pending p" in statement:
+            return list(map(json.dumps, events))
+        if "pg_attribute" in statement:
+            return ["agent|created_at", "agent|lifecycle_status"]
+        if "FROM memory_agent" in statement:
+            return [
+                json.dumps(
+                    dict(
+                        id=i,
+                        body=f"note {i}",
+                        meta=dict(created_at="2026-12-15T00:00:00Z", lifecycle_status=None),
+                    )
+                )
+                for i in range(1, 151)
+            ]
+        return []
+
+    def fake_call(tool, action, **args):
+        assert tool == "atlas" and action == "ingest"
+        atlas_batches.append(args["items"] if "items" in args else [args])
+        return {"ok": True}
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    monkeypatch.setitem(env, "call", fake_call)
+
+    assert pump["process"](150) == {"processed": 150, "failed": 0}
+    assert [len(batch) for batch in atlas_batches] == [100, 50]
+
+    # Byte-bounded chunking keeps every Atlas batch payload under MAX_ATLAS_INGEST_BYTES.
+    chunks = pump["_chunk_atlas_items"](
+        [
+            (i, dict(category="agent", id=str(i), title="T", text="X" * 400), None)
+            for i in range(10)
+        ],
+        max_items=100,
+        max_bytes=1200,
+    )
+    assert len(chunks) > 1
+    assert sum(len(c) for c in chunks) == 10
+    for chunk in chunks:
+        payload = json.dumps(
+            {"action": "ingest", "args": {"items": [s for _, s, _ in chunk]}},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        assert len(payload) <= 1200
+
+
+def test_process_atlas_ingest_chunk_failure_falls_back_per_item(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["process"].__globals__
+    events = [
+        dict(category="agent", source_id=i, revision=i, historical=False)
+        for i in range(1, 6)
+    ]
+    atlas_calls = []
+    radar_calls = []
+    written = []
+
+    def fake_sql(statement):
+        if "hub_pending p" in statement:
+            return list(map(json.dumps, events))
+        if "pg_attribute" in statement:
+            return ["agent|created_at", "agent|lifecycle_status"]
+        if "FROM memory_agent" in statement:
+            return [
+                json.dumps(
+                    dict(
+                        id=i,
+                        body=f"body-{i}",
+                        meta=dict(created_at="2026-12-15T00:00:00Z", lifecycle_status=None),
+                    )
+                )
+                for i in range(1, 6)
+            ]
+        written.append(statement)
+        return []
+
+    def fake_call(tool, action, **args):
+        if tool == "atlas" and action == "ingest":
+            if "items" in args:
+                ids = [it["id"] for it in args["items"]]
+                atlas_calls.append(("batch", ids))
+                if "3" in ids:
+                    raise pump["HubError"]("Upstream HTTP 422: bad item 3", status=422)
+            else:
+                atlas_calls.append(("single", [args["id"]]))
+                if args["id"] == "3":
+                    raise pump["HubError"]("Upstream HTTP 422: bad item 3", status=422)
+            return {"ok": True}
+        if tool == "radar" and action == "scan":
+            radar_calls.append([it["id"] for it in args["items"]])
+            return {"ok": True}
+        raise AssertionError(f"Unexpected call: {tool} {action}")
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    monkeypatch.setitem(env, "call", fake_call)
+
+    assert pump["process"](10) == {"processed": 5, "failed": 1}
+    assert atlas_calls[0] == ("batch", ["1", "2", "3", "4", "5"])
+    assert atlas_calls[1:] == [
+        ("single", ["1"]),
+        ("single", ["2"]),
+        ("single", ["3"]),
+        ("single", ["4"]),
+        ("single", ["5"]),
+    ]
+    # Failed item 3 must not be sent to radar.scan.
+    assert radar_calls == [["1", "2", "4", "5"]]
+    assert written == [
+        "DELETE FROM hub_pending WHERE revision IN (1,2,4,5);\n"
+        "UPDATE hub_pending SET attempts=attempts+1, due=now()+interval '1 minute' * (1 << least(attempts,10)) WHERE revision IN (3)",
+    ]
+
+
+def test_sql_session_reuses_single_psql_subprocess_and_recovers_on_error(
+    tmp_path, monkeypatch
+):
+    import sys
+
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["sql"].__globals__
+
+    # Small Python script mimicking `psql -XqAt -v ON_ERROR_STOP=1` framing.
+    fake_psql = tmp_path / "fake_psql.py"
+    fake_psql.write_text(
+        "import sys\n"
+        "buf = []\n"
+        "for line in sys.stdin:\n"
+        "    if line.startswith('\\\\echo '):\n"
+        "        sql_text = ''.join(buf).strip()\n"
+        "        buf.clear()\n"
+        "        if 'FAIL_NOW' in sql_text:\n"
+        "            sys.stderr.write('ERROR: simulated failure\\n')\n"
+        "            sys.stderr.flush()\n"
+        "            sys.exit(3)\n"
+        "        if 'UNICODE' in sql_text:\n"
+        "            sys.stdout.write('One\\u2028Two\\u2029Three\\n')\n"
+        "        elif 'SELECT 1' in sql_text:\n"
+        "            sys.stdout.write('1\\n')\n"
+        "        sys.stdout.write(line[6:])\n"
+        "        sys.stdout.flush()\n"
+        "    else:\n"
+        "        buf.append(line)\n",
+        encoding="utf-8",
+    )
+
+    real_popen = subprocess.Popen
+    popen_calls = []
+
+    def fake_popen(cmd, **kwargs):
+        popen_calls.append(cmd)
+        return real_popen([sys.executable, "-u", str(fake_psql)], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    with pump["sql_session"]():
+        # Lazy: no process spawned until first sql() call.
+        assert len(popen_calls) == 0
+        assert pump["sql"]("SELECT 1 -- trailing comment") == ["1"]
+        assert pump["sql"]("SELECT UNICODE") == ["One\u2028Two\u2029Three"]
+        assert pump["sql"]("DELETE FROM hub_pending WHERE false") == []
+        # All 3 queries reused the same single subprocess.
+        assert len(popen_calls) == 1
+
+        # Error terminates the session cleanly and surfaces stderr.
+        with pytest.raises(subprocess.CalledProcessError) as exc_info:
+            pump["sql"]("SELECT FAIL_NOW")
+        assert exc_info.value.returncode == 3
+        assert "simulated failure" in exc_info.value.stderr
+
+        # Next query transparently starts a fresh subprocess.
+        assert pump["sql"]("SELECT 1") == ["1"]
+        assert len(popen_calls) == 2
+
+    # Session is cleared after context exit.
+    assert env["_SQL_SESSION"] is None
+

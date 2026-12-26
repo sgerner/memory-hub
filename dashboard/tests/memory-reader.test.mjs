@@ -882,7 +882,7 @@ test('reader SSR renders structured actor, lifecycle reasons, provenance fallbac
 	assert.equal(auditLineMatches.length, 3, 'legacy revision without audit metadata must not render an empty audit line');
 });
 
-test('reader and list views render expired badge, notice, and hide download/restore/supersede controls', async () => {
+test('reader and list views render expired badge, notice, enable supersede with normal retention, and hide download/restore controls', async () => {
 	const manifestUrl = pathToFileURL(path.join(dashboardDir, 'build', 'server', 'manifest.js')).href;
 	const { manifest } = await import(manifestUrl);
 
@@ -904,41 +904,113 @@ test('reader and list views render expired badge, notice, and hide download/rest
 		}
 	};
 
+	const baseReaderData = {
+		memory: expiredDoc,
+		title: 'Q4 Sprint Triage Notes',
+		dateLabel: 'Dec 10, 2026',
+		dateTime: '2026-12-10T09:00:00.000Z',
+		originalPath: '/memories/documents/doc-ephemeral-042/original',
+		originals: true,
+		relatedLinks: [],
+		provenanceDetails: [
+			{ label: 'Category', value: 'documents' },
+			{ label: 'Status', value: 'expired' }
+		],
+		isEmail: false,
+		thread: null,
+		threadUnavailable: false,
+		attachments: [],
+		attachmentsUnavailable: false,
+		historyStream: null
+	};
+
 	const readerOut = render(ReaderPage, {
 		props: {
-			data: {
-				memory: expiredDoc,
-				title: 'Q4 Sprint Triage Notes',
-				dateLabel: 'Dec 10, 2026',
-				dateTime: '2026-12-10T09:00:00.000Z',
-				originalPath: '/memories/documents/doc-ephemeral-042/original',
-				originals: true,
-				relatedLinks: [],
-				provenanceDetails: [
-					{ label: 'Category', value: 'documents' },
-					{ label: 'Status', value: 'expired' }
-				],
-				isEmail: false,
-				thread: null,
-				threadUnavailable: false,
-				attachments: [],
-				attachmentsUnavailable: false,
-				historyStream: null
-			},
+			data: baseReaderData,
 			form: null
 		}
 	});
 
 	assert.ok(readerOut.body.includes('preset-tonal-warning'), 'reader renders warning badge for expired');
 	assert.ok(readerOut.body.includes('>expired<'), 'reader renders expired badge label');
-	assert.ok(readerOut.body.includes('Expired ephemeral memory:'), 'reader renders expired status notice banner');
+	assert.ok(
+		readerOut.body.includes('Expired ephemeral memory:') && readerOut.body.includes('supersede it into an active memory'),
+		'reader renders expired status notice banner mentioning supersede'
+	);
 	assert.ok(readerOut.body.includes('Unavailable while expired'), 'reader sidebar notes original file unavailable');
 	assert.ok(readerOut.body.includes('copy link'), 'reader keeps copy link action');
+	assert.ok(readerOut.body.includes('aria-controls="supersede-composer"'), 'reader renders Supersede button for non-superseded expired memory');
+	assert.ok(!readerOut.body.includes('id="supersede-composer"'), 'supersede composer stays collapsed by default');
 	assert.ok(!readerOut.body.includes('Download original'), 'reader hides Download original for expired');
 	assert.ok(!readerOut.body.includes('View PDF'), 'reader hides View PDF for expired');
-	assert.ok(!readerOut.body.includes('Supersede'), 'reader hides Supersede for expired');
 	assert.ok(!readerOut.body.includes('?/restore'), 'reader hides Restore for expired');
 	assert.ok(!readerOut.body.includes('?/archive'), 'reader hides Archive for expired');
+
+	// Opening the supersede composer on an expired ephemeral memory defaults retention to normal.
+	const expiredComposerDefaultOut = render(ReaderPage, {
+		props: {
+			data: baseReaderData,
+			form: {
+				operation: 'supersede',
+				error: true,
+				message: 'Replacement content is required.'
+			}
+		}
+	});
+	assert.ok(expiredComposerDefaultOut.body.includes('id="supersede-composer"'), 'expired memory opens supersede composer on validation error');
+	assert.match(
+		expiredComposerDefaultOut.body,
+		/<select[^>]*id="supersede-retention"[^>]*>[\s\S]*?<option[^>]*value="normal"[^>]*selected/,
+		'expired ephemeral memory defaults supersede retention to normal'
+	);
+
+	// Failed supersede submissions preserve the explicitly submitted retention tier instead of resetting to normal.
+	const expiredComposerPreservedOut = render(ReaderPage, {
+		props: {
+			data: baseReaderData,
+			form: {
+				operation: 'supersede',
+				error: true,
+				message: 'Replacement content is required.',
+				content: '   ',
+				kind: 'decision',
+				retention: 'ephemeral',
+				reason: 'Keep ephemeral'
+			}
+		}
+	});
+	assert.match(
+		expiredComposerPreservedOut.body,
+		/<select[^>]*id="supersede-retention"[^>]*>[\s\S]*?<option[^>]*value="ephemeral"[^>]*selected/,
+		'failed supersede form preserves submitted retention tier'
+	);
+
+	// Already-superseded expired records hide Supersede and show Open replacement link.
+	const supersededExpiredOut = render(ReaderPage, {
+		props: {
+			data: {
+				...baseReaderData,
+				memory: {
+					...expiredDoc,
+					metadata: {
+						...expiredDoc.metadata,
+						superseded_by_id: 'mem-promoted-001',
+						superseded_by_category: 'agent'
+					}
+				}
+			},
+			form: null
+		}
+	});
+	assert.ok(!supersededExpiredOut.body.includes('aria-controls="supersede-composer"'), 'already-superseded expired memory hides Supersede button');
+	assert.ok(!supersededExpiredOut.body.includes('id="supersede-composer"'), 'already-superseded expired memory hides supersede composer');
+	assert.ok(
+		supersededExpiredOut.body.includes('href="/memories/agent/mem-promoted-001"') &&
+			supersededExpiredOut.body.includes('Open replacement'),
+		'already-superseded expired memory shows Open replacement link'
+	);
+	assert.ok(!supersededExpiredOut.body.includes('Download original'), 'already-superseded expired memory hides Download original');
+	assert.ok(!supersededExpiredOut.body.includes('?/restore'), 'already-superseded expired memory hides Restore');
 
 	const homeRoute = manifest._.routes.find((r) => r.id === '/');
 	assert.ok(homeRoute, 'home route should exist in built server manifest');
@@ -986,4 +1058,130 @@ test('reader and list views render expired badge, notice, and hide download/rest
 	assert.ok(!homeOut.body.includes('Actions for memory doc-ephemeral-042'), 'list omits restore action menu for expired memory');
 	assert.ok(homeOut.body.includes('Actions for memory doc-archived-expired'), 'list keeps action menu for archived memory');
 	assert.ok(homeOut.body.includes('Actions for memory doc-active-ephemeral'), 'list keeps action menu for active memory');
+});
+
+test('reader view renders opt-in predecessor diff toggle, inline diff panel, and unavailable predecessor notice', async () => {
+	const manifestUrl = pathToFileURL(path.join(dashboardDir, 'build', 'server', 'manifest.js')).href;
+	const { manifest } = await import(manifestUrl);
+
+	const readerRoute = manifest._.routes.find((r) => r.id === '/memories/[category]/[id]');
+	assert.ok(readerRoute, 'memory reader route should exist in built server manifest');
+	const ReaderPage = await (await manifest._.nodes[readerRoute.page.leaf]()).component();
+
+	const currentMemory = {
+		category: 'agent',
+		id: 'mem-v2',
+		document: 'Policy header\nRotate tokens every 30 days.\nAudit weekly.',
+		lifecycle_status: 'active',
+		metadata: {
+			title: 'Token rotation policy',
+			recorded_at: '2026-12-10T09:00:00Z',
+			supersedes_category: 'agent',
+			supersedes_id: 'mem-v1'
+		}
+	};
+
+	const baseData = {
+		memory: currentMemory,
+		title: 'Token rotation policy',
+		dateLabel: 'Dec 10, 2026',
+		dateTime: '2026-12-10T09:00:00.000Z',
+		originalPath: '/memories/agent/mem-v2/original',
+		originals: false,
+		relatedLinks: [],
+		provenanceDetails: [
+			{ label: 'Category', value: 'agent' },
+			{ label: 'ID', value: 'mem-v2' }
+		],
+		isEmail: false,
+		thread: null,
+		threadUnavailable: false,
+		attachments: [],
+		attachmentsUnavailable: false,
+		historyStream: null,
+		comparePrevious: false,
+		previousComparison: null
+	};
+
+	// Default view shows toggle link to ?compare=previous without rendering diff panel
+	const defaultOut = render(ReaderPage, { props: { data: baseData, form: null } });
+	assert.ok(defaultOut.body.includes('Compare with previous'), 'default view shows Compare with previous link');
+	assert.ok(defaultOut.body.includes('/memories/agent/mem-v2?compare=previous'), 'toggle links to ?compare=previous');
+	assert.ok(!defaultOut.body.includes('id="revision-diff-heading"'), 'default view omits diff panel');
+
+	// Compare view renders inline diff panel with added/removed lines and Hide diff link
+	const compareOut = render(ReaderPage, {
+		props: {
+			data: {
+				...baseData,
+				comparePrevious: true,
+				previousComparison: {
+					target: {
+						category: 'agent',
+						id: 'mem-v1',
+						label: 'agent / #mem-v1',
+						href: '/memories/agent/mem-v1'
+					},
+					previous: {
+						category: 'agent',
+						id: 'mem-v1',
+						document: 'Policy header\nRotate tokens every 90 days.\nAudit weekly.',
+						metadata: {}
+					},
+					unavailable: false,
+					diff: {
+						lines: [
+							{ kind: 'hunk', text: '@@ -1,3 +1,3 @@', oldLineNumber: null, newLineNumber: null },
+							{ kind: 'context', text: 'Policy header', oldLineNumber: 1, newLineNumber: 1 },
+							{ kind: 'removed', text: 'Rotate tokens every 90 days.', oldLineNumber: 2, newLineNumber: null },
+							{ kind: 'added', text: 'Rotate tokens every 30 days.', oldLineNumber: null, newLineNumber: 2 },
+							{ kind: 'context', text: 'Audit weekly.', oldLineNumber: 3, newLineNumber: 3 }
+						],
+						addedCount: 1,
+						removedCount: 1,
+						identical: false,
+						clipped: false
+					}
+				}
+			},
+			form: null
+		}
+	});
+	assert.ok(compareOut.body.includes('Hide diff'), 'compare view shows Hide diff link');
+	assert.ok(compareOut.body.includes('id="revision-diff-heading"'), 'compare view renders diff panel');
+	assert.ok(compareOut.body.includes('Changes from agent / #mem-v1'), 'diff header shows predecessor label');
+	assert.ok(compareOut.body.includes('Rotate tokens every 90 days.'), 'diff renders removed line');
+	assert.ok(compareOut.body.includes('Rotate tokens every 30 days.'), 'diff renders added line');
+	assert.match(compareOut.body, /class="sr-only">added: </, 'added lines are not colour-only');
+	assert.match(compareOut.body, /class="sr-only">removed: </, 'removed lines are not colour-only');
+
+	// Missing predecessor renders graceful notice without hiding document
+	const unavailableOut = render(ReaderPage, {
+		props: {
+			data: {
+				...baseData,
+				comparePrevious: true,
+				previousComparison: {
+					target: {
+						category: 'agent',
+						id: 'mem-v1',
+						label: 'agent / #mem-v1',
+						href: '/memories/agent/mem-v1'
+					},
+					previous: null,
+					unavailable: true,
+					diff: null
+				}
+			},
+			form: null
+		}
+	});
+	assert.ok(
+		unavailableOut.body.includes('Previous revision (agent / #mem-v1) is unavailable'),
+		'unavailable predecessor shows graceful notice'
+	);
+	assert.ok(
+		unavailableOut.body.includes('Rotate tokens every 30 days.'),
+		'current document remains visible when predecessor is unavailable'
+	);
 });

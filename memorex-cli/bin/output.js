@@ -263,7 +263,7 @@ function cleanText(value) {
 }
 
 function formatHistoryAudit(row) {
-  const actor = cleanText(row.modified_by) || cleanText(row.created_by);
+  const actor = cleanText(row.lifecycle_actor) || cleanText(row.modified_by) || cleanText(row.created_by);
   const reason = cleanText(row.lifecycle_reason);
   if (actor && reason) return `(by ${actor}: ${reason})`;
   if (actor) return `(by ${actor})`;
@@ -314,15 +314,23 @@ function textOutput(value) {
   const history = !Array.isArray(value) && value?.results == null && Array.isArray(value?.items);
   const rows = Array.isArray(value) ? value : history ? value.items : value?.results;
   if (Array.isArray(rows) && rows.every(isHitRow)) {
-    const lines = rows.map(row => [
-      `[${row.category}/${hitRowId(row)}]`,
-      hitRowField(row, "recorded_at"),
-      history && cleanText(row.lifecycle_status) ? `[${cleanText(row.lifecycle_status)}]` : "",
-      hitRowText(row),
-      row.clipped ? "[clipped]" : "",
-      (history && formatHistoryAudit(row)) || hitRowField(row, "provenance"),
-      formatHitExplanation(row.explanation),
-    ].filter(Boolean).join(" "));
+    const lines = rows.flatMap(row => {
+      const summaryLine = [
+        `[${row.category}/${hitRowId(row)}]`,
+        hitRowField(row, "recorded_at"),
+        history && cleanText(row.lifecycle_status) ? `[${cleanText(row.lifecycle_status)}]` : "",
+        hitRowText(row),
+        row.clipped ? "[clipped]" : "",
+        (history && formatHistoryAudit(row)) || hitRowField(row, "provenance"),
+        formatHitExplanation(row.explanation),
+      ].filter(Boolean).join(" ");
+      if (!history) return [summaryLine];
+      const diffLines = row.diff ? String(row.diff).split("\n").map(line => `  ${line}`) : [];
+      if (row.diff_clipped === true) {
+        diffLines.push("  [diff clipped]");
+      }
+      return [summaryLine, ...diffLines];
+    });
     const partialLine = formatPartialLine(value);
     if (partialLine) lines.unshift(partialLine);
     const explainFooter = formatExplanationFooter(value?.explanation);
@@ -378,13 +386,15 @@ export async function render(value, format, budget) {
   const output = serialize(value);
   if (!budget) return output;
   if (Buffer.byteLength(output, "utf8") + 1 <= budget) return output;
-  const { countTokens } = await import("gpt-tokenizer/encoding/o200k_base");
-  const fits = text => countTokens(text + "\n", { disallowedSpecial: new Set() }) <= budget;
-  if (fits(output)) return output;
+  const { countTokens, createIncrementalCounter } = await import("gpt-tokenizer/encoding/o200k_base");
+  const tokenizerOptions = { disallowedSpecial: new Set() };
+  if (countTokens(output + "\n", tokenizerOptions) <= budget) return output;
   const envelope = Array.isArray(value) ? { results: value } : value;
   if (!Array.isArray(envelope?.results)) {
     throw new Error("response exceeds --max-tokens, reduce --limit or request a smaller range");
   }
+  const counter = createIncrementalCounter(tokenizerOptions);
+  const fits = text => counter.update(text + "\n") <= budget;
   const total = envelope.results.length;
   const baseTokenBudget = isRecord(envelope.explanation) && isRecord(envelope.explanation.dropped)
     && typeof envelope.explanation.dropped.token_budget === "number"
@@ -430,38 +440,55 @@ export async function render(value, format, budget) {
     }
   }
   if (!baseFits) throw new Error("increase --max-tokens to fit result metadata");
-  for (const hit of envelope.results) {
-    bounded.results.push(hit);
-    updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
+
+  const tryCount = count => {
+    bounded.results = envelope.results.slice(0, count);
+    updateEvictionCounts(bounded, total - count, baseTokenBudget, pruneZeros);
     const candidate = serialize(bounded);
     if (fits(candidate)) {
       lastFit = candidate;
-      continue;
+      return true;
     }
-    bounded.results.pop();
-    updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
+    return false;
+  };
+
+  let low = 0;
+  let step = 1;
+  while (step <= total && tryCount(step)) {
+    low = step;
+    if (step === total) break;
+    step = Math.min(total, step * 2);
+  }
+  let high = low === total ? total : Math.min(total, step - 1);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (tryCount(mid)) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+
+  if (low < total) {
+    const hit = envelope.results[low];
     if (typeof hit?.summary === "string" && hit.summary.length <= 1024) {
+      bounded.results = envelope.results.slice(0, low);
       const chars = [...hit.summary];
-      let low = 0, high = Math.max(0, chars.length - 1);
-      while (low < high) {
-        const mid = Math.ceil((low + high) / 2);
+      let clipLow = 0, clipHigh = Math.max(0, chars.length - 1);
+      while (clipLow < clipHigh) {
+        const mid = Math.ceil((clipLow + clipHigh) / 2);
         bounded.results.push({ ...hit, summary: chars.slice(0, mid).join("") + "…", clipped: true });
         updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
         const clippedCandidate = serialize(bounded);
         if (fits(clippedCandidate)) {
-          low = mid;
+          clipLow = mid;
           lastFit = clippedCandidate;
         } else {
-          high = mid - 1;
+          clipHigh = mid - 1;
         }
         bounded.results.pop();
       }
-      if (low) {
-        return lastFit;
-      }
-      updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
     }
-    break;
   }
   return lastFit;
 }

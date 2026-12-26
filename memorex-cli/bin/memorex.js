@@ -41,11 +41,11 @@ function usage() {
   memorex read <category> <id> [--offset <number>] [--limit <number>] [--inactive] [--related]
   memorex thread <category> <id> [--offset <number>] [--limit <number>]
   memorex open <category> <id> [--inactive]
-  memorex history <category> <id> [--max-hops <number>]
+  memorex history <category> <id> [--max-hops <number>] [--diff]
   memorex related <category> <id> [--limit <number>] [--inactive]
   memorex store <content> [--project <name>] [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
-  memorex supersede <category> <id> <content> [--project <name>] [--new-category agent] [--kind fact] [--reason <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
+  memorex supersede <category> <id> <content> [--project <name>] [--new-category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--reason <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex archive <category> <id> --reason <text> [--agent <name>]
   memorex forget <category> <id> --reason <text> [--agent <name>]
   memorex restore <category> <id> --reason <text> [--agent <name>]
@@ -91,6 +91,7 @@ const BOOLEAN_OPTIONS = new Set([
   "personal",
   "verbose",
   "related",
+  "diff",
 ]);
 const REPEATABLE_OPTIONS = new Set(["category", "meta", "filter", "filter-json"]);
 
@@ -129,7 +130,7 @@ const COMMAND_OPTIONS = Object.freeze({
   read: new Set([...GLOBAL_OPTIONS, "max-tokens", "offset", "limit", "inactive", "related"]),
   thread: new Set([...GLOBAL_OPTIONS, "max-tokens", "offset", "limit"]),
   open: new Set([...GLOBAL_OPTIONS, "inactive"]),
-  history: new Set([...GLOBAL_OPTIONS, "max-tokens", "max-hops"]),
+  history: new Set([...GLOBAL_OPTIONS, "max-tokens", "max-hops", "diff"]),
   related: new Set([...GLOBAL_OPTIONS, "max-tokens", "limit", "inactive"]),
   store: new Set([
     ...GLOBAL_OPTIONS,
@@ -149,6 +150,9 @@ const COMMAND_OPTIONS = Object.freeze({
     "project",
     "new-category",
     "kind",
+    "importance",
+    "confidence",
+    "retention",
     "reason",
     "agent",
     "meta",
@@ -390,7 +394,16 @@ function parseAllFilters(filterArgs) {
 
 function optionNumber(options, key, fallback) {
   if (options[key] === undefined) return fallback;
-  const value = Number(options[key]);
+  const raw = options[key];
+  if (
+    typeof raw === "boolean" ||
+    raw === null ||
+    (typeof raw !== "number" && typeof raw !== "string") ||
+    !String(raw).trim()
+  ) {
+    throw new Error(`--${key} must be a number`);
+  }
+  const value = Number(raw);
   if (!Number.isFinite(value)) {
     throw new Error(`--${key} must be a number`);
   }
@@ -405,16 +418,26 @@ function optionInteger(options, key, fallback, { min = 1, max = Number.MAX_SAFE_
   return value;
 }
 
+function optionUnitInterval(options, key) {
+  if (options[key] === undefined) return undefined;
+  const value = optionNumber(options, key);
+  if (value < 0 || value > 1) {
+    throw new Error(`--${key} must be between 0 and 1`);
+  }
+  return value;
+}
+
 function optionMinScore(options) {
-  if (options["min-score"] === undefined) return undefined;
-  if (!String(options["min-score"]).trim()) {
-    throw new Error("--min-score must be a number");
+  return optionUnitInterval(options, "min-score");
+}
+
+function optionRecencyDecay(options) {
+  if (options["recency-decay"] === undefined) return undefined;
+  const value = optionNumber(options, "recency-decay");
+  if (value <= 0) {
+    throw new Error("--recency-decay must be greater than 0");
   }
-  const minScore = optionNumber(options, "min-score");
-  if (minScore < 0 || minScore > 1) {
-    throw new Error("--min-score must be between 0 and 1");
-  }
-  return minScore;
+  return value;
 }
 
 const READ_DEFAULT_LIMIT = 4000;
@@ -970,7 +993,7 @@ async function runMemory(args, { positional, options, filterArgs }) {
           explain: options.explain ? true : undefined,
           min_score: minScore,
           metadata: metadata(options.meta),
-          recency_decay: options["recency-decay"] ? optionNumber(options, "recency-decay") : undefined,
+          recency_decay: optionRecencyDecay(options),
           filters: parseAllFilters(filterArgs),
         };
         const response = await request("/v1/recall", "POST", requestBody, config);
@@ -1045,8 +1068,12 @@ async function runMemory(args, { positional, options, filterArgs }) {
         min: 1,
         max: HISTORY_MAX_HOPS,
       });
+      const params = { max_hops: String(maxHops) };
+      if (options.diff) {
+        params.include_diff = "true";
+      }
       result = await request(
-        memoryPath(category, id, "/history", { max_hops: String(maxHops) }),
+        memoryPath(category, id, "/history", params),
         "GET",
         undefined,
         config,
@@ -1080,8 +1107,8 @@ async function runMemory(args, { positional, options, filterArgs }) {
           content: positional[0],
           category: targetCategory,
           kind: options.kind,
-          importance: options.importance ? optionNumber(options, "importance") : undefined,
-          confidence: options.confidence ? optionNumber(options, "confidence") : undefined,
+          importance: optionUnitInterval(options, "importance"),
+          confidence: optionUnitInterval(options, "confidence"),
           retention: options.retention,
           source_agent: options.agent ?? process.env.MEMOREX_AGENT,
           metadata: storeMetadata(targetCategory, options.meta, options.project),
@@ -1110,6 +1137,9 @@ async function runMemory(args, { positional, options, filterArgs }) {
           content: positional[2],
           category: targetCategory,
           kind: options.kind,
+          importance: optionUnitInterval(options, "importance"),
+          confidence: optionUnitInterval(options, "confidence"),
+          retention: options.retention,
           reason: options.reason,
           source_agent: options.agent ?? process.env.MEMOREX_AGENT,
           metadata: supersedeMetadata(options.meta, options.project),

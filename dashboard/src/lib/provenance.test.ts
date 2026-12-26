@@ -367,3 +367,100 @@ test('provenanceTokens prefers top-level lifecycle_status and emits expired toke
 		'note · forgotten by operator: Removed'
 	);
 });
+
+test('provenanceTokens uses transition actors with modified_by fallback and emits active restore badges', () => {
+	// Restore-then-patch attributes restore_reason to restored_by rather than modified_by
+	assert.equal(
+		formatProvenance({
+			category: 'agent',
+			metadata: {
+				memory_kind: 'decision',
+				lifecycle_status: 'active',
+				created_by: 'codex',
+				restored_by: 'alice',
+				modified_by: 'bob',
+				archive_reason: 'Older archive reason',
+				restore_reason: 'Still needed'
+			}
+		}),
+		'decision · by: codex · restored by alice: Still needed'
+	);
+
+	// Legacy active restore without restored_by falls back to modified_by
+	assert.equal(
+		formatProvenance({
+			category: 'agent',
+			metadata: {
+				lifecycle_status: 'active',
+				modified_by: 'dashboard',
+				restore_reason: 'Restored after confirming rotation support'
+			}
+		}),
+		'restored by dashboard: Restored after confirming rotation support'
+	);
+
+	// Active restore with reason only omits actor
+	assert.equal(
+		formatProvenance({
+			category: 'agent',
+			metadata: {
+				lifecycle_status: 'active',
+				restore_reason: 'Re-enabled for audit'
+			}
+		}),
+		'restored: Re-enabled for audit'
+	);
+
+	// Archive-then-patch attributes archive_reason to archived_by rather than modified_by
+	assert.equal(
+		formatProvenance({
+			category: 'agent',
+			metadata: {
+				memory_kind: 'decision',
+				lifecycle_status: 'archived',
+				archived_by: 'alice',
+				modified_by: 'bob',
+				archive_reason: 'Replaced by v2'
+			}
+		}),
+		'decision · archived by alice: Replaced by v2'
+	);
+
+	// Forget-then-patch attributes forget_reason to forgotten_by rather than modified_by
+	assert.equal(
+		formatProvenance({
+			category: 'agent',
+			metadata: {
+				memory_kind: 'fact',
+				lifecycle_status: 'forgotten',
+				forgotten_by: 'alice',
+				modified_by: 'bob',
+				forget_reason: 'Leaked token'
+			}
+		}),
+		'fact · forgotten by alice: Leaked token'
+	);
+
+	// Archive without reason still prefers archived_by over modified_by
+	assert.deepEqual(
+		provenanceTokens({
+			category: 'agent',
+			metadata: {
+				lifecycle_status: 'archived',
+				archived_by: 'alice',
+				modified_by: 'bob'
+			}
+		}),
+		['archived by alice']
+	);
+});
+
+test('does not attribute a derived superseded status to the last editor', () => {
+	const tokens = provenanceTokens({
+		category: 'agent',
+		lifecycle_status: 'superseded',
+		metadata: { modified_by: 'patcher', archive_reason: 'Replaced' }
+	});
+
+	assert.deepEqual(tokens, ['superseded: Replaced']);
+});

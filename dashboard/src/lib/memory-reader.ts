@@ -138,6 +138,27 @@ export type RelatedMemoriesData = {
 	truncated: boolean;
 };
 
+export type DiffLineKind = 'context' | 'added' | 'removed' | 'hunk';
+
+export type DiffLine = {
+	kind: DiffLineKind;
+	text: string;
+	oldLineNumber: number | null;
+	newLineNumber: number | null;
+};
+
+export type RevisionDiff = {
+	lines: DiffLine[];
+	addedCount: number;
+	removedCount: number;
+	identical: boolean;
+	clipped: boolean;
+};
+
+export const MAX_DIFF_INPUT_LINES = 400;
+export const MAX_DIFF_OUTPUT_LINES = 200;
+export const MAX_DIFF_OUTPUT_CHARS = 24_000;
+export const DIFF_CONTEXT_LINES = 3;
 export const THREAD_LIMIT = 10;
 
 const enc = (value: string): string => encodeURIComponent(value);
@@ -302,10 +323,13 @@ const KNOWN_FIELDS: Array<{ keys: string[]; label: string; date?: boolean }> = [
 	{ keys: ['updated_at'], label: 'Updated', date: true },
 	{ keys: ['lifecycle_status', 'status'], label: 'Status' },
 	{ keys: ['archived_at'], label: 'Archived', date: true },
+	{ keys: ['archived_by'], label: 'Archived by' },
 	{ keys: ['archive_reason'], label: 'Archive reason' },
 	{ keys: ['forgotten_at'], label: 'Forgotten', date: true },
+	{ keys: ['forgotten_by'], label: 'Forgotten by' },
 	{ keys: ['forget_reason'], label: 'Forget reason' },
 	{ keys: ['restored_at'], label: 'Restored', date: true },
+	{ keys: ['restored_by'], label: 'Restored by' },
 	{ keys: ['restore_reason'], label: 'Restore reason' }
 ];
 
@@ -532,6 +556,23 @@ function resolveHistoryLifecycleReason(
 	return metaText(metadata, 'archive_reason', 'forget_reason');
 }
 
+function resolveHistoryLifecycleActor(
+	lifecycleStatus: string,
+	metadata: Record<string, unknown>
+): string | null {
+	const normalized = lifecycleStatus.trim().toLowerCase() || 'active';
+	if (normalized === 'expired') return null;
+	if (normalized === 'active') {
+		const restoredBy = metaText(metadata, 'restored_by');
+		if (restoredBy) return restoredBy;
+		return metaText(metadata, 'restore_reason') ? metaText(metadata, 'modified_by') : null;
+	}
+	if (normalized === 'forgotten') {
+		return metaText(metadata, 'forgotten_by', 'modified_by');
+	}
+	return metaText(metadata, 'archived_by', 'modified_by');
+}
+
 export function formatHistoryAuditLine(
 	item: Pick<RevisionHistoryItem, 'actor' | 'lifecycleReason' | 'provenance'>
 ): string | null {
@@ -549,7 +590,9 @@ function buildStartHistoryItem(memory: ReaderMemory): Omit<RevisionHistoryItem, 
 	const title = metaText(metadata, 'subject', 'title');
 	const body = scalarText(metadata.summary) ?? memory.document;
 	const rawSummary = title && title !== body ? `${title.slice(0, 90)}: ${body}` : body;
-	const actor = metaText(metadata, 'modified_by', 'created_by');
+	const actor =
+		resolveHistoryLifecycleActor(lifecycleStatus, metadata) ??
+		metaText(metadata, 'modified_by', 'created_by');
 	const lifecycleReason = resolveHistoryLifecycleReason(lifecycleStatus, metadata);
 	const provenance = metaText(metadata, 'provenance');
 	return {
@@ -584,7 +627,10 @@ export function normalizeHistory(
 			const lifecycleStatus = scalarText(entry.lifecycle_status)?.toLowerCase() ?? 'active';
 			const summary = clip(asString(entry.summary), 160);
 			const provenance = scalarText(entry.provenance);
-			const actor = scalarText(entry.modified_by) ?? scalarText(entry.created_by);
+			const actor =
+				scalarText(entry.lifecycle_actor) ??
+				scalarText(entry.modified_by) ??
+				scalarText(entry.created_by);
 			const lifecycleReason = scalarText(entry.lifecycle_reason);
 			return {
 				category,
@@ -706,5 +752,209 @@ export function normalizeMemory(raw: unknown, fallbackCategory: string, fallback
 		document: asString(record.document),
 		...(lifecycleStatus ? { lifecycle_status: lifecycleStatus } : {}),
 		metadata: asRecord(record.metadata)
+	};
+}
+
+function splitDiffLines(text: string): string[] {
+	const normalized = text.replace(/\r\n/g, '\n');
+	return normalized.length === 0 ? [] : normalized.split('\n');
+}
+
+export function computeLineDiff(
+	previousText: string,
+	currentText: string,
+	options?: {
+		maxInputLines?: number;
+		maxOutputLines?: number;
+		maxOutputChars?: number;
+		contextLines?: number;
+	}
+): RevisionDiff {
+	const maxInputLines = Math.max(1, Math.floor(options?.maxInputLines ?? MAX_DIFF_INPUT_LINES));
+	const maxOutputLines = Math.max(1, Math.floor(options?.maxOutputLines ?? MAX_DIFF_OUTPUT_LINES));
+	const maxOutputChars = Math.max(1, Math.floor(options?.maxOutputChars ?? MAX_DIFF_OUTPUT_CHARS));
+	const contextLines = Math.max(0, Math.floor(options?.contextLines ?? DIFF_CONTEXT_LINES));
+
+	const allPrev = splitDiffLines(previousText);
+	const allCurr = splitDiffLines(currentText);
+
+	if (
+		allPrev.length === allCurr.length &&
+		allPrev.every((line, index) => line === allCurr[index])
+	) {
+		return {
+			lines: [],
+			addedCount: 0,
+			removedCount: 0,
+			identical: true,
+			clipped: false
+		};
+	}
+
+	let clipped = false;
+	const prev = allPrev.length > maxInputLines ? allPrev.slice(0, maxInputLines) : allPrev;
+	const curr = allCurr.length > maxInputLines ? allCurr.slice(0, maxInputLines) : allCurr;
+	if (prev.length < allPrev.length || curr.length < allCurr.length) {
+		clipped = true;
+	}
+
+	const m = prev.length;
+	const n = curr.length;
+	const stride = n + 1;
+	const dp = new Int32Array((m + 1) * stride);
+
+	for (let i = m - 1; i >= 0; i -= 1) {
+		const rowOffset = i * stride;
+		const nextRowOffset = (i + 1) * stride;
+		for (let j = n - 1; j >= 0; j -= 1) {
+			if (prev[i] === curr[j]) {
+				dp[rowOffset + j] = dp[nextRowOffset + j + 1] + 1;
+			} else {
+				const down = dp[nextRowOffset + j];
+				const right = dp[rowOffset + j + 1];
+				dp[rowOffset + j] = down >= right ? down : right;
+			}
+		}
+	}
+
+	const ops: DiffLine[] = [];
+	let i = 0;
+	let j = 0;
+	let addedCount = 0;
+	let removedCount = 0;
+	while (i < m && j < n) {
+		if (prev[i] === curr[j]) {
+			ops.push({
+				kind: 'context',
+				text: prev[i],
+				oldLineNumber: i + 1,
+				newLineNumber: j + 1
+			});
+			i += 1;
+			j += 1;
+		} else if (dp[(i + 1) * stride + j] >= dp[i * stride + j + 1]) {
+			ops.push({
+				kind: 'removed',
+				text: prev[i],
+				oldLineNumber: i + 1,
+				newLineNumber: null
+			});
+			removedCount += 1;
+			i += 1;
+		} else {
+			ops.push({
+				kind: 'added',
+				text: curr[j],
+				oldLineNumber: null,
+				newLineNumber: j + 1
+			});
+			addedCount += 1;
+			j += 1;
+		}
+	}
+	while (i < m) {
+		ops.push({
+			kind: 'removed',
+			text: prev[i],
+			oldLineNumber: i + 1,
+			newLineNumber: null
+		});
+		removedCount += 1;
+		i += 1;
+	}
+	while (j < n) {
+		ops.push({
+			kind: 'added',
+			text: curr[j],
+			oldLineNumber: null,
+			newLineNumber: j + 1
+		});
+		addedCount += 1;
+		j += 1;
+	}
+
+	const changedIndices: number[] = [];
+	for (let idx = 0; idx < ops.length; idx += 1) {
+		if (ops[idx].kind !== 'context') {
+			changedIndices.push(idx);
+		}
+	}
+
+	if (changedIndices.length === 0) {
+		return {
+			lines: [],
+			addedCount: 0,
+			removedCount: 0,
+			identical: !clipped,
+			clipped
+		};
+	}
+
+	const ranges: Array<[number, number]> = [];
+	for (const changeIdx of changedIndices) {
+		const start = Math.max(0, changeIdx - contextLines);
+		const end = Math.min(ops.length - 1, changeIdx + contextLines);
+		const last = ranges.at(-1);
+		if (last && start <= last[1] + 1) {
+			last[1] = Math.max(last[1], end);
+		} else {
+			ranges.push([start, end]);
+		}
+	}
+
+	const hunkLines: DiffLine[] = [];
+	for (const [start, end] of ranges) {
+		const slice = ops.slice(start, end + 1);
+		let oldStart = 0;
+		let oldCount = 0;
+		let newStart = 0;
+		let newCount = 0;
+		for (const entry of slice) {
+			if (entry.oldLineNumber !== null) {
+				if (oldStart === 0) oldStart = entry.oldLineNumber;
+				oldCount += 1;
+			}
+			if (entry.newLineNumber !== null) {
+				if (newStart === 0) newStart = entry.newLineNumber;
+				newCount += 1;
+			}
+		}
+		hunkLines.push({
+			kind: 'hunk',
+			text: `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`,
+			oldLineNumber: null,
+			newLineNumber: null
+		});
+		hunkLines.push(...slice);
+	}
+
+	const boundedLines: DiffLine[] = [];
+	let totalChars = 0;
+	for (const line of hunkLines) {
+		if (boundedLines.length >= maxOutputLines) {
+			clipped = true;
+			break;
+		}
+		const lineCost = line.text.length + 1;
+		if (totalChars + lineCost > maxOutputChars) {
+			clipped = true;
+			if (boundedLines.length === 0 && maxOutputChars > 1) {
+				boundedLines.push({
+					...line,
+					text: `${line.text.slice(0, maxOutputChars - 1)}…`
+				});
+			}
+			break;
+		}
+		boundedLines.push(line);
+		totalChars += lineCost;
+	}
+
+	return {
+		lines: boundedLines,
+		addedCount,
+		removedCount,
+		identical: false,
+		clipped
 	};
 }
