@@ -1331,26 +1331,19 @@ def _run_review(db, actor, args, now, on_accept):
     status = "accepted" if decision == "accept" else "dismissed"
     reference_now = now
 
-    prelock_row = None
-    prelock_group = None
-    prelock_evidence = None
-    prelock_version = None
+    pending_sql = """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
+                     WHERE id=? AND status IN ('needs_review','expired')"""
 
+    # Find duplicates before taking the write lock. Scoped items are reconciled
+    # at ingestion only, so they never need the lookup.
+    prelock = None
     if resolve_duplicates:
         db.execute("BEGIN")
         try:
-            prelock_row = db.execute(
-                """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
-                   WHERE id=? AND status IN ('needs_review','expired')""",
-                (item_id,),
-            ).fetchone()
-            if not prelock_row:
-                _fail("unknown or already reviewed item")
-            prelock_version = db.execute("PRAGMA data_version").fetchone()[0]
-            if not prelock_row[5]:
-                prelock_group, prelock_evidence = _resolve_unscoped_review_group(
-                    db, prelock_row, reference_now
-                )
+            row = db.execute(pending_sql, (item_id,)).fetchone()
+            if row and not row[5]:
+                version = db.execute("PRAGMA data_version").fetchone()[0]
+                prelock = (version, *_resolve_unscoped_review_group(db, row, reference_now))
             db.execute("COMMIT")
         except BaseException:
             _rollback_quietly(db)
@@ -1358,76 +1351,17 @@ def _run_review(db, actor, args, now, on_accept):
 
     db.execute("BEGIN IMMEDIATE")
     try:
-        if resolve_duplicates:
-            current_version = db.execute("PRAGMA data_version").fetchone()[0]
-            if prelock_row[5]:
-                # Scoped items are reconciled at ingestion only; skip duplicate lookup.
-                if current_version != prelock_version:
-                    row = db.execute(
-                        """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
-                           WHERE id=? AND status IN ('needs_review','expired')""",
-                        (item_id,),
-                    ).fetchone()
-                    if not row:
-                        _fail("unknown or already reviewed item")
-                else:
-                    row = prelock_row
-                group = [row]
-                merged_evidence = _evidence(db, item_id)
-            elif current_version == prelock_version:
-                resolved_ids = [member[0] for member in prelock_group]
-                placeholders = ",".join("?" for _ in resolved_ids)
-                still_pending = db.execute(
-                    f"""SELECT COUNT(*) FROM radar_items
-                        WHERE id IN ({placeholders})
-                          AND status IN ('needs_review','expired')
-                          AND scope=''""",
-                    resolved_ids,
-                ).fetchone()[0]
-                if still_pending == len(resolved_ids):
-                    row = prelock_row
-                    group = prelock_group
-                    merged_evidence = prelock_evidence
-                else:
-                    row = db.execute(
-                        """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
-                           WHERE id=? AND status IN ('needs_review','expired')""",
-                        (item_id,),
-                    ).fetchone()
-                    if not row:
-                        _fail("unknown or already reviewed item")
-                    if row[5]:
-                        group = [row]
-                        merged_evidence = _evidence(db, item_id)
-                    else:
-                        group, merged_evidence = _resolve_unscoped_review_group(
-                            db, row, reference_now
-                        )
-            else:
-                row = db.execute(
-                    """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
-                       WHERE id=? AND status IN ('needs_review','expired')""",
-                    (item_id,),
-                ).fetchone()
-                if not row:
-                    _fail("unknown or already reviewed item")
-                if row[5]:
-                    group = [row]
-                    merged_evidence = _evidence(db, item_id)
-                else:
-                    group, merged_evidence = _resolve_unscoped_review_group(
-                        db, row, reference_now
-                    )
-        else:
-            row = db.execute(
-                """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
-                   WHERE id=? AND status IN ('needs_review','expired')""",
-                (item_id,),
-            ).fetchone()
-            if not row:
-                _fail("unknown or already reviewed item")
+        row = db.execute(pending_sql, (item_id,)).fetchone()
+        if not row:
+            _fail("unknown or already reviewed item")
+        if not resolve_duplicates or row[5]:
             group = [row]
             merged_evidence = _evidence(db, item_id)
+        elif prelock and db.execute("PRAGMA data_version").fetchone()[0] == prelock[0]:
+            # Nothing was committed since the lookup, so it is still exact.
+            _, group, merged_evidence = prelock
+        else:
+            group, merged_evidence = _resolve_unscoped_review_group(db, row, reference_now)
 
         duplicate_ids = [member[0] for member in group[1:]]
         candidate = _public_item(
