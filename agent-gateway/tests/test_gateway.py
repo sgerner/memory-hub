@@ -8249,6 +8249,110 @@ def test_derived_expired_status_across_gateway_endpoints_and_restore_guard(monke
         assert [p for p, _ in post_calls if p == "/update"] == ["/update"]
 
 
+def test_mcp_memory_supersede_supports_retention_importance_and_confidence(monkeypatch):
+    from pydantic import ValidationError
+
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    supersede_payloads: list[dict] = []
+
+    class CaptureSupersedeBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/supersede":
+                supersede_payloads.append(payload)
+            return await super().post(path, payload)
+
+    module.service.backend = CaptureSupersedeBackend()
+
+    # Explicit retention, importance, and confidence are forwarded to backend /supersede.
+    asyncio.run(
+        module.memory_supersede(
+            previous_category="agent",
+            previous_id="42",
+            content="promoted durable fact",
+            retention="durable",
+            importance=0.95,
+            confidence=0.9,
+        )
+    )
+    assert len(supersede_payloads) == 1
+    meta = supersede_payloads[0]["metadata"]
+    assert meta["retention"] == "durable"
+    assert meta["importance"] == 0.95
+    assert meta["confidence"] == 0.9
+
+    # Boundary zero values are preserved rather than replaced by defaults.
+    asyncio.run(
+        module.memory_supersede(
+            previous_category="agent",
+            previous_id="43",
+            content="zero-scored ephemeral note",
+            retention="ephemeral",
+            importance=0.0,
+            confidence=0.0,
+        )
+    )
+    assert len(supersede_payloads) == 2
+    zero_meta = supersede_payloads[1]["metadata"]
+    assert zero_meta["retention"] == "ephemeral"
+    assert zero_meta["importance"] == 0.0
+    assert zero_meta["confidence"] == 0.0
+
+    # Omitting the optional parameters preserves MemoryStore defaults.
+    asyncio.run(
+        module.memory_supersede(
+            previous_category="agent",
+            previous_id="44",
+            content="default-scored replacement",
+        )
+    )
+    assert len(supersede_payloads) == 3
+    default_meta = supersede_payloads[2]["metadata"]
+    assert default_meta["retention"] == "normal"
+    assert default_meta["importance"] == 0.5
+    assert default_meta["confidence"] == 0.8
+
+    # Invalid scores and retention tiers fail Pydantic validation before calling backend.
+    for bad_kwargs in (
+        {"importance": 1.5},
+        {"importance": -0.1},
+        {"confidence": 1.2},
+        {"confidence": -0.5},
+        {"retention": "permanent"},
+        {"metadata": {"retention": "durable"}},
+    ):
+        with pytest.raises(ValidationError):
+            asyncio.run(
+                module.memory_supersede(
+                    previous_category="agent",
+                    previous_id="45",
+                    content="invalid replacement",
+                    **bad_kwargs,
+                )
+            )
+    assert len(supersede_payloads) == 3
+
+    # REST /v1/memories/supersede returns HTTP 422 for out-of-range scores and invalid retention.
+    with TestClient(module.app) as client:
+        for bad_field in (
+            {"importance": 1.5},
+            {"confidence": -0.1},
+            {"retention": "permanent"},
+        ):
+            resp = client.post(
+                "/v1/memories/supersede",
+                headers=headers,
+                json={
+                    "previous_category": "agent",
+                    "previous_id": "45",
+                    "content": "invalid replacement",
+                    **bad_field,
+                },
+            )
+            assert resp.status_code == 422
+    assert len(supersede_payloads) == 3
+
+
 def test_recall_recency_decay_validation(monkeypatch):
     module = app(monkeypatch)
     headers = {"Authorization": "Bearer gateway-test"}

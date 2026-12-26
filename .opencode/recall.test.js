@@ -529,3 +529,59 @@ test("OpenCode write tools forward optional relatedTo and enforce 50-item limit"
   assert.equal(requests.length, countBefore);
 });
 
+test("OpenCode memory_supersede forwards importance, confidence, and retention with defaults and range schema", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  delete process.env.MEMORY_HUB_PROFILE;
+  delete process.env.MEMORY_HUB_PROJECT;
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push({ url: String(url), method: init.method, body: JSON.parse(init.body) });
+    return Response.json({ id: "mem-new", status: "ok" });
+  });
+
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+
+  // Explicit values
+  await tool.memory_supersede.execute({
+    previousCategory: "agent",
+    previousId: "42",
+    content: "Promoted durable memory",
+    retention: "durable",
+    importance: 0.95,
+    confidence: 0.9,
+  });
+  assert.equal(requests.at(-1).body.retention, "durable");
+  assert.equal(requests.at(-1).body.importance, 0.95);
+  assert.equal(requests.at(-1).body.confidence, 0.9);
+
+  // Zero boundary values preserved
+  await tool.memory_supersede.execute({
+    previousCategory: "agent",
+    previousId: "43",
+    content: "Zero scored memory",
+    retention: "ephemeral",
+    importance: 0,
+    confidence: 0,
+  });
+  assert.equal(requests.at(-1).body.retention, "ephemeral");
+  assert.equal(requests.at(-1).body.importance, 0);
+  assert.equal(requests.at(-1).body.confidence, 0);
+
+  // Omitted values fall back to defaults
+  await tool.memory_supersede.execute({
+    previousCategory: "agent",
+    previousId: "44",
+    content: "Default memory",
+  });
+  assert.equal(requests.at(-1).body.retention, "normal");
+  assert.equal(requests.at(-1).body.importance, 0.5);
+  assert.equal(requests.at(-1).body.confidence, 0.8);
+
+  // Schema validates importance and confidence bounds [0, 1]
+  assert.equal(tool.memory_supersede.args.importance.safeParse(0.95).success, true);
+  assert.equal(tool.memory_supersede.args.importance.safeParse(1.5).success, false);
+  assert.equal(tool.memory_supersede.args.confidence.safeParse(-0.1).success, false);
+  assert.equal(tool.memory_supersede.args.retention.safeParse("durable").success, true);
+});
+
+
