@@ -618,7 +618,7 @@ test("memorex rejects unknown or unsupported flags across memory commands before
       [["recall", "deploy", "--include-inactive"], /recall does not support --include-inactive/],
       [["context", "deploy", "--bogus", "1"], /context does not support --bogus/],
       [["recent", "--project", "demo", "--inactive"], /recent does not support --inactive/],
-      [["list", "agent", "--project", "demo"], /list does not support --project/],
+      [["list", "agent", "--full"], /list does not support --full/],
       [["get", "agent", "1", "--limit", "5"], /get does not support --limit/],
       [["read", "agent", "1", "--full"], /read does not support --full/],
       [["thread", "emails", "1", "--inactive"], /thread does not support --inactive/],
@@ -971,4 +971,78 @@ test("memorex supersede forwards --retention, --importance, and --confidence and
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("memorex list forwards --status and --project and rejects unknown flags cleanly", async () => {
+  const gateway = await startMockGateway();
+  try {
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "list",
+      "agent",
+      "--status",
+      "archived",
+      "--project",
+      "demo-app",
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+    assert.equal(gateway.requests.length, 1);
+    assert.equal(gateway.requests[0].method, "GET");
+    assert.equal(
+      gateway.requests[0].url,
+      "/v1/memories/agent?limit=25&offset=0&include_inactive=false&lifecycle_status=archived&project=demo-app",
+    );
+
+    // Omitting --status and --project preserves default query parameters
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "list",
+      "agent",
+      "--limit",
+      "10",
+      "--offset",
+      "5",
+      "--inactive",
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+    assert.equal(gateway.requests.length, 2);
+    assert.equal(
+      gateway.requests[1].url,
+      "/v1/memories/agent?limit=10&offset=5&include_inactive=true",
+    );
+
+    // Unknown flags fail locally without calling gateway
+    await assert.rejects(
+      execFileAsync(process.execPath, [
+        cliPath,
+        "list",
+        "agent",
+        "--unknown-flag",
+        "value",
+        "--url",
+        gateway.url,
+        "--token",
+        "test-token",
+      ]),
+      (error) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stderr, /list does not support --unknown-flag/);
+        return true;
+      },
+    );
+    assert.equal(gateway.requests.length, 2);
+
+    // --help documents --status and --project on memorex list
+    const { stdout } = await execFileAsync(process.execPath, [cliPath, "--help"]);
+    assert.match(stdout, /memorex list .*--status <state>.*--project <name>/);
+  } finally {
+    await gateway.close();
+  }
+});
+
 

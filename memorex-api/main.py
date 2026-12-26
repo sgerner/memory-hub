@@ -2416,6 +2416,20 @@ def sanitize_metadata_columns(
             sanitized[safe_key] = normalize_metadata_value(v)
     return sanitized
 
+VALID_LIFECYCLE_STATUSES = frozenset({"active", "archived", "forgotten", "superseded", "expired"})
+
+def normalize_lifecycle_status(lifecycle_status: Optional[str]) -> Optional[str]:
+    if lifecycle_status is None:
+        return None
+    if not isinstance(lifecycle_status, str):
+        raise ValueError("lifecycle_status must be one of: active, archived, forgotten, superseded, expired")
+    normalized = lifecycle_status.strip().lower()
+    if not normalized:
+        return None
+    if normalized not in VALID_LIFECYCLE_STATUSES:
+        raise ValueError("lifecycle_status must be one of: active, archived, forgotten, superseded, expired")
+    return normalized
+
 def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, alias: str = "t") -> Optional[str]:
     if include_inactive:
         return None
@@ -2427,6 +2441,56 @@ def active_lifecycle_clause(existing_cols: set[str], include_inactive: bool, ali
     if not clauses:
         return None
     return " AND ".join(clauses)
+
+def lifecycle_status_predicate(
+    existing_cols: set[str],
+    lifecycle_status: str,
+    alias: str = "t",
+) -> tuple[list[str], list[Any], bool]:
+    """Translate a normalized five-state lifecycle_status into SQL clauses, params, and unsatisfiable flag."""
+    clauses: list[str] = []
+    vals: list[Any] = []
+    if lifecycle_status == "active":
+        if EPHEMERAL_RECALL_DAYS and {"retention", "created_at"} <= existing_cols:
+            clauses.append(
+                f"({alias}.retention IS DISTINCT FROM 'ephemeral' OR CASE "
+                f"WHEN {alias}.created_at ~ '^[0-9]{{1,12}}([.][0-9]+)?$' "
+                f"THEN {alias}.created_at::double precision >= extract(epoch from now()) - %s "
+                "ELSE TRUE END)"
+            )
+            vals.append(EPHEMERAL_RECALL_DAYS * 86400)
+        lifecycle_clause = active_lifecycle_clause(existing_cols, False, alias=alias)
+        if lifecycle_clause:
+            clauses.append(lifecycle_clause)
+        return clauses, vals, False
+    if lifecycle_status in ("archived", "forgotten"):
+        if "lifecycle_status" not in existing_cols:
+            return [], [], True
+        clauses.append(f"{alias}.lifecycle_status = %s")
+        vals.append(lifecycle_status)
+        return clauses, vals, False
+    if lifecycle_status == "superseded":
+        if "superseded_by_id" not in existing_cols:
+            return [], [], True
+        if "lifecycle_status" in existing_cols:
+            clauses.append(f"({alias}.lifecycle_status IS NULL OR {alias}.lifecycle_status = 'active')")
+        clauses.append(f"({alias}.superseded_by_id IS NOT NULL AND btrim({alias}.superseded_by_id) <> '')")
+        return clauses, vals, False
+    if lifecycle_status == "expired":
+        if not EPHEMERAL_RECALL_DAYS or EPHEMERAL_RECALL_DAYS <= 0 or not ({"retention", "created_at"} <= existing_cols):
+            return [], [], True
+        lifecycle_clause = active_lifecycle_clause(existing_cols, False, alias=alias)
+        if lifecycle_clause:
+            clauses.append(lifecycle_clause)
+        clauses.append(f"{alias}.retention = 'ephemeral'")
+        clauses.append(
+            f"(CASE WHEN {alias}.created_at ~ '^[0-9]{{1,12}}([.][0-9]+)?$' "
+            f"THEN {alias}.created_at::double precision < extract(epoch from now()) - %s "
+            "ELSE FALSE END)"
+        )
+        vals.append(EPHEMERAL_RECALL_DAYS * 86400)
+        return clauses, vals, False
+    raise ValueError("lifecycle_status must be one of: active, archived, forgotten, superseded, expired")
 
 NUMERIC_METADATA_REGEX = r"^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]{1,4})?$"
 NUMERIC_METADATA_PATTERN = re.compile(NUMERIC_METADATA_REGEX)
@@ -2518,7 +2582,7 @@ def project_key_expressions_sql(existing_cols: set[str], alias: str = "") -> Opt
     return f"md5({_project_key_sql(basename_scope)})", f"md5({_project_key_sql(full_scope)})"
 
 
-def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t", include_inactive: bool = True, project: Optional[str] = None) -> tuple[str, list[Any]]:
+def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[List[FilterCriteria]], existing_cols: set[str], alias: str = "t", include_inactive: bool = True, project: Optional[str] = None, lifecycle_status: Optional[str] = None) -> tuple[str, list[Any]]:
     where_clauses: list[str] = []
     where_vals: list[Any] = []
     unsatisfiable = False
@@ -2653,18 +2717,28 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
 
     if unsatisfiable:
         return ("WHERE FALSE", [])
-    if not include_inactive and EPHEMERAL_RECALL_DAYS and {"retention", "created_at"} <= existing_cols:
-        # The backend writes Unix seconds as text. Preserve undated legacy rows.
-        where_clauses.append(
-            f"({alias}.retention IS DISTINCT FROM 'ephemeral' OR CASE "
-            f"WHEN {alias}.created_at ~ '^[0-9]{{1,12}}([.][0-9]+)?$' "
-            f"THEN {alias}.created_at::double precision >= extract(epoch from now()) - %s "
-            "ELSE TRUE END)"
+    normalized_lifecycle_status = normalize_lifecycle_status(lifecycle_status)
+    if normalized_lifecycle_status is not None:
+        status_clauses, status_vals, status_unsatisfiable = lifecycle_status_predicate(
+            existing_cols, normalized_lifecycle_status, alias=alias
         )
-        where_vals.append(EPHEMERAL_RECALL_DAYS * 86400)
-    lifecycle_clause = active_lifecycle_clause(existing_cols, include_inactive, alias=alias)
-    if lifecycle_clause:
-        where_clauses.append(lifecycle_clause)
+        if status_unsatisfiable:
+            return ("WHERE FALSE", [])
+        where_clauses.extend(status_clauses)
+        where_vals.extend(status_vals)
+    else:
+        if not include_inactive and EPHEMERAL_RECALL_DAYS and {"retention", "created_at"} <= existing_cols:
+            # The backend writes Unix seconds as text. Preserve undated legacy rows.
+            where_clauses.append(
+                f"({alias}.retention IS DISTINCT FROM 'ephemeral' OR CASE "
+                f"WHEN {alias}.created_at ~ '^[0-9]{{1,12}}([.][0-9]+)?$' "
+                f"THEN {alias}.created_at::double precision >= extract(epoch from now()) - %s "
+                "ELSE TRUE END)"
+            )
+            where_vals.append(EPHEMERAL_RECALL_DAYS * 86400)
+        lifecycle_clause = active_lifecycle_clause(existing_cols, include_inactive, alias=alias)
+        if lifecycle_clause:
+            where_clauses.append(lifecycle_clause)
     return ("WHERE " + " AND ".join(where_clauses), where_vals) if where_clauses else ("", [])
 
 def _iter_lexical_tokens(text: str) -> Iterable[str]:
@@ -5147,6 +5221,7 @@ def get_memories_endpoint(
     exclude_retention: Optional[str] = None,
     project: Optional[str] = None,
     has_scope: Optional[bool] = None,
+    lifecycle_status: Optional[str] = None,
     token: str = Depends(verify_token),
 ):
     try:
@@ -5178,6 +5253,10 @@ def get_memories_endpoint(
                     status_code=422,
                     detail="reflected must be 'true' or 'false'",
                 )
+        try:
+            normalized_lifecycle_status = normalize_lifecycle_status(lifecycle_status)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         offset = max(0, int(offset))
         table_name = table_for(category)
 
@@ -5281,6 +5360,7 @@ def get_memories_endpoint(
                     alias="t",
                     include_inactive=include_inactive,
                     project=project,
+                    lifecycle_status=normalized_lifecycle_status,
                 )
                 if metadata_where_sql:
                     where_clauses.append(metadata_where_sql.removeprefix("WHERE "))

@@ -9308,3 +9308,91 @@ def test_derived_superseded_status_across_gateway_endpoints(monkeypatch):
         assert history_missing["items"][0]["lifecycle_status"] == "superseded"
         assert history_missing["items"][0]["lifecycle_reason"] == "Replaced by sup-current"
         assert "restored" not in history_missing["items"][0]["provenance"].lower()
+
+
+def test_list_memories_lifecycle_status_and_project_filters(monkeypatch):
+    monkeypatch.setenv("EPHEMERAL_RECALL_DAYS", "7")
+    module = app(monkeypatch)
+    now = module.time.time()
+    expired_ts = str(int(now - 30 * 86400))
+    fresh_ts = str(int(now - 2 * 86400))
+
+    recorded_calls: list[tuple[str, dict[str, Any]]] = []
+    # Simulate an older backend that ignores lifecycle_status and project so defensive post-filtering is exercised.
+    legacy_rows = [
+        {"id": 1, "document": "active demo", "metadata": {"project": "demo-app", "created_at": fresh_ts}},
+        {"id": 2, "document": "archived demo", "metadata": {"project": "Demo App", "lifecycle_status": "archived"}},
+        {"id": 3, "document": "archived other", "metadata": {"project": "other-repo", "lifecycle_status": "archived"}},
+        {"id": 4, "document": "forgotten demo", "metadata": {"project": "demo-app", "lifecycle_status": "forgotten"}},
+        {"id": 5, "document": "superseded demo", "metadata": {"project": "demo-app", "superseded_by_id": "1"}},
+        {
+            "id": 6,
+            "document": "expired demo",
+            "metadata": {"project": "demo-app", "retention": "ephemeral", "created_at": expired_ts},
+        },
+        {"id": 7, "document": "active other", "metadata": {"project": "other-repo", "created_at": fresh_ts}},
+    ]
+
+    async def get(path, params=None):
+        recorded_calls.append((path, dict(params or {})))
+        return {"memories": legacy_rows}
+
+    monkeypatch.setattr(module.service.backend, "get", get, raising=False)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # Default behavior when both omitted: active only across all projects, no extra response keys
+        default_resp = client.get("/v1/memories/agent?limit=10", headers=headers)
+        assert default_resp.status_code == 200
+        default_body = default_resp.json()
+        assert [m["id"] for m in default_body["memories"]] == [1, 7]
+        assert "lifecycle_status" not in default_body
+        assert "project" not in default_body
+        assert "lifecycle_status" not in recorded_calls[-1][1]
+        assert "project" not in recorded_calls[-1][1]
+
+        # Each of the 5 lifecycle statuses combined with project filter
+        expected_by_status = {
+            "active": [1],
+            "archived": [2],
+            "forgotten": [4],
+            "superseded": [5],
+            "expired": [6],
+        }
+        for status_name, expected_ids in expected_by_status.items():
+            resp = client.get(
+                f"/v1/memories/agent?limit=10&lifecycle_status={status_name.upper()}&project=demo-app",
+                headers=headers,
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert [m["id"] for m in body["memories"]] == expected_ids
+            assert all(m["lifecycle_status"] == status_name for m in body["memories"])
+            assert body["lifecycle_status"] == status_name
+            assert body["project"] == "demo-app"
+            assert recorded_calls[-1][1]["lifecycle_status"] == status_name
+            assert recorded_calls[-1][1]["project"] == "demo-app"
+
+        # Validation errors return HTTP 422
+        assert client.get("/v1/memories/agent?lifecycle_status=deleted", headers=headers).status_code == 422
+        assert client.get("/v1/memories/agent?project=%20%20", headers=headers).status_code == 422
+        assert client.get(f"/v1/memories/agent?project={'a' * 201}", headers=headers).status_code == 422
+
+    # FastMCP memory_list forwards lifecycle_status and project and validates inputs
+    mcp_res = asyncio.run(
+        module.memory_list(category="agent", limit=15, offset=5, lifecycle_status="archived", project="demo-app")
+    )
+    assert [m["id"] for m in mcp_res["memories"]] == [2]
+    assert mcp_res["lifecycle_status"] == "archived"
+    assert mcp_res["project"] == "demo-app"
+    assert recorded_calls[-1][1]["lifecycle_status"] == "archived"
+    assert recorded_calls[-1][1]["project"] == "demo-app"
+
+    with pytest.raises(HTTPException) as exc_status:
+        asyncio.run(module.memory_list(category="agent", lifecycle_status="bogus"))
+    assert exc_status.value.status_code == 422
+
+    with pytest.raises(HTTPException) as exc_proj:
+        asyncio.run(module.memory_list(category="agent", project="   "))
+    assert exc_proj.value.status_code == 422
+
