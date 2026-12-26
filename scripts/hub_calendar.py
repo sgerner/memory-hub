@@ -14,6 +14,14 @@ UTC = timezone.utc
 DAY = timedelta(days=1)
 MAX_SOURCES = 4000
 MAX_ITEMS = 100
+HEADER_LIMIT = 512
+TEXT_LIMIT = 6000
+_SQL_CHUNK = 400
+_LINE_BREAKS = "\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+HEADER_FIELDS = frozenset({
+    "dtstart", "dtend", "rrule", "tzid", "exdate", "sequence",
+    "transp", "status", "duration", "location", "unsupported",
+})
 SAFE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 INVALID = (ValueError, TypeError, KeyError, OverflowError, AttributeError, RecursionError)
 
@@ -35,19 +43,185 @@ def _read(path):
     return closing(db)
 
 
-def _atlas(path):
+def _source_count(db):
+    return db.execute(
+        """SELECT COUNT(*) FROM (
+            SELECT 1 FROM sources
+            WHERE category='calendar'
+            ORDER BY occurred_at DESC, id
+            LIMIT ?
+        )""",
+        (MAX_SOURCES + 1,),
+    ).fetchone()[0]
+
+
+def _decisions(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'").fetchone():
+        return []
+    return db.execute(
+        """SELECT source_id,title FROM records
+        WHERE source_category='calendar' AND kind='decision'
+        ORDER BY occurred_at DESC,id LIMIT 500"""
+    ).fetchall()
+
+
+def _candidates(db, now):
+    low = (now - 367 * DAY).strftime("%Y-%m-%d")
+    high = (now + 3 * DAY).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return db.execute(
+        f"""WITH recent AS (
+            SELECT rowid, id, title, text, occurred_at
+            FROM sources
+            WHERE category='calendar'
+            ORDER BY occurred_at DESC, id
+            LIMIT ?
+        )
+        SELECT
+            rowid,
+            id,
+            title,
+            substr(text, 1, {HEADER_LIMIT}),
+            length(substr(text, 1, {HEADER_LIMIT + 1})) > {HEADER_LIMIT},
+            substr(text, 1, {TEXT_LIMIT}) LIKE '%rrule:%',
+            occurred_at
+        FROM recent
+        WHERE (
+            occurred_at IS NULL
+            OR occurred_at = ''
+            OR occurred_at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+            OR (occurred_at >= ? AND occurred_at <= ?)
+            OR id IS NULL
+            OR typeof(id) != 'text'
+            OR length(id) NOT BETWEEN 1 AND 128
+            OR id GLOB '*[^A-Za-z0-9_.-]*'
+            OR substr(text, 1, {TEXT_LIMIT}) LIKE '%rrule:%'
+        )""",
+        (MAX_SOURCES, low, high),
+    ).fetchall()
+
+
+def _full_texts(db, rowids):
+    texts = {}
+    unique = list(dict.fromkeys(rowids))
+    for offset in range(0, len(unique), _SQL_CHUNK):
+        chunk = unique[offset:offset + _SQL_CHUNK]
+        marks = ",".join("?" * len(chunk))
+        for rowid, text in db.execute(
+            f"SELECT rowid, substr(text, 1, {TEXT_LIMIT}) FROM sources WHERE rowid IN ({marks})",
+            chunk,
+        ):
+            texts[rowid] = text
+    return texts
+
+
+def _history(db, upcoming, now, local):
+    titles = list(dict.fromkeys(
+        event["title"] for event in upcoming
+        if "[private]" not in event["title"] and event["title"].casefold() != "untitled"
+    ))
+    if not titles:
+        return {}
+    marks = ",".join("?" * len(titles))
+    rows = db.execute(
+        f"""WITH recent AS (
+            SELECT rowid, id, title, text, occurred_at
+            FROM sources
+            WHERE category='calendar'
+            ORDER BY occurred_at DESC, id
+            LIMIT ?
+        )
+        SELECT
+            rowid,
+            id,
+            title,
+            substr(text, 1, {HEADER_LIMIT}),
+            length(substr(text, 1, {HEADER_LIMIT + 1})) > {HEADER_LIMIT},
+            substr(text, 1, {TEXT_LIMIT}) LIKE '%rrule:%',
+            occurred_at
+        FROM recent
+        WHERE trim(title) COLLATE NOCASE IN ({marks})
+        ORDER BY occurred_at DESC, id""",
+        (MAX_SOURCES, *titles),
+    ).fetchall()
+    resolved = set()
+    parsed = []
+    fallback_rowids = []
+    for rowid, sid, title, head, truncated, has_rrule, occurred in rows:
+        key = _clean(title).casefold()
+        if key in resolved:
+            continue
+        try:
+            if not SAFE_ID.fullmatch(sid):
+                raise ValueError
+            data = _fields(head, occurred, truncated=bool(truncated), has_rrule=bool(has_rrule))
+        except INVALID:
+            continue
+        ref = "calendar:" + sid
+        if data is None:
+            parsed.append((key, ref, None, rowid, occurred))
+            fallback_rowids.append(rowid)
+        else:
+            parsed.append((key, ref, data, rowid, occurred))
+            try:
+                start = _date(data["dtstart"], UTC)
+                if start < now and not data.get("rrule") and data.get("status") != "CANCELLED":
+                    resolved.add(key)
+            except INVALID:
+                pass
+    full_texts = _full_texts(db, fallback_rowids) if fallback_rowids else {}
+    history = {}
+    for key, ref, data, rowid, occurred in parsed:
+        if key in history:
+            continue
+        try:
+            if data is None:
+                data = _fields(full_texts[rowid], occurred)
+            start = _date(data["dtstart"], UTC)
+            if start < now and not data.get("rrule") and data.get("status") != "CANCELLED":
+                history[key] = (ref, start.astimezone(local).date().isoformat())
+        except INVALID:
+            continue
+    return history
+
+
+def _collect_atlas(path, now, local):
     if not path.exists():
-        return [], []
+        return 0, [], {}, [], 0
     with _read(path) as db:
-        rows = db.execute("""SELECT id,title,substr(text,1,6000),occurred_at FROM sources
-            WHERE category='calendar' ORDER BY occurred_at DESC,id LIMIT ?""",
-                          (MAX_SOURCES + 1,)).fetchall()
-        decisions = []
-        if rows and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'").fetchone():
-            decisions = db.execute("""SELECT source_id,title FROM records
-                WHERE source_category='calendar' AND kind='decision'
-                ORDER BY occurred_at DESC,id LIMIT 500""").fetchall()
-        return rows, decisions
+        source_count = _source_count(db)
+        if not source_count:
+            return 0, [], {}, [], 0
+        decisions = _decisions(db)
+        candidates = _candidates(db, now)
+        events = []
+        invalid = 0
+        pending = []
+        fallback_rowids = []
+        for rowid, sid, title, head, truncated, has_rrule, occurred in candidates:
+            try:
+                if not SAFE_ID.fullmatch(sid):
+                    raise ValueError
+                data = _fields(head, occurred, truncated=bool(truncated), has_rrule=bool(has_rrule))
+                if data is None:
+                    pending.append((rowid, sid, title, occurred))
+                    fallback_rowids.append(rowid)
+                    continue
+                _date(data["dtstart"], UTC)
+                events.extend(list(_events("calendar:" + sid, title, data, now, local)))
+            except INVALID:
+                invalid += 1
+        if fallback_rowids:
+            full_texts = _full_texts(db, fallback_rowids)
+            for rowid, sid, title, occurred in pending:
+                try:
+                    data = _fields(full_texts[rowid], occurred)
+                    _date(data["dtstart"], UTC)
+                    events.extend(list(_events("calendar:" + sid, title, data, now, local)))
+                except INVALID:
+                    invalid += 1
+        events.sort(key=lambda event: (event["start"], event["key"]))
+        history = _history(db, events[:MAX_ITEMS], now, local) if events else {}
+        return source_count, events, history, decisions, invalid
 
 
 def _context(path, decisions):
@@ -76,24 +250,35 @@ def _context(path, decisions):
     return links
 
 
-def _fields(text, occurred):
+def _fields(text, occurred, *, truncated=False, has_rrule=None):
     # Imported metadata precedes free text. Never parse an event description
     # as scheduling instructions. Manual Atlas records can use occurred_at.
     values = {}
-    for line in text.splitlines():
+    complete = not truncated
+    for raw_line in text.splitlines(keepends=True):
+        line = raw_line.rstrip(_LINE_BREAKS)
+        has_eol = len(line) < len(raw_line)
         name, sep, value = line.partition(":")
         name = name.lower()
-        if not sep or name not in {"dtstart", "dtend", "rrule", "tzid", "exdate", "sequence",
-                                  "transp", "status", "duration", "location", "unsupported"}:
+        if not sep or name not in HEADER_FIELDS:
+            if sep or has_eol or not any(field.startswith(name) for field in HEADER_FIELDS):
+                complete = True
             break
         if name in values:
             raise ValueError
         values[name] = value.strip()
         if name == "location":
+            if has_eol or not truncated:
+                complete = True
             break
-    if "rrule" not in values and re.search(r"(?im)^rrule:", text):
-        # Old exports could place the rule after arbitrary description text.
-        raise ValueError
+    if not complete:
+        return None
+    if "rrule" not in values:
+        if re.search(r"(?im)^rrule:", text):
+            # Old exports could place the rule after arbitrary description text.
+            raise ValueError
+        if truncated and (has_rrule is None or has_rrule):
+            return None
     values.setdefault("dtstart", occurred)
     return values
 
@@ -259,26 +444,13 @@ def collect(home: Path, *, now: datetime, sql=None):
 
     try:
         local = ZoneInfo(os.getenv("HUB_CALENDAR_TZ") or "America/Phoenix")
-        rows, decisions = _atlas(state / "atlas.sqlite")
+        source_count, events, history, decisions, invalid = _collect_atlas(state / "atlas.sqlite", now, local)
     except (OSError, sqlite3.Error, *INVALID):
         return snapshot("offline", "Calendar storage or time zone unavailable.")
-    metrics["sources"] = len(rows)
-    metrics["limited"] = int(len(rows) > MAX_SOURCES)
-    events = []
-    history = {}
-    for sid, title, text, occurred in rows[:MAX_SOURCES]:
-        try:
-            if not SAFE_ID.fullmatch(sid):
-                raise ValueError
-            ref = "calendar:" + sid
-            data = _fields(text, occurred)
-            start = _date(data["dtstart"], UTC)
-            if start < now and not data.get("rrule") and data.get("status") != "CANCELLED":
-                history.setdefault(_clean(title).casefold(), (ref, start.astimezone(local).date().isoformat()))
-            events.extend(list(_events(ref, title, data, now, local)))
-        except INVALID:
-            metrics["invalid"] += 1
-    if not rows:
+    metrics["sources"] = source_count
+    metrics["limited"] = int(source_count > MAX_SOURCES)
+    metrics["invalid"] = invalid
+    if not source_count:
         try:
             invites = _mail(sql)
         except (OSError, subprocess.SubprocessError, RuntimeError, *INVALID):
@@ -316,7 +488,7 @@ def collect(home: Path, *, now: datetime, sql=None):
                    and other["start"] < event["end"] and event["start"] < other["end"]] if event["busy"] else []
         metrics["conflicts"] += int(bool(clashes))
         items.append(_item(event, clashes, history, links, local))
-    if not rows:
+    if not source_count:
         # Bound stale hints if the next refresh fails. Never infer a commitment.
         for item in items:
             item["expires"] = min(item["expires"], int(now.timestamp()) + 3600)
