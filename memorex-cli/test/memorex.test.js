@@ -958,29 +958,15 @@ test("memorex supersede forwards --retention, --importance, and --confidence and
     }
     assert.equal(requests.length, 3);
 
-    // Out-of-range numeric score surfaces HTTP 422 from gateway.
+    // Out-of-range scores fail locally, like store.
     await assert.rejects(
       execFileAsync(process.execPath, [
-        cliPath,
-        "supersede",
-        "agent",
-        "46",
-        "out of range",
-        "--importance",
-        "1.5",
-        "--url",
-        url,
-        "--token",
-        "test-token",
+        cliPath, "supersede", "agent", "46", "out of range", "--importance", "1.5",
+        "--url", url, "--token", "test-token",
       ]),
-      (error) => {
-        assert.equal(error.code, 1);
-        assert.match(error.stderr, /422/);
-        return true;
-      },
+      /--importance must be between 0 and 1/,
     );
-    assert.equal(requests.length, 4);
-    assert.equal(requests[3].body.importance, 1.5);
+    assert.equal(requests.length, 3);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

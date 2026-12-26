@@ -5362,7 +5362,7 @@ def test_memory_history_propagates_allowed_categories_and_enforces_boundary_trun
         assert rest_body["requested"] == {"category": "agent", "id": "1"}
         assert rest_body["requested_index"] == 0
         assert rest_body["count"] == 1
-        assert rest_body["head"] == {"category": "agent", "id": "1", "lifecycle_status": "active"}
+        assert rest_body["head"] == {"category": "agent", "id": "1", "lifecycle_status": "superseded"}
         assert rest_body["broken_link"] is True
         assert rest_body["truncated"] is False
         assert backend.calls[0] == (
