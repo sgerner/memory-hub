@@ -4057,7 +4057,7 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                                     f"""
                                     SELECT id
                                     FROM {table_name}
-                                    WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s
+                                    WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s AND btrim(coalesce(message_id, ''), ' <>') <> ''
                                     ORDER BY id DESC
                                     LIMIT 1
                                     """,
