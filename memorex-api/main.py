@@ -17,7 +17,10 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Optional, List, Dict, Any, Iterable, Union
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
-from fastapi import FastAPI, Header, HTTPException, Depends
+from fastapi import FastAPI, Header, HTTPException, Depends, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -196,6 +199,28 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Memorex Core API")
 
+
+def _sanitize_validation_errors(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_validation_errors(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_validation_errors(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_validation_errors(v) for v in value)
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def _request_validation_exception_handler(
+    _: Request, exc: RequestValidationError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={"detail": jsonable_encoder(_sanitize_validation_errors(exc.errors()))},
+    )
+
 EMBED_CHUNK_SIZE = int(os.getenv("EMBED_CHUNK_SIZE", "1500"))
 EMBED_CHUNK_OVERLAP = int(os.getenv("EMBED_CHUNK_OVERLAP", "150"))
 EMBED_RETRY_MIN_CHUNK = int(os.getenv("EMBED_RETRY_MIN_CHUNK", "256"))
@@ -278,7 +303,12 @@ def _sigmoid(logit: float) -> float:
 
 def _candidate_recency_multiplier(cand: Dict[str, Any], recency_decay: Optional[float] = None) -> float:
     raw = cand.pop("_recency_multiplier", None)
-    if recency_decay is not None and recency_decay <= 0:
+    if recency_decay is not None and (
+        isinstance(recency_decay, bool)
+        or not isinstance(recency_decay, (int, float))
+        or not math.isfinite(recency_decay)
+        or recency_decay <= 0
+    ):
         return 1.0
     if raw is None and "recency_multiplier" in cand:
         raw = cand.get("recency_multiplier")
@@ -442,7 +472,13 @@ def rerank_candidates(
     if grounding_applies and candidates:
         for cand in candidates:
             grounding_by_candidate[id(cand)] = _candidate_grounding(cand, grounding_terms)
-    decay_requested = bool(recency_decay is not None and recency_decay > 0)
+    decay_requested = bool(
+        recency_decay is not None
+        and not isinstance(recency_decay, bool)
+        and isinstance(recency_decay, (int, float))
+        and math.isfinite(recency_decay)
+        and recency_decay > 0
+    )
     reranker_applied = False
     if reranker_model and candidates:
         max_chars = _effective_reranker_document_max_chars()
@@ -1688,6 +1724,13 @@ def validate_document_max_chars(value: Any) -> Optional[int]:
     return value
 
 
+def validate_recency_decay(value: Any) -> Any:
+    if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+        raise ValueError("recency_decay must be a positive number")
+    # Range and finiteness are Field constraints; float() would 500 on huge ints.
+    return value
+
+
 class SearchQuery(BaseModel):
     query: str
     category: str
@@ -1695,7 +1738,7 @@ class SearchQuery(BaseModel):
     metadata: Optional[Dict[str, Any]] = None
     ef_search: Optional[int] = None
     filters: Optional[List[FilterCriteria]] = None
-    recency_decay: Optional[float] = None
+    recency_decay: Optional[float] = Field(default=None, gt=0.0, allow_inf_nan=False)
     include_inactive: bool = True
     project: Optional[str] = None
     explain: bool = False
@@ -1710,6 +1753,11 @@ class SearchQuery(BaseModel):
     @classmethod
     def document_max_chars_is_valid(cls, value: Any) -> Optional[int]:
         return validate_document_max_chars(value)
+
+    @field_validator("recency_decay", mode="before")
+    @classmethod
+    def recency_decay_is_valid(cls, value: Any) -> Any:
+        return validate_recency_decay(value)
 
 class MultiSearchQuery(BaseModel):
     query: str
@@ -1718,7 +1766,7 @@ class MultiSearchQuery(BaseModel):
     metadata: Optional[Dict[str, Any]] = None
     ef_search: Optional[int] = None
     filters: Optional[List[FilterCriteria]] = None
-    recency_decay: Optional[float] = None
+    recency_decay: Optional[float] = Field(default=None, gt=0.0, allow_inf_nan=False)
     include_inactive: bool = True
     project: Optional[str] = None
     explain: bool = False
@@ -1733,6 +1781,11 @@ class MultiSearchQuery(BaseModel):
     @classmethod
     def document_max_chars_is_valid(cls, value: Any) -> Optional[int]:
         return validate_document_max_chars(value)
+
+    @field_validator("recency_decay", mode="before")
+    @classmethod
+    def recency_decay_is_valid(cls, value: Any) -> Optional[float]:
+        return validate_recency_decay(value)
 
 MAIL_GUARD_FIELDS = ("account", "folder", "uid", "uidvalidity", "message_id",
                      "sender", "subject", "date", "thread_headers_version")
@@ -2770,7 +2823,13 @@ def combine_candidates(
         t_score = text_score(row.get("lexical_rank"), max_rank)
         score = (SEARCH_VECTOR_WEIGHT * v_score) + (SEARCH_TEXT_WEIGHT * t_score)
         recency_multiplier = 1.0
-        if recency_decay and recency_decay > 0:
+        if (
+            recency_decay is not None
+            and not isinstance(recency_decay, bool)
+            and isinstance(recency_decay, (int, float))
+            and math.isfinite(recency_decay)
+            and recency_decay > 0
+        ):
             created_at_str = row.get("created_at")
             if created_at_str:
                 try:
@@ -5405,6 +5464,7 @@ def get_memory_history_endpoint(
     supersedes_id: Optional[str] = None,
     superseded_by_category: Optional[str] = None,
     superseded_by_id: Optional[str] = None,
+    allowed_categories: Optional[str] = None,
     token: str = Depends(verify_token),
 ):
     if isinstance(max_hops, bool) or not 1 <= max_hops <= 50:
@@ -5412,7 +5472,22 @@ def get_memory_history_endpoint(
     if isinstance(document_limit, bool) or not 1 <= document_limit <= 16000:
         raise HTTPException(status_code=422, detail="document_limit must be between 1 and 16000")
 
+    if allowed_categories is None:
+        active_allowed_categories = set(ALLOWED_CATEGORIES)
+    else:
+        # The allowlist only narrows: a gateway may enable categories this backend does not.
+        active_allowed_categories = ALLOWED_CATEGORIES & {
+            entry.strip() for entry in allowed_categories.split(",")
+        }
+        if not active_allowed_categories:
+            raise HTTPException(
+                status_code=422,
+                detail="allowed_categories must contain at least one enabled category",
+            )
+
     table_for(category)
+    if category not in active_allowed_categories:
+        raise HTTPException(status_code=422, detail=f"Category is not enabled: {category}")
 
     resolved_supersedes_category: Optional[str] = None
     resolved_supersedes_id: Optional[str] = None
@@ -5427,6 +5502,11 @@ def get_memory_history_endpoint(
             supersedes_category if supersedes_category is not None else category
         )
         table_for(resolved_supersedes_category)
+        if resolved_supersedes_category not in active_allowed_categories:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Category is not enabled: {resolved_supersedes_category}",
+            )
 
     resolved_superseded_by_category: Optional[str] = None
     resolved_superseded_by_id: Optional[str] = None
@@ -5441,6 +5521,11 @@ def get_memory_history_endpoint(
             superseded_by_category if superseded_by_category is not None else category
         )
         table_for(resolved_superseded_by_category)
+        if resolved_superseded_by_category not in active_allowed_categories:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Category is not enabled: {resolved_superseded_by_category}",
+            )
 
     has_link_hints = resolved_supersedes_id is not None or resolved_superseded_by_id is not None
 
@@ -5544,6 +5629,9 @@ def get_memory_history_endpoint(
                             break
                         if len(collected) >= budget:
                             dir_truncated = True
+                            break
+                        if next_cat not in active_allowed_categories:
+                            dir_broken_link = True
                             break
                         try:
                             table_for(next_cat)

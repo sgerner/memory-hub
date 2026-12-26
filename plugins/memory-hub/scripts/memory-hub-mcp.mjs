@@ -777,10 +777,13 @@ server.registerTool(
       reason: z.string().default("Superseded by a corrected or newer memory"),
       metadata: z.any().optional(),
       inheritProjectScope: z.boolean().optional(),
+      importance: z.number().min(0).max(1).optional(),
+      confidence: z.number().min(0).max(1).optional(),
+      retention: z.string().default("normal"),
       relatedTo: z.array(z.string()).max(50).optional(),
     }),
   },
-  async ({ previousCategory, previousId, content, category, kind, sourceAgent, reason, metadata, inheritProjectScope, relatedTo }) => {
+  async ({ previousCategory, previousId, content, category, kind, sourceAgent, reason, metadata, inheritProjectScope, importance, confidence, retention, relatedTo }) => {
     const body = {
       previous_category: previousCategory,
       previous_id: previousId,
@@ -790,6 +793,9 @@ server.registerTool(
       source_agent: sourceAgent,
       reason,
       metadata: objectMetadata(metadata),
+      importance: importance ?? 0.5,
+      confidence: confidence ?? 0.8,
+      retention,
     };
     if (inheritProjectScope !== undefined) {
       body.inherit_project_scope = inheritProjectScope;

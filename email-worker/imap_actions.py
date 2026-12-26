@@ -631,9 +631,14 @@ class Provider:
 
         return heapq.nlargest(limit, collected)
 
-    def _fetch_one(self, client, uid):
-        """Return (summary, flags|None) for uid in the selected folder, or None."""
-        fetched = client.fetch([uid], _FETCH_ITEMS)
+    def _fetch_one(self, client, uid, extra_items=None, include_raw=False):
+        """Return (summary, flags|None) or (summary, flags|None, raw) for uid, or None."""
+        items = _FETCH_ITEMS
+        if extra_items:
+            items = list(_FETCH_ITEMS) + [
+                item for item in extra_items if item not in _FETCH_ITEMS
+            ]
+        fetched = client.fetch([uid], items)
         if not isinstance(fetched, dict):
             return None
         data = fetched.get(uid)
@@ -661,19 +666,30 @@ class Provider:
         if flags_present:
             raw_flags = data.get(b"FLAGS") if b"FLAGS" in data else data.get("FLAGS")
             flags = [_clean_str(f).strip() for f in (raw_flags or [])]
+        if include_raw:
+            return summary, flags, data
         return summary, flags
 
-    def _verify_message(self, client, identity, folder, readonly):
+    def _verify_message(self, client, identity, folder, readonly,
+                        extra_items=None, include_raw=False):
         """Select folder, check UIDVALIDITY + Message-ID. No mutation."""
         validity = self._select(client, folder, readonly=readonly)
         if not _same_uidvalidity(validity, identity["uidvalidity"]):
             raise IdentityMismatchError("UIDVALIDITY mismatch")
-        fetched = self._fetch_one(client, identity["uid"])
+        fetched = self._fetch_one(
+            client, identity["uid"],
+            extra_items=extra_items, include_raw=include_raw,
+        )
         if fetched is None:
             raise MessageNotFoundError("message not found in mailbox")
-        summary, flags = fetched
+        if include_raw:
+            summary, flags, raw_data = fetched
+        else:
+            summary, flags = fetched
         if _normalize_message_id(summary.get("message_id")) != identity["message_id"]:
             raise IdentityMismatchError("Message-ID mismatch")
+        if include_raw:
+            return summary, flags, raw_data
         return summary, flags
 
     @staticmethod

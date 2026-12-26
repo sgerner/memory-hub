@@ -931,4 +931,74 @@ for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
     });
     assert.ok(tooManyRes.isError, `${plugin} should reject >50 relatedTo items`);
   });
+
+  test(plugin + " MCP forwards importance, confidence, and retention on memory_supersede", async (t) => {
+    const { calls, env } = await fixture(t);
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    t.after(() => client.close());
+
+    const call = (name, args) => client.callTool({ name, arguments: args });
+
+    // Explicit values
+    const explicitRes = await call("memory_supersede", {
+      previousCategory: "agent",
+      previousId: "42",
+      content: "Promoted durable memory",
+      retention: "durable",
+      importance: 0.95,
+      confidence: 0.9,
+    });
+    assert.ok(!explicitRes.isError, explicitRes.content[0].text);
+    assert.equal(calls.at(-1).retention, "durable");
+    assert.equal(calls.at(-1).importance, 0.95);
+    assert.equal(calls.at(-1).confidence, 0.9);
+
+    // Zero boundary values preserved
+    const zeroRes = await call("memory_supersede", {
+      previousCategory: "agent",
+      previousId: "43",
+      content: "Zero scored memory",
+      retention: "ephemeral",
+      importance: 0,
+      confidence: 0,
+    });
+    assert.ok(!zeroRes.isError, zeroRes.content[0].text);
+    assert.equal(calls.at(-1).retention, "ephemeral");
+    assert.equal(calls.at(-1).importance, 0);
+    assert.equal(calls.at(-1).confidence, 0);
+
+    // Defaults when omitted
+    const defaultRes = await call("memory_supersede", {
+      previousCategory: "agent",
+      previousId: "44",
+      content: "Default memory",
+    });
+    assert.ok(!defaultRes.isError, defaultRes.content[0].text);
+    assert.equal(calls.at(-1).retention, "normal");
+    assert.equal(calls.at(-1).importance, 0.5);
+    assert.equal(calls.at(-1).confidence, 0.8);
+
+    // Out-of-range scores rejected by inputSchema before gateway request
+    const callsBeforeInvalid = calls.length;
+    const badImportance = await call("memory_supersede", {
+      previousCategory: "agent",
+      previousId: "45",
+      content: "Invalid importance",
+      importance: 1.5,
+    });
+    assert.ok(badImportance.isError, `${plugin} should reject importance > 1`);
+    const badConfidence = await call("memory_supersede", {
+      previousCategory: "agent",
+      previousId: "45",
+      content: "Invalid confidence",
+      confidence: -0.1,
+    });
+    assert.ok(badConfidence.isError, `${plugin} should reject confidence < 0`);
+    assert.equal(calls.length, callsBeforeInvalid);
+  });
 }

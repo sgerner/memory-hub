@@ -1,4 +1,5 @@
 import asyncio
+import difflib
 import logging
 import json
 import math
@@ -11,6 +12,7 @@ import os
 import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from itertools import takewhile
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -19,6 +21,8 @@ import sources
 from starlette.background import BackgroundTask
 from starlette.responses import StreamingResponse, Response
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -94,6 +98,9 @@ MANAGED_METADATA = {
     "archived_at",
     "forgotten_at",
     "restored_at",
+    "archived_by",
+    "forgotten_by",
+    "restored_by",
     "modified_at",
 }
 
@@ -638,6 +645,33 @@ def _resolve_lifecycle_reason(raw_status: str, metadata: dict[str, Any] | None) 
     )
 
 
+def _resolve_lifecycle_actor(raw_status: str, metadata: dict[str, Any] | None) -> str:
+    if not isinstance(metadata, dict):
+        return ""
+    status = _clean_provenance_string(raw_status).lower() or "active"
+    if status == "expired":
+        return ""
+    if status == "active":
+        restored_by = _clean_provenance_string(metadata.get("restored_by"))
+        if restored_by:
+            return restored_by
+        if _clean_provenance_string(metadata.get("restore_reason")):
+            return _clean_provenance_string(metadata.get("modified_by"))
+        return ""
+    if status == "superseded":
+        # Derived, not a recorded transition: never credit the last editor.
+        return _clean_provenance_string(metadata.get("archived_by"))
+    if status == "forgotten":
+        return (
+            _clean_provenance_string(metadata.get("forgotten_by"))
+            or _clean_provenance_string(metadata.get("modified_by"))
+        )
+    return (
+        _clean_provenance_string(metadata.get("archived_by"))
+        or _clean_provenance_string(metadata.get("modified_by"))
+    )
+
+
 def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[str]:
     if not isinstance(metadata, dict):
         return []
@@ -756,23 +790,23 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
     effective_status = lifecycle_status_for({"metadata": metadata})
     raw_status = _clean_provenance_string(effective_status).lower() or "active"
     status = _clip_text(raw_status, PROVENANCE_MAX_TOKEN_LEN)
-    modified_by = _clip_text(metadata.get("modified_by"), PROVENANCE_MAX_TOKEN_LEN)
+    lifecycle_actor = _clip_text(_resolve_lifecycle_actor(raw_status, metadata), PROVENANCE_MAX_TOKEN_LEN)
     reason = _clip_text(_resolve_lifecycle_reason(raw_status, metadata), PROVENANCE_MAX_REASON_LEN)
     if raw_status == "expired":
         push_token("expired")
     elif raw_status == "active":
         if reason:
-            if modified_by:
-                push_token(f"restored by {modified_by}: {reason}")
+            if lifecycle_actor:
+                push_token(f"restored by {lifecycle_actor}: {reason}")
             else:
                 push_token(f"restored: {reason}")
     else:
-        if modified_by and reason:
-            push_token(f"{status} by {modified_by}: {reason}")
+        if lifecycle_actor and reason:
+            push_token(f"{status} by {lifecycle_actor}: {reason}")
         elif reason:
             push_token(f"{status}: {reason}")
-        elif modified_by:
-            push_token(f"{status} by {modified_by}")
+        elif lifecycle_actor:
+            push_token(f"{status} by {lifecycle_actor}")
 
     return tokens
 
@@ -799,6 +833,70 @@ def _linked_memory_ref(
     return {"category": raw_category, "id": raw_id}
 
 
+HISTORY_DEFAULT_DOCUMENT_LIMIT = 512
+HISTORY_DIFF_DOCUMENT_LIMIT = 4000
+HISTORY_DIFF_MAX_LINES = 80
+HISTORY_DIFF_MAX_CHARS = 2400
+HISTORY_DIFF_CONTEXT_LINES = 2
+
+
+def _compute_revision_diff(
+    previous_row: dict[str, Any],
+    current_row: dict[str, Any],
+) -> tuple[str | None, bool]:
+    prev_doc = str(previous_row.get("document") or "")
+    curr_doc = str(current_row.get("document") or "")
+    if prev_doc == curr_doc:
+        return None, False
+    prev_label = f"{previous_row.get('category') or ''}/{previous_row.get('id') if previous_row.get('id') is not None else ''}"
+    curr_label = f"{current_row.get('category') or ''}/{current_row.get('id') if current_row.get('id') is not None else ''}"
+    diff_lines = list(
+        difflib.unified_diff(
+            prev_doc.splitlines(),
+            curr_doc.splitlines(),
+            fromfile=prev_label,
+            tofile=curr_label,
+            lineterm="",
+            n=HISTORY_DIFF_CONTEXT_LINES,
+        )
+    )
+    if not diff_lines:
+        return None, False
+    clipped = False
+    if len(diff_lines) > HISTORY_DIFF_MAX_LINES:
+        diff_lines = diff_lines[:HISTORY_DIFF_MAX_LINES]
+        clipped = True
+    diff_text = "\n".join(diff_lines)
+    if len(diff_text) > HISTORY_DIFF_MAX_CHARS:
+        diff_text = diff_text[: HISTORY_DIFF_MAX_CHARS - 1] + "…"
+        clipped = True
+    return diff_text, clipped
+
+
+def _attach_history_diffs(
+    items: list[dict[str, Any]],
+    raw_rows: list[dict[str, Any]],
+    *,
+    skipped_index: int | None = None,
+) -> None:
+    for idx in range(1, min(len(items), len(raw_rows))):
+        if skipped_index is not None and idx == skipped_index:
+            continue
+        pair = raw_rows[idx - 1 : idx + 1]
+        # A backend history walk can cross into a category this gateway must not expose.
+        if any(row.get("category") not in DEFAULT_CATEGORIES for row in pair):
+            continue
+        diff_text, diff_clipped = _compute_revision_diff(*pair)
+        # A document that fills the fetch limit was probably cut, so later changes are unseen.
+        source_clipped = any(
+            len(str(row.get("document") or "")) >= HISTORY_DIFF_DOCUMENT_LIMIT for row in pair
+        )
+        if diff_text is not None:
+            items[idx]["diff"] = diff_text
+        if diff_text is not None or source_clipped:
+            items[idx]["diff_clipped"] = diff_clipped or source_clipped
+
+
 def _compact_history_item(row: dict[str, Any]) -> dict[str, Any]:
     meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     category = str(row.get("category") or "")
@@ -823,6 +921,9 @@ def _compact_history_item(row: dict[str, Any]) -> dict[str, Any]:
     modified_by = _clean_provenance_string(meta.get("modified_by"))
     if modified_by:
         item["modified_by"] = modified_by
+    lifecycle_actor = _resolve_lifecycle_actor(lifecycle_status, meta)
+    if lifecycle_actor:
+        item["lifecycle_actor"] = lifecycle_actor
     lifecycle_reason = _resolve_lifecycle_reason(lifecycle_status, meta)
     if lifecycle_reason:
         item["lifecycle_reason"] = lifecycle_reason
@@ -940,10 +1041,20 @@ class MemoryRecall(BaseModel):
     include_inactive: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
     filters: list[FilterCriteria] | None = None
-    recency_decay: float | None = None
+    recency_decay: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     min_score: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     explain: bool = False
     document_max_chars: int | None = Field(default=None, ge=1, le=500_000)
+
+    @field_validator("recency_decay", mode="before")
+    @classmethod
+    def recency_decay_is_numeric(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("recency_decay must be a positive number")
+        # Let Field convert: float() raises OverflowError (HTTP 500) on huge ints.
+        return value
 
     @field_validator("min_score", mode="before")
     @classmethod
@@ -1092,16 +1203,30 @@ def _estimate_json_chars(value: Any) -> int:
     return len(str(value)) + 2
 
 
+def is_superseded_memory(memory: dict[str, Any]) -> bool:
+    metadata = memory.get("metadata")
+    if not isinstance(metadata, dict):
+        return False
+    raw = metadata.get("superseded_by_id")
+    if raw is None or isinstance(raw, bool):
+        return False
+    if isinstance(raw, str):
+        return bool(raw.strip())
+    if isinstance(raw, (int, float)):
+        return math.isfinite(raw)
+    return False
+
+
 def lifecycle_status_for(memory: dict[str, Any], *, now: float | None = None) -> str:
-    raw = (memory.get("metadata") or {}).get("lifecycle_status")
+    metadata = memory.get("metadata")
+    raw = metadata.get("lifecycle_status") if isinstance(metadata, dict) else None
     stored = raw.strip() if isinstance(raw, str) else raw
     status_value = stored or "active"
-    if (
-        isinstance(status_value, str)
-        and status_value.lower() == "active"
-        and is_expired_ephemeral(memory, now=now)
-    ):
-        return "expired"
+    if isinstance(status_value, str) and status_value.lower() == "active":
+        if is_superseded_memory(memory):
+            return "superseded"
+        if is_expired_ephemeral(memory, now=now):
+            return "expired"
     return status_value
 
 
@@ -1601,6 +1726,7 @@ class MemoryService:
         supersedes_id: str | None = None,
         superseded_by_category: str | None = None,
         superseded_by_id: str | None = None,
+        include_diff: bool = False,
     ) -> dict[str, Any]:
         category = require_category(category)
         memory_id = require_memory_id(memory_id)
@@ -1638,13 +1764,16 @@ class MemoryService:
                 else category
             )
 
-        hop_document_limit = 512
+        hop_document_limit = (
+            HISTORY_DIFF_DOCUMENT_LIMIT if include_diff else HISTORY_DEFAULT_DOCUMENT_LIMIT
+        )
         encoded_category = quote(category, safe="")
         encoded_memory_id = quote(memory_id, safe="")
         params: dict[str, Any] = {
             "max_hops": max_hops,
             "document_limit": hop_document_limit,
             "include_start": include_start,
+            "allowed_categories": ",".join(DEFAULT_CATEGORIES),
         }
         if resolved_supersedes_id is not None:
             params["supersedes_category"] = resolved_supersedes_category
@@ -1675,14 +1804,29 @@ class MemoryService:
                 resolved_supersedes_id=resolved_supersedes_id,
                 resolved_superseded_by_category=resolved_superseded_by_category,
                 resolved_superseded_by_id=resolved_superseded_by_id,
+                include_diff=include_diff,
             )
 
         raw_items = result.get("items") or []
-        items = [_compact_history_item(row) for row in raw_items]
+        # An older backend ignores allowed_categories, so cut each direction at the first
+        # disallowed record. The start category is already validated.
+        raw_requested_index = max(0, min(int(result.get("requested_index", 0)), len(raw_items)))
+        allowed = lambda row: str(row.get("category") or "") in DEFAULT_CATEGORIES
+        kept_backward = list(takewhile(allowed, reversed(raw_items[:raw_requested_index])))[::-1]
+        kept_forward = list(takewhile(allowed, raw_items[raw_requested_index:]))
+        filtered_items = kept_backward + kept_forward
+        dropped_disallowed = len(filtered_items) < len(raw_items)
+        items = [_compact_history_item(row) for row in filtered_items]
         requested_raw = result.get("requested") if isinstance(result.get("requested"), dict) else {}
         start_id = str(requested_raw.get("id") if requested_raw.get("id") is not None else memory_id)
-        requested_index = int(result.get("requested_index", 0))
-        has_forward = len(items) > requested_index if not include_start else True
+        requested_index = len(kept_backward)
+        if include_diff:
+            _attach_history_diffs(
+                items,
+                filtered_items,
+                skipped_index=None if include_start else requested_index,
+            )
+        has_forward = bool(kept_forward)
         if items and (include_start or has_forward):
             head_item = items[-1]
             head: dict[str, Any] | None = {
@@ -1700,7 +1844,7 @@ class MemoryService:
             "count": len(items),
             "max_hops": max_hops,
             "truncated": bool(result.get("truncated", False)),
-            "broken_link": bool(result.get("broken_link", False)),
+            "broken_link": bool(result.get("broken_link", False)) or dropped_disallowed,
         }
 
     async def related(
@@ -1753,6 +1897,7 @@ class MemoryService:
         resolved_supersedes_id: str | None,
         resolved_superseded_by_category: str | None,
         resolved_superseded_by_id: str | None,
+        include_diff: bool = False,
     ) -> dict[str, Any]:
         # Without link hints, resolve the origin even when omitting it from the response.
         if include_start or (resolved_supersedes_id is None and resolved_superseded_by_id is None):
@@ -1882,6 +2027,12 @@ class MemoryService:
         )
         items = [_compact_history_item(row) for row in ordered]
         requested_index = len(kept_backward)
+        if include_diff:
+            _attach_history_diffs(
+                items,
+                ordered,
+                skipped_index=None if include_start else requested_index,
+            )
         if include_start or forward:
             head_item = items[-1]
             head: dict[str, Any] | None = {
@@ -1991,6 +2142,7 @@ class MemoryService:
             "archived",
             "archived_at",
             "archive_reason",
+            "archived_by",
             request,
         )
 
@@ -2001,6 +2153,7 @@ class MemoryService:
             "forgotten",
             "forgotten_at",
             "forget_reason",
+            "forgotten_by",
             request,
         )
 
@@ -2020,6 +2173,7 @@ class MemoryService:
             "active",
             "restored_at",
             "restore_reason",
+            "restored_by",
             request,
         )
 
@@ -2030,12 +2184,14 @@ class MemoryService:
         status_value: str,
         timestamp_key: str,
         reason_key: str,
+        actor_key: str,
         request: LifecycleReason,
     ) -> dict[str, Any]:
         metadata = {
             "lifecycle_status": status_value,
             timestamp_key: utc_now(),
             reason_key: request.reason,
+            actor_key: request.source_agent,
             "modified_by": request.source_agent,
         }
         result = await self.backend.post(
@@ -2063,6 +2219,7 @@ class MemoryService:
             "lifecycle_status": "archived",
             "archived_at": now,
             "archive_reason": item.reason,
+            "archived_by": item.source_agent,
             "modified_by": item.source_agent,
         }
         payload: dict[str, Any] = {
@@ -2319,9 +2476,10 @@ async def memory_history(
     category: str,
     memory_id: str,
     max_hops: int = 20,
+    include_diff: bool = False,
 ) -> dict[str, Any]:
-    """Traverse the supersession chain for a memory (oldest to newest) from any active or inactive revision."""
-    return await service.history(category, memory_id, max_hops=max_hops)
+    """Traverse the supersession chain for a memory (oldest to newest) from any active or inactive revision. Set include_diff=True to attach bounded unified diffs between consecutive revisions."""
+    return await service.history(category, memory_id, max_hops=max_hops, include_diff=include_diff)
 
 
 @mcp.tool()
@@ -2384,6 +2542,9 @@ async def memory_supersede(
     content: str,
     category: str = "agent",
     kind: str = "fact",
+    importance: float = 0.5,
+    confidence: float = 0.8,
+    retention: str = "normal",
     source_agent: str = "unknown",
     reason: str = "Superseded by a corrected or newer memory",
     metadata: dict[str, Any] | None = None,
@@ -2398,6 +2559,9 @@ async def memory_supersede(
             content=content,
             category=category,
             kind=kind,
+            importance=importance,
+            confidence=confidence,
+            retention=retention,
             source_agent=source_agent,
             reason=reason,
             metadata=metadata or {},
@@ -2517,6 +2681,28 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Personal Memory Hub Gateway", version="0.1.0", lifespan=lifespan)
 
 
+def _sanitize_validation_errors(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_validation_errors(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_validation_errors(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_validation_errors(v) for v in value)
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def _request_validation_exception_handler(
+    _: Request, exc: RequestValidationError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={"detail": jsonable_encoder(_sanitize_validation_errors(exc.errors()))},
+    )
+
+
 @app.post("/v1/mail/{action}")
 async def mail_action(action: str, request: Request):
     """Forward only scoped mail credentials. No general gateway or backend authority."""
@@ -2569,6 +2755,7 @@ async def read_history(
     supersedes_id: str | None = None,
     superseded_by_category: str | None = None,
     superseded_by_id: str | None = None,
+    include_diff: bool = False,
 ) -> dict[str, Any]:
     return await service.history(
         category,
@@ -2579,6 +2766,7 @@ async def read_history(
         supersedes_id=supersedes_id,
         superseded_by_category=superseded_by_category,
         superseded_by_id=superseded_by_id,
+        include_diff=include_diff,
     )
 
 

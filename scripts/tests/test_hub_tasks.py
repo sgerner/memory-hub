@@ -182,6 +182,50 @@ def test_unreadable_work_and_excess_volume_are_partial(tmp_path, monkeypatch):
     assert result["state"] == "partial" and not result["items"]
 
 
+def test_trusted_retains_terminal_mindwtr_links_and_skips_terminal_titles(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    db = state / "work.sqlite"
+    created = [
+        ("done", dict(title="Done task link", evidence_pointers=["task:t1"])),
+        ("completed", dict(title="Completed mindwtr link", evidence_pointers=["mindwtr:t2"])),
+        ("cancelled", dict(title="Cancelled mindwtr_id", metadata={"mindwtr_id": "t5"})),
+        ("archived", dict(title="Archived mindwtr_task_id", metadata={"mindwtr_task_id": "t6"})),
+        ("done", dict(title="Review proposal t7", due_date="2026-12-20")),
+        ("open", dict(title="Open tracked item", due_date="2026-12-20")),
+    ]
+    for status, fields in created:
+        item = work_items.run(str(db), "operator", "create", dict(kind="task", **fields))
+        if status != "open":
+            work_items.run(str(db), "operator", "update", dict(id=item["id"], status=status))
+    # Also cover dict-shaped evidence entries for task and mindwtr categories on terminal rows.
+    with sqlite3.connect(db) as conn:
+        for wid, ev in [
+            ("dict-task", json.dumps([{"category": "task", "id": "t3"}])),
+            ("dict-mindwtr", json.dumps([{"category": "mindwtr", "id": "t4"}])),
+            ("escaped", r'["\u0074ask:t8"]'),
+        ]:
+            conn.execute(
+                """INSERT INTO work_items
+                   (id, kind, title, description, status, owner, due_date, next_step,
+                    evidence_json, tags_json, metadata_json, priority_json, version,
+                    created_by, updated_by, created_at, updated_at, idempotency_key)
+                   VALUES (?, 'task', ?, '', 'closed', 'operator', '2026-12-20', NULL,
+                           ?, '[]', '{}', '{}', 1, 'operator', 'operator',
+                           '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z', NULL)""",
+                (wid, f"Closed {wid}", ev),
+            )
+
+    links, titles = tasks._trusted(db)
+    assert links == {"t1", "t2", "t3", "t4", "t5", "t6", "t8"}
+    assert titles == {("open tracked item", "2026-12-20")}
+
+    setup(tmp_path, monkeypatch, [row(f"t{i}") for i in range(1, 9)])
+    result = tasks.collect(tmp_path, now=NOW)
+    assert [item["key"] for item in result["items"]] == ["t7"]
+    assert result["metrics"]["linked"] == 7
+
+
 def run_reader(tmp_path):
     # Run the exact fixed script with a disposable working directory.
     return subprocess.run([BUN, "-e", tasks.READER], cwd=tmp_path,

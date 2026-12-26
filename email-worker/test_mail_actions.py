@@ -1749,8 +1749,164 @@ def test_handler_http11_keep_alive_and_stat_cached_policy(client, monkeypatch, t
         r3 = conn.getresponse()
         r3.read()
         assert r3.status == 403
+        assert r3.getheader("Connection") is None
+        assert conn.sock is sock1
     finally:
         conn.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_handler_http11_closes_connection_on_unconsumed_body(client, monkeypatch, tmp_path):
+    import http.client
+    import socket
+
+    policy_path = tmp_path / "mail-actions.json"
+    policy_path.write_text(json.dumps(POLICY))
+    monkeypatch.setattr(mail, "POLICY", str(policy_path))
+    client.list.return_value = dict(messages=[dict(ID, subject="ok")], next_before_uid=None)
+    monkeypatch.setattr(mail, "backend", Mock(return_value={"ids": ["4"]}))
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), mail.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+
+    def send_raw(raw_request, shutdown_wr=False):
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.settimeout(5)
+            sock.sendall(raw_request)
+            if shutdown_wr:
+                sock.shutdown(socket.SHUT_WR)
+            chunks = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    try:
+        # 401 with unread JSON body -> Connection: close and socket closed.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(
+                "POST",
+                "/list",
+                body=b'{"account":"one"}',
+                headers={"Authorization": "Bearer wrong", "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            r.read()
+            assert r.status == 401
+            assert (r.getheader("Connection") or "").lower() == "close"
+            assert r.will_close is True
+            assert conn.sock is None
+        finally:
+            conn.close()
+
+        # 403 on /backup (early authz reject before reading body) -> Connection: close.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(
+                "POST",
+                "/backup",
+                body=b'{"extra":"payload"}',
+                headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            r.read()
+            assert r.status == 403
+            assert (r.getheader("Connection") or "").lower() == "close"
+            assert r.will_close is True
+            assert conn.sock is None
+        finally:
+            conn.close()
+
+        # 413 oversized Content-Length -> Connection: close and server closes socket.
+        raw_413 = send_raw(
+            f"POST /list HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {TOKEN}\r\n"
+            f"Content-Length: 300000\r\n"
+            f"\r\n"
+            f'{{"account":"one"}}'.encode()
+        )
+        head_413 = raw_413.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1")
+        assert head_413.startswith("HTTP/1.1 413 ")
+        assert "connection: close" in head_413.lower()
+
+        # Malformed Content-Length -> Connection: close and server closes socket.
+        raw_bad_cl = send_raw(
+            f"POST /list HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {TOKEN}\r\n"
+            f"Content-Length: not-a-number\r\n"
+            f"\r\n"
+            f'{{"account":"one"}}'.encode()
+        )
+        head_bad_cl = raw_bad_cl.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1")
+        assert head_bad_cl.startswith("HTTP/1.1 503 ")
+        assert "connection: close" in head_bad_cl.lower()
+
+        # Transfer-Encoding: chunked on /backup -> Connection: close and server closes socket.
+        raw_te = send_raw(
+            f"POST /backup HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {ADMIN}\r\n"
+            f"Transfer-Encoding: chunked\r\n"
+            f"\r\n"
+            f"0\r\n\r\n".encode()
+        )
+        head_te = raw_te.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1")
+        assert head_te.startswith("HTTP/1.1 200 ")
+        assert "connection: close" in head_te.lower()
+
+        # Short read on /backup -> Connection: close and server closes socket.
+        raw_short = send_raw(
+            f"POST /backup HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {ADMIN}\r\n"
+            f"Content-Length: 10\r\n"
+            f"\r\n"
+            f"abc".encode(),
+            shutdown_wr=True,
+        )
+        head_short = raw_short.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1")
+        assert head_short.startswith("HTTP/1.1 200 ")
+        assert "connection: close" in head_short.lower()
+
+        # Valid 200 and post-read 403 requests still reuse the same HTTP/1.1 connection.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"}
+            conn.request("POST", "/accounts", body=b"{}", headers=headers)
+            r1 = conn.getresponse()
+            r1.read()
+            assert r1.status == 200
+            assert r1.getheader("Connection") is None
+            sock1 = conn.sock
+            assert sock1 is not None
+
+            # Post-read 403 (unknown account grant checked inside dispatch after body read).
+            conn.request("POST", "/list", body=b'{"account":"other"}', headers=headers)
+            r2 = conn.getresponse()
+            r2.read()
+            assert r2.status == 403
+            assert r2.getheader("Connection") is None
+            assert conn.sock is sock1
+
+            # Subsequent valid 200 still succeeds on the same reused socket.
+            conn.request("POST", "/accounts", body=b"{}", headers=headers)
+            r3 = conn.getresponse()
+            r3.read()
+            assert r3.status == 200
+            assert r3.getheader("Connection") is None
+            assert conn.sock is sock1
+        finally:
+            conn.close()
+    finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
