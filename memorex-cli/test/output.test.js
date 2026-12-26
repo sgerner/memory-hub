@@ -1284,6 +1284,84 @@ test("textOutput formats history value.items with lifecycle status, actor, reaso
   assert.equal(await render({ items: [], broken_link: true }, "text"), "[broken history link]");
 });
 
+test("render finds maximal hit prefix and clip on large 200-hit envelopes across formats", async () => {
+  const opts = { disallowedSpecial: new Set() };
+  const makeLargeEnvelope = () => ({
+    results: Array.from({ length: 200 }, (_, i) => ({
+      category: "agent",
+      id: i + 1,
+      recorded_at: "2026-12-01",
+      summary: `Hit ${i + 1}: token_${i * 13 + 7} validates schema migration step ${i + 1} with rollback checks.`,
+      explanation: { matched_via: "hybrid", ranked_by: "hybrid", hybrid_score: 0.85 },
+    })),
+    explanation: { reranker_applied: false, dropped: { inactive: 2 } },
+  });
+
+  for (const format of ["compact", "json", "text"]) {
+    const full = await render(makeLargeEnvelope(), format);
+    const fullTokens = countTokens(full + "\n", opts);
+    for (const budget of [
+      Math.floor(fullTokens * 0.05),
+      Math.floor(fullTokens * 0.5),
+      fullTokens - 15,
+    ]) {
+      const output = await render(makeLargeEnvelope(), format, budget);
+      const tokens = countTokens(output + "\n", opts);
+      assert.ok(tokens <= budget, `${format} budget=${budget}: ${tokens} > ${budget}`);
+
+      if (format === "text") {
+        assert.match(output, /\[truncated(?:: omitted=\d+)?\]$/);
+      } else {
+        const parsed = JSON.parse(output);
+        assert.equal(parsed.truncated, true);
+        assert.equal(parsed.omitted_count, 200 - parsed.results.length);
+        assert.equal(parsed.explanation.dropped.token_budget, parsed.omitted_count);
+        assert.ok(parsed.results.length > 0 && parsed.results.length <= 200);
+
+        // Verify maximality: adding one more char (if clipped) or the next whole hit exceeds budget.
+        const last = parsed.results.at(-1);
+        const raw = makeLargeEnvelope();
+        const nextPayload = structuredClone(parsed);
+        if (last.clipped) {
+          const origChars = [...raw.results[parsed.results.length - 1].summary];
+          const keptLen = [...last.summary].length - 1; // exclude trailing "…"
+          assert.ok(keptLen >= 1 && keptLen < origChars.length);
+          nextPayload.results[nextPayload.results.length - 1] = {
+            ...raw.results[parsed.results.length - 1],
+            summary: origChars.slice(0, keptLen + 1).join("") + "…",
+            clipped: true,
+          };
+        } else if (parsed.results.length < 200) {
+          nextPayload.results.push(raw.results[parsed.results.length]);
+          nextPayload.omitted_count = 200 - nextPayload.results.length;
+          nextPayload.explanation.dropped.token_budget = nextPayload.omitted_count;
+        }
+        const nextStr = JSON.stringify(nextPayload, null, format === "json" ? 2 : 0);
+        assert.ok(
+          countTokens(nextStr + "\n", opts) > budget,
+          `${format} budget=${budget}: expected next candidate to exceed budget`,
+        );
+      }
+    }
+  }
+
+  // Non-summary full hits stop cleanly at whole-hit boundary without clipping.
+  const fullHits = {
+    results: Array.from({ length: 20 }, (_, i) => ({
+      category: "code",
+      id: i + 1,
+      document: `export function fn${i}() { return ${i}; } // padding ${"x".repeat(60)}`,
+    })),
+  };
+  const fullHitsStr = await render(fullHits, "compact");
+  const halfBudget = Math.floor(countTokens(fullHitsStr + "\n", opts) * 0.5);
+  const boundedFull = JSON.parse(await render(fullHits, "compact", halfBudget));
+  assert.equal(boundedFull.truncated, true);
+  assert.ok(boundedFull.results.length > 0 && boundedFull.results.length < 20);
+  assert.equal(boundedFull.results.every(r => r.clipped === undefined), true);
+  assert.equal(boundedFull.omitted_count, 20 - boundedFull.results.length);
+});
+
 test("CLI validates numeric flags for --importance, --confidence, --recency-decay, and --offset locally", async t => {
   const calls = [];
   const server = createServer(async (req, res) => {
@@ -1378,4 +1456,3 @@ test("CLI validates numeric flags for --importance, --confidence, --recency-deca
 
   assert.equal(calls.length, sentBeforeErrors);
 });
-

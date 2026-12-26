@@ -5123,6 +5123,7 @@ def get_memories_endpoint(
     exclude_source: Optional[str] = None,
     exclude_retention: Optional[str] = None,
     project: Optional[str] = None,
+    has_scope: Optional[bool] = None,
     token: str = Depends(verify_token),
 ):
     try:
@@ -5238,6 +5239,18 @@ def get_memories_endpoint(
                 if exclude_retention is not None and "retention" in existing_cols:
                     where_clauses.append("(t.retention IS NULL OR t.retention != %s)")
                     where_vals.append(exclude_retention)
+                if has_scope is not None:
+                    scope_fields = [
+                        f"NULLIF(btrim(t.{key}), '')"
+                        for key in ("project", "repo", "repository")
+                        if key in existing_cols
+                    ]
+                    if has_scope:
+                        if not scope_fields:
+                            return {"success": True, "memories": []}
+                        where_clauses.append(f"COALESCE({', '.join(scope_fields)}) IS NOT NULL")
+                    elif scope_fields:
+                        where_clauses.append(f"COALESCE({', '.join(scope_fields)}) IS NULL")
                 metadata_where_sql, metadata_where_vals = build_metadata_where(
                     None,
                     None,
