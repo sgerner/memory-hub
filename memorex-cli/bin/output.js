@@ -263,7 +263,7 @@ function cleanText(value) {
 }
 
 function formatHistoryAudit(row) {
-  const actor = cleanText(row.modified_by) || cleanText(row.created_by);
+  const actor = cleanText(row.lifecycle_actor) || cleanText(row.modified_by) || cleanText(row.created_by);
   const reason = cleanText(row.lifecycle_reason);
   if (actor && reason) return `(by ${actor}: ${reason})`;
   if (actor) return `(by ${actor})`;

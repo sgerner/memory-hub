@@ -284,10 +284,13 @@ const KNOWN_FIELDS: Array<{ keys: string[]; label: string; date?: boolean }> = [
 	{ keys: ['updated_at'], label: 'Updated', date: true },
 	{ keys: ['lifecycle_status', 'status'], label: 'Status' },
 	{ keys: ['archived_at'], label: 'Archived', date: true },
+	{ keys: ['archived_by'], label: 'Archived by' },
 	{ keys: ['archive_reason'], label: 'Archive reason' },
 	{ keys: ['forgotten_at'], label: 'Forgotten', date: true },
+	{ keys: ['forgotten_by'], label: 'Forgotten by' },
 	{ keys: ['forget_reason'], label: 'Forget reason' },
 	{ keys: ['restored_at'], label: 'Restored', date: true },
+	{ keys: ['restored_by'], label: 'Restored by' },
 	{ keys: ['restore_reason'], label: 'Restore reason' }
 ];
 
@@ -514,6 +517,23 @@ function resolveHistoryLifecycleReason(
 	return metaText(metadata, 'archive_reason', 'forget_reason');
 }
 
+function resolveHistoryLifecycleActor(
+	lifecycleStatus: string,
+	metadata: Record<string, unknown>
+): string | null {
+	const normalized = lifecycleStatus.trim().toLowerCase() || 'active';
+	if (normalized === 'expired') return null;
+	if (normalized === 'active') {
+		const restoredBy = metaText(metadata, 'restored_by');
+		if (restoredBy) return restoredBy;
+		return metaText(metadata, 'restore_reason') ? metaText(metadata, 'modified_by') : null;
+	}
+	if (normalized === 'forgotten') {
+		return metaText(metadata, 'forgotten_by', 'modified_by');
+	}
+	return metaText(metadata, 'archived_by', 'modified_by');
+}
+
 export function formatHistoryAuditLine(
 	item: Pick<RevisionHistoryItem, 'actor' | 'lifecycleReason' | 'provenance'>
 ): string | null {
@@ -531,7 +551,9 @@ function buildStartHistoryItem(memory: ReaderMemory): Omit<RevisionHistoryItem, 
 	const title = metaText(metadata, 'subject', 'title');
 	const body = scalarText(metadata.summary) ?? memory.document;
 	const rawSummary = title && title !== body ? `${title.slice(0, 90)}: ${body}` : body;
-	const actor = metaText(metadata, 'modified_by', 'created_by');
+	const actor =
+		resolveHistoryLifecycleActor(lifecycleStatus, metadata) ??
+		metaText(metadata, 'modified_by', 'created_by');
 	const lifecycleReason = resolveHistoryLifecycleReason(lifecycleStatus, metadata);
 	const provenance = metaText(metadata, 'provenance');
 	return {
@@ -566,7 +588,10 @@ export function normalizeHistory(
 			const lifecycleStatus = scalarText(entry.lifecycle_status)?.toLowerCase() ?? 'active';
 			const summary = clip(asString(entry.summary), 160);
 			const provenance = scalarText(entry.provenance);
-			const actor = scalarText(entry.modified_by) ?? scalarText(entry.created_by);
+			const actor =
+				scalarText(entry.lifecycle_actor) ??
+				scalarText(entry.modified_by) ??
+				scalarText(entry.created_by);
 			const lifecycleReason = scalarText(entry.lifecycle_reason);
 			return {
 				category,
