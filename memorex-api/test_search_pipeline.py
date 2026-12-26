@@ -3743,7 +3743,7 @@ def test_search_multi_retains_vector_candidates_when_budget_expires_before_lexic
         def execute(self, sql, params=None):
             res = super().execute(sql, params)
             if f"FROM {agent_table}" in sql and "ts_rank_cd" in sql:
-                agent_done.set()
+                self.finished_agent = True
             elif f"FROM {code_table}" in sql and "ORDER BY embedding" in sql:
                 assert agent_done.wait(timeout=5.0)
                 now[0] = 100.0 + main.SEARCH_TOTAL_BUDGET_MS / 1000.0 + 1.0
@@ -3756,6 +3756,9 @@ def test_search_multi_retains_vector_candidates_when_budget_expires_before_lexic
             lexical_rows=[{"id": 1, "created_at": None, "distance": None, "lexical_rank": 0.5}],
         )
         yield FakeConnection(cur)
+        # Only now has the agent search passed its last budget check.
+        if getattr(cur, "finished_agent", False):
+            agent_done.set()
 
     def _fake_hydrate(candidates, cur=None):
         for c in candidates:
