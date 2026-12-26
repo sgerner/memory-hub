@@ -18,6 +18,35 @@ import sys
 import vobject
 
 ROOT = Path(__file__).resolve().parent
+MAX_INGEST_ITEMS = 100
+MAX_INGEST_BYTES = 400 * 1024
+_INGEST_ENVELOPE_BYTES = len(
+    json.dumps({"action": "ingest", "args": {"items": []}}, ensure_ascii=False).encode("utf-8")
+)
+
+
+def _ingest_batches(pending, max_items=None, max_bytes=None):
+    if max_items is None:
+        max_items = MAX_INGEST_ITEMS
+    if max_bytes is None:
+        max_bytes = MAX_INGEST_BYTES
+    batch_items = []
+    batch_rows = []
+    batch_bytes = _INGEST_ENVELOPE_BYTES
+    for item, row in pending:
+        item_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+        added_bytes = item_bytes + (2 if batch_items else 0)
+        if batch_items and (len(batch_items) >= max_items or batch_bytes + added_bytes > max_bytes):
+            yield batch_items, batch_rows
+            batch_items = []
+            batch_rows = []
+            batch_bytes = _INGEST_ENVELOPE_BYTES
+            added_bytes = item_bytes
+        batch_items.append(item)
+        batch_rows.append(row)
+        batch_bytes += added_bytes
+    if batch_items:
+        yield batch_items, batch_rows
 
 
 def digest(value):
@@ -118,28 +147,42 @@ def sync(db, source, content, prune, send=post):
         if key in seen:
             raise ValueError("Duplicate export identity")
         seen.add(key)
+    pending_ingests = []
+    pending_forgets = []
     for ref, item in entries:
         key = ref["category"], ref["id"]
         old = previous.pop(key, None)
         if item is None:
             if old is None:
                 continue
-            send("forget", ref)
-            db.execute("DELETE FROM exports WHERE source=? AND category=? AND id=?", (source, *key))
-            db.commit()
-        elif old == digest(item):
-            continue
+            pending_forgets.append((ref, (source, *key)))
         else:
-            send("ingest", item)
-            db.execute("INSERT OR REPLACE INTO exports VALUES(?,?,?,?)", (source, *key, digest(item)))
-            db.commit()
-        changes += 1
+            checksum = digest(item)
+            if old == checksum:
+                continue
+            pending_ingests.append((item, (source, *key, checksum)))
     if prune and seen:
         for cat, mid in previous:
-            send("forget", dict(category=cat, id=mid))
-            db.execute("DELETE FROM exports WHERE source=? AND category=? AND id=?", (source, cat, mid))
-            db.commit()
-            changes += 1
+            pending_forgets.append((dict(category=cat, id=mid), (source, cat, mid)))
+    for batch_items, batch_rows in _ingest_batches(pending_ingests):
+        send("ingest", {"items": batch_items})
+        db.executemany("INSERT OR REPLACE INTO exports VALUES(?,?,?,?)", batch_rows)
+        db.commit()
+        changes += len(batch_rows)
+    if pending_forgets:
+        deleted_rows = []
+        try:
+            for ref, row in pending_forgets:
+                send("forget", ref)
+                deleted_rows.append(row)
+                changes += 1
+        finally:
+            if deleted_rows:
+                db.executemany(
+                    "DELETE FROM exports WHERE source=? AND category=? AND id=?",
+                    deleted_rows,
+                )
+                db.commit()
     return changes
 
 
