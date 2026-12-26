@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import runpy
 import subprocess
+import threading
+import time
 
 import pytest
 
@@ -200,3 +202,116 @@ def test_event_script_exports_hub_status_dir_from_dotenv(tmp_path):
     )
     assert res_override.returncode == 0, res_override.stderr
     assert res_override.stdout.strip() == str(tmp_path / "explicit-status")
+
+
+def test_due_collectors_run_concurrently_and_publish_in_interval_order(
+    harness, monkeypatch
+):
+    _, tick, _ = harness
+    max_workers = runner["MAX_WORKERS"]
+    barrier = threading.Barrier(max_workers, timeout=5)
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+    published = []
+    publish_threads = set()
+    main_thread = threading.get_ident()
+
+    # The first MAX_WORKERS groups in INTERVALS are submitted together and must
+    # all be executing concurrently to cross the barrier.
+    barrier_groups = {feeds[0] for feeds in list(runner["INTERVALS"])[:max_workers]}
+    # Add staggered delays after the barrier so earlier-ordered groups finish
+    # after later-ordered ones, verifying publish order stays deterministic.
+    post_delays = {"radar": 0.08, "calendar": 0.04, "tasks": 0.0, "decisions": 0.0}
+
+    def wrap(module, method, group):
+        original = getattr(runner[module], method)
+
+        def tracked(*args, **kwargs):
+            nonlocal active, peak_active
+            with lock:
+                active += 1
+                peak_active = max(peak_active, active)
+            try:
+                if group in barrier_groups:
+                    barrier.wait()
+                delay = post_delays.get(group, 0.0)
+                if delay:
+                    time.sleep(delay)
+                return original(*args, **kwargs)
+            finally:
+                with lock:
+                    active -= 1
+
+        monkeypatch.setattr(runner[module], method, tracked)
+
+    wrap("hub_commitments", "collect", "radar")
+    wrap("hub_calendar", "collect", "calendar")
+    wrap("hub_tasks", "collect", "tasks")
+    wrap("hub_signals", "collect", "decisions")
+    wrap("hub_handoffs", "collect", "routines")
+    wrap("hub_checks", "operations", "operations")
+    wrap("hub_checks", "learning", "learning")
+    wrap("hub_replies", "collect", "replies")
+
+    real_run = runner["outcomes"].run
+
+    def spy_run(path, actor, action, args, **kwargs):
+        if action == "publish":
+            published.append(args["feed"])
+            publish_threads.add(threading.get_ident())
+        return real_run(path, actor, action, args, **kwargs)
+
+    monkeypatch.setattr(runner["outcomes"], "run", spy_run)
+
+    report = tick()
+    expected_order = [feed for feeds in runner["INTERVALS"] for feed in feeds]
+    assert not report["errors"]
+    assert peak_active == max_workers
+    assert published == expected_order
+    assert list(report["checked"]) == expected_order
+    assert publish_threads == {main_thread}
+
+
+def test_concurrent_collector_exception_isolated_to_type_only(harness, monkeypatch):
+    _, tick, get = harness
+    barrier = threading.Barrier(3, timeout=5)
+
+    real_calendar = runner["hub_calendar"].collect
+
+    def failing_signals(*args, **kwargs):
+        barrier.wait()
+        raise RuntimeError("sensitive-concurrent-error")
+
+    def slow_calendar(*args, **kwargs):
+        barrier.wait()
+        time.sleep(0.03)
+        return real_calendar(*args, **kwargs)
+
+    def invalid_tasks(*args, **kwargs):
+        barrier.wait()
+        return dict(feed="wrong-feed", state="ok", items=[])
+
+    monkeypatch.setattr(runner["hub_signals"], "collect", failing_signals)
+    monkeypatch.setattr(runner["hub_calendar"], "collect", slow_calendar)
+    monkeypatch.setattr(runner["hub_tasks"], "collect", invalid_tasks)
+
+    report = tick()
+    assert "sensitive-concurrent-error" not in json.dumps(report)
+    assert report["errors"] == {"tasks": "ValueError", "decisions": "RuntimeError"}
+    for failed_feed in ("tasks", "decisions", "opportunities", "renewals"):
+        assert report["checked"][failed_feed][0] == "offline"
+    for healthy_feed in (
+        "radar",
+        "work",
+        "calendar",
+        "routines",
+        "accounting",
+        "operations",
+        "learning",
+        "replies",
+    ):
+        assert report["checked"][healthy_feed][0] == "ok"
+    assert get("list", feed="calendar")["total"] == 1
+    assert get("list", feed="decisions")["total"] == 0
+    assert get("list", feed="tasks")["total"] == 0
