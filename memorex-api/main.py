@@ -244,6 +244,7 @@ search_cache: dict[str, tuple[float, Dict[str, Any], Optional[frozenset[str]]]] 
 schema_cache_lock = threading.Lock()
 schema_cache: dict[str, tuple[set[str], bool]] = {}
 lexical_index_mode_cache: dict[str, str] = {}
+related_refs_index_cache: dict[str, bool] = {}
 SEARCH_GEN_KEY_PREFIX = "memorex:search:gen:"
 search_generation = 0
 local_search_generations: dict[str, str] = {}
@@ -671,6 +672,125 @@ def _ensure_digested_index(
         logger.warning("Failed to ensure %s index %s on %s: %s", label, index_name, table_name, exc)
 
 
+RELATED_REFS_FUNCTION_SQL = """
+CREATE OR REPLACE FUNCTION memorex_extract_related_refs(default_category TEXT, raw_value TEXT)
+RETURNS TEXT[]
+LANGUAGE plpgsql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+DECLARE
+    trimmed TEXT;
+    parsed JSONB;
+    elem JSONB;
+    elem_type TEXT;
+    num_val NUMERIC;
+    entries TEXT[] := ARRAY[]::TEXT[];
+    entry_text TEXT;
+    trimmed_entry TEXT;
+    slash_pos INT;
+    cat TEXT;
+    ref_id TEXT;
+    norm_digits TEXT;
+    token TEXT;
+    default_cat TEXT;
+    result TEXT[] := ARRAY[]::TEXT[];
+BEGIN
+    IF raw_value IS NULL THEN
+        RETURN result;
+    END IF;
+
+    default_cat := lower(regexp_replace(COALESCE(default_category, ''), '^\\s+|\\s+$', '', 'g'));
+    trimmed := regexp_replace(raw_value, '^\\s+|\\s+$', '', 'g');
+
+    IF left(trimmed, 1) = '[' THEN
+        BEGIN
+            parsed := trimmed::jsonb;
+        EXCEPTION WHEN OTHERS THEN
+            parsed := NULL;
+        END;
+    END IF;
+
+    IF parsed IS NOT NULL AND jsonb_typeof(parsed) = 'array' THEN
+        FOR elem IN SELECT jsonb_array_elements(parsed) LOOP
+            elem_type := jsonb_typeof(elem);
+            IF elem_type = 'string' THEN
+                entries := array_append(entries, elem #>> '{}');
+            ELSIF elem_type = 'number' THEN
+                num_val := (elem #>> '{}')::numeric;
+                IF num_val = trunc(num_val) THEN
+                    IF num_val = 0 THEN
+                        entries := array_append(entries, '0');
+                    ELSE
+                        entries := array_append(entries, trunc(num_val)::text);
+                    END IF;
+                END IF;
+            END IF;
+        END LOOP;
+    ELSE
+        entries := ARRAY[raw_value];
+    END IF;
+
+    FOREACH entry_text IN ARRAY entries LOOP
+        IF entry_text IS NULL THEN
+            CONTINUE;
+        END IF;
+        trimmed_entry := regexp_replace(entry_text, '^\\s+|\\s+$', '', 'g');
+        IF position('/' IN trimmed_entry) > 0 THEN
+            slash_pos := length(trimmed_entry) - position('/' IN reverse(trimmed_entry)) + 1;
+            cat := lower(regexp_replace(left(trimmed_entry, slash_pos - 1), '^\\s+|\\s+$', '', 'g'));
+            ref_id := regexp_replace(substr(trimmed_entry, slash_pos + 1), '^\\s+|\\s+$', '', 'g');
+        ELSE
+            cat := default_cat;
+            ref_id := trimmed_entry;
+        END IF;
+
+        IF cat !~ '^[a-z][a-z0-9_]{0,62}$' OR ref_id !~ '^[a-zA-Z0-9_-]{1,128}$' THEN
+            CONTINUE;
+        END IF;
+
+        IF ref_id ~ '^[0-9]+$' THEN
+            norm_digits := COALESCE(NULLIF(ltrim(ref_id, '0'), ''), '0');
+            IF length(norm_digits) <= 10 AND norm_digits::bigint <= 2147483647 THEN
+                ref_id := norm_digits;
+            END IF;
+        END IF;
+
+        token := cat || '/' || ref_id;
+        IF NOT (token = ANY(result)) THEN
+            result := array_append(result, token);
+        END IF;
+    END LOOP;
+
+    RETURN result;
+END;
+$$
+""".strip()
+
+
+def _related_refs_index_name(table_name: str) -> str:
+    return f"{table_name}_related_to_refs_gin_idx"
+
+
+def _ensure_related_refs_function(cur) -> None:
+    try:
+        cur.execute(RELATED_REFS_FUNCTION_SQL)
+    except Exception as exc:
+        logger.warning("Failed to ensure memorex_extract_related_refs function: %s", exc)
+
+
+def _ensure_related_refs_index(cur, category: str, table_name: str) -> None:
+    index_name = _related_refs_index_name(table_name)
+    create_sql = (
+        f"CREATE INDEX CONCURRENTLY {index_name} ON {table_name} "
+        f"USING gin (memorex_extract_related_refs('{category}', related_to)) "
+        "WHERE related_to IS NOT NULL"
+    )
+    _ensure_digested_index(cur, table_name, index_name, create_sql, "related refs")
+    with schema_cache_lock:
+        related_refs_index_cache.pop(table_name, None)
+
+
 def _ensure_project_indexes(cur, table_name: str, existing_cols: set[str]) -> None:
     exprs = project_key_expressions_sql(existing_cols)
     if exprs is None:
@@ -688,6 +808,7 @@ def ensure_vector_indexes():
             with conn.cursor() as cur:
                 cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
                 cur.execute("CREATE EXTENSION IF NOT EXISTS pg_prewarm")
+                _ensure_related_refs_function(cur)
                 for category in sorted(ALLOWED_CATEGORIES):
                     table_name = table_for(category)
                     cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
@@ -769,6 +890,7 @@ def ensure_vector_indexes():
                                 "WHERE related_to IS NOT NULL",
                             )
                         )
+                        _ensure_related_refs_index(cur, category, table_name)
                     if category == "agent" and "reflected" in existing_cols:
                         operational_indexes.append(
                             (
@@ -1945,6 +2067,7 @@ def existing_columns(cur, table_name: str) -> set[str]:
     if columns:
         with schema_cache_lock:
             schema_cache[table_name] = (columns, False)
+            related_refs_index_cache.pop(table_name, None)
     return columns
 
 
@@ -1995,6 +2118,8 @@ def existing_tables_columns(cur, table_names: List[str]) -> dict[str, set[str]]:
                 existing = schema_cache.get(tname)
                 has_lexical_idx = existing[1] if existing else False
                 schema_cache[tname] = (cols, has_lexical_idx)
+                if existing is None:
+                    related_refs_index_cache.pop(tname, None)
         resolved.update(fetched)
 
     return resolved
@@ -3735,6 +3860,7 @@ def _invalidate_schema_cache(table_name: str):
     with schema_cache_lock:
         schema_cache.pop(table_name, None)
         lexical_index_mode_cache.pop(table_name, None)
+        related_refs_index_cache.pop(table_name, None)
 
 
 def _ensure_outbox_trigger(cur, category: str, table_name: str) -> bool:
@@ -5721,6 +5847,29 @@ def _parse_related_to_refs(current_category: str, value: Any) -> list[tuple[str,
     return list(dict.fromkeys(refs))
 
 
+def _related_refs_index_ready(cur, table_name: str) -> bool:
+    with schema_cache_lock:
+        if table_name in schema_cache and related_refs_index_cache.get(table_name):
+            return True
+    index_name = _related_refs_index_name(table_name)
+    cur.execute(
+        """
+        SELECT indisvalid AND indisready AS ready
+        FROM pg_index
+        WHERE indexrelid = to_regclass(%s)
+        """,
+        (f"public.{index_name}",),
+    )
+    row = cur.fetchone()
+    ready = bool(row and row["ready"])
+    with schema_cache_lock:
+        if ready and table_name in schema_cache:
+            related_refs_index_cache[table_name] = True
+        else:
+            related_refs_index_cache.pop(table_name, None)
+    return ready
+
+
 @app.get("/memories/{category}/{memory_id}/related")
 def get_memory_related_endpoint(
     category: str,
@@ -5791,6 +5940,7 @@ def get_memory_related_endpoint(
                         related_to.append(item(cat, row))
 
                 referenced_by: list[dict] = []
+                target_ref = f"{category}/{start_id}"
                 for cat in allowed:
                     room = limit + 1 - len(referenced_by)  # one extra match proves truncation
                     table_name = table_for(cat)
@@ -5798,22 +5948,35 @@ def get_memory_related_endpoint(
                     if room <= 0 or "related_to" not in columns:
                         continue
                     active, values = active_sql(columns)
-                    # The regex only narrows candidates to any spelling of the id. The parser
-                    # decides, so there is no SQL LIMIT that false candidates could use up.
-                    extra_sql, extra = (
-                        ("t.id <> %s", start_id) if cat == category
-                        else ("t.related_to ILIKE %s", f"%{category}%")
-                    )
-                    cur.execute(
-                        f"SELECT id, related_to FROM {table_name} t "
-                        f"WHERE t.related_to IS NOT NULL AND t.related_to ~ %s AND {active} AND {extra_sql} "
-                        f"ORDER BY t.id DESC",
-                        (rf"(^|[^0-9])0*{start_id}([^0-9]|$)", *values, extra),
-                    )
-                    ids = [
-                        row["id"] for row in cur.fetchall()
-                        if (category, start_id) in _parse_related_to_refs(cat, row["related_to"])
-                    ][:room]
+                    if _related_refs_index_ready(cur, table_name):
+                        self_sql = " AND t.id <> %s" if cat == category else ""
+                        self_params = (start_id,) if cat == category else ()
+                        cur.execute(
+                            f"SELECT id FROM {table_name} t "
+                            f"WHERE t.related_to IS NOT NULL "
+                            f"AND memorex_extract_related_refs(%s, t.related_to) @> ARRAY[%s]::text[] "
+                            f"AND {active}{self_sql} "
+                            f"ORDER BY t.id DESC LIMIT %s",
+                            (cat, target_ref, *values, *self_params, room),
+                        )
+                        ids = [row["id"] for row in cur.fetchall()]
+                    else:
+                        # The regex only narrows candidates to any spelling of the id. The parser
+                        # decides, so there is no SQL LIMIT that false candidates could use up.
+                        extra_sql, extra = (
+                            ("t.id <> %s", start_id) if cat == category
+                            else ("t.related_to ILIKE %s", f"%{category}%")
+                        )
+                        cur.execute(
+                            f"SELECT id, related_to FROM {table_name} t "
+                            f"WHERE t.related_to IS NOT NULL AND t.related_to ~ %s AND {active} AND {extra_sql} "
+                            f"ORDER BY t.id DESC",
+                            (rf"(^|[^0-9])0*{start_id}([^0-9]|$)", *values, extra),
+                        )
+                        ids = [
+                            row["id"] for row in cur.fetchall()
+                            if (category, start_id) in _parse_related_to_refs(cat, row["related_to"])
+                        ][:room]
                     rows = load(cat, ids)
                     referenced_by += [item(cat, rows[i]) for i in ids if i in rows]
 
