@@ -5904,6 +5904,34 @@ def _is_reactivating_lifecycle_status(sanitized_metadata: Dict[str, Any]) -> boo
     return cleaned == "" or cleaned == "active"
 
 
+def _is_archiving_lifecycle_status(sanitized_metadata: Dict[str, Any]) -> bool:
+    if "lifecycle_status" not in sanitized_metadata:
+        return False
+    val = sanitized_metadata["lifecycle_status"]
+    if val is None:
+        return False
+    return str(val).strip().lower() == "archived"
+
+
+_SUPERSEDED_MUTATION_ACTIONS = {
+    "restore": "cannot be restored",
+    "edit_content": "cannot have its content edited",
+    "rearchive": "cannot be re-archived",
+}
+
+
+def _blocked_superseded_mutation(
+    data: MemoryUpdate, sanitized_metadata: Dict[str, Any]
+) -> Optional[str]:
+    if _is_reactivating_lifecycle_status(sanitized_metadata):
+        return "restore"
+    if data.content is not None or data.embedding_text is not None:
+        return "edit_content"
+    if _is_archiving_lifecycle_status(sanitized_metadata):
+        return "rearchive"
+    return None
+
+
 @app.post("/update")
 @app.post("/cascade-update")
 def update(data: MemoryUpdate, token: str = Depends(verify_token)):
@@ -5959,7 +5987,7 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                 set_vals.extend(["pending", embedding_source_override, now_str, None, None, now_str, 0, None])
                 
             sanitized_metadata = sanitize_metadata_columns(metadata, category=data.category)
-            is_reactivating = _is_reactivating_lifecycle_status(sanitized_metadata)
+            blocked_mutation = _blocked_superseded_mutation(data, sanitized_metadata)
             for safe_key, val in sanitized_metadata.items():
                 set_clauses.append(f"{safe_key} = %s")
                 set_vals.append(val)
@@ -5985,20 +6013,8 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
             for attempt in range(2):
                 try:
                     with conn.cursor() as cur:
-                        if is_reactivating:
+                        if blocked_mutation is not None:
                             cols = existing_columns(cur, table_name)
-                            if "superseded_by_id" not in cols:
-                                cur.execute(
-                                    "SELECT column_name FROM information_schema.columns WHERE table_name=%s",
-                                    (table_name,),
-                                )
-                                refreshed_cols = {row["column_name"] for row in cur.fetchall()}
-                                if refreshed_cols:
-                                    cols = refreshed_cols
-                                    with schema_cache_lock:
-                                        prior = schema_cache.get(table_name)
-                                        lexical_ready = prior[1] if prior else False
-                                        schema_cache[table_name] = (set(cols), lexical_ready)
                             if "superseded_by_id" in cols:
                                 select_cols = (
                                     "superseded_by_category, superseded_by_id"
@@ -6025,7 +6041,7 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                                         detail=(
                                             f"Memory {data.category}/{data.id} has already been superseded by "
                                             f"{existing_superseded_by_category}/{existing_superseded_by_id} "
-                                            f"and cannot be restored"
+                                            f"and {_SUPERSEDED_MUTATION_ACTIONS[blocked_mutation]}"
                                         ),
                                     )
                         cur.execute(f"UPDATE {table_name} SET {set_sql} WHERE id = %s{guard}", set_vals)
