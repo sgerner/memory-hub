@@ -1301,20 +1301,20 @@ def _do_list(conn, fields, specials):
         if len(term) > MAX_SEARCH_LEN:
             _fail("search is too long")
         if term:
-            if len(term) >= 3:
+            # The trigram index only narrows candidates. It folds non-ASCII case
+            # and rejects NUL, so LIKE still decides what matches.
+            if len(term) >= 3 and "\x00" not in term:
                 use_fts = True
-                fts_term = '"' + term.replace('"', '""') + '"'
                 conditions.append("work_items_fts MATCH ?")
-                params.append(fts_term)
-            else:
-                escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                pattern = f"%{escaped}%"
-                conditions.append(
-                    "(w.title LIKE ? ESCAPE '\\' OR w.description LIKE ? ESCAPE '\\'"
-                    " OR w.next_step LIKE ? ESCAPE '\\' OR w.owner LIKE ? ESCAPE '\\'"
-                    " OR w.id LIKE ? ESCAPE '\\')"
-                )
-                params.extend([pattern] * 5)
+                params.append('"' + term.replace('"', '""') + '"')
+            escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            pattern = f"%{escaped}%"
+            conditions.append(
+                "(w.title LIKE ? ESCAPE '\\' OR w.description LIKE ? ESCAPE '\\'"
+                " OR w.next_step LIKE ? ESCAPE '\\' OR w.owner LIKE ? ESCAPE '\\'"
+                " OR w.id LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pattern] * 5)
 
     overdue = specials.get("overdue")
     if overdue is not None:

@@ -982,3 +982,11 @@ def test_list_query_plans_and_due_date_nulls_last(db):
 
 
 
+def test_indexed_search_matches_like_semantics(db):
+    a = create(db, title="Été STRASSE plan")["item"]
+    found = lambda term: [i["id"] for i in run(db, "x", "list", {"search": term})["items"]]
+
+    assert found("Été") == [a["id"]]
+    assert found("strasse") == [a["id"]]
+    assert found("été") == []  # LIKE folds ASCII only; the index must not widen that
+    assert found("zz\x00zz") == []  # NUL is not valid FTS5 syntax
