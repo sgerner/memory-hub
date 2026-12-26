@@ -449,6 +449,8 @@ function memoryTools(worktree) {
         limit: tool.schema.number().optional(),
         offset: tool.schema.number().optional(),
         includeInactive: tool.schema.boolean().optional(),
+        lifecycleStatus: tool.schema.enum(["active", "archived", "forgotten", "superseded", "expired"]).optional(),
+        project: tool.schema.string().optional(),
       },
       async execute(args) {
         const category = args.category || "agent";
@@ -457,6 +459,14 @@ function memoryTools(worktree) {
           offset: String(args.offset ?? 0),
           include_inactive: String(args.includeInactive ?? false),
         });
+        if (args.lifecycleStatus !== undefined) {
+          const status = String(args.lifecycleStatus).trim().toLowerCase();
+          if (status) params.set("lifecycle_status", status);
+        }
+        if (args.project !== undefined) {
+          const selectedProject = String(args.project).trim();
+          if (selectedProject) params.set("project", selectedProject);
+        }
         return memoryOutput(await gatewayRequest(`/v1/memories/${encodeURIComponent(category)}?${params}`));
       },
     }),
