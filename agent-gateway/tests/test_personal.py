@@ -114,7 +114,17 @@ def test_registry(client):
     def call(action, **args):
         return client.post("/tools/atlas", json={"action":action,"args":args})
     assert call("ingest", category="calendar", id="meeting", title="Planning", text="Meet Lee").is_success
+    batch_resp = call(
+        "ingest",
+        items=[
+            dict(category="documents", id="doc-1", title="Spec", text="Batch item 1"),
+            dict(category="documents", id="doc-2", title="Notes", text="Batch item 2"),
+        ],
+    )
+    assert batch_resp.is_success
+    assert batch_resp.json() == {"ingested": 2, "created": 2}
     assert call("sources", query="Lee").json()["items"][0]["id"] == "meeting"
+    assert len(call("sources", category="documents").json()["items"]) == 2
     assert call("forget", category="calendar", id="meeting").status_code == 403
 
 

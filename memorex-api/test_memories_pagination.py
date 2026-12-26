@@ -106,6 +106,45 @@ class GetMemoriesEndpointTests(unittest.TestCase):
         self.assertIn("LIMIT %s OFFSET %s", sql)
         self.assertEqual(params, [25, 50])
 
+    def test_has_scope_filter_checks_project_repo_repository_columns(self):
+        conn, cursor = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document", "project", "repo"}
+        ):
+            db.return_value.__enter__.return_value = conn
+            api.get_memories_endpoint(category="agent", limit=10, has_scope=True, token="test")
+        sql, params = cursor.execute.call_args_list[-1].args
+        self.assertIn(
+            "COALESCE(NULLIF(btrim(t.project), ''), NULLIF(btrim(t.repo), '')) IS NOT NULL",
+            sql,
+        )
+        self.assertEqual(params, [10, 0])
+
+        conn_false, cursor_false = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document", "project", "repository"}
+        ):
+            db.return_value.__enter__.return_value = conn_false
+            api.get_memories_endpoint(category="agent", limit=10, has_scope=False, token="test")
+        sql_false, _ = cursor_false.execute.call_args_list[-1].args
+        self.assertIn(
+            "COALESCE(NULLIF(btrim(t.project), ''), NULLIF(btrim(t.repository), '')) IS NULL",
+            sql_false,
+        )
+
+        # When no scope columns exist, has_scope=True returns empty without querying SELECT
+        conn_empty, cursor_empty = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document"}
+        ):
+            db.return_value.__enter__.return_value = conn_empty
+            res = api.get_memories_endpoint(category="agent", limit=10, has_scope=True, token="test")
+        self.assertEqual(res, {"success": True, "memories": []})
+        select_calls = [
+            call for call in cursor_empty.execute.call_args_list if "FROM memory_agent" in call.args[0]
+        ]
+        self.assertEqual(select_calls, [])
+
     def test_project_filter_is_bound_and_empty_without_project_columns(self):
         for cols, expected in (({"id", "document", "project"}, "translate("), ({"id", "document"}, "WHERE FALSE")):
             conn, cursor = self._mock_db(rows=[])

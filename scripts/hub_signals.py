@@ -1,5 +1,6 @@
 """Read-only, host-local evidence for decision, opportunity and date reviews."""
 
+from collections import deque
 from contextlib import closing
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
@@ -37,6 +38,7 @@ PARKED = re.compile(
     r"\b(?:(?:parked|paused|deferred|on hold)\b.{0,90}?\b(?:until|pending)|"
     r"blocked (?:on|by)|waiting for)\s+(?:the )?([\w .+/-]{4,90})", re.I,
 )
+PARKED_SPLIT = re.compile(r"\b(?:is|becomes|gets|ships|launches)\b|[.] ", re.I)
 DATE_CUE = re.compile(
     r"\b(renews?|renewal(?: date)?|expires?|expiration date|expiry|deadline|payment due|due date)"
     r"\s*(?:is\s+)?(?:on\s+|by\s+|:\s*)?(\d{4}-\d{2}-\d{2})\b", re.I,
@@ -235,31 +237,61 @@ def _item(key, title, reason, step, prepared, refs, expires, revision, *,
     return item
 
 
-def _matches(watch, source):
-    scope = watch.get("scope", "all")
-    if scope != "all" and (scope != source.ref.partition(":")[0] or
-                           (source.before_ref and not source.before_ref.startswith(scope + ":"))):
-        return
-    project = _clean(watch.get("project")).casefold()
-    if project and project not in {_clean(p).casefold() for p in source.projects}:
-        return
-    if source.at.timestamp() <= watch.get("updated", watch.get("created", 0)):
-        return
-    query = _clean(watch.get("query")).casefold()
-    if not query:
-        return
+class _PreparedSource(NamedTuple):
+    source: Source
+    at_ts: float
+    category: str
+    is_email: bool
+    projects: frozenset
+    title_cf: str
+    lines_cf: tuple
+
+
+def _prepare_source(source):
+    category = source.ref.partition(":")[0]
+    return _PreparedSource(
+        source=source,
+        at_ts=source.at.timestamp(),
+        category=category,
+        is_email=category == "emails",
+        projects=frozenset(p for p in (_clean(item).casefold() for item in source.projects) if p),
+        title_cf=source.title.casefold(),
+        lines_cf=tuple(line.casefold() for line in source.lines),
+    )
+
+
+def _match_prepared(kind, query, entry):
+    source = entry.source
     # A reply subject often repeats an older request verbatim.
-    title_match = not source.ref.startswith("emails:") and query in source.title.casefold()
-    for line in source.lines:
-        if query in line.casefold() or title_match:
-            if watch["kind"] == "decision" and not (source.previous or source.blob or CHANGED.search(line)):
+    title_match = not entry.is_email and query in entry.title_cf
+    for line, line_cf in zip(source.lines, entry.lines_cf):
+        if title_match or query in line_cf:
+            if kind == "decision" and not (source.previous or source.blob or CHANGED.search(line)):
                 continue
-            if watch["kind"] == "opportunity":
+            if kind == "opportunity":
                 if NEGATED.search(line):
                     return False  # Do not fall back to an older claim of availability.
                 if source.blob or not AVAILABLE.search(line):
                     continue
             return line
+    return None
+
+
+def _matches(watch, source):
+    scope = watch.get("scope", "all")
+    entry = _prepare_source(source)
+    if scope != "all" and (scope != entry.category or
+                           (source.before_ref and not source.before_ref.startswith(scope + ":"))):
+        return None
+    project = _clean(watch.get("project")).casefold()
+    if project and project not in entry.projects:
+        return None
+    if entry.at_ts <= watch.get("updated", watch.get("created", 0)):
+        return None
+    query = _clean(watch.get("query")).casefold()
+    if not query:
+        return None
+    return _match_prepared(watch["kind"], query, entry)
 
 
 def _brief(source, line, watch=None):
@@ -324,14 +356,59 @@ def _dated(title, due, now, watch=None, source=None, line=""):
                  priority=5 if remaining <= 3 else 3, due_date=due.isoformat())
 
 
+def _find_phrase_updates(phrases, updates):
+    """Map each phrase to matching update entries in descending update order."""
+    goto = [{}]
+    out = [[]]
+    for phrase in phrases:
+        state = 0
+        for ch in phrase:
+            nxt = goto[state].get(ch)
+            if nxt is None:
+                nxt = len(goto)
+                goto[state][ch] = nxt
+                goto.append({})
+                out.append([])
+            state = nxt
+        out[state].append(phrase)
+
+    fail = [0] * len(goto)
+    queue = deque(goto[0].values())
+    while queue:
+        state = queue.popleft()
+        for ch, nxt in goto[state].items():
+            queue.append(nxt)
+            fallback = fail[state]
+            while fallback and ch not in goto[fallback]:
+                fallback = fail[fallback]
+            fail[nxt] = goto[fallback].get(ch, 0)
+            if out[fail[nxt]]:
+                out[nxt].extend(out[fail[nxt]])
+
+    matches = {phrase: [] for phrase in phrases}
+    for entry in updates:
+        line_cf = entry[2]
+        state = 0
+        for ch in line_cf:
+            while state and ch not in goto[state]:
+                state = fail[state]
+            state = goto[state].get(ch, 0)
+            if out[state]:
+                for phrase in out[state]:
+                    hits = matches[phrase]
+                    if not hits or hits[-1] is not entry:
+                        hits.append(entry)
+    return matches
+
+
 def _automatic(sources, fresh, now, results, covered):
     # A positive cue must occur on the same line as the earlier dependency.
     # Never infer unblocking from two items merely sharing a project.
-    updates = [(s, line) for s in fresh if not s.blob and not s.previous
-               for line in s.lines if AVAILABLE.search(line) or NEGATED.search(line)]
-    seen = set()
+    seen_renewals = set()
+    parked_sources = []
     for s in sources:
-        if s.ref.partition(":")[0] not in ("agent", "obsidian", "documents", "emails"):
+        category = s.ref.partition(":")[0]
+        if category not in ("agent", "obsidian", "documents", "emails"):
             continue
         if not s.lines or CLOSED.search(s.title) or any(CLOSED.search(line) for line in s.lines):
             continue
@@ -344,29 +421,55 @@ def _automatic(sources, fresh, now, results, covered):
             except ValueError:
                 continue
             signature = (s.title.casefold(), line.casefold())
-            if signature not in seen:
+            if signature not in seen_renewals:
                 item = _dated(s.title, due, now, source=s, line=line)
                 if item:
                     results["renewals"].append(item)
-                    seen.add(signature)
-        if s.ref.startswith("emails:") or s.ref in covered["opportunities"]:
+                    seen_renewals.add(signature)
+        if category == "emails" or s.ref in covered["opportunities"]:
             continue
         blocker = next(((line, m[1]) for line in s.lines if (m := PARKED.search(line))), None)
         if not blocker:
             continue
         parked, phrase = blocker
-        phrase = re.split(r"\b(?:is|becomes|gets|ships|launches)\b|[.] ", phrase, maxsplit=1, flags=re.I)[0].strip(" .").casefold()
-        if len(phrase.split()) < 2 or len(phrase) < 8 or phrase in seen:
+        phrase = PARKED_SPLIT.split(phrase, maxsplit=1)[0].strip(" .").casefold()
+        if len(phrase.split()) < 2 or len(phrase) < 8:
             continue
-        for update, line in updates:
+        parked_sources.append((s, parked, phrase))
+
+    if not parked_sources:
+        return
+
+    oldest_parked_at = min(s.at for s, _, _ in parked_sources)
+    updates = []
+    for s in fresh:
+        if s.at <= oldest_parked_at:
+            break
+        if s.blob or s.previous:
+            continue
+        update_projects = frozenset(s.projects)
+        for line in s.lines:
+            negated = bool(NEGATED.search(line))
+            if negated or AVAILABLE.search(line):
+                updates.append((s, line, line.casefold(), negated, update_projects))
+    if not updates:
+        return
+
+    phrases = list(dict.fromkeys(phrase for _, _, phrase in parked_sources))
+    matches = _find_phrase_updates(phrases, updates)
+    seen_phrases = set()
+    for s, parked, phrase in parked_sources:
+        if phrase in seen_phrases:
+            continue
+        s_projects = frozenset(s.projects) if s.projects else None
+        for update, line, _, negated, update_projects in matches[phrase]:
             if update.at <= s.at:
                 break
-            if (update.ref == s.ref or phrase not in line.casefold()
-                    or (s.projects and update.projects and set(s.projects).isdisjoint(update.projects))):
+            if update.ref == s.ref or (s_projects and update_projects and s_projects.isdisjoint(update_projects)):
                 continue
-            if not NEGATED.search(line) and update.ref not in covered["opportunities"]:
+            if not negated and update.ref not in covered["opportunities"]:
                 results["opportunities"].append(_experiment(s._replace(previous=parked), update, line))
-                seen.add(phrase)
+                seen_phrases.add(phrase)
             break
 
 
@@ -404,23 +507,52 @@ def collect(home, watches, *, now, sql=None):
     ordered = sorted(sources.values(), key=lambda s: (s.at, s.ref), reverse=True)
     fresh = sorted([s for s in ordered + changes if now-FRESH < s.at <= now],
                    key=lambda s: (s.at, bool(s.previous), s.ref), reverse=True)
+    fresh_all = []
+    fresh_by_scope = {}
+    fresh_by_project = {}
+    fresh_by_scope_project = {}
+    if any(FEEDS[w["kind"]] != "renewals" for w in active):
+        for source in fresh:
+            entry = _prepare_source(source)
+            fresh_all.append(entry)
+            scope_ok = not source.before_ref or source.before_ref.startswith(entry.category + ":")
+            if scope_ok:
+                fresh_by_scope.setdefault(entry.category, []).append(entry)
+            for proj in entry.projects:
+                fresh_by_project.setdefault(proj, []).append(entry)
+                if scope_ok:
+                    fresh_by_scope_project.setdefault((entry.category, proj), []).append(entry)
     for watch in active:
         feed = FEEDS[watch["kind"]]
         if feed == "renewals":
             item = _dated(watch["title"], date.fromisoformat(watch["due_date"]), now, watch)
         else:
             item = None
-            for source in fresh:
-                line = _matches(watch, source)
-                if line is False:
-                    break
-                if not line:
-                    continue
-                if feed == "opportunities":
-                    item = _experiment(None, source, line, watch)
+            query = _clean(watch.get("query")).casefold()
+            if query:
+                scope = watch.get("scope", "all")
+                project = _clean(watch.get("project")).casefold()
+                cutoff = watch.get("updated", watch.get("created", 0))
+                if scope == "all":
+                    candidates = fresh_by_project.get(project, ()) if project else fresh_all
+                elif project:
+                    candidates = fresh_by_scope_project.get((scope, project), ())
                 else:
-                    item = _brief(source, line, watch)
-                break
+                    candidates = fresh_by_scope.get(scope, ())
+                kind = watch["kind"]
+                for entry in candidates:
+                    if entry.at_ts <= cutoff:
+                        break
+                    line = _match_prepared(kind, query, entry)
+                    if line is False:
+                        break
+                    if not line:
+                        continue
+                    if feed == "opportunities":
+                        item = _experiment(None, entry.source, line, watch)
+                    else:
+                        item = _brief(entry.source, line, watch)
+                    break
         if item:
             results[feed].append(item)
             covered[feed].update(item["evidence"])
