@@ -10,6 +10,7 @@
 		isValidRetentionTier,
 		memoryLifecycleStatus,
 		supersessionTarget,
+		type HydratedRelatedMemory,
 		type MemoryKind,
 		type RetentionTier,
 		type RevisionHistory
@@ -640,69 +641,83 @@
 					{/await}
 				{/if}
 
+				{#snippet rawLink(link: (typeof relatedLinks)[number])}
+					{#if link.href}
+						<a
+							class="flex items-center justify-between gap-2 font-mono text-sm text-primary-300 transition-colors hover:text-primary-200 wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+							href={link.href}
+						>
+							<span>{link.label}</span>
+							<span aria-hidden="true">→</span>
+						</a>
+					{:else}
+						<span class="block font-mono text-sm text-surface-400 wrap-anywhere">{link.label}</span>
+					{/if}
+				{/snippet}
+
+				<!-- Links from the record's own metadata, shown until or unless previews load. -->
+				{#snippet bareRelated(busy: boolean, unavailable: boolean)}
+					{#if relatedLinks.length > 0}
+						<section class="border-b border-surface-800 pb-6" aria-labelledby="related-memories-heading" aria-busy={busy}>
+							<div class="mb-3 flex items-baseline justify-between gap-2">
+								<h2 id="related-memories-heading" class="text-base font-semibold text-surface-100">Related memories</h2>
+								{#if linkedRelatedCount > 0}
+									<span class="text-xs text-surface-400">{linkedRelatedCount} linked</span>
+								{/if}
+							</div>
+							{#if unavailable}
+								<p class="mb-3 border-l-2 border-warning-500 pl-3 text-xs leading-relaxed text-warning-300" role="note">
+									Related previews and backlinks are unavailable right now.
+								</p>
+							{/if}
+							<ul class="divide-y divide-surface-800 border-t border-surface-800">
+								{#each relatedLinks as link (`${link.href ?? 'raw'}:${link.raw}`)}
+									<li class="py-2.5 last:pb-0">{@render rawLink(link)}</li>
+								{/each}
+							</ul>
+						</section>
+					{/if}
+				{/snippet}
+
+				{#snippet preview(item: HydratedRelatedMemory)}
+					<div class="mb-1 flex flex-wrap items-center gap-1.5">
+						{#if item.dateLabel}
+							<span class="text-xs font-medium text-surface-200">{item.dateLabel}</span>
+						{/if}
+						{#if item.missing}
+							<span class="badge preset-tonal-warning px-1.5 py-0.5 text-[11px]">missing</span>
+						{:else if item.lifecycleStatus}
+							<span class="{badgeClassForStatus(item.lifecycleStatus)} px-1.5 py-0.5 text-[11px]">{item.lifecycleStatus}</span>
+						{/if}
+					</div>
+					{#if item.href}
+						<a
+							class="mb-1 flex items-center justify-between gap-2 font-mono text-xs text-primary-300 transition-colors hover:text-primary-200 wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+							href={item.href}
+						>
+							<span>{item.label}</span>
+							<span aria-hidden="true">→</span>
+						</a>
+					{:else}
+						<div class="mb-1 font-mono text-xs text-surface-400 wrap-anywhere">{item.label}</div>
+					{/if}
+					{#if item.missing}
+						<p class="text-xs text-surface-500">Referenced memory could not be found.</p>
+					{:else if item.document}
+						<p class="line-clamp-2 text-xs leading-relaxed text-surface-400" title={item.document}>{item.document}</p>
+					{/if}
+					{#if item.provenance}
+						<p class="mt-1 truncate font-mono text-[11px] text-surface-500" title={item.provenance}>{item.provenance}</p>
+					{/if}
+				{/snippet}
+
 				{#if data.relatedStream}
 					{#await data.relatedStream}
-						{#if relatedLinks.length > 0}
-							<section class="border-b border-surface-800 pb-6" aria-labelledby="related-memories-heading" aria-busy="true">
-								<div class="mb-3 flex items-baseline justify-between gap-2">
-									<h2 id="related-memories-heading" class="text-base font-semibold text-surface-100">Related memories</h2>
-									{#if linkedRelatedCount > 0}
-										<span class="text-xs text-surface-400">{linkedRelatedCount} linked</span>
-									{/if}
-								</div>
-								<ul class="divide-y divide-surface-800 border-t border-surface-800">
-									{#each relatedLinks as link (`${link.href ?? 'raw'}:${link.raw}`)}
-										<li class="py-2.5 last:pb-0">
-											{#if link.href}
-												<a
-													class="flex items-center justify-between gap-2 font-mono text-sm text-primary-300 transition-colors hover:text-primary-200 wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
-													href={link.href}
-												>
-													<span>{link.label}</span>
-													<span aria-hidden="true">→</span>
-												</a>
-											{:else}
-												<span class="block font-mono text-sm text-surface-400 wrap-anywhere">{link.label}</span>
-											{/if}
-										</li>
-									{/each}
-								</ul>
-							</section>
-						{/if}
-					{:then relatedResult}
-						{@const related = relatedResult?.related ?? null}
-						{@const relatedUnavailable = relatedResult?.relatedUnavailable === true}
-						{#if relatedUnavailable || !related}
-							{#if relatedLinks.length > 0}
-								<section class="border-b border-surface-800 pb-6" aria-labelledby="related-memories-heading">
-									<div class="mb-3 flex items-baseline justify-between gap-2">
-										<h2 id="related-memories-heading" class="text-base font-semibold text-surface-100">Related memories</h2>
-										{#if linkedRelatedCount > 0}
-											<span class="text-xs text-surface-400">{linkedRelatedCount} linked</span>
-										{/if}
-									</div>
-									<p class="mb-3 border-l-2 border-warning-500 pl-3 text-xs leading-relaxed text-warning-300" role="note">
-										Related previews and backlinks are unavailable right now.
-									</p>
-									<ul class="divide-y divide-surface-800 border-t border-surface-800">
-										{#each relatedLinks as link (`${link.href ?? 'raw'}:${link.raw}`)}
-											<li class="py-2.5 last:pb-0">
-												{#if link.href}
-													<a
-														class="flex items-center justify-between gap-2 font-mono text-sm text-primary-300 transition-colors hover:text-primary-200 wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
-														href={link.href}
-													>
-														<span>{link.label}</span>
-														<span aria-hidden="true">→</span>
-													</a>
-												{:else}
-													<span class="block font-mono text-sm text-surface-400 wrap-anywhere">{link.label}</span>
-												{/if}
-											</li>
-										{/each}
-									</ul>
-								</section>
-							{/if}
+						{@render bareRelated(true, false)}
+					{:then result}
+						{@const related = result.related}
+						{#if !related}
+							{@render bareRelated(false, true)}
 						{:else}
 							{#if related.relatedTo.length > 0 || nonNavigableRelatedLinks.length > 0}
 								<section class="border-b border-surface-800 pb-6" aria-labelledby="related-memories-heading">
@@ -714,42 +729,10 @@
 									</div>
 									<ul class="divide-y divide-surface-800 border-t border-surface-800">
 										{#each related.relatedTo as item (`out:${item.category}:${item.id}`)}
-											<li class="py-3 last:pb-0">
-												<div class="mb-1 flex flex-wrap items-center gap-1.5">
-													{#if item.dateLabel}
-														<span class="text-xs font-medium text-surface-200">{item.dateLabel}</span>
-													{/if}
-													{#if item.missing}
-														<span class="badge preset-tonal-warning px-1.5 py-0.5 text-[11px]">missing</span>
-													{:else if item.lifecycleStatus}
-														<span class="{badgeClassForStatus(item.lifecycleStatus)} px-1.5 py-0.5 text-[11px]">{item.lifecycleStatus}</span>
-													{/if}
-												</div>
-												{#if item.href}
-													<a
-														class="mb-1 flex items-center justify-between gap-2 font-mono text-xs text-primary-300 transition-colors hover:text-primary-200 wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
-														href={item.href}
-													>
-														<span>{item.label}</span>
-														<span aria-hidden="true">→</span>
-													</a>
-												{:else}
-													<div class="mb-1 font-mono text-xs text-surface-400 wrap-anywhere">{item.label}</div>
-												{/if}
-												{#if item.missing}
-													<p class="text-xs text-surface-500">Referenced memory could not be found.</p>
-												{:else if item.document}
-													<p class="line-clamp-2 text-xs leading-relaxed text-surface-400" title={item.document}>{item.document}</p>
-												{/if}
-												{#if item.provenance}
-													<p class="mt-1 truncate font-mono text-[11px] text-surface-500" title={item.provenance}>{item.provenance}</p>
-												{/if}
-											</li>
+											<li class="py-3 last:pb-0">{@render preview(item)}</li>
 										{/each}
 										{#each nonNavigableRelatedLinks as link (`raw:${link.raw}`)}
-											<li class="py-2.5 last:pb-0">
-												<span class="block font-mono text-sm text-surface-400 wrap-anywhere">{link.label}</span>
-											</li>
+											<li class="py-2.5 last:pb-0">{@render rawLink(link)}</li>
 										{/each}
 									</ul>
 								</section>
@@ -768,65 +751,15 @@
 									{/if}
 									<ul class="divide-y divide-surface-800 border-t border-surface-800">
 										{#each related.referencedBy as item (`in:${item.category}:${item.id}`)}
-											<li class="py-3 last:pb-0">
-												<div class="mb-1 flex flex-wrap items-center gap-1.5">
-													{#if item.dateLabel}
-														<span class="text-xs font-medium text-surface-200">{item.dateLabel}</span>
-													{/if}
-													{#if item.lifecycleStatus}
-														<span class="{badgeClassForStatus(item.lifecycleStatus)} px-1.5 py-0.5 text-[11px]">{item.lifecycleStatus}</span>
-													{/if}
-												</div>
-												{#if item.href}
-													<a
-														class="mb-1 flex items-center justify-between gap-2 font-mono text-xs text-primary-300 transition-colors hover:text-primary-200 wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
-														href={item.href}
-													>
-														<span>{item.label}</span>
-														<span aria-hidden="true">→</span>
-													</a>
-												{:else}
-													<div class="mb-1 font-mono text-xs text-surface-400 wrap-anywhere">{item.label}</div>
-												{/if}
-												{#if item.document}
-													<p class="line-clamp-2 text-xs leading-relaxed text-surface-400" title={item.document}>{item.document}</p>
-												{/if}
-												{#if item.provenance}
-													<p class="mt-1 truncate font-mono text-[11px] text-surface-500" title={item.provenance}>{item.provenance}</p>
-												{/if}
-											</li>
+											<li class="py-3 last:pb-0">{@render preview(item)}</li>
 										{/each}
 									</ul>
 								</section>
 							{/if}
 						{/if}
 					{/await}
-				{:else if relatedLinks.length > 0}
-					<section class="border-b border-surface-800 pb-6" aria-labelledby="related-memories-heading">
-						<div class="mb-3 flex items-baseline justify-between gap-2">
-							<h2 id="related-memories-heading" class="text-base font-semibold text-surface-100">Related memories</h2>
-							{#if linkedRelatedCount > 0}
-								<span class="text-xs text-surface-400">{linkedRelatedCount} linked</span>
-							{/if}
-						</div>
-						<ul class="divide-y divide-surface-800 border-t border-surface-800">
-							{#each relatedLinks as link (`${link.href ?? 'raw'}:${link.raw}`)}
-								<li class="py-2.5 last:pb-0">
-									{#if link.href}
-										<a
-											class="flex items-center justify-between gap-2 font-mono text-sm text-primary-300 transition-colors hover:text-primary-200 wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
-											href={link.href}
-										>
-											<span>{link.label}</span>
-											<span aria-hidden="true">→</span>
-										</a>
-									{:else}
-										<span class="block font-mono text-sm text-surface-400 wrap-anywhere">{link.label}</span>
-									{/if}
-								</li>
-							{/each}
-						</ul>
-					</section>
+				{:else}
+					{@render bareRelated(false, false)}
 				{/if}
 
 				<section aria-labelledby="provenance-heading">
