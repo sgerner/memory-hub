@@ -634,14 +634,15 @@ server.registerTool(
 server.registerTool(
   "memory_history",
   {
-    description: "Traverse the supersession chain for a memory (oldest to newest) from any active or inactive revision. Bounded by maxHops (default 20, max 50).",
+    description: "Traverse the supersession chain for a memory (oldest to newest) from any active or inactive revision. Bounded by maxHops (default 20, max 50). Set includeDiff=true to attach bounded unified diffs between consecutive revisions.",
     inputSchema: z.object({
       category: z.string().min(1),
       memoryId: z.string().min(1),
       maxHops: z.number().int().min(1).max(50).optional(),
+      includeDiff: z.boolean().optional(),
     }),
   },
-  async ({ category, memoryId, maxHops }) => {
+  async ({ category, memoryId, maxHops, includeDiff }) => {
     if (!category.trim() || !memoryId.trim()) {
       throw new Error("category and memoryId are required");
     }
@@ -649,10 +650,46 @@ server.registerTool(
     if (!Number.isInteger(hops) || hops < 1 || hops > 50) {
       throw new Error("maxHops must be an integer between 1 and 50");
     }
+    if (includeDiff !== undefined && typeof includeDiff !== "boolean") {
+      throw new Error("includeDiff must be a boolean");
+    }
     const params = new URLSearchParams({ max_hops: String(hops) });
+    if (includeDiff === true) params.set("include_diff", "true");
     return textResult(
       await gatewayRequest(
         `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/history?${params}`
+      )
+    );
+  }
+);
+
+server.registerTool(
+  "memory_related",
+  {
+    description: "Inspect hydrated outgoing related_to links and bounded incoming backlinks within enabled categories. Bounded by limit (default 20, max 50). Set includeInactive=true to include archived or forgotten records.",
+    inputSchema: z.object({
+      category: z.string().min(1),
+      memoryId: z.string().min(1),
+      limit: z.number().int().min(1).max(50).optional(),
+      includeInactive: z.boolean().optional(),
+    }),
+  },
+  async ({ category, memoryId, limit, includeInactive }) => {
+    if (!category.trim() || !memoryId.trim()) {
+      throw new Error("category and memoryId are required");
+    }
+    const boundedLimit = limit === undefined ? 20 : limit;
+    if (!Number.isInteger(boundedLimit) || boundedLimit < 1 || boundedLimit > 50) {
+      throw new Error("limit must be an integer between 1 and 50");
+    }
+    if (includeInactive !== undefined && typeof includeInactive !== "boolean") {
+      throw new Error("includeInactive must be a boolean");
+    }
+    const params = new URLSearchParams({ limit: String(boundedLimit) });
+    if (includeInactive === true) params.set("include_inactive", "true");
+    return textResult(
+      await gatewayRequest(
+        `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/related?${params}`
       )
     );
   }

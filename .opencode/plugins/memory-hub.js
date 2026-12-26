@@ -525,11 +525,12 @@ function memoryTools(worktree) {
       },
     }),
     memory_history: tool({
-      description: "Traverse the supersession chain for a memory (oldest to newest) from any active or inactive revision. Bounded by maxHops (default 20, max 50).",
+      description: "Traverse the supersession chain for a memory (oldest to newest) from any active or inactive revision. Bounded by maxHops (default 20, max 50). Set includeDiff=true to attach bounded unified diffs between consecutive revisions.",
       args: {
         category: tool.schema.string(),
         memoryId: tool.schema.string(),
         maxHops: tool.schema.number().int().min(1).max(50).optional(),
+        includeDiff: tool.schema.boolean().optional(),
       },
       async execute(args) {
         const { category, memoryId } = memoryTarget(args);
@@ -537,10 +538,40 @@ function memoryTools(worktree) {
         if (!Number.isInteger(maxHops) || maxHops < 1 || maxHops > 50) {
           throw new Error("maxHops must be an integer between 1 and 50");
         }
+        if (args?.includeDiff !== undefined && typeof args.includeDiff !== "boolean") {
+          throw new Error("includeDiff must be a boolean");
+        }
         const params = new URLSearchParams({ max_hops: String(maxHops) });
+        if (args?.includeDiff === true) params.set("include_diff", "true");
         return memoryOutput(
           await gatewayRequest(
             `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/history?${params}`
+          )
+        );
+      },
+    }),
+    memory_related: tool({
+      description: "Inspect hydrated outgoing related_to links and bounded incoming backlinks within enabled categories. Bounded by limit (default 20, max 50). Set includeInactive=true to include archived or forgotten records.",
+      args: {
+        category: tool.schema.string(),
+        memoryId: tool.schema.string(),
+        limit: tool.schema.number().int().min(1).max(50).optional(),
+        includeInactive: tool.schema.boolean().optional(),
+      },
+      async execute(args) {
+        const { category, memoryId } = memoryTarget(args);
+        const limit = args?.limit === undefined ? 20 : args.limit;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+          throw new Error("limit must be an integer between 1 and 50");
+        }
+        if (args?.includeInactive !== undefined && typeof args.includeInactive !== "boolean") {
+          throw new Error("includeInactive must be a boolean");
+        }
+        const params = new URLSearchParams({ limit: String(limit) });
+        if (args?.includeInactive === true) params.set("include_inactive", "true");
+        return memoryOutput(
+          await gatewayRequest(
+            `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/related?${params}`
           )
         );
       },
