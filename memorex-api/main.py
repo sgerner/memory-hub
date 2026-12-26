@@ -5407,19 +5407,15 @@ def get_memory_history_endpoint(
     if allowed_categories is None:
         active_allowed_categories = set(ALLOWED_CATEGORIES)
     else:
-        parsed_allowed = [
-            entry.strip()
-            for entry in allowed_categories.split(",")
-            if entry.strip()
-        ]
-        if not parsed_allowed:
+        # The allowlist only narrows: a gateway may enable categories this backend does not.
+        active_allowed_categories = ALLOWED_CATEGORIES & {
+            entry.strip() for entry in allowed_categories.split(",")
+        }
+        if not active_allowed_categories:
             raise HTTPException(
                 status_code=422,
-                detail="allowed_categories must contain at least one category",
+                detail="allowed_categories must contain at least one enabled category",
             )
-        for entry in parsed_allowed:
-            table_for(entry)
-        active_allowed_categories = set(parsed_allowed)
 
     table_for(category)
     if category not in active_allowed_categories:

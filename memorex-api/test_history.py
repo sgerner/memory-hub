@@ -653,6 +653,11 @@ class MemoryHistoryEndpointTests(unittest.TestCase):
             for param in params:
                 self.assertNotEqual(param, "memory_obsidian")
 
+    def test_allowed_categories_ignores_categories_the_backend_does_not_enable(self):
+        db = FakeHistoryDB(tables={"memory_agent": {1: {"id": 1, "document": "exists"}}})
+        result = self._run_history(db, "agent", "1", allowed_categories="agent,unknown_cat")
+        self.assertEqual(result["count"], 1)
+
     def test_allowed_categories_validation_errors_return_422(self):
         db = FakeHistoryDB(tables={"memory_agent": {1: {"id": 1, "document": "exists"}}})
 
@@ -663,9 +668,9 @@ class MemoryHistoryEndpointTests(unittest.TestCase):
                     self._run_history(db, "agent", "1", allowed_categories=bad_allowlist)
                 self.assertEqual(ctx.exception.status_code, 422)
 
-        # Unknown category in allowlist
+        # Allowlist with no category enabled on this backend
         with self.assertRaises(api.HTTPException) as ctx:
-            self._run_history(db, "agent", "1", allowed_categories="agent,unknown_cat")
+            self._run_history(db, "agent", "1", allowed_categories="unknown_cat")
         self.assertEqual(ctx.exception.status_code, 422)
 
         # Starting category excluded from allowlist

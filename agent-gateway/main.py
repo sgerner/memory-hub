@@ -11,6 +11,7 @@ import os
 import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from itertools import takewhile
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -1653,46 +1654,19 @@ class MemoryService:
             )
 
         raw_items = result.get("items") or []
-        allowed_categories = set(DEFAULT_CATEGORIES)
+        # An older backend ignores allowed_categories, so cut each direction at the first
+        # disallowed record. The start category is already validated.
         raw_requested_index = max(0, min(int(result.get("requested_index", 0)), len(raw_items)))
-        dropped_disallowed = False
-
-        kept_backward_outward: list[dict[str, Any]] = []
-        for row in reversed(raw_items[:raw_requested_index]):
-            if str(row.get("category") or "") not in allowed_categories:
-                dropped_disallowed = True
-                break
-            kept_backward_outward.append(row)
-        kept_backward = list(reversed(kept_backward_outward))
-
-        start_items: list[dict[str, Any]] = []
-        forward_start_index = raw_requested_index
-        if include_start:
-            forward_start_index = raw_requested_index + 1
-            if raw_requested_index < len(raw_items):
-                start_row = raw_items[raw_requested_index]
-                if str(start_row.get("category") or "") in allowed_categories:
-                    start_items = [start_row]
-                else:
-                    dropped_disallowed = True
-
-        kept_forward: list[dict[str, Any]] = []
-        for row in raw_items[forward_start_index:]:
-            if str(row.get("category") or "") not in allowed_categories:
-                dropped_disallowed = True
-                break
-            kept_forward.append(row)
-
-        if include_start and raw_requested_index < len(raw_items) and not start_items:
-            kept_backward = []
-            kept_forward = []
-
-        filtered_items = kept_backward + start_items + kept_forward
+        allowed = lambda row: str(row.get("category") or "") in DEFAULT_CATEGORIES
+        kept_backward = list(takewhile(allowed, reversed(raw_items[:raw_requested_index])))[::-1]
+        kept_forward = list(takewhile(allowed, raw_items[raw_requested_index:]))
+        filtered_items = kept_backward + kept_forward
+        dropped_disallowed = len(filtered_items) < len(raw_items)
         items = [_compact_history_item(row) for row in filtered_items]
         requested_raw = result.get("requested") if isinstance(result.get("requested"), dict) else {}
         start_id = str(requested_raw.get("id") if requested_raw.get("id") is not None else memory_id)
         requested_index = len(kept_backward)
-        has_forward = len(kept_forward) > 0
+        has_forward = bool(kept_forward)
         if items and (include_start or has_forward):
             head_item = items[-1]
             head: dict[str, Any] | None = {
