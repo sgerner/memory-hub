@@ -220,6 +220,270 @@ class RerankGroundingCrossEncoderTests(unittest.TestCase):
 
         self.assertEqual([cand["id"] for cand in ranked], [2, 1])
 
+    def test_sentence_transformers_pool_prioritizes_tail_grounded_hits_and_ranks_by_cross_encoder(self):
+        captured = {}
+
+        class FakeSentenceTransformersCrossEncoder:
+            __module__ = "sentence_transformers.cross_encoder"
+
+            def predict(self, pairs, batch_size=None, show_progress_bar=None, convert_to_numpy=None):
+                captured["pairs"] = list(pairs)
+                scores = []
+                for _, doc in pairs:
+                    if "hit-102" in doc:
+                        scores.append(6.0)
+                    elif "hit-101" in doc:
+                        scores.append(1.0)
+                    elif "ungrounded-1" in doc:
+                        scores.append(2.0)
+                    else:
+                        scores.append(-3.0)
+                return scores
+
+        candidates = [
+            _candidate(
+                idx,
+                f"ungrounded-{idx} {UNRELATED_DOC}",
+                score=0.90 - idx * 0.01,
+                distance=0.05 + idx * 0.005,
+            )
+            for idx in range(1, 21)
+        ]
+        # Tail grounded hits beyond RERANKER_MAX_CANDIDATES (indices 20 and 21),
+        # with lower hybrid scores and inverted relative hybrid order compared to cross-encoder logits.
+        candidates.append(
+            _candidate(
+                101,
+                f"hit-101 {RELEVANT_DOC}",
+                score=0.45,
+                distance=0.35,
+                lexical_rank=0.6,
+            )
+        )
+        candidates.append(
+            _candidate(
+                102,
+                f"hit-102 {RELEVANT_DOC}",
+                score=0.40,
+                distance=0.40,
+                lexical_rank=0.5,
+            )
+        )
+
+        diag = {}
+        with (
+            mock.patch.object(main, "reranker_model", FakeSentenceTransformersCrossEncoder()),
+            mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 20),
+        ):
+            ranked = main.rerank_candidates(QUERY, candidates, limit=5, explain=True, diagnostics=diag)
+
+        self.assertEqual(len(captured["pairs"]), 20)
+        self.assertTrue(diag["reranker_applied"])
+        self.assertTrue(diag["grounding_partitioned"])
+        self.assertEqual([cand["id"] for cand in ranked[:3]], [102, 101, 1])
+
+        self.assertAlmostEqual(ranked[0]["cross_encoder_score"], 6.0)
+        self.assertAlmostEqual(ranked[0]["rerank_score"], main._sigmoid(6.0), places=6)
+        self.assertEqual(ranked[0]["explanation"]["ranked_by"], "cross_encoder")
+        self.assertTrue(ranked[0]["explanation"]["grounded"])
+
+        self.assertAlmostEqual(ranked[1]["cross_encoder_score"], 1.0)
+        self.assertAlmostEqual(ranked[1]["rerank_score"], main._sigmoid(1.0), places=6)
+        self.assertEqual(ranked[1]["explanation"]["ranked_by"], "cross_encoder")
+        self.assertTrue(ranked[1]["explanation"]["grounded"])
+
+        # Ungrounded hit 1 also scored and placed after grounded hits.
+        self.assertAlmostEqual(ranked[2]["cross_encoder_score"], 2.0)
+        self.assertAlmostEqual(ranked[2]["rerank_score"], main._sigmoid(2.0), places=6)
+        self.assertEqual(ranked[2]["explanation"]["ranked_by"], "cross_encoder")
+        self.assertFalse(ranked[2]["explanation"]["grounded"])
+
+    def test_sentence_transformers_pool_preserves_exact_name_tier_one_and_caps_total_pairs(self):
+        captured = {}
+
+        class FakeSentenceTransformersCrossEncoder:
+            __module__ = "sentence_transformers.cross_encoder"
+
+            def predict(self, pairs, batch_size=None, show_progress_bar=None, convert_to_numpy=None):
+                captured["pairs"] = list(pairs)
+                return [float(idx) for idx, _ in enumerate(pairs)]
+
+        # 8 candidates, pool_size = max(limit=3, RERANKER_MAX_CANDIDATES=4) = 4:
+        # - Tier 1 (exact_name): id=7 (idx 6), id=8 (idx 7) -> 2 slots
+        # - Tier 2 (grounded): id=5 (idx 4, full coverage), id=6 (idx 5, partial coverage) -> 2 slots
+        # - Tier 3 (ungrounded): ids 1..4 (indices 0..3) -> 0 slots remaining
+        candidates = [
+            _candidate(idx, f"ungrounded-{idx} {UNRELATED_DOC}", score=0.9 - idx * 0.05, distance=0.05 * idx)
+            for idx in range(1, 5)
+        ]
+        candidates.append(_candidate(5, f"grounded-full {RELEVANT_DOC}", score=0.40, distance=0.30, lexical_rank=0.5))
+        candidates.append(_candidate(6, f"grounded-partial {PARTIAL_DOC}", score=0.35, distance=0.35, lexical_rank=0.4))
+        exact_1 = _candidate(7, "exact-7 start of file", score=0.20, distance=None, lexical_rank=0.1)
+        exact_1["_exact_name"] = True
+        exact_1["category"] = "code"
+        exact_2 = _candidate(8, "exact-8 start of file", score=0.15, distance=None, lexical_rank=0.1)
+        exact_2["_exact_name"] = True
+        exact_2["category"] = "code"
+        candidates.extend([exact_1, exact_2])
+
+        with (
+            mock.patch.object(main, "reranker_model", FakeSentenceTransformersCrossEncoder()),
+            mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 4),
+        ):
+            ranked = main.rerank_candidates(QUERY, candidates, limit=3, explain=True)
+
+        self.assertEqual(len(captured["pairs"]), 4)
+        scored_docs = {doc for _, doc in captured["pairs"]}
+        self.assertTrue(any("exact-7" in doc for doc in scored_docs))
+        self.assertTrue(any("exact-8" in doc for doc in scored_docs))
+        self.assertTrue(any("grounded-full" in doc for doc in scored_docs))
+        self.assertTrue(any("grounded-partial" in doc for doc in scored_docs))
+        self.assertFalse(any("ungrounded-" in doc for doc in scored_docs))
+        for cand in ranked:
+            self.assertIsNotNone(cand.get("cross_encoder_score"))
+            self.assertIsNotNone(cand.get("rerank_score"))
+            self.assertEqual(cand["explanation"]["ranked_by"], "cross_encoder")
+
+    def test_sentence_transformers_pool_orders_excess_grounded_by_coverage_then_hybrid_order(self):
+        captured = {}
+        pre_slice = {}
+
+        class FakeSentenceTransformersCrossEncoder:
+            __module__ = "sentence_transformers.cross_encoder"
+
+            def predict(self, pairs, batch_size=None, show_progress_bar=None, convert_to_numpy=None):
+                captured["pairs"] = list(pairs)
+                # Score higher for higher numeric doc tag so ordering is deterministic.
+                scores = []
+                for _, doc in pairs:
+                    tag = int(doc.split()[0].split("-")[1])
+                    scores.append(float(tag))
+                return scores
+
+        original_pin = main._pin_exact_names
+
+        def capture_pin(rows, limit, pinned_ids=None):
+            pre_slice["rows"] = list(rows)
+            return original_pin(rows, limit, pinned_ids=pinned_ids)
+
+        # pool_size = max(limit=3, RERANKER_MAX_CANDIDATES=4) = 4, with 6 grounded candidates:
+        # - id=1: ungrounded (idx 0)
+        # - id=2: 1/3 coverage (idx 1)
+        # - id=3: 2/3 coverage (idx 2)
+        # - id=4: 2/3 coverage (idx 3)
+        # - id=5: 2/3 coverage (idx 4)
+        # - id=6: 3/3 coverage (idx 5)
+        # - id=7: 3/3 coverage (idx 6)
+        # Expected Tier 2 selection into pool of 4:
+        #   3/3 coverage: id=6 (idx 5), id=7 (idx 6)
+        #   2/3 coverage in hybrid order: id=3 (idx 2), id=4 (idx 3)
+        # Excluded to overflow: id=5 (2/3, later hybrid), id=2 (1/3), id=1 (ungrounded).
+        candidates = [
+            _candidate(1, f"doc-1 {UNRELATED_DOC}", score=0.95, distance=0.05),
+            _candidate(2, f"doc-2 {PARTIAL_DOC}", score=0.85, distance=0.10, lexical_rank=0.8),
+            _candidate(3, "doc-3 reflection worker notes", score=0.80, distance=0.15, lexical_rank=0.7),
+            _candidate(4, "doc-4 reflection worker design", score=0.75, distance=0.20, lexical_rank=0.6),
+            _candidate(5, "doc-5 reflection worker archive", score=0.70, distance=0.25, lexical_rank=0.5),
+            _candidate(6, f"doc-6 {RELEVANT_DOC}", score=0.60, distance=0.30, lexical_rank=0.4),
+            _candidate(7, f"doc-7 {RELEVANT_DOC}", score=0.55, distance=0.35, lexical_rank=0.3),
+        ]
+
+        with (
+            mock.patch.object(main, "reranker_model", FakeSentenceTransformersCrossEncoder()),
+            mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 4),
+            mock.patch.object(main, "_pin_exact_names", side_effect=capture_pin),
+        ):
+            ranked = main.rerank_candidates(QUERY, candidates, limit=3, explain=True)
+
+        self.assertEqual(len(captured["pairs"]), 4)
+        scored_tags = {int(doc.split()[0].split("-")[1]) for _, doc in captured["pairs"]}
+        self.assertEqual(scored_tags, {3, 4, 6, 7})
+
+        # Every returned top-limit hit is cross-encoder scored and sorted by cross-encoder score.
+        self.assertEqual([cand["id"] for cand in ranked], [7, 6, 4])
+        for cand in ranked:
+            self.assertIsNotNone(cand.get("cross_encoder_score"))
+            self.assertIsNotNone(cand.get("rerank_score"))
+            self.assertEqual(cand["explanation"]["ranked_by"], "cross_encoder")
+
+        # Post-rerank partitioning keeps scored grounded hits ahead of unscored grounded overflow,
+        # and ungrounded hits last.
+        ordered_ids = [row["id"] for row in pre_slice["rows"]]
+        self.assertEqual(ordered_ids, [7, 6, 4, 3, 2, 5, 1])
+        self.assertNotIn("cross_encoder_score", pre_slice["rows"][4])
+        self.assertNotIn("cross_encoder_score", pre_slice["rows"][5])
+        self.assertNotIn("cross_encoder_score", pre_slice["rows"][6])
+
+    def test_sentence_transformers_pool_sets_cross_encoder_recency_on_scored_grounded_hits(self):
+        class FakeSentenceTransformersCrossEncoder:
+            __module__ = "sentence_transformers.cross_encoder"
+
+            def predict(self, pairs, batch_size=None, show_progress_bar=None, convert_to_numpy=None):
+                return [3.0 for _ in pairs]
+
+        candidates = [
+            _candidate(idx, f"ungrounded-{idx} {UNRELATED_DOC}", score=0.9 - idx * 0.05, distance=0.05 * idx)
+            for idx in range(1, 6)
+        ]
+        grounded = _candidate(99, RELEVANT_DOC, score=0.40, distance=0.30, lexical_rank=0.5)
+        grounded["created_at"] = "2020-01-01T00:00:00+00:00"
+        candidates.append(grounded)
+
+        with (
+            mock.patch.object(main, "reranker_model", FakeSentenceTransformersCrossEncoder()),
+            mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 3),
+        ):
+            ranked = main.rerank_candidates(
+                QUERY, candidates, limit=2, explain=True, recency_decay=0.05
+            )
+
+        self.assertEqual(ranked[0]["id"], 99)
+        self.assertIsNotNone(ranked[0].get("cross_encoder_score"))
+        self.assertIsNotNone(ranked[0].get("rerank_score"))
+        self.assertEqual(ranked[0]["explanation"]["ranked_by"], "cross_encoder_recency")
+
+    def test_sentence_transformers_pool_preserves_hybrid_order_when_grounding_does_not_apply_or_no_grounded(self):
+        captured = {}
+
+        class FakeSentenceTransformersCrossEncoder:
+            __module__ = "sentence_transformers.cross_encoder"
+
+            def predict(self, pairs, batch_size=None, show_progress_bar=None, convert_to_numpy=None):
+                captured["pairs"] = list(pairs)
+                return [1.0 for _ in pairs]
+
+        # 1. Single-term query (grounding_applies=False): tail matching doc must NOT jump ahead of hybrid top-3.
+        candidates_short = [
+            _candidate(1, "doc-1 unrelated", score=0.9, distance=0.1),
+            _candidate(2, "doc-2 unrelated", score=0.8, distance=0.2),
+            _candidate(3, "doc-3 unrelated", score=0.7, distance=0.3),
+            _candidate(4, "doc-4 memory", score=0.6, distance=0.4, lexical_rank=0.9),
+        ]
+        with (
+            mock.patch.object(main, "reranker_model", FakeSentenceTransformersCrossEncoder()),
+            mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 3),
+        ):
+            main.rerank_candidates("memory", candidates_short, limit=2)
+        self.assertEqual(
+            {doc.split()[0] for _, doc in captured["pairs"]},
+            {"doc-1", "doc-2", "doc-3"},
+        )
+
+        # 2. Multi-term query with no grounded candidates: preserves raw hybrid top-3.
+        candidates_ungrounded = [
+            _candidate(idx, f"doc-{idx} {UNRELATED_DOC}", score=0.9 - idx * 0.1, distance=0.1 * idx)
+            for idx in range(1, 6)
+        ]
+        with (
+            mock.patch.object(main, "reranker_model", FakeSentenceTransformersCrossEncoder()),
+            mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 3),
+        ):
+            main.rerank_candidates(QUERY, candidates_ungrounded, limit=2)
+        self.assertEqual(
+            {doc.split()[0] for _, doc in captured["pairs"]},
+            {"doc-1", "doc-2", "doc-3"},
+        )
+
 
 class GroundingMatcherTests(unittest.TestCase):
     def test_terms_strip_stop_words_and_short_tokens(self):
