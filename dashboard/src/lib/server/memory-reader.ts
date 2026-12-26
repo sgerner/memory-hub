@@ -60,7 +60,7 @@ export type MemoryReaderData = {
 	 * Streamed related-memory previews and incoming backlinks promise so initial
 	 * memory detail rendering is never blocked by reverse lookups.
 	 */
-	relatedStream: Promise<RelatedLoadResult>;
+	relatedStream: Promise<RelatedLoadResult> | null;
 };
 
 const enc = (value: string): string => encodeURIComponent(String(value));
@@ -115,7 +115,8 @@ export async function loadMemoryReader(
 	category: string,
 	id: string,
 	searchParams: { get(name: string): string | null },
-	originals = true
+	originals = true,
+	related = true
 ): Promise<MemoryReaderData> {
 	validateMemoryReference(category, id, 400);
 	const offset = parseThreadOffset(searchParams);
@@ -183,8 +184,8 @@ export async function loadMemoryReader(
 		})();
 	}
 
-	const relatedPath = `/v1/memories/${enc(memory.category)}/${enc(memory.id)}/related?include_inactive=true`;
-	const relatedStream: Promise<RelatedLoadResult> = (async (): Promise<RelatedLoadResult> => {
+	const relatedPath = `/v1/memories/${enc(memory.category)}/${enc(memory.id)}/related`;
+	const loadRelated = async (): Promise<RelatedLoadResult> => {
 		try {
 			const rawRelated = await get<unknown>(relatedPath);
 			return {
@@ -197,7 +198,8 @@ export async function loadMemoryReader(
 				relatedUnavailable: true
 			};
 		}
-	})();
+	};
+	const relatedStream = related ? loadRelated() : null;
 
 	return {
 		memory,

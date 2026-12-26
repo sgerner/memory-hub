@@ -829,72 +829,24 @@ def _compact_history_item(row: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
-def _is_related_row_inactive(row: dict[str, Any]) -> bool:
-    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-    if meta:
-        if is_inactive_memory(row):
-            return True
-        if str(meta.get("superseded_by_id") or "").strip():
-            return True
-        return False
-    raw_status = row.get("lifecycle_status")
-    status_value = str(raw_status).strip().lower() if isinstance(raw_status, str) and raw_status.strip() else "active"
-    return status_value != "active"
+RELATED_PREVIEW_CHARS = 240
 
 
-def _compact_related_item(
-    row: dict[str, Any],
-    *,
-    document_limit: int = 240,
-    allow_missing: bool = False,
-) -> dict[str, Any] | None:
-    category = str(row.get("category") or "").strip()
-    memory_id = str(row.get("id") if row.get("id") is not None else "").strip()
-    if not category or not memory_id:
-        return None
-    if allow_missing and row.get("missing") is True:
-        return {
-            "category": category,
-            "id": memory_id,
-            "document": "",
-            "lifecycle_status": None,
-            "recorded_at": None,
-            "provenance": None,
-            "missing": True,
-        }
-    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-    if meta:
-        lifecycle_status = lifecycle_status_for(row)
-        title, body = summary_parts(row)
-        raw_preview = f"{str(title)[:90]}: {body}" if title and title != body else str(body)
-        recorded_at = format_memory_date(meta)
-        provenance = format_provenance(category, meta) or None
-    else:
-        raw_status = row.get("lifecycle_status")
-        lifecycle_status = (
-            str(raw_status).strip().lower()
-            if isinstance(raw_status, str) and raw_status.strip()
-            else "active"
-        )
-        raw_preview = str(row.get("document") or row.get("summary") or "")
-        recorded_at = row.get("recorded_at") if isinstance(row.get("recorded_at"), str) and row.get("recorded_at").strip() else None
-        provenance = row.get("provenance") if isinstance(row.get("provenance"), str) and row.get("provenance").strip() else None
-
-    preview = " ".join(raw_preview.split())
-    if len(preview) > document_limit:
-        preview = preview[: max(0, document_limit - 1)] + "…" if document_limit > 1 else preview[:document_limit]
-
-    item: dict[str, Any] = {
-        "category": category,
-        "id": memory_id,
-        "document": preview,
-        "lifecycle_status": lifecycle_status,
-        "recorded_at": recorded_at,
-        "provenance": provenance,
+def _compact_related_item(row: dict[str, Any]) -> dict[str, Any]:
+    item: dict[str, Any] = {"category": row["category"], "id": str(row["id"])}
+    for bare in ("missing", "inactive"):
+        if row.get(bare):
+            return {**item, bare: True}
+    meta = row.get("metadata") or {}
+    title, body = summary_parts(row)
+    preview = f"{title[:90]}: {body}" if title and title != body else body
+    return {
+        **item,
+        "document": _clip_text(preview, RELATED_PREVIEW_CHARS),
+        "lifecycle_status": lifecycle_status_for(row),
+        "recorded_at": format_memory_date(meta),
+        "provenance": format_provenance(row["category"], meta) or None,
     }
-    if allow_missing:
-        item["missing"] = False
-    return item
 
 
 def compact_hit(row: dict[str, Any], include_explanation: bool = False) -> dict[str, Any]:
@@ -1758,72 +1710,35 @@ class MemoryService:
         *,
         limit: int = 20,
         include_inactive: bool = False,
-        document_limit: int = 240,
     ) -> dict[str, Any]:
         category = require_category(category)
         memory_id = require_memory_id(memory_id)
-        if isinstance(limit, bool) or not 1 <= limit <= 50:
+        if not 1 <= limit <= 50:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="limit must be between 1 and 50",
             )
-        if isinstance(document_limit, bool) or not 1 <= document_limit <= 16000:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="document_limit must be between 1 and 16000",
-            )
-
-        encoded_category = quote(category, safe="")
-        encoded_memory_id = quote(memory_id, safe="")
-        params: dict[str, Any] = {
-            "categories": ",".join(DEFAULT_CATEGORIES),
-            "limit": limit,
-            "document_limit": document_limit,
-            "include_inactive": include_inactive,
-        }
         result = await self.backend.get(
-            f"/memories/{encoded_category}/{encoded_memory_id}/related",
-            params,
+            f"/memories/{quote(category, safe='')}/{quote(memory_id, safe='')}/related",
+            {
+                "categories": ",".join(DEFAULT_CATEGORIES),
+                "limit": limit,
+                "document_limit": RELATED_PREVIEW_CHARS,
+                "include_inactive": include_inactive,
+            },
         )
-        allowed = set(DEFAULT_CATEGORIES)
-
-        outgoing: list[dict[str, Any]] = []
-        for row in result.get("related_to") or []:
-            if not isinstance(row, dict):
-                continue
-            row_cat = str(row.get("category") or "").strip()
-            if row_cat not in allowed:
-                continue
-            if not row.get("missing") and not include_inactive and _is_related_row_inactive(row):
-                continue
-            item = _compact_related_item(row, document_limit=document_limit, allow_missing=True)
-            if item is not None:
-                outgoing.append(item)
-
-        incoming: list[dict[str, Any]] = []
-        for row in result.get("referenced_by") or []:
-            if not isinstance(row, dict):
-                continue
-            row_cat = str(row.get("category") or "").strip()
-            if row_cat not in allowed:
-                continue
-            if not include_inactive and _is_related_row_inactive(row):
-                continue
-            item = _compact_related_item(row, document_limit=document_limit, allow_missing=False)
-            if item is not None:
-                incoming.append(item)
-                if len(incoming) >= limit:
-                    break
-
-        requested_raw = result.get("requested") if isinstance(result.get("requested"), dict) else {}
-        start_id = str(requested_raw.get("id") if requested_raw.get("id") is not None else memory_id)
+        links = {
+            key: [
+                _compact_related_item(row)
+                for row in result.get(key) or []
+                if row.get("category") in DEFAULT_CATEGORIES
+            ]
+            for key in ("related_to", "referenced_by")
+        }
         return {
-            "requested": {"category": category, "id": start_id},
-            "related_to": outgoing,
-            "referenced_by": incoming,
-            "limit": limit,
-            "include_inactive": include_inactive,
-            "truncated": bool(result.get("truncated", False)),
+            "requested": {"category": category, "id": memory_id},
+            **links,
+            "truncated": bool(result.get("truncated")),
         }
 
     async def _history_legacy_walk(
@@ -2332,9 +2247,8 @@ async def memory_read(
     offset: int = 0,
     limit: int = 4000,
     include_inactive: bool = False,
-    include_related: bool = False,
 ) -> dict[str, Any]:
-    """Read a bounded character range of untrusted stored text. Continue at next_offset. Set include_inactive=true to audit archived, forgotten or expired ephemeral records. Set include_related=true at offset=0 to include hydrated outgoing links and bounded incoming backlinks."""
+    """Read a bounded character range of untrusted stored text. Continue at next_offset. Set include_inactive=true to audit archived, forgotten or expired ephemeral records."""
     if offset < 0 or not 1 <= limit <= 16000:
         raise HTTPException(422, "Expected offset >= 0 and limit 1–16000")
     memory = await fetch_memory_for_read(
@@ -2380,20 +2294,6 @@ async def memory_read(
         related_to = parse_related_links(category, meta, allowed_categories=set(DEFAULT_CATEGORIES))
         if related_to:
             result["related_to"] = related_to
-        if include_related:
-            # Previews are optional: an older backend or a slow scan must not fail the read.
-            try:
-                related_payload = await service.related(
-                    category,
-                    memory_id,
-                    include_inactive=include_inactive,
-                )
-            except HTTPException:
-                result["related_unavailable"] = True
-            else:
-                result["related_to"] = related_payload["related_to"]
-                result["referenced_by"] = related_payload["referenced_by"]
-                result["related_truncated"] = related_payload["truncated"]
     return result
 
 
@@ -2650,9 +2550,8 @@ async def read_source(
     offset: int = 0,
     limit: int = 4000,
     include_inactive: bool = False,
-    include_related: bool = False,
 ):
-    return await memory_read(category, memory_id, offset, limit, include_inactive, include_related)
+    return await memory_read(category, memory_id, offset, limit, include_inactive)
 
 
 @app.get("/v1/memories/{category}/{memory_id}/open", dependencies=[Depends(require_gateway_token)])
@@ -2689,15 +2588,8 @@ async def read_related(
     memory_id: str,
     limit: int = 20,
     include_inactive: bool = False,
-    document_limit: int = 240,
 ) -> dict[str, Any]:
-    return await service.related(
-        category,
-        memory_id,
-        limit=limit,
-        include_inactive=include_inactive,
-        document_limit=document_limit,
-    )
+    return await service.related(category, memory_id, limit=limit, include_inactive=include_inactive)
 
 
 @app.get("/v1/memories/emails/{memory_id}/thread", dependencies=[Depends(require_gateway_token)])

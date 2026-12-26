@@ -276,9 +276,8 @@ function formatRelatedItemLine(row) {
   const category = cleanText(row.category);
   const id = hitRowId(row);
   if (!category || id == null) return JSON.stringify(row);
-  if (row.missing === true) {
-    return `[${category}/${id}] [missing]`;
-  }
+  if (row.missing === true) return `[${category}/${id}] [missing]`;
+  if (row.inactive === true) return `[${category}/${id}] [inactive]`;
   const status = cleanText(row.lifecycle_status);
   const parts = [
     `[${category}/${id}]`,
@@ -335,18 +334,12 @@ function textOutput(value) {
     isRecord(value)
     && Array.isArray(value.related_to)
     && Array.isArray(value.referenced_by)
-    && value.text === undefined
   ) {
     return formatRelatedEnvelope(value);
   }
   if (typeof value === "string") return value;
-  return Object.entries(value ?? {}).map(([key, item]) => {
-    if ((key === "related_to" || key === "referenced_by") && Array.isArray(item)) {
-      if (item.length === 0) return `${key}: none`;
-      return `${key}:\n${item.map(entry => `  ${formatRelatedItemLine(entry)}`).join("\n")}`;
-    }
-    return `${key}: ${typeof item === "string" ? item : JSON.stringify(item)}`;
-  }).join("\n");
+  return Object.entries(value ?? {}).map(([key, item]) =>
+    `${key}: ${typeof item === "string" ? item : JSON.stringify(item)}`).join("\n");
 }
 
 function pruneNullAndZero(obj) {

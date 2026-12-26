@@ -663,7 +663,9 @@ function normalizeRelatedMemoryItem(raw: unknown, allowMissing: boolean): Hydrat
 	if (!category || !id) return null;
 	const missing = allowMissing && entry.missing === true;
 	const rawStatus = scalarText(entry.lifecycle_status)?.toLowerCase() ?? null;
-	const lifecycleStatus = missing ? null : rawStatus ?? 'active';
+	// Inactive targets arrive as bare links with no preview; do not present them as active or missing.
+	const fallbackStatus = entry.inactive === true ? 'inactive' : 'active';
+	const lifecycleStatus = missing ? null : rawStatus ?? fallbackStatus;
 	const document = missing ? '' : clip(asString(entry.document || entry.summary), 240);
 	const dateLabel = missing ? null : formatHistoryDate(entry.recorded_at);
 	const provenance = missing ? null : scalarText(entry.provenance);

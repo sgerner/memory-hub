@@ -38,7 +38,7 @@ function usage() {
   memorex recent [--project <name>] [--limit <number>]
   memorex list <category> [--limit <number>] [--offset <number>] [--inactive]
   memorex get <category> <id>
-  memorex read <category> <id> [--offset <number>] [--limit <number>] [--inactive] [--related]
+  memorex read <category> <id> [--offset <number>] [--limit <number>] [--inactive]
   memorex thread <category> <id> [--offset <number>] [--limit <number>]
   memorex open <category> <id> [--inactive]
   memorex history <category> <id> [--max-hops <number>]
@@ -90,7 +90,6 @@ const BOOLEAN_OPTIONS = new Set([
   "confirm",
   "personal",
   "verbose",
-  "related",
 ]);
 const REPEATABLE_OPTIONS = new Set(["category", "meta", "filter", "filter-json"]);
 
@@ -126,7 +125,7 @@ const COMMAND_OPTIONS = Object.freeze({
   recent: new Set([...GLOBAL_OPTIONS, "max-tokens", "project", "limit"]),
   list: new Set([...GLOBAL_OPTIONS, "max-tokens", "limit", "offset", "inactive"]),
   get: new Set([...GLOBAL_OPTIONS, "max-tokens"]),
-  read: new Set([...GLOBAL_OPTIONS, "max-tokens", "offset", "limit", "inactive", "related"]),
+  read: new Set([...GLOBAL_OPTIONS, "max-tokens", "offset", "limit", "inactive"]),
   thread: new Set([...GLOBAL_OPTIONS, "max-tokens", "offset", "limit"]),
   open: new Set([...GLOBAL_OPTIONS, "inactive"]),
   history: new Set([...GLOBAL_OPTIONS, "max-tokens", "max-hops"]),
@@ -1010,7 +1009,6 @@ async function runMemory(args, { positional, options, filterArgs }) {
       const limit = optionInteger(options, "limit", READ_DEFAULT_LIMIT, { min: 1, max: READ_MAX_LIMIT });
       const params = { offset: String(offset), limit: String(limit) };
       if (options.inactive) params.include_inactive = "true";
-      if (options.related) params.include_related = "true";
       result = await request(
         memoryPath(category, id, "/read", params),
         "GET",
