@@ -1409,6 +1409,25 @@ class ObsidianWorkerTests(unittest.TestCase):
             saved = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(set(saved.keys()), all_paths)
 
+    def test_delete_from_memory_treats_404_as_already_deleted_and_500_as_failure(self):
+        with patch.object(worker.session, "post", return_value=_FakeResponse(404, {"detail": "Memory not found"})) as post_mock:
+            self.assertTrue(worker.delete_from_memory("/tmp/obsidian/gone.md", memory_id="42"))
+        post_mock.assert_called_once()
+        self.assertTrue(post_mock.call_args.args[0].endswith("/delete"))
+
+        def search_then_404(url, json=None, timeout=35):
+            if url.endswith("/search"):
+                return _FakeResponse(200, {"results": [{"id": "42"}]})
+            if url.endswith("/delete"):
+                return _FakeResponse(404, {"detail": "Memory not found"})
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch.object(worker.session, "post", side_effect=search_then_404):
+            self.assertTrue(worker.delete_from_memory("/tmp/obsidian/gone.md"))
+
+        with patch.object(worker.session, "post", return_value=_FakeResponse(500, {"detail": "db error"})):
+            self.assertFalse(worker.delete_from_memory("/tmp/obsidian/err.md", memory_id="42"))
+
 
 if __name__ == "__main__":
     unittest.main()
