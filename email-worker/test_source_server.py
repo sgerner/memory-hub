@@ -887,6 +887,18 @@ class SourceServerTests(unittest.TestCase):
         self.assertTrue(head.startswith("HTTP/1.1 200 "))
         self.assertIn("connection: close", head.lower())
 
+    def test_non_ascii_digit_content_length_still_gets_a_response(self):
+        import socket
+
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(
+                b"GET /emails/42/attachments HTTP/1.1\r\nHost: x\r\n"
+                b"Authorization: Bearer test-token\r\nContent-Length: \xb2\r\n\r\n"
+            )
+            head = sock.recv(65536).lower()
+        self.assertTrue(head.startswith(b"http/1.1 200 "), head)
+        self.assertIn(b"connection: close", head)
+
     def test_oversize_original_is_rejected(self):
         with patch.object(source_server, "MAX_ORIGINAL_BYTES", 10):
             status, _headers, _body = self.request("GET", "/emails/42/original")

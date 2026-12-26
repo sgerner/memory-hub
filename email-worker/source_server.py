@@ -611,17 +611,11 @@ class SourceHandler(BaseHTTPRequestHandler):
 
     # -- helpers ---------------------------------------------------------
     def _has_unconsumed_body(self):
+        # Bodies are never read here, so only an absent or zero length is safe.
         if self.headers.get_all("Transfer-Encoding"):
             return True
-        content_lengths = self.headers.get_all("Content-Length") or []
-        if not content_lengths:
-            return False
-        if len(content_lengths) != 1:
-            return True
-        raw = content_lengths[0].strip()
-        if not raw.isdigit():
-            return True
-        return int(raw) != 0
+        lengths = [v.strip() for v in self.headers.get_all("Content-Length") or []]
+        return lengths not in ([], ["0"])
 
     def _send_json(self, status, payload, extra_headers=None, close=False):
         body = json.dumps(payload).encode("utf-8")
@@ -630,15 +624,11 @@ class SourceHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
         self.send_header("Content-Length", str(len(body)))
-        has_connection_header = False
         for key, value in (extra_headers or {}).items():
-            if key.lower() == "connection":
-                has_connection_header = True
             self.send_header(key, value)
         if close or self._has_unconsumed_body():
             self.close_connection = True
-            if not has_connection_header:
-                self.send_header("Connection", "close")
+            self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             try:
@@ -653,15 +643,11 @@ class SourceHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        has_connection_header = False
         for key, value in (extra_headers or {}).items():
-            if key.lower() == "connection":
-                has_connection_header = True
             self.send_header(key, value)
         if close or self._has_unconsumed_body():
             self.close_connection = True
-            if not has_connection_header:
-                self.send_header("Connection", "close")
+            self.send_header("Connection", "close")
         self.end_headers()
         try:
             self.wfile.write(body)
