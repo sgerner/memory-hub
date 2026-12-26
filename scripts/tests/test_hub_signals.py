@@ -271,3 +271,207 @@ def test_atlas_batches_project_lookups_across_400_source_chunks(db):
     assert len(changes) == 1
     assert changes[0].ref == "obsidian:src-424"
     assert changes[0].projects == ("Alpha", "Beta")
+
+
+def test_watch_matching_stops_at_timestamp_and_avoids_repeated_normalization(db, monkeypatch):
+    items = []
+    # 50 fresh sources older than the watch cutoff (days 5..10)
+    for i in range(50):
+        items.append(
+            dict(
+                category="obsidian",
+                id=f"old-{i}",
+                title=f"Old memo {i}",
+                text="Export API changed in older note.",
+                occurred_at=(NOW - timedelta(days=5, minutes=i)).isoformat(),
+                projects=["North"],
+            )
+        )
+    # 20 fresh sources in a different project / scope newer than cutoff
+    for i in range(20):
+        items.append(
+            dict(
+                category="agent",
+                id=f"other-scope-{i}",
+                title=f"Other scope {i}",
+                text="Export API changed.",
+                occurred_at=(NOW - timedelta(hours=2, minutes=i)).isoformat(),
+                projects=["North"],
+            )
+        )
+        items.append(
+            dict(
+                category="obsidian",
+                id=f"other-proj-{i}",
+                title=f"Other project {i}",
+                text="Export API changed.",
+                occurred_at=(NOW - timedelta(hours=2, minutes=i)).isoformat(),
+                projects=["South"],
+            )
+        )
+    # 2 recent sources in matching scope and project; the older one matches
+    items.append(
+        dict(
+            category="obsidian",
+            id="recent-miss",
+            title="Recent miss",
+            text="Unrelated update.",
+            occurred_at=(NOW - timedelta(hours=1)).isoformat(),
+            projects=["North"],
+        )
+    )
+    items.append(
+        dict(
+            category="obsidian",
+            id="recent-hit",
+            title="Recent hit",
+            text="Export API changed to Parquet.",
+            occurred_at=(NOW - timedelta(hours=3)).isoformat(),
+            projects=["North"],
+        )
+    )
+    atlas.ingest_batch(db, "test", items)
+
+    match_calls = 0
+    orig_match = signals._match_prepared
+
+    def counting_match(kind, query, entry):
+        nonlocal match_calls
+        match_calls += 1
+        return orig_match(kind, query, entry)
+
+    monkeypatch.setattr(signals, "_match_prepared", counting_match)
+
+    watches = [
+        watch(id="w-hit", scope="obsidian", project="north", kind="decision"),
+        watch(id="w-miss", scope="obsidian", project="north", kind="decision", query="No Such Feature"),
+        watch(id="w-empty", scope="all", kind="decision", query="   "),
+    ]
+    result = collect(db, *watches)
+    item, = result["decisions"]["items"]
+    assert item["watch_id"] == "w-hit"
+    assert item["evidence"] == ["obsidian:recent-hit"]
+    # w-hit checks recent-miss then matches recent-hit (2 calls);
+    # w-miss checks recent-miss and recent-hit then breaks at old-0 (2 calls);
+    # w-empty checks 0 sources. None of the 50 older or 40 out-of-bucket sources are scanned.
+    assert match_calls == 4
+
+
+def test_automatic_blocker_discovery_handles_overlapping_phrases_projects_and_scaling():
+    parked_count = 400
+    noise_updates = 600
+    sources = []
+    fresh = []
+
+    # Parked sources older than the fresh window
+    for i in range(parked_count):
+        s = signals.Source(
+            ref=f"agent:parked-{i}",
+            at=NOW - timedelta(days=30, minutes=i),
+            title=f"Task {i}",
+            lines=(f"Parked step {i} until Widget Service {i:03d} is available.",),
+            projects=(f"Proj{i % 10}",),
+        )
+        sources.append(s)
+
+    # Overlapping / nested phrases + project disambiguation + negation edge cases
+    sources.extend([
+        signals.Source(
+            ref="agent:nested-long",
+            at=NOW - timedelta(days=20),
+            title="Long phrase task",
+            lines=("Blocked by Acme Export API.",),
+            projects=("Alpha",),
+        ),
+        signals.Source(
+            ref="agent:nested-short",
+            at=NOW - timedelta(days=21),
+            title="Short phrase task",
+            lines=("Blocked by Export API.",),
+            projects=("Alpha",),
+        ),
+        signals.Source(
+            ref="agent:negated",
+            at=NOW - timedelta(days=22),
+            title="Negated task",
+            lines=("Waiting for Beta Sync Engine.",),
+            projects=("Alpha",),
+        ),
+    ])
+
+    # Many non-matching fresh status lines that would trigger quadratic scans
+    for i in range(noise_updates):
+        fresh.append(
+            signals.Source(
+                ref=f"documents:noise-{i}",
+                at=NOW - timedelta(days=1, minutes=i),
+                title=f"Status {i}",
+                lines=(f"Unrelated component {i} is now available? Not yet ready.",),
+                projects=(f"Proj{i % 10}",),
+            )
+        )
+
+    # Matching updates:
+    # 1. Newer disjoint-project update for nested-long should be skipped in favor of Alpha update
+    fresh.append(
+        signals.Source(
+            ref="documents:wrong-proj",
+            at=NOW - timedelta(hours=1),
+            title="Other project",
+            lines=("Acme Export API is now available.",),
+            projects=("Beta",),
+        )
+    )
+    # 2. Matching Alpha update containing both "acme export api" and "export api" twice
+    fresh.append(
+        signals.Source(
+            ref="documents:both-hit",
+            at=NOW - timedelta(hours=2),
+            title="Release notes",
+            lines=("Acme Export API and Acme Export API are now available.",),
+            projects=("Alpha",),
+        )
+    )
+    # 3. Negated newer update blocks older positive update for Beta Sync Engine
+    fresh.append(
+        signals.Source(
+            ref="documents:beta-neg",
+            at=NOW - timedelta(hours=1),
+            title="Beta status",
+            lines=("Beta Sync Engine is not available.",),
+            projects=("Alpha",),
+        )
+    )
+    fresh.append(
+        signals.Source(
+            ref="documents:beta-pos",
+            at=NOW - timedelta(hours=5),
+            title="Beta launch",
+            lines=("Beta Sync Engine is now available.",),
+            projects=("Alpha",),
+        )
+    )
+    # 4. Single match among the 400 parked sources
+    fresh.append(
+        signals.Source(
+            ref="documents:widget-hit",
+            at=NOW - timedelta(hours=3),
+            title="Widget launch",
+            lines=("Widget Service 399 is now available.",),
+            projects=("Proj9",),
+        )
+    )
+
+    ordered = sorted(sources, key=lambda s: (s.at, s.ref), reverse=True)
+    ordered_fresh = sorted(fresh, key=lambda s: (s.at, bool(s.previous), s.ref), reverse=True)
+    results = {"decisions": [], "opportunities": [], "renewals": []}
+    covered = {"decisions": set(), "opportunities": set(), "renewals": set()}
+
+    signals._automatic(ordered, ordered_fresh, NOW, results, covered)
+
+    evidence = [item["evidence"] for item in results["opportunities"]]
+    assert evidence == [
+        ["documents:both-hit", "agent:nested-long"],
+        ["documents:both-hit", "agent:nested-short"],
+        ["documents:widget-hit", "agent:parked-399"],
+    ]
