@@ -882,7 +882,7 @@ test('reader SSR renders structured actor, lifecycle reasons, provenance fallbac
 	assert.equal(auditLineMatches.length, 3, 'legacy revision without audit metadata must not render an empty audit line');
 });
 
-test('reader and list views render expired badge, notice, and hide download/restore/supersede controls', async () => {
+test('reader and list views render expired badge, notice, enable supersede with normal retention, and hide download/restore controls', async () => {
 	const manifestUrl = pathToFileURL(path.join(dashboardDir, 'build', 'server', 'manifest.js')).href;
 	const { manifest } = await import(manifestUrl);
 
@@ -904,41 +904,113 @@ test('reader and list views render expired badge, notice, and hide download/rest
 		}
 	};
 
+	const baseReaderData = {
+		memory: expiredDoc,
+		title: 'Q4 Sprint Triage Notes',
+		dateLabel: 'Dec 10, 2026',
+		dateTime: '2026-12-10T09:00:00.000Z',
+		originalPath: '/memories/documents/doc-ephemeral-042/original',
+		originals: true,
+		relatedLinks: [],
+		provenanceDetails: [
+			{ label: 'Category', value: 'documents' },
+			{ label: 'Status', value: 'expired' }
+		],
+		isEmail: false,
+		thread: null,
+		threadUnavailable: false,
+		attachments: [],
+		attachmentsUnavailable: false,
+		historyStream: null
+	};
+
 	const readerOut = render(ReaderPage, {
 		props: {
-			data: {
-				memory: expiredDoc,
-				title: 'Q4 Sprint Triage Notes',
-				dateLabel: 'Dec 10, 2026',
-				dateTime: '2026-12-10T09:00:00.000Z',
-				originalPath: '/memories/documents/doc-ephemeral-042/original',
-				originals: true,
-				relatedLinks: [],
-				provenanceDetails: [
-					{ label: 'Category', value: 'documents' },
-					{ label: 'Status', value: 'expired' }
-				],
-				isEmail: false,
-				thread: null,
-				threadUnavailable: false,
-				attachments: [],
-				attachmentsUnavailable: false,
-				historyStream: null
-			},
+			data: baseReaderData,
 			form: null
 		}
 	});
 
 	assert.ok(readerOut.body.includes('preset-tonal-warning'), 'reader renders warning badge for expired');
 	assert.ok(readerOut.body.includes('>expired<'), 'reader renders expired badge label');
-	assert.ok(readerOut.body.includes('Expired ephemeral memory:'), 'reader renders expired status notice banner');
+	assert.ok(
+		readerOut.body.includes('Expired ephemeral memory:') && readerOut.body.includes('supersede it into an active memory'),
+		'reader renders expired status notice banner mentioning supersede'
+	);
 	assert.ok(readerOut.body.includes('Unavailable while expired'), 'reader sidebar notes original file unavailable');
 	assert.ok(readerOut.body.includes('copy link'), 'reader keeps copy link action');
+	assert.ok(readerOut.body.includes('aria-controls="supersede-composer"'), 'reader renders Supersede button for non-superseded expired memory');
+	assert.ok(!readerOut.body.includes('id="supersede-composer"'), 'supersede composer stays collapsed by default');
 	assert.ok(!readerOut.body.includes('Download original'), 'reader hides Download original for expired');
 	assert.ok(!readerOut.body.includes('View PDF'), 'reader hides View PDF for expired');
-	assert.ok(!readerOut.body.includes('Supersede'), 'reader hides Supersede for expired');
 	assert.ok(!readerOut.body.includes('?/restore'), 'reader hides Restore for expired');
 	assert.ok(!readerOut.body.includes('?/archive'), 'reader hides Archive for expired');
+
+	// Opening the supersede composer on an expired ephemeral memory defaults retention to normal.
+	const expiredComposerDefaultOut = render(ReaderPage, {
+		props: {
+			data: baseReaderData,
+			form: {
+				operation: 'supersede',
+				error: true,
+				message: 'Replacement content is required.'
+			}
+		}
+	});
+	assert.ok(expiredComposerDefaultOut.body.includes('id="supersede-composer"'), 'expired memory opens supersede composer on validation error');
+	assert.match(
+		expiredComposerDefaultOut.body,
+		/<select[^>]*id="supersede-retention"[^>]*>[\s\S]*?<option[^>]*value="normal"[^>]*selected/,
+		'expired ephemeral memory defaults supersede retention to normal'
+	);
+
+	// Failed supersede submissions preserve the explicitly submitted retention tier instead of resetting to normal.
+	const expiredComposerPreservedOut = render(ReaderPage, {
+		props: {
+			data: baseReaderData,
+			form: {
+				operation: 'supersede',
+				error: true,
+				message: 'Replacement content is required.',
+				content: '   ',
+				kind: 'decision',
+				retention: 'ephemeral',
+				reason: 'Keep ephemeral'
+			}
+		}
+	});
+	assert.match(
+		expiredComposerPreservedOut.body,
+		/<select[^>]*id="supersede-retention"[^>]*>[\s\S]*?<option[^>]*value="ephemeral"[^>]*selected/,
+		'failed supersede form preserves submitted retention tier'
+	);
+
+	// Already-superseded expired records hide Supersede and show Open replacement link.
+	const supersededExpiredOut = render(ReaderPage, {
+		props: {
+			data: {
+				...baseReaderData,
+				memory: {
+					...expiredDoc,
+					metadata: {
+						...expiredDoc.metadata,
+						superseded_by_id: 'mem-promoted-001',
+						superseded_by_category: 'agent'
+					}
+				}
+			},
+			form: null
+		}
+	});
+	assert.ok(!supersededExpiredOut.body.includes('aria-controls="supersede-composer"'), 'already-superseded expired memory hides Supersede button');
+	assert.ok(!supersededExpiredOut.body.includes('id="supersede-composer"'), 'already-superseded expired memory hides supersede composer');
+	assert.ok(
+		supersededExpiredOut.body.includes('href="/memories/agent/mem-promoted-001"') &&
+			supersededExpiredOut.body.includes('Open replacement'),
+		'already-superseded expired memory shows Open replacement link'
+	);
+	assert.ok(!supersededExpiredOut.body.includes('Download original'), 'already-superseded expired memory hides Download original');
+	assert.ok(!supersededExpiredOut.body.includes('?/restore'), 'already-superseded expired memory hides Restore');
 
 	const homeRoute = manifest._.routes.find((r) => r.id === '/');
 	assert.ok(homeRoute, 'home route should exist in built server manifest');
