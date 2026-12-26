@@ -83,15 +83,6 @@ _POOL_IDLE_TTL_SECONDS = 45.0
 _IMAP_POOL = {}
 _IMAP_POOL_LOCK = threading.Lock()
 
-_FOLDER_CACHE_TTL_SECONDS = 60.0
-_FOLDER_CACHE = {}
-_FOLDER_CACHE_LOCK = threading.Lock()
-
-
-def clear_folder_cache():
-    with _FOLDER_CACHE_LOCK:
-        _FOLDER_CACHE.clear()
-
 
 def _close_imap_connection(ctx, client, entered):
     try:
@@ -107,7 +98,6 @@ def close_pooled_connections():
     with _IMAP_POOL_LOCK:
         to_close = [entry for bucket in _IMAP_POOL.values() for entry in bucket]
         _IMAP_POOL.clear()
-    clear_folder_cache()
     for _last_used, client, ctx, entered in to_close:
         _close_imap_connection(ctx, client, entered)
 
@@ -332,23 +322,6 @@ class Provider:
 
     # -- connection ------------------------------------------------------
 
-    def _use_pool(self):
-        if "_connect" in self.__dict__ or type(self)._connect is not _REAL_PROVIDER_CONNECT:
-            return False
-        factory = _imap_client_factory()
-        open_client = getattr(worker, "open_imap_client", None)
-        return (
-            _REAL_IMAPCLIENT is not None
-            and factory is _REAL_IMAPCLIENT
-            and _REAL_OPEN_IMAP_CLIENT is not None
-            and open_client is _REAL_OPEN_IMAP_CLIENT
-        )
-
-    def _pool_key(self):
-        use_ssl = _parse_bool(self._account.get("ssl"), True)
-        pw_digest = hashlib.sha256(self._password.encode("utf-8")).hexdigest()
-        return (self._name, self._host, self._port, self._user, use_ssl, pw_digest)
-
     @contextlib.contextmanager
     def _connect(self):
         factory = _imap_client_factory()
@@ -358,8 +331,16 @@ class Provider:
         validate = getattr(worker, "validate_imap_host", None)
         timeout = float(getattr(worker, "IMAP_TIMEOUT_SECONDS", 30))
         use_ssl = _parse_bool(self._account.get("ssl"), True)
-        use_pool = self._use_pool()
-        pool_key = self._pool_key() if use_pool else None
+        use_pool = (
+            _REAL_IMAPCLIENT is not None
+            and factory is _REAL_IMAPCLIENT
+            and _REAL_OPEN_IMAP_CLIENT is not None
+            and open_client is _REAL_OPEN_IMAP_CLIENT
+        )
+        pool_key = None
+        if use_pool:
+            pw_digest = hashlib.sha256(self._password.encode("utf-8")).hexdigest()
+            pool_key = (self._name, self._host, self._port, self._user, use_ssl, pw_digest)
 
         ctx = client = None
         entered = False
@@ -491,30 +472,7 @@ class Provider:
             "message_id": message_id,
         }
 
-    @staticmethod
-    def _clone_folder_entries(entries):
-        return [
-            {
-                "name": entry["name"],
-                "flags_raw": list(entry["flags_raw"]),
-                "flags_norm": set(entry["flags_norm"]),
-                "delimiter": entry["delimiter"],
-            }
-            for entry in entries
-        ]
-
-    def _folder_entries_with_source(self, client, force_refresh=False):
-        use_cache = self._use_pool()
-        pool_key = self._pool_key() if use_cache else None
-        if use_cache and not force_refresh:
-            now = time.monotonic()
-            with _FOLDER_CACHE_LOCK:
-                cached = _FOLDER_CACHE.get(pool_key)
-                if cached is not None:
-                    ts, cached_entries = cached
-                    if now - ts <= _FOLDER_CACHE_TTL_SECONDS:
-                        return self._clone_folder_entries(cached_entries), True
-                    _FOLDER_CACHE.pop(pool_key, None)
+    def _folder_entries(self, client):
         try:
             listed = client.list_folders()
             entries = []
@@ -533,15 +491,6 @@ class Provider:
             raise
         except Exception as error:
             raise ProviderError(self._sanitize(error)) from error
-        if use_cache:
-            snapshot = self._clone_folder_entries(entries)
-            with _FOLDER_CACHE_LOCK:
-                _FOLDER_CACHE[pool_key] = (time.monotonic(), snapshot)
-        return entries, False
-
-    def _folder_entries(self, client, force_refresh=False):
-        entries, _from_cache = self._folder_entries_with_source(
-            client, force_refresh=force_refresh)
         return entries
 
     @staticmethod
@@ -770,14 +719,7 @@ class Provider:
 
         with self._connect() as client:
             try:
-                entries, from_cache = self._folder_entries_with_source(client)
-                try:
-                    entry = self._resolve_folder(entries, wanted)
-                except FolderNotFoundError:
-                    if not from_cache:
-                        raise
-                    entries = self._folder_entries(client, force_refresh=True)
-                    entry = self._resolve_folder(entries, wanted)
+                entry = self._resolve_folder(self._folder_entries(client), wanted)
                 folder_name = entry["name"]
                 validity, uidnext, exists = self._select_metadata(
                     client, folder_name, readonly=True)
@@ -854,14 +796,8 @@ class Provider:
 
         with self._connect() as client:
             try:
-                entries, from_cache = self._folder_entries_with_source(client)
-                try:
-                    entry = self._resolve_folder(entries, normalized["folder"])
-                except FolderNotFoundError:
-                    if not from_cache:
-                        raise
-                    entries = self._folder_entries(client, force_refresh=True)
-                    entry = self._resolve_folder(entries, normalized["folder"])
+                entry = self._resolve_folder(
+                    self._folder_entries(client), normalized["folder"])
                 folder_name = entry["name"]
                 _summary, flags = self._verify_message(
                     client, normalized, folder_name, readonly=False)
@@ -907,16 +843,9 @@ class Provider:
         destination = _validate_folder_value(folder, "destination folder")
         with self._connect() as client:
             try:
-                entries, from_cache = self._folder_entries_with_source(client)
-                try:
-                    source_entry = self._resolve_folder(entries, normalized["folder"])
-                    dest_entry = self._resolve_folder(entries, destination)
-                except FolderNotFoundError:
-                    if not from_cache:
-                        raise
-                    entries = self._folder_entries(client, force_refresh=True)
-                    source_entry = self._resolve_folder(entries, normalized["folder"])
-                    dest_entry = self._resolve_folder(entries, destination)
+                entries = self._folder_entries(client)
+                source_entry = self._resolve_folder(entries, normalized["folder"])
+                dest_entry = self._resolve_folder(entries, destination)
                 return self._move_on_client(
                     client, normalized, source_entry, dest_entry, entries)
             except ProviderError:
@@ -929,39 +858,18 @@ class Provider:
         normalized = self._normalize_identity(identity)
         with self._connect() as client:
             try:
-                entries, from_cache = self._folder_entries_with_source(client)
-                try:
-                    source_entry = self._resolve_folder(entries, normalized["folder"])
-                    if self._archive_folder is not None:
-                        dest_entry = self._resolve_folder(entries, self._archive_folder)
-                    elif self._is_gmail(entries):
-                        dest_entry = self._find_all_mail(entries)
-                        if dest_entry is None and from_cache:
-                            entries = self._folder_entries(client, force_refresh=True)
-                            from_cache = False
-                            source_entry = self._resolve_folder(entries, normalized["folder"])
-                            dest_entry = self._find_all_mail(entries)
-                        if dest_entry is None:
-                            raise ArchiveNotConfiguredError(
-                                "Gmail All Mail folder not found for account")
-                    else:
+                entries = self._folder_entries(client)
+                source_entry = self._resolve_folder(entries, normalized["folder"])
+                if self._archive_folder is not None:
+                    dest_entry = self._resolve_folder(entries, self._archive_folder)
+                elif self._is_gmail(entries):
+                    dest_entry = self._find_all_mail(entries)
+                    if dest_entry is None:
                         raise ArchiveNotConfiguredError(
-                            "archive_folder is not configured for account")
-                except FolderNotFoundError:
-                    if not from_cache:
-                        raise
-                    entries = self._folder_entries(client, force_refresh=True)
-                    source_entry = self._resolve_folder(entries, normalized["folder"])
-                    if self._archive_folder is not None:
-                        dest_entry = self._resolve_folder(entries, self._archive_folder)
-                    elif self._is_gmail(entries):
-                        dest_entry = self._find_all_mail(entries)
-                        if dest_entry is None:
-                            raise ArchiveNotConfiguredError(
-                                "Gmail All Mail folder not found for account")
-                    else:
-                        raise ArchiveNotConfiguredError(
-                            "archive_folder is not configured for account")
+                            "Gmail All Mail folder not found for account")
+                else:
+                    raise ArchiveNotConfiguredError(
+                        "archive_folder is not configured for account")
 
                 if source_entry["name"] == dest_entry["name"]:
                     if self._is_gmail(entries) and _is_all_mail(source_entry):
@@ -1212,6 +1120,3 @@ class Provider:
     def _expunge_source_copy(client, uid):
         client.delete_messages([uid])
         client.uid_expunge([uid])
-
-
-_REAL_PROVIDER_CONNECT = Provider._connect

@@ -858,20 +858,8 @@ class PoolTests(unittest.TestCase):
         with prov._connect() as c2:
             self.assertIsNot(c2, created[0])
 
-    def test_folder_cache_ttl_refresh_and_verify_message_include_raw(self):
-        class CountingFake(FakeIMAPClient):
-            def __init__(self):
-                super().__init__(folders={"INBOX": ([b"\\Inbox"], 99)})
-                self.add_message("INBOX", 7, "msg-7@example.test")
-                self.list_calls = 0
-
-            def noop(self):
-                return (b"OK", [])
-
-            def list_folders(self):
-                self.list_calls += 1
-                return super().list_folders()
-
+    def test_verify_message_include_raw_and_extra_items(self):
+        class ThridFake(FakeIMAPClient):
             def fetch(self, uids, items):
                 result = super().fetch(uids, items)
                 if "X-GM-THRID" in items:
@@ -879,40 +867,21 @@ class PoolTests(unittest.TestCase):
                         data[b"X-GM-THRID"] = 4242
                 return result
 
-        fake = CountingFake()
+        fake = ThridFake(folders={"INBOX": ([b"\\Inbox"], 99)})
+        fake.add_message("INBOX", 7, "msg-7@example.test")
         self._run_with_pool(lambda: fake)
         prov = Provider(account())
-
-        # First list populates folder cache; second list reuses cached folders.
-        self.assertEqual(len(prov.list("INBOX", limit=5)), 1)
-        self.assertEqual(fake.list_calls, 1)
-        self.assertEqual(len(prov.list("INBOX", limit=5)), 1)
-        self.assertEqual(fake.list_calls, 1)
-
-        # Missing folder from cache refreshes once; if newly added, succeeds.
-        fake.folders["Archive"] = {
-            "flags": [], "uidvalidity": 55, "messages": {}, "next_uid": 1000,
-        }
-        self.assertEqual(prov.list("Archive", limit=5), [])
-        self.assertEqual(fake.list_calls, 2)
-
-        # TTL expiry forces a fresh LIST.
-        with patch.object(imap_actions, "_FOLDER_CACHE_TTL_SECONDS", 0.0):
-            self.assertEqual(len(prov.list("INBOX", limit=5)), 1)
-        self.assertEqual(fake.list_calls, 3)
-
-        # Opt-in include_raw + extra_items returns raw fetch payload while default stays 2-tuple.
         with prov._connect() as client:
             norm = prov._normalize_identity(identity_for())
             summary, flags = prov._verify_message(client, norm, "INBOX", readonly=True)
             self.assertEqual(summary["message_id"], "msg-7@example.test")
             self.assertEqual(flags, [])
-            summary2, flags2, raw_data = prov._verify_message(
+            summary, flags, raw_data = prov._verify_message(
                 client, norm, "INBOX", readonly=True,
                 extra_items=["X-GM-THRID"], include_raw=True,
             )
-            self.assertEqual(summary2["message_id"], "msg-7@example.test")
-            self.assertEqual(flags2, [])
+            self.assertEqual(summary["message_id"], "msg-7@example.test")
+            self.assertEqual(flags, [])
             self.assertEqual(raw_data[b"X-GM-THRID"], 4242)
             self.assertIn(b"RFC822.HEADER", raw_data)
 

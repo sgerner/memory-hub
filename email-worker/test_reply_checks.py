@@ -244,55 +244,6 @@ def test_imap_reply_all_mail_combines_thrid_fetch(monkeypatch):
         imap_actions.close_pooled_connections()
 
 
-def test_imap_reply_always_lists_folders_live(monkeypatch):
-    imap_actions.close_pooled_connections()
-    try:
-        received_at = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)
-        inbox_id = dict(account="personal", uid=7, folder="INBOX",
-                        uidvalidity="2", message_id="m@example.org")
-        msg_payload = {
-            b"RFC822.HEADER": raw(**{"Reply-To": "sam@example.org"}),
-            b"FLAGS": [b"\\Seen"],
-            b"INTERNALDATE": received_at,
-        }
-        client = _RecordingIMAPClient(
-            folders=[([], b"/", "INBOX"), ([b"\\Sent"], b"/", "Sent")],
-            messages={
-                "INBOX": {"uidvalidity": 2, "exists": 1, "items": {7: msg_payload}, "search_results": [7]},
-                "Sent": {"uidvalidity": 3, "exists": 0, "items": {}, "search_results": []},
-                "Drafts": {"uidvalidity": 4, "exists": 0, "items": {}, "search_results": []},
-            },
-        )
-        search = client.search
-        client.search = lambda criteria: search(criteria) if "Message-ID" in criteria else []
-        _enable_imap_pool(monkeypatch, lambda: client)
-        provider = imap_actions.Provider(CONFIG)
-
-        # A list missing Drafts -> live LIST ran once, returns partial.
-        assert checks.imap_reply(provider, inbox_id, []) == {"blocked": "partial"}
-        assert sum(1 for c in client.commands if c[0] == "LIST") == 1
-        client.commands.clear()
-
-        # Each call lists again.
-        assert checks.imap_reply(provider, inbox_id, []) == {"blocked": "partial"}
-        assert sum(1 for c in client.commands if c[0] == "LIST") == 1
-        client.commands.clear()
-
-        # If Drafts now exists on the server, the next LIST picks it up.
-        client.folders.append(([b"\\Drafts"], b"/", "Drafts"))
-        res = checks.imap_reply(provider, inbox_id, [])
-        assert res["reply_to"] == "sam@example.org"
-        assert sum(1 for c in client.commands if c[0] == "LIST") == 1
-        client.commands.clear()
-
-        # Missing source folder is reported from the live list.
-        missing_id = dict(inbox_id, folder="NonExistent")
-        assert checks.imap_reply(provider, missing_id, []) == {"blocked": "identity"}
-        assert sum(1 for c in client.commands if c[0] == "LIST") == 1
-    finally:
-        imap_actions.close_pooled_connections()
-
-
 def _inbox_mailbox(received_at):
     payload = {b"RFC822.HEADER": raw(**{"Reply-To": "sam@example.org"}),
                b"FLAGS": [b"\\Seen"], b"INTERNALDATE": received_at}
@@ -329,15 +280,6 @@ def test_imap_reply_searches_are_not_date_bounded(monkeypatch):
     client.messages["Sent"]["search_results"] = [20]
     assert _inbox_check(monkeypatch, client)() == {"blocked": "answered"}
     assert not any("SINCE" in c[2] for c in client.commands if c[0] == "SEARCH")
-
-
-def test_imap_reply_sees_sent_folder_created_after_warm_check(monkeypatch):
-    client = _inbox_mailbox(datetime(2026, 4, 15, tzinfo=timezone.utc))
-    check = _inbox_check(monkeypatch, client)
-    assert check()["reply_to"] == "sam@example.org"
-    client.folders.append(([b"\\Sent"], b"/", "Sent Messages"))
-    client.messages["Sent Messages"] = {"uidvalidity": 9, "exists": 1, "search_results": [1]}
-    assert check() == {"blocked": "answered"}
 
 
 def test_imap_reply_blocks_duplicate_inbox_message_id(monkeypatch):

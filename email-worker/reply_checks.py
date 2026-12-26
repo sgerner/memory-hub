@@ -96,8 +96,7 @@ def imap_reply(provider, identity, aliases):
     token = normalized["message_id"]
     with provider._connect() as client:
         client.normalise_times = False  # Retain the UTC offset on INTERNALDATE.
-        # Never cached: a new Sent or Drafts folder must be searched immediately.
-        entries = provider._folder_entries(client, force_refresh=True)
+        entries = provider._folder_entries(client)
         try:
             source = provider._resolve_folder(entries, normalized["folder"])
             all_mail = source["name"].lower() != "inbox"
