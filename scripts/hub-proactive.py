@@ -114,27 +114,22 @@ def tick(home, *, now, sql=query, force=False, drafts=False, pump_ok=True, herme
             continue
         due.append((feeds, name, disrupted))
 
-    collected = {}
-    to_collect = [(feeds, name) for feeds, name, disrupted in due if not disrupted]
-    if to_collect:
-        with ThreadPoolExecutor(
-            max_workers=min(MAX_WORKERS, len(to_collect))
-        ) as pool:
-            futures = {name: pool.submit(collectors[name]) for _, name in to_collect}
-            for _, name in to_collect:
+    # Publish each group as soon as it and every earlier one finishes. "replies"
+    # stays on this thread, after the pool: it can wait 300 seconds on Hermes, and
+    # closing its flock descriptor on outcomes.sqlite would drop the SQLite locks
+    # of any concurrent connection in this process.
+    parallel = [name for _, name, off in due if not off and name != "replies"]
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        futures = {name: pool.submit(collectors[name]) for name in parallel}
+        for feeds, name, disrupted in due:
+            updates = {}
+            if not disrupted:
                 try:
-                    collected[name] = (futures[name].result(), None)
-                except Exception as exc:
-                    collected[name] = (None, type(exc).__name__)
-
-    for feeds, name, disrupted in due:
-        updates = {}
-        if not disrupted:
-            snapshots, error = collected[name]
-            if error is not None:
-                result["errors"][name] = error
-            else:
-                try:
+                    snapshots = (
+                        futures[name].result()
+                        if name in futures
+                        else collectors[name]()
+                    )
                     if len(snapshots) != len(feeds) or {
                         s["feed"] for s in snapshots
                     } != set(feeds):
@@ -142,22 +137,22 @@ def tick(home, *, now, sql=query, force=False, drafts=False, pump_ok=True, herme
                     updates = {s["feed"]: s for s in snapshots}
                 except Exception as exc:
                     result["errors"][name] = type(exc).__name__
-        for feed in feeds:
-            failure = dict(
-                feed=feed,
-                state="offline",
-                reason=(
-                    "The source pump is behind. Review after it has caught up."
-                    if disrupted
-                    else "The check did not finish. Earlier evidence has been retained."
-                ),
-            )
-            try:
-                ack = call("publish", **updates.get(feed, failure))
-            except Exception as exc:
-                result["errors"][feed] = type(exc).__name__
-                ack = call("publish", **failure)
-            result["checked"][feed] = [ack["state"], ack["observed"]]
+            for feed in feeds:
+                failure = dict(
+                    feed=feed,
+                    state="offline",
+                    reason=(
+                        "The source pump is behind. Review after it has caught up."
+                        if disrupted
+                        else "The check did not finish. Earlier evidence has been retained."
+                    ),
+                )
+                try:
+                    ack = call("publish", **updates.get(feed, failure))
+                except Exception as exc:
+                    result["errors"][feed] = type(exc).__name__
+                    ack = call("publish", **failure)
+                result["checked"][feed] = [ack["state"], ack["observed"]]
     return result
 
 

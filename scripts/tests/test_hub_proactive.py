@@ -315,3 +315,23 @@ def test_concurrent_collector_exception_isolated_to_type_only(harness, monkeypat
     assert get("list", feed="calendar")["total"] == 1
     assert get("list", feed="decisions")["total"] == 0
     assert get("list", feed="tasks")["total"] == 0
+
+
+def test_earlier_feeds_publish_before_replies_runs_on_the_main_thread(
+    harness, monkeypatch
+):
+    _, tick, get = harness
+    seen = {}
+
+    def replies(*args, **kwargs):
+        # A slow Hermes dispatch must not hold back the other feeds, and no
+        # pool thread may still be using outcomes.sqlite.
+        seen["published"] = {c["feed"] for c in get("summary")["coverage"]}
+        seen["thread"] = threading.current_thread()
+        return dict(feed="replies", state="ok", items=[])
+
+    monkeypatch.setattr(runner["hub_replies"], "collect", replies)
+    assert not tick()["errors"]
+    every = {feed for feeds in runner["INTERVALS"] for feed in feeds}
+    assert seen["published"] >= every - {"replies"}
+    assert seen["thread"] is threading.main_thread()
