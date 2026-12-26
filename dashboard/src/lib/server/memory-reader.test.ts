@@ -488,3 +488,111 @@ test('loadMemoryReader exposes parsed relatedLinks and excludes related_to from 
 		false
 	);
 });
+
+test('loadMemoryReader only fetches predecessor when ?compare=previous is set', async () => {
+	const requested: string[] = [];
+	const get: GatewayGet = async <T>(path: string): Promise<T> => {
+		requested.push(path);
+		if (path.includes('/history')) {
+			return {
+				items: [{ category: 'agent', id: 'mem_v1', lifecycle_status: 'archived', summary: 'Old' }],
+				requested_index: 1,
+				head: { category: 'agent', id: 'mem_v2', lifecycle_status: 'active' }
+			} as T;
+		}
+		if (path === '/v1/memories/agent/mem_v1') {
+			return {
+				category: 'agent',
+				id: 'mem_v1',
+				document: 'Line 1\nRotate every 90 days.\nLine 3',
+				metadata: { lifecycle_status: 'archived' }
+			} as T;
+		}
+		return {
+			category: 'agent',
+			id: 'mem_v2',
+			document: 'Line 1\nRotate every 30 days.\nLine 3',
+			metadata: {
+				lifecycle_status: 'active',
+				supersedes_category: 'agent',
+				supersedes_id: 'mem_v1'
+			}
+		} as T;
+	};
+
+	// Default load does not fetch predecessor
+	const defaultData = await loadMemoryReader(get, 'agent', 'mem_v2', params());
+	assert.equal(defaultData.comparePrevious, false);
+	assert.equal(defaultData.previousComparison, null);
+	assert.equal(requested.includes('/v1/memories/agent/mem_v1'), false);
+
+	// Opt-in ?compare=previous fetches predecessor and computes diff
+	requested.length = 0;
+	const compareData = await loadMemoryReader(get, 'agent', 'mem_v2', params('compare=previous'));
+	assert.equal(compareData.comparePrevious, true);
+	assert.ok(requested.includes('/v1/memories/agent/mem_v1'));
+	assert.equal(compareData.previousComparison?.unavailable, false);
+	assert.equal(compareData.previousComparison?.target.id, 'mem_v1');
+	assert.equal(compareData.previousComparison?.diff?.identical, false);
+	assert.equal(compareData.previousComparison?.diff?.addedCount, 1);
+	assert.equal(compareData.previousComparison?.diff?.removedCount, 1);
+	assert.ok(
+		compareData.previousComparison?.diff?.lines.some(
+			(line) => line.kind === 'removed' && line.text === 'Rotate every 90 days.'
+		)
+	);
+	assert.ok(
+		compareData.previousComparison?.diff?.lines.some(
+			(line) => line.kind === 'added' && line.text === 'Rotate every 30 days.'
+		)
+	);
+});
+
+test('loadMemoryReader degrades gracefully when predecessor is missing or unavailable under ?compare=previous', async () => {
+	const requested: string[] = [];
+	const get: GatewayGet = async <T>(path: string): Promise<T> => {
+		requested.push(path);
+		if (path.includes('/history')) {
+			return { items: [], requested_index: 0, broken_link: true } as T;
+		}
+		if (path === '/v1/memories/agent/mem_deleted') {
+			throw Object.assign(new Error('Not found'), { status: 404 });
+		}
+		return {
+			category: 'agent',
+			id: 'mem_v2',
+			document: 'Current body',
+			metadata: {
+				lifecycle_status: 'active',
+				supersedes_id: 'mem_deleted'
+			}
+		} as T;
+	};
+
+	const data = await loadMemoryReader(get, 'agent', 'mem_v2', params('compare=previous'));
+	assert.equal(data.memory.document, 'Current body');
+	assert.equal(data.comparePrevious, true);
+	assert.equal(data.previousComparison?.unavailable, true);
+	assert.equal(data.previousComparison?.previous, null);
+	assert.equal(data.previousComparison?.diff, null);
+	assert.equal(data.previousComparison?.target.id, 'mem_deleted');
+	assert.ok(requested.includes('/v1/memories/agent/mem_deleted'));
+});
+
+test('loadMemoryReader ignores ?compare=previous when memory has no predecessor', async () => {
+	const requested: string[] = [];
+	const get: GatewayGet = async <T>(path: string): Promise<T> => {
+		requested.push(path);
+		return {
+			category: 'agent',
+			id: 'mem_root',
+			document: 'Oldest revision',
+			metadata: { lifecycle_status: 'active' }
+		} as T;
+	};
+
+	const data = await loadMemoryReader(get, 'agent', 'mem_root', params('compare=previous'));
+	assert.deepEqual(requested, ['/v1/memories/agent/mem_root']);
+	assert.equal(data.comparePrevious, true);
+	assert.equal(data.previousComparison, null);
+});

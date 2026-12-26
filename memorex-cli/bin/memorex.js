@@ -41,7 +41,7 @@ function usage() {
   memorex read <category> <id> [--offset <number>] [--limit <number>] [--inactive]
   memorex thread <category> <id> [--offset <number>] [--limit <number>]
   memorex open <category> <id> [--inactive]
-  memorex history <category> <id> [--max-hops <number>]
+  memorex history <category> <id> [--max-hops <number>] [--diff]
   memorex store <content> [--project <name>] [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex supersede <category> <id> <content> [--project <name>] [--new-category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--reason <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
@@ -88,6 +88,7 @@ const BOOLEAN_OPTIONS = new Set([
   "confirm",
   "personal",
   "verbose",
+  "diff",
 ]);
 const REPEATABLE_OPTIONS = new Set(["category", "meta", "filter", "filter-json"]);
 
@@ -126,7 +127,7 @@ const COMMAND_OPTIONS = Object.freeze({
   read: new Set([...GLOBAL_OPTIONS, "max-tokens", "offset", "limit", "inactive"]),
   thread: new Set([...GLOBAL_OPTIONS, "max-tokens", "offset", "limit"]),
   open: new Set([...GLOBAL_OPTIONS, "inactive"]),
-  history: new Set([...GLOBAL_OPTIONS, "max-tokens", "max-hops"]),
+  history: new Set([...GLOBAL_OPTIONS, "max-tokens", "max-hops", "diff"]),
   store: new Set([
     ...GLOBAL_OPTIONS,
     "project",
@@ -1060,8 +1061,12 @@ async function runMemory(args, { positional, options, filterArgs }) {
         min: 1,
         max: HISTORY_MAX_HOPS,
       });
+      const params = { max_hops: String(maxHops) };
+      if (options.diff) {
+        params.include_diff = "true";
+      }
       result = await request(
-        memoryPath(category, id, "/history", { max_hops: String(maxHops) }),
+        memoryPath(category, id, "/history", params),
         "GET",
         undefined,
         config,

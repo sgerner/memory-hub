@@ -1,4 +1,5 @@
 import asyncio
+import difflib
 import logging
 import json
 import math
@@ -828,6 +829,70 @@ def _linked_memory_ref(
     return {"category": raw_category, "id": raw_id}
 
 
+HISTORY_DEFAULT_DOCUMENT_LIMIT = 512
+HISTORY_DIFF_DOCUMENT_LIMIT = 4000
+HISTORY_DIFF_MAX_LINES = 80
+HISTORY_DIFF_MAX_CHARS = 2400
+HISTORY_DIFF_CONTEXT_LINES = 2
+
+
+def _compute_revision_diff(
+    previous_row: dict[str, Any],
+    current_row: dict[str, Any],
+) -> tuple[str | None, bool]:
+    prev_doc = str(previous_row.get("document") or "")
+    curr_doc = str(current_row.get("document") or "")
+    if prev_doc == curr_doc:
+        return None, False
+    prev_label = f"{previous_row.get('category') or ''}/{previous_row.get('id') if previous_row.get('id') is not None else ''}"
+    curr_label = f"{current_row.get('category') or ''}/{current_row.get('id') if current_row.get('id') is not None else ''}"
+    diff_lines = list(
+        difflib.unified_diff(
+            prev_doc.splitlines(),
+            curr_doc.splitlines(),
+            fromfile=prev_label,
+            tofile=curr_label,
+            lineterm="",
+            n=HISTORY_DIFF_CONTEXT_LINES,
+        )
+    )
+    if not diff_lines:
+        return None, False
+    clipped = False
+    if len(diff_lines) > HISTORY_DIFF_MAX_LINES:
+        diff_lines = diff_lines[:HISTORY_DIFF_MAX_LINES]
+        clipped = True
+    diff_text = "\n".join(diff_lines)
+    if len(diff_text) > HISTORY_DIFF_MAX_CHARS:
+        diff_text = diff_text[: HISTORY_DIFF_MAX_CHARS - 1] + "…"
+        clipped = True
+    return diff_text, clipped
+
+
+def _attach_history_diffs(
+    items: list[dict[str, Any]],
+    raw_rows: list[dict[str, Any]],
+    *,
+    skipped_index: int | None = None,
+) -> None:
+    for idx in range(1, min(len(items), len(raw_rows))):
+        if skipped_index is not None and idx == skipped_index:
+            continue
+        pair = raw_rows[idx - 1 : idx + 1]
+        # A backend history walk can cross into a category this gateway must not expose.
+        if any(row.get("category") not in DEFAULT_CATEGORIES for row in pair):
+            continue
+        diff_text, diff_clipped = _compute_revision_diff(*pair)
+        # A document that fills the fetch limit was probably cut, so later changes are unseen.
+        source_clipped = any(
+            len(str(row.get("document") or "")) >= HISTORY_DIFF_DOCUMENT_LIMIT for row in pair
+        )
+        if diff_text is not None:
+            items[idx]["diff"] = diff_text
+        if diff_text is not None or source_clipped:
+            items[idx]["diff_clipped"] = diff_clipped or source_clipped
+
+
 def _compact_history_item(row: dict[str, Any]) -> dict[str, Any]:
     meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     category = str(row.get("category") or "")
@@ -1637,6 +1702,7 @@ class MemoryService:
         supersedes_id: str | None = None,
         superseded_by_category: str | None = None,
         superseded_by_id: str | None = None,
+        include_diff: bool = False,
     ) -> dict[str, Any]:
         category = require_category(category)
         memory_id = require_memory_id(memory_id)
@@ -1674,7 +1740,9 @@ class MemoryService:
                 else category
             )
 
-        hop_document_limit = 512
+        hop_document_limit = (
+            HISTORY_DIFF_DOCUMENT_LIMIT if include_diff else HISTORY_DEFAULT_DOCUMENT_LIMIT
+        )
         encoded_category = quote(category, safe="")
         encoded_memory_id = quote(memory_id, safe="")
         params: dict[str, Any] = {
@@ -1712,6 +1780,7 @@ class MemoryService:
                 resolved_supersedes_id=resolved_supersedes_id,
                 resolved_superseded_by_category=resolved_superseded_by_category,
                 resolved_superseded_by_id=resolved_superseded_by_id,
+                include_diff=include_diff,
             )
 
         raw_items = result.get("items") or []
@@ -1727,6 +1796,12 @@ class MemoryService:
         requested_raw = result.get("requested") if isinstance(result.get("requested"), dict) else {}
         start_id = str(requested_raw.get("id") if requested_raw.get("id") is not None else memory_id)
         requested_index = len(kept_backward)
+        if include_diff:
+            _attach_history_diffs(
+                items,
+                filtered_items,
+                skipped_index=None if include_start else requested_index,
+            )
         has_forward = bool(kept_forward)
         if items and (include_start or has_forward):
             head_item = items[-1]
@@ -1760,6 +1835,7 @@ class MemoryService:
         resolved_supersedes_id: str | None,
         resolved_superseded_by_category: str | None,
         resolved_superseded_by_id: str | None,
+        include_diff: bool = False,
     ) -> dict[str, Any]:
         # Without link hints, resolve the origin even when omitting it from the response.
         if include_start or (resolved_supersedes_id is None and resolved_superseded_by_id is None):
@@ -1889,6 +1965,12 @@ class MemoryService:
         )
         items = [_compact_history_item(row) for row in ordered]
         requested_index = len(kept_backward)
+        if include_diff:
+            _attach_history_diffs(
+                items,
+                ordered,
+                skipped_index=None if include_start else requested_index,
+            )
         if include_start or forward:
             head_item = items[-1]
             head: dict[str, Any] | None = {
@@ -2332,9 +2414,10 @@ async def memory_history(
     category: str,
     memory_id: str,
     max_hops: int = 20,
+    include_diff: bool = False,
 ) -> dict[str, Any]:
-    """Traverse the supersession chain for a memory (oldest to newest) from any active or inactive revision."""
-    return await service.history(category, memory_id, max_hops=max_hops)
+    """Traverse the supersession chain for a memory (oldest to newest) from any active or inactive revision. Set include_diff=True to attach bounded unified diffs between consecutive revisions."""
+    return await service.history(category, memory_id, max_hops=max_hops, include_diff=include_diff)
 
 
 @mcp.tool()
@@ -2594,6 +2677,7 @@ async def read_history(
     supersedes_id: str | None = None,
     superseded_by_category: str | None = None,
     superseded_by_id: str | None = None,
+    include_diff: bool = False,
 ) -> dict[str, Any]:
     return await service.history(
         category,
@@ -2604,6 +2688,7 @@ async def read_history(
         supersedes_id=supersedes_id,
         superseded_by_category=superseded_by_category,
         superseded_by_id=superseded_by_id,
+        include_diff=include_diff,
     )
 
 

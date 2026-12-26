@@ -1059,3 +1059,129 @@ test('reader and list views render expired badge, notice, enable supersede with 
 	assert.ok(homeOut.body.includes('Actions for memory doc-archived-expired'), 'list keeps action menu for archived memory');
 	assert.ok(homeOut.body.includes('Actions for memory doc-active-ephemeral'), 'list keeps action menu for active memory');
 });
+
+test('reader view renders opt-in predecessor diff toggle, inline diff panel, and unavailable predecessor notice', async () => {
+	const manifestUrl = pathToFileURL(path.join(dashboardDir, 'build', 'server', 'manifest.js')).href;
+	const { manifest } = await import(manifestUrl);
+
+	const readerRoute = manifest._.routes.find((r) => r.id === '/memories/[category]/[id]');
+	assert.ok(readerRoute, 'memory reader route should exist in built server manifest');
+	const ReaderPage = await (await manifest._.nodes[readerRoute.page.leaf]()).component();
+
+	const currentMemory = {
+		category: 'agent',
+		id: 'mem-v2',
+		document: 'Policy header\nRotate tokens every 30 days.\nAudit weekly.',
+		lifecycle_status: 'active',
+		metadata: {
+			title: 'Token rotation policy',
+			recorded_at: '2026-12-10T09:00:00Z',
+			supersedes_category: 'agent',
+			supersedes_id: 'mem-v1'
+		}
+	};
+
+	const baseData = {
+		memory: currentMemory,
+		title: 'Token rotation policy',
+		dateLabel: 'Dec 10, 2026',
+		dateTime: '2026-12-10T09:00:00.000Z',
+		originalPath: '/memories/agent/mem-v2/original',
+		originals: false,
+		relatedLinks: [],
+		provenanceDetails: [
+			{ label: 'Category', value: 'agent' },
+			{ label: 'ID', value: 'mem-v2' }
+		],
+		isEmail: false,
+		thread: null,
+		threadUnavailable: false,
+		attachments: [],
+		attachmentsUnavailable: false,
+		historyStream: null,
+		comparePrevious: false,
+		previousComparison: null
+	};
+
+	// Default view shows toggle link to ?compare=previous without rendering diff panel
+	const defaultOut = render(ReaderPage, { props: { data: baseData, form: null } });
+	assert.ok(defaultOut.body.includes('Compare with previous'), 'default view shows Compare with previous link');
+	assert.ok(defaultOut.body.includes('/memories/agent/mem-v2?compare=previous'), 'toggle links to ?compare=previous');
+	assert.ok(!defaultOut.body.includes('id="revision-diff-heading"'), 'default view omits diff panel');
+
+	// Compare view renders inline diff panel with added/removed lines and Hide diff link
+	const compareOut = render(ReaderPage, {
+		props: {
+			data: {
+				...baseData,
+				comparePrevious: true,
+				previousComparison: {
+					target: {
+						category: 'agent',
+						id: 'mem-v1',
+						label: 'agent / #mem-v1',
+						href: '/memories/agent/mem-v1'
+					},
+					previous: {
+						category: 'agent',
+						id: 'mem-v1',
+						document: 'Policy header\nRotate tokens every 90 days.\nAudit weekly.',
+						metadata: {}
+					},
+					unavailable: false,
+					diff: {
+						lines: [
+							{ kind: 'hunk', text: '@@ -1,3 +1,3 @@', oldLineNumber: null, newLineNumber: null },
+							{ kind: 'context', text: 'Policy header', oldLineNumber: 1, newLineNumber: 1 },
+							{ kind: 'removed', text: 'Rotate tokens every 90 days.', oldLineNumber: 2, newLineNumber: null },
+							{ kind: 'added', text: 'Rotate tokens every 30 days.', oldLineNumber: null, newLineNumber: 2 },
+							{ kind: 'context', text: 'Audit weekly.', oldLineNumber: 3, newLineNumber: 3 }
+						],
+						addedCount: 1,
+						removedCount: 1,
+						identical: false,
+						clipped: false
+					}
+				}
+			},
+			form: null
+		}
+	});
+	assert.ok(compareOut.body.includes('Hide diff'), 'compare view shows Hide diff link');
+	assert.ok(compareOut.body.includes('id="revision-diff-heading"'), 'compare view renders diff panel');
+	assert.ok(compareOut.body.includes('Changes from agent / #mem-v1'), 'diff header shows predecessor label');
+	assert.ok(compareOut.body.includes('Rotate tokens every 90 days.'), 'diff renders removed line');
+	assert.ok(compareOut.body.includes('Rotate tokens every 30 days.'), 'diff renders added line');
+	assert.match(compareOut.body, /class="sr-only">added: </, 'added lines are not colour-only');
+	assert.match(compareOut.body, /class="sr-only">removed: </, 'removed lines are not colour-only');
+
+	// Missing predecessor renders graceful notice without hiding document
+	const unavailableOut = render(ReaderPage, {
+		props: {
+			data: {
+				...baseData,
+				comparePrevious: true,
+				previousComparison: {
+					target: {
+						category: 'agent',
+						id: 'mem-v1',
+						label: 'agent / #mem-v1',
+						href: '/memories/agent/mem-v1'
+					},
+					previous: null,
+					unavailable: true,
+					diff: null
+				}
+			},
+			form: null
+		}
+	});
+	assert.ok(
+		unavailableOut.body.includes('Previous revision (agent / #mem-v1) is unavailable'),
+		'unavailable predecessor shows graceful notice'
+	);
+	assert.ok(
+		unavailableOut.body.includes('Rotate tokens every 30 days.'),
+		'current document remains visible when predecessor is unavailable'
+	);
+});

@@ -1513,3 +1513,43 @@ test("CLI validates numeric flags for --importance, --confidence, --recency-deca
 
   assert.equal(calls.length, sentBeforeErrors);
 });
+
+test("textOutput prints indented diff lines and [diff clipped] for history items with diff", async () => {
+  const payload = {
+    items: [
+      {
+        category: "agent",
+        id: "v1",
+        lifecycle_status: "archived",
+        recorded_at: "2026-10-12",
+        summary: "Initial policy",
+      },
+      {
+        category: "agent",
+        id: "v2",
+        lifecycle_status: "active",
+        recorded_at: "2026-11-01",
+        summary: "Updated policy",
+        diff: "--- agent/v1\n+++ agent/v2\n@@ -1 +1 @@\n-old\n+new",
+        diff_clipped: true,
+      },
+    ],
+  };
+
+  const text = await render(payload, "text");
+  assert.deepEqual(text.split("\n"), [
+    "[agent/v1] 2026-10-12 [archived] Initial policy",
+    "[agent/v2] 2026-11-01 [active] Updated policy",
+    "  --- agent/v1",
+    "  +++ agent/v2",
+    "  @@ -1 +1 @@",
+    "  -old",
+    "  +new",
+    "  [diff clipped]",
+  ]);
+});
+
+test("history text marks a clipped source even when no diff lines are visible", async () => {
+  const output = await render({ items: [{ category: "agent", id: "2", summary: "same prefix", diff_clipped: true }] }, "text");
+  assert.match(output, /\[diff clipped\]/);
+});
