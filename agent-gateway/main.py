@@ -20,6 +20,8 @@ import sources
 from starlette.background import BackgroundTask
 from starlette.responses import StreamingResponse, Response
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -950,10 +952,20 @@ class MemoryRecall(BaseModel):
     include_inactive: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
     filters: list[FilterCriteria] | None = None
-    recency_decay: float | None = None
+    recency_decay: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     min_score: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     explain: bool = False
     document_max_chars: int | None = Field(default=None, ge=1, le=500_000)
+
+    @field_validator("recency_decay", mode="before")
+    @classmethod
+    def recency_decay_is_numeric(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("recency_decay must be a positive number")
+        # Let Field convert: float() raises OverflowError (HTTP 500) on huge ints.
+        return value
 
     @field_validator("min_score", mode="before")
     @classmethod
@@ -2500,6 +2512,28 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Personal Memory Hub Gateway", version="0.1.0", lifespan=lifespan)
+
+
+def _sanitize_validation_errors(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_validation_errors(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_validation_errors(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_validation_errors(v) for v in value)
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def _request_validation_exception_handler(
+    _: Request, exc: RequestValidationError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={"detail": jsonable_encoder(_sanitize_validation_errors(exc.errors()))},
+    )
 
 
 @app.post("/v1/mail/{action}")

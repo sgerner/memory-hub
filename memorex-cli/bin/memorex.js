@@ -386,7 +386,16 @@ function parseAllFilters(filterArgs) {
 
 function optionNumber(options, key, fallback) {
   if (options[key] === undefined) return fallback;
-  const value = Number(options[key]);
+  const raw = options[key];
+  if (
+    typeof raw === "boolean" ||
+    raw === null ||
+    (typeof raw !== "number" && typeof raw !== "string") ||
+    !String(raw).trim()
+  ) {
+    throw new Error(`--${key} must be a number`);
+  }
+  const value = Number(raw);
   if (!Number.isFinite(value)) {
     throw new Error(`--${key} must be a number`);
   }
@@ -401,16 +410,26 @@ function optionInteger(options, key, fallback, { min = 1, max = Number.MAX_SAFE_
   return value;
 }
 
+function optionUnitInterval(options, key) {
+  if (options[key] === undefined) return undefined;
+  const value = optionNumber(options, key);
+  if (value < 0 || value > 1) {
+    throw new Error(`--${key} must be between 0 and 1`);
+  }
+  return value;
+}
+
 function optionMinScore(options) {
-  if (options["min-score"] === undefined) return undefined;
-  if (!String(options["min-score"]).trim()) {
-    throw new Error("--min-score must be a number");
+  return optionUnitInterval(options, "min-score");
+}
+
+function optionRecencyDecay(options) {
+  if (options["recency-decay"] === undefined) return undefined;
+  const value = optionNumber(options, "recency-decay");
+  if (value <= 0) {
+    throw new Error("--recency-decay must be greater than 0");
   }
-  const minScore = optionNumber(options, "min-score");
-  if (minScore < 0 || minScore > 1) {
-    throw new Error("--min-score must be between 0 and 1");
-  }
-  return minScore;
+  return value;
 }
 
 const READ_DEFAULT_LIMIT = 4000;
@@ -964,7 +983,7 @@ async function runMemory(args, { positional, options, filterArgs }) {
           explain: options.explain ? true : undefined,
           min_score: minScore,
           metadata: metadata(options.meta),
-          recency_decay: options["recency-decay"] ? optionNumber(options, "recency-decay") : undefined,
+          recency_decay: optionRecencyDecay(options),
           filters: parseAllFilters(filterArgs),
         };
         const response = await request("/v1/recall", "POST", requestBody, config);
@@ -1056,8 +1075,8 @@ async function runMemory(args, { positional, options, filterArgs }) {
           content: positional[0],
           category: targetCategory,
           kind: options.kind,
-          importance: options.importance ? optionNumber(options, "importance") : undefined,
-          confidence: options.confidence ? optionNumber(options, "confidence") : undefined,
+          importance: optionUnitInterval(options, "importance"),
+          confidence: optionUnitInterval(options, "confidence"),
           retention: options.retention,
           source_agent: options.agent ?? process.env.MEMOREX_AGENT,
           metadata: storeMetadata(targetCategory, options.meta, options.project),

@@ -8249,6 +8249,48 @@ def test_derived_expired_status_across_gateway_endpoints_and_restore_guard(monke
         assert [p for p, _ in post_calls if p == "/update"] == ["/update"]
 
 
+def test_recall_recency_decay_validation(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    backend = FakeBackend()
+    module.service.backend = backend
+
+    with TestClient(module.app) as client:
+        for bad in (0, 0.0, -7.0, True, False, "7.0", "", "   ", 10**400):
+            resp = client.post(
+                "/v1/recall",
+                headers=headers,
+                json={"query": "q", "categories": ["agent"], "recency_decay": bad},
+            )
+            assert resp.status_code == 422, f"expected 422 for recency_decay={bad!r}"
+
+        for raw_token in ("NaN", "Infinity", "-Infinity"):
+            resp = client.post(
+                "/v1/recall",
+                headers={**headers, "Content-Type": "application/json"},
+                content=f'{{"query": "q", "categories": ["agent"], "recency_decay": {raw_token}}}',
+            )
+            assert resp.status_code == 422, f"expected 422 for raw recency_decay={raw_token}"
+
+        assert backend.calls == []
+
+        null_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "q", "categories": ["agent"], "recency_decay": None},
+        )
+        assert null_resp.status_code == 200
+        assert backend.calls[-1][1]["recency_decay"] is None
+
+        valid_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "q", "categories": ["agent"], "recency_decay": 7.0},
+        )
+        assert valid_resp.status_code == 200
+        assert backend.calls[-1][1]["recency_decay"] == 7.0
+
+
 def test_transition_actors_preserved_across_patches_and_legacy_fallbacks(monkeypatch):
     module = app(monkeypatch)
     headers = {"Authorization": "Bearer gateway-test"}
