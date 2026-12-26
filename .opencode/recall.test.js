@@ -584,4 +584,46 @@ test("OpenCode memory_supersede forwards importance, confidence, and retention w
   assert.equal(tool.memory_supersede.args.retention.safeParse("durable").success, true);
 });
 
+test("OpenCode memory_list accepts optional lifecycleStatus and project and serializes query params", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  const previousUrl = process.env.MEMORY_GATEWAY_URL;
+  process.env.MEMORY_GATEWAY_URL = "http://127.0.0.1:3112";
+  t.after(() => {
+    if (previousUrl === undefined) delete process.env.MEMORY_GATEWAY_URL;
+    else process.env.MEMORY_GATEWAY_URL = previousUrl;
+  });
+
+  const urls = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    urls.push(String(url));
+    return Response.json({ memories: [], category: "agent", limit: 25, offset: 0, include_inactive: false });
+  });
+
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+
+  // Omitting optional filters does not inject cwd project or lifecycle_status
+  await tool.memory_list.execute({ category: "agent" });
+  assert.equal(urls.at(-1), "http://127.0.0.1:3112/v1/memories/agent?limit=25&offset=0&include_inactive=false");
+
+  // Explicit lifecycleStatus and project serialize to query params
+  await tool.memory_list.execute({
+    category: "agent",
+    limit: 15,
+    offset: 10,
+    lifecycleStatus: "expired",
+    project: "memory-hub",
+  });
+  assert.equal(
+    urls.at(-1),
+    "http://127.0.0.1:3112/v1/memories/agent?limit=15&offset=10&include_inactive=false&lifecycle_status=expired&project=memory-hub",
+  );
+
+  // Schema validates allowed lifecycleStatus enum values
+  for (const state of ["active", "archived", "forgotten", "superseded", "expired"]) {
+    assert.equal(tool.memory_list.args.lifecycleStatus.safeParse(state).success, true);
+  }
+  assert.equal(tool.memory_list.args.lifecycleStatus.safeParse("deleted").success, false);
+  assert.equal(tool.memory_list.args.project.safeParse("memory-hub").success, true);
+});
+
 

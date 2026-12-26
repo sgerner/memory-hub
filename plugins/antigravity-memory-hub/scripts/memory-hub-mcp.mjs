@@ -534,18 +534,27 @@ server.registerTool(
       limit: z.number().int().min(1).max(250).optional(),
       offset: z.number().int().min(0).optional(),
       includeInactive: z.boolean().optional(),
+      lifecycleStatus: z.enum(["active", "archived", "forgotten", "superseded", "expired"]).optional(),
+      project: z.string().optional(),
     }),
   },
-  async ({ category, limit, offset, includeInactive }) =>
-    textResult(
-      await gatewayRequest(
-        `/v1/memories/${encodeURIComponent(category)}?${new URLSearchParams({
-          limit: String(limit ?? 25),
-          offset: String(offset ?? 0),
-          include_inactive: String(includeInactive ?? false),
-        })}`
-      )
-    )
+  async ({ category, limit, offset, includeInactive, lifecycleStatus, project }) => {
+    const params = new URLSearchParams({
+      limit: String(limit ?? 25),
+      offset: String(offset ?? 0),
+      include_inactive: String(includeInactive ?? false),
+    });
+    if (lifecycleStatus !== undefined) {
+      params.set("lifecycle_status", lifecycleStatus);
+    }
+    const selectedProject = validateProject(project);
+    if (selectedProject !== undefined) {
+      params.set("project", selectedProject);
+    }
+    return textResult(
+      await gatewayRequest(`/v1/memories/${encodeURIComponent(category)}?${params}`)
+    );
+  }
 );
 
 server.registerTool(

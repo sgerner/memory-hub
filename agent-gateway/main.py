@@ -1254,6 +1254,23 @@ def is_expired_ephemeral(memory: dict[str, Any], *, now: float | None = None) ->
     return created_at < current_time - (EPHEMERAL_RECALL_DAYS * 86400)
 
 
+VALID_LIFECYCLE_STATUSES = frozenset({"active", "archived", "forgotten", "superseded", "expired"})
+
+
+def normalize_lifecycle_status(lifecycle_status: str | None) -> str | None:
+    if lifecycle_status is None:
+        return None
+    normalized = lifecycle_status.strip().lower()
+    if not normalized:
+        return None
+    if normalized not in VALID_LIFECYCLE_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="lifecycle_status must be one of: active, archived, forgotten, superseded, expired",
+        )
+    return normalized
+
+
 def is_inactive_memory(memory: dict[str, Any], *, now: float | None = None) -> bool:
     return lifecycle_status_for(memory, now=now) != "active"
 
@@ -1632,31 +1649,61 @@ class MemoryService:
         include_inactive: bool = False,
         offset: int = 0,
         document_max_chars: int | None = None,
+        lifecycle_status: str | None = None,
+        project: str | None = None,
     ) -> dict[str, Any]:
+        normalized_status = normalize_lifecycle_status(lifecycle_status)
+        normalized_project: str | None = None
+        if project is not None:
+            normalized_project = project.strip()
+            if not 1 <= len(normalized_project) <= 200:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="project must be 1 to 200 characters",
+                )
+        effective_include_inactive = (
+            True if (normalized_status is not None and normalized_status != "active") else include_inactive
+        )
         params: dict[str, Any] = {
             "limit": limit,
             "offset": offset,
-            "include_inactive": include_inactive,
+            "include_inactive": effective_include_inactive,
         }
         if document_max_chars is not None:
             params["document_max_chars"] = document_max_chars
+        if normalized_status is not None:
+            params["lifecycle_status"] = normalized_status
+        if normalized_project is not None:
+            params["project"] = normalized_project
         result = await self.backend.get(
             f"/memories/{category}",
             params,
         )
         memories = []
         for memory in result.get("memories", []):
-            if include_inactive or not is_inactive_memory(memory):
-                record = {"category": category, **memory}
-                record["lifecycle_status"] = lifecycle_status_for(record)
-                memories.append(record)
-        return {
+            record = {"category": category, **memory}
+            resolved_status = lifecycle_status_for(record)
+            if normalized_status is not None:
+                if resolved_status.lower() != normalized_status:
+                    continue
+            elif not include_inactive and resolved_status != "active":
+                continue
+            if normalized_project is not None and not matches_project(record, normalized_project):
+                continue
+            record["lifecycle_status"] = resolved_status
+            memories.append(record)
+        response: dict[str, Any] = {
             "memories": memories,
             "category": category,
             "limit": limit,
             "offset": offset,
             "include_inactive": include_inactive,
         }
+        if normalized_status is not None:
+            response["lifecycle_status"] = normalized_status
+        if normalized_project is not None:
+            response["project"] = normalized_project
+        return response
 
     async def recent(self, project: str, limit: int) -> dict[str, Any]:
         project = project.strip()
@@ -2352,14 +2399,23 @@ async def memory_list(
     limit: int = 25,
     offset: int = 0,
     include_inactive: bool = False,
+    lifecycle_status: str | None = None,
+    project: str | None = None,
 ) -> dict[str, Any]:
-    """List recent memories in a category with simple pagination for inspection workflows."""
+    """List recent memories in a category with simple pagination and optional lifecycle_status/project filters for inspection workflows."""
     require_category(category)
     if limit < 1 or limit > 250:
         raise ValueError("limit must be between 1 and 250")
     if offset < 0:
         raise ValueError("offset must be zero or greater")
-    return await service.list_memories(category, limit, include_inactive, offset)
+    return await service.list_memories(
+        category,
+        limit,
+        include_inactive,
+        offset,
+        lifecycle_status=lifecycle_status,
+        project=project,
+    )
 
 
 @mcp.tool()
@@ -2914,6 +2970,8 @@ async def list_memories(
     include_inactive: bool = False,
     offset: int = 0,
     document_max_chars: int | None = None,
+    lifecycle_status: str | None = None,
+    project: str | None = None,
 ) -> dict[str, Any]:
     require_category(category)
     if limit < 1 or limit > 250:
@@ -2932,7 +2990,13 @@ async def list_memories(
             detail="document_max_chars must be between 1 and 500000",
         )
     return await service.list_memories(
-        category, limit, include_inactive, offset, document_max_chars=document_max_chars
+        category,
+        limit,
+        include_inactive,
+        offset,
+        document_max_chars=document_max_chars,
+        lifecycle_status=lifecycle_status,
+        project=project,
     )
 
 

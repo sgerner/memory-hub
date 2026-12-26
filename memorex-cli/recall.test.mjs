@@ -1001,4 +1001,57 @@ for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
     assert.ok(badConfidence.isError, `${plugin} should reject confidence < 0`);
     assert.equal(calls.length, callsBeforeInvalid);
   });
+
+  test(plugin + " MCP memory_list serializes optional lifecycleStatus and project", async (t) => {
+    const urls = [];
+    const server = createServer((req, res) => {
+      urls.push(req.url);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ memories: [], category: "agent", limit: 25, offset: 0, include_inactive: false }));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    const url = "http://127.0.0.1:" + server.address().port;
+    const env = {
+      PATH: process.env.PATH,
+      MEMORY_HUB_PROJECT: "demo",
+      MEMORY_GATEWAY_URL: url,
+      MEMORY_GATEWAY_TOKEN: "test",
+    };
+
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    t.after(() => client.close());
+
+    const call = (args) => client.callTool({ name: "memory_list", arguments: args });
+
+    // Omitting optional filters preserves default unscoped active listing
+    const defaultRes = await call({ category: "agent" });
+    assert.ok(!defaultRes.isError, defaultRes.content[0].text);
+    assert.equal(urls.at(-1), "/v1/memories/agent?limit=25&offset=0&include_inactive=false");
+
+    // Passing lifecycleStatus and project serializes both query parameters
+    const filteredRes = await call({
+      category: "agent",
+      limit: 10,
+      offset: 5,
+      lifecycleStatus: "superseded",
+      project: "memory-hub",
+    });
+    assert.ok(!filteredRes.isError, filteredRes.content[0].text);
+    assert.equal(
+      urls.at(-1),
+      "/v1/memories/agent?limit=10&offset=5&include_inactive=false&lifecycle_status=superseded&project=memory-hub",
+    );
+
+    // Invalid lifecycleStatus is rejected by schema before calling gateway
+    const countBefore = urls.length;
+    const invalidRes = await call({ category: "agent", lifecycleStatus: "deleted" });
+    assert.ok(invalidRes.isError, `${plugin} should reject invalid lifecycleStatus`);
+    assert.equal(urls.length, countBefore);
+  });
 }
