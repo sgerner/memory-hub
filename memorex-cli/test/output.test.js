@@ -1396,3 +1396,8 @@ test("render finds maximal hit prefix and clip on large 200-hit envelopes across
   assert.equal(boundedFull.results.every(r => r.clipped === undefined), true);
   assert.equal(boundedFull.omitted_count, 20 - boundedFull.results.length);
 });
+
+test("history text marks a clipped source even when no diff lines are visible", async () => {
+  const output = await render({ items: [{ category: "agent", id: "2", summary: "same prefix", diff_clipped: true }] }, "text");
+  assert.match(output, /\[diff clipped\]/);
+});

@@ -533,6 +533,10 @@
 							<p class="text-sm text-surface-400">
 								No text changes compared to {comparison.target.label}.
 							</p>
+						{:else if comparison.diff?.clipped && !comparison.diff.lines.length}
+							<p class="text-sm text-warning-300" role="note">
+								No changes in the compared portion. These documents are too long to compare in full.
+							</p>
 						{:else if comparison.diff}
 							{#if comparison.diff.clipped}
 								<p class="mb-3 border-l-2 border-warning-500 pl-3 text-xs leading-relaxed text-warning-300" role="note">
@@ -552,7 +556,7 @@
 											<span class="select-none text-right text-surface-500">{line.oldLineNumber ?? ''}</span>
 											<span class="select-none text-right text-surface-500">{line.newLineNumber ?? ''}</span>
 											<span class="select-none font-semibold" aria-hidden="true">{line.kind === 'added' ? '+' : line.kind === 'removed' ? '-' : ' '}</span>
-											<span class="whitespace-pre-wrap wrap-anywhere">{line.text}</span>
+											<span class="whitespace-pre-wrap wrap-anywhere">{#if line.kind !== 'context'}<span class="sr-only">{line.kind + ': '}</span>{/if}{line.text}</span>
 										</div>
 									{/if}
 								{/each}

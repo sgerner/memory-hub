@@ -285,10 +285,8 @@ function textOutput(value) {
         (history && formatHistoryAudit(row)) || hitRowField(row, "provenance"),
         formatHitExplanation(row.explanation),
       ].filter(Boolean).join(" ");
-      if (!history || typeof row.diff !== "string" || !row.diff.length) {
-        return [summaryLine];
-      }
-      const diffLines = row.diff.split("\n").map(line => `  ${line}`);
+      if (!history) return [summaryLine];
+      const diffLines = row.diff ? String(row.diff).split("\n").map(line => `  ${line}`) : [];
       if (row.diff_clipped === true) {
         diffLines.push("  [diff clipped]");
       }

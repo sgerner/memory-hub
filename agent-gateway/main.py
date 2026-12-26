@@ -843,10 +843,19 @@ def _attach_history_diffs(
     for idx in range(1, min(len(items), len(raw_rows))):
         if skipped_index is not None and idx == skipped_index:
             continue
-        diff_text, diff_clipped = _compute_revision_diff(raw_rows[idx - 1], raw_rows[idx])
+        pair = raw_rows[idx - 1 : idx + 1]
+        # A backend history walk can cross into a category this gateway must not expose.
+        if any(row.get("category") not in DEFAULT_CATEGORIES for row in pair):
+            continue
+        diff_text, diff_clipped = _compute_revision_diff(*pair)
+        # A document that fills the fetch limit was probably cut, so later changes are unseen.
+        source_clipped = any(
+            len(str(row.get("document") or "")) >= HISTORY_DIFF_DOCUMENT_LIMIT for row in pair
+        )
         if diff_text is not None:
             items[idx]["diff"] = diff_text
-            items[idx]["diff_clipped"] = diff_clipped
+        if diff_text is not None or source_clipped:
+            items[idx]["diff_clipped"] = diff_clipped or source_clipped
 
 
 def _compact_history_item(row: dict[str, Any]) -> dict[str, Any]:

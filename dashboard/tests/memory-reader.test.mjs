@@ -1080,6 +1080,8 @@ test('reader view renders opt-in predecessor diff toggle, inline diff panel, and
 	assert.ok(compareOut.body.includes('Changes from agent / #mem-v1'), 'diff header shows predecessor label');
 	assert.ok(compareOut.body.includes('Rotate tokens every 90 days.'), 'diff renders removed line');
 	assert.ok(compareOut.body.includes('Rotate tokens every 30 days.'), 'diff renders added line');
+	assert.match(compareOut.body, /class="sr-only">added: </, 'added lines are not colour-only');
+	assert.match(compareOut.body, /class="sr-only">removed: </, 'removed lines are not colour-only');
 
 	// Missing predecessor renders graceful notice without hiding document
 	const unavailableOut = render(ReaderPage, {

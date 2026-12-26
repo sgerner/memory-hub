@@ -8247,3 +8247,21 @@ def test_derived_expired_status_across_gateway_endpoints_and_restore_guard(monke
 
 
 
+
+
+def test_history_diffs_skip_disallowed_rows_and_flag_clipped_sources(monkeypatch):
+    import main as gateway
+
+    monkeypatch.setattr(gateway, "DEFAULT_CATEGORIES", ["agent"])
+    head = "x" * gateway.HISTORY_DIFF_DOCUMENT_LIMIT
+    rows = [
+        {"category": "emails", "id": "1", "document": "private"},
+        {"category": "agent", "id": "2", "document": head},
+        {"category": "agent", "id": "3", "document": head},
+    ]
+    items = [{}, {}, {}]
+
+    gateway._attach_history_diffs(items, rows)
+
+    assert items[1] == {}
+    assert items[2] == {"diff_clipped": True}
