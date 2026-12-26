@@ -922,9 +922,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        body_consumed = False
         try:
             policy = _load_policy()
             actor, grants = authenticate(self.headers.get("Authorization", ""), policy)
+            has_transfer_encoding = bool(self.headers.get_all("Transfer-Encoding"))
+            content_lengths = self.headers.get_all("Content-Length") or []
             length = int(self.headers.get("Content-Length", "0"))
             if self.path == "/backup":
                 if actor != "dashboard":
@@ -933,7 +936,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise Error(413, "Invalid request size")
                 if length:
                     self.connection.settimeout(10)
-                    self.rfile.read(length)
+                    raw_body = self.rfile.read(length)
+                    if not has_transfer_encoding and len(content_lengths) <= 1 and len(raw_body) == length:
+                        body_consumed = True
+                elif not has_transfer_encoding and len(content_lengths) <= 1:
+                    body_consumed = True
                 tmp_path = backup_journal()
                 try:
                     size = os.path.getsize(tmp_path)
@@ -941,6 +948,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header("Cache-Control", "private, no-store")
                     self.send_header("Content-Length", str(size))
+                    if not body_consumed:
+                        self.close_connection = True
+                        self.send_header("Connection", "close")
                     self.end_headers()
                     with open(tmp_path, "rb") as snapshot:
                         while True:
@@ -957,7 +967,10 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < length <= 262144:
                 raise Error(413, "Invalid request size")
             self.connection.settimeout(10)
-            data = json.loads(self.rfile.read(length))
+            raw_body = self.rfile.read(length)
+            if not has_transfer_encoding and len(content_lengths) <= 1 and len(raw_body) == length:
+                body_consumed = True
+            data = json.loads(raw_body)
             result = dispatch(self.path[1:], data, actor, grants, policy)
             body = json.dumps(result).encode()
             status = 200
@@ -975,6 +988,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Length", str(len(body)))
+        if not body_consumed:
+            self.close_connection = True
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
