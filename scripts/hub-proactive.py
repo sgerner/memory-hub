@@ -2,6 +2,7 @@
 """Reconcile the personal pilot on the existing event pump. Logs are content-free."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -49,6 +50,7 @@ INDEXED = {
     "renewals",
     "replies",
 }
+MAX_WORKERS = 4
 
 
 def query(statement):
@@ -100,6 +102,7 @@ def tick(home, *, now, sql=query, force=False, drafts=False, pump_ok=True, herme
             hub_replies.collect(home, now=now, sql=sql, dispatch=drafts)
         ],
     }
+    due = []
     for feeds, interval in INTERVALS.items():
         name = feeds[0]
         previous = min((coverage.get(feed, {}).get("checked", 0) for feed in feeds))
@@ -109,17 +112,36 @@ def tick(home, *, now, sql=query, force=False, drafts=False, pump_ok=True, herme
             interval = min(interval, 120)
         if not (force or disrupted or changed) and 0 <= stamp - previous < interval:
             continue
+        due.append((feeds, name, disrupted))
+
+    collected = {}
+    to_collect = [(feeds, name) for feeds, name, disrupted in due if not disrupted]
+    if to_collect:
+        with ThreadPoolExecutor(
+            max_workers=min(MAX_WORKERS, len(to_collect))
+        ) as pool:
+            futures = {name: pool.submit(collectors[name]) for _, name in to_collect}
+            for _, name in to_collect:
+                try:
+                    collected[name] = (futures[name].result(), None)
+                except Exception as exc:
+                    collected[name] = (None, type(exc).__name__)
+
+    for feeds, name, disrupted in due:
         updates = {}
         if not disrupted:
-            try:
-                snapshots = collectors[name]()
-                if len(snapshots) != len(feeds) or {
-                    s["feed"] for s in snapshots
-                } != set(feeds):
-                    raise ValueError
-                updates = {s["feed"]: s for s in snapshots}
-            except Exception as exc:
-                result["errors"][name] = type(exc).__name__
+            snapshots, error = collected[name]
+            if error is not None:
+                result["errors"][name] = error
+            else:
+                try:
+                    if len(snapshots) != len(feeds) or {
+                        s["feed"] for s in snapshots
+                    } != set(feeds):
+                        raise ValueError
+                    updates = {s["feed"]: s for s in snapshots}
+                except Exception as exc:
+                    result["errors"][name] = type(exc).__name__
         for feed in feeds:
             failure = dict(
                 feed=feed,
