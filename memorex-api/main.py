@@ -180,6 +180,9 @@ INTERNAL_METADATA_KEYS = [
     "embedding_attempts",
     "embedding_error",
 ]
+EMBEDDING_QUEUE_INDEX_PREDICATE_SQL = (
+    "(embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')"
+)
 ALLOWED_FILTER_OPERATORS = ("=", "!=", ">", ">=", "<", "<=", "in", "contains")
 DISALLOWED_FILTER_KEYS = {"id", "document", "document_tsv", "embedding", *INTERNAL_METADATA_KEYS}
 SAFE_METADATA_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
@@ -451,6 +454,19 @@ def rerank_candidates(
                 scored_index_set = set(exact_indices[:pool_size])
             else:
                 scored_index_set = set(exact_indices)
+                if grounding_applies:
+                    grounded_indices = [
+                        idx
+                        for idx, cand in enumerate(candidates)
+                        if idx not in scored_index_set and grounding_by_candidate[id(cand)][0]
+                    ]
+                    grounded_indices.sort(
+                        key=lambda idx: (-grounding_by_candidate[id(candidates[idx])][1], idx)
+                    )
+                    for idx in grounded_indices:
+                        if len(scored_index_set) >= pool_size:
+                            break
+                        scored_index_set.add(idx)
                 for idx in range(len(candidates)):
                     if len(scored_index_set) >= pool_size:
                         break
@@ -690,7 +706,7 @@ def ensure_vector_indexes():
                             (
                                 f"{table_name}_embedding_queue_id_idx",
                                 f"CREATE INDEX CONCURRENTLY {{name}} ON {table_name} (id DESC) "
-                                "WHERE (embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')",
+                                f"WHERE {EMBEDDING_QUEUE_INDEX_PREDICATE_SQL}",
                             )
                         )
                     if "needs_enrichment" in existing_cols:
@@ -1934,13 +1950,15 @@ def build_queue_status_query(
         existing_cols = tables_columns[table_name]
 
         if "embedding" in existing_cols:
-            embedding_conditions = ["embedding IS NULL"]
             if "embedding_status" in existing_cols:
-                embedding_conditions[0] = "(embedding IS NULL AND COALESCE(LOWER(embedding_status), 'pending') != 'failed')"
-                embedding_conditions.append(
-                    "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR LOWER(embedding_status) IS NULL)"
-                )
-            embedding_expr = f"(SELECT COUNT(*) FROM {table_name} WHERE {' OR '.join(embedding_conditions)})"
+                embedding_conditions = [
+                    "(embedding IS NULL AND COALESCE(LOWER(embedding_status), 'pending') != 'failed')",
+                    "(LOWER(embedding_status) IN ('pending', 'retry', 'processing') OR embedding_status IS NULL)",
+                ]
+                embedding_where = f"{EMBEDDING_QUEUE_INDEX_PREDICATE_SQL} AND ({' OR '.join(embedding_conditions)})"
+            else:
+                embedding_where = "embedding IS NULL"
+            embedding_expr = f"(SELECT COUNT(*) FROM {table_name} WHERE {embedding_where})"
         else:
             embedding_expr = "0"
 
@@ -4057,7 +4075,7 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                                     f"""
                                     SELECT id
                                     FROM {table_name}
-                                    WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s
+                                    WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s AND btrim(coalesce(message_id, ''), ' <>') <> ''
                                     ORDER BY id DESC
                                     LIMIT 1
                                     """,
@@ -5060,6 +5078,7 @@ def get_memories_endpoint(
     exclude_source: Optional[str] = None,
     exclude_retention: Optional[str] = None,
     project: Optional[str] = None,
+    has_scope: Optional[bool] = None,
     token: str = Depends(verify_token),
 ):
     try:
@@ -5175,6 +5194,18 @@ def get_memories_endpoint(
                 if exclude_retention is not None and "retention" in existing_cols:
                     where_clauses.append("(t.retention IS NULL OR t.retention != %s)")
                     where_vals.append(exclude_retention)
+                if has_scope is not None:
+                    scope_fields = [
+                        f"NULLIF(btrim(t.{key}), '')"
+                        for key in ("project", "repo", "repository")
+                        if key in existing_cols
+                    ]
+                    if has_scope:
+                        if not scope_fields:
+                            return {"success": True, "memories": []}
+                        where_clauses.append(f"COALESCE({', '.join(scope_fields)}) IS NOT NULL")
+                    elif scope_fields:
+                        where_clauses.append(f"COALESCE({', '.join(scope_fields)}) IS NULL")
                 metadata_where_sql, metadata_where_vals = build_metadata_where(
                     None,
                     None,

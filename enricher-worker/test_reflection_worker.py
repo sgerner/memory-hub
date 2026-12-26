@@ -302,6 +302,7 @@ def test_reflection_pass_drains_older_unreflected_rows_across_pages():
         "reflected": "false",
         "exclude_source": "reflection_worker",
         "exclude_retention": "ephemeral",
+        "has_scope": "true",
     }
     expected_synthesis_params = {
         "limit": 250,
@@ -326,6 +327,7 @@ def _filter_aware_page(store, params):
     source = params.get("source")
     exclude_source = params.get("exclude_source")
     exclude_retention = params.get("exclude_retention")
+    has_scope = params.get("has_scope")
     document_max_chars = params.get("document_max_chars")
 
     rows = []
@@ -346,6 +348,13 @@ def _filter_aware_page(store, params):
             continue
         if exclude_retention is not None and meta.get("retention") == exclude_retention:
             continue
+        if has_scope is not None:
+            scope_val = meta.get("project") or meta.get("repo") or meta.get("repository")
+            is_scoped = bool(scope_val and str(scope_val).strip())
+            if str(has_scope).lower() == "true" and not is_scoped:
+                continue
+            if str(has_scope).lower() == "false" and is_scoped:
+                continue
         doc = row.get("document", "")
         if document_max_chars is not None:
             doc = doc[: int(document_max_chars)]
@@ -840,4 +849,52 @@ def test_worker_loop_closes_http_session_on_shutdown():
     close_spy.assert_called_once()
     recreated = worker.get_http_session()
     assert isinstance(recreated, requests.Session)
+
+
+def test_reflection_pass_skips_unscoped_notes_and_bounds_page_scans():
+    # Only unscoped notes exist -> has_scope="true" returns empty on page 1 and skips synthesis_rows fetch.
+    unscoped_store = [
+        {"id": i, "document": f"personal note {i}", "metadata": {"kind": "note"}}
+        for i in range(600, 0, -1)
+    ]
+    get_calls = []
+
+    def fake_get_unscoped(url, params=None, headers=None, timeout=30):
+        get_calls.append(dict(params or {}))
+        return _mock_response(200, {"memories": _filter_aware_page(unscoped_store, params or {})})
+
+    with patch.object(worker.http_session, "get", side_effect=fake_get_unscoped):
+        asyncio.run(worker.reflection_pass())
+
+    assert len(get_calls) == 1
+    assert get_calls[0]["has_scope"] == "true"
+
+    # Large store of scoped unreflected notes + historical reflections -> bounded to MAX_CANDIDATE_PAGES + MAX_SYNTHESIS_DEDUP_PAGES.
+    large_store = (
+        [
+            {"id": 10000 + i, "document": f"note {i}", "metadata": {"project": f"proj-{i % 300}"}}
+            for i in range(1500)
+        ]
+        + [
+            {"id": i, "document": "s", "metadata": {"source": "reflection_worker", "related_to": '["99999"]'}}
+            for i in range(1000)
+        ]
+    )
+    bounded_calls = []
+
+    def fake_get_large(url, params=None, headers=None, timeout=30):
+        bounded_calls.append(dict(params or {}))
+        return _mock_response(200, {"memories": _filter_aware_page(large_store, params or {})})
+
+    with (
+        patch.object(worker.http_session, "get", side_effect=fake_get_large),
+        patch.object(worker, "synthesize_memories", AsyncMock(return_value=None)),
+    ):
+        asyncio.run(worker.reflection_pass())
+
+    candidate_calls = [c for c in bounded_calls if c.get("reflected") == "false"]
+    synthesis_calls = [c for c in bounded_calls if c.get("source") == "reflection_worker"]
+    assert len(candidate_calls) == worker.MAX_CANDIDATE_PAGES
+    assert len(synthesis_calls) == worker.MAX_SYNTHESIS_DEDUP_PAGES
+
 
