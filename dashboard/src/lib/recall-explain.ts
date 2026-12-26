@@ -125,6 +125,13 @@ const CATEGORY_LABELS: Record<string, string> = {
 	code: 'Code'
 };
 
+const RANKED_BY_LABELS: Record<string, string> = {
+	cross_encoder_recency: 'Cross-encoder + recency',
+	cross_encoder: 'Cross-encoder',
+	grounding_coverage: 'Grounding coverage',
+	hybrid: 'Hybrid'
+};
+
 const ALL_CATEGORY_KEYS = Object.keys(CATEGORY_LABELS);
 
 const DROP_SPECS: ReadonlyArray<{
@@ -185,6 +192,13 @@ function formatScoreThreshold(value: number): string {
 
 function clampBarWidth(ratio: number): number {
 	return Math.max(0, Math.min(100, ratio * 100));
+}
+
+function formatRankedBy(value: unknown): string | null {
+	if (typeof value !== 'string') return null;
+	const trimmed = value.trim();
+	if (!trimmed) return null;
+	return RANKED_BY_LABELS[trimmed.toLowerCase()] ?? trimmed;
 }
 
 function normalizeMatchSource(value: unknown, hasVectorDistance: boolean): string {
@@ -444,13 +458,14 @@ export function resolveRowScore(memory: RecallMemory): RowScoreSummary {
 		const barTone = matchedVia === 'lexical' ? 'muted' : 'primary';
 		const pinnedSuffix = explanation.exact_name_pinned === true ? ' · pinned' : '';
 
-		const rerank = isFiniteNumber(explanation.rerank_score) ? explanation.rerank_score : explanation.cross_encoder_score;
+		const hasRerankScore = isFiniteNumber(explanation.rerank_score);
+		const rerank = hasRerankScore ? explanation.rerank_score : explanation.cross_encoder_score;
 		if (isFiniteNumber(rerank)) {
 			return {
 				badge,
 				badgeTone,
 				label: `rerank ${rerank.toFixed(3)}${pinnedSuffix}`,
-				barWidth: clampBarWidth(rerank),
+				barWidth: hasRerankScore ? clampBarWidth(rerank) : null,
 				barTone
 			};
 		}
@@ -506,6 +521,7 @@ export function resolveRowScore(memory: RecallMemory): RowScoreSummary {
 }
 
 export function formatScoreBreakdown(explanation: HitExplanation): BreakdownMetric[] {
+	const hasRerankScore = isFiniteNumber(explanation.rerank_score);
 	const metrics: BreakdownMetric[] = [
 		{
 			label: 'Vector',
@@ -534,9 +550,26 @@ export function formatScoreBreakdown(explanation: HitExplanation): BreakdownMetr
 			value: isFiniteNumber(explanation.cross_encoder_score)
 				? explanation.cross_encoder_score.toFixed(3)
 				: '—',
-			highlight: isFiniteNumber(explanation.cross_encoder_score)
+			highlight: !hasRerankScore && isFiniteNumber(explanation.cross_encoder_score)
 		}
 	];
+
+	if (hasRerankScore) {
+		metrics.push({
+			label: 'Rerank',
+			value: (explanation.rerank_score as number).toFixed(3),
+			highlight: true
+		});
+	}
+
+	const rankedByLabel = formatRankedBy(explanation.ranked_by);
+	if (rankedByLabel !== null) {
+		metrics.push({
+			label: 'Ranked by',
+			value: rankedByLabel,
+			highlight: false
+		});
+	}
 
 	const hasGrounded = typeof explanation.grounded === 'boolean';
 	const hasCoverage = isFiniteNumber(explanation.grounding_coverage);

@@ -121,7 +121,7 @@ test("textOutput renders row.explanation, top-level explanation, and incomplete 
   );
   assert.equal(
     lines[3],
-    "[explain: reranker_applied, lexical_timed_out; dropped: inactive=2, below_min_score=1]",
+    "[explain: reranker_applied, lexical_timed_out; dropped: inactive=2, below_min_score=1; latency=43ms]",
   );
 
   const emptyPartial = await render({
@@ -1004,7 +1004,7 @@ test("render compacts explanation.focus in two stages under tight --max-tokens b
 
   // Text mode stage 2: drops focus and scope from explanation footer under tight budget.
   const fullTextFooter = [
-    "[explain: reranker_applied; dropped: inactive=1, token_budget=2; min_score=0.5; focus: selected=0/5, bytes=0/1200, depth_cap=3 (dropped: lexical_mismatch=2)]",
+    "[explain: reranker_applied; dropped: inactive=1, token_budget=2; min_score=0.5, profile=personal; focus: selected=0/5, bytes=0/1200, depth_cap=3 (dropped: lexical_mismatch=2)]",
     "[truncated: omitted=2]",
   ].join("\n");
   const compactedTextFooter = [
@@ -1552,4 +1552,141 @@ test("textOutput prints indented diff lines and [diff clipped] for history items
 test("history text marks a clipped source even when no diff lines are visible", async () => {
   const output = await render({ items: [{ category: "agent", id: "2", summary: "same prefix", diff_clipped: true }] }, "text");
   assert.match(output, /\[diff clipped\]/);
+});
+
+test("textOutput renders active explanation.scope fields and latency_ms and suppresses empty/invalid values", async () => {
+  const sampleHit = {
+    category: "code",
+    id: 77,
+    summary: "Keep schema migrations reversible.",
+    explanation: { matched_via: "hybrid", ranked_by: "cross_encoder_recency", rerank_score: 0.812 },
+  };
+
+  const fullScope = await render({
+    results: [sampleHit],
+    explanation: {
+      reranker_applied: true,
+      latency_ms: 84.6,
+      scope: {
+        profile: "coding",
+        categories: ["agent", "code", "agent", "  "],
+        project: "memory-hub",
+        include_inactive: true,
+        min_score: 0.6,
+        effective_min_score: 0.39,
+        filters: [
+          { key: "tag", op: "=", value: "ops" },
+          { key: "importance", op: ">=", value: 0.8 },
+          { key: "source", op: "in", value: ["ci", "manual"] },
+          { key: "", op: "=", value: "ignored" },
+        ],
+        metadata: {
+          env: "prod",
+          owner: "platform",
+          empty: "   ",
+          nil: null,
+        },
+      },
+      dropped: { inactive: 1 },
+    },
+  }, "text");
+  assert.equal(
+    fullScope.split("\n").at(-1),
+    "[explain: reranker_applied; dropped: inactive=1; min_score=0.6 (effective=0.39), profile=coding, categories=agent,code, project=memory-hub, include_inactive=true, filters=tag=ops,importance>=0.8,source in [ci,manual], metadata=env=prod,owner=platform; latency=85ms]",
+  );
+
+  // Record-shaped filters and sub-millisecond / zero latency_ms
+  const recordFilters = await render({
+    results: [sampleHit],
+    explanation: {
+      latency_ms: 0.4,
+      scope: {
+        profile: "personal",
+        include_inactive: false,
+        filters: { topic: "infra", empty: "" },
+      },
+    },
+  }, "text");
+  assert.equal(
+    recordFilters.split("\n").at(-1),
+    "[explain: profile=personal, filters=topic=infra; latency=0.4ms]",
+  );
+
+  const zeroLatency = await render({
+    results: [sampleHit],
+    explanation: { latency_ms: 0 },
+  }, "text");
+  assert.equal(zeroLatency.split("\n").at(-1), "[explain: latency=0ms]");
+
+  // Empty/invalid scope fields and negative/non-finite latency_ms suppress footer completely
+  for (const explanation of [
+    { scope: {} },
+    {
+      latency_ms: -5,
+      scope: {
+        profile: "   ",
+        categories: ["", null, "  "],
+        project: null,
+        include_inactive: false,
+        filters: [],
+        metadata: {},
+        min_score: 0,
+      },
+    },
+    {
+      latency_ms: Number.NaN,
+      scope: {
+        filters: [{ key: "tag", op: "=", value: "" }, null],
+        metadata: { a: null, b: undefined },
+      },
+    },
+    { latency_ms: Number.POSITIVE_INFINITY },
+  ]) {
+    const omitted = await render({ results: [sampleHit], explanation }, "text");
+    assert.doesNotMatch(omitted, /\[explain:/);
+  }
+});
+
+test("render stage-2 compaction strips rich explanation.scope metadata from text footer under tight budget", async () => {
+  const makeEnvelope = () => ({
+    results: [
+      { category: "agent", id: 1, summary: "Keep database migrations scripted and reversible." },
+      { category: "code", id: 2, summary: "Verify rollback paths in staging before deploying." },
+    ],
+    explanation: {
+      reranker_applied: true,
+      latency_ms: 24,
+      scope: {
+        profile: "coding",
+        categories: ["agent", "code"],
+        project: "memory-hub",
+        include_inactive: true,
+        min_score: 0.6,
+        filters: [{ key: "tag", op: "=", value: "ops" }],
+        metadata: { env: "prod" },
+      },
+      dropped: { inactive: 1 },
+    },
+  });
+
+  const fullFooterText = [
+    "[explain: reranker_applied; dropped: inactive=1, token_budget=2; min_score=0.6, profile=coding, categories=agent,code, project=memory-hub, include_inactive=true, filters=tag=ops, metadata=env=prod; latency=24ms]",
+    "[truncated: omitted=2]",
+  ].join("\n");
+  const compactedFooterText = [
+    "[explain: reranker_applied, compacted; dropped: inactive=1, token_budget=2; latency=24ms]",
+    "[truncated: omitted=2]",
+  ].join("\n");
+  const fullTokens = countTokens(fullFooterText + "\n", { disallowedSpecial: new Set() });
+  const compactedTokens = countTokens(compactedFooterText + "\n", { disallowedSpecial: new Set() });
+  assert.ok(compactedTokens < fullTokens);
+
+  const exactCompacted = await render(makeEnvelope(), "text", compactedTokens);
+  assert.ok(countTokens(exactCompacted + "\n", { disallowedSpecial: new Set() }) <= compactedTokens);
+  assert.equal(exactCompacted, compactedFooterText);
+
+  const compactedWithRoom = await render(makeEnvelope(), "text", fullTokens - 1);
+  assert.ok(countTokens(compactedWithRoom + "\n", { disallowedSpecial: new Set() }) <= fullTokens - 1);
+  assert.match(compactedWithRoom, /\[explain: reranker_applied, compacted; dropped: inactive=1.*; latency=24ms\]/);
+  assert.doesNotMatch(compactedWithRoom, /profile=|categories=|filters=|metadata=|min_score=/);
 });
