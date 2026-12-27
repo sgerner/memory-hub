@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -389,3 +390,211 @@ def test_snapshot_writes_utc_metadata_and_restore_preserves_it(tmp_path):
     secret.write_text('{"created_at":"2026-11-23T14:00:00Z"}')
     (backup / "metadata.json").symlink_to(secret)
     assert _run_backup("restore", backup, tmp_path / "symlink-restored").returncode != 0
+
+
+def _load_backup_module():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("backup_personal_state", BACKUP_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_backup_never_publishes_a_short_write(tmp_path, monkeypatch):
+    mod = _load_backup_module()
+    state = tmp_path / "state"
+    _create_state(state)
+    real_open = Path.open
+
+    class ShortWriter:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.stream.close()
+
+        def write(self, data):
+            self.stream.write(data[:-1])
+            return len(data)
+
+    def short_open(path, mode="r", *args, **kwargs):
+        stream = real_open(path, mode, *args, **kwargs)
+        return ShortWriter(stream) if mode == "wb" and path.name == "notes.md" else stream
+
+    monkeypatch.setattr(Path, "open", short_open)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    with pytest.raises(ValueError, match="checksum"):
+        mod.snapshot(state, stage, None)
+
+
+def test_restore_never_publishes_a_short_write(tmp_path, monkeypatch):
+    mod = _load_backup_module()
+    state = tmp_path / "state"
+    _create_state(state)
+    backup = tmp_path / "backup"
+    assert _run_backup("backup", state, backup).returncode == 0
+    real_copy = shutil.copyfile
+
+    def short_copy(src, dst):
+        real_copy(src, dst)
+        if Path(dst).name == "notes.md":
+            Path(dst).write_bytes(Path(dst).read_bytes()[:-1])
+
+    monkeypatch.setattr(mod.shutil, "copyfile", short_copy)
+    target = tmp_path / "restored"
+    monkeypatch.setattr(sys, "argv", ["backup", "restore", str(backup), str(target)])
+    with pytest.raises(ValueError, match="checksum"):
+        mod.main()
+    assert not target.exists()
+
+
+def test_restore_rejects_corrupted_workspace_file_and_cleans_up(tmp_path):
+    state = tmp_path / "state"
+    _create_state(state)
+    backup = tmp_path / "backup"
+    assert _run_backup("backup", state, backup).returncode == 0
+
+    (backup / "files" / "notes.md").write_text("corrupted")
+    target = tmp_path / "restored"
+    assert _run_backup("restore", backup, target).returncode != 0
+    assert not target.exists()
+    assert _run_backup("verify", backup).returncode != 0
+
+
+def test_backup_and_restore_reject_corrupted_sqlite_database(tmp_path):
+    import hashlib
+    import json
+
+    # 1) Corrupted SQLite file in source state fails backup.
+    bad_state = tmp_path / "bad-state"
+    (bad_state / "files").mkdir(parents=True)
+    (bad_state / "files" / "notes.md").write_text("ok")
+    (bad_state / "activity.sqlite").write_bytes(b"not a valid sqlite database")
+    bad_backup = tmp_path / "bad-backup"
+    assert _run_backup("backup", bad_state, bad_backup).returncode != 0
+    assert not bad_backup.exists()
+
+    # 2) Corrupted SQLite file inside a snapshot fails restore even if manifest digest matches.
+    state = tmp_path / "good-state"
+    _create_state(state)
+    snap = tmp_path / "snap"
+    assert _run_backup("backup", state, snap).returncode == 0
+
+    corrupt_bytes = bytearray((snap / "activity.sqlite").read_bytes())
+    # Corrupt the last page bytes so SQLite opens the file but PRAGMA integrity_check fails.
+    for idx in range(len(corrupt_bytes) - 64, len(corrupt_bytes)):
+        corrupt_bytes[idx] ^= 0xFF
+    (snap / "activity.sqlite").write_bytes(bytes(corrupt_bytes))
+    manifest = json.loads((snap / "manifest.json").read_text())
+    manifest["activity.sqlite"] = hashlib.sha256(bytes(corrupt_bytes)).hexdigest()
+    (snap / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
+
+    target = tmp_path / "restored-corrupt-db"
+    assert _run_backup("restore", snap, target).returncode != 0
+    assert not target.exists()
+    assert _run_backup("verify", snap).returncode != 0
+
+
+@pytest.mark.parametrize(
+    "tamper_manifest",
+    [
+        lambda m: "{not-json",
+        lambda m: "[]",
+        lambda m: '{"files/notes.md": "' + m["files/notes.md"] + '"}',
+        lambda m: '{'
+        + f'"activity.sqlite": "{m["activity.sqlite"]}", "../escape": "{m["files/notes.md"]}"'
+        + "}",
+        lambda m: '{'
+        + f'"activity.sqlite": "{m["activity.sqlite"]}", "files/.hidden": "{m["files/notes.md"]}"'
+        + "}",
+        lambda m: '{'
+        + f'"activity.sqlite": "{m["activity.sqlite"]}", "private": "{m["files/notes.md"]}"'
+        + "}",
+        lambda m: '{'
+        + f'"activity.sqlite": "{"0" * 64}", "files/notes.md": "{m["files/notes.md"]}"'
+        + "}",
+    ],
+)
+def test_restore_and_verify_reject_tampered_manifest(tmp_path, tamper_manifest):
+    import json
+
+    state = tmp_path / "state"
+    _create_state(state)
+    snap = tmp_path / "snap"
+    assert _run_backup("backup", state, snap).returncode == 0
+
+    manifest = json.loads((snap / "manifest.json").read_text())
+    (snap / "manifest.json").write_text(tamper_manifest(manifest))
+
+    target = tmp_path / "restored"
+    assert _run_backup("restore", snap, target).returncode != 0
+    assert not target.exists()
+    assert _run_backup("verify", snap).returncode != 0
+
+
+def test_backup_and_restore_reject_symlinks_and_hardlinks(tmp_path):
+    # Backup rejects hardlinked workspace file and hardlinked/symlinked database.
+    state_hl_file = tmp_path / "state-hl-file"
+    _create_state(state_hl_file)
+    os.link(state_hl_file / "files" / "notes.md", tmp_path / "extra-link-notes.md")
+    assert _run_backup("backup", state_hl_file, tmp_path / "snap-hl-file").returncode != 0
+
+    state_hl_db = tmp_path / "state-hl-db"
+    _create_state(state_hl_db)
+    os.link(state_hl_db / "activity.sqlite", tmp_path / "extra-link-activity.sqlite")
+    assert _run_backup("backup", state_hl_db, tmp_path / "snap-hl-db").returncode != 0
+
+    state_sym_db = tmp_path / "state-sym-db"
+    _create_state(state_sym_db)
+    real_db = tmp_path / "real-activity.sqlite"
+    (state_sym_db / "activity.sqlite").rename(real_db)
+    (state_sym_db / "activity.sqlite").symlink_to(real_db)
+    assert _run_backup("backup", state_sym_db, tmp_path / "snap-sym-db").returncode != 0
+
+    # Restore rejects symlinked/hardlinked manifest, snapshot entry, and files dir.
+    state = tmp_path / "state"
+    _create_state(state)
+    base_snap = tmp_path / "base-snap"
+    assert _run_backup("backup", state, base_snap).returncode == 0
+
+    # Symlinked snapshot entry
+    sym_entry_snap = tmp_path / "sym-entry-snap"
+    assert _run_backup("restore", base_snap, sym_entry_snap).returncode == 0
+    ext_file = tmp_path / "ext-notes.md"
+    (sym_entry_snap / "files" / "notes.md").rename(ext_file)
+    (sym_entry_snap / "files" / "notes.md").symlink_to(ext_file)
+    assert _run_backup("restore", sym_entry_snap, tmp_path / "r-sym-entry").returncode != 0
+
+    # Hardlinked snapshot entry
+    hl_entry_snap = tmp_path / "hl-entry-snap"
+    assert _run_backup("restore", base_snap, hl_entry_snap).returncode == 0
+    os.link(hl_entry_snap / "files" / "notes.md", tmp_path / "hl-notes.md")
+    assert _run_backup("restore", hl_entry_snap, tmp_path / "r-hl-entry").returncode != 0
+
+    # Symlinked manifest.json
+    sym_manifest_snap = tmp_path / "sym-manifest-snap"
+    assert _run_backup("restore", base_snap, sym_manifest_snap).returncode == 0
+    ext_manifest = tmp_path / "ext-manifest.json"
+    (sym_manifest_snap / "manifest.json").rename(ext_manifest)
+    (sym_manifest_snap / "manifest.json").symlink_to(ext_manifest)
+    assert _run_backup("restore", sym_manifest_snap, tmp_path / "r-sym-manifest").returncode != 0
+
+    # Hardlinked manifest.json
+    hl_manifest_snap = tmp_path / "hl-manifest-snap"
+    assert _run_backup("restore", base_snap, hl_manifest_snap).returncode == 0
+    os.link(hl_manifest_snap / "manifest.json", tmp_path / "hl-manifest.json")
+    assert _run_backup("restore", hl_manifest_snap, tmp_path / "r-hl-manifest").returncode != 0
+
+    # Symlinked files/ directory inside snapshot
+    sym_dir_snap = tmp_path / "sym-dir-snap"
+    assert _run_backup("restore", base_snap, sym_dir_snap).returncode == 0
+    ext_files_dir = tmp_path / "ext-files-dir"
+    (sym_dir_snap / "files").rename(ext_files_dir)
+    (sym_dir_snap / "files").symlink_to(ext_files_dir)
+    assert _run_backup("restore", sym_dir_snap, tmp_path / "r-sym-dir").returncode != 0
+

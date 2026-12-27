@@ -10,7 +10,7 @@ import time
 import requests
 from requests.adapters import HTTPAdapter
 
-from prune_notes import HOOK_SOURCES, is_status_report
+from prune_notes import HOOK_SOURCES, is_status_report, is_status_report_candidate
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -107,6 +107,8 @@ def get_memories(
     exclude_retention=None,
     has_scope=None,
     document_max_chars=1000,
+    include_document=True,
+    ids=None,
     session=None,
 ):
     active_session = session or get_http_session()
@@ -119,8 +121,12 @@ def get_memories(
 
     for _ in range(page_cap):
         params = {"limit": page_size, "include_inactive": "false"}
-        if document_max_chars is not None:
+        if not include_document:
+            params["include_document"] = "false"
+        elif document_max_chars is not None:
             params["document_max_chars"] = document_max_chars
+        if ids:
+            params["ids"] = ",".join(str(item) for item in ids)
         if reflected is not None:
             params["reflected"] = reflected
         if source is not None:
@@ -432,30 +438,48 @@ def prune_status_notes():
     now = time.time()
     archived = 0
     for source in HOOK_SOURCES:
-        memories, _ = get_memories("agent", source=source, document_max_chars=None)
-        for memory in memories:
-            if not is_status_report(memory, now):
-                continue
-            try:
-                get_http_session().post(
-                    f"{AGENTMEMORY_URL}/update",
-                    json={
-                        "id": str(memory["id"]),
-                        "category": "agent",
-                        "metadata": {
-                            "lifecycle_status": "archived",
-                            "archived_at": datetime.now(timezone.utc).isoformat(),
-                            "archive_reason": "Automatic note that only reports finished work",
-                            "archived_by": "memory-pruner",
-                            "modified_by": "memory-pruner",
-                        },
-                    },
-                    headers={"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"},
-                    timeout=30,
-                ).raise_for_status()
-                archived += 1
-            except requests.RequestException as exc:
-                logger.warning("Could not archive memory %s: %s", memory["id"], type(exc).__name__)
+        cursor = None
+        # One page at a time: screen on metadata, then load only the candidates' documents.
+        for _ in range(MAX_MEMORY_PAGES):
+            page, cursor = get_memories(
+                "agent",
+                max_pages=1,
+                before_id=cursor,
+                source=source,
+                exclude_retention="durable",
+                include_document=False,
+            )
+            candidate_ids = [memory["id"] for memory in page if is_status_report_candidate(memory, now)]
+            if candidate_ids:
+                # At most one page of IDs, so a single request returns all of them.
+                full_memories, _ = get_memories(
+                    "agent", ids=candidate_ids, max_pages=1, document_max_chars=None
+                )
+                for memory in full_memories:
+                    if not is_status_report(memory, now):
+                        continue
+                    try:
+                        get_http_session().post(
+                            f"{AGENTMEMORY_URL}/update",
+                            json={
+                                "id": str(memory["id"]),
+                                "category": "agent",
+                                "metadata": {
+                                    "lifecycle_status": "archived",
+                                    "archived_at": datetime.now(timezone.utc).isoformat(),
+                                    "archive_reason": "Automatic note that only reports finished work",
+                                    "archived_by": "memory-pruner",
+                                    "modified_by": "memory-pruner",
+                                },
+                            },
+                            headers={"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"},
+                            timeout=30,
+                        ).raise_for_status()
+                        archived += 1
+                    except requests.RequestException as exc:
+                        logger.warning("Could not archive memory %s: %s", memory["id"], type(exc).__name__)
+            if cursor is None:
+                break
     logger.info("Archived %d automatic status notes", archived)
     return archived
 
