@@ -1396,3 +1396,32 @@ def test_combine_and_rerank_multi_backfill_unused_slots_flow_to_top_hybrid_hits(
         assert "_category_backfill" not in cand
 
 
+def test_rerank_backfill_reservation_is_capped_at_half_across_grounding_tiers():
+    # Grounded backfill uses the whole reservation; the ungrounded tier must not
+    # reserve a second share on top of it.
+    def rows(prefix, count, document, backfill):
+        return [
+            {"category": "agent", "id": f"{prefix}{i}", "document": f"{prefix} {document}",
+             "_category_backfill": backfill}
+            for i in range(count)
+        ]
+
+    candidates = (
+        rows("primary-grounded", 2, RELEVANT_DOC, False)
+        + rows("primary-other", 30, UNRELATED_DOC, False)
+        + rows("backfill-grounded", 10, RELEVANT_DOC, True)
+        + rows("backfill-other", 10, UNRELATED_DOC, True)
+    )
+    captured: dict = {}
+    with (
+        mock.patch.object(main, "reranker_model", _make_fake_st_cross_encoder(captured)),
+        mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 20),
+    ):
+        main.rerank_candidates(QUERY, candidates, limit=10)
+
+    scored = [doc.split()[0] for _, doc in captured["pairs"]]
+    assert len(scored) == 20
+    assert scored.count("backfill-grounded") == 10
+    assert scored.count("backfill-other") == 0
+    assert scored.count("primary-grounded") == 2
+    assert scored.count("primary-other") == 8

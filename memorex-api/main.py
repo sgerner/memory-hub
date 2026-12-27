@@ -486,60 +486,26 @@ def rerank_candidates(
         pool_size = max(limit, RERANKER_MAX_CANDIDATES)
         if is_sentence_transformers and len(candidates) > pool_size:
             exact_indices = [idx for idx, cand in enumerate(candidates) if cand.get("_exact_name")]
-            if len(exact_indices) >= pool_size:
-                scored_index_set = set(exact_indices[:pool_size])
-            else:
-                scored_index_set = set(exact_indices)
-                if grounding_applies:
-                    remaining = pool_size - len(scored_index_set)
-                    grounded_backfill_indices = [
-                        idx
-                        for idx, cand in enumerate(candidates)
-                        if idx not in scored_index_set
-                        and cand.get("_category_backfill")
-                        and grounding_by_candidate[id(cand)][0]
-                    ]
-                    grounded_backfill_indices.sort(
-                        key=lambda idx: (-grounding_by_candidate[id(candidates[idx])][1], idx)
-                    )
-                    grounded_primary_indices = [
-                        idx
-                        for idx, cand in enumerate(candidates)
-                        if idx not in scored_index_set
-                        and not cand.get("_category_backfill")
-                        and grounding_by_candidate[id(cand)][0]
-                    ]
-                    grounded_primary_indices.sort(
-                        key=lambda idx: (-grounding_by_candidate[id(candidates[idx])][1], idx)
-                    )
-                    backfill_grounded_budget = remaining // 2
-                    for idx in grounded_backfill_indices[:backfill_grounded_budget]:
-                        if len(scored_index_set) >= pool_size:
-                            break
-                        scored_index_set.add(idx)
-                    for idx in grounded_primary_indices:
-                        if len(scored_index_set) >= pool_size:
-                            break
-                        scored_index_set.add(idx)
-                    for idx in grounded_backfill_indices[backfill_grounded_budget:]:
-                        if len(scored_index_set) >= pool_size:
-                            break
-                        scored_index_set.add(idx)
-                remaining_after_tier2 = pool_size - len(scored_index_set)
-                if remaining_after_tier2 > 0:
-                    backfill_budget = remaining_after_tier2 // 2
-                    if backfill_budget > 0:
-                        backfill_indices = [
-                            idx
-                            for idx, cand in enumerate(candidates)
-                            if idx not in scored_index_set and cand.get("_category_backfill")
-                        ]
-                        for idx in backfill_indices[:backfill_budget]:
-                            scored_index_set.add(idx)
-                    for idx in range(len(candidates)):
-                        if len(scored_index_set) >= pool_size:
-                            break
-                        scored_index_set.add(idx)
+            scored_index_set = set(exact_indices[:pool_size])
+            rest = [idx for idx in range(len(candidates)) if idx not in scored_index_set]
+            tiers = [rest]
+            if grounding_applies:
+                coverage = {idx: grounding_by_candidate[id(candidates[idx])] for idx in rest}
+                grounded = [idx for idx in rest if coverage[idx][0]]
+                grounded.sort(key=lambda idx: -coverage[idx][1])
+                tiers = [grounded, [idx for idx in rest if not coverage[idx][0]]]
+            # Multi-category backfill rows sit after every primary row, so reserve
+            # them a share of each tier, at most half the open slots overall.
+            backfill_quota = (pool_size - len(scored_index_set)) // 2
+            for tier in tiers:
+                backfill = [idx for idx in tier if candidates[idx].get("_category_backfill")]
+                primary = [idx for idx in tier if not candidates[idx].get("_category_backfill")]
+                open_slots = pool_size - len(scored_index_set)
+                reserved = max(0, min(open_slots // 2, backfill_quota))
+                for idx in (backfill[:reserved] + primary + backfill[reserved:])[:open_slots]:
+                    scored_index_set.add(idx)
+                    if candidates[idx].get("_category_backfill"):
+                        backfill_quota -= 1
             scored_candidates = [
                 candidates[idx] for idx in range(len(candidates)) if idx in scored_index_set
             ]
