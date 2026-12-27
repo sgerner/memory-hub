@@ -112,7 +112,7 @@ const RECALL_OPTIONS = [
   "filter-json",
 ];
 
-const COMMAND_OPTIONS = Object.freeze({
+export const COMMAND_OPTIONS = Object.freeze({
   capabilities: new Set(["format", "json"]),
   agent: new Set(["format", "json", "args-json"]),
   batch: new Set(["format", "json", "input-json"]),

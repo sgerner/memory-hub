@@ -5,11 +5,13 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { runExtra, EXTRA_READ_ONLY } from "../bin/extra.js";
-import { inferredProject, resetInferredProjectCache } from "../bin/memorex.js";
+import { COMMAND_OPTIONS, inferredProject, resetInferredProjectCache } from "../bin/memorex.js";
 
 const execFileAsync = promisify(execFile);
+const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../bin/memorex.js");
 
 async function fixture(t) {
   const calls = [];
@@ -34,6 +36,7 @@ test("capabilities provides local memory command inventory without a personal to
   const output = await runExtra("capabilities");
   assert.equal(output.handled, true);
   assert.ok(output.result.memory.commands.includes("recall"));
+  assert.ok(output.result.memory.commands.includes("related"));
   assert.equal(output.result.personal, undefined);
 });
 
@@ -78,6 +81,7 @@ test("batch accepts bounded read-only memory and personal calls", async (t) => {
   assert.equal(calls.length, 1);
   await assert.rejects(runExtra("batch", [], { "input-json": JSON.stringify([["store", "secret"]]) }, async () => ({})), /not read-only/);
   assert.ok(EXTRA_READ_ONLY.memory.includes("history"));
+  assert.ok(EXTRA_READ_ONLY.memory.includes("related"));
   await assert.rejects(runExtra("batch", [], { "input-json": JSON.stringify([{ tool: "work", action: "create", args: {} }]) }), /not an approved read-only/);
 });
 
@@ -339,4 +343,178 @@ test("inferredProject falls back to git for worktree .git pointer files", async 
 
   resetInferredProjectCache();
   assert.equal(inferredProject(wtDir), "feature-branch");
+});
+
+test("COMMAND_OPTIONS stays in parity with EXTRA_READ_ONLY.memory and capabilities writeCommands", async () => {
+  process.env.MEMOREX_OFFLINE = "0";
+  delete process.env.HUB_AGENT_TOKEN;
+  delete process.env.HUB_AGENT_URL;
+
+  const output = await runExtra("capabilities");
+  const readCommands = output.result.memory.commands;
+  const writeCommands = output.result.memory.writeCommands;
+  const metaCommands = ["capabilities", "agent", "batch", "offline"];
+
+  assert.deepEqual(readCommands, EXTRA_READ_ONLY.memory);
+  assert.ok(readCommands.includes("related"));
+
+  const readSet = new Set(readCommands);
+  const writeSet = new Set(writeCommands);
+  const metaSet = new Set(metaCommands);
+
+  for (const cmd of readSet) {
+    assert.ok(!writeSet.has(cmd), `command ${cmd} should not be in both read and write lists`);
+    assert.ok(!metaSet.has(cmd), `command ${cmd} should not be in both read and meta lists`);
+  }
+  for (const cmd of writeSet) {
+    assert.ok(!metaSet.has(cmd), `command ${cmd} should not be in both write and meta lists`);
+  }
+
+  const allClassified = [...readSet, ...writeSet, ...metaSet].sort();
+  const allRegistered = Object.keys(COMMAND_OPTIONS).sort();
+  assert.deepEqual(allClassified, allRegistered);
+});
+
+test("CLI capabilities lists related and batch executes related with options and max-tokens", async (t) => {
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push({ method: req.method, url: req.url, authorization: req.headers.authorization });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      requested: { category: "agent", id: "42" },
+      related_to: [
+        { category: "code", id: "7", document: "Rotation helper", lifecycle_status: "active" },
+        { category: "agent", id: "8", inactive: true },
+      ],
+      referenced_by: [
+        { category: "agent", id: "55", document: "Follow-up ADR", lifecycle_status: "active" },
+      ],
+      truncated: false,
+    }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+
+  const env = {
+    ...process.env,
+    MEMOREX_URL: `http://127.0.0.1:${server.address().port}`,
+    MEMOREX_TOKEN: "test-token",
+    MEMOREX_OFFLINE: "0",
+  };
+  delete env.HUB_AGENT_TOKEN;
+  delete env.HUB_AGENT_URL;
+
+  const capOut = await execFileAsync(process.execPath, [cliPath, "capabilities", "--json"], { env });
+  const capJson = JSON.parse(capOut.stdout);
+  assert.ok(capJson.memory.commands.includes("related"));
+
+  const batchInput = JSON.stringify([
+    ["related", "agent", "42", "--limit", "5", "--inactive", "--max-tokens", "500"],
+  ]);
+  const batchOut = await execFileAsync(
+    process.execPath,
+    [cliPath, "batch", "--input-json", batchInput],
+    { env },
+  );
+  const batchJson = JSON.parse(batchOut.stdout);
+  assert.equal(batchJson.count, 1);
+  assert.equal(batchJson.results[0].index, 1);
+  assert.deepEqual(batchJson.results[0].result.requested, { category: "agent", id: "42" });
+  assert.equal(batchJson.results[0].result.related_to.length, 2);
+  assert.deepEqual(requests, [{
+    method: "GET",
+    url: "/v1/memories/agent/42/related?limit=5&include_inactive=true",
+    authorization: "Bearer test-token",
+  }]);
+
+  // Tight --max-tokens budget rejects oversized non-list related response.
+  const tightInput = JSON.stringify([
+    ["related", "agent", "42", "--max-tokens", "5"],
+  ]);
+  await assert.rejects(
+    execFileAsync(process.execPath, [cliPath, "batch", "--input-json", tightInput], { env }),
+    (err) => err.code === 1 && /response exceeds --max-tokens/.test(err.stderr),
+  );
+});
+
+test("batched related still rejects credential overrides and batch-only output flags", async (t) => {
+  let requestCount = 0;
+  const server = createServer((_req, res) => {
+    requestCount += 1;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end("{}");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+
+  const env = {
+    ...process.env,
+    MEMOREX_URL: `http://127.0.0.1:${server.address().port}`,
+    MEMOREX_TOKEN: "test-token",
+    MEMOREX_OFFLINE: "0",
+  };
+
+  for (const args of [
+    ["related", "agent", "42", "--url", "http://127.0.0.1:9999"],
+    ["related", "agent", "42", "--token", "other-token"],
+    ["related", "agent", "42", "--mail-token", "other-mail-token"],
+  ]) {
+    await assert.rejects(
+      execFileAsync(process.execPath, [cliPath, "batch", "--input-json", JSON.stringify([args])], { env }),
+      (err) => err.code === 1 && /cannot override gateway credentials or URLs/.test(err.stderr),
+    );
+  }
+
+  for (const args of [
+    ["related", "agent", "42", "--format", "text"],
+    ["related", "agent", "42", "--json"],
+  ]) {
+    await assert.rejects(
+      execFileAsync(process.execPath, [cliPath, "batch", "--input-json", JSON.stringify([args])], { env }),
+      (err) => err.code === 1 && /set format and agent profile on the batch command/.test(err.stderr),
+    );
+  }
+
+  assert.equal(requestCount, 0);
+});
+
+test("offline mode still lists related in capabilities and rejects uncached batched related without network", async (t) => {
+  let requestCount = 0;
+  const server = createServer((_req, res) => {
+    requestCount += 1;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end("{}");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const cacheDir = await mkdtemp(path.join(os.tmpdir(), "memorex-offline-related-"));
+  t.after(async () => {
+    server.close();
+    await rm(cacheDir, { recursive: true, force: true });
+  });
+
+  const env = {
+    ...process.env,
+    MEMOREX_URL: `http://127.0.0.1:${server.address().port}`,
+    MEMOREX_TOKEN: "test-token",
+    MEMOREX_OFFLINE: "1",
+    MEMOREX_CACHE_DIR: cacheDir,
+    MEMOREX_CACHE_TTL_SEC: "60",
+  };
+  delete env.HUB_AGENT_TOKEN;
+  delete env.HUB_AGENT_URL;
+
+  const capOut = await execFileAsync(process.execPath, [cliPath, "capabilities", "--json"], { env });
+  const capJson = JSON.parse(capOut.stdout);
+  assert.ok(capJson.memory.commands.includes("related"));
+  assert.equal(capJson.personal.offline, true);
+
+  await assert.rejects(
+    execFileAsync(
+      process.execPath,
+      [cliPath, "batch", "--input-json", JSON.stringify([["related", "agent", "42"]])],
+      { env },
+    ),
+    (err) => err.code === 1 && /no eligible cached result or store operation; no network request was made/.test(err.stderr),
+  );
+  assert.equal(requestCount, 0);
 });

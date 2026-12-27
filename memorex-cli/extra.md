@@ -31,4 +31,4 @@ memorex batch --input-json '[
 
 The batch runner has an explicit read-only allowlist. It rejects memory writes and personal actions such as work creation, feedback, file writes, and mail changes. Batches contain at most ten calls, and combined results are capped at 2 MiB. A JSON array can also be piped to stdin.
 
-Memory batch entries support `health`, `ready`, `overview`, `queue`, `recall`, `context`, `list`, `get`, `read`, `thread`, `open`, and `history`. Personal batch entries support knowledge search/read/open/thread, work brief/list/get/history, files list/read, operations ready/queue/usage, and mail accounts/list/history/preview. The gateway remains responsible for permissions.
+Memory batch entries support `health`, `ready`, `overview`, `queue`, `recall`, `context`, `recent`, `list`, `get`, `read`, `thread`, `open`, `history`, and `related`. Personal batch entries support knowledge search/read/open/thread, work brief/list/get/history, files list/read, operations ready/queue/usage, and mail accounts/list/history/preview. The gateway remains responsible for permissions.
