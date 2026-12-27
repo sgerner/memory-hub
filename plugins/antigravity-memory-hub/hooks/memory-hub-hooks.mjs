@@ -698,7 +698,13 @@ function loadEnvFile() {
     const output = execFileSync('bash', ['-c', script, '_', file], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 });
     for (const entry of output.split('\0')) {
       const [name] = entry.split('=', 1);
-      if (/^MEMOR(?:Y|EX)_/.test(name)) process.env[name] ??= entry.slice(name.length + 1);
+      if (!/^MEMOR(?:Y|EX)_/.test(name)) continue;
+      const value = entry.slice(name.length + 1);
+      if (name === 'MEMORY_HUB_PROJECT') {
+        process.env[name] ??= value;
+      } else {
+        process.env[name] ||= value;
+      }
     }
   } catch {
     // Without settings the hook stays silent.
