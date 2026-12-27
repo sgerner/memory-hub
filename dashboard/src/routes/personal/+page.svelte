@@ -2,6 +2,7 @@
 	import Outcomes from './Outcomes.svelte';
 	import WorkEditor from './WorkEditor.svelte';
 	import { findingUrl } from './outcomes';
+	import { withCustomCategories } from '$lib/categories';
 	import { enhance } from '$app/forms';
 	import { goto, invalidate } from '$app/navigation';
 	import { navigating } from '$app/state';
@@ -380,7 +381,7 @@
 				<input class="input min-w-0 flex-1 text-sm" name="query" aria-label="Filter sources" placeholder="Filter titles and excerpts"/>
 				<select class="select text-sm sm:w-auto" name="category" aria-label="Source type">
 					<option value="">All sources</option>
-					{#each ['agent','code','documents','obsidian','emails','contacts','calendar'] as category}
+					{#each withCustomCategories(['agent','code','documents','obsidian','emails','contacts','calendar']) as category}
 						<option value={category}>{category}</option>
 					{/each}
 				</select>

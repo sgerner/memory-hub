@@ -62,7 +62,8 @@ def query(statement):
     )
 
 
-pump_sql = runpy.run_path(str(ROOT / "scripts/hub-pump.py"))["sql"]
+pump = runpy.run_path(str(ROOT / "scripts/hub-pump.py"))
+pump_sql = pump["sql"]
 
 
 def tick(home, *, now, sql=query, force=False, drafts=False, pump_ok=True, hermes=None):
@@ -94,7 +95,9 @@ def tick(home, *, now, sql=query, force=False, drafts=False, pump_ok=True, herme
         "radar": lambda: hub_commitments.collect(home, now=now),
         "calendar": lambda: [hub_calendar.collect(home, now=now, sql=sql)],
         "tasks": lambda: [hub_tasks.collect(home, now=now)],
-        "decisions": lambda: hub_signals.collect(home, watches, now=now, sql=sql),
+        "decisions": lambda: hub_signals.collect(
+            home, watches, now=now, sql=sql, categories=pump["CATEGORIES"]
+        ),
         "routines": lambda: hub_handoffs.collect(home, now=now, sql=sql),
         "operations": lambda: [hub_checks.operations(home, now=now, sql=sql)],
         "learning": lambda: [hub_checks.learning(home, now=now)],

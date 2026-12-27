@@ -122,3 +122,10 @@ Remove `.outcome-brief` to restore the original Hermes preflight and
 also pause the existing periodic Hermes reply job. Retain both reply
 ledgers while checking any uncertain attempt in the provider's Drafts
 folder and the dashboard's Mail history. Never resend based on a timeout.
+
+## Custom categories
+
+Custom names in `MEMORY_CATEGORIES` are reviewed like `agent` notes: 180 days of
+lookback, with dates and blockers detected. They can also be used as a watch
+scope and in `scripts/hub-grant.py issue --category`. Existing grants do not gain
+a new category automatically.

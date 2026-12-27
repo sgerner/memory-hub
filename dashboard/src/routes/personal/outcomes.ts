@@ -1,3 +1,5 @@
+import { withCustomCategories } from '../../lib/categories.ts';
+
 export type Finding = {
 	id: string;
 	revision: string;
@@ -68,7 +70,8 @@ export type OutcomePage = {
 	proposedCount?: number;
 };
 
-export const scopes = ['all', 'emails', 'documents', 'code', 'obsidian', 'agent', 'calendar', 'contacts'];
+export const watchScopes = () =>
+	withCustomCategories(['all', 'emails', 'documents', 'code', 'obsidian', 'agent', 'calendar', 'contacts']);
 export const outcomeUrl = '/personal?view=Outcomes';
 export const findingUrl = (id: string) => outcomeUrl + '&item=' + encodeURIComponent(id);
 export const watchUrl = (id: string) => outcomeUrl + '&section=watches#watch-' + encodeURIComponent(id);

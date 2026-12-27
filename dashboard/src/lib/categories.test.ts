@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
+import { MEMORY_CATEGORIES, setMemoryCategories } from './categories.ts';
 import { createServer, type ViteDevServer } from 'vite';
 
 type ActionFn = (event: {
@@ -108,5 +109,19 @@ describe('dashboard write category', () => {
 			assert.equal(home.includes('New memory'), Boolean(target));
 			assert.equal(reader.includes('aria-controls="supersede-composer"'), Boolean(target));
 		});
+	}
+});
+
+it('fixed menus and watch scopes gain enabled custom categories only', async () => {
+	const { watchScopes } = await import('../routes/personal/outcomes.ts');
+	const original = [...MEMORY_CATEGORIES];
+	try {
+		assert.ok(!watchScopes().includes('notes'));
+		setMemoryCategories(['agent', 'notes']);
+		assert.deepEqual(watchScopes(), [
+			'all', 'emails', 'documents', 'code', 'obsidian', 'agent', 'calendar', 'contacts', 'notes'
+		]);
+	} finally {
+		setMemoryCategories(original);
 	}
 });

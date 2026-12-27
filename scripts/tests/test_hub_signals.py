@@ -41,8 +41,9 @@ def watch(**kwargs):
             **kwargs}
 
 
-def collect(db, *watches, sql=None, now=NOW):
-    return {s["feed"]: s for s in signals.collect(db.parents[1], watches, now=now, sql=sql)}
+def collect(db, *watches, sql=None, now=NOW, categories=()):
+    return {s["feed"]: s for s in signals.collect(
+        db.parents[1], watches, now=now, sql=sql, categories=categories)}
 
 
 def test_scope_project_activation_and_literal_matching(db):
@@ -262,7 +263,7 @@ def test_atlas_batches_project_lookups_across_400_source_chunks(db):
         )
 
     gaps = set()
-    sources, changes = signals._atlas(db, NOW, gaps)
+    sources, changes = signals._atlas(db, NOW, gaps, signals.CATEGORIES)
     assert not gaps
     assert len(sources) == 425
     assert sources["obsidian:src-0"].projects == ("Alpha", "Beta")
@@ -475,3 +476,21 @@ def test_automatic_blocker_discovery_handles_overlapping_phrases_projects_and_sc
         ["documents:both-hit", "agent:nested-short"],
         ["documents:widget-hit", "agent:parked-399"],
     ]
+
+
+def test_custom_categories_are_treated_like_notes(db):
+    add(db, "1", "Parked PDF delivery until Acme Export API is available.", days=42, category="notes")
+    add(db, "2", "Acme Export API is now available.", category="notes")
+    add(db, "3", "The lease renews on 2026-12-30.", days=30, category="notes", title="Lease")
+    scoped = watch(scope="notes", query="Export API", kind="change")
+
+    ignored = collect(db, scoped)
+    assert not any(ignored[feed]["items"] for feed in ignored)
+
+    result = collect(db, watch(id="other", scope="agent"), scoped, categories=("agent", "notes"))
+    change, = result["decisions"]["items"]
+    assert change["watch_id"] == "goal" and change["evidence"] == ["notes:2"]
+    renewal, = result["renewals"]["items"]
+    assert renewal["evidence"] == ["notes:3"] and renewal["due_date"] == "2026-12-30"
+    experiment, = collect(db, categories=("notes",))["opportunities"]["items"]
+    assert experiment["evidence"] == ["notes:2", "notes:1"]

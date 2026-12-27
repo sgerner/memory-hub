@@ -5,7 +5,7 @@
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { contextualActionLabel } from '$lib/a11y-links';
 	import { createPersonalEnhancer } from '$lib/personal-enhance';
-	import { scopes, type Watch } from './outcomes';
+	import { watchScopes, type Watch } from './outcomes';
 	import OutcomeSources from './OutcomeSources.svelte';
 
 	let { watches, requestId }: { watches: Watch[] | null; requestId: string } = $props();
@@ -48,7 +48,7 @@
 							</label>
 							<label>Source
 								<select name="scope" class="select mt-1.5">
-									{#each scopes as scope}
+									{#each watchScopes() as scope}
 										<option value={scope}>{scope === 'all' ? 'All sources' : scope[0].toUpperCase() + scope.slice(1)}</option>
 									{/each}
 								</select>
