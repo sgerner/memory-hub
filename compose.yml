@@ -469,7 +469,9 @@ services:
       - "com.centurylinklabs.watchtower.enable=${MEMORY_WATCHTOWER_ENABLED:-true}"
       - "diun.enable=false"
   enricher-worker:
-    build: ./enricher-worker
+    build:
+      context: ./enricher-worker
+      target: with-codex
     container_name: enricher-worker
     restart: unless-stopped
     environment:
@@ -509,10 +511,12 @@ services:
       FALLBACK_COOLDOWN_STATE_PATH: /app/status/enricher-worker-nim-fallback-cooldown.json
       WORKER_NAME: enricher-worker-nim
       SECRETS_PATH: /app/shared-settings/secrets.json
+      CODEX_HOME: /app/codex
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings/enrichment.json:/app/config/settings.json:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings:/app/shared-settings:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/codex:/app/codex
     networks:
       - memory-internal
     labels:
@@ -561,6 +565,7 @@ services:
       STATUS_PATH: /app/status/enricher-worker-opencode.json
       WORKER_NAME: enricher-worker-opencode
       SECRETS_PATH: /app/shared-settings/secrets.json
+      ENRICH_STANDBY_WHEN_CONNECTED: "true"
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings/enrichment.json:/app/config/settings.json:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings:/app/shared-settings:ro

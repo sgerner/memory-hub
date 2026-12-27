@@ -1,0 +1,232 @@
+import asyncio
+import json
+import sys
+import time
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from aiohttp import ClientSession, web
+
+import connection as provider
+import enrich_memory as enricher
+
+FAKE_CODEX = r"""
+import json, sys
+def send(message): print(json.dumps(message), flush=True)
+signed_in = False
+for line in sys.stdin:
+    message = json.loads(line)
+    method, request, params = message.get("method"), message.get("id"), message.get("params") or {}
+    if method == "account/read":
+        send({"id": request, "result": {"account": {"type": "chatgpt", "email": "person@example.com", "planType": "plus"} if signed_in else None}})
+    elif method == "model/list":
+        send({"id": request, "result": {"data": [
+            {"id": "small", "displayName": "Small", "isDefault": True, "supportedReasoningEfforts": [{"reasoningEffort": "low"}]},
+            {"id": "secret", "hidden": True}]}})
+    elif method == "account/login/start":
+        send({"id": request, "result": {"loginId": "login", "verificationUrl": "https://example.com/device", "userCode": "ABCD-1234"}})
+        signed_in = True
+        send({"method": "account/login/completed", "params": {"loginId": "login", "success": True}})
+    elif method == "thread/start":
+        send({"id": request, "result": {"thread": {"id": params["model"]}}})
+    elif method == "turn/start":
+        send({"id": request, "result": {}})
+        thread = params["threadId"]
+        if thread == "crash":
+            sys.exit(1)
+        if thread == "limited":
+            send({"method": "turn/completed", "params": {"threadId": thread, "turn": {"status": "failed", "error": {"message": "Usage limit reached", "codexErrorInfo": "usageLimitExceeded"}}}})
+            continue
+        send({"id": "tool", "method": "item/commandExecution/requestApproval", "params": {"threadId": thread}})
+        refused = "error" in json.loads(sys.stdin.readline())
+        send({"method": "item/completed", "params": {"threadId": thread, "item": {"type": "agentMessage", "text": f"effort={params.get('effort')} refused={refused}"}}})
+        send({"method": "turn/completed", "params": {"threadId": thread, "turn": {"status": "completed"}}})
+    elif request is not None:
+        send({"id": request, "result": {}})
+"""
+API = {"type": "api_key", "provider": "test", "model": "m", "api_key": "sk-private", "protocol": "openai", "base_url": ""}
+
+
+@pytest.fixture
+def codex(tmp_path):
+    script = tmp_path / "fake_codex.py"
+    script.write_text(FAKE_CODEX)
+    return lambda: provider.Codex(str(tmp_path / "home"), (sys.executable, str(script)))
+
+
+async def call_server(handler, connection):
+    app = web.Application()
+    app.router.add_post("/{path:.*}", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        async with ClientSession() as session:
+            return await provider.call_api(session, {**connection, "base_url": f"http://127.0.0.1:{port}/v1"}, "system", "user")
+    finally:
+        await runner.cleanup()
+
+
+@pytest.mark.parametrize(
+    "protocol,path,key_header,reply",
+    [
+        ("openai", "/v1/chat/completions", "Authorization", {"choices": [{"message": {"content": "hello"}}]}),
+        ("responses", "/v1/responses", "Authorization", {"output": [{"type": "reasoning"}, {"content": [{"type": "output_text", "text": "hello"}]}]}),
+        ("anthropic", "/v1/messages", "x-api-key", {"content": [{"type": "text", "text": "hello"}]}),
+    ],
+)
+def test_each_protocol_sends_the_prompt_and_reads_the_reply(protocol, path, key_header, reply):
+    async def handler(request):
+        assert request.path == path
+        assert "sk-private" in request.headers[key_header]
+        body = await request.text()
+        assert "system" in body and "user" in body
+        return web.json_response(reply)
+
+    assert asyncio.run(call_server(handler, {**API, "protocol": protocol})) == "hello"
+
+
+@pytest.mark.parametrize(
+    "status,headers,record,retry_after",
+    [(429, {"Retry-After": "120"}, False, 120), (401, {}, False, None), (400, {}, True, None), (302, {"Location": "http://127.0.0.1:1/"}, False, None)],
+)
+def test_errors_hide_the_key_and_say_who_is_at_fault(status, headers, record, retry_after):
+    async def handler(_request):
+        return web.json_response({"error": {"message": "Bad key sk-private"}}, status=status, headers=headers)
+
+    with pytest.raises(provider.ProviderError) as caught:
+        asyncio.run(call_server(handler, API))
+    assert str(caught.value) == f"HTTP {status}: Bad key ***"
+    assert (caught.value.record, caught.value.retry_after) == (record, retry_after)
+
+
+def test_opencode_gets_a_session_id_and_other_providers_do_not():
+    assert provider.opencode_headers("https://opencode.ai/zen/go/v1")["x-opencode-session"]
+    assert provider.opencode_headers("https://opencode.ai.example.com/v1") == {}
+
+
+def test_codex_refuses_tools_and_returns_the_message(codex):
+    async def run():
+        client = codex()
+        try:
+            return await client.complete({"model": "small", "effort": "low"}, "system", "user")
+        finally:
+            await client.close()
+
+    assert asyncio.run(run()) == "effort=low refused=True"
+
+
+def test_codex_reports_limits_and_restarts_after_a_crash(codex):
+    async def run():
+        client = codex()
+        try:
+            with pytest.raises(provider.ProviderError, match="Usage limit reached") as limited:
+                await client.complete({"model": "limited"}, "system", "user")
+            with pytest.raises(provider.ProviderError, match="stopped unexpectedly"):
+                await client.complete({"model": "crash"}, "system", "user")
+            return limited.value.retry_after, await client.complete({"model": "small"}, "system", "user")
+        finally:
+            await client.close()
+
+    assert asyncio.run(run()) == (1800, "effort=None refused=True")
+
+
+def test_control_signs_in_and_never_publishes_the_email(codex, tmp_path):
+    status_path = tmp_path / "status.json"
+
+    async def run():
+        client = codex()
+        test = AsyncMock(side_effect=provider.ProviderError("No credit"))
+        control = provider.Control(client, test)
+        try:
+            await control.handle({"id": "1", "action": "login"})
+            await control.login
+            await control.handle({"id": "2", "action": "test"})
+        finally:
+            await client.close()
+
+    with patch.object(provider, "STATUS_PATH", str(status_path)):
+        asyncio.run(run())
+    status = json.loads(status_path.read_text())
+    assert status["request_id"] == "2" and status["busy"] is False
+    assert status["chatgpt"] == {
+        "state": "signed_in",
+        "plan": "plus",
+        "models": [{"id": "small", "name": "Small", "default": True, "effort": "low"}],
+    }
+    assert status["test"]["ok"] is False and status["test"]["message"] == "No credit"
+    assert "person@example.com" not in status_path.read_text()
+
+
+def test_pause_backs_off_and_starts_over_for_a_new_provider():
+    pause = provider.Pause()
+    pause.use(API)
+    pause.failed(provider.ProviderError("down"), ("agent", 1))
+    pause.failed(provider.ProviderError("down"), ("agent", 2))
+    assert pause.failures == 1 and 25 < pause.until - time.time() <= 30
+    pause.until = 0
+    pause.failed(provider.ProviderError("limited", retry_after=600), ("agent", 1))
+    assert pause.until - time.time() > 590
+    pause.use({**API, "model": "other"})
+    assert not pause.active() and pause.error == ""
+
+
+def test_pause_gives_up_on_a_note_the_provider_keeps_rejecting():
+    pause = provider.Pause()
+    for _ in range(3):
+        pause.failed(provider.ProviderError("too long", record=True), ("code", 1))
+    assert pause.gave_up_on(("code", 1)) and not pause.gave_up_on(("code", 2))
+
+
+def run_batch(complete, standby=False, chosen=API):
+    async def run():
+        runtime = enricher.WorkerRuntime()
+        pending = [{"id": 1, "category": "agent", "content": "note", "metadata": {}}]
+        with (
+            patch.object(provider, "load_connection", return_value=chosen),
+            patch.object(provider, "complete", complete),
+            patch.object(enricher, "STANDBY_WHEN_CONNECTED", standby),
+            patch.object(enricher, "fetch_pending_memories", AsyncMock(return_value=pending)) as fetch,
+            patch.object(enricher, "update_memory", AsyncMock(return_value=True)) as update,
+            patch.object(enricher, "save_status") as status,
+        ):
+            await enricher.enrich_batch(runtime)
+            await enricher.enrich_batch(runtime)
+            await runtime.close()
+            return fetch.await_count, update, status.call_args.args[0]
+
+    return asyncio.run(run())
+
+
+def test_batch_uses_the_chosen_provider():
+    complete = AsyncMock(return_value='{"title": "T", "summary": "S"}')
+    _, update, status = run_batch(complete)
+    assert update.await_args.args[4]["summary"] == "S"
+    assert status["primary_provider"] == "test:m"
+    assert "sk-private" not in json.dumps(status)
+
+
+def test_batch_waits_after_a_failure_and_says_why():
+    complete = AsyncMock(side_effect=provider.ProviderError("HTTP 401: Bad key"))
+    fetched, update, status = run_batch(complete)
+    assert (fetched, complete.await_count, update.await_count) == (1, 1, 0)
+    assert status["status"] == "deferred" and status["last_error"] == "HTTP 401: Bad key" and status["paused_until"]
+
+
+def test_second_worker_stands_by_while_a_provider_is_chosen():
+    complete = AsyncMock()
+    fetched, _, status = run_batch(complete, standby=True)
+    assert fetched == 0 and complete.await_count == 0 and status["status"] == "idle"
+
+
+def test_incomplete_or_missing_choice_keeps_the_server_defaults(tmp_path):
+    path = tmp_path / "enrichment-provider.json"
+    with patch.object(provider, "CONNECTION_PATH", str(path)):
+        assert provider.load_connection() is None
+        for value in ({"type": "builtin"}, {"type": "api_key", "model": "m"}, []):
+            path.write_text(json.dumps(value))
+            assert provider.load_connection() is None
+        path.write_text(json.dumps({"type": "chatgpt", "model": "small"}))
+        assert provider.load_connection()["model"] == "small"

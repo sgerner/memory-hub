@@ -1,6 +1,7 @@
 import { fail } from '@sveltejs/kit';
 
 import { loadBackupManifest } from '$lib/server/observability';
+import { loadConnectionStatus, loadPublicConnection, requestWorker, saveConnection } from '$lib/server/enrichment-provider';
 import { browseDirectory, createUnloadedDirectoryBrowser } from '$lib/server/filesystem-browser';
 import { deleteSecret, readSecretsMap, saveSecret } from '$lib/server/secrets';
 import {
@@ -66,7 +67,9 @@ export const load: PageServerLoad = async ({ url }) => {
 		emailAccounts,
 		backupManifest,
 		loadedDocumentBrowser,
-		loadedObsidianBrowser
+		loadedObsidianBrowser,
+		enrichmentConnection,
+		enrichmentStatus
 	] = await Promise.all([
 		getWorkerSettings(),
 		readSecretsMap(),
@@ -89,7 +92,9 @@ export const load: PageServerLoad = async ({ url }) => {
 					url,
 					queryKey: 'obsidian_path'
 				})
-			: Promise.resolve(null)
+			: Promise.resolve(null),
+		loadPublicConnection(),
+		loadConnectionStatus()
 	]);
 	const documentSettings = normalizeDocumentSettings(
 		(workerSettings.find((worker) => worker.id === 'documents')?.values ?? {}) as Record<string, unknown>
@@ -118,6 +123,8 @@ export const load: PageServerLoad = async ({ url }) => {
 
 	return {
 		workerSettings,
+		enrichmentConnection,
+		enrichmentStatus,
 		enrichmentSecretDefinitions: enrichmentSecretDefinitions.map((definition) => ({
 			...definition,
 			configured: Boolean(secrets[definition.key])
@@ -136,6 +143,25 @@ export const load: PageServerLoad = async ({ url }) => {
 };
 
 export const actions: Actions = {
+	enrichment_provider: async ({ request }) => {
+		const input = await request.formData();
+		try {
+			await saveConnection(input);
+			if (input.get('type') === 'builtin') return { providerMessage: 'Saved.' };
+			return { action: 'test', requestId: await requestWorker('test') };
+		} catch (error) {
+			return fail(400, {
+				providerMessage: error instanceof Error ? error.message : 'Could not save the provider.'
+			});
+		}
+	},
+	chatgpt_account: async ({ request }) => {
+		const action = (await request.formData()).get('action');
+		if (action !== 'login' && action !== 'logout') {
+			return fail(400, { providerMessage: 'Unknown request.' });
+		}
+		return { action, requestId: await requestWorker(action) };
+	},
 	worker_settings: async ({ request }) => {
 		const input = await request.formData();
 		try {

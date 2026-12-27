@@ -1,6 +1,8 @@
 services:
   enricher-worker:
-    build: .
+    build:
+      context: .
+      target: with-codex
     container_name: enricher-worker
     restart: unless-stopped
     environment:
@@ -20,10 +22,12 @@ services:
       - ENRICH_CONCURRENCY=${ENRICH_CONCURRENCY:-50}
       - GEMINI_CONCURRENCY=${GEMINI_CONCURRENCY:-8}
       - SECRETS_PATH=/app/shared-settings/secrets.json
+      - CODEX_HOME=/app/codex
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings/enrichment.json:/app/config/settings.json:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings:/app/shared-settings:ro
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/status:/app/status
+      - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/codex:/app/codex
     networks:
       - memory-internal
     labels:
