@@ -404,7 +404,7 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		const readerRes = await fetch(`${baseUrl}/memories/agent/mem-1`);
 		assert.equal(readerRes.status, 200, stderr);
 		const reader = await readerRes.text();
-		assert.ok(reader.includes('&lt;script>'), 'raw HTML must be escaped text');
+		assert.match(reader, /&lt;script(?:>|&gt;)/, 'raw HTML must be escaped text');
 		assert.ok(!reader.includes('<script>alert(1)</script>'), 'raw HTML must not execute');
 		assert.ok(!reader.includes('href="javascript:'), 'unsafe link schemes must be dropped');
 		assert.ok(reader.includes('href="https://example.com/page"'), 'safe links kept');
@@ -451,13 +451,19 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(archivedReader.includes('id="reader-lifecycle-reason"'), 'non-superseded archived reader should expose lifecycle reason input');
 		assert.ok(!archivedReader.includes('aria-controls="supersede-composer"'), 'archived reader must hide Supersede button');
 
-		// Submitting restore updates lifecycle status and reflects active on reload.
+		// Submitting restore returns lifecycleStatus: 'active' and reflects active on reload.
 		const restoreRes = await fetch(`${baseUrl}/memories/agent/mem-archived?/restore`, {
 			method: 'POST',
 			headers: { 'content-type': 'application/x-www-form-urlencoded', origin: baseUrl },
 			body: new URLSearchParams({ reason: 'Audit restore' }).toString()
 		});
 		assert.equal(restoreRes.status, 200, `restore action failed; stderr=${stderr}`);
+		const restoreBody = await restoreRes.json();
+		assert.equal(restoreBody.type, 'success', `expected success action result; stderr=${stderr}`);
+		assert.ok(
+			String(restoreBody.data).includes('"active"'),
+			`restore action payload should return lifecycleStatus active, got ${restoreBody.data}`
+		);
 		const reloadedRes = await fetch(`${baseUrl}/memories/agent/mem-archived`);
 		assert.equal(reloadedRes.status, 200, stderr);
 		const reloaded = await reloadedRes.text();
@@ -665,7 +671,7 @@ test('primary SSR HTML flushes before /history settles', async () => {
 	}
 });
 
-test('reader SSR skips parseMarkdown for emails and documents while parsing markdown categories', async () => {
+test('reader SSR skips parseMarkdown when renderedHtml is provided or for emails/documents, while keeping fallback', async () => {
 	const pageSource = await readFile(
 		path.join(dashboardDir, 'src/routes/memories/[category]/[id]/+page.svelte'),
 		'utf8'
@@ -677,13 +683,23 @@ test('reader SSR skips parseMarkdown for emails and documents while parsing mark
 	);
 	assert.match(
 		pageSource,
-		/const\s+blocks\s*=\s*\$derived\(isPlainText\s*\?\s*\[\]\s*:\s*parseMarkdown\(data\.memory\.document\)\)/,
-		'blocks derived must guard parseMarkdown with isPlainText'
+		/const\s+hasServerRenderedHtml\s*=\s*\$derived\(data\.renderedHtml\s*!==\s*undefined\)/,
+		'reader page must detect when renderedHtml is provided by the server'
+	);
+	assert.match(
+		pageSource,
+		/const\s+blocks\s*=\s*\$derived\(\s*isPlainText\s*\|\|\s*hasServerRenderedHtml\s*\?\s*\[\]\s*:\s*parseMarkdown\(data\.memory\.document\)\s*\)/,
+		'blocks derived must skip parseMarkdown when plain text or renderedHtml is provided'
 	);
 	assert.match(
 		pageSource,
 		/\{#if\s+isPlainText\}/,
 		'reader template must reuse isPlainText predicate for plain-text branch'
+	);
+	assert.match(
+		pageSource,
+		/await\s+update\(\{\s*invalidateAll:\s*false\s*\}\)/,
+		'enhanceLifecycle must scope updates with invalidateAll: false'
 	);
 
 	const manifestUrl = pathToFileURL(path.join(dashboardDir, 'build', 'server', 'manifest.js')).href;
@@ -693,13 +709,14 @@ test('reader SSR skips parseMarkdown for emails and documents while parsing mark
 	const node = await manifest._.nodes[route.page.leaf]();
 	const Page = await node.component();
 
-	const makeReaderData = (category, document) => ({
+	const makeReaderData = (category, document, renderedHtml = undefined) => ({
 		memory: {
 			category,
 			id: `${category}-ssr-check`,
 			document,
 			metadata: { lifecycle_status: 'active', recorded_at: '2026-12-10T09:00:00Z' }
 		},
+		...(renderedHtml !== undefined ? { renderedHtml } : {}),
 		title: `Test ${category}`,
 		dateLabel: 'Dec 10, 2026',
 		dateTime: '2026-12-10T09:00:00.000Z',
@@ -738,28 +755,54 @@ test('reader SSR skips parseMarkdown for emails and documents while parsing mark
 
 		const markdownPayload = '# Heading\n\n**bold** [link](https://example.com/page)';
 
-		const emailOut = render(Page, { props: { data: makeReaderData('emails', markdownPayload), form: null } });
+		const emailOut = render(Page, { props: { data: makeReaderData('emails', markdownPayload, null), form: null } });
 		assert.ok(emailOut.body.includes('whitespace-pre-wrap'), 'email renders in plain-text container');
 		assert.ok(!emailOut.body.includes('<strong>bold</strong>'), 'email must not render markdown HTML');
 		const emailCoverage = await session.post('Profiler.takePreciseCoverage');
 		assert.equal(countParseMarkdownCalls(emailCoverage.result), 0, 'parseMarkdown must not run for emails');
 
-		const docOut = render(Page, { props: { data: makeReaderData('documents', markdownPayload), form: null } });
+		const docOut = render(Page, { props: { data: makeReaderData('documents', markdownPayload, null), form: null } });
 		assert.ok(docOut.body.includes('whitespace-pre-wrap'), 'document renders in plain-text container');
 		assert.ok(!docOut.body.includes('<strong>bold</strong>'), 'document must not render markdown HTML');
 		const docCoverage = await session.post('Profiler.takePreciseCoverage');
 		assert.equal(countParseMarkdownCalls(docCoverage.result), 0, 'parseMarkdown must not run for documents');
 
-		const emptyDocOut = render(Page, { props: { data: makeReaderData('documents', '   '), form: null } });
+		const emptyDocOut = render(Page, { props: { data: makeReaderData('documents', '   ', null), form: null } });
 		assert.ok(emptyDocOut.body.includes('whitespace-pre-wrap'), 'whitespace-only document still renders plain-text container');
 		assert.ok(!emptyDocOut.body.includes('This memory has no readable content.'), 'plain-text document should not fall into empty markdown branch');
 		const emptyDocCoverage = await session.post('Profiler.takePreciseCoverage');
 		assert.equal(countParseMarkdownCalls(emptyDocCoverage.result), 0, 'parseMarkdown must not run for empty documents');
 
+		// When server provides renderedHtml, +page.svelte must invoke parseMarkdown zero times.
+		const preRenderedHtml = '<div class="min-w-0 text-base leading-relaxed text-surface-100"><p class="mb-5 leading-7 wrap-anywhere last:mb-0"><strong>bold</strong></p></div>';
+		const serverRenderedOut = render(Page, {
+			props: { data: makeReaderData('agent', markdownPayload, preRenderedHtml), form: null }
+		});
+		assert.ok(serverRenderedOut.body.includes('<strong>bold</strong>'), 'server-rendered HTML is output directly');
+		const serverRenderedCoverage = await session.post('Profiler.takePreciseCoverage');
+		assert.equal(
+			countParseMarkdownCalls(serverRenderedCoverage.result),
+			0,
+			'parseMarkdown must not run when renderedHtml is provided'
+		);
+
+		// When server provides renderedHtml: null for an empty markdown note, parseMarkdown still runs zero times.
+		const emptyMarkdownOut = render(Page, {
+			props: { data: makeReaderData('agent', '   ', null), form: null }
+		});
+		assert.ok(emptyMarkdownOut.body.includes('This memory has no readable content.'));
+		const emptyMarkdownCoverage = await session.post('Profiler.takePreciseCoverage');
+		assert.equal(
+			countParseMarkdownCalls(emptyMarkdownCoverage.result),
+			0,
+			'parseMarkdown must not run when renderedHtml is null'
+		);
+
+		// Fallback when renderedHtml is undefined (direct component render without server loader) still parses markdown.
 		const agentOut = render(Page, { props: { data: makeReaderData('agent', markdownPayload), form: null } });
-		assert.ok(agentOut.body.includes('<strong>bold</strong>'), 'agent memory renders markdown bold');
+		assert.ok(agentOut.body.includes('<strong>bold</strong>'), 'agent memory fallback renders markdown bold');
 		const agentCoverage = await session.post('Profiler.takePreciseCoverage');
-		assert.ok(countParseMarkdownCalls(agentCoverage.result) >= 1, 'parseMarkdown must run for agent memories');
+		assert.ok(countParseMarkdownCalls(agentCoverage.result) >= 1, 'parseMarkdown fallback runs when renderedHtml is undefined');
 	} finally {
 		await session.post('Profiler.stopPreciseCoverage').catch(() => {});
 		await session.post('Profiler.disable').catch(() => {});

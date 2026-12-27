@@ -23,6 +23,7 @@ import {
 	type SupersessionTarget,
 	type ThreadPage
 } from '../memory-reader.ts';
+import { parseMarkdown, renderMarkdownHtml } from '../markdown.ts';
 import { formatMemoryDate, parseMemoryDate } from '../provenance.ts';
 import { validateMemoryReference } from './memory-reference.ts';
 
@@ -47,6 +48,8 @@ export type PreviousRevisionComparison = {
 
 export type MemoryReaderData = {
 	memory: ReaderMemory;
+	/** Server-rendered escaped Markdown HTML for non-email, non-document memories; null when plain text or empty. */
+	renderedHtml: string | null;
 	title: string;
 	dateLabel: string | null;
 	/** ISO string for <time datetime>, when the source date parses. */
@@ -249,8 +252,18 @@ export async function loadMemoryReader(
 		}
 	}
 
+	const isPlainText = isEmail || memory.category === 'documents';
+	let renderedHtml: string | null = null;
+	if (!isPlainText) {
+		const blocks = parseMarkdown(memory.document);
+		if (blocks.length > 0) {
+			renderedHtml = renderMarkdownHtml(blocks);
+		}
+	}
+
 	return {
 		memory,
+		renderedHtml,
 		title: memoryTitle(memory),
 		dateLabel: formatMemoryDate(memory),
 		dateTime: dateTimeOf(memory),

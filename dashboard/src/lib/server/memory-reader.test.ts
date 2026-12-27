@@ -630,3 +630,29 @@ test('loadMemoryReader ignores ?compare=previous when memory has no predecessor'
 	assert.equal(data.comparePrevious, true);
 	assert.equal(data.previousComparison, null);
 });
+
+test('loadMemoryReader pre-renders escaped markdown HTML for markdown categories and returns null for emails, documents, and empty notes', async () => {
+	const makeGet =
+		(category: string, id: string, document: string): GatewayGet =>
+		async <T>(path: string): Promise<T> => {
+			if (path.endsWith('/thread?limit=10&offset=0')) return { total: 0, partial: false, messages: [] } as T;
+			if (path.endsWith('/attachments')) return { attachments: [] } as T;
+			if (path.endsWith('/related')) return { related_to: [], referenced_by: [], truncated: false } as T;
+			return { category, id, document, metadata: {} } as T;
+		};
+
+	const md = '# Heading\n\n**bold** <script>alert(1)</script>';
+	const agentData = await loadMemoryReader(makeGet('agent', 'a1', md), 'agent', 'a1', params());
+	assert.ok(typeof agentData.renderedHtml === 'string' && agentData.renderedHtml.includes('<strong>bold</strong>'));
+	assert.ok(agentData.renderedHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+	assert.equal(agentData.memory.document, md, 'raw document stays intact for supersede/diff');
+
+	const emptyAgentData = await loadMemoryReader(makeGet('agent', 'a2', '   \n\n  '), 'agent', 'a2', params());
+	assert.equal(emptyAgentData.renderedHtml, null);
+
+	const emailData = await loadMemoryReader(makeGet('emails', 'e1', md), 'emails', 'e1', params());
+	assert.equal(emailData.renderedHtml, null);
+
+	const docData = await loadMemoryReader(makeGet('documents', 'd1', md), 'documents', 'd1', params());
+	assert.equal(docData.renderedHtml, null);
+});

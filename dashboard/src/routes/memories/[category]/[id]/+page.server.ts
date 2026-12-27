@@ -73,9 +73,12 @@ async function changeLifecycle(
 			message: 'Lifecycle update failed. Please try again in a moment.'
 		});
 	}
+	const lifecycleStatus =
+		action === 'restore' ? 'active' : action === 'archive' ? 'archived' : 'forgotten';
 	return {
 		operation: action,
 		error: false,
+		lifecycleStatus,
 		message:
 			action === 'restore'
 				? 'Memory restored.'

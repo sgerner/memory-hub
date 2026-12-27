@@ -26,12 +26,29 @@
 	let { data, form } = $props();
 
 	const isPlainText = $derived(data.isEmail || data.memory.category === 'documents');
-	const blocks = $derived(isPlainText ? [] : parseMarkdown(data.memory.document));
+	const hasServerRenderedHtml = $derived(data.renderedHtml !== undefined);
+	const blocks = $derived(
+		isPlainText || hasServerRenderedHtml ? [] : parseMarkdown(data.memory.document)
+	);
 	const provenance = $derived(formatProvenance(data.memory));
 	const relatedLinks = $derived(data.relatedLinks ?? []);
 	const linkedRelatedCount = $derived(relatedLinks.filter((link) => link.href !== null).length);
 	const nonNavigableRelatedLinks = $derived(relatedLinks.filter((link) => link.href === null));
-	const lifecycle = $derived(memoryLifecycleStatus(data.memory));
+	let lifecycleOverride = $state<string | null>(null);
+	const lifecycle = $derived(lifecycleOverride ?? memoryLifecycleStatus(data.memory));
+	const provenanceDetails = $derived.by(() => {
+		const details = data.provenanceDetails ?? [];
+		if (!lifecycleOverride) return details;
+		let updated = false;
+		const next = details.map((detail) => {
+			if (detail.label === 'Status') {
+				updated = true;
+				return { ...detail, value: lifecycleOverride! };
+			}
+			return detail;
+		});
+		return updated ? next : [...next, { label: 'Status', value: lifecycleOverride }];
+	});
 	const isSuperseded = $derived(isSupersededMemory(data.memory));
 	const replacementTarget = $derived(supersessionTarget(data.memory, 'superseded_by'));
 	const predecessorTarget = $derived(supersessionTarget(data.memory, 'supersedes'));
@@ -141,6 +158,7 @@
 	$effect(() => {
 		const currentKey = memoryKey;
 		if (trackedMemoryKey && trackedMemoryKey !== currentKey) {
+			lifecycleOverride = null;
 			supersedeOpenOverride = null;
 			draftContent = null;
 			draftKind = null;
@@ -197,10 +215,21 @@
 
 	const enhanceLifecycle = ({ action, submitter }: { action: URL; submitter: HTMLElement | null }) => {
 		pendingLifecycle = action.search.replace(/^\?\//, '') || 'lifecycle';
-		return async ({ update, result }: { update: () => Promise<void>; result: { type: string } }) => {
+		return async ({
+			update,
+			result
+		}: {
+			update: (options?: { reset?: boolean; invalidateAll?: boolean }) => Promise<void>;
+			result: { type: string; data?: Record<string, unknown> };
+		}) => {
 			try {
-				await update();
-				if (result.type === 'success') reasonInput = '';
+				await update({ invalidateAll: false });
+				if (result.type === 'success') {
+					reasonInput = '';
+					if (typeof result.data?.lifecycleStatus === 'string') {
+						lifecycleOverride = result.data.lifecycleStatus;
+					}
+				}
 			} finally {
 				pendingLifecycle = null;
 			}
@@ -580,7 +609,9 @@
 				<article aria-label={`Source document: ${data.title}`}>
 					{#if isPlainText}
 						<div class="whitespace-pre-wrap text-base leading-7 text-surface-100 wrap-anywhere">{data.memory.document}</div>
-					{:else if blocks.length}
+					{:else if data.renderedHtml}
+						{@html data.renderedHtml}
+					{:else if !hasServerRenderedHtml && blocks.length}
 						<Markdown {blocks} />
 					{:else}
 						<p class="text-sm text-surface-400">This memory has no readable content.</p>
@@ -865,7 +896,7 @@
 				<section aria-labelledby="provenance-heading">
 					<h2 id="provenance-heading" class="mb-4 text-base font-semibold text-surface-100">Source provenance</h2>
 					<dl class="divide-y divide-surface-800 border-t border-surface-800">
-						{#each data.provenanceDetails as detail (detail.label)}
+						{#each provenanceDetails as detail (detail.label)}
 							<div class="py-3">
 								<dt class="text-sm text-surface-500">{detail.label}</dt>
 								<dd class="mt-1 text-sm leading-relaxed text-surface-100 wrap-anywhere">{#if detail.href}<a class="text-primary-300 underline underline-offset-2 transition-colors hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={detail.href}>{detail.value} <span aria-hidden="true">→</span></a>{:else}{detail.value}{/if}</dd>

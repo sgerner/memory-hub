@@ -4,8 +4,10 @@ import test from 'node:test';
 import {
 	MAX_BLOCK_DEPTH,
 	MAX_INLINE_DEPTH,
+	escapeHtml,
 	parseInline,
 	parseMarkdown,
+	renderMarkdownHtml,
 	safeHref,
 	type MarkdownBlock
 } from './markdown.ts';
@@ -296,4 +298,115 @@ test('deeply nested inline markup completes without throwing and respects MAX_IN
 		}
 	]);
 	assert.deepEqual(parseInline('', { bold: false, italic: false, strike: false }, MAX_INLINE_DEPTH), []);
+});
+
+test('renderMarkdownHtml escapes raw HTML and quotes in text nodes and attributes', () => {
+	assert.equal(escapeHtml(`& < > " '`), '&amp; &lt; &gt; &quot; &#39;');
+	assert.equal(renderMarkdownHtml([]), '');
+
+	const md = [
+		'Hello <script>alert("xss")</script> & <img src=\'x\' onerror=evil()>',
+		'',
+		'Link with query [a & "b"](https://example.com/search?a=1&b=2)',
+		'',
+		'```html',
+		'<div data-x="1" data-y=\'2\'>&</div>',
+		'```'
+	].join('\n');
+	const html = renderMarkdownHtml(parseMarkdown(md));
+
+	assert.ok(!html.includes('<script>'), 'script tag must never be emitted unescaped');
+	assert.ok(!html.includes('<img '), 'img tag must never be emitted unescaped');
+	assert.ok(
+		html.includes('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp; &lt;img src=&#39;x&#39; onerror=evil()&gt;'),
+		'all five HTML metacharacters must be escaped in text'
+	);
+	assert.ok(
+		html.includes('href="https://example.com/search?a=1&amp;b=2"'),
+		'ampersands in href attributes must be escaped'
+	);
+	assert.ok(
+		html.includes('&lt;div data-x=&quot;1&quot; data-y=&#39;2&#39;&gt;&amp;&lt;/div&gt;'),
+		'code blocks must escape all HTML metacharacters'
+	);
+});
+
+test('renderMarkdownHtml re-validates unsafe link schemes even on hand-constructed blocks', () => {
+	const parsedHtml = renderMarkdownHtml(
+		parseMarkdown('[ok](https://example.com/safe) [bad](javascript:alert(1)) [data](data:text/html,<b>x</b>)')
+	);
+	assert.ok(parsedHtml.includes('href="https://example.com/safe"'));
+	assert.ok(parsedHtml.includes('rel="noopener noreferrer"'));
+	assert.ok(!parsedHtml.includes('javascript:'));
+	assert.ok(!parsedHtml.includes('data:text/html'));
+
+	const crafted: MarkdownBlock[] = [
+		{
+			type: 'paragraph',
+			segments: [
+				{ text: 'evil', bold: true, italic: false, code: false, strike: false, href: 'javascript:alert(1)' },
+				{ text: 'ok', bold: false, italic: true, code: false, strike: false, href: '/memories/agent/1' }
+			]
+		}
+	];
+	const craftedHtml = renderMarkdownHtml(crafted);
+	assert.ok(!craftedHtml.includes('javascript:'), 'hand-constructed unsafe href must be stripped');
+	assert.ok(craftedHtml.includes('<strong>evil</strong>'), 'unsafe link demotes to formatted text');
+	assert.ok(craftedHtml.includes('<em><a '), 'safe link keeps emphasis wrapper');
+	assert.ok(craftedHtml.includes('href="/memories/agent/1"'));
+});
+
+test('renderMarkdownHtml renders headings, code blocks, tables, task lists, rules, and deep blockquotes with exact classes and ARIA attributes', () => {
+	const md = [
+		'# Top Heading',
+		'###### Deep Heading',
+		'',
+		'- [x] finished',
+		'  - [ ] nested todo',
+		'',
+		'3. third item',
+		'',
+		'```ts',
+		'const x = 1;',
+		'```',
+		'',
+		'---',
+		'',
+		'| Col A | Col B |',
+		'| --- | --- |',
+		'| **val** | `code` |',
+		'',
+		'> quoted **text**'
+	].join('\n');
+	const html = renderMarkdownHtml(parseMarkdown(md));
+
+	assert.ok(html.startsWith('<div class="min-w-0 text-base leading-relaxed text-surface-100">'));
+	assert.ok(html.includes('<h2 class="mt-8 mb-3 font-semibold leading-snug tracking-tight text-surface-50 wrap-anywhere first:mt-0 text-2xl">Top Heading</h2>'));
+	assert.ok(html.includes('<h6 class="mt-8 mb-3 font-semibold leading-snug tracking-tight text-surface-50 wrap-anywhere first:mt-0 text-base">Deep Heading</h6>'));
+	assert.ok(html.includes('<li class="wrap-anywhere ml-0"><span aria-hidden="true" class="text-primary-400">☑ </span><span class="sr-only">Done:</span>finished</li>'));
+	assert.ok(html.includes('<li class="wrap-anywhere ml-4"><span aria-hidden="true" class="text-primary-400">☐ </span><span class="sr-only">Not done:</span>nested todo</li>'));
+	assert.ok(html.includes('<ol class="mb-5 list-decimal space-y-1 pl-6 leading-7 marker:text-primary-400 last:mb-0" start="3">'));
+	assert.ok(
+		html.includes('<pre tabindex="0" role="region" aria-label="Code block" class="mb-5 overflow-x-auto rounded-lg border border-surface-800 bg-surface-900 p-4 last:mb-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"><code class="font-mono text-sm leading-6 text-surface-100">const x = 1;</code></pre>')
+	);
+	assert.ok(html.includes('<hr class="my-8 border-t border-surface-800" />'));
+	assert.ok(
+		html.includes('<div tabindex="0" role="region" aria-label="Data table" class="mb-5 overflow-x-auto last:mb-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">')
+	);
+	assert.ok(html.includes('<th scope="col" class="px-3 py-2 text-left font-medium text-surface-200 wrap-anywhere">Col A</th>'));
+	assert.ok(html.includes('<strong>val</strong>'));
+	assert.ok(html.includes('<blockquote class="mb-5 border-l-2 border-surface-700 pl-5 text-surface-300 last:mb-0">'));
+
+	// Deep hand-constructed blockquotes beyond MAX_BLOCK_DEPTH flatten iteratively without overflowing stack
+	let deep: MarkdownBlock = {
+		type: 'paragraph',
+		segments: [{ text: '<deep-marker>', bold: false, italic: false, code: false, strike: false, href: null }]
+	};
+	for (let i = 0; i < MAX_BLOCK_DEPTH + 20; i += 1) {
+		deep = { type: 'quote', children: [deep] };
+	}
+	const deepHtml = renderMarkdownHtml([deep]);
+	const blockquoteCount = (deepHtml.match(/<blockquote\b/g) ?? []).length;
+	assert.equal(blockquoteCount, MAX_BLOCK_DEPTH, 'rendered blockquote nesting must cap at MAX_BLOCK_DEPTH');
+	assert.ok(deepHtml.includes('&lt;deep-marker&gt;'), 'flattened deep quote text must be preserved and HTML-escaped');
 });

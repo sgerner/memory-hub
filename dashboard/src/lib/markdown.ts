@@ -1,10 +1,11 @@
 /**
- * Minimal, safe Markdown -> block/segment model.
+ * Minimal, safe Markdown -> block/segment model and escaped HTML serializer.
  *
- * Deliberately dependency-free: the reader renders these segments with
- * Svelte text interpolation only (never {@html}), so raw HTML in a source
- * document is always shown as literal text. Links are allow-listed to
- * http(s), mailto and same-site relative targets.
+ * Deliberately dependency-free: both the Svelte fallback component and
+ * `renderMarkdownHtml` escape every text node and attribute (never passing
+ * raw HTML through), so raw HTML in a source document is always shown as
+ * literal text. Links are allow-listed to http(s), mailto and same-site
+ * relative targets via `safeHref`.
  */
 
 export type InlineSegment = {
@@ -547,4 +548,158 @@ function parseBlocks(source: string, depth: number): MarkdownBlock[] {
 	}
 
 	return blocks;
+}
+
+const HTML_ESCAPE_RE = /[&<>"']/g;
+const HTML_ESCAPES: Record<string, string> = {
+	'&': '&amp;',
+	'<': '&lt;',
+	'>': '&gt;',
+	'"': '&quot;',
+	"'": '&#39;'
+};
+
+export function escapeHtml(value: string): string {
+	return value.replace(HTML_ESCAPE_RE, (ch) => HTML_ESCAPES[ch]);
+}
+
+// Iterative (no recursion) so rendering stays depth-bounded even if a
+// caller hands us blocks that bypassed the parser cap.
+export function flattenQuoteText(rootBlocks: MarkdownBlock[]): string {
+	const parts: string[] = [];
+	const stack: MarkdownBlock[] = [...rootBlocks].reverse();
+	while (stack.length > 0) {
+		const current = stack.pop()!;
+		if (current.type === 'quote') {
+			for (let j = current.children.length - 1; j >= 0; j -= 1) {
+				stack.push(current.children[j]);
+			}
+		} else if (current.type === 'paragraph' || current.type === 'heading') {
+			const text = current.segments.map((s) => s.text).join('');
+			if (text) parts.push(text);
+		} else if (current.type === 'code') {
+			if (current.text) parts.push(current.text);
+		} else if (current.type === 'list') {
+			for (const item of current.items) {
+				const text = item.segments.map((s) => s.text).join('');
+				if (text) parts.push(text);
+			}
+		} else if (current.type === 'table') {
+			for (const row of [current.header, ...current.rows]) {
+				const rowText = row
+					.map((cell) => cell.map((s) => s.text).join(''))
+					.filter(Boolean)
+					.join(' ');
+				if (rowText) parts.push(rowText);
+			}
+		}
+	}
+	return parts.join(' ');
+}
+
+const LINK_CLASS =
+	'text-primary-400 underline underline-offset-4 wrap-anywhere transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400';
+
+const HEADING_SIZES: Record<number, string> = {
+	2: 'text-2xl',
+	3: 'text-xl',
+	4: 'text-lg',
+	5: 'text-base',
+	6: 'text-base'
+};
+
+const INDENT_CLASSES = ['ml-0', 'ml-4', 'ml-8', 'ml-12'];
+
+function indentClassFor(level: number): string {
+	const safeLevel = Number.isFinite(level) ? Math.floor(level) : 0;
+	return INDENT_CLASSES[Math.min(INDENT_CLASSES.length - 1, Math.max(0, safeLevel))];
+}
+
+function renderInlineHtml(segments: InlineSegment[]): string {
+	let out = '';
+	for (const segment of segments) {
+		const text = escapeHtml(segment.text);
+		if (segment.code) {
+			out += `<code class="rounded bg-surface-800 px-1.5 py-0.5 font-mono text-sm text-primary-200 wrap-anywhere">${text}</code>`;
+			continue;
+		}
+		const href = segment.href ? safeHref(segment.href) : null;
+		const content = href
+			? `<a class="${LINK_CLASS}" href="${escapeHtml(href)}" rel="noopener noreferrer">${text}</a>`
+			: text;
+		if (segment.bold && segment.italic) {
+			out += `<strong><em>${content}</em></strong>`;
+		} else if (segment.bold) {
+			out += `<strong>${content}</strong>`;
+		} else if (segment.italic) {
+			out += `<em>${content}</em>`;
+		} else if (segment.strike) {
+			out += `<s>${content}</s>`;
+		} else {
+			out += content;
+		}
+	}
+	return out;
+}
+
+function renderBlocksHtml(blocks: MarkdownBlock[], depth: number): string {
+	let inner = '';
+	for (const block of blocks) {
+		if (block.type === 'heading') {
+			const rawLevel = Number.isFinite(block.level) ? Math.floor(block.level) : 1;
+			const clamped = Math.min(6, Math.max(2, rawLevel + 1));
+			const tag = `h${clamped}`;
+			inner += `<${tag} class="mt-8 mb-3 font-semibold leading-snug tracking-tight text-surface-50 wrap-anywhere first:mt-0 ${HEADING_SIZES[clamped]}">${renderInlineHtml(block.segments)}</${tag}>`;
+		} else if (block.type === 'paragraph') {
+			inner += `<p class="mb-5 leading-7 wrap-anywhere last:mb-0">${renderInlineHtml(block.segments)}</p>`;
+		} else if (block.type === 'code') {
+			inner += `<pre tabindex="0" role="region" aria-label="Code block" class="mb-5 overflow-x-auto rounded-lg border border-surface-800 bg-surface-900 p-4 last:mb-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"><code class="font-mono text-sm leading-6 text-surface-100">${escapeHtml(block.text)}</code></pre>`;
+		} else if (block.type === 'quote') {
+			if (depth < MAX_BLOCK_DEPTH) {
+				inner += `<blockquote class="mb-5 border-l-2 border-surface-700 pl-5 text-surface-300 last:mb-0">${renderBlocksHtml(block.children, depth + 1)}</blockquote>`;
+			} else {
+				const flattened = flattenQuoteText(block.children);
+				if (flattened) {
+					inner += `<p class="mb-5 leading-7 wrap-anywhere last:mb-0">${escapeHtml(flattened)}</p>`;
+				}
+			}
+		} else if (block.type === 'hr') {
+			inner += '<hr class="my-8 border-t border-surface-800" />';
+		} else if (block.type === 'list') {
+			let itemsHtml = '';
+			for (const item of block.items) {
+				const checkbox =
+					item.checked !== null
+						? `<span aria-hidden="true" class="text-primary-400">${item.checked ? '☑ ' : '☐ '}</span><span class="sr-only">${item.checked ? 'Done:' : 'Not done:'}</span>`
+						: '';
+				itemsHtml += `<li class="wrap-anywhere ${indentClassFor(item.level)}">${checkbox}${renderInlineHtml(item.segments)}</li>`;
+			}
+			if (block.ordered) {
+				const startAttr = Number.isFinite(block.start) ? Math.floor(block.start) : 1;
+				inner += `<ol class="mb-5 list-decimal space-y-1 pl-6 leading-7 marker:text-primary-400 last:mb-0" start="${startAttr}">${itemsHtml}</ol>`;
+			} else {
+				inner += `<ul class="mb-5 list-disc space-y-1 pl-6 leading-7 marker:text-primary-400 last:mb-0">${itemsHtml}</ul>`;
+			}
+		} else if (block.type === 'table') {
+			let headerHtml = '';
+			for (const cell of block.header) {
+				headerHtml += `<th scope="col" class="px-3 py-2 text-left font-medium text-surface-200 wrap-anywhere">${renderInlineHtml(cell)}</th>`;
+			}
+			let bodyHtml = '';
+			for (const row of block.rows) {
+				let cellsHtml = '';
+				for (const cell of row) {
+					cellsHtml += `<td class="px-3 py-2 align-top wrap-anywhere">${renderInlineHtml(cell)}</td>`;
+				}
+				bodyHtml += `<tr>${cellsHtml}</tr>`;
+			}
+			inner += `<div tabindex="0" role="region" aria-label="Data table" class="mb-5 overflow-x-auto last:mb-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"><table class="w-full border-collapse text-sm"><thead><tr class="border-b border-surface-700">${headerHtml}</tr></thead><tbody class="divide-y divide-surface-800">${bodyHtml}</tbody></table></div>`;
+		}
+	}
+	return `<div class="min-w-0 text-base leading-relaxed text-surface-100">${inner}</div>`;
+}
+
+export function renderMarkdownHtml(blocks: MarkdownBlock[]): string {
+	if (blocks.length === 0) return '';
+	return renderBlocksHtml(blocks, 0);
 }

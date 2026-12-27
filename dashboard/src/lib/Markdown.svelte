@@ -1,5 +1,10 @@
 <script lang="ts">
-	import { MAX_BLOCK_DEPTH, type InlineSegment, type MarkdownBlock } from './markdown.ts';
+	import {
+		MAX_BLOCK_DEPTH,
+		flattenQuoteText,
+		type InlineSegment,
+		type MarkdownBlock
+	} from './markdown.ts';
 	import Markdown from './Markdown.svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade } from 'svelte/transition';
@@ -7,40 +12,6 @@
 	let { blocks, depth = 0 }: { blocks: MarkdownBlock[]; depth?: number } = $props();
 
 	const headingTag = (level: number): string => `h${Math.min(6, Math.max(2, level + 1))}`;
-
-	// Iterative (no recursion) so rendering stays depth-bounded even if a
-	// caller hands us blocks that bypassed the parser cap.
-	function flattenQuoteText(rootBlocks: MarkdownBlock[]): string {
-		const parts: string[] = [];
-		const stack: MarkdownBlock[] = [...rootBlocks].reverse();
-		while (stack.length > 0) {
-			const current = stack.pop()!;
-			if (current.type === 'quote') {
-				for (let j = current.children.length - 1; j >= 0; j -= 1) {
-					stack.push(current.children[j]);
-				}
-			} else if (current.type === 'paragraph' || current.type === 'heading') {
-				const text = current.segments.map((s) => s.text).join('');
-				if (text) parts.push(text);
-			} else if (current.type === 'code') {
-				if (current.text) parts.push(current.text);
-			} else if (current.type === 'list') {
-				for (const item of current.items) {
-					const text = item.segments.map((s) => s.text).join('');
-					if (text) parts.push(text);
-				}
-			} else if (current.type === 'table') {
-				for (const row of [current.header, ...current.rows]) {
-					const rowText = row
-						.map((cell) => cell.map((s) => s.text).join(''))
-						.filter(Boolean)
-						.join(' ');
-					if (rowText) parts.push(rowText);
-				}
-			}
-		}
-		return parts.join(' ');
-	}
 
 	const reduceMotion = prefersReducedMotion.current;
 

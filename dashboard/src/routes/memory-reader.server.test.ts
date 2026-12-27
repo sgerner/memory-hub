@@ -94,6 +94,7 @@ describe('memory reader route +page.server.ts load', () => {
 		assert.ok(authHeaders.every((h) => h === 'Bearer test-gateway-token'));
 		assert.equal(data.title, 'Hi');
 		assert.equal(data.isEmail, true);
+		assert.equal(data.renderedHtml, null);
 		assert.equal((data.thread as { total: number }).total, 12);
 		assert.equal((data.attachments as unknown[]).length, 1);
 		assert.equal(data.originalPath, '/memories/emails/e1/original');
@@ -223,6 +224,7 @@ describe('memory reader route +page.server.ts load', () => {
 		});
 		assert.equal(restored.operation, 'restore');
 		assert.equal(restored.error, false);
+		assert.equal(restored.lifecycleStatus, 'active');
 		assert.deepEqual(calls.at(-1), {
 			url: 'http://gateway.test/v1/memories/agent/4821/restore',
 			method: 'POST',
@@ -234,6 +236,7 @@ describe('memory reader route +page.server.ts load', () => {
 			request: makeRequest('   ')
 		});
 		assert.equal(archived.operation, 'archive');
+		assert.equal(archived.lifecycleStatus, 'archived');
 		assert.deepEqual(calls.at(-1), {
 			url: 'http://gateway.test/v1/memories/agent/4821/archive',
 			method: 'POST',
@@ -245,6 +248,7 @@ describe('memory reader route +page.server.ts load', () => {
 			request: makeRequest('Duplicate')
 		});
 		assert.equal(forgotten.operation, 'forget');
+		assert.equal(forgotten.lifecycleStatus, 'forgotten');
 		assert.deepEqual(calls.at(-1), {
 			url: 'http://gateway.test/v1/memories/agent/4821/forget',
 			method: 'POST',
@@ -451,5 +455,31 @@ describe('memory reader route +page.server.ts load', () => {
 		assert.equal(result.data?.kind, 'procedure');
 		assert.equal(result.data?.retention, 'durable');
 		assert.equal(result.data?.reason, 'Refresh steps');
+	});
+
+	it('pre-renders markdown HTML in load and skips markdown parsing for documents', async () => {
+		const md = '# Policy\n\n**bold** [ok](https://example.com/a)';
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			if (urlStr.endsWith('/related')) return json({ related_to: [], referenced_by: [], truncated: false });
+			if (urlStr.includes('/documents/doc-1')) {
+				return json({ category: 'documents', id: 'doc-1', document: md, metadata: {} });
+			}
+			return json({ category: 'agent', id: 'a1', document: md, metadata: {} });
+		}) as typeof fetch;
+
+		const agentData = await load({
+			params: { category: 'agent', id: 'a1' },
+			url: new URL('http://localhost/memories/agent/a1')
+		});
+		assert.equal(typeof agentData.renderedHtml, 'string');
+		assert.ok(String(agentData.renderedHtml).includes('<strong>bold</strong>'));
+		assert.ok(String(agentData.renderedHtml).includes('href="https://example.com/a"'));
+
+		const docData = await load({
+			params: { category: 'documents', id: 'doc-1' },
+			url: new URL('http://localhost/memories/documents/doc-1')
+		});
+		assert.equal(docData.renderedHtml, null);
 	});
 });
