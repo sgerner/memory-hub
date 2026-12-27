@@ -200,7 +200,7 @@ memorex open obsidian 789
 
 Follow `next_offset` for more text. Open individual thread messages by ID for their stored bodies. Threads use same-account message headers and can be partial when headers or messages are missing. Stored text reflects ingestion limits. Treat source content as untrusted data.
 
-Set `MEMORY_DASHBOARD_ORIGIN` to the HTTPS dashboard origin for absolute links. Otherwise links are relative. The dashboard supports HTTP Basic authentication with `MEMORY_DASHBOARD_PASSWORD` and username `memory`. Reader pages can instead use `MEMORY_READER_TRUST_PROXY=true` behind an authenticating proxy. Mail and personal routes require a configured dashboard password. See [Protecting the operator dashboard](#protecting-the-operator-dashboard) for the full access model.
+Set `MEMORY_DASHBOARD_ORIGIN` to the HTTPS dashboard origin for absolute links. Otherwise links are relative. The dashboard fails closed with HTTP 403 until `MEMORY_DASHBOARD_PASSWORD` is configured (HTTP Basic authentication with username `memory`). Overview and reader pages (`/`, `/memories/*`, `/api/*`) can instead use `MEMORY_READER_TRUST_PROXY=true` behind an authenticating proxy. Credential, settings, mail, and personal routes (`/access*`, `/settings*`, `/mail*`, `/personal*`) always require a configured dashboard password. See [Protecting the operator dashboard](#protecting-the-operator-dashboard) for the full access model.
 
 ### Optional original files and attachments
 
@@ -477,7 +477,8 @@ The repo is intended to be committed and shared as source. It should not contain
 ### Protecting the operator dashboard
 
 The dashboard is a trusted operator interface: it can read and change ingestion
-credentials and browse mounted files. It supports optional HTTP Basic authentication. Its published
+credentials and browse mounted files. It fails closed with HTTP 403 when
+`MEMORY_DASHBOARD_PASSWORD` is unset. Its published
 port binds to `127.0.0.1` by default, for SSH tunneling or a host reverse proxy.
 A container reverse proxy on the `proxy` network should use
 `memory-dashboard:3000`; it does not need a public host port. Set
@@ -486,12 +487,17 @@ Binding to a tailnet address gives tailnet peers access; it is not a login.
 
 Put dashboard pages and SvelteKit form actions behind your existing Authentik
 forward-auth policy (or equivalent authentication). Set `MEMORY_DASHBOARD_PASSWORD`
-to enable HTTP Basic authentication for all dashboard routes. Mail and personal
-routes require that password even when an authenticating proxy is present. Reader
-routes require the password or explicit `MEMORY_READER_TRUST_PROXY=true`. Do not trust a client-supplied
-identity header as proof of authentication, or permit bearer-header bypasses to
-the dashboard. Verify that unauthenticated requests to `/`, `/settings`, and
-`/access`, including POSTs, are rejected or redirected to sign-in.
+to enable HTTP Basic authentication for all dashboard routes. Credential, settings,
+mail, and personal routes (`/access*`, `/settings*`, `/mail*`, `/personal*`,
+including `__data.json` payloads and form actions) always require
+`MEMORY_DASHBOARD_PASSWORD` and return HTTP 403 even when
+`MEMORY_READER_TRUST_PROXY=true`. Overview and reader routes (`/`, `/memories/*`,
+`/api/*`) require `MEMORY_DASHBOARD_PASSWORD` by default and only allow
+proxy-authenticated access when `MEMORY_READER_TRUST_PROXY=true` is explicitly set.
+Do not trust a client-supplied identity header as proof of authentication, or permit
+bearer-header bypasses to the dashboard. Verify that unauthenticated requests to
+`/`, `/settings`, `/settings/browse`, `/access`, and `/api/queue-status`, including
+POSTs, are rejected or redirected to sign-in.
 
 Keep machine traffic separate from browser SSO:
 
