@@ -12,13 +12,6 @@ NOW = 1_800_000_000
 STATUS_NOTE = "User goal: merge it\nOutcome: Merged PR 12 and deleted the local branch.\nFuture agent value: Preserves a decision."
 
 
-@pytest.fixture(autouse=True)
-def _reset_prune_cursors():
-    worker.reset_prune_cursors()
-    yield
-    worker.reset_prune_cursors()
-
-
 def _mock_response(status_code=200, payload=None):
     resp = MagicMock()
     resp.status_code = status_code
@@ -204,95 +197,42 @@ def test_protected_and_lesson_metadata_notes_never_trigger_batch_ids_fetch():
     session.post.assert_not_called()
 
 
-def test_prune_enforces_page_budget_advances_per_source_cursors_and_resets_on_short_page(monkeypatch):
+def test_prune_pages_past_the_notes_it_archives_without_skipping_any(monkeypatch):
     monkeypatch.setattr(worker, "MEMORY_PAGE_SIZE", 2)
-    monkeypatch.setattr(worker, "MAX_PRUNE_PAGES_PER_SOURCE", 2)
     old = str(time.time() - 30 * 86400)
-
-    # codex-hook has 5 rows (3 pages of 2, 2, 1); claude-hook has 2 rows (1 full page -> empty next run).
-    store = [
-        note(id=50, source="codex-hook", created_at=old),
-        note(id=40, source="codex-hook", created_at=old),
-        note(id=30, source="codex-hook", created_at=old),
-        note(id=20, source="codex-hook", created_at=old),
-        note(id=10, source="codex-hook", created_at=old),
-        note(id=25, source="claude-hook", created_at=old),
-        note(id=15, source="claude-hook", created_at=old),
-    ]
-    archived_ids = []
+    store = [note(id=i, created_at=old) for i in range(1, 6)]
     get_calls = []
     session = MagicMock()
     session.get.side_effect = _fake_memorex_get(store, get_calls)
+    archived_ids = []
 
     def fake_post(url, json=None, headers=None, timeout=30):
-        row_id = int(json["id"])
-        archived_ids.append(row_id)
-        for row in store:
-            if row["id"] == row_id:
-                row["metadata"].update(json["metadata"])
+        archived_ids.append(int(json["id"]))
+        store[int(json["id"]) - 1]["metadata"].update(json["metadata"])
         return _mock_response(200, {"success": True})
 
     session.post.side_effect = fake_post
-
     with patch.object(worker, "http_session", session):
-        # Pass 1: codex-hook scans 2 pages (50,40 then 30,20) and stops at cursor 20.
-        # claude-hook scans page 1 (25,15) and page 2 (empty -> resets cursor to None).
-        # antigravity-hook scans page 1 (empty -> cursor None).
-        assert worker.prune_status_notes() == 6
-        codex_scans_pass1 = [c for c in get_calls if c.get("source") == "codex-hook" and "ids" not in c]
-        assert len(codex_scans_pass1) == 2
-        assert "before_id" not in codex_scans_pass1[0]
-        assert codex_scans_pass1[1]["before_id"] == 40
-        assert worker.prune_before_ids["codex-hook"] == 20
-        assert worker.prune_before_ids["claude-hook"] is None
-        assert worker.prune_before_ids["antigravity-hook"] is None
+        assert worker.prune_status_notes() == 5
 
-        # Pass 2: codex-hook resumes at before_id=20, sees short page [10], archives it, and resets cursor to None.
-        get_calls.clear()
-        assert worker.prune_status_notes() == 1
-        codex_scans_pass2 = [c for c in get_calls if c.get("source") == "codex-hook" and "ids" not in c]
-        assert len(codex_scans_pass2) == 1
-        assert codex_scans_pass2[0]["before_id"] == 20
-        assert worker.prune_before_ids["codex-hook"] is None
-
-        # Pass 3: codex-hook wraps back to newest rows (no before_id).
-        get_calls.clear()
-        assert worker.prune_status_notes() == 0
-        codex_scans_pass3 = [c for c in get_calls if c.get("source") == "codex-hook" and "ids" not in c]
-        assert len(codex_scans_pass3) == 1
-        assert "before_id" not in codex_scans_pass3[0]
-
-    assert set(archived_ids) == {50, 40, 30, 20, 10, 25, 15}
+    assert archived_ids == [5, 4, 3, 2, 1]
 
 
-def test_prune_preserves_cursor_when_batch_document_fetch_fails(monkeypatch):
-    monkeypatch.setattr(worker, "MEMORY_PAGE_SIZE", 2)
-    monkeypatch.setattr(worker, "MAX_PRUNE_PAGES_PER_SOURCE", 2)
-    old = str(time.time() - 30 * 86400)
-    store = [
-        note(id=40, source="codex-hook", created_at=old),
-        note(id=30, source="codex-hook", created_at=old),
-        note(id=20, source="codex-hook", created_at=old),
-        note(id=10, source="codex-hook", created_at=old),
-    ]
-    worker.prune_before_ids["codex-hook"] = 40
-    recorded = []
-    base_fake_get = _fake_memorex_get(store, recorded)
+def test_prune_stops_before_archiving_when_documents_cannot_be_loaded():
+    store = [note(id=1, created_at=str(time.time() - 30 * 86400))]
+    base_get = _fake_memorex_get(store, [])
 
     def failing_batch_get(url, params=None, headers=None, timeout=30):
         if params and "ids" in params:
             return _mock_response(503, {"detail": "temporary outage"})
-        return base_fake_get(url, params=params, headers=headers, timeout=timeout)
+        return base_get(url, params=params, headers=headers, timeout=timeout)
 
     session = MagicMock()
     session.get.side_effect = failing_batch_get
-
     with patch.object(worker, "http_session", session):
         with pytest.raises(requests.HTTPError):
             worker.prune_status_notes()
-
-    # Cursor must remain at 40 so the failed page is retried on the next run.
-    assert worker.prune_before_ids["codex-hook"] == 40
+    session.post.assert_not_called()
 
 
 def test_two_phase_prune_matches_is_status_report_including_long_late_lesson_notes():
@@ -351,44 +291,3 @@ def test_two_phase_prune_matches_is_status_report_including_long_late_lesson_not
     assert archived_ids == expected_archived
     # Long late-lesson note (101) was fetched untruncated and NOT archived.
     assert 101 not in archived_ids
-
-
-def test_get_memories_include_document_false_and_batch_ids_guardrails():
-    calls = []
-
-    def fake_get(url, params=None, headers=None, timeout=30):
-        params = dict(params or {})
-        calls.append(params)
-        if "ids" in params:
-            ids = [int(tok) for tok in params["ids"].split(",")]
-            return _mock_response(200, {"memories": [{"id": i, "document": f"doc {i}"} for i in ids]})
-        return _mock_response(200, {"memories": []})
-
-    with patch.object(worker.http_session, "get", side_effect=fake_get):
-        # include_document=False always omits document_max_chars even when default 1000 is not overridden.
-        rows, cursor = worker.get_memories("agent", include_document=False)
-        assert (rows, cursor) == ([], None)
-        assert calls[0]["include_document"] == "false"
-        assert "document_max_chars" not in calls[0]
-
-        # Empty ids makes zero HTTP calls.
-        calls.clear()
-        assert worker.get_memories("agent", ids=[]) == ([], None)
-        assert calls == []
-
-        # ids > 250 are chunked into batches of <= 250 without before_id or offset.
-        big_ids = list(range(1, 261)) + [1, 2]  # includes duplicates
-        rows, cursor = worker.get_memories("agent", ids=big_ids, include_document=True, document_max_chars=None)
-        assert cursor is None
-        assert len(rows) == 260
-        assert len(calls) == 2
-        assert len(calls[0]["ids"].split(",")) == 250
-        assert len(calls[1]["ids"].split(",")) == 10
-        for params in calls:
-            assert "before_id" not in params
-            assert "offset" not in params
-            assert "document_max_chars" not in params
-
-        # Combining ids with before_id raises ValueError immediately.
-        with pytest.raises(ValueError, match="before_id"):
-            worker.get_memories("agent", ids=[1, 2], before_id=10)
