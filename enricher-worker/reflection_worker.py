@@ -103,7 +103,6 @@ def get_memories(
     has_scope=None,
     document_max_chars=1000,
     session=None,
-    return_cursor=False,
 ):
     active_session = session or get_http_session()
     headers = {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"}
@@ -159,71 +158,7 @@ def get_memories(
         if page_cap > 0:
             next_cursor = current_before_id
 
-    if return_cursor:
-        return memories, next_cursor
-    return memories
-
-
-def parse_related_to(value):
-    if value is None:
-        return set()
-    if isinstance(value, str):
-        raw = value.strip()
-        if not raw:
-            return set()
-        try:
-            parsed = json.loads(raw)
-        except (json.JSONDecodeError, TypeError):
-            return set()
-        if not isinstance(parsed, list):
-            return set()
-    elif isinstance(value, (list, tuple, set)):
-        parsed = value
-    else:
-        return set()
-
-    ids = set()
-    for item in parsed:
-        if isinstance(item, bool):
-            continue
-        if isinstance(item, int):
-            ids.add(str(item))
-        elif isinstance(item, str):
-            normalized = item.strip()
-            if normalized:
-                ids.add(normalized)
-    return ids
-
-
-def synthesized_memory_ids(memories):
-    ids = set()
-    for memory in memories:
-        meta = memory.get("metadata") or {}
-        if (meta.get("lifecycle_status") or "active") != "active":
-            continue
-        if meta.get("source") != "reflection_worker":
-            continue
-        ids.update(parse_related_to(meta.get("related_to")))
-    return ids
-
-
-def unreflected_synthesized_memories(memories, synthesized_ids):
-    if not synthesized_ids:
-        return []
-    pending_backfill = []
-    for memory in memories:
-        memory_id = memory.get("id")
-        if memory_id is None or str(memory_id) not in synthesized_ids:
-            continue
-        meta = memory.get("metadata") or {}
-        if (meta.get("lifecycle_status") or "active") != "active":
-            continue
-        if meta.get("source") == "reflection_worker":
-            continue
-        if str(meta.get("reflected")).lower() in {"true", "1"}:
-            continue
-        pending_backfill.append(memory)
-    return pending_backfill
+    return memories, next_cursor
 
 
 def mark_memory_reflected(memory_id, session=None):
@@ -380,7 +315,28 @@ async def check_memories_synthesis_status(memory_ids, concurrency=None, session=
                     return await loop.run_in_executor(executor, check_memory_synthesis_status, memory_id)
                 return await loop.run_in_executor(executor, check_memory_synthesis_status, memory_id, session)
 
-        return await asyncio.gather(*(_check_one(memory_id) for memory_id in ids))
+        results = await asyncio.gather(
+            *(_check_one(memory_id) for memory_id in ids), return_exceptions=True
+        )
+
+    # One memory whose lookup always fails must not abort the pass and pin the
+    # cursor forever; skip it. If a group's worth of lookups all fail, treat it
+    # as an outage.
+    errors = [result for result in results if isinstance(result, BaseException)]
+    for error in errors:
+        if not isinstance(error, requests.RequestException):
+            raise error
+    if errors:
+        if len(errors) == len(results) >= MIN_REFLECTION_GROUP_SIZE:
+            raise errors[0]
+        for memory_id, result in zip(ids, results):
+            if isinstance(result, BaseException):
+                logger.warning(
+                    "Related-memory lookup failed for memory %s (%s); skipping it this pass",
+                    memory_id,
+                    type(result).__name__,
+                )
+    return ["error" if isinstance(result, BaseException) else result for result in results]
 
 
 def _resolve_scope(meta):
@@ -394,10 +350,7 @@ def _resolve_scope(meta):
     return None
 
 
-def reflection_groups(memories, synthesized_ids=None):
-    already_synthesized = (
-        synthesized_memory_ids(memories) if synthesized_ids is None else synthesized_ids
-    )
+def reflection_groups(memories):
     groups = {}
     for memory in memories:
         meta = memory.get("metadata") or {}
@@ -406,9 +359,6 @@ def reflection_groups(memories, synthesized_ids=None):
         if meta.get("retention") == "ephemeral" or meta.get("source") == "reflection_worker":
             continue
         if str(meta.get("reflected")).lower() in {"true", "1"}:
-            continue
-        memory_id = memory.get("id")
-        if memory_id is not None and str(memory_id) in already_synthesized:
             continue
         project = _resolve_scope(meta)
         # Never mix unrelated projects or send unscoped personal notes for synthesis.
@@ -419,59 +369,46 @@ def reflection_groups(memories, synthesized_ids=None):
 
 async def reflection_pass():
     global candidate_before_id
-    start_before_id = candidate_before_id
-    result = await asyncio.to_thread(
+    candidates, next_before_id = await asyncio.to_thread(
         get_memories,
         "agent",
         max_pages=MAX_CANDIDATE_PAGES,
-        before_id=start_before_id,
+        before_id=candidate_before_id,
         reflected="false",
         exclude_source="reflection_worker",
         exclude_retention="ephemeral",
         has_scope="true",
         document_max_chars=1000,
-        return_cursor=True,
     )
-    if isinstance(result, tuple) and len(result) == 2:
-        candidates, next_before_id = result
-    else:
-        candidates, next_before_id = result, None
 
     if not candidates:
         candidate_before_id = None
         return
 
     remaining = MAX_SYNTHESIS_BATCHES_PER_PASS
-    for project, group in reflection_groups(candidates, synthesized_ids=set()).items():
+    for project, group in reflection_groups(candidates).items():
         if len(group) < MIN_REFLECTION_GROUP_SIZE:
             continue
-        if remaining == 0:
-            break
 
-        group_with_ids = [memory for memory in group if memory.get("id") is not None]
-        statuses = await check_memories_synthesis_status(
-            memory["id"] for memory in group_with_ids
-        )
-        backfill_ids = []
+        unchecked = [memory for memory in group if memory.get("id") is not None]
         eligible = []
-        for memory, status in zip(group_with_ids, statuses):
-            if status == "synthesized":
-                backfill_ids.append(memory["id"])
-            elif status == "unreflected":
-                eligible.append(memory)
+        # Look up only as many memories as the remaining synthesis budget can use.
+        while remaining and (unchecked or len(eligible) >= MIN_REFLECTION_GROUP_SIZE):
+            chunk, unchecked = unchecked[:REFLECTION_BATCH_SIZE], unchecked[REFLECTION_BATCH_SIZE:]
+            statuses = await check_memories_synthesis_status(memory["id"] for memory in chunk)
+            backfill_ids = []
+            for memory, status in zip(chunk, statuses):
+                if status == "synthesized":
+                    backfill_ids.append(memory["id"])
+                elif status == "unreflected":
+                    eligible.append(memory)
+            if backfill_ids:
+                await mark_memories_reflected(backfill_ids)
 
-        if backfill_ids:
-            await mark_memories_reflected(backfill_ids)
-
-        if len(eligible) < MIN_REFLECTION_GROUP_SIZE:
-            continue
-
-        for start in range(0, len(eligible), REFLECTION_BATCH_SIZE):
-            batch = eligible[start : start + REFLECTION_BATCH_SIZE]
-            if len(batch) < MIN_REFLECTION_GROUP_SIZE:
+            # Keep looking until a batch is full or the group runs out.
+            if len(eligible) < (REFLECTION_BATCH_SIZE if unchecked else MIN_REFLECTION_GROUP_SIZE):
                 continue
-            if remaining == 0:
-                break
+            batch, eligible = eligible[:REFLECTION_BATCH_SIZE], eligible[REFLECTION_BATCH_SIZE:]
             remaining -= 1
             summary = await synthesize_memories(batch)
             if summary:
