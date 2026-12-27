@@ -77,6 +77,14 @@ This stack is intentionally opinionated.
 
    Enrichment uses a remote LLM for summaries, metadata, and canonical text, then saves the result back through the backend so the final record can be re-embedded.
 
+   Choose the provider in the dashboard under Settings → Enrichment. It overrides the enrichment providers set in `.env`:
+
+   - **ChatGPT subscription:** sign in with a device code. Usage counts towards the plan's Codex limits. Your ChatGPT security settings may need device code login turned on.
+   - **API key:** pick any supported provider and model from [models.dev](https://models.dev).
+   - **Server defaults:** the NVIDIA and OpenCode settings from `.env`.
+
+   The key is stored in `settings/enrichment-provider.json`. ChatGPT tokens are stored in `codex/` and are left out of backups, so sign in again after a restore. When a provider fails, the worker waits longer after each attempt and the settings page shows why.
+
 5. Secrets are explicit and known
 
    The dashboard only exposes the secret keys the stack actually uses. There is no arbitrary secret editor.
@@ -277,12 +285,14 @@ settings/
   obsidian.json
   github.json
   enrichment.json
+  enrichment-provider.json
   secrets.json
 docs-worker/
 email-worker/
 obsidian-worker/
 github-worker/
 enricher-worker/
+codex/
 status/
 backups/
 postgres/

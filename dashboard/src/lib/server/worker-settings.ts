@@ -149,7 +149,7 @@ function numberField(key: string, label: string, description: string, min: numbe
 }
 
 function selectField(key: string, label: string, options: string[]): SettingField {
-	return { key, label, description: 'Remote summarization tier.', type: 'select', options };
+	return { key, label, description: 'Used by the server defaults only.', type: 'select', options };
 }
 
 export async function getWorkerSettings() {

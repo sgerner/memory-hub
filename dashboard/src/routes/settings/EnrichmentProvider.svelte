@@ -1,0 +1,295 @@
+<script lang="ts">
+	import { enhance } from '$app/forms';
+	import type { ConnectionStatus, loadPublicConnection } from '$lib/server/enrichment-provider';
+	import { onMount } from 'svelte';
+
+	type Props = {
+		connection: Awaited<ReturnType<typeof loadPublicConnection>>;
+		initialStatus: ConnectionStatus;
+	};
+	type Provider = { id: string; name: string };
+	type Model = { id: string; name: string; input_cost: number | null; output_cost: number | null };
+
+	const WORKER_WAIT_MS = 45_000;
+	const TEST_WAIT_MS = 180_000;
+
+	let { connection, initialStatus }: Props = $props();
+	// svelte-ignore state_referenced_locally
+	let status = $state(initialStatus);
+	// svelte-ignore state_referenced_locally
+	let type = $state(connection.type);
+	// svelte-ignore state_referenced_locally
+	let providerId = $state(connection.type === 'api_key' ? connection.provider : '');
+	// svelte-ignore state_referenced_locally
+	let modelId = $state(connection.type === 'api_key' ? connection.model : '');
+	let providers = $state<Provider[]>([]);
+	let models = $state<Model[]>([]);
+	let loadError = $state('');
+	let message = $state('');
+	let failed = $state(false);
+	let saving = $state(false);
+	let waitingFor = $state<{ id: string; action: string; until: number } | null>(null);
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let modelRequest = 0;
+
+	const chatgpt = $derived(status.chatgpt);
+	const selectedModel = $derived(models.find((model) => model.id === modelId));
+	const savedKey = $derived(connection.type === 'api_key' && connection.provider === providerId);
+	const current = $derived(
+		connection.type === 'builtin'
+			? 'Server defaults'
+			: connection.type === 'chatgpt'
+				? `ChatGPT subscription, ${connection.model_name}`
+				: `${connection.provider_name}, ${connection.model_name}`
+	);
+
+	async function getJson<T>(query: string): Promise<T> {
+		const response = await fetch(`/settings/enrichment?${query}`);
+		const body = await response.json();
+		if (!response.ok) throw new Error(body.message ?? 'Could not load this list.');
+		return body;
+	}
+
+	async function loadProviders() {
+		if (providers.length > 0) return;
+		loadError = '';
+		try {
+			providers = await getJson<Provider[]>('');
+			if (providerId) await loadModels();
+		} catch (error) {
+			loadError = error instanceof Error ? error.message : 'Could not load providers.';
+		}
+	}
+
+	async function loadModels() {
+		const request = ++modelRequest;
+		models = [];
+		loadError = '';
+		try {
+			const loaded = await getJson<Model[]>(`provider=${encodeURIComponent(providerId)}`);
+			if (request === modelRequest) models = loaded;
+		} catch (error) {
+			if (request === modelRequest) loadError = error instanceof Error ? error.message : 'Could not load models.';
+		}
+	}
+
+	async function poll() {
+		clearTimeout(timer);
+		try {
+			status = await getJson<ConnectionStatus>('status');
+		} catch {
+			// A missed poll is fine. The next one catches up.
+		}
+		if (waitingFor) {
+			if (status.request_id === waitingFor.id && !status.busy) {
+				if (waitingFor.action === 'test' && status.test) {
+					message = status.test.ok ? `Test passed. ${status.test.message}.` : `Test failed. ${status.test.message}`;
+					failed = !status.test.ok;
+				}
+				waitingFor = null;
+			} else if (Date.now() > waitingFor.until) {
+				waitingFor = null;
+				failed = true;
+				message = 'The enrichment worker did not answer. Check that it is running.';
+			}
+		}
+		if (waitingFor || status.chatgpt.state === 'pending') timer = setTimeout(poll, 1500);
+	}
+
+	const submit = () => {
+		saving = true;
+		message = '';
+		failed = false;
+		return async ({
+			result,
+			update
+		}: {
+			result: { type: string; data?: Record<string, unknown> };
+			update: (options: { reset: boolean }) => Promise<void>;
+		}) => {
+			// The page banner would sit off screen, so this form shows its own message.
+			await update({ reset: false });
+			saving = false;
+			message = String(result.data?.providerMessage ?? '');
+			failed = result.type !== 'success';
+			if (result.data?.requestId) {
+				const action = String(result.data.action);
+				waitingFor = {
+					id: String(result.data.requestId),
+					action,
+					until: Date.now() + (action === 'test' ? TEST_WAIT_MS : WORKER_WAIT_MS)
+				};
+				void poll();
+			}
+		};
+	};
+
+	function price(model: Model) {
+		if (model.input_cost === null || model.output_cost === null) return '';
+		if (model.input_cost === 0 && model.output_cost === 0) return 'Free';
+		return `$${model.input_cost} in, $${model.output_cost} out per million tokens`;
+	}
+
+	onMount(() => {
+		if (type === 'api_key') void loadProviders();
+		if (status.chatgpt.state === 'pending') void poll();
+		return () => clearTimeout(timer);
+	});
+</script>
+
+<div>
+	<h3 id="enrichment-provider-title" class="text-base font-semibold tracking-tight text-surface-100">Provider</h3>
+	<p class="mt-1 text-sm text-surface-300">
+		Writes the summaries for new notes, emails, documents and code. Their text is sent to this provider. In use: {current}.
+	</p>
+	{#if status.error}
+		<p class="mt-2 text-sm text-error-300">Enrichment is waiting: {status.error}</p>
+	{/if}
+
+	<fieldset class="mt-4 flex flex-wrap gap-x-6 gap-y-3 border-0 p-0">
+		<legend class="sr-only">Provider type</legend>
+		{#each [['chatgpt', 'ChatGPT subscription'], ['api_key', 'API key'], ['builtin', 'Server defaults']] as [value, label]}
+			<label class="flex items-center gap-2 text-sm font-medium text-surface-100">
+				<input
+					class="radio"
+					type="radio"
+					name="provider-type"
+					{value}
+					bind:group={type}
+					onchange={() => {
+						message = '';
+						if (type === 'api_key') void loadProviders();
+					}}
+				/>
+				{label}
+			</label>
+		{/each}
+	</fieldset>
+
+	{#if type === 'chatgpt'}
+		{#if chatgpt.state === 'pending'}
+			<div class="mt-5" role="status">
+				<p class="text-sm text-surface-100">
+					Open <a class="anchor" href={chatgpt.url} target="_blank" rel="noreferrer">{chatgpt.url}</a>, sign in, and enter this code:
+				</p>
+				<p class="mt-2 font-mono text-2xl font-semibold tracking-widest text-surface-100">{chatgpt.code}</p>
+				<p class="mt-2 text-sm text-surface-300">
+					The code lasts 15 minutes. If ChatGPT refuses it, turn on device code login in its security settings.
+				</p>
+			</div>
+		{:else if chatgpt.state === 'signed_in'}
+			<p class="mt-5 text-sm text-surface-300">Signed in{chatgpt.plan ? ` with a ${chatgpt.plan} plan` : ''}.</p>
+		{:else if chatgpt.state === 'error'}
+			<p class="mt-5 text-sm text-error-300">{chatgpt.message}</p>
+		{/if}
+		<form method="POST" action="?/chatgpt_account" use:enhance={submit} class="mt-3">
+			{#if chatgpt.state === 'signed_in'}
+				<button class="btn preset-tonal" name="action" value="logout" disabled={saving || waitingFor !== null}>Sign out</button>
+			{:else}
+				<button class="btn preset-filled-primary-500" name="action" value="login" disabled={saving || waitingFor !== null}>
+					{chatgpt.state === 'pending' ? 'Get a new code' : 'Sign in with ChatGPT'}
+				</button>
+			{/if}
+		</form>
+	{/if}
+
+	{#if type !== 'chatgpt' || chatgpt.state === 'signed_in'}
+		<form
+			method="POST"
+			action="?/enrichment_provider"
+			use:enhance={submit}
+			class="mt-5 grid gap-4"
+			aria-labelledby="enrichment-provider-title"
+			aria-busy={saving}
+		>
+			<input type="hidden" name="type" value={type} />
+			{#if type === 'chatgpt'}
+				<div class="max-w-md">
+					<label class="mb-1.5 block text-sm font-medium text-surface-300" for="chatgpt-model">Model</label>
+					<select id="chatgpt-model" class="select" name="model" required>
+						{#each chatgpt.models ?? [] as model (model.id)}
+							<option value={model.id} selected={connection.type === 'chatgpt' ? connection.model === model.id : model.default}>{model.name}</option>
+						{/each}
+					</select>
+					<p class="mt-1.5 text-sm text-surface-300">Summaries count towards your plan's Codex limits. A smaller model uses less.</p>
+				</div>
+			{:else if type === 'api_key'}
+				<div class="grid gap-4 sm:grid-cols-2">
+					<div>
+						<label class="mb-1.5 block text-sm font-medium text-surface-300" for="api-provider">Provider</label>
+						<select
+							id="api-provider"
+							class="select"
+							name="provider"
+							required
+							bind:value={providerId}
+							onchange={() => {
+								modelId = '';
+								void loadModels();
+							}}
+						>
+							<option value="" disabled>{providers.length > 0 ? 'Choose a provider' : 'Loading…'}</option>
+							{#each providers as provider (provider.id)}
+								<option value={provider.id}>{provider.name}</option>
+							{/each}
+						</select>
+					</div>
+					<div>
+						<label class="mb-1.5 block text-sm font-medium text-surface-300" for="api-model">Model</label>
+						<input
+							id="api-model"
+							class="input"
+							name="model"
+							list="api-models"
+							autocomplete="off"
+							placeholder={providerId ? 'Type to search' : 'Choose a provider first'}
+							aria-describedby="api-model-detail"
+							required
+							bind:value={modelId}
+						/>
+						<datalist id="api-models">
+							{#each models as model (model.id)}
+								<option value={model.id}>{model.name}</option>
+							{/each}
+						</datalist>
+						<p id="api-model-detail" class="mt-1.5 text-sm text-surface-300">
+							{selectedModel ? [selectedModel.name, price(selectedModel)].filter(Boolean).join(': ') : 'A small, cheap model is enough.'}
+						</p>
+					</div>
+				</div>
+				<div class="max-w-md">
+					<label class="mb-1.5 block text-sm font-medium text-surface-300" for="api-key">API key</label>
+					<input
+						id="api-key"
+						class="input"
+						type="password"
+						name="api_key"
+						autocomplete="new-password"
+						required={!savedKey}
+						placeholder={savedKey ? 'Leave blank to keep the saved key' : ''}
+					/>
+				</div>
+				{#if loadError}
+					<p class="text-sm text-error-300" role="alert">
+						{loadError}
+						<button class="anchor" type="button" onclick={() => (providers.length > 0 ? loadModels() : loadProviders())}>Try again</button>
+					</p>
+				{/if}
+			{:else}
+				<p class="text-sm text-surface-300">Uses the providers set in the server's environment and the tokens below.</p>
+			{/if}
+			<div class="flex flex-wrap items-center gap-3">
+				<button class="btn preset-filled-primary-500" disabled={saving || waitingFor !== null}>
+					{type === 'builtin' ? 'Save' : 'Save and test'}
+				</button>
+				{#if waitingFor?.action === 'test'}
+					<span class="text-sm text-surface-300" role="status">Testing…</span>
+				{/if}
+			</div>
+		</form>
+	{/if}
+
+	{#if message}
+		<p class="mt-4 text-sm {failed ? 'text-error-300' : 'text-success-300'}" role={failed ? 'alert' : 'status'}>{message}</p>
+	{/if}
+</div>

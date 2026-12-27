@@ -11,6 +11,9 @@ from datetime import datetime, timezone
 import aiohttp
 import requests
 
+import connection as provider_connection
+from connection import ProviderError
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
@@ -55,6 +58,9 @@ FALLBACK_COOLDOWN_STATE_PATH = os.getenv(
     "FALLBACK_COOLDOWN_STATE_PATH",
     "/app/status/enricher-worker-fallback-cooldown.json",
 )
+
+# The second worker only adds capacity for the built-in providers.
+STANDBY_WHEN_CONNECTED = os.getenv("ENRICH_STANDBY_WHEN_CONNECTED", "").strip().lower() == "true"
 
 BATCH_SIZE = int(os.getenv("ENRICH_BATCH_SIZE", "100"))
 SLEEP_INTERVAL = int(os.getenv("ENRICH_SLEEP_INTERVAL", "10"))
@@ -344,6 +350,9 @@ def provider_status_fields(
         "email_strategy": settings.get("email_strategy", ENRICH_EMAIL_STRATEGY),
         "enrich_categories": settings.get("enrich_categories", ENRICH_CATEGORIES),
     }
+    chosen = provider_connection.load_connection()
+    if chosen:
+        return {"primary_provider": provider_connection.describe(chosen), "fallback_provider": "none", **common_fields}
     email_primary_provider = resolve_provider_name(settings.get("email_primary_provider", "auto"), settings.get("email_model", ""))
     email_fallback_provider = resolve_provider_name(settings.get("email_fallback_provider", "auto"), settings.get("email_fallback_model", ""))
     if ENRICH_PROVIDER == "gemini":
@@ -1011,6 +1020,25 @@ class WorkerRuntime:
         self.connector_limit: int | None = None
         self.fallback_limiter = RateLimiter(fallback_requests_per_minute)
         self.nvidia_limiter = RateLimiter(nvidia_requests_per_minute)
+        self.pause = provider_connection.Pause()
+        self.codex = provider_connection.Codex() if provider_connection.CODEX_HOME else None
+
+    async def test_connection(self):
+        """Send one short note through the chosen provider, without saving anything."""
+        chosen = provider_connection.load_connection()
+        if not chosen:
+            raise ProviderError("Choose a provider first")
+        async with aiohttp.ClientSession() as session:
+            text = await provider_connection.complete(
+                session,
+                self.codex,
+                chosen,
+                build_system_prompt("agent"),
+                build_user_prompt("agent", "Chose PostgreSQL over SQLite because several workers write at once.", 1000),
+            )
+        if extract_json_object(text) is None:
+            raise ProviderError("The model replied, but not in the format enrichment needs. Try another model")
+        self.pause.succeeded()
 
     def configure_limiters(
         self,
@@ -1040,6 +1068,11 @@ class WorkerRuntime:
         self.connector_limit = None
         if session is not None and not session.closed:
             await session.close()
+
+    async def shutdown(self) -> None:
+        await self.close()
+        if self.codex:
+            await self.codex.close()
 
 
 def _pending_document_max_chars(settings) -> int:
@@ -1263,7 +1296,7 @@ async def call_llm(session, api_key, base_url, model, category, text, text_limit
             ],
             "temperature": 0.2,
         }
-        headers = {"Authorization": f"Bearer {api_key}"}
+        headers = {"Authorization": f"Bearer {api_key}", **provider_connection.opencode_headers(base_url)}
         url = f"{base_url.rstrip('/')}/chat/completions"
 
         async with session.post(url, headers=headers, json=payload, timeout=90) as response:
@@ -1538,6 +1571,30 @@ async def enrich_with_fallback(
     return None
 
 
+async def enrich_with_connection(session, runtime, item, settings):
+    chosen = runtime.pause.connection
+    category = item["category"]
+    record_key = (category, item["id"])
+    if runtime.pause.active():
+        return "RATE_LIMIT"
+    try:
+        text = await provider_connection.complete(
+            session,
+            runtime.codex,
+            chosen,
+            build_system_prompt(category),
+            build_user_prompt(
+                category, item["content"], settings["text_limit"], build_source_context(category, item.get("metadata") or {})
+            ),
+        )
+    except ProviderError as exc:
+        logger.warning("Enrichment through %s failed: %s", provider_connection.describe(chosen), exc)
+        runtime.pause.failed(exc, record_key)
+        return "RATE_LIMIT"
+    runtime.pause.succeeded()
+    return normalize_enrichment(text, category)
+
+
 async def _fetch_full_document(session, category, memory_id):
     headers = {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"} if AGENTMEMORY_TOKEN else {}
     timeout = aiohttp.ClientTimeout(total=30)
@@ -1607,6 +1664,7 @@ async def process_item(
     nvidia_limiter,
     primary_cooldown,
     fallback_cooldown,
+    runtime=None,
 ):
     async with semaphore:
         memory_id = item["id"]
@@ -1614,18 +1672,21 @@ async def process_item(
         category = item["category"]
         source_metadata = item.get("metadata") or {}
 
-        enrichment = await enrich_with_fallback(
-            session,
-            content,
-            category,
-            source_metadata,
-            settings,
-            secrets,
-            limiter,
-            nvidia_limiter,
-            primary_cooldown,
-            fallback_cooldown,
-        )
+        if runtime is not None and runtime.pause.connection:
+            enrichment = await enrich_with_connection(session, runtime, item, settings)
+        else:
+            enrichment = await enrich_with_fallback(
+                session,
+                content,
+                category,
+                source_metadata,
+                settings,
+                secrets,
+                limiter,
+                nvidia_limiter,
+                primary_cooldown,
+                fallback_cooldown,
+            )
         if enrichment == "RATE_LIMIT":
             return "RATE_LIMIT"
 
@@ -1656,12 +1717,32 @@ async def enrich_batch(runtime: WorkerRuntime | None = None):
     try:
         settings = load_settings()
         secrets = load_secrets()
+        chosen = provider_connection.load_connection()
+        runtime.pause.use(chosen)
+        if chosen and (STANDBY_WHEN_CONNECTED or runtime.pause.active()):
+            now = utc_now()
+            save_status(
+                {
+                    "service": WORKER_NAME,
+                    "status": "idle" if STANDBY_WHEN_CONNECTED else "deferred",
+                    "last_cycle_started_at": now,
+                    "last_cycle_finished_at": now,
+                    "items_processed": 0,
+                    "last_error": runtime.pause.error,
+                    "paused_until": iso_from_epoch(runtime.pause.until),
+                    **provider_status_fields(settings, secrets, PrimaryCooldownState(), FallbackCooldownState()),
+                    "updated_at": now,
+                }
+            )
+            return False
         concurrency = max(1, int(effective_concurrency(settings, secrets)))
+        if chosen:
+            concurrency = max(1, min(int(settings["concurrency"]), provider_connection.MAX_CONCURRENCY[chosen["type"]]))
         fallback_requests_per_minute = max(1, settings["fallback_requests_per_minute"])
         nvidia_requests_per_minute = max(1, int(settings.get("nvidia_requests_per_minute", NVIDIA_REQUESTS_PER_MINUTE)))
         primary_cooldown = PrimaryCooldownState()
         fallback_cooldown = FallbackCooldownState()
-        if _all_providers_in_cooldown(settings, secrets, primary_cooldown, fallback_cooldown):
+        if not chosen and _all_providers_in_cooldown(settings, secrets, primary_cooldown, fallback_cooldown):
             now = utc_now()
             logger.warning(
                 "All configured providers are in cooldown (primary=%ss, fallback=%ss). Skipping poll.",
@@ -1691,7 +1772,11 @@ async def enrich_batch(runtime: WorkerRuntime | None = None):
             fallback_requests_per_minute,
             nvidia_requests_per_minute,
         )
-        pending = await fetch_pending_memories(session, settings)
+        pending = [
+            item
+            for item in await fetch_pending_memories(session, settings)
+            if not runtime.pause.gave_up_on((item["category"], item["id"]))
+        ]
 
         if not pending:
             now = utc_now()
@@ -1743,7 +1828,7 @@ async def enrich_batch(runtime: WorkerRuntime | None = None):
 
         tasks = [
             asyncio.create_task(
-                process_item(session, semaphore, item, settings, secrets, limiter, nvidia_limiter, primary_cooldown, fallback_cooldown)
+                process_item(session, semaphore, item, settings, secrets, limiter, nvidia_limiter, primary_cooldown, fallback_cooldown, runtime)
             )
             for item in pending
         ]
@@ -1756,7 +1841,7 @@ async def enrich_batch(runtime: WorkerRuntime | None = None):
                 elif result == "SKIPPED":
                     skipped_count += 1
                 elif result == "RATE_LIMIT":
-                    logger.warning("Fallback provider saturated. Ending batch early.")
+                    logger.warning("Provider unavailable. Ending batch early.")
                     for task in tasks:
                         if not task.done():
                             task.cancel()
@@ -1766,6 +1851,7 @@ async def enrich_batch(runtime: WorkerRuntime | None = None):
                         {
                             "service": WORKER_NAME,
                             "status": "deferred",
+                            "last_error": runtime.pause.error,
                             "last_cycle_started_at": started_at,
                             "last_cycle_finished_at": finished_at,
                             "items_processed": enriched_count,
@@ -1858,6 +1944,10 @@ async def run_worker(max_cycles: int | None = None):
         except (NotImplementedError, RuntimeError, ValueError):
             pass
 
+    control = None
+    if runtime.codex:
+        control = asyncio.create_task(provider_connection.Control(runtime.codex, runtime.test_connection).run())
+
     cycles = 0
     idle_streak = 0
     try:
@@ -1906,7 +1996,10 @@ async def run_worker(max_cycles: int | None = None):
                 loop.remove_signal_handler(sig)
             except (NotImplementedError, RuntimeError, ValueError):
                 pass
-        await runtime.close()
+        if control:
+            control.cancel()
+            await asyncio.gather(control, return_exceptions=True)
+        await runtime.shutdown()
 
 
 def main():

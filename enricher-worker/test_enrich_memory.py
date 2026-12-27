@@ -231,8 +231,7 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
             limiter,
             nvidia_limiter,
             primary_cooldown,
-            fallback_cooldown,
-        ):
+            fallback_cooldown, *_):
             recorded_before = (limiter._last_call, nvidia_limiter._last_call)
             if len(process_records) == 0:
                 limiter._last_call = 12345.0
@@ -304,8 +303,7 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
             limiter,
             nvidia_limiter,
             primary_cooldown,
-            fallback_cooldown,
-        ):
+            fallback_cooldown, *_):
             if not observed:
                 limiter._last_call = 555.0
                 nvidia_limiter._last_call = 777.0
