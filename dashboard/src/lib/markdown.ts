@@ -241,7 +241,7 @@ export function parseInline(
 			const bareMatch = BARE_URL_RE.exec(text);
 			if (bareMatch) {
 				const bare = bareMatch[0];
-				const cleaned = bare.replace(/[.,;:!?]+$/, '').replace(/[)\]]$/, (m, _off: number, s: string) => {
+				const cleaned = trimTrailing(bare, '.,;:!?').replace(/[)\]]$/, (m, _off: number, s: string) => {
 					const open = m === ')' ? '(' : '[';
 					return s.split(m).length - 1 > s.split(open).length - 1 ? '' : m;
 				});
@@ -361,12 +361,20 @@ export function parseInline(
 }
 
 const FENCE_RE = /^\s{0,3}(```+|~~~+)\s*([^\s`~]*)/;
-const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/;
+// These run on untrusted text, so avoid adjacent quantifiers that can backtrack.
+const HEADING_RE = /^\s{0,3}(#{1,6})\s(.+)$/;
 const HR_RE = /^\s{0,3}((-\s*){3,}|(\*\s*){3,}|(_\s*){3,})$/;
 const QUOTE_RE = /^\s{0,3}>\s?/;
 const UL_RE = /^(\s*)[-*+]\s+(.*)$/;
 const OL_RE = /^(\s*)(\d{1,9})[.)]\s+(.*)$/;
-const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+const TABLE_SEP_RE = /^\s*(\|\s*)?:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*(\|\s*)?$/;
+
+/** Drop trailing characters in `chars` without a backtracking regex. */
+function trimTrailing(text: string, chars: string, keep = 0): string {
+	let end = text.length;
+	while (end > keep && chars.includes(text[end - 1])) end -= 1;
+	return text.slice(0, end);
+}
 
 function splitTableRow(line: string): string[] {
 	let row = line.trim();
@@ -442,7 +450,7 @@ function parseBlocks(source: string, depth: number): MarkdownBlock[] {
 		// Heading
 		const heading = line.match(HEADING_RE);
 		if (heading) {
-			blocks.push({ type: 'heading', level: heading[1].length, segments: parseInline(heading[2].trim()) });
+			blocks.push({ type: 'heading', level: heading[1].length, segments: parseInline(trimTrailing(heading[2].trim(), '#', 1).trimEnd()) });
 			i += 1;
 			continue;
 		}

@@ -297,3 +297,21 @@ test('deeply nested inline markup completes without throwing and respects MAX_IN
 	]);
 	assert.deepEqual(parseInline('', { bold: false, italic: false, strike: false }, MAX_INLINE_DEPTH), []);
 });
+
+test('long hostile runs do not stall the parser', () => {
+	const run = 100_000;
+	const started = performance.now();
+	parseMarkdown(`# a${' '.repeat(run)}b`);
+	parseMarkdown(`a|b\n|---${' '.repeat(run)}x`);
+	parseMarkdown(`a|b\n${' '.repeat(run)}x`);
+	parseMarkdown(`http://a${'!'.repeat(run)}a`);
+	assert.ok(performance.now() - started < 2000);
+});
+
+test('heading closing hashes are still stripped', () => {
+	for (const [source, text] of [['## Title ##', 'Title'], ['# C# ', 'C'], ['# a # b', 'a # b'], ['# ###', '#']]) {
+		const [block] = parseMarkdown(source);
+		assert.ok(block.type === 'heading');
+		assert.equal(block.segments.map((s) => s.text).join(''), text);
+	}
+});
