@@ -1084,7 +1084,8 @@ class MemoryRecall(BaseModel):
             return None
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("min_score must be a number between 0.0 and 1.0")
-        return float(value)
+        # Let Field convert: float() raises OverflowError (HTTP 500) on huge ints.
+        return value
 
     @field_validator("document_max_chars", mode="before")
     @classmethod
