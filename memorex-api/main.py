@@ -115,11 +115,24 @@ REDIS_FAILURE_COOLDOWN_SECONDS = _parse_positive_float_env(
     "REDIS_FAILURE_COOLDOWN_SECONDS", 10.0
 )
 RERANKER_ENABLED = os.getenv("RERANKER_ENABLED", "true").lower() in {"1", "true", "yes"}
-LEXICAL_INDEX_CATEGORIES = {
+ALLOWED_CATEGORIES = {
     item.strip()
-    for item in os.getenv("LEXICAL_INDEX_CATEGORIES", "agent,emails,obsidian,documents,code").split(",")
+    for item in os.getenv("MEMORY_CATEGORIES", "agent,emails,obsidian,documents,code").split(",")
     if item.strip()
 }
+
+
+def _parse_lexical_index_categories(
+    raw: Optional[str], allowed_categories: Iterable[str]
+) -> set[str]:
+    if raw is None or not raw.strip():
+        return set(allowed_categories)
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+LEXICAL_INDEX_CATEGORIES = _parse_lexical_index_categories(
+    os.getenv("LEXICAL_INDEX_CATEGORIES"), ALLOWED_CATEGORIES
+)
 LEXICAL_STOP_WORDS = {
     "about",
     "after",
@@ -167,11 +180,6 @@ LEXICAL_STOP_WORDS = {
     "with",
 }
 AUTH_TOKEN = os.environ["AGENTMEMORY_TOKEN"].strip()
-ALLOWED_CATEGORIES = {
-    item.strip()
-    for item in os.getenv("MEMORY_CATEGORIES", "agent,emails,obsidian,documents,code").split(",")
-    if item.strip()
-}
 SAFE_CATEGORY = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 INTERNAL_METADATA_KEYS = [
     "embedding_source_text",
@@ -5474,9 +5482,10 @@ def get_memory_endpoint(
                 status_code=422,
                 detail="Expected document_offset >= 0 and document_limit 1-16000",
             )
+    table_name = table_for(category)
+    parsed_id = parse_memory_id(memory_id)
     try:
         with get_db_connection() as conn:
-            table_name = table_for(category)
             with conn.cursor() as cur:
                 cur.execute("SELECT to_regclass(%s)", (table_name,))
                 if not cur.fetchone()['to_regclass']:
@@ -5488,19 +5497,19 @@ def get_memory_endpoint(
                     query = f"""SELECT id,
                                  {metadata_sql}
                                  FROM {table_name} t WHERE id = %s LIMIT 1"""
-                    cur.execute(query, (memory_id,))
+                    cur.execute(query, (parsed_id,))
                 elif document_offset is not None and document_limit is not None:
                     query = f"""SELECT id,
                                  SUBSTRING(COALESCE(document, '') FROM %s FOR %s) AS document,
                                  CHAR_LENGTH(COALESCE(document, '')) AS document_length,
                                  {metadata_sql}
                                  FROM {table_name} t WHERE id = %s LIMIT 1"""
-                    cur.execute(query, (document_offset + 1, document_limit, memory_id))
+                    cur.execute(query, (document_offset + 1, document_limit, parsed_id))
                 else:
                     query = f"""SELECT id, document,
                                  {metadata_sql}
                                  FROM {table_name} t WHERE id = %s LIMIT 1"""
-                    cur.execute(query, (memory_id,))
+                    cur.execute(query, (parsed_id,))
                 row = cur.fetchone()
                 if not row:
                     raise HTTPException(status_code=404, detail="Memory not found")

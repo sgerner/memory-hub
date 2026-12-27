@@ -771,6 +771,155 @@ class SearchPipelineTests(unittest.TestCase):
             # Plain slash pairs like ci/cd use normal lexical terms in both agent and code search.
             self.assertEqual([params[0] for _, params in multi_lex_calls], ["ci | cd", "ci | cd"])
 
+    def test_parse_lexical_index_categories_defaults_to_allowed_and_respects_override(self):
+        allowed = {"agent", "notes"}
+        for raw in (None, "", "   ", "\t\n"):
+            with self.subTest(raw=raw):
+                self.assertEqual(main._parse_lexical_index_categories(raw, allowed), allowed)
+
+        self.assertEqual(
+            main._parse_lexical_index_categories("agent, notes ", allowed),
+            {"agent", "notes"},
+        )
+        self.assertEqual(
+            main._parse_lexical_index_categories("agent", allowed),
+            {"agent"},
+        )
+
+    def test_custom_category_ensure_table_vector_indexes_and_search_plan(self):
+        class _CustomTableCursor:
+            def __init__(self):
+                self.executed = []
+
+            def execute(self, sql, params=None):
+                self.executed.append((sql, params))
+
+            def fetchall(self):
+                return [
+                    {"column_name": c}
+                    for c in (set(main.BASE_TABLE_COLUMNS) | set(main.CONTROL_COLUMNS.keys()))
+                ]
+
+            def fetchone(self):
+                return None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        allowed = {"agent", "notes"}
+        derived_lexical = main._parse_lexical_index_categories("", allowed)
+        explicit_override = main._parse_lexical_index_categories("agent", allowed)
+
+        # 1. _ensure_table includes document_tsv for custom category by default
+        with main.schema_cache_lock:
+            main.schema_cache.clear()
+        cur_default = _CustomTableCursor()
+        conn_default = mock.MagicMock()
+        conn_default.cursor.return_value = cur_default
+        with (
+            mock.patch.object(main, "ALLOWED_CATEGORIES", allowed),
+            mock.patch.object(main, "LEXICAL_INDEX_CATEGORIES", derived_lexical),
+        ):
+            main._ensure_table(conn_default, "notes", {})
+        create_sql = next(sql for sql, _ in cur_default.executed if "CREATE TABLE IF NOT EXISTS" in sql)
+        self.assertIn("memory_notes", create_sql)
+        self.assertIn("document_tsv tsvector GENERATED ALWAYS AS", create_sql)
+        self.assertIn("STORED", create_sql)
+
+        # Explicit override excluding "notes" omits document_tsv
+        with main.schema_cache_lock:
+            main.schema_cache.clear()
+        cur_override = _CustomTableCursor()
+        conn_override = mock.MagicMock()
+        conn_override.cursor.return_value = cur_override
+        with (
+            mock.patch.object(main, "ALLOWED_CATEGORIES", allowed),
+            mock.patch.object(main, "LEXICAL_INDEX_CATEGORIES", explicit_override),
+        ):
+            main._ensure_table(conn_override, "notes", {})
+        create_sql_override = next(
+            sql for sql, _ in cur_override.executed if "CREATE TABLE IF NOT EXISTS" in sql
+        )
+        self.assertNotIn("document_tsv", create_sql_override)
+
+        # 2. ensure_vector_indexes creates GIN index for custom category (with or without document_tsv)
+        def run_bootstrap(cols, lexical_categories):
+            executed = []
+
+            class _BootstrapCursor:
+                def __init__(self):
+                    self._one = None
+                    self._all = []
+
+                def execute(self, sql, params=None):
+                    executed.append((sql, params))
+                    normalized = " ".join(sql.split())
+                    if "SELECT to_regclass(%s)" in normalized and params:
+                        rel = params[0].split(".", 1)[-1]
+                        self._one = {"to_regclass": rel if rel == "memory_notes" else None}
+                    elif "FROM information_schema.columns" in normalized:
+                        self._all = [{"column_name": c} for c in sorted(cols)]
+                    elif "FROM pg_index" in normalized:
+                        self._one = None
+
+                def fetchone(self):
+                    return self._one
+
+                def fetchall(self):
+                    return list(self._all)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+            conn = mock.MagicMock()
+            conn.cursor.return_value = _BootstrapCursor()
+            with main.schema_cache_lock:
+                main.schema_cache.clear()
+            with (
+                mock.patch.object(main, "ALLOWED_CATEGORIES", {"notes"}),
+                mock.patch.object(main, "LEXICAL_INDEX_CATEGORIES", lexical_categories),
+                mock.patch.object(main, "get_db_connection") as db,
+            ):
+                db.return_value.__enter__.return_value = conn
+                main.ensure_vector_indexes()
+            with main.schema_cache_lock:
+                main.schema_cache.clear()
+            return [sql for sql, _ in executed]
+
+        sql_with_tsv = run_bootstrap({"id", "document", "document_tsv"}, derived_lexical)
+        self.assertTrue(
+            any("CREATE INDEX CONCURRENTLY memory_notes_document_tsv_gin_idx" in sql for sql in sql_with_tsv)
+        )
+
+        sql_without_tsv = run_bootstrap({"id", "document"}, derived_lexical)
+        self.assertTrue(
+            any("CREATE INDEX CONCURRENTLY memory_notes_document_50k_simple_tsv_idx" in sql for sql in sql_without_tsv)
+        )
+
+        sql_excluded = run_bootstrap({"id", "document", "document_tsv"}, explicit_override)
+        self.assertFalse(any("memory_notes_document_tsv_gin_idx" in sql for sql in sql_excluded))
+        self.assertFalse(any("memory_notes_document_50k_simple_tsv_idx" in sql for sql in sql_excluded))
+
+        # 3. _build_category_search_plan enables run_lexical for custom category when lexical_ready=True
+        plan = main._build_category_search_plan(
+            "notes",
+            "memory_notes",
+            {"id", "document", "created_at", "document_tsv"},
+            True,
+            "deployment checklist",
+            "[0.1,0.2]",
+            5,
+            None,
+        )
+        self.assertTrue(plan.run_lexical)
+        self.assertIsNotNone(plan.lexical_query)
+
 
 if __name__ == "__main__":
     unittest.main()
