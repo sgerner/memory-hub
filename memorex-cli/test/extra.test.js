@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -325,6 +325,30 @@ test("inferredProject caches git project lookups and negative null results by cw
   const nested = path.join(dirB, "packages", "app");
   await mkdir(nested, { recursive: true });
   assert.equal(inferredProject(nested), path.basename(dirB));
+});
+
+test("inferredProject reads the origin URL the way Git does", async (t) => {
+  const repoDir = await mkdtemp(path.join(os.tmpdir(), "memorex-config-"));
+  t.after(async () => {
+    resetInferredProjectCache();
+    await rm(repoDir, { recursive: true, force: true });
+  });
+  await execFileAsync("git", ["init", "-q", repoDir]);
+
+  const url = "https://example.com/team/real-name.git";
+  for (const [label, config] of Object.entries({
+    "quoted URL": `[remote "origin"]\n\turl = "${url}"\n`,
+    "inline comment": `[remote "origin"]\n\turl = ${url} # mirror\n`,
+    "letter case": `[Remote "origin"]\n\tURL = ${url}\n`,
+    "bracket in an earlier value": `[remote "origin"]\n\tfetch = +refs/heads/[ab]*:refs/remotes/origin/*\n\turl = ${url}\n`,
+    "url on the section line": `[remote "origin"] url = ${url}\n`,
+    "line continuation": `[remote "origin"]\n\turl = https://example.com/team/\\\nreal-name.git\n`,
+    "repeated url": `[remote "origin"]\n\turl = https://example.com/team/old-name.git\n\turl = ${url}\n`,
+  })) {
+    await writeFile(path.join(repoDir, ".git", "config"), `[core]\n\trepositoryformatversion = 0\n${config}`);
+    resetInferredProjectCache();
+    assert.equal(inferredProject(repoDir), "real-name", label);
+  }
 });
 
 test("inferredProject names a linked worktree after its main checkout", async (t) => {
