@@ -434,13 +434,29 @@ test("CLI capabilities lists related and batch executes related with options and
     authorization: "Bearer test-token",
   }]);
 
-  // Tight --max-tokens budget rejects oversized non-list related response.
+  // Moderate --max-tokens budget truncates related_to/referenced_by instead of failing.
+  const moderateInput = JSON.stringify([
+    ["related", "agent", "42", "--max-tokens", "55"],
+  ]);
+  const moderateOut = await execFileAsync(
+    process.execPath,
+    [cliPath, "batch", "--input-json", moderateInput],
+    { env },
+  );
+  const moderateJson = JSON.parse(moderateOut.stdout);
+  assert.equal(moderateJson.results[0].result.truncated, true);
+  assert.ok(moderateJson.results[0].result.omitted_count > 0);
+  const keptLinks = moderateJson.results[0].result.related_to.length
+    + moderateJson.results[0].result.referenced_by.length;
+  assert.equal(moderateJson.results[0].result.omitted_count, 3 - keptLinks);
+
+  // Impossibly tight --max-tokens budget rejects when metadata itself cannot fit.
   const tightInput = JSON.stringify([
     ["related", "agent", "42", "--max-tokens", "5"],
   ]);
   await assert.rejects(
     execFileAsync(process.execPath, [cliPath, "batch", "--input-json", tightInput], { env }),
-    (err) => err.code === 1 && /response exceeds --max-tokens/.test(err.stderr),
+    (err) => err.code === 1 && /increase --max-tokens to fit result metadata/.test(err.stderr),
   );
 });
 
