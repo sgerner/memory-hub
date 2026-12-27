@@ -226,7 +226,8 @@ def test_reinstall_keeps_mcp_registration_and_other_env_settings(tmp_path):
     env_file.write_text(
         "MEMOREX_TOKEN=cli-token\n"
         "export MEMORY_GATEWAY_URL=http://127.0.0.1:4112\n"
-        "MEMORY_GATEWAY_TOKEN=gateway-token\n",
+        "MEMORY_GATEWAY_TOKEN=gateway-token\n"
+        'export MEMOREX_URL="$MEMORY_GATEWAY_URL"\n',
         encoding="utf-8",
     )
     kept = {
@@ -253,9 +254,15 @@ def test_reinstall_keeps_mcp_registration_and_other_env_settings(tmp_path):
         assert path.read_text(encoding="utf-8") == text
     assert sorted(env_file.read_text(encoding="utf-8").splitlines()) == [
         "MEMOREX_TOKEN=cli-token",
+        'export MEMOREX_URL="$MEMORY_GATEWAY_URL"',
         "export MEMORY_GATEWAY_TOKEN=gateway-token",
         "export MEMORY_GATEWAY_URL=http://127.0.0.1:4112",
     ]
+    sourced = subprocess.run(
+        ["bash", "-uc", '. "$1"; echo "$MEMOREX_URL"', "_", str(env_file)],
+        text=True, capture_output=True, env=env, check=True,
+    )
+    assert sourced.stdout == "http://127.0.0.1:4112\n"
 
 
 def test_install_opencode_preserves_jsonc_entries_and_permissions(tmp_path):

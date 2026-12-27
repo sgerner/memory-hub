@@ -1,9 +1,11 @@
 // Read-only checks behind `memorex doctor --agents`.
 // Agent config files hold tokens: report statuses and paths only, never file contents or parse errors.
 import fs from "node:fs/promises";
+import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 
 const HOOK_NAME = "memory-hub-hook.mjs";
 const CODEX_PLUGIN = 'plugins."memory-hub@personal"';
@@ -92,6 +94,44 @@ function scanToml(text) {
   return values;
 }
 
+// Codex refuses to run a plugin's hooks after its files change, until the user approves them again.
+// Only Codex knows that state, so ask it. Returns null when it cannot say.
+function codexHookTrust(directory) {
+  return new Promise((resolve) => {
+    const child = spawn("codex", ["app-server"], {
+      env: { ...process.env, CODEX_HOME: directory },
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const finish = (value) => {
+      clearTimeout(timer);
+      child.kill();
+      resolve(value);
+    };
+    const timer = setTimeout(finish, 10_000, null);
+    const send = (message) => child.stdin.write(`${JSON.stringify(message)}\n`);
+    child.on("error", () => finish(null));
+    child.on("close", () => finish(null));
+    child.stdin.on("error", () => {});
+    createInterface({ input: child.stdout }).on("line", (line) => {
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (message?.id === 1) {
+        send({ method: "initialized" });
+        send({ id: 2, method: "hooks/list", params: { cwds: [directory] } });
+      } else if (message?.id === 2) {
+        const hooks = list(message.result?.data).flatMap((entry) => list(entry?.hooks))
+          .filter((hook) => hook?.pluginId === "memory-hub@personal");
+        finish(hooks.length ? hooks.every((hook) => hook.trustStatus === "trusted") : null);
+      }
+    });
+    send({ id: 1, method: "initialize", params: { clientInfo: { name: "memorex", version: "1" } } });
+  });
+}
+
 async function codexHome(directory) {
   const file = path.join(directory, "config.toml");
   const toml = scanToml(await read(file));
@@ -118,6 +158,10 @@ async function codexHome(directory) {
       ? await compareHook(path.join(cache, version, "hooks", HOOK_NAME), home("plugins", "memory-hub", "hooks", HOOK_NAME))
       : "missing";
     if (hook !== "ok") fix = "Reinstall the memory-hub plugin in Codex.";
+    else if (await codexHookTrust(directory) === false) {
+      hook = "unapproved";
+      fix = `Start codex${process.env.CODEX_HOME ? ` with CODEX_HOME=${directory}` : ""} and approve the memory-hub hooks when it asks you to review them.`;
+    }
   }
   const server = "mcp_servers.memory-hub";
   const mcp = (enabled && toml.get(`${CODEX_PLUGIN}.mcp_servers.memory-hub.enabled`) !== "false")
@@ -139,8 +183,9 @@ async function agy() {
   let hook = await compareHook(path.join(plugin, script), home("plugins", "antigravity-memory-hub", script));
   if (hook !== "missing" && (await readJson(path.join(plugin, "hooks.json")))?.["memory-hub"]?.enabled === false) hook = "disabled";
   const file = home(".gemini", "config", "mcp_config.json");
-  const server = (await readJson(file))?.mcpServers?.["memory-hub"];
-  const mcp = Boolean(server) && server.disabled !== true;
+  // The server can be registered for all of Antigravity or inside the plugin.
+  const configs = await Promise.all([file, path.join(plugin, "mcp_config.json")].map(readJson));
+  const mcp = configs.some((config) => config?.mcpServers?.["memory-hub"] && config.mcpServers["memory-hub"].disabled !== true);
   let fix;
   if (hook === "missing") fix = `Install the Memory Hub Antigravity plugin in ${plugin}.`;
   else if (hook === "stale") fix = "Reinstall the Memory Hub Antigravity plugin.";
