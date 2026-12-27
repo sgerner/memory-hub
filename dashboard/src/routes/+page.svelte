@@ -8,6 +8,7 @@
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { fade, fly } from 'svelte/transition';
 	import { contextualActionLabel } from '$lib/a11y-links';
+	import { writeCategory } from '$lib/categories';
 	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
 	import { memoryHref, memoryLifecycleStatus, isSupersededMemory, supersessionTarget } from '$lib/memory-reader';
 	import {
@@ -215,6 +216,7 @@
 		action === 'recall' ? pendingRecall : action === 'store' ? pendingStore : pendingItems.has(action);
 
 	const duration = $derived(prefersReducedMotion.current ? 0 : 180);
+	const canRecord = $derived(Boolean(writeCategory(data.categories)));
 	let recording = $state(false);
 	let draft = $state("");
 	let kind = $state("fact");
@@ -266,9 +268,11 @@
 			</svg>
 		</div>
 		<h1 class="text-3xl font-semibold tracking-tight sm:text-5xl">Memory</h1>
-		<button class="btn min-h-11 preset-tonal-surface text-sm font-medium" onclick={() => recording = !recording}>
-			<Icon name={recording ? 'search' : 'add'} size={18}/>{recording ? 'Search' : 'New memory'}
-		</button>
+		{#if canRecord}
+			<button class="btn min-h-11 preset-tonal-surface text-sm font-medium" onclick={() => recording = !recording}>
+				<Icon name={recording ? 'search' : 'add'} size={18}/>{recording ? 'Search' : 'New memory'}
+			</button>
+		{/if}
 	</header>
 	{#if data.backendError}
 		<p role="alert" class="card preset-tonal-error mb-5 p-4" transition:fade={{duration}}>{data.backendError}</p>
@@ -333,7 +337,6 @@
 				</label>
 				<button class="btn preset-filled-primary-400-600 min-h-11" disabled={actionBusy('store')}>{actionBusy('store') ? 'Saving…' : 'Save memory'}</button>
 			</div>
-			<input type="hidden" name="category" value="agent"/>
 			<input type="hidden" name="importance" value="0.5"/>
 			<input type="hidden" name="confidence" value="0.8"/>
 		</form>
