@@ -1377,11 +1377,13 @@ def lifecycle_status_for(memory: dict[str, Any], *, now: float | None = None) ->
     raw = metadata.get("lifecycle_status") if isinstance(metadata, dict) else None
     stored = raw.strip() if isinstance(raw, str) else raw
     status_value = stored or "active"
-    if isinstance(status_value, str) and status_value.lower() == "active":
-        if is_superseded_memory(memory):
-            return "superseded"
-        if is_expired_ephemeral(memory, now=now):
-            return "expired"
+    normalized = status_value.lower() if isinstance(status_value, str) else ""
+    if normalized == "forgotten":
+        return status_value
+    if normalized == "superseded" or is_superseded_memory(memory):
+        return "superseded"
+    if normalized == "active" and is_expired_ephemeral(memory, now=now):
+        return "expired"
     return status_value
 
 
