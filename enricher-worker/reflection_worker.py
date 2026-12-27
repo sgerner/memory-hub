@@ -222,7 +222,7 @@ async def synthesize_memories(memories, session=None):
         logger.warning("No NVIDIA_API_KEY provided.")
         return None
 
-    docs = "\n".join(f"- {m['id']}: {m['document'][:1000]}" for m in memories)
+    docs = "\n".join(f"- {m['id']}: {(m.get('document') or '')[:1000]}" for m in memories)
     prompt = f"Synthesize these memories into broader concepts:\n{docs}\nProvide a concise summary of the key themes."
 
     headers = {
@@ -412,7 +412,12 @@ async def reflection_pass():
             remaining -= 1
             summary = await synthesize_memories(batch)
             if summary:
-                await asyncio.to_thread(store_reflection, summary, [str(m["id"]) for m in batch], project)
+                try:
+                    await asyncio.to_thread(store_reflection, summary, [str(m["id"]) for m in batch], project)
+                except requests.RequestException as exc:
+                    # Leave the batch unmarked for a later cycle; aborting here would pin the cursor.
+                    logger.warning("Storing reflection for %s failed: %s", project, type(exc).__name__)
+                    continue
                 await mark_memories_reflected(memory["id"] for memory in batch)
 
     candidate_before_id = next_before_id

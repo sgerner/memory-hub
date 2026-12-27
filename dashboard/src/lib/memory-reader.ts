@@ -1,9 +1,10 @@
 import { formatMemoryDate, parseMemoryDate, parseRelatedLinks, type RelatedMemoryLink } from './provenance.ts';
+import { MEMORY_CATEGORIES, isValidMemoryCategory } from './categories.ts';
 
 export { parseRelatedLinks, type RelatedMemoryLink };
+export { MEMORY_CATEGORIES, isValidMemoryCategory };
 
-export const MEMORY_CATEGORIES = ['agent', 'emails', 'obsidian', 'documents', 'code'] as const;
-export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number];
+export type MemoryCategory = string;
 
 export const MEMORY_KINDS = [
 	'fact',
@@ -22,10 +23,6 @@ export const MAX_SUPERSEDE_CONTENT_CHARS = 500_000;
 export const MAX_SUPERSEDE_REASON_CHARS = 500;
 
 export const MEMORY_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
-
-export function isValidMemoryCategory(category: string): category is MemoryCategory {
-	return (MEMORY_CATEGORIES as readonly string[]).includes(category);
-}
 
 export function isValidMemoryKind(kind: string): kind is MemoryKind {
 	return (MEMORY_KINDS as readonly string[]).includes(kind);
@@ -280,6 +277,19 @@ export function memoryTitle(memory: { category: string; id: string; metadata?: R
 export function hasSupersessionLink(memory: { metadata?: Record<string, unknown> | null }): boolean {
 	const metadata = asRecord(memory.metadata);
 	return Boolean(scalarText(metadata.supersedes_id) || scalarText(metadata.superseded_by_id));
+}
+
+export function isSupersededMemory(memory: {
+	lifecycle_status?: unknown;
+	metadata?: Record<string, unknown> | null;
+}): boolean {
+	const metadata = asRecord(memory.metadata);
+	// A restricted gateway hides a disabled successor's id and sets `superseded` instead.
+	return (
+		memoryLifecycleStatus(memory) === 'superseded' ||
+		metadata.superseded === true ||
+		Boolean(scalarText(metadata.superseded_by_id))
+	);
 }
 
 export function supersessionTarget(

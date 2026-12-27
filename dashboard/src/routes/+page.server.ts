@@ -17,14 +17,16 @@ type Memory = {
 	explanation?: HitExplanation | null;
 };
 
-const categories: string[] = [...MEMORY_CATEGORIES];
+const categories: string[] = MEMORY_CATEGORIES;
 const OVERVIEW_DOCUMENT_MAX_CHARS = 1500;
 
 export const load: PageServerLoad = async ({ url, depends }) => {
 	depends('app:memories');
 	const category = categories.includes(url.searchParams.get('category') ?? '')
 		? (url.searchParams.get('category') as string)
-		: 'agent';
+		: categories.includes('agent')
+			? 'agent'
+			: categories[0];
 	const includeInactive = url.searchParams.get('inactive') === 'true';
 	try {
 		const listed = await gateway<{ memories: Memory[] }>(

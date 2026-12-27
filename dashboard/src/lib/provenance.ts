@@ -1,3 +1,5 @@
+import { isValidMemoryCategory } from './categories.ts';
+
 export type ProvenanceMemory = {
 	category?: string | null;
 	lifecycle_status?: unknown;
@@ -12,7 +14,6 @@ export type RelatedMemoryLink = {
 	href: string | null;
 };
 
-const VALID_MEMORY_CATEGORIES = new Set(['agent', 'emails', 'obsidian', 'documents', 'code']);
 const RELATED_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 
 function extractRelatedEntries(value: unknown): string[] {
@@ -23,7 +24,7 @@ function extractRelatedEntries(value: unknown): string[] {
 			if (typeof item === 'string') {
 				const trimmed = item.trim();
 				if (trimmed) entries.push(trimmed);
-			} else if (typeof item === 'number' && Number.isFinite(item)) {
+			} else if (typeof item === 'number' && Number.isInteger(item)) {
 				entries.push(String(item));
 			}
 		}
@@ -58,7 +59,8 @@ export function parseRelatedLinks(memory: ProvenanceMemory): RelatedMemoryLink[]
 	const rawEntries = extractRelatedEntries(metadata.related_to);
 	if (rawEntries.length === 0) return [];
 
-	const fallbackCategory = cleanString(memory.category).toLowerCase();
+	const rawCategory = cleanString(memory.category).toLowerCase();
+	const fallbackCategory = rawCategory === 'email' ? 'emails' : rawCategory;
 	const links: RelatedMemoryLink[] = [];
 	const seenValid = new Set<string>();
 	const seenInvalid = new Set<string>();
@@ -70,7 +72,7 @@ export function parseRelatedLinks(memory: ProvenanceMemory): RelatedMemoryLink[]
 		if (raw.includes('/')) {
 			const parts = raw.split('/');
 			if (parts.length === 2) {
-				candidateCategory = parts[0].trim();
+				candidateCategory = parts[0].trim().toLowerCase();
 				candidateId = parts[1].trim();
 			} else {
 				candidateCategory = '';
@@ -78,7 +80,10 @@ export function parseRelatedLinks(memory: ProvenanceMemory): RelatedMemoryLink[]
 			}
 		}
 
-		if (VALID_MEMORY_CATEGORIES.has(candidateCategory) && RELATED_ID_PATTERN.test(candidateId)) {
+		if (isValidMemoryCategory(candidateCategory) && RELATED_ID_PATTERN.test(candidateId)) {
+			if (/^\d+$/.test(candidateId) && Number(candidateId) <= 2147483647) {
+				candidateId = String(Number(candidateId));
+			}
 			const key = `${candidateCategory}/${candidateId}`;
 			if (seenValid.has(key)) continue;
 			seenValid.add(key);

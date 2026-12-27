@@ -94,17 +94,31 @@ def test_reflection_is_scoped_and_skips_temporary_or_hidden_rows():
     assert worker.reflection_groups(rows) == {"a": rows[:1], "b": rows[1:2]}
 
 
-def test_failed_synthesis_store_does_not_mark_inputs():
-    rows = [{"id": i, "metadata": {"project": "a"}} for i in range(5)]
-    with (patch.object(worker, "get_memories", return_value=(rows, None)),
-          patch.object(worker.http_session, "get", return_value=_mock_response(200, {"referenced_by": [], "truncated": False})),
+def test_failed_synthesis_store_skips_batch_without_marking_or_pinning_cursor():
+    rows = [{"id": i, "metadata": {"project": p}} for p, ids in (("bad", range(10, 5, -1)), ("good", range(5, 0, -1))) for i in ids]
+
+    def store(summary, related_to, project):
+        if project == "bad":
+            raise requests.HTTPError()
+
+    mark = AsyncMock()
+    with (patch.object(worker, "get_memories", return_value=(rows, 1)),
+          patch.object(worker, "check_memory_synthesis_status", return_value="unreflected"),
           patch.object(worker, "synthesize_memories", AsyncMock(return_value="summary")),
-          patch.object(worker.http_session, "post") as post):
-        post.return_value.raise_for_status.side_effect = requests.HTTPError()
-        with pytest.raises(requests.HTTPError):
-            asyncio.run(worker.reflection_pass())
+          patch.object(worker, "store_reflection", side_effect=store) as store_mock,
+          patch.object(worker, "mark_memories_reflected", mark)):
+        asyncio.run(worker.reflection_pass())
+
+    assert [call.args[2] for call in store_mock.call_args_list] == ["bad", "good"]
+    assert [list(call.args[0]) for call in mark.call_args_list] == [[5, 4, 3, 2, 1]]
+    assert worker.candidate_before_id == 1
+
+
+def test_synthesis_tolerates_missing_document(monkeypatch):
+    monkeypatch.setattr(worker, "NVIDIA_API_KEY", "test")
+    with patch.object(worker.http_session, "post") as post:
+        asyncio.run(worker.synthesize_memories([{"id": 1, "document": None}]))
         post.assert_called_once()
-        assert post.call_args.kwargs["json"]["metadata"]["project"] == "a"
 
 
 def test_synthesis_bounds_each_document(monkeypatch):

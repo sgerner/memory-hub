@@ -1,3 +1,5 @@
+import { MEMORY_CATEGORIES, enabledCategories, isValidMemoryCategory, setMemoryCategories } from './categories.ts';
+import { formatProvenance } from './provenance.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
@@ -9,6 +11,7 @@ import {
 	formatBytes,
 	formatHistoryAuditLine,
 	hasSupersessionLink,
+	isSupersededMemory,
 	memoryHref,
 	memoryTitle,
 	normalizeAttachments,
@@ -645,6 +648,51 @@ test('parseRelatedLinks renders malformed or non-navigable entries safely as pla
 	]);
 });
 
+test('parseRelatedLinks normalizes prefixes, decimal IDs, numbers and the email category like the gateway', () => {
+	const links = parseRelatedLinks({
+		category: 'email',
+		metadata: {
+			related_to: ['06', 6, 'Emails/6', 1.5, 'AGENT/007', '2147483647', '02147483648', 'code/abc']
+		}
+	});
+	assert.deepEqual(
+		links.map((link) => link.href),
+		[
+			'/memories/emails/6',
+			'/memories/agent/7',
+			'/memories/emails/2147483647',
+			'/memories/emails/02147483648',
+			'/memories/code/abc'
+		]
+	);
+});
+
+test('enabledCategories defaults to the built-ins and mirrors the gateway restriction', () => {
+	assert.deepEqual(enabledCategories({}), ['agent', 'emails', 'obsidian', 'documents', 'code']);
+	assert.deepEqual(enabledCategories({ MEMORY_CATEGORIES: 'agent, notes' }), ['agent', 'notes']);
+	assert.deepEqual(
+		enabledCategories({ MEMORY_CATEGORIES: 'agent,notes', MEMORY_GATEWAY_CATEGORIES: 'notes,code' }),
+		['notes']
+	);
+});
+
+test('custom categories get related links and counts, and disabled ones stay plain text', () => {
+	const previous = [...MEMORY_CATEGORIES];
+	setMemoryCategories(['agent', 'notes']);
+	try {
+		const memory = { category: 'notes', metadata: { related_to: ['n1', 'agent/a1', 'code/c1'] } };
+		assert.deepEqual(
+			parseRelatedLinks(memory).map((link) => link.href),
+			['/memories/notes/n1', '/memories/agent/a1', null]
+		);
+		assert.match(formatProvenance(memory), /related: 2/);
+		assert.equal(isValidMemoryCategory('notes'), true);
+		assert.equal(isValidMemoryCategory('code'), false);
+	} finally {
+		setMemoryCategories(previous);
+	}
+});
+
 test('buildProvenanceDetails excludes related_to even when >12 alphabetically earlier metadata keys exist', () => {
 	const extraMetadata: Record<string, unknown> = {};
 	for (let i = 1; i <= 15; i += 1) {
@@ -1013,4 +1061,11 @@ test('computeLineDiff handles identical text, changes with hunks, and input/outp
 	assert.equal(inputClipped.clipped, true);
 	assert.equal(inputClipped.addedCount, 5);
 	assert.equal(inputClipped.removedCount, 5);
+});
+
+test('isSupersededMemory recognises a successor hidden by a restricted gateway', () => {
+	assert.equal(isSupersededMemory({ metadata: { superseded_by_id: 'mem-2' } }), true);
+	assert.equal(isSupersededMemory({ metadata: { lifecycle_status: 'archived', superseded: true } }), true);
+	assert.equal(isSupersededMemory({ lifecycle_status: 'superseded', metadata: {} }), true);
+	assert.equal(isSupersededMemory({ metadata: { lifecycle_status: 'archived' } }), false);
 });

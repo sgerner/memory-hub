@@ -10,6 +10,7 @@
 		isValidRetentionTier,
 		memoryHref,
 		memoryLifecycleStatus,
+		isSupersededMemory,
 		supersessionTarget,
 		type HydratedRelatedMemory,
 		type MemoryKind,
@@ -30,9 +31,7 @@
 	const linkedRelatedCount = $derived(relatedLinks.filter((link) => link.href !== null).length);
 	const nonNavigableRelatedLinks = $derived(relatedLinks.filter((link) => link.href === null));
 	const lifecycle = $derived(memoryLifecycleStatus(data.memory));
-	const isSuperseded = $derived(
-		Boolean(String(data.memory.metadata.superseded_by_id ?? '').trim())
-	);
+	const isSuperseded = $derived(isSupersededMemory(data.memory));
 	const replacementTarget = $derived(supersessionTarget(data.memory, 'superseded_by'));
 	const predecessorTarget = $derived(supersessionTarget(data.memory, 'supersedes'));
 	const baseMemoryHref = $derived(memoryHref(data.memory.category, data.memory.id));
