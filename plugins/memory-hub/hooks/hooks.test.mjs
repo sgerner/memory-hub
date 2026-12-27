@@ -15,19 +15,26 @@ const antigravityHook = path.join(repositoryRoot, 'plugins/antigravity-memory-hu
 async function makeHarness(t, reply = () => ({ results: [] })) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-hooks-'));
   const bin = path.join(root, 'bin');
+  const gitDir = path.join(root, '.git');
   const projectRoot = path.join(root, 'example-project');
   const pluginData = path.join(root, 'plugin-data');
   const stateDir = path.join(root, 'state');
   await Promise.all([
     mkdir(bin, { recursive: true }),
+    mkdir(gitDir, { recursive: true }),
     mkdir(projectRoot, { recursive: true }),
     mkdir(pluginData, { recursive: true }),
     mkdir(stateDir, { recursive: true }),
   ]);
 
-  const fakeGit = path.join(bin, 'git');
-  await writeFile(fakeGit, '#!/bin/sh\n[ "$3" = config ] && exit 1\nprintf "%s\\n" "$TEST_GIT_ROOT" "$TEST_GIT_ROOT/.git"\n', 'utf8');
-  await chmod(fakeGit, 0o755);
+  await Promise.all([
+    writeFile(path.join(gitDir, 'HEAD'), 'ref: refs/heads/main\n', 'utf8'),
+    writeFile(
+      path.join(gitDir, 'config'),
+      '[remote "origin"]\n\turl = https://example.com/team/example-project.git\n',
+      'utf8',
+    ),
+  ]);
 
   const requests = [];
   const server = createServer(async (request, response) => {
@@ -64,7 +71,6 @@ function runHook(harness, script, event, input, extraEnv = {}, args = []) {
         MEMORY_PLUGIN_STATE_DIR: harness.stateDir,
         MEMORY_HUB_PROFILE: '',
         MEMORY_HUB_PROJECT: undefined,
-        TEST_GIT_ROOT: harness.projectRoot,
         PATH: `${harness.bin}${path.delimiter}${process.env.PATH || ''}`,
         ...extraEnv,
       },
@@ -1087,4 +1093,179 @@ test('both hooks read the env file when the agent was started without gateway se
   await writeTranscript(transcriptPath, [{ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: prompt }]);
   await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: 's', cwd: harness.root }, env);
   assert.deepEqual(harness.requests.map((request) => request.authorization), ['Bearer file token', 'Bearer file token']);
+});
+
+async function installSpawnTraps(binDir, logFile) {
+  for (const name of ['bash', 'git']) {
+    const trap = path.join(binDir, name);
+    await writeFile(trap, `#!/bin/sh\nprintf '%s %s\\n' "${name}" "$*" >> "${logFile}"\nexit 99\n`, 'utf8');
+    await chmod(trap, 0o755);
+  }
+}
+
+test('both hooks avoid spawning bash or git on normal repos, non-git dirs, and early-exit events', async (t) => {
+  const harness = await makeHarness(t);
+  const spawnLog = path.join(harness.root, 'spawns.log');
+  await installSpawnTraps(harness.bin, spawnLog);
+
+  // 1. Normal repo with simple agent.env (unquoted, single-quoted, double-quoted, comments, override)
+  const configDir = path.join(harness.root, 'config');
+  await mkdir(path.join(configDir, 'memory-hub'), { recursive: true });
+  await writeFile(
+    path.join(configDir, 'memory-hub', 'agent.env'),
+    [
+      '# comment line',
+      '',
+      `export MEMORY_GATEWAY_URL=${harness.gatewayUrl} # inline comment`,
+      'export MEMORY_GATEWAY_TOKEN="old token"',
+      "MEMORY_GATEWAY_TOKEN='final token' # override earlier line",
+      'export MEMOREX_DEVICE="in-process-device"',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  const envFromFile = {
+    XDG_CONFIG_HOME: configDir,
+    MEMORY_GATEWAY_URL: undefined,
+    MEMORY_GATEWAY_TOKEN: undefined,
+    MEMOREX_DEVICE: undefined,
+  };
+  const subdir = path.join(harness.root, 'nested', 'dir');
+  await mkdir(subdir, { recursive: true });
+  const prompt = 'Recall the earlier decisions about ports in this project';
+  await runHook(harness, codexHook, 'user-prompt-submit', { prompt, session_id: 'no-spawn-1', cwd: subdir }, envFromFile);
+  const transcriptPath = path.join(harness.root, 'no-spawn.jsonl');
+  await writeTranscript(transcriptPath, [{ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: prompt }]);
+  await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: 'no-spawn-1', cwd: subdir }, envFromFile);
+  assert.deepEqual(harness.requests.map((request) => request.authorization), ['Bearer final token', 'Bearer final token']);
+  assert.deepEqual(harness.requests.map((request) => request.body.project), ['example-project', 'example-project']);
+
+  // 2. Non-git directory outside any repo resolves project to null without spawning git
+  harness.requests.length = 0;
+  const nonGitRoot = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-nongit-'));
+  t.after(() => rm(nonGitRoot, { recursive: true, force: true }));
+  await runHook(harness, codexHook, 'user-prompt-submit', { prompt, session_id: 'no-spawn-2', cwd: nonGitRoot }, envFromFile);
+  await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: 'no-spawn-2', cwd: nonGitRoot }, envFromFile);
+  assert.deepEqual(harness.requests.map((request) => request.body.project), [undefined, undefined]);
+
+  // 3. Early-exit events skip loadEnvFile even when agent.env requires bash expansion
+  const complexConfigDir = path.join(harness.root, 'complex-config');
+  await mkdir(path.join(complexConfigDir, 'memory-hub'), { recursive: true });
+  await writeFile(
+    path.join(complexConfigDir, 'memory-hub', 'agent.env'),
+    'export MEMORY_GATEWAY_TOKEN="$(echo should-not-run)"\n',
+    'utf8',
+  );
+  const complexEnv = {
+    XDG_CONFIG_HOME: complexConfigDir,
+    MEMORY_GATEWAY_URL: undefined,
+    MEMORY_GATEWAY_TOKEN: undefined,
+  };
+
+  // Unknown events
+  await runHook(harness, codexHook, 'unknown-event', { hook_event_name: 'UnknownEvent' }, complexEnv);
+  await runHook(harness, antigravityHook, 'unknown-event', {}, complexEnv);
+
+  // Background notification
+  await runHook(harness, codexHook, 'user-prompt-submit', {
+    prompt: '<task-notification>done</task-notification>',
+    session_id: 'bg-1',
+    cwd: harness.root,
+  }, complexEnv);
+  const bgTranscript = path.join(harness.root, 'bg.jsonl');
+  await writeTranscript(bgTranscript, [{
+    source: 'USER_EXPLICIT',
+    type: 'USER_INPUT',
+    content: '<task-notification>done</task-notification>',
+  }]);
+  await runHook(harness, antigravityHook, 'pre-invocation', {
+    transcriptPath: bgTranscript,
+    conversationId: 'bg-1',
+    cwd: harness.root,
+  }, complexEnv);
+
+  // Empty turn state in stop()
+  await runHook(harness, codexHook, 'stop', {
+    session_id: 'never-saved',
+    last_assistant_message: 'The root cause was a missing env file.',
+    cwd: harness.root,
+  }, complexEnv);
+  await runHook(harness, antigravityHook, 'stop', {
+    conversationId: 'never-saved',
+    fullyIdle: true,
+    transcriptPath: bgTranscript,
+    cwd: harness.root,
+  }, complexEnv);
+
+  // !fullyIdle in Antigravity stop()
+  const { output: notIdle } = await runHook(harness, antigravityHook, 'stop', {
+    conversationId: 'still-busy',
+    fullyIdle: false,
+    transcriptPath: bgTranscript,
+    cwd: harness.root,
+  }, complexEnv);
+  assert.equal(notIdle.decision, 'continue');
+
+  assert.equal(fs.existsSync(spawnLog), false, 'neither bash nor git should have been spawned');
+});
+
+test('both hooks fall back to git for [include] configs and to bash for shell-expanded agent.env lines', async (t) => {
+  const harness = await makeHarness(t);
+
+  // Git [include] directive fallback
+  const includeRepo = path.join(harness.root, 'include-repo');
+  await mkdir(includeRepo, { recursive: true });
+  execFileSync('git', ['init', '-q', includeRepo]);
+  const extraConfig = path.join(harness.root, 'extra.gitconfig');
+  await writeFile(extraConfig, '[remote "origin"]\n\turl = https://example.com/org/included-project.git\n', 'utf8');
+  await writeFile(path.join(includeRepo, '.git', 'config'), `[include]\n\tpath = ${extraConfig}\n`, 'utf8');
+
+  // Shell-expanded and printf-%q escaped agent.env fallback
+  const configDir = path.join(harness.root, 'shell-config');
+  await mkdir(path.join(configDir, 'memory-hub'), { recursive: true });
+  await writeFile(
+    path.join(configDir, 'memory-hub', 'agent.env'),
+    [
+      `export MEMORY_GATEWAY_URL=${harness.gatewayUrl}`,
+      'export MEMORY_BASE_TOK=expanded',
+      'export MEMORY_GATEWAY_TOKEN="${MEMORY_BASE_TOK}-token"',
+      'export MEMOREX_URL="$MEMORY_GATEWAY_URL"',
+      'export MEMORY_ADMIN_TOKEN=escaped\\ admin',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  const env = {
+    PATH: process.env.PATH,
+    XDG_CONFIG_HOME: configDir,
+    MEMORY_GATEWAY_URL: undefined,
+    MEMORY_GATEWAY_TOKEN: undefined,
+    MEMORY_ADMIN_TOKEN: undefined,
+  };
+  const prompt = 'Recall the earlier decisions about ports in this project';
+  await runHook(harness, codexHook, 'user-prompt-submit', { prompt, session_id: 'fallback-1', cwd: includeRepo }, env);
+  const transcriptPath = path.join(harness.root, 'fallback.jsonl');
+  await writeTranscript(transcriptPath, [{ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: prompt }]);
+  await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: 'fallback-1', cwd: includeRepo }, env);
+
+  assert.deepEqual(harness.requests.map((request) => request.authorization), ['Bearer expanded-token', 'Bearer expanded-token']);
+  assert.deepEqual(harness.requests.map((request) => request.body.project), ['included-project', 'included-project']);
+
+  // Verify process.env takes precedence over agent.env
+  harness.requests.length = 0;
+  const simpleConfigDir = path.join(harness.root, 'precedence-config');
+  await mkdir(path.join(simpleConfigDir, 'memory-hub'), { recursive: true });
+  await writeFile(
+    path.join(simpleConfigDir, 'memory-hub', 'agent.env'),
+    `export MEMORY_GATEWAY_URL=http://127.0.0.1:9\nexport MEMORY_GATEWAY_TOKEN="from-file"\n`,
+    'utf8',
+  );
+  const precedenceEnv = {
+    XDG_CONFIG_HOME: simpleConfigDir,
+    MEMORY_GATEWAY_URL: harness.gatewayUrl,
+    MEMORY_GATEWAY_TOKEN: undefined,
+  };
+  await runHook(harness, codexHook, 'user-prompt-submit', { prompt, session_id: 'prec-1', cwd: harness.root }, precedenceEnv);
+  assert.equal(harness.requests.length, 1);
+  assert.equal(harness.requests[0].authorization, 'Bearer from-file');
 });

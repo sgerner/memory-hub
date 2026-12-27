@@ -220,14 +220,11 @@ function boundedRecallQuery(value) {
   return Array.from(String(value || '').trim()).slice(0, MAX_RECALL_QUERY_CODEPOINTS).join('');
 }
 
-function projectFor(profile, cwd) {
-  if (Object.prototype.hasOwnProperty.call(process.env, 'MEMORY_HUB_PROJECT')) {
-    const explicitProject = String(process.env.MEMORY_HUB_PROJECT || '').trim();
-    return explicitProject ? explicitProject : null;
-  }
-  if (profile !== 'coding') return null;
+function repositoryName(url) {
+  return url.trim().replace(/(?:\.git)?\/*$/, '').split(/[/:]/).pop();
+}
 
-  const workingDirectory = String(cwd || process.env.PWD || process.cwd());
+function gitProjectFallback(workingDirectory) {
   const git = (...args) => execFileSync('git', ['-C', workingDirectory, ...args], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
@@ -235,7 +232,7 @@ function projectFor(profile, cwd) {
   }).trim();
   try {
     // Ingested code is filed under the origin repository's name, whatever the folder is called.
-    const name = git('config', '--get', 'remote.origin.url').replace(/(?:\.git)?\/*$/, '').split(/[/:]/).pop();
+    const name = repositoryName(git('config', '--get', 'remote.origin.url'));
     if (name) return name;
   } catch {
     // No origin remote, or not a repository.
@@ -248,6 +245,64 @@ function projectFor(profile, cwd) {
   } catch {
     return null;
   }
+}
+
+function findGitProjectName(workingDirectory) {
+  if (process.env.GIT_DIR || process.env.GIT_WORK_TREE) {
+    return gitProjectFallback(workingDirectory);
+  }
+  let dir = path.resolve(workingDirectory);
+  try {
+    if (!fs.statSync(dir).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  while (true) {
+    const gitPath = path.join(dir, '.git');
+    let st;
+    try {
+      st = fs.statSync(gitPath);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') return gitProjectFallback(workingDirectory);
+      const parent = path.dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+      continue;
+    }
+    if (st.isFile() || !st.isDirectory()) {
+      return gitProjectFallback(workingDirectory);
+    }
+    try {
+      if (!fs.statSync(path.join(gitPath, 'HEAD')).isFile()) {
+        return gitProjectFallback(workingDirectory);
+      }
+    } catch {
+      return gitProjectFallback(workingDirectory);
+    }
+    try {
+      const configText = fs.readFileSync(path.join(gitPath, 'config'), 'utf8');
+      if (/^\s*(?:worktree\s*=|\[include)/im.test(configText)) {
+        return gitProjectFallback(workingDirectory);
+      }
+      const origin = configText.match(/^\s*\[remote "origin"\][^[]*?^\s*url\s*=\s*(\S.*)$/m);
+      const name = origin && repositoryName(origin[1]);
+      if (name) return name;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') return gitProjectFallback(workingDirectory);
+    }
+    return path.basename(dir) || null;
+  }
+}
+
+function projectFor(profile, cwd) {
+  if (Object.prototype.hasOwnProperty.call(process.env, 'MEMORY_HUB_PROJECT')) {
+    const explicitProject = String(process.env.MEMORY_HUB_PROJECT || '').trim();
+    return explicitProject ? explicitProject : null;
+  }
+  if (profile !== 'coding') return null;
+
+  const workingDirectory = String(cwd || process.env.PWD || process.cwd());
+  return findGitProjectName(workingDirectory);
 }
 
 function filterRecallResults(results, categories) {
@@ -441,10 +496,13 @@ async function recallForPrompt(prompt, cwd) {
 }
 
 async function userPromptSubmit(input) {
-  const { pluginData } = config();
   const prompt = String(input?.prompt || '').trim();
   const turnId = String(input?.turn_id || input?.session_id || '');
   if (isBackgroundNotification(prompt)) return { continue: true };
+  if (!turnId && !prompt) return { continue: true };
+
+  loadEnvFile();
+  const { pluginData } = config();
 
   if (turnId && memoryProfile() === 'coding') {
     await saveTurn(pluginData, turnId, {
@@ -496,16 +554,21 @@ export function buildStopMetadata({ input, turnId, project, memory, prompt, last
 }
 
 async function stop(input) {
-  const { pluginData, agent } = config();
+  const { pluginData } = config();
   const turnId = String(input?.turn_id || input?.session_id || '');
   const lastAssistantMessage = String(input?.last_assistant_message || '').trim();
 
   try {
     const saved = turnId ? await loadTurn(pluginData, turnId) : null;
     const prompt = String(saved?.prompt || '').trim();
+    if (!saved || !prompt || !lastAssistantMessage) {
+      return { continue: true };
+    }
 
+    loadEnvFile();
+    const { agent } = config();
     const memory = durableTurnMemory(prompt, lastAssistantMessage);
-    if (saved && memory) {
+    if (memory) {
       const project = projectFor(memoryProfile(), saved.cwd || input?.cwd);
       await gatewayRequest('/v1/memories', {
         method: 'POST',
@@ -532,12 +595,61 @@ async function stop(input) {
   return { continue: true };
 }
 
+function parseSimpleEnvFile(raw) {
+  if (raw.includes('\r')) return null;
+  const values = new Map();
+  for (const line of raw.split('\n')) {
+    const trimmed = line.replace(/^[ \t]+/, '');
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const assignment = trimmed.match(/^(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+    if (!assignment) return null;
+    const [, name, rawValue] = assignment;
+    let value;
+    if (/^(?:[ \t]+#.*|[ \t]*)$/.test(rawValue)) {
+      value = '';
+    } else if (rawValue.startsWith("'")) {
+      const match = rawValue.match(/^'([^']*)'(?:[ \t]+#.*|[ \t]*)$/);
+      if (!match) return null;
+      value = match[1];
+    } else if (rawValue.startsWith('"')) {
+      const match = rawValue.match(/^"([^"$`\\]*)"(?:[ \t]+#.*|[ \t]*)$/);
+      if (!match) return null;
+      value = match[1];
+    } else {
+      const match = rawValue.match(/^([^\s"'$`\\;|&<>(){}*?[\]!~#][^\s"'$`\\;|&<>(){}*?[\]!~]*)(?:[ \t]+#.*|[ \t]*)$/);
+      if (!match) return null;
+      value = match[1];
+    }
+    values.set(name, value);
+  }
+  return values;
+}
+
+let envFileLoaded = false;
+
 // Agents started outside a login shell do not inherit the gateway settings.
 function loadEnvFile() {
+  if (envFileLoaded) return;
+  envFileLoaded = true;
   if (process.env.MEMORY_GATEWAY_TOKEN) return;
   const configDir = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
   const file = path.join(configDir, 'memory-hub', 'agent.env');
-  if (!fs.existsSync(file)) return;
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return;
+    raw = null;
+  }
+  if (raw !== null) {
+    const parsed = parseSimpleEnvFile(raw);
+    if (parsed) {
+      for (const [name, value] of parsed) {
+        if (/^MEMOR(?:Y|EX)_/.test(name)) process.env[name] ??= value;
+      }
+      return;
+    }
+  }
   try {
     const script = 'set -a; . "$1" >/dev/null && env -0';
     const output = execFileSync('bash', ['-c', script, '_', file], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 });
@@ -551,7 +663,6 @@ function loadEnvFile() {
 }
 
 async function main() {
-  loadEnvFile();
   const input = inputFromStdin();
   const eventName = String(input?.hook_event_name || process.argv[2] || '').trim();
 

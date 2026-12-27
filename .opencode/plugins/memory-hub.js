@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { basename, dirname } from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { tool } from "@opencode-ai/plugin";
 
 const DEFAULT_GATEWAY_URL = "http://127.0.0.1:3112";
@@ -320,8 +321,11 @@ function pageArgs(args, defaultLimit, maxLimit) {
   return { offset, limit };
 }
 
-function projectName(worktree) {
-  if (!worktree) return "";
+function repositoryName(url) {
+  return url.trim().replace(/(?:\.git)?\/*$/, "").split(/[/:]/).pop();
+}
+
+function gitProjectNameFallback(worktree) {
   const git = (...args) => execFileSync("git", ["-C", worktree, ...args], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
@@ -329,7 +333,7 @@ function projectName(worktree) {
   }).trim();
   try {
     // Ingested code is filed under the origin repository's name, whatever the folder is called.
-    const name = git("config", "--get", "remote.origin.url").replace(/(?:\.git)?\/*$/, "").split(/[/:]/).pop();
+    const name = repositoryName(git("config", "--get", "remote.origin.url"));
     if (name) return name;
   } catch {
     // No origin remote, or not a repository.
@@ -342,6 +346,54 @@ function projectName(worktree) {
     // Not a Git repository, or Git is unavailable.
   }
   return basename(worktree);
+}
+
+function projectName(worktree) {
+  if (!worktree) return "";
+  if (process.env.GIT_DIR || process.env.GIT_WORK_TREE) {
+    return gitProjectNameFallback(worktree);
+  }
+  let dir = resolve(worktree);
+  try {
+    if (!statSync(dir).isDirectory()) return basename(worktree);
+  } catch {
+    return basename(worktree);
+  }
+  while (true) {
+    const gitPath = join(dir, ".git");
+    let st;
+    try {
+      st = statSync(gitPath);
+    } catch (error) {
+      if (error?.code !== "ENOENT") return gitProjectNameFallback(worktree);
+      const parent = dirname(dir);
+      if (parent === dir) return basename(worktree);
+      dir = parent;
+      continue;
+    }
+    if (st.isFile() || !st.isDirectory()) {
+      return gitProjectNameFallback(worktree);
+    }
+    try {
+      if (!statSync(join(gitPath, "HEAD")).isFile()) {
+        return gitProjectNameFallback(worktree);
+      }
+    } catch {
+      return gitProjectNameFallback(worktree);
+    }
+    try {
+      const configText = readFileSync(join(gitPath, "config"), "utf8");
+      if (/^\s*(?:worktree\s*=|\[include)/im.test(configText)) {
+        return gitProjectNameFallback(worktree);
+      }
+      const origin = configText.match(/^\s*\[remote "origin"\][^[]*?^\s*url\s*=\s*(\S.*)$/m);
+      const name = origin && repositoryName(origin[1]);
+      if (name) return name;
+    } catch (error) {
+      if (error?.code !== "ENOENT") return gitProjectNameFallback(worktree);
+    }
+    return basename(dir) || basename(worktree);
+  }
 }
 
 function memoryTools(worktree) {

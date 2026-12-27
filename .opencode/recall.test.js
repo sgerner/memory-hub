@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { MemoryHubPlugin } from "./plugins/memory-hub.js";
@@ -692,4 +692,72 @@ test("OpenCode names a linked worktree after its main checkout", async (t) => {
   const renamed = await MemoryHubPlugin({ worktree });
   await renamed.tool.memory_recall.execute({ query: "policy" });
   assert.equal(body.project, "real-name");
+});
+
+test("OpenCode resolves normal repos and non-existent paths without spawning git, and falls back for [include]", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  delete process.env.MEMORY_HUB_PROFILE;
+  delete process.env.MEMORY_HUB_PROJECT;
+  const root = mkdtempSync(join(tmpdir(), "memory-hub-opencode-fast-"));
+  const previousPath = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = previousPath;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // Normal repo with origin, normal repo without origin, and [include] repo
+  const originRepo = join(root, "origin-folder");
+  const localRepo = join(root, "local-only");
+  const includeRepo = join(root, "include-folder");
+  const binDir = join(root, "bin");
+  mkdirSync(originRepo, { recursive: true });
+  mkdirSync(localRepo, { recursive: true });
+  mkdirSync(includeRepo, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+
+  execFileSync("git", ["init", "-q", originRepo]);
+  execFileSync("git", ["-C", originRepo, "remote", "add", "origin", "git@example.com:team/origin-name.git"]);
+  execFileSync("git", ["init", "-q", localRepo]);
+  execFileSync("git", ["init", "-q", includeRepo]);
+  const extraConfig = join(root, "extra.gitconfig");
+  writeFileSync(extraConfig, '[remote "origin"]\n\turl = https://example.com/team/included-name.git\n', "utf8");
+  writeFileSync(join(includeRepo, ".git", "config"), `[include]\n\tpath = ${extraConfig}\n`, "utf8");
+
+  let body;
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    body = JSON.parse(init.body);
+    return Response.json({ results: [] });
+  });
+
+  // Install a git trap to verify fast paths do not spawn git
+  const spawnLog = join(root, "git-spawns.log");
+  const trapGit = join(binDir, "git");
+  writeFileSync(trapGit, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${spawnLog}"\nexit 99\n`, "utf8");
+  chmodSync(trapGit, 0o755);
+  process.env.PATH = `${binDir}:${previousPath || ""}`;
+
+  // 1. Normal repo with origin
+  const originPlugin = await MemoryHubPlugin({ worktree: originRepo });
+  await originPlugin.tool.memory_recall.execute({ query: "policy" });
+  assert.equal(body.project, "origin-name");
+
+  // 2. Normal repo without origin (from nested subdir)
+  const nested = join(localRepo, "sub", "dir");
+  mkdirSync(nested, { recursive: true });
+  const localPlugin = await MemoryHubPlugin({ worktree: nested });
+  await localPlugin.tool.memory_recall.execute({ query: "policy" });
+  assert.equal(body.project, "local-only");
+
+  // 3. Non-existent worktree path
+  const missingPlugin = await MemoryHubPlugin({ worktree: "/projects/demo" });
+  await missingPlugin.tool.memory_recall.execute({ query: "policy" });
+  assert.equal(body.project, "demo");
+
+  assert.equal(existsSync(spawnLog), false, "git should not have been spawned on fast paths");
+
+  // 4. [include] directive falls back to real git
+  process.env.PATH = previousPath;
+  const includePlugin = await MemoryHubPlugin({ worktree: includeRepo });
+  await includePlugin.tool.memory_recall.execute({ query: "policy" });
+  assert.equal(body.project, "included-name");
 });
