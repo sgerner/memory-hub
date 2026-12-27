@@ -307,6 +307,40 @@ class MigrateDocumentTsvTests(unittest.TestCase):
             bad_code = mig.main(["--categories", "agent", "--lock-timeout", "5s; DROP TABLE x"])
         self.assertEqual(bad_code, 2)
 
+    def test_get_allowed_lexical_categories_defaults_to_memory_categories(self):
+        # Unset LEXICAL_INDEX_CATEGORIES inherits custom MEMORY_CATEGORIES
+        with mock.patch.dict("os.environ", {"MEMORY_CATEGORIES": "agent,notes"}, clear=False):
+            with mock.patch.dict("os.environ", {}, clear=False) as env:
+                env.pop("LEXICAL_INDEX_CATEGORIES", None)
+                allowed = mig.get_allowed_lexical_categories()
+                self.assertEqual(allowed, ["agent", "notes"])
+                self.assertEqual(mig.validate_categories(None, allowed), ["agent", "notes"])
+
+        # Empty or whitespace-only LEXICAL_INDEX_CATEGORIES inherits custom MEMORY_CATEGORIES
+        for blank in ("", "   ", "\t\n"):
+            with self.subTest(blank=blank):
+                with mock.patch.dict(
+                    "os.environ",
+                    {"MEMORY_CATEGORIES": "agent,notes", "LEXICAL_INDEX_CATEGORIES": blank},
+                    clear=False,
+                ):
+                    self.assertEqual(mig.get_allowed_lexical_categories(), ["agent", "notes"])
+
+        # Explicit LEXICAL_INDEX_CATEGORIES override is respected and intersected with MEMORY_CATEGORIES
+        with mock.patch.dict(
+            "os.environ",
+            {"MEMORY_CATEGORIES": "agent,notes", "LEXICAL_INDEX_CATEGORIES": "notes"},
+            clear=False,
+        ):
+            self.assertEqual(mig.get_allowed_lexical_categories(), ["notes"])
+
+        with mock.patch.dict(
+            "os.environ",
+            {"MEMORY_CATEGORIES": "agent,notes", "LEXICAL_INDEX_CATEGORIES": "agent,other"},
+            clear=False,
+        ):
+            self.assertEqual(mig.get_allowed_lexical_categories(), ["agent"])
+
 
 if __name__ == "__main__":
     unittest.main()

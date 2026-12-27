@@ -51,11 +51,15 @@ def get_allowed_lexical_categories() -> List[str]:
         for item in os.getenv("MEMORY_CATEGORIES", DEFAULT_LEXICAL_CATEGORIES).split(",")
         if item.strip()
     }
-    lexical = {
-        item.strip()
-        for item in os.getenv("LEXICAL_INDEX_CATEGORIES", DEFAULT_LEXICAL_CATEGORIES).split(",")
-        if item.strip()
-    }
+    raw_lexical = os.getenv("LEXICAL_INDEX_CATEGORIES")
+    if raw_lexical is None or not raw_lexical.strip():
+        lexical = allowed
+    else:
+        lexical = {
+            item.strip()
+            for item in raw_lexical.split(",")
+            if item.strip()
+        }
     return sorted(allowed & lexical)
 
 
