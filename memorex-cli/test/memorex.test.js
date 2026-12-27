@@ -1063,4 +1063,83 @@ test("memorex list forwards --status and --project and rejects unknown flags cle
   }
 });
 
+test("memorex recall and context skip inferred Git project when project metadata or filters are set", async (t) => {
+  const gateway = await startMockGateway();
+  const repoDir = await mkdtemp(path.join(os.tmpdir(), "memorex-recall-proj-"));
+  t.after(async () => {
+    await gateway.close();
+    await rm(repoDir, { recursive: true, force: true });
+  });
+  await execFileAsync("git", ["init", "-q", repoDir]);
+  const inferredName = path.basename(repoDir);
+
+  const baseEnv = { ...process.env, MEMORY_HUB_PROFILE: "coding" };
+  delete baseEnv.MEMORY_HUB_PROJECT;
+
+  const run = (args, extraEnv = baseEnv) =>
+    execFileAsync(
+      process.execPath,
+      [cliPath, ...args, "--url", gateway.url, "--token", "test-token"],
+      { cwd: repoDir, env: extraEnv },
+    );
+
+  for (const command of ["recall", "context"]) {
+    // Unfiltered in-repo call still infers and sends the Git project.
+    await run([command, "deploy"]);
+    assert.equal(gateway.requests.at(-1).body.project, inferredName);
+
+    // Non-project metadata/filters still infer and send the Git project.
+    await run([command, "deploy", "--meta", "topic=ops", "--filter", "tag:=:prod"]);
+    assert.equal(gateway.requests.at(-1).body.project, inferredName);
+
+    // --meta project=... and mixed-case --meta Project=... omit top-level inferred project.
+    await run([command, "deploy", "--meta", "project=other-repo"]);
+    assert.equal("project" in gateway.requests.at(-1).body, false);
+    assert.deepEqual(gateway.requests.at(-1).body.metadata, { project: "other-repo" });
+
+    await run([command, "deploy", "--meta", "Project=other-repo"]);
+    assert.equal("project" in gateway.requests.at(-1).body, false);
+    assert.deepEqual(gateway.requests.at(-1).body.metadata, { Project: "other-repo" });
+
+    // --filter project:=:... and mixed-case --filter Project:=:... omit top-level inferred project.
+    await run([command, "deploy", "--filter", "project:=:other-repo"]);
+    assert.equal("project" in gateway.requests.at(-1).body, false);
+    assert.deepEqual(gateway.requests.at(-1).body.filters, [
+      { key: "project", op: "=", value: "other-repo" },
+    ]);
+
+    await run([command, "deploy", "--filter", "Project:=:other-repo"]);
+    assert.equal("project" in gateway.requests.at(-1).body, false);
+    assert.deepEqual(gateway.requests.at(-1).body.filters, [
+      { key: "project", op: "=", value: "other-repo" },
+    ]);
+
+    // --filter-json with "in" over multiple projects (including mixed-case key) omits inferred project.
+    await run([
+      command,
+      "deploy",
+      "--filter-json",
+      '[{"key":"Project","op":"in","value":["other-repo","third-repo"]}]',
+    ]);
+    assert.equal("project" in gateway.requests.at(-1).body, false);
+    assert.deepEqual(gateway.requests.at(-1).body.filters, [
+      { key: "project", op: "in", value: ["other-repo", "third-repo"] },
+    ]);
+
+    // Explicit --project still sends top-level project even when --meta or --filter specifies project.
+    await run([command, "deploy", "--project", "forced-repo", "--meta", "project=other-repo"]);
+    assert.equal(gateway.requests.at(-1).body.project, "forced-repo");
+
+    await run([command, "deploy", "--project", "forced-repo", "--filter", "project:=:other-repo"]);
+    assert.equal(gateway.requests.at(-1).body.project, "forced-repo");
+
+    // MEMORY_HUB_PROJECT precedence is preserved even when --filter specifies project.
+    await run(
+      [command, "deploy", "--filter", "project:=:other-repo"],
+      { ...baseEnv, MEMORY_HUB_PROJECT: "env-repo" },
+    );
+    assert.equal(gateway.requests.at(-1).body.project, "env-repo");
+  }
+});
+
 

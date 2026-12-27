@@ -693,3 +693,72 @@ test("OpenCode names a linked worktree after its main checkout", async (t) => {
   await renamed.tool.memory_recall.execute({ query: "policy" });
   assert.equal(body.project, "real-name");
 });
+
+test("OpenCode memory_recall skips inferred worktree project when metadata or filters target project", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  delete process.env.MEMORY_HUB_PROFILE;
+  delete process.env.MEMORY_HUB_PROJECT;
+  t.after(() => {
+    delete process.env.MEMORY_HUB_PROJECT;
+  });
+
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ results: [] });
+  });
+
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+
+  // Unfiltered coding recall still attaches inferred worktree project.
+  await tool.memory_recall.execute({ query: "policy" });
+  assert.equal(requests.at(-1).project, "demo");
+
+  // Non-project metadata/filters still attach inferred worktree project.
+  await tool.memory_recall.execute({
+    query: "policy",
+    metadata: { topic: "infra" },
+    filters: [{ key: "tag", op: "=", value: "prod" }],
+  });
+  assert.equal(requests.at(-1).project, "demo");
+
+  // metadata.project (lowercase or mixed-case, object or JSON string) omits inferred project.
+  await tool.memory_recall.execute({ query: "policy", metadata: { project: "other-repo" } });
+  assert.equal("project" in requests.at(-1), false);
+  assert.deepEqual(requests.at(-1).metadata, { project: "other-repo" });
+
+  await tool.memory_recall.execute({ query: "policy", metadata: JSON.stringify({ Project: "other-repo" }) });
+  assert.equal("project" in requests.at(-1), false);
+  assert.deepEqual(requests.at(-1).metadata, { Project: "other-repo" });
+
+  // filters targeting project (lowercase or mixed-case, array or JSON string) omit inferred project.
+  await tool.memory_recall.execute({
+    query: "policy",
+    filters: [{ key: "project", op: "=", value: "other-repo" }],
+  });
+  assert.equal("project" in requests.at(-1), false);
+
+  await tool.memory_recall.execute({
+    query: "policy",
+    filters: JSON.stringify([{ key: "Project", op: "in", value: ["other-repo", "third-repo"] }]),
+  });
+  assert.equal("project" in requests.at(-1), false);
+
+  // Explicit args.project still sends top-level project even when metadata/filters specify project.
+  await tool.memory_recall.execute({
+    query: "policy",
+    project: "forced-repo",
+    metadata: { project: "other-repo" },
+    filters: [{ key: "project", op: "=", value: "other-repo" }],
+  });
+  assert.equal(requests.at(-1).project, "forced-repo");
+
+  // MEMORY_HUB_PROJECT still takes precedence when metadata/filters specify project.
+  process.env.MEMORY_HUB_PROJECT = "env-repo";
+  const configured = await MemoryHubPlugin({ worktree: "/projects/demo" });
+  await configured.tool.memory_recall.execute({
+    query: "policy",
+    filters: [{ key: "project", op: "=", value: "other-repo" }],
+  });
+  assert.equal(requests.at(-1).project, "env-repo");
+});
