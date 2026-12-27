@@ -115,11 +115,24 @@ REDIS_FAILURE_COOLDOWN_SECONDS = _parse_positive_float_env(
     "REDIS_FAILURE_COOLDOWN_SECONDS", 10.0
 )
 RERANKER_ENABLED = os.getenv("RERANKER_ENABLED", "true").lower() in {"1", "true", "yes"}
-LEXICAL_INDEX_CATEGORIES = {
+ALLOWED_CATEGORIES = {
     item.strip()
-    for item in os.getenv("LEXICAL_INDEX_CATEGORIES", "agent,emails,obsidian,documents,code").split(",")
+    for item in os.getenv("MEMORY_CATEGORIES", "agent,emails,obsidian,documents,code").split(",")
     if item.strip()
 }
+
+
+def _parse_lexical_index_categories(
+    raw: Optional[str], allowed_categories: Iterable[str]
+) -> set[str]:
+    if raw is None or not raw.strip():
+        return set(allowed_categories)
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+LEXICAL_INDEX_CATEGORIES = _parse_lexical_index_categories(
+    os.getenv("LEXICAL_INDEX_CATEGORIES"), ALLOWED_CATEGORIES
+)
 LEXICAL_STOP_WORDS = {
     "about",
     "after",
@@ -167,11 +180,6 @@ LEXICAL_STOP_WORDS = {
     "with",
 }
 AUTH_TOKEN = os.environ["AGENTMEMORY_TOKEN"].strip()
-ALLOWED_CATEGORIES = {
-    item.strip()
-    for item in os.getenv("MEMORY_CATEGORIES", "agent,emails,obsidian,documents,code").split(",")
-    if item.strip()
-}
 SAFE_CATEGORY = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 INTERNAL_METADATA_KEYS = [
     "embedding_source_text",
