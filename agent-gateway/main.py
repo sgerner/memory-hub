@@ -406,7 +406,6 @@ PROVENANCE_CATEGORY_SOURCE_ALIASES: dict[str, set[str]] = {
     "documents": {"document", "documents"},
     "code": {"code"},
 }
-VALID_RELATED_CATEGORIES = frozenset({"agent", "emails", "obsidian", "documents", "code"})
 RELATED_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -421,8 +420,10 @@ def _extract_related_entries(value: Any) -> list[str]:
                 trimmed = item.strip()
                 if trimmed:
                     entries.append(trimmed)
-            elif isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item):
+            elif isinstance(item, int) and not isinstance(item, bool):
                 entries.append(str(item))
+            elif isinstance(item, float) and math.isfinite(item) and item.is_integer():
+                entries.append(str(int(item)))
         return entries
     if isinstance(value, str):
         trimmed = value.strip()
@@ -451,7 +452,7 @@ def parse_related_links(
     if not raw_entries:
         return []
 
-    valid_categories = VALID_RELATED_CATEGORIES if allowed_categories is None else allowed_categories
+    valid_categories = set(DEFAULT_CATEGORIES) if allowed_categories is None else allowed_categories
     raw_category = _clean_provenance_string(category).lower()
     fallback_category = "emails" if raw_category == "email" else raw_category
     links: list[dict[str, str]] = []
@@ -464,13 +465,15 @@ def parse_related_links(
         if "/" in raw:
             parts = raw.split("/")
             if len(parts) == 2:
-                candidate_category = parts[0].strip()
+                candidate_category = parts[0].strip().lower()
                 candidate_id = parts[1].strip()
             else:
                 candidate_category = ""
                 candidate_id = ""
 
         if candidate_category in valid_categories and RELATED_ID_RE.fullmatch(candidate_id):
+            if candidate_id.isdecimal() and int(candidate_id) <= 2147483647:
+                candidate_id = str(int(candidate_id))
             key = f"{candidate_category}/{candidate_id}"
             if key in seen_valid:
                 continue
@@ -808,7 +811,11 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
     if superseded_by:
         push_token(f"superseded by: {superseded_by}")
 
-    related_links = parse_related_links(normalized_category, metadata)
+    related_links = parse_related_links(
+        normalized_category,
+        metadata,
+        allowed_categories=set(DEFAULT_CATEGORIES),
+    )
     if related_links:
         push_token(f"related: {len(related_links)}")
 
