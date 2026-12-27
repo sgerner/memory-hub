@@ -332,7 +332,6 @@ PROFILES = {
     "email": ["emails"],
     "all": DEFAULT_CATEGORIES,
 }
-LEGACY_ALL_CATEGORIES = frozenset({"agent", "emails", "obsidian", "documents", "code"})
 
 
 def canonical_profile_categories(profile: RecallProfile) -> set[str]:
@@ -1228,10 +1227,7 @@ class MemoryRecall(BaseModel):
     def validate_categories_for_profile(self) -> "MemoryRecall":
         if self.categories is None:
             return self
-        requested = set(self.categories)
-        if requested == canonical_profile_categories(self.profile) or (
-            self.profile == "all" and requested == LEGACY_ALL_CATEGORIES
-        ):
+        if set(self.categories) == canonical_profile_categories(self.profile):
             self.categories = None
             return self
         for category in self.categories:
