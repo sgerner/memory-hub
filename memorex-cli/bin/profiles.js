@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { doctorAgents } from "./agents.js";
 import { hubConfig } from "./extra.js";
 
 const DEFAULT_CONFIG = path.join(os.homedir(), ".config", "memorex", "config.json");
@@ -195,6 +196,10 @@ export async function prepare(argv) {
     if (profile.device) process.env.MEMOREX_DEVICE ??= profile.device;
   }
   if (rest[0] === "doctor") {
+    if (rest.length === 2 && rest[1] === "--agents") {
+      await doctorAgents(check);
+      return null;
+    }
     if (rest.length !== 1) throw new Error("doctor accepts only profile and config selectors");
     await doctor(selected ?? "default");
     return null;

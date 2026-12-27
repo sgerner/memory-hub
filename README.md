@@ -443,6 +443,7 @@ export MEMOREX_URL=https://your-memory-domain.example
 export MEMOREX_TOKEN=replace-with-agent-gateway-token
 
 memorex doctor
+memorex doctor --agents # read-only: is each coding agent on this machine wired to Memory Hub?
 memorex context "What decisions did I make about authentication?" --max-tokens 750
 memorex store "Prefer migration scripts to manual schema edits." --kind preference --retention durable
 memorex list agent --limit 10 --inactive
