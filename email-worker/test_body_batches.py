@@ -291,6 +291,177 @@ class EmailWorkerTests(unittest.TestCase):
         )
         self.assertEqual(saved_state["test"]["INBOX"], {"uid": 1, "uidvalidity": "1"})
 
+    def test_size_budgeted_chunking_splits_fetches_by_rfc822_size(self):
+        self.assertIn("RFC822.SIZE", worker.HEADER_FETCH_ITEMS)
+        self.assertEqual(worker.BODY_FETCH_ITEMS, ["RFC822", "INTERNALDATE"])
+
+        messages = {uid: make_message(uid) for uid in range(1, 8)}
+
+        class SizedFakeIMAPClient(FakeIMAPClient):
+            def __init__(self, folders, messages_by_folder, sizes_by_uid):
+                super().__init__(folders, messages_by_folder=messages_by_folder)
+                self.sizes_by_uid = sizes_by_uid
+
+            def fetch(self, uids, items):
+                result = super().fetch(uids, items)
+                if items == worker.HEADER_FETCH_ITEMS:
+                    for uid in uids:
+                        if uid in self.sizes_by_uid:
+                            result[uid][b"RFC822.SIZE"] = self.sizes_by_uid[uid]
+                return result
+
+        fake_client = SizedFakeIMAPClient(
+            [("INBOX", [b"\\Inbox"])],
+            messages_by_folder={"INBOX": messages},
+            sizes_by_uid={uid: 4_000_000 for uid in range(1, 8)},
+        )
+        pushed = []
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "save_status"), \
+                 patch.object(worker, "push_to_memory", side_effect=lambda data: pushed.append(data) or True):
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {
+                        "batch_size": 200,
+                        "attachment_text_limit": 50000,
+                        "body_fetch_chunk_max_bytes": 10_000_000,
+                    },
+                ))
+            saved_state = json.loads(state_path.read_text())
+
+        self.assertEqual(
+            [uids for _, uids, _ in fake_client.full_fetches],
+            [[1, 2], [3, 4], [5, 6], [7]],
+        )
+        self.assertEqual(sorted(item["uid"] for item in pushed), list(range(1, 8)))
+        self.assertEqual(saved_state["test"]["INBOX"], {"uid": 7, "uidvalidity": "1"})
+
+    def test_oversized_single_message_still_fetched_alone(self):
+        messages = {uid: make_message(uid) for uid in range(1, 4)}
+        sizes = {1: 2_000_000, 2: 15_000_000, 3: 2_000_000}
+
+        class SizedFakeIMAPClient(FakeIMAPClient):
+            def fetch(self, uids, items):
+                result = super().fetch(uids, items)
+                if items == worker.HEADER_FETCH_ITEMS:
+                    for uid in uids:
+                        result[uid][b"RFC822.SIZE"] = sizes[uid]
+                return result
+
+        fake_client = SizedFakeIMAPClient(
+            [("INBOX", [b"\\Inbox"])],
+            messages_by_folder={"INBOX": messages},
+        )
+        pushed = []
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "save_status"), \
+                 patch.object(worker, "push_to_memory", side_effect=lambda data: pushed.append(data) or True):
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {
+                        "batch_size": 200,
+                        "attachment_text_limit": 50000,
+                        "body_fetch_chunk_max_bytes": 10_000_000,
+                    },
+                ))
+
+        self.assertEqual(
+            [uids for _, uids, _ in fake_client.full_fetches],
+            [[1], [2], [3]],
+        )
+        self.assertEqual(sorted(item["uid"] for item in pushed), [1, 2, 3])
+
+    def test_missing_or_non_numeric_rfc822_size_falls_back_to_count_limit(self):
+        messages = {uid: make_message(uid) for uid in range(1, 26)}
+
+        class MissingSizeFakeIMAPClient(FakeIMAPClient):
+            def fetch(self, uids, items):
+                result = super().fetch(uids, items)
+                if items == worker.HEADER_FETCH_ITEMS:
+                    for uid in uids:
+                        if uid % 2 == 0:
+                            result[uid][b"RFC822.SIZE"] = "invalid"
+                return result
+
+        fake_client = MissingSizeFakeIMAPClient(
+            [("INBOX", [b"\\Inbox"])],
+            messages_by_folder={"INBOX": messages},
+        )
+        pushed = []
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "save_status"), \
+                 patch.object(worker, "push_to_memory", side_effect=lambda data: pushed.append(data) or True):
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {
+                        "batch_size": 200,
+                        "attachment_text_limit": 50000,
+                        "body_fetch_chunk_max_bytes": 1024,
+                    },
+                ))
+
+        self.assertEqual([len(uids) for _, uids, _ in fake_client.full_fetches], [20, 5])
+        self.assertEqual(sorted(item["uid"] for item in pushed), list(range(1, 26)))
+
+    def test_raw_rfc822_payload_dropped_immediately_after_parse(self):
+        import gc
+        import weakref
+
+        messages = {uid: make_message(uid) for uid in range(1, 4)}
+        payload_refs = []
+
+        class _WeakPayloadDict(dict):
+            pass
+
+        class WeakRefIMAPClient(FakeIMAPClient):
+            def fetch(self, uids, items):
+                result = super().fetch(uids, items)
+                if items == worker.BODY_FETCH_ITEMS:
+                    wrapped = {}
+                    for uid, data in result.items():
+                        item = _WeakPayloadDict(data)
+                        payload_refs.append(weakref.ref(item))
+                        wrapped[uid] = item
+                    return wrapped
+                return result
+
+        fake_client = WeakRefIMAPClient(
+            [("INBOX", [b"\\Inbox"])],
+            messages_by_folder={"INBOX": messages},
+        )
+        alive_during_push = []
+
+        def check_released_on_push(_data):
+            gc.collect()
+            alive_during_push.append(sum(1 for ref in payload_refs if ref() is not None))
+            return True
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "state.json"
+            with patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "STATE_PATH", str(state_path)), \
+                 patch.object(worker, "save_status"), \
+                 patch.object(worker, "push_to_memory", side_effect=check_released_on_push):
+                self.assertTrue(worker.process_account(
+                    {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
+                    {"batch_size": 200, "attachment_text_limit": 50000},
+                ))
+
+        self.assertEqual(len(payload_refs), 3)
+        self.assertEqual(alive_during_push, [0, 0, 0])
+
 
 if __name__ == "__main__":
     unittest.main()

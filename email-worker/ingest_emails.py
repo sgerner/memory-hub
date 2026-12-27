@@ -116,9 +116,24 @@ QUARANTINE_FLAGS = {'\\trash', '\\spam', '\\junk', '\\deleted'}
 QUARANTINE_NAMES = {'spam', 'junk', 'junk e-mail', 'trash', 'deleted', 'deleted items', 'deleted messages', 'bulk mail'}
 DRAFT_FLAGS = {'\\drafts'}
 DRAFT_NAMES = {'draft', 'drafts'}
-HEADER_FETCH_ITEMS = ['RFC822.HEADER', 'INTERNALDATE']
+HEADER_FETCH_ITEMS = ['RFC822.HEADER', 'INTERNALDATE', 'RFC822.SIZE']
 BODY_FETCH_ITEMS = ['RFC822', 'INTERNALDATE']
 DEFAULT_BODY_FETCH_CHUNK_SIZE = 20
+DEFAULT_BODY_FETCH_CHUNK_MAX_BYTES = _parse_positive_int_env(
+    "BODY_FETCH_CHUNK_MAX_BYTES",
+    10 * 1024 * 1024,
+)
+INDEXED_ATTACHMENT_EXTENSIONS = ('txt', 'pdf', 'docx')
+
+
+def _resolve_body_fetch_chunk_max_bytes(settings=None):
+    raw = settings.get("body_fetch_chunk_max_bytes") if isinstance(settings, dict) else None
+    if raw is None:
+        raw = DEFAULT_BODY_FETCH_CHUNK_MAX_BYTES
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return max(1, int(DEFAULT_BODY_FETCH_CHUNK_MAX_BYTES))
 THREAD_HEADERS_VERSION = 1
 BACKFILL_PAGE_SIZE = 250
 BACKFILL_FETCH_CHUNK_SIZE = 50
@@ -1314,6 +1329,24 @@ def is_all_mail_folder(flags, folder_name):
     }
 
 
+def _parse_rfc822_size(msg_data):
+    if not isinstance(msg_data, dict):
+        return None
+    if b'RFC822.SIZE' in msg_data:
+        raw_size = msg_data[b'RFC822.SIZE']
+    elif 'RFC822.SIZE' in msg_data:
+        raw_size = msg_data['RFC822.SIZE']
+    else:
+        return None
+    if isinstance(raw_size, bool) or raw_size is None:
+        return None
+    try:
+        size = int(raw_size)
+    except (TypeError, ValueError):
+        return None
+    return size if size >= 0 else None
+
+
 def parse_message_headers(uid, msg_data):
     """Extract the fields needed for deduplication from RFC822 headers only."""
     raw_headers = msg_data.get(b'RFC822.HEADER') or msg_data.get('RFC822.HEADER') or b''
@@ -1326,6 +1359,7 @@ def parse_message_headers(uid, msg_data):
         "date": str(msg_data.get(b'INTERNALDATE') or msg_data.get('INTERNALDATE') or ""),
         "date_header": sanitize_str(msg.get("Date")),
         "message_id": normalize_message_id(msg.get("Message-ID")),
+        "rfc822_size": _parse_rfc822_size(msg_data),
     }
     summary.update(extract_thread_headers(msg))
     return summary
@@ -1612,9 +1646,12 @@ def _parse_rfc822_email(msg_data, attachment_text_limit):
                     filename_str = decode_header_value(filename)
                     attachments.append(filename_str)
 
+                    ext = filename_str.lower().rsplit('.', 1)[-1] if '.' in filename_str else ''
+                    if ext not in INDEXED_ATTACHMENT_EXTENSIONS:
+                        continue
+
                     payload_bytes = part.get_payload(decode=True)
                     if payload_bytes:
-                        ext = filename_str.lower().split('.')[-1]
                         extracted_text = ""
                         try:
                             if ext == 'txt':
@@ -2368,7 +2405,10 @@ def process_account(account, settings):
                                         msg_data = body_cache.pop(uid, None)
                                         if msg_data is None:
                                             msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
-                                        parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
+                                        try:
+                                            parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
+                                        finally:
+                                            msg_data = None
                                         push_result = _normalize_push_result(
                                             push_to_memory(build_push_payload(candidate, parsed_email))
                                         )
@@ -2499,7 +2539,10 @@ def process_account(account, settings):
                                         msg_data = body_cache.pop(uid, None)
                                         if msg_data is None:
                                             msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
-                                        parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
+                                        try:
+                                            parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
+                                        finally:
+                                            msg_data = None
                                         push_result = _normalize_push_result(
                                             push_to_memory(build_push_payload(candidate, parsed_email))
                                         )
@@ -2631,9 +2674,12 @@ def process_account(account, settings):
                             body_cache.clear()
 
                         # Collect a contiguous chunk of candidates for this folder up to
-                        # DEFAULT_BODY_FETCH_CHUNK_SIZE unique body fetches.
+                        # DEFAULT_BODY_FETCH_CHUNK_SIZE unique body fetches and the configured
+                        # RFC822.SIZE byte budget (always allowing at least one message).
+                        chunk_max_bytes = _resolve_body_fetch_chunk_max_bytes(settings)
                         chunk_candidates = []
                         chunk_uids = []
+                        chunk_bytes = 0
                         planned_keys = set()
                         scan_idx = normal_idx
                         while scan_idx < len(normal_candidates):
@@ -2659,7 +2705,21 @@ def process_account(account, settings):
                             if len(chunk_uids) >= DEFAULT_BODY_FETCH_CHUNK_SIZE:
                                 break
                             if upcoming_uid not in body_cache:
+                                upcoming_size = upcoming["summary"].get("rfc822_size")
+                                if (
+                                    not isinstance(upcoming_size, int)
+                                    or isinstance(upcoming_size, bool)
+                                    or upcoming_size < 0
+                                ):
+                                    upcoming_size = None
+                                if chunk_uids and (
+                                    chunk_bytes >= chunk_max_bytes
+                                    or (upcoming_size is not None and chunk_bytes + upcoming_size > chunk_max_bytes)
+                                ):
+                                    break
                                 chunk_uids.append(upcoming_uid)
+                                if upcoming_size is not None:
+                                    chunk_bytes += upcoming_size
                             if upcoming_key:
                                 planned_keys.add(upcoming_key)
                             chunk_candidates.append(upcoming)
@@ -2672,6 +2732,7 @@ def process_account(account, settings):
                                 fetched_bodies = fetch_message_bodies(client, chunk_uids)
                                 if isinstance(fetched_bodies, dict):
                                     body_cache.update(fetched_bodies)
+                                fetched_bodies = None
                             except Exception as error:
                                 batch_disabled.add(folder_name)
                                 logger.warning(
@@ -2710,6 +2771,8 @@ def process_account(account, settings):
                                 except Exception as parse_error:
                                     prepared_items.append(("parse_error", chunk_candidate, parse_error))
                                     continue
+                                finally:
+                                    msg_data = None
                                 effective_key = c_key or parsed_email["message_id"]
                                 if effective_key and (
                                     effective_key in seen_message_ids
