@@ -76,41 +76,32 @@ def database(path):
     return contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True))
 
 
-def _validate_entry_name(name):
-    parts = Path(name).parts
-    if name not in DATABASES and not (
-        len(parts) == 2
-        and parts[0] == "files"
-        and parts[1] != ".."
-        and not parts[1].startswith(".")
-    ):
-        raise ValueError("Unexpected snapshot entry")
-
-
-def _load_manifest(root, *, return_bytes=False):
+def load_manifest(root):
     raw = regular(root / "manifest.json").read_bytes()
     manifest = json.loads(raw.decode("utf-8"))
     if not isinstance(manifest, dict) or "activity.sqlite" not in manifest:
         raise ValueError("Missing activity database")
+    # Reject unexpected names before anything is read or written under them.
     for name in manifest:
-        _validate_entry_name(name)
-    return (manifest, raw) if return_bytes else manifest
-
-
-def _check_database_integrity(path):
-    with database(path) as conn:
-        if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-            raise ValueError("Database integrity check failed")
+        parts = Path(name).parts
+        if name not in DATABASES and not (len(parts) == 2 and parts[0] == "files"
+                and parts[1] != ".." and not parts[1].startswith(".")):
+            raise ValueError("Unexpected snapshot entry")
+        if (root / name).parent.is_symlink():
+            raise ValueError("Invalid snapshot checksum or directory")
+    return manifest, raw
 
 
 def verify(root):
-    manifest = _load_manifest(root)
+    manifest, _ = load_manifest(root)
     for name, digest in manifest.items():
         target = root / name
-        if target.parent.is_symlink() or checksum(regular(target)) != digest:
+        if checksum(regular(target)) != digest:
             raise ValueError("Invalid snapshot checksum or directory")
         if name in DATABASES:
-            _check_database_integrity(target)
+            with database(target) as conn:
+                if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    raise ValueError("Database integrity check failed")
     return manifest
 
 
@@ -134,7 +125,6 @@ def snapshot(root, stage, mail, now=None):
             if path.name.startswith("."):
                 continue
             name = "files/" + path.name
-            _validate_entry_name(name)
             manifest[name] = _copy_and_hash(regular(path), stage / name)
     finally:
         os.close(fd)
@@ -153,37 +143,27 @@ def snapshot(root, stage, mail, now=None):
         with database(src) as source, contextlib.closing(sqlite3.connect(dest_path)) as dest:
             source.backup(dest)
             dest.execute("PRAGMA journal_mode=DELETE")
-        _validate_entry_name(name)
-        _check_database_integrity(dest_path)
-        manifest[name] = checksum(regular(dest_path))
-    if "activity.sqlite" not in manifest:
-        raise ValueError("Missing activity database")
-    ordered_manifest = dict(sorted(manifest.items()))
-    (stage / "manifest.json").write_text(json.dumps(ordered_manifest, sort_keys=True))
+        manifest[name] = checksum(dest_path)
+    (stage / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
     (stage / "metadata.json").write_text(
         json.dumps({"created_at": _utc_timestamp(now)}, sort_keys=True) + "\n"
     )
-    return ordered_manifest
+    # Reads every destination file back, so a bad write is never published.
+    return verify(stage)
 
 
 def restore(source, stage):
-    manifest, raw_manifest = _load_manifest(source, return_bytes=True)
+    manifest, raw_manifest = load_manifest(source)
     (stage / "files").mkdir()
     (stage / "manifest.json").write_bytes(raw_manifest)
-    for name, digest in manifest.items():
-        src = source / name
-        if src.parent.is_symlink():
-            raise ValueError("Invalid snapshot checksum or directory")
-        dst = stage / name
-        dst.parent.mkdir(exist_ok=True)
-        if _copy_and_hash(regular(src), dst) != digest:
-            raise ValueError("Invalid snapshot checksum or directory")
-        if name in DATABASES:
-            _check_database_integrity(dst)
+    for name in manifest:
+        (stage / name).parent.mkdir(exist_ok=True)
+        shutil.copyfile(regular(source / name), stage / name)
     metadata = source / "metadata.json"
     if metadata.exists() or metadata.is_symlink():
         shutil.copyfile(regular(metadata), stage / "metadata.json")
-    return manifest
+    # Checking the copy against the manifest also catches a damaged source.
+    return verify(stage)
 
 
 def main():

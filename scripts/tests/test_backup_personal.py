@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -400,103 +401,56 @@ def _load_backup_module():
     return module
 
 
-def test_backup_and_restore_hash_and_check_integrity_once(tmp_path):
-    import contextlib
-    import json
-
+def test_backup_never_publishes_a_short_write(tmp_path, monkeypatch):
     mod = _load_backup_module()
     state = tmp_path / "state"
     _create_state(state)
-    (state / "files" / "extra.txt").write_text("more data")
-    changes_conn = sqlite3.connect(state / "changes.sqlite")
-    changes_conn.execute("create table c (id integer)")
-    changes_conn.commit()
-    changes_conn.close()
+    real_open = Path.open
 
-    mail_dir = tmp_path / "mail-journal"
-    mail_dir.mkdir()
-    mail_conn = sqlite3.connect(mail_dir / "actions.sqlite")
-    mail_conn.execute("create table a (id integer)")
-    mail_conn.commit()
-    mail_conn.close()
+    class ShortWriter:
+        def __init__(self, stream):
+            self.stream = stream
 
-    counts = {"checksum": [], "copy_and_hash": [], "integrity_checks": []}
-    orig_checksum = mod.checksum
-    orig_copy_and_hash = mod._copy_and_hash
-    orig_database = mod.database
+        def __enter__(self):
+            return self
 
-    def tracked_checksum(path):
-        counts["checksum"].append(Path(path).name)
-        return orig_checksum(path)
+        def __exit__(self, *exc):
+            self.stream.close()
 
-    def tracked_copy_and_hash(src, dst):
-        counts["copy_and_hash"].append((Path(src).name, Path(dst).name))
-        return orig_copy_and_hash(src, dst)
+        def write(self, data):
+            self.stream.write(data[:-1])
+            return len(data)
 
-    class _TrackedConn:
-        def __init__(self, conn, db_path):
-            self._conn = conn
-            self._db_path = db_path
+    def short_open(path, mode="r", *args, **kwargs):
+        stream = real_open(path, mode, *args, **kwargs)
+        return ShortWriter(stream) if mode == "wb" and path.name == "notes.md" else stream
 
-        def execute(self, sql, *args, **kwargs):
-            if "integrity_check" in sql.lower():
-                counts["integrity_checks"].append(Path(self._db_path).name)
-            return self._conn.execute(sql, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", short_open)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    with pytest.raises(ValueError, match="checksum"):
+        mod.snapshot(state, stage, None)
 
-        def __getattr__(self, item):
-            return getattr(self._conn, item)
 
-    @contextlib.contextmanager
-    def tracked_database(path):
-        with orig_database(path) as conn:
-            yield _TrackedConn(conn, path)
+def test_restore_never_publishes_a_short_write(tmp_path, monkeypatch):
+    mod = _load_backup_module()
+    state = tmp_path / "state"
+    _create_state(state)
+    backup = tmp_path / "backup"
+    assert _run_backup("backup", state, backup).returncode == 0
+    real_copy = shutil.copyfile
 
-    mod.checksum = tracked_checksum
-    mod._copy_and_hash = tracked_copy_and_hash
-    mod.database = tracked_database
+    def short_copy(src, dst):
+        real_copy(src, dst)
+        if Path(dst).name == "notes.md":
+            Path(dst).write_bytes(Path(dst).read_bytes()[:-1])
 
-    # Backup: 2 workspace files + 3 databases = 5 entries total.
-    snap = tmp_path / "snap"
-    snap.mkdir()
-    manifest = mod.snapshot(state, snap, mail_dir)
-    assert set(manifest.keys()) == {
-        "files/notes.md",
-        "files/extra.txt",
-        "activity.sqlite",
-        "changes.sqlite",
-        "mail/actions.sqlite",
-    }
-    assert len(counts["copy_and_hash"]) == 2
-    assert len(counts["checksum"]) == 3
-    assert len(counts["copy_and_hash"]) + len(counts["checksum"]) == 5
-    assert sorted(counts["integrity_checks"]) == [
-        "actions.sqlite",
-        "activity.sqlite",
-        "changes.sqlite",
-    ]
-    assert _run_backup("verify", snap).returncode == 0
-
-    # Rewrite manifest.json with non-canonical formatting to verify exact byte preservation on restore.
-    raw_custom_manifest = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
-    (snap / "manifest.json").write_bytes(raw_custom_manifest)
-
-    counts["checksum"].clear()
-    counts["copy_and_hash"].clear()
-    counts["integrity_checks"].clear()
-
-    restored = tmp_path / "restored"
-    restored.mkdir()
-    restored_manifest = mod.restore(snap, restored)
-    assert restored_manifest == manifest
-    assert (restored / "manifest.json").read_bytes() == raw_custom_manifest
-    assert len(counts["copy_and_hash"]) == 5
-    assert len(counts["checksum"]) == 0
-    assert sorted(counts["integrity_checks"]) == [
-        "actions.sqlite",
-        "activity.sqlite",
-        "changes.sqlite",
-    ]
-    assert _run_backup("verify", restored).returncode == 0
+    monkeypatch.setattr(mod.shutil, "copyfile", short_copy)
+    target = tmp_path / "restored"
+    monkeypatch.setattr(sys, "argv", ["backup", "restore", str(backup), str(target)])
+    with pytest.raises(ValueError, match="checksum"):
+        mod.main()
+    assert not target.exists()
 
 
 def test_restore_rejects_corrupted_workspace_file_and_cleans_up(tmp_path):
