@@ -1525,6 +1525,9 @@ def run_cycle(settings=None, token=None):
                     if repo_id in seen_repo_ids:
                         continue
                     seen_repo_ids.add(repo_id)
+                if isinstance(repo, dict) and repo.get("fork"):
+                    logger.info("Skipping fork %s", repo.get("full_name", "unknown"))
+                    continue
                 try:
                     repos_scanned += 1
                     index_repo_content(repo, state, settings, token, failed_items=failed_items, progress=progress, checkpointer=checkpointer)
