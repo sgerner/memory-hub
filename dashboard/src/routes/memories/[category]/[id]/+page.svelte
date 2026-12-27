@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { writeCategory } from '$lib/categories';
 	import Markdown from '$lib/Markdown.svelte';
 	import { parseMarkdown } from '$lib/markdown';
 	import {
@@ -76,7 +77,7 @@
 			: 'fact'
 	);
 	const canSupersede = $derived(
-		(lifecycle === 'active' || lifecycle === 'expired') && !isSuperseded
+		(lifecycle === 'active' || lifecycle === 'expired') && !isSuperseded && Boolean(writeCategory())
 	);
 	const defaultRetention = $derived.by<RetentionTier>(() => {
 		const raw = String(data.memory.metadata.retention ?? '');
@@ -343,7 +344,7 @@
 			</div>
 		</header>
 
-		{#if form?.message && form.operation !== 'supersede'}
+		{#if form?.message && (form.operation !== 'supersede' || !canSupersede)}
 			<p role="status" class="card mt-6 p-4 text-sm {form.error ? 'preset-tonal-error' : 'preset-tonal-primary'}" transition:fade={{ duration: reduceMotion ? 0 : 180 }}>{form.message}</p>
 		{/if}
 
@@ -356,7 +357,7 @@
 					{#if isSuperseded}
 						Expired ephemeral memory: this record passed its ephemeral recall window and has already been superseded. Original file downloads and in-place restore are unavailable.
 					{:else}
-						Expired ephemeral memory: this record passed its ephemeral recall window. Original file downloads and in-place restore are unavailable, but you can supersede it into an active memory with a longer retention tier.
+						Expired ephemeral memory: this record passed its ephemeral recall window. Original file downloads and in-place restore are unavailable{writeCategory() ? ', but you can supersede it into an active memory with a longer retention tier' : ''}.
 					{/if}
 				</p>
 			</div>

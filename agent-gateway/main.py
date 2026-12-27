@@ -543,15 +543,63 @@ def redact_row(category: Any, row: Any) -> Any:
     return row if metadata is row["metadata"] else {**row, "metadata": metadata}
 
 
+# Context a paged read needs on each side to mask a reference cut by a chunk edge.
+MASK_MARGIN = 128
+
+
+def mask_hidden_refs(value: Any) -> Any:
+    """Mask "<disabled category>/<id>" in response text, keeping every length and offset.
+
+    Only on a restricted gateway. Never write a masked value back to the backend.
+    """
+    hidden = set(CONFIGURED_CATEGORIES) - set(DEFAULT_CATEGORIES)
+    if not hidden:
+        return value
+    if "emails" in hidden:
+        hidden.add("email")
+    pattern = re.compile(
+        r"""://[^\s"'<>()\[\]{}|,]*"""  # Matched first so that URLs are left alone.
+        r"|(?<![\w/.\\-])"
+        rf"((?:{'|'.join(map(re.escape, sorted(hidden)))})(?:/#?|\s{{1,8}}/\s{{1,8}}#))"
+        r"(\d+)(?![\w/]|[.-]\w)",
+        re.IGNORECASE,
+    )
+
+    def mask(match: re.Match[str]) -> str:
+        return match[0] if match[1] is None else match[1] + "•" * len(match[2])
+
+    def walk(item: Any) -> Any:
+        if isinstance(item, str):
+            return pattern.sub(mask, item)
+        if isinstance(item, dict):
+            return {key: walk(child) for key, child in item.items()}
+        if isinstance(item, list):
+            return [walk(child) for child in item]
+        return item
+
+    return walk(value)
+
+
+def reject_masked_refs(payload: Any) -> None:
+    """Refuse a write that would store the mask over the real reference."""
+    if _gateway_restricted() and re.search(r"[a-z0-9_-]+(?:/#?| {1,8}/ {1,8}#)•", json.dumps(payload, ensure_ascii=False), re.IGNORECASE):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Text contains a reference hidden by this gateway (shown as •). Remove it, or edit through an unrestricted gateway.",
+        )
+
+
 def redact_error_detail(detail: Any) -> Any:
     """The backend names the successor when it refuses to change a superseded memory."""
-    if not _gateway_restricted() or not isinstance(detail, str):
+    if not _gateway_restricted():
         return detail
-    return re.sub(
-        r"superseded by ([A-Za-z0-9_-]+)/[A-Za-z0-9_-]+",
-        lambda match: match[0] if match[1] in DEFAULT_CATEGORIES else "superseded by another memory",
-        detail,
-    )
+    if isinstance(detail, str):
+        detail = re.sub(
+            r"superseded by ([A-Za-z0-9_-]+)/[A-Za-z0-9_-]+",
+            lambda match: match[0] if match[1] in DEFAULT_CATEGORIES else "superseded by another memory",
+            detail,
+        )
+    return mask_hidden_refs(detail)
 
 
 def _clean_provenance_string(value: Any) -> str:
@@ -1243,15 +1291,20 @@ class Backend:
         await self.client.aclose()
 
     async def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if path in ("/remember", "/update", "/supersede"):
+            reject_masked_refs(payload)
         response = await self.client.post(path, json=payload)
         return self._response(response)
 
-    async def get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def get(
+        self, path: str, params: dict[str, Any] | None = None, *, raw: bool = False
+    ) -> dict[str, Any]:
+        """raw=True skips masking, for data the gateway writes back and never returns."""
         response = await self.client.get(path, params=params)
-        return self._response(response)
+        return self._response(response, raw=raw)
 
     @staticmethod
-    def _response(response: httpx.Response) -> dict[str, Any]:
+    def _response(response: httpx.Response, *, raw: bool = False) -> dict[str, Any]:
         if response.status_code == 404:
             detail: Any = "Memory not found"
             try:
@@ -1276,7 +1329,7 @@ class Backend:
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Memory backend error ({response.status_code})",
             )
-        return response.json()
+        return response.json() if raw else mask_hidden_refs(response.json())
 
 
 def _estimate_json_chars(value: Any) -> int:
@@ -2282,8 +2335,43 @@ class MemoryService:
             payload["content"] = patch.content
         if patch.related_to is not None:
             payload["related_to"] = patch.related_to
+        if _gateway_restricted() and ("related_to" in payload or "related_to" in metadata):
+            await self._keep_hidden_links(payload, category, memory_id)
         result = await self.backend.post("/update", payload)
         return {"category": category, "id": memory_id, **result}
+
+    async def _keep_hidden_links(
+        self, payload: dict[str, Any], source_category: str, source_id: str
+    ) -> None:
+        """Re-add stored links the caller could not see before the write replaces the list.
+
+        A failed read raises, so nothing is written.
+        """
+        result = await self.backend.get(
+            f"/memories/{quote(source_category, safe='')}/{quote(source_id, safe='')}",
+            {"include_document": False},
+            raw=True,
+        )
+        stored = (result.get("memory") or {}).get("metadata")
+        if not isinstance(stored, dict):
+            raise HTTPException(502, "Could not read existing links; nothing was changed")
+        configured = set(CONFIGURED_CATEGORIES)
+        hidden = [
+            link
+            for link in parse_related_links(source_category, stored, allowed_categories=configured)
+            if link["category"] not in DEFAULT_CATEGORIES
+        ]
+        if not hidden:
+            return
+        entries = _extract_related_entries(
+            payload.get("related_to", payload["metadata"].get("related_to"))
+        )
+        present = parse_related_links(
+            payload["category"], {"related_to": entries}, allowed_categories=configured
+        )
+        payload["related_to"] = entries + [
+            f"{link['category']}/{link['id']}" for link in hidden if link not in present
+        ]
 
     async def archive(self, category: str, memory_id: str, request: LifecycleReason) -> dict[str, Any]:
         return await self._set_lifecycle(
@@ -2383,6 +2471,12 @@ class MemoryService:
         }
         if item.related_to is not None:
             payload["related_to"] = item.related_to
+        # The backend inherits the stored links unless the caller supplies a non-blank value.
+        supplied = item.metadata.get("related_to")
+        if _gateway_restricted() and (
+            item.related_to is not None or (supplied is not None and str(supplied).strip())
+        ):
+            await self._keep_hidden_links(payload, item.previous_category, item.previous_id)
         result = await self.backend.post("/supersede", payload)
         new_memory = {"category": item.category, **result["memory"]}
         previous = {
@@ -2570,19 +2664,23 @@ async def memory_read(
     """Read a bounded character range of untrusted stored text. Continue at next_offset. Set include_inactive=true to audit archived, forgotten or expired ephemeral records."""
     if offset < 0 or not 1 <= limit <= 16000:
         raise HTTPException(422, "Expected offset >= 0 and limit 1–16000")
+    margin = MASK_MARGIN if _gateway_restricted() else 0
+    # The backend serves at most 16000, so a full-size page is shortened to fit the margins.
+    limit = min(limit, 16000 - 2 * margin)
+    start = max(0, offset - margin)
     memory = await fetch_memory_for_read(
         category,
         memory_id,
         include_inactive=include_inactive,
-        document_offset=offset,
-        document_limit=limit,
+        document_offset=start,
+        document_limit=offset - start + limit + margin,
     )
     document = memory.get("document") or ""
     raw_total = memory.get("document_length")
     if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0:
         total = raw_total
         end = min(offset + limit, total)
-        text = document
+        text = document[offset - start:][:limit]
     else:
         total = len(document)
         end = min(offset + limit, total)

@@ -24,3 +24,15 @@ export function setMemoryCategories(categories: readonly string[]): void {
 export function isValidMemoryCategory(category: string): boolean {
 	return MEMORY_CATEGORIES.includes(category);
 }
+
+// Filled by sync workers; hand-written notes don't belong there.
+const SYNCED_CATEGORIES = ['emails', 'obsidian', 'documents', 'code'];
+
+export const NO_WRITE_CATEGORY_MESSAGE =
+	'No writable memory category is enabled. Enable "agent" or a custom category to save memories.';
+
+/** Where the dashboard writes hand-written memories; undefined when nowhere is suitable. */
+export function writeCategory(categories: readonly string[] = MEMORY_CATEGORIES): string | undefined {
+	if (categories.includes('agent')) return 'agent';
+	return categories.find((name) => !SYNCED_CATEGORIES.includes(name));
+}

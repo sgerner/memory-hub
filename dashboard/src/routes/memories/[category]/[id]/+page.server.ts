@@ -6,6 +6,7 @@ import {
 	isValidMemoryKind,
 	isValidRetentionTier
 } from '$lib/memory-reader';
+import { NO_WRITE_CATEGORY_MESSAGE, writeCategory } from '$lib/categories';
 import { gateway, isValidMemoryCategory, isValidMemoryId } from '$lib/server/gateway';
 import { loadMemoryReader } from '$lib/server/memory-reader';
 import type { Actions, PageServerLoad } from './$types';
@@ -115,6 +116,10 @@ async function supersedeMemory(params: { category: string; id: string }, request
 	if (!isValidMemoryCategory(previousCategory) || !isValidMemoryId(previousId)) {
 		return fail(400, { ...draft, message: 'Invalid memory reference.' });
 	}
+	const targetCategory = writeCategory();
+	if (!targetCategory) {
+		return fail(400, { ...draft, message: NO_WRITE_CATEGORY_MESSAGE });
+	}
 	if (content.length < 1) {
 		return fail(400, { ...draft, message: 'Replacement content is required.' });
 	}
@@ -137,7 +142,6 @@ async function supersedeMemory(params: { category: string; id: string }, request
 		});
 	}
 
-	const targetCategory = previousCategory === 'agent' ? 'agent' : 'agent';
 	let result: SupersedeResponse;
 	try {
 		result = await gateway<SupersedeResponse>('/v1/memories/supersede', {

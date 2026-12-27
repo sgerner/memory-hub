@@ -1,4 +1,5 @@
 import { fail, isHttpError } from '@sveltejs/kit';
+import { NO_WRITE_CATEGORY_MESSAGE, writeCategory } from '$lib/categories';
 import { MEMORY_CATEGORIES, MEMORY_ID_PATTERN, gateway } from '$lib/server/gateway';
 import type { HitExplanation, RecallExplanation } from '$lib/recall-explain';
 import type { Actions, PageServerLoad } from './$types';
@@ -24,9 +25,7 @@ export const load: PageServerLoad = async ({ url, depends }) => {
 	depends('app:memories');
 	const category = categories.includes(url.searchParams.get('category') ?? '')
 		? (url.searchParams.get('category') as string)
-		: categories.includes('agent')
-			? 'agent'
-			: categories[0];
+		: (writeCategory(categories) ?? categories[0]);
 	const includeInactive = url.searchParams.get('inactive') === 'true';
 	try {
 		const listed = await gateway<{ memories: Memory[] }>(
@@ -102,6 +101,10 @@ export const actions: Actions = {
 		};
 	},
 	store: async ({ request }) => {
+		const target = writeCategory(categories);
+		if (!target) {
+			return fail(400, { operation: 'store', error: true, message: NO_WRITE_CATEGORY_MESSAGE });
+		}
 		const input = await request.formData();
 		const content = String(input.get('content') ?? '').trim();
 		if (!content) return fail(400, { operation: 'store', message: 'Memory content is required.' });
@@ -109,7 +112,7 @@ export const actions: Actions = {
 			method: 'POST',
 			body: JSON.stringify({
 				content,
-				category: String(input.get('category') ?? 'agent'),
+				category: target,
 				kind: String(input.get('kind') ?? 'fact'),
 				retention: String(input.get('retention') ?? 'normal'),
 				importance: Number(input.get('importance') ?? 0.5),
