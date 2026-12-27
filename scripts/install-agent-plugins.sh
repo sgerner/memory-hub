@@ -152,13 +152,14 @@ prepare_runtime_env() {
   (
     umask 077
     {
-      if [[ -n "$other_settings" ]]; then
-        printf '%s\n' "$other_settings"
-      fi
       printf 'export MEMORY_GATEWAY_URL=%q\n' "$gateway_url"
       printf 'export MEMORY_GATEWAY_TOKEN=%q\n' "$gateway_token"
       if [[ -n "$effective_admin" ]]; then
         printf 'export MEMORY_ADMIN_TOKEN=%q\n' "$effective_admin"
+      fi
+      # Last, because these may refer to the settings above.
+      if [[ -n "$other_settings" ]]; then
+        printf '%s\n' "$other_settings"
       fi
     } >"$MEMORY_HUB_ENV_FILE"
   )
@@ -528,6 +529,7 @@ install_codex() {
   if codex features list 2>/dev/null | grep -Eq '^hooks .*false'; then
     log "Codex has hooks turned off, so it gets no automatic context. To turn them on: codex features enable hooks"
   fi
+  log "Codex runs updated hooks only after you approve them. Start codex and approve the memory-hub hooks if it asks."
 }
 
 install_claude() {

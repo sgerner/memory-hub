@@ -105,6 +105,32 @@ test("doctor --agents finds disabled and stale hooks in both Codex homes", async
   assert.equal(lines.find((line) => line.agent === "agy").hook, "stale");
 });
 
+test("doctor --agents asks Codex whether its hooks are approved", async (t) => {
+  const f = await fixture(t);
+  await wireEverything(f);
+  const reply = (trustStatus) => f.write("bin/codex", `#!${process.execPath}
+    require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+      const { id, method } = JSON.parse(line);
+      const hook = { pluginId: "memory-hub@personal", command: "${SECRET}", trustStatus: "${trustStatus}" };
+      if (id) console.log(JSON.stringify({ id, result: method === "hooks/list" ? { data: [{ hooks: [hook] }] } : {} }));
+    });
+  `, 0o755);
+  const codex = async () => (await f.run()).lines.find((line) => line.agent === "codex");
+  await reply("trusted");
+  assert.equal((await codex()).hook, "ok");
+  await reply("modified");
+  const report = await codex();
+  assert.equal(report.hook, "unapproved");
+  assert.match(report.fix, /^Start codex and approve/);
+});
+
+test("doctor --agents finds an MCP server inside the Antigravity plugin", async (t) => {
+  const f = await fixture(t);
+  await f.install("agy");
+  await f.write(".gemini/config/plugins/memory-hub/mcp_config.json", { mcpServers: { "memory-hub": { env: { TOKEN: SECRET } } } });
+  assert.equal((await f.run()).lines.find((line) => line.agent === "agy").mcp, true);
+});
+
 test("doctor --agents asks for Codex hook approval without a trust entry", async (t) => {
   const f = await fixture(t);
   await f.install("codex");
