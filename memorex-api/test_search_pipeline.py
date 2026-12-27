@@ -1699,7 +1699,7 @@ class SearchPipelineTests(unittest.TestCase):
         ]
         self.assertEqual(len(select_queries), 1)
         sql, params = select_queries[0]
-        self.assertEqual(params, ("7",))
+        self.assertEqual(params, (7,))
         self.assertIn(expected_projection, sql)
         self.assertNotIn("document", sql)
 
@@ -1755,7 +1755,7 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertIn("SUBSTRING(COALESCE(document, '') FROM %s FOR %s) AS document", sql)
         self.assertIn("CHAR_LENGTH(COALESCE(document, '')) AS document_length", sql)
         self.assertIn(expected_projection, sql)
-        self.assertEqual(params, (11, 25, "7"))
+        self.assertEqual(params, (11, 25, 7))
 
     def test_get_memory_endpoint_rejects_invalid_projection_and_slicing_params(self):
         invalid_queries = [
@@ -1785,6 +1785,66 @@ class SearchPipelineTests(unittest.TestCase):
                 resp = client.get(f"/memories/agent/7{qs}", headers=headers)
                 self.assertEqual(resp.status_code, 422, f"Expected 422 for {qs}, got {resp.status_code}")
         self.assertFalse(db_called)
+
+    def test_get_memory_endpoint_rejects_invalid_and_out_of_range_memory_ids_with_404(self):
+        invalid_ids = [
+            "nonexistent",
+            "abc-123",
+            "99999999999999999999",
+            "-2147483649",
+            "2147483648",
+        ]
+        db_called = False
+
+        @contextmanager
+        def fail_if_db_called():
+            nonlocal db_called
+            db_called = True
+            raise AssertionError("DB should not be called on invalid memory_id")
+            yield
+
+        client = TestClient(main.app)
+        headers = {"Authorization": "Bearer test"}
+        with mock.patch.object(main, "get_db_connection", fail_if_db_called):
+            for bad_id in invalid_ids:
+                resp = client.get(f"/memories/agent/{bad_id}", headers=headers)
+                self.assertEqual(resp.status_code, 404, f"Expected 404 for {bad_id}, got {resp.status_code}")
+                self.assertEqual(resp.json(), {"detail": "Memory not found"})
+
+            invalid_cat_resp = client.get("/memories/not_a_real_category/nonexistent", headers=headers)
+            self.assertEqual(invalid_cat_resp.status_code, 422)
+        self.assertFalse(db_called)
+
+    def test_get_memory_endpoint_accepts_int32_boundaries_and_whitespace_padded_ids(self):
+        columns = {"id", "document", "source"}
+        cases = [
+            ("-2147483648", -2147483648),
+            ("2147483647", 2147483647),
+            (" 7 ", 7),
+        ]
+        client = TestClient(main.app)
+        headers = {"Authorization": "Bearer test"}
+
+        for raw_id, expected_id in cases:
+            rows = [{"id": expected_id, "document": "doc", "metadata": {"source": "api"}}]
+            cursor = _FakeCursor(columns, rows)
+
+            @contextmanager
+            def fake_get_db_connection():
+                yield _FakeConnection(cursor)
+
+            main.schema_cache.clear()
+            with mock.patch.object(main, "get_db_connection", fake_get_db_connection):
+                resp = client.get(f"/memories/agent/{raw_id}", headers=headers)
+
+            self.assertEqual(resp.status_code, 200, f"Expected 200 for {raw_id!r}, got {resp.status_code}")
+            self.assertEqual(resp.json()["memory"]["id"], expected_id)
+            select_queries = [
+                (q, p) for q, p in cursor.executed
+                if q.strip().startswith("SELECT id, document,")
+            ]
+            self.assertEqual(len(select_queries), 1)
+            self.assertEqual(select_queries[0][1], (expected_id,))
 
     def test_combine_candidates_explain_and_default_ordering_parity(self):
         old_ts = str(time.time() - (7 * 86400))

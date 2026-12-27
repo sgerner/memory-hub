@@ -5457,9 +5457,10 @@ def get_memory_endpoint(
                 status_code=422,
                 detail="Expected document_offset >= 0 and document_limit 1-16000",
             )
+    table_name = table_for(category)
+    parsed_id = parse_memory_id(memory_id)
     try:
         with get_db_connection() as conn:
-            table_name = table_for(category)
             with conn.cursor() as cur:
                 cur.execute("SELECT to_regclass(%s)", (table_name,))
                 if not cur.fetchone()['to_regclass']:
@@ -5471,19 +5472,19 @@ def get_memory_endpoint(
                     query = f"""SELECT id,
                                  {metadata_sql}
                                  FROM {table_name} t WHERE id = %s LIMIT 1"""
-                    cur.execute(query, (memory_id,))
+                    cur.execute(query, (parsed_id,))
                 elif document_offset is not None and document_limit is not None:
                     query = f"""SELECT id,
                                  SUBSTRING(COALESCE(document, '') FROM %s FOR %s) AS document,
                                  CHAR_LENGTH(COALESCE(document, '')) AS document_length,
                                  {metadata_sql}
                                  FROM {table_name} t WHERE id = %s LIMIT 1"""
-                    cur.execute(query, (document_offset + 1, document_limit, memory_id))
+                    cur.execute(query, (document_offset + 1, document_limit, parsed_id))
                 else:
                     query = f"""SELECT id, document,
                                  {metadata_sql}
                                  FROM {table_name} t WHERE id = %s LIMIT 1"""
-                    cur.execute(query, (memory_id,))
+                    cur.execute(query, (parsed_id,))
                 row = cur.fetchone()
                 if not row:
                     raise HTTPException(status_code=404, detail="Memory not found")
