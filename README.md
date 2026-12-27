@@ -538,6 +538,8 @@ Mark temporary handoffs with `retention=ephemeral`. Normal recall hides them aft
 
 The optional reflection worker only synthesizes active, non-ephemeral agent notes with explicit project or repository metadata, separately per project. It sends source text to the configured synthesis provider. Keep sensitive content out of that worker unless the provider is approved for it.
 
+Once a day the same worker archives automatic agent notes that are over 7 days old and only report finished work, such as a merge or a branch cleanup. It uses a fixed word rule, so no text leaves the server. Notes stored on purpose, durable notes, preferences and restored notes are never touched. Archived notes stay in the database: `memorex restore agent <id> --reason "..."` brings one back for good.
+
 ### Measuring agent outcomes
 
 Use the [paired evaluation protocol](scripts/recall_eval.md) to compare no recall, selective compact recall and broad recall on the same tasks. The offline report accepts task metrics without prompts or message contents. Gateway request volume alone cannot measure the impact of recall on completed work.

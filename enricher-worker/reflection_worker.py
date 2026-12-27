@@ -1,12 +1,16 @@
 import atexit
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from http.cookiejar import DefaultCookiePolicy
 import json
 import asyncio
 import os
 import logging
+import time
 import requests
 from requests.adapters import HTTPAdapter
+
+from prune_notes import HOOK_SOURCES, is_status_report
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -33,6 +37,7 @@ MIN_REFLECTION_GROUP_SIZE = 5
 REFLECTION_BATCH_SIZE = 20
 MAX_SYNTHESIS_BATCHES_PER_PASS = 5
 DEFAULT_UPDATE_CONCURRENCY = 8
+PRUNE_INTERVAL_SECONDS = 86400
 
 candidate_before_id = None
 
@@ -423,9 +428,48 @@ async def reflection_pass():
     candidate_before_id = next_before_id
 
 
+def prune_status_notes():
+    now = time.time()
+    archived = 0
+    for source in HOOK_SOURCES:
+        memories, _ = get_memories("agent", source=source, document_max_chars=None)
+        for memory in memories:
+            if not is_status_report(memory, now):
+                continue
+            try:
+                get_http_session().post(
+                    f"{AGENTMEMORY_URL}/update",
+                    json={
+                        "id": str(memory["id"]),
+                        "category": "agent",
+                        "metadata": {
+                            "lifecycle_status": "archived",
+                            "archived_at": datetime.now(timezone.utc).isoformat(),
+                            "archive_reason": "Automatic note that only reports finished work",
+                            "archived_by": "memory-pruner",
+                            "modified_by": "memory-pruner",
+                        },
+                    },
+                    headers={"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"},
+                    timeout=30,
+                ).raise_for_status()
+                archived += 1
+            except requests.RequestException as exc:
+                logger.warning("Could not archive memory %s: %s", memory["id"], type(exc).__name__)
+    logger.info("Archived %d automatic status notes", archived)
+    return archived
+
+
 async def worker_loop():
+    next_prune = 0.0
     try:
         while True:
+            if time.monotonic() >= next_prune:
+                try:
+                    await asyncio.to_thread(prune_status_notes)
+                    next_prune = time.monotonic() + PRUNE_INTERVAL_SECONDS
+                except requests.RequestException as exc:
+                    logger.warning("Pruning status notes failed: %s", type(exc).__name__)
             try:
                 await reflection_pass()
             except requests.RequestException as exc:

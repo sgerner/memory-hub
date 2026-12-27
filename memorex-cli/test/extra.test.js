@@ -343,6 +343,13 @@ test("inferredProject names a linked worktree after its main checkout", async (t
 
   resetInferredProjectCache();
   assert.equal(inferredProject(wtDir), path.basename(repoDir));
+
+  for (const url of ["git@example.com:team/real-name.git", "https://example.com/team/real-name/"]) {
+    await execFileAsync("git", ["-C", repoDir, "config", "remote.origin.url", url]);
+    resetInferredProjectCache();
+    assert.equal(inferredProject(wtDir), "real-name");
+    assert.equal(inferredProject(repoDir), "real-name");
+  }
 });
 
 test("COMMAND_OPTIONS stays in parity with EXTRA_READ_ONLY.memory and capabilities writeCommands", async () => {

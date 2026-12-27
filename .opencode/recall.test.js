@@ -687,4 +687,9 @@ test("OpenCode names a linked worktree after its main checkout", async (t) => {
   const plugin = await MemoryHubPlugin({ worktree });
   await plugin.tool.memory_recall.execute({ query: "policy" });
   assert.equal(body.project, basename(repo));
+
+  execFileSync("git", ["-C", repo, "remote", "add", "origin", "https://example.com/team/real-name.git"]);
+  const renamed = await MemoryHubPlugin({ worktree });
+  await renamed.tool.memory_recall.execute({ query: "policy" });
+  assert.equal(body.project, "real-name");
 });
