@@ -9743,3 +9743,154 @@ def test_list_memories_lifecycle_status_and_project_filters(monkeypatch):
         asyncio.run(module.memory_list(category="agent", project="   "))
     assert exc_proj.value.status_code == 422
 
+
+def test_restricted_gateway_queue_status_filters_categories_and_recomputes_totals(monkeypatch):
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails,obsidian")
+    monkeypatch.setenv("MEMORY_GATEWAY_CATEGORIES", "agent")
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    backend_payload = {
+        "success": True,
+        "generated_at": "2026-12-27T00:00:00Z",
+        "totals": {"embedding_pending": 11, "enrichment_pending": 6},
+        "categories": {
+            "agent": {"embedding_pending": 4, "enrichment_pending": 1},
+            "emails": {"embedding_pending": 2, "enrichment_pending": 3},
+            "obsidian": {"embedding_pending": 5, "enrichment_pending": 2},
+        },
+    }
+
+    async def get(path, params=None):
+        assert path == "/queue-status"
+        return backend_payload
+
+    monkeypatch.setattr(module.service.backend, "get", get, raising=False)
+
+    with TestClient(module.app, headers=headers) as client:
+        resp = client.get("/v1/queue-status")
+        assert resp.status_code == 200
+        body = resp.json()
+
+    expected = {
+        "success": True,
+        "generated_at": "2026-12-27T00:00:00Z",
+        "totals": {"embedding_pending": 4, "enrichment_pending": 1},
+        "categories": {
+            "agent": {"embedding_pending": 4, "enrichment_pending": 1},
+        },
+    }
+    assert body == expected
+
+    mcp_body = asyncio.run(module.memory_queue_status())
+    assert mcp_body == expected
+
+    # Ensure the backend's shared payload dict was not mutated in place
+    assert set(backend_payload["categories"].keys()) == {"agent", "emails", "obsidian"}
+    assert backend_payload["totals"] == {"embedding_pending": 11, "enrichment_pending": 6}
+
+
+def test_unrestricted_gateway_queue_status_returns_all_categories_and_totals(monkeypatch):
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails,obsidian")
+    monkeypatch.delenv("MEMORY_GATEWAY_CATEGORIES", raising=False)
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    backend_payload = {
+        "success": True,
+        "generated_at": "2026-12-27T00:00:00Z",
+        "totals": {"embedding_pending": 11, "enrichment_pending": 6},
+        "categories": {
+            "agent": {"embedding_pending": 4, "enrichment_pending": 1},
+            "emails": {"embedding_pending": 2, "enrichment_pending": 3},
+            "obsidian": {"embedding_pending": 5, "enrichment_pending": 2},
+        },
+    }
+
+    async def get(path, params=None):
+        assert path == "/queue-status"
+        return backend_payload
+
+    monkeypatch.setattr(module.service.backend, "get", get, raising=False)
+
+    with TestClient(module.app, headers=headers) as client:
+        resp = client.get("/v1/queue-status")
+        assert resp.status_code == 200
+        assert resp.json() == backend_payload
+
+    assert asyncio.run(module.memory_queue_status()) == backend_payload
+
+
+def test_restricted_gateway_queue_status_reproduction_and_edge_cases(monkeypatch):
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails,restricted_marker")
+    monkeypatch.setenv("MEMORY_GATEWAY_CATEGORIES", "agent")
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    current_payload: dict = {
+        "success": True,
+        "totals": {"embedding_pending": 7, "enrichment_pending": 3},
+        "categories": {
+            "agent": {"embedding_pending": 0, "enrichment_pending": 0},
+            "emails": {"embedding_pending": 2, "enrichment_pending": 1},
+            "restricted_marker": {"embedding_pending": 5, "enrichment_pending": 2},
+        },
+    }
+
+    async def get(path, params=None):
+        if path == "/queue-status":
+            return current_payload
+        raise AssertionError(f"Unexpected backend call: {path}")
+
+    monkeypatch.setattr(module.service.backend, "get", get, raising=False)
+
+    with TestClient(module.app, headers=headers) as client:
+        # Restricted category is rejected with HTTP 422
+        assert client.get("/v1/memories/restricted_marker").status_code == 422
+
+        # Queue status exposes only agent with zeroed totals
+        resp = client.get("/v1/queue-status")
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "success": True,
+            "totals": {"embedding_pending": 0, "enrichment_pending": 0},
+            "categories": {
+                "agent": {"embedding_pending": 0, "enrichment_pending": 0},
+            },
+        }
+
+        # Edge case: enabled category absent from backend categories map
+        current_payload = {
+            "success": True,
+            "generated_at": "2026-12-27T00:00:00Z",
+            "totals": {"embedding_pending": 7, "enrichment_pending": 3},
+            "categories": {
+                "emails": {"embedding_pending": 2, "enrichment_pending": 1},
+                "restricted_marker": {"embedding_pending": 5, "enrichment_pending": 2},
+            },
+        }
+        absent_resp = client.get("/v1/queue-status")
+        assert absent_resp.status_code == 200
+        assert absent_resp.json() == {
+            "success": True,
+            "generated_at": "2026-12-27T00:00:00Z",
+            "totals": {"embedding_pending": 0, "enrichment_pending": 0},
+            "categories": {},
+        }
+
+        # Edge case: missing or non-dict categories field
+        for malformed in (
+            {"success": True, "totals": {"embedding_pending": 9, "enrichment_pending": 4}},
+            {"success": True, "totals": {"embedding_pending": 9, "enrichment_pending": 4}, "categories": None},
+            {"success": True, "totals": {"embedding_pending": 9, "enrichment_pending": 4}, "categories": ["emails"]},
+        ):
+            current_payload = malformed
+            malformed_resp = client.get("/v1/queue-status")
+            assert malformed_resp.status_code == 200
+            assert malformed_resp.json() == {
+                "success": True,
+                "totals": {"embedding_pending": 0, "enrichment_pending": 0},
+                "categories": {},
+            }
+
+

@@ -2316,7 +2316,44 @@ class MemoryService:
         }
 
     async def queue_status(self) -> dict[str, Any]:
-        return await self.backend.get("/queue-status")
+        payload = await self.backend.get("/queue-status")
+        if not _gateway_restricted() or not isinstance(payload, dict):
+            return payload
+
+        allowed = set(DEFAULT_CATEGORIES)
+        raw_categories = payload.get("categories")
+        filtered_categories: dict[str, Any] = {}
+        embedding_pending = 0
+        enrichment_pending = 0
+
+        if isinstance(raw_categories, dict):
+            for category, counts in raw_categories.items():
+                if category not in allowed:
+                    continue
+                if isinstance(counts, dict):
+                    filtered_categories[category] = dict(counts)
+                    raw_embedding = counts.get("embedding_pending", 0)
+                    raw_enrichment = counts.get("enrichment_pending", 0)
+                    if not isinstance(raw_embedding, bool) and raw_embedding is not None:
+                        try:
+                            embedding_pending += int(raw_embedding)
+                        except (TypeError, ValueError):
+                            pass
+                    if not isinstance(raw_enrichment, bool) and raw_enrichment is not None:
+                        try:
+                            enrichment_pending += int(raw_enrichment)
+                        except (TypeError, ValueError):
+                            pass
+                else:
+                    filtered_categories[category] = counts
+
+        result = dict(payload)
+        result["categories"] = filtered_categories
+        result["totals"] = {
+            "embedding_pending": embedding_pending,
+            "enrichment_pending": enrichment_pending,
+        }
+        return result
 
     async def patch(self, category: str, memory_id: str, patch: MemoryPatch) -> dict[str, Any]:
         protect_mail_identity(category, patch.metadata)
