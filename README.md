@@ -182,7 +182,7 @@ curl -fsSL https://raw.githubusercontent.com/sgerner/memory-hub/main/scripts/ins
 
 That command clones the repo, stages the plugin bundles in a local data directory, and registers whichever CLIs it finds on the machine. It also installs or updates the `memorex` CLI. Rerun it to update.
 
-Codex, Claude Code and Antigravity get hooks that recall context for relevant prompts and save durable outcomes when a turn ends. Turns that seem to quote a password, token or key are not saved. Claude's hooks are added to `~/.claude/settings.json` beside any you already have. Codex runs hooks only when its `hooks` feature is on and you have approved them.
+Codex, Claude Code and Antigravity get hooks that recall context and save durable outcomes when a turn ends. Prompts about past work recall broadly; other prompts get only strong matches from the same project. Turns that seem to quote a password, token or key are not saved. Claude's hooks are added to `~/.claude/settings.json` beside any you already have. Codex runs hooks only when its `hooks` feature is on and you have approved them.
 
 ## Mailbox actions
 
