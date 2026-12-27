@@ -1817,16 +1817,12 @@ def test_canonical_profile_categories_respect_custom_configured_categories_and_c
         assert email_response.json()["detail"] == "No enabled categories for this profile"
 
         module.service.backend.calls.clear()
-        default_five_response = client.post(
+        omitted_all_response = client.post(
             "/v1/recall",
-            json={
-                "query": "notes",
-                "profile": "all",
-                "categories": ["agent", "emails", "obsidian", "documents", "code"],
-            },
+            json={"query": "notes", "profile": "all"},
         )
-        assert default_five_response.status_code == 200
-        assert default_five_response.json()["searched_categories"] == ["agent", "custom"]
+        assert omitted_all_response.status_code == 200
+        assert omitted_all_response.json()["searched_categories"] == ["agent", "custom"]
         assert module.service.backend.calls == [
             (
                 "/search-multi",
@@ -1839,6 +1835,7 @@ def test_canonical_profile_categories_respect_custom_configured_categories_and_c
 
         module.service.backend.calls.clear()
         for rejected in (
+            {"profile": "all", "categories": ["agent", "emails", "obsidian", "documents", "code"]},
             {"profile": "all", "categories": ["code"]},
             {"profile": "all", "categories": ["agent", "obsidian"]},
             {"profile": "all", "categories": ["agent", "emails", "obsidian", "documents", "code", "extra"]},
@@ -1849,7 +1846,7 @@ def test_canonical_profile_categories_respect_custom_configured_categories_and_c
         assert not module.service.backend.calls
 
 
-def test_profile_all_subset_and_superset_memory_categories_with_legacy_compatibility(monkeypatch):
+def test_profile_all_subset_and_superset_memory_categories_strict_explicit_filters(monkeypatch):
     # Subset deployment: MEMORY_CATEGORIES omits obsidian and documents
     monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails,code")
     monkeypatch.delenv("MEMORY_GATEWAY_CATEGORIES", raising=False)
@@ -1861,21 +1858,8 @@ def test_profile_all_subset_and_superset_memory_categories_with_legacy_compatibi
         assert omitted.json()["searched_categories"] == ["agent", "emails", "code"]
 
         subset_module.service.backend.calls.clear()
-        legacy = client.post(
-            "/v1/recall",
-            json={
-                "query": "deploy checklist",
-                "profile": "all",
-                "categories": ["agent", "emails", "obsidian", "documents", "code"],
-            },
-        )
-        assert legacy.status_code == 200
-        assert legacy.json()["searched_categories"] == ["agent", "emails", "code"]
-        assert len(subset_module.service.backend.calls) == 1
-        assert subset_module.service.backend.calls[0][1]["categories"] == ["agent", "emails", "code"]
-
-        subset_module.service.backend.calls.clear()
         for rejected in (
+            {"profile": "all", "categories": ["agent", "emails", "obsidian", "documents", "code"]},
             {"profile": "all", "categories": ["obsidian"]},
             {"profile": "all", "categories": ["agent", "obsidian"]},
             {"profile": "coding", "categories": ["agent", "obsidian"]},
@@ -1907,25 +1891,38 @@ def test_profile_all_subset_and_superset_memory_categories_with_legacy_compatibi
 
     superset_module.service.backend = SupersetBackend()
     with TestClient(superset_module.app, headers=headers) as client:
-        for payload in (
-            {"query": "deploy checklist", "profile": "all", "limit": 10},
-            {
+        superset_module.service.backend.calls.clear()
+        omitted_response = client.post(
+            "/v1/recall",
+            json={"query": "deploy checklist", "profile": "all", "limit": 10},
+        )
+        assert omitted_response.status_code == 200
+        omitted_body = omitted_response.json()
+        assert omitted_body["searched_categories"] == ["agent", "emails", "obsidian", "documents", "code", "notes"]
+        assert len(superset_module.service.backend.calls) == 1
+        assert superset_module.service.backend.calls[0][1]["categories"] == [
+            "agent", "emails", "obsidian", "documents", "code", "notes"
+        ]
+        assert any(row["category"] == "notes" for row in omitted_body["results"])
+
+        superset_module.service.backend.calls.clear()
+        explicit_five_response = client.post(
+            "/v1/recall",
+            json={
                 "query": "deploy checklist",
                 "profile": "all",
                 "categories": ["agent", "emails", "obsidian", "documents", "code"],
                 "limit": 10,
             },
-        ):
-            superset_module.service.backend.calls.clear()
-            response = client.post("/v1/recall", json=payload)
-            assert response.status_code == 200
-            body = response.json()
-            assert body["searched_categories"] == ["agent", "emails", "obsidian", "documents", "code", "notes"]
-            assert len(superset_module.service.backend.calls) == 1
-            assert superset_module.service.backend.calls[0][1]["categories"] == [
-                "agent", "emails", "obsidian", "documents", "code", "notes"
-            ]
-            assert any(row["category"] == "notes" for row in body["results"])
+        )
+        assert explicit_five_response.status_code == 200
+        explicit_five_body = explicit_five_response.json()
+        assert explicit_five_body["searched_categories"] == ["agent", "emails", "obsidian", "documents", "code"]
+        assert len(superset_module.service.backend.calls) == 1
+        assert superset_module.service.backend.calls[0][1]["categories"] == [
+            "agent", "emails", "obsidian", "documents", "code"
+        ]
+        assert not any(row["category"] == "notes" for row in explicit_five_body["results"])
 
         superset_module.service.backend.calls.clear()
         for rejected in (
