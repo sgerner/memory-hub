@@ -753,7 +753,7 @@ function memoryTools(worktree) {
           reason: args.reason || "Superseded by a corrected or newer memory",
           metadata,
         };
-        if (args.category !== undefined) {
+        if (args.category) {
           body.category = args.category;
         }
         if (args.inheritProjectScope !== undefined) {
