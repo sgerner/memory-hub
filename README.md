@@ -95,7 +95,7 @@ This stack is intentionally opinionated.
 
 7. Ingestion workers are independent
 
-   Documents, email, Obsidian, GitHub, enrichment, and embedding all run as separate workers. They can be pointed at an external backend or at the local backend in this repo.
+   Documents, email, Obsidian, GitHub, enrichment, and embedding all run as separate workers. They can be pointed at an external backend or at the local backend in this repo. The GitHub worker imports the repositories you own and skips forks.
 
 8. The public hostname is configurable
 

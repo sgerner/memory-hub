@@ -1043,6 +1043,32 @@ class GitHubWorkerTests(unittest.TestCase):
             {"updated_at": None, "memory_id": "18"},
         )
 
+    def test_run_cycle_skips_forks(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fork = {**self._sample_repo(), "id": 201, "full_name": "octo/forked", "fork": True}
+            owned = {**self._sample_repo(), "id": 202, "full_name": "octo/owned", "fork": False}
+            requested = []
+
+            def fake_github_get(url, headers=None, timeout=20):
+                requested.append(url)
+                if "/user/repos" in url:
+                    return _FakeResponse(200, [fork, owned])
+                if "/git/trees/" in url:
+                    return _FakeResponse(200, {"tree": []})
+                return _FakeResponse(200, [])
+
+            with (
+                patch.object(worker, "STATE_PATH", str(Path(tmpdir) / "state.json")),
+                patch.object(worker, "STATUS_PATH", str(Path(tmpdir) / "status.json")),
+                patch.object(worker.github_session, "get", side_effect=fake_github_get),
+            ):
+                outcome = worker.run_cycle(settings={"content_limit": 1000, "issues_per_repo": 50}, token="tok")
+
+            self.assertEqual(outcome, "idle")
+            self.assertFalse([url for url in requested if "octo/forked" in url])
+            self.assertTrue([url for url in requested if "octo/owned/git/trees/" in url])
+            self.assertTrue([url for url in requested if "octo/owned/issues" in url])
+
     def test_run_cycle_indexes_multiple_repos_when_first_repo_has_issues(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "config" / "state.json"
