@@ -23,6 +23,7 @@ services:
       - SEARCH_LEXICAL_MAX_CHARS=${SEARCH_LEXICAL_MAX_CHARS:-50000}
       - EMBED_CACHE_TTL_SECONDS=${EMBED_CACHE_TTL_SECONDS:-3600}
       - EMBED_CACHE_MAX_ITEMS=${EMBED_CACHE_MAX_ITEMS:-512}
+      - MEMORY_CATEGORIES=${MEMORY_CATEGORIES:-agent,emails,obsidian,documents,code}
     networks:
       - memory-internal
     labels:
@@ -56,6 +57,7 @@ services:
       - EMBED_CHUNK_SIZE=${EMBED_CHUNK_SIZE:-1500}
       - EMBED_CHUNK_OVERLAP=${EMBED_CHUNK_OVERLAP:-150}
       - EMBED_RETRY_MIN_CHUNK=${EMBED_RETRY_MIN_CHUNK:-256}
+      - MEMORY_CATEGORIES=${MEMORY_CATEGORIES:-agent,emails,obsidian,documents,code}
       - STATUS_PATH=/app/status/embedding-worker.json
     networks:
       - memory-internal
