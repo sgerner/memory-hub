@@ -19,8 +19,25 @@ import subprocess
 import sys
 from pathlib import Path
 
-CATEGORIES = ("agent", "emails", "documents", "obsidian", "code")
 ROOT = Path(__file__).resolve().parent
+ENV_FILE = ROOT.parent / ".env"
+
+
+def load_categories():
+    """Built-in categories plus custom ones from MEMORY_CATEGORIES (environment, then .env)."""
+    configured = os.environ.get("MEMORY_CATEGORIES", "")
+    if not configured and ENV_FILE.is_file():
+        for line in ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            match = re.match(r"\s*(?:export\s+)?MEMORY_CATEGORIES\s*=(.*)", line)
+            if match:
+                configured = re.sub(r"\s#.*", "", match[1]).strip().strip("\"'")
+    # Built-ins always stay: events already queued for them must still be delivered.
+    names = ["agent", "emails", "documents", "obsidian", "code"]
+    names += [name.strip() for name in configured.split(",")]
+    return tuple(dict.fromkeys(n for n in names if re.fullmatch(r"[a-z][a-z0-9_]{0,62}", n)))
+
+
+CATEGORIES = load_categories()
 MAX_WORKERS = 6
 MAX_ATLAS_INGEST_ITEMS = 100
 MAX_ATLAS_INGEST_BYTES = 400 * 1024
@@ -228,6 +245,7 @@ def table_exists(name):
 
 def install_outbox():
     sql((ROOT / "outbox.sql").read_text())
+    reconcile_triggers()  # outbox.sql covers the built-in tables; this adds custom ones.
     installed = []
     skipped = []
     for cat in CATEGORIES:
