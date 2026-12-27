@@ -521,7 +521,26 @@ async function stop(input) {
   return { continue: true };
 }
 
+// Agents started outside a login shell do not inherit the gateway settings.
+function loadEnvFile() {
+  if (process.env.MEMORY_GATEWAY_TOKEN) return;
+  const configDir = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+  const file = path.join(configDir, 'memory-hub', 'agent.env');
+  if (!fs.existsSync(file)) return;
+  try {
+    const script = 'set -a; . "$1" >/dev/null && env -0';
+    const output = execFileSync('bash', ['-c', script, '_', file], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 });
+    for (const entry of output.split('\0')) {
+      const [name] = entry.split('=', 1);
+      if (/^MEMOR(?:Y|EX)_/.test(name)) process.env[name] ??= entry.slice(name.length + 1);
+    }
+  } catch {
+    // Without settings the hook stays silent.
+  }
+}
+
 async function main() {
+  loadEnvFile();
   const input = inputFromStdin();
   const eventName = String(input?.hook_event_name || process.argv[2] || '').trim();
 

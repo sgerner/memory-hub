@@ -1060,3 +1060,20 @@ test('both hooks name a linked worktree after its main checkout', async (t) => {
   await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: 's', cwd: worktree }, env);
   assert.deepEqual(harness.requests.map((request) => request.body.project), ['example-project', 'example-project']);
 });
+
+test('both hooks read the env file when the agent was started without gateway settings', async (t) => {
+  const harness = await makeHarness(t);
+  const configDir = path.join(harness.root, 'config');
+  await mkdir(path.join(configDir, 'memory-hub'), { recursive: true });
+  await writeFile(
+    path.join(configDir, 'memory-hub', 'agent.env'),
+    `export MEMORY_GATEWAY_URL=${harness.gatewayUrl}\nMEMORY_GATEWAY_TOKEN='file token'\n`,
+  );
+  const env = { XDG_CONFIG_HOME: configDir, MEMORY_GATEWAY_URL: undefined, MEMORY_GATEWAY_TOKEN: undefined };
+  const prompt = 'Recall the earlier decisions about ports in this project';
+  await runHook(harness, codexHook, 'user-prompt-submit', { prompt, session_id: 's', cwd: harness.root }, env);
+  const transcriptPath = path.join(harness.root, 'transcript.jsonl');
+  await writeTranscript(transcriptPath, [{ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: prompt }]);
+  await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: 's', cwd: harness.root }, env);
+  assert.deepEqual(harness.requests.map((request) => request.authorization), ['Bearer file token', 'Bearer file token']);
+});
