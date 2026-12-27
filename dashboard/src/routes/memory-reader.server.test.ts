@@ -452,4 +452,58 @@ describe('memory reader route +page.server.ts load', () => {
 		assert.equal(result.data?.retention, 'durable');
 		assert.equal(result.data?.reason, 'Refresh steps');
 	});
+
+	it('preserves writable custom category on supersede and falls back to first writable category for synced items', async () => {
+		const categories = (await vite.ssrLoadModule('/src/lib/categories.ts')) as {
+			MEMORY_CATEGORIES: string[];
+			setMemoryCategories: (names: string[]) => void;
+		};
+		const previous = [...categories.MEMORY_CATEGORIES];
+		const calls: Array<{ body: Record<string, unknown> }> = [];
+		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+			calls.push({ body });
+			return json({
+				memory: { category: body.category, id: 'new-1' },
+				previous: { category: body.previous_category, id: body.previous_id, status: 'archived' }
+			});
+		}) as typeof fetch;
+
+		const makeRequest = (content: string) =>
+			new Request('http://localhost/memories/work/w1?/supersede', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams({ content, kind: 'fact', retention: 'normal', reason: '' }).toString()
+			});
+
+		try {
+			categories.setMemoryCategories(['agent', 'emails', 'obsidian', 'documents', 'code', 'work']);
+			await assert.rejects(
+				actions.supersede({
+					params: { category: 'work', id: 'w1' },
+					request: makeRequest('Updated work note')
+				}),
+				(cause: unknown) =>
+					(cause as { status?: number; location?: string }).status === 303 &&
+					(cause as { status?: number; location?: string }).location === '/memories/work/new-1'
+			);
+			assert.equal(calls.at(-1)?.body.previous_category, 'work');
+			assert.equal(calls.at(-1)?.body.category, 'work');
+
+			categories.setMemoryCategories(['emails', 'obsidian', 'documents', 'code', 'notes', 'work']);
+			await assert.rejects(
+				actions.supersede({
+					params: { category: 'emails', id: 'e1' },
+					request: makeRequest('Corrected email note')
+				}),
+				(cause: unknown) =>
+					(cause as { status?: number; location?: string }).status === 303 &&
+					(cause as { status?: number; location?: string }).location === '/memories/notes/new-1'
+			);
+			assert.equal(calls.at(-1)?.body.previous_category, 'emails');
+			assert.equal(calls.at(-1)?.body.category, 'notes');
+		} finally {
+			categories.setMemoryCategories(previous);
+		}
+	});
 });

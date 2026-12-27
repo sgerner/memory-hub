@@ -731,7 +731,6 @@ function memoryTools(worktree) {
           previous_category: args.previousCategory,
           previous_id: args.previousId,
           content: args.content,
-          category: args.category || "agent",
           kind: args.kind || "fact",
           importance: args.importance ?? 0.5,
           confidence: args.confidence ?? 0.8,
@@ -740,6 +739,9 @@ function memoryTools(worktree) {
           reason: args.reason || "Superseded by a corrected or newer memory",
           metadata,
         };
+        if (args.category !== undefined) {
+          body.category = args.category;
+        }
         if (args.inheritProjectScope !== undefined) {
           body.inherit_project_scope = args.inheritProjectScope;
         }

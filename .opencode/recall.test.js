@@ -693,3 +693,30 @@ test("OpenCode names a linked worktree after its main checkout", async (t) => {
   await renamed.tool.memory_recall.execute({ query: "policy" });
   assert.equal(body.project, "real-name");
 });
+
+test("OpenCode memory_supersede omits category when unspecified and forwards explicit category", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ memory: { category: "work", id: "2" } });
+  });
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+
+  await tool.memory_supersede.execute({
+    previousCategory: "work",
+    previousId: "1",
+    content: "updated work fact",
+  });
+  assert.equal(requests[0].previous_category, "work");
+  assert.equal("category" in requests[0], false);
+
+  await tool.memory_supersede.execute({
+    previousCategory: "work",
+    previousId: "1",
+    content: "moved to notes",
+    category: "notes",
+  });
+  assert.equal(requests[1].previous_category, "work");
+  assert.equal(requests[1].category, "notes");
+});
