@@ -5008,6 +5008,9 @@ class TestTwoStageSearchHydration(unittest.TestCase):
         self.assertEqual(len(ranked[1]["document"]), 8000)
 
     def _make_two_stage_db(self, docs: dict[int, str], metas: dict[int, dict]):
+        import threading
+
+        state_lock = threading.Lock()
         hydration_queries: list[tuple[str, tuple]] = []
         pool_state = {"active": 0, "peak": 0, "checkouts": 0}
 
@@ -5022,11 +5025,12 @@ class TestTwoStageSearchHydration(unittest.TestCase):
                 return False
 
             def execute(self, sql, params=None):
-                if "SET LOCAL hnsw.ef_search" in sql:
+                if "SET LOCAL hnsw.ef_search" in sql or "SET LOCAL statement_timeout" in sql:
                     self._rows = []
                     return
                 if "WHERE id = ANY(%s)" in sql:
-                    hydration_queries.append((sql, params))
+                    with state_lock:
+                        hydration_queries.append((sql, params))
                     has_doc = "left(document, %s)" in sql
                     has_meta = "AS metadata" in sql
                     if has_doc:
@@ -5054,13 +5058,15 @@ class TestTwoStageSearchHydration(unittest.TestCase):
 
         @contextmanager
         def fake_get_db_connection():
-            pool_state["checkouts"] += 1
-            pool_state["active"] += 1
-            pool_state["peak"] = max(pool_state["peak"], pool_state["active"])
+            with state_lock:
+                pool_state["checkouts"] += 1
+                pool_state["active"] += 1
+                pool_state["peak"] = max(pool_state["peak"], pool_state["active"])
             try:
                 yield TwoStageConn()
             finally:
-                pool_state["active"] -= 1
+                with state_lock:
+                    pool_state["active"] -= 1
 
         return fake_get_db_connection, hydration_queries, pool_state
 
@@ -5231,7 +5237,8 @@ class TestTwoStageSearchHydration(unittest.TestCase):
 
                 self.assertEqual(len(seen_pairs), 4)
                 self.assertTrue(all(len(doc) <= 3000 for _, doc in seen_pairs))
-                self.assertEqual(pool_state["peak"], 1)
+                self.assertGreaterEqual(pool_state["peak"], 1)
+                self.assertLessEqual(pool_state["peak"], 2)
                 self.assertEqual(pool_state["active"], 0)
 
                 # Stage 1: 2 category queries (agent + code), doc-only left(document, expected_s1_limit).
@@ -5678,6 +5685,425 @@ class TestSearchRecencyDecayValidation(unittest.TestCase):
             decayed[0]["_recency_multiplier"],
             places=9,
         )
+
+
+class TestParallelCategoryHydration(unittest.TestCase):
+    def test_hydrate_candidates_dispatches_five_categories_in_parallel_with_statement_timeout(self):
+        import threading
+
+        categories = ["agent", "emails", "obsidian", "documents", "code"]
+        barrier = threading.Barrier(len(categories), timeout=2.0)
+        lock = threading.Lock()
+        pool_state = {"active": 0, "peak": 0, "checkouts": 0}
+        worker_sqls: list[list[str]] = []
+
+        class ParallelHydrationCursor:
+            def __init__(self):
+                self.sqls: list[str] = []
+                self._rows: list[dict] = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                with lock:
+                    worker_sqls.append(list(self.sqls))
+                return False
+
+            def execute(self, sql, params=None):
+                self.sqls.append(sql)
+                if "SET LOCAL statement_timeout" in sql:
+                    self._rows = []
+                    return
+                if "WHERE id = ANY(%s)" in sql:
+                    # All 5 category workers must reach execute concurrently.
+                    barrier.wait()
+                    max_chars, ids = params[0], params[1]
+                    table = sql.split("FROM ")[1].split()[0]
+                    self._rows = [
+                        {
+                            "id": row_id,
+                            "document": f"{table}-doc-{row_id}"[:max_chars],
+                            "metadata": {"source": table},
+                        }
+                        for row_id in ids
+                    ]
+                    return
+                self._rows = []
+
+            def fetchall(self):
+                return list(self._rows)
+
+        class ParallelHydrationConn:
+            def cursor(self):
+                return ParallelHydrationCursor()
+
+        @contextmanager
+        def fake_get_db_connection():
+            with lock:
+                pool_state["checkouts"] += 1
+                pool_state["active"] += 1
+                pool_state["peak"] = max(pool_state["peak"], pool_state["active"])
+            try:
+                yield ParallelHydrationConn()
+            finally:
+                with lock:
+                    pool_state["active"] -= 1
+
+        candidates = [
+            {"id": idx + 1, "category": cat, "score": 1.0 - idx * 0.1, "created_at": "2026-01-01"}
+            for idx, cat in enumerate(categories)
+        ]
+        deadline = time.monotonic() + 1.1
+        diag: dict = {}
+        with (
+            mock.patch.object(main, "get_db_connection", side_effect=fake_get_db_connection),
+            mock.patch.object(
+                main, "table_search_metadata", return_value=({"id", "document", "source"}, False)
+            ),
+        ):
+            results = main.hydrate_candidates(candidates, deadline=deadline, diagnostics=diag)
+
+        self.assertEqual([r["id"] for r in results], [1, 2, 3, 4, 5])
+        self.assertEqual([r["category"] for r in results], categories)
+        for idx, cat in enumerate(categories):
+            self.assertEqual(results[idx]["document"], f"memory_{cat}-doc-{idx + 1}")
+            self.assertEqual(results[idx]["metadata"], {"source": f"memory_{cat}"})
+            self.assertNotIn("created_at", results[idx])
+        self.assertEqual(pool_state["checkouts"], 5)
+        self.assertEqual(pool_state["peak"], 5)
+        self.assertEqual(pool_state["active"], 0)
+        self.assertEqual(main._parallel_hydration_slots_in_use, 0)
+        self.assertEqual(diag, {})
+        self.assertEqual(len(worker_sqls), 5)
+        for sqls in worker_sqls:
+            timeout_stmts = [s for s in sqls if s.startswith("SET LOCAL statement_timeout = ")]
+            self.assertEqual(len(timeout_stmts), 1)
+            timeout_ms = int(timeout_stmts[0].split("=")[1].strip())
+            self.assertGreater(timeout_ms, 0)
+            self.assertLessEqual(timeout_ms, 1100)
+
+    def test_hydrate_candidates_single_category_and_cur_reuse_check_out_zero_extra_connections(self):
+        pool = _TrackingPool(
+            rows=[{"id": 7, "document": "single cat doc", "metadata": {"project": "hub"}}]
+        )
+        # Single category with cur=None: 1 checkout, 0 parallel slots, statement_timeout applied.
+        with (
+            mock.patch.object(main, "db_pool", pool),
+            mock.patch.object(
+                main, "table_search_metadata", return_value=({"id", "document", "project"}, False)
+            ),
+        ):
+            res_single = main.hydrate_candidates(
+                [{"id": 7, "category": "code", "score": 0.9}],
+                deadline=time.monotonic() + 1.0,
+            )
+        self.assertEqual(len(res_single), 1)
+        self.assertEqual(pool.checkouts, 1)
+        self.assertEqual(pool.peak, 1)
+        self.assertEqual(pool.active, 0)
+        self.assertEqual(main._parallel_hydration_slots_in_use, 0)
+
+        # Caller-supplied cursor with multiple categories: 0 pool checkouts, statement_timeout applied.
+        pool2 = _TrackingPool()
+        cur = _StubCursor(
+            rows=[{"id": 11, "document": "shared doc", "metadata": {"source": "shared"}}]
+        )
+        with (
+            mock.patch.object(main, "db_pool", pool2),
+            mock.patch.object(
+                main, "table_search_metadata", return_value=({"id", "document", "source"}, False)
+            ),
+        ):
+            res_cur = main.hydrate_candidates(
+                [
+                    {"id": 11, "category": "code", "score": 0.8},
+                    {"id": 12, "category": "agent", "score": 0.7},
+                ],
+                cur=cur,
+                deadline=time.monotonic() + 1.0,
+            )
+        self.assertEqual(pool2.checkouts, 0)
+        self.assertEqual(main._parallel_hydration_slots_in_use, 0)
+        timeout_stmts = [sql for sql, _ in cur.executed if sql.startswith("SET LOCAL statement_timeout = ")]
+        self.assertEqual(len(timeout_stmts), 2)
+        self.assertEqual([r["id"] for r in res_cur], [11])
+
+    def test_hydrate_candidates_slot_exhaustion_and_small_pool_fallback_to_single_connection(self):
+        categories = ["agent", "emails", "obsidian", "documents", "code"]
+
+        for label, extra_patch in (
+            ("small_pool", mock.patch.object(main, "DB_POOL_MAX_CONNECTIONS", 2)),
+            (
+                "slots_exhausted",
+                mock.patch.object(
+                    main,
+                    "_parallel_hydration_slots_in_use",
+                    main._parallel_query_slot_limit(),
+                ),
+            ),
+        ):
+            with self.subTest(mode=label):
+                pool_state = {"active": 0, "peak": 0, "checkouts": 0}
+                executed_sqls: list[str] = []
+
+                class FallbackCursor:
+                    def __init__(self):
+                        self._rows: list[dict] = []
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                    def execute(self, sql, params=None):
+                        executed_sqls.append(sql)
+                        if "SET LOCAL statement_timeout" in sql:
+                            self._rows = []
+                            return
+                        if "WHERE id = ANY(%s)" in sql:
+                            ids = params[-1]
+                            table = sql.split("FROM ")[1].split()[0]
+                            self._rows = [
+                                {"id": row_id, "document": f"{table}-{row_id}", "metadata": {}}
+                                for row_id in ids
+                            ]
+                            return
+                        self._rows = []
+
+                    def fetchall(self):
+                        return list(self._rows)
+
+                class FallbackConn:
+                    def cursor(self):
+                        return FallbackCursor()
+
+                @contextmanager
+                def fake_conn():
+                    pool_state["checkouts"] += 1
+                    pool_state["active"] += 1
+                    pool_state["peak"] = max(pool_state["peak"], pool_state["active"])
+                    try:
+                        yield FallbackConn()
+                    finally:
+                        pool_state["active"] -= 1
+
+                candidates = [
+                    {"id": idx + 1, "category": cat, "score": 1.0 - idx * 0.1}
+                    for idx, cat in enumerate(categories)
+                ]
+                with (
+                    extra_patch,
+                    mock.patch.object(main, "SEARCH_EXECUTOR_MAX_WORKERS", None),
+                    mock.patch.object(main, "get_db_connection", side_effect=fake_conn),
+                    mock.patch.object(
+                        main, "table_search_metadata", return_value=({"id", "document"}, False)
+                    ),
+                ):
+                    results = main.hydrate_candidates(candidates, deadline=time.monotonic() + 1.0)
+
+                self.assertEqual([r["id"] for r in results], [1, 2, 3, 4, 5])
+                self.assertEqual(pool_state["checkouts"], 1)
+                self.assertEqual(pool_state["peak"], 1)
+                self.assertEqual(pool_state["active"], 0)
+                timeout_stmts = [s for s in executed_sqls if s.startswith("SET LOCAL statement_timeout = ")]
+                self.assertEqual(len(timeout_stmts), 5)
+
+    def test_search_multi_hydration_query_canceled_isolates_stalled_category_with_partial_results(self):
+        headers = {"Authorization": "Bearer test"}
+        client = TestClient(main.app)
+        main.search_cache.clear()
+
+        def fake_parallel(category, *args, **kwargs):
+            return [
+                {
+                    "id": {"agent": 1, "emails": 2, "code": 3}[category],
+                    "category": category,
+                    "distance": 0.1,
+                    "score": 0.9,
+                    "lexical_rank": 0.0,
+                }
+            ]
+
+        class PartialTimeoutCursor:
+            def __init__(self):
+                self._rows: list[dict] = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=None):
+                if "SET LOCAL statement_timeout" in sql:
+                    self._rows = []
+                    return
+                if "FROM memory_emails " in sql:
+                    raise psycopg2.errors.QueryCanceled("canceling statement due to statement timeout")
+                if "WHERE id = ANY(%s)" in sql:
+                    ids = params[-1]
+                    table = sql.split("FROM ")[1].split()[0]
+                    self._rows = [
+                        {
+                            "id": row_id,
+                            "document": f"hydrated-{table}-{row_id}",
+                            "metadata": {"table": table},
+                        }
+                        for row_id in ids
+                    ]
+                    return
+                self._rows = []
+
+            def fetchall(self):
+                return list(self._rows)
+
+        class PartialTimeoutConn:
+            def cursor(self):
+                return PartialTimeoutCursor()
+
+        @contextmanager
+        def fake_conn():
+            yield PartialTimeoutConn()
+
+        with (
+            mock.patch.object(main, "get_db_connection", side_effect=fake_conn),
+            mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+            mock.patch.object(main, "search_category_parallel", side_effect=fake_parallel),
+            mock.patch.object(
+                main, "table_search_metadata", return_value=({"id", "document", "table"}, False)
+            ),
+            mock.patch.object(main, "reranker_model", None),
+        ):
+            resp = client.post(
+                "/search-multi",
+                headers=headers,
+                json={
+                    "query": "hydration timeout",
+                    "categories": ["agent", "emails", "code"],
+                    "limit": 5,
+                    "explain": True,
+                },
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["success"])
+        self.assertTrue(body["partial"])
+        self.assertEqual(body["timed_out_categories"], ["emails"])
+        self.assertEqual(body["failed_categories"], [])
+        self.assertTrue(body["explanation"]["budget_timed_out"])
+        self.assertCountEqual([r["category"] for r in body["results"]], ["agent", "code"])
+        for row in body["results"]:
+            self.assertEqual(row["document"], f"hydrated-memory_{row['category']}-{row['id']}")
+            self.assertEqual(row["metadata"], {"table": f"memory_{row['category']}"})
+        self.assertEqual(len(main.search_cache), 0)
+        self.assertEqual(main._parallel_hydration_slots_in_use, 0)
+
+    def test_search_multi_hydration_futures_timeout_returns_completed_categories(self):
+        import threading
+
+        headers = {"Authorization": "Bearer test"}
+        client = TestClient(main.app)
+        main.search_cache.clear()
+        release_stalled = threading.Event()
+
+        def fake_parallel(category, *args, **kwargs):
+            return [
+                {
+                    "id": 1 if category == "agent" else 2,
+                    "category": category,
+                    "distance": 0.1,
+                    "score": 0.9,
+                    "lexical_rank": 0.0,
+                }
+            ]
+
+        class StallingCursor:
+            def __init__(self):
+                self._rows: list[dict] = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=None):
+                if "SET LOCAL statement_timeout" in sql:
+                    self._rows = []
+                    return
+                if "FROM memory_code " in sql:
+                    release_stalled.wait(timeout=0.5)
+                    self._rows = [{"id": 2, "document": "late-code", "metadata": {}}]
+                    return
+                if "WHERE id = ANY(%s)" in sql:
+                    self._rows = [{"id": 1, "document": "fast-agent", "metadata": {"ok": True}}]
+                    return
+                self._rows = []
+
+            def fetchall(self):
+                return list(self._rows)
+
+        class StallingConn:
+            def cursor(self):
+                return StallingCursor()
+
+        @contextmanager
+        def fake_conn():
+            yield StallingConn()
+
+        try:
+            with (
+                mock.patch.object(main, "SEARCH_TOTAL_BUDGET_MS", 80),
+                mock.patch.object(main, "get_db_connection", side_effect=fake_conn),
+                mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+                mock.patch.object(main, "search_category_parallel", side_effect=fake_parallel),
+                mock.patch.object(
+                    main, "table_search_metadata", return_value=({"id", "document"}, False)
+                ),
+                mock.patch.object(main, "reranker_model", None),
+            ):
+                resp = client.post(
+                    "/search-multi",
+                    headers=headers,
+                    json={
+                        "query": "futures timeout",
+                        "categories": ["agent", "code"],
+                        "limit": 5,
+                        "explain": True,
+                    },
+                )
+        finally:
+            release_stalled.set()
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["success"])
+        self.assertTrue(body["partial"])
+        self.assertEqual(body["timed_out_categories"], ["code"])
+        self.assertTrue(body["explanation"]["budget_timed_out"])
+        self.assertEqual([r["category"] for r in body["results"]], ["agent"])
+        self.assertEqual(body["results"][0]["document"], "fast-agent")
+
+    def test_hydrate_candidates_expired_deadline_skips_db_and_records_diagnostics(self):
+        pool = _TrackingPool()
+        diag: dict = {}
+        with mock.patch.object(main, "db_pool", pool):
+            results = main.hydrate_candidates(
+                [
+                    {"id": 1, "category": "agent", "score": 0.9},
+                    {"id": 2, "category": "code", "score": 0.8},
+                ],
+                deadline=time.monotonic() - 0.1,
+                diagnostics=diag,
+            )
+        self.assertEqual(results, [])
+        self.assertEqual(pool.checkouts, 0)
+        self.assertTrue(diag["budget_timed_out"])
+        self.assertEqual(diag["timed_out_categories"], ["agent", "code"])
+        self.assertEqual(main._parallel_hydration_slots_in_use, 0)
 
 
 

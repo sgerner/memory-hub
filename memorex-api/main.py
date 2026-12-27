@@ -937,6 +937,8 @@ search_executor_lock = threading.Lock()
 search_executor: Optional[ThreadPoolExecutor] = None
 _parallel_lexical_slots_lock = threading.Lock()
 _parallel_lexical_slots_in_use = 0
+_parallel_hydration_slots_lock = threading.Lock()
+_parallel_hydration_slots_in_use = 0
 
 
 def _search_executor_workers() -> int:
@@ -992,6 +994,46 @@ def _make_parallel_slot_releaser():
                 return
             released = True
         _release_parallel_lexical_slot()
+
+    return _release
+
+
+def _parallel_hydration_slot_limit() -> int:
+    return _parallel_query_slot_limit()
+
+
+def _try_acquire_parallel_hydration_slots(count: int) -> bool:
+    global _parallel_hydration_slots_in_use
+    if count <= 0:
+        return True
+    limit = _parallel_hydration_slot_limit()
+    if limit <= 0 or count > limit:
+        return False
+    with _parallel_hydration_slots_lock:
+        if _parallel_hydration_slots_in_use + count > limit:
+            return False
+        _parallel_hydration_slots_in_use += count
+        return True
+
+
+def _release_parallel_hydration_slot() -> None:
+    global _parallel_hydration_slots_in_use
+    with _parallel_hydration_slots_lock:
+        if _parallel_hydration_slots_in_use > 0:
+            _parallel_hydration_slots_in_use -= 1
+
+
+def _make_parallel_hydration_slot_releaser():
+    released = False
+    lock = threading.Lock()
+
+    def _release() -> None:
+        nonlocal released
+        with lock:
+            if released:
+                return
+            released = True
+        _release_parallel_hydration_slot()
 
     return _release
 
@@ -3562,6 +3604,29 @@ def search_category(
         applied_timeout_ms=applied_timeout_ms,
     )
 
+def _record_hydration_diagnostics(
+    diagnostics: Optional[Dict[str, Any]],
+    *,
+    timed_out_categories: Iterable[str] = (),
+    failed_categories: Iterable[str] = (),
+) -> None:
+    if diagnostics is None:
+        return
+    timed_out = list(timed_out_categories)
+    failed = list(failed_categories)
+    if timed_out:
+        diagnostics["budget_timed_out"] = True
+        existing = diagnostics.setdefault("timed_out_categories", [])
+        for category in timed_out:
+            if category not in existing:
+                existing.append(category)
+    if failed:
+        existing_failed = diagnostics.setdefault("failed_categories", [])
+        for category in failed:
+            if category not in existing_failed:
+                existing_failed.append(category)
+
+
 def hydrate_candidates(
     candidates: list[Dict[str, Any]],
     cur=None,
@@ -3569,6 +3634,8 @@ def hydrate_candidates(
     *,
     include_document: bool = True,
     include_metadata: bool = True,
+    deadline: Optional[float] = None,
+    diagnostics: Optional[Dict[str, Any]] = None,
 ) -> list[Dict[str, Any]]:
     if not candidates:
         return []
@@ -3585,32 +3652,179 @@ def hydrate_candidates(
     for candidate in candidates:
         by_category.setdefault(candidate["category"], []).append(candidate["id"])
     hydrated: dict[tuple[str, str], Dict[str, Any]] = {}
+    isolate_errors = deadline is not None or diagnostics is not None
+
+    def _fetch_category_rows(active_cur, category: str, ids: list[Any]) -> list[Dict[str, Any]]:
+        table_name = table_for(category)
+        select_parts = ["id"]
+        params: list[Any] = []
+        if include_document:
+            select_parts.append("left(document, %s) AS document")
+            params.append(effective_max_chars)
+        if include_metadata:
+            columns, _ = table_search_metadata(active_cur, table_name)
+            select_parts.append(metadata_projection_for_columns(columns, "t"))
+        params.append(ids)
+        active_cur.execute(
+            f"SELECT {', '.join(select_parts)} FROM {table_name} t WHERE id = ANY(%s)",
+            tuple(params),
+        )
+        return list(active_cur.fetchall())
 
     def _hydrate_with_cursor(active_cur):
-        for category, ids in by_category.items():
-            table_name = table_for(category)
-            select_parts = ["id"]
-            params: list[Any] = []
-            if include_document:
-                select_parts.append("left(document, %s) AS document")
-                params.append(effective_max_chars)
-            if include_metadata:
-                columns, _ = table_search_metadata(active_cur, table_name)
-                select_parts.append(metadata_projection_for_columns(columns, "t"))
-            params.append(ids)
-            active_cur.execute(
-                f"SELECT {', '.join(select_parts)} FROM {table_name} t WHERE id = ANY(%s)",
-                tuple(params),
-            )
-            for row in active_cur.fetchall():
+        remaining_categories = list(by_category.keys())
+        for idx, (category, ids) in enumerate(by_category.items()):
+            if deadline is not None:
+                remaining_ms = _remaining_deadline_ms(deadline)
+                if remaining_ms <= 0:
+                    _record_hydration_diagnostics(
+                        diagnostics,
+                        timed_out_categories=remaining_categories[idx:],
+                    )
+                    logger.warning("Hydration skipped for category=%s after budget expired", category)
+                    return
+                _apply_local_search_settings(active_cur, statement_timeout_ms=remaining_ms)
+            for row in _fetch_category_rows(active_cur, category, ids):
                 hydrated[(category, str(row["id"]))] = row
 
+    def _hydrate_category_worker(
+        category: str,
+        ids: list[Any],
+        release_slot,
+    ) -> tuple[str, list[Dict[str, Any]], Dict[str, Any]]:
+        worker_diag: Dict[str, Any] = {}
+        try:
+            statement_timeout_ms: Optional[int] = None
+            if deadline is not None:
+                remaining_ms = _remaining_deadline_ms(deadline)
+                if remaining_ms <= 0:
+                    worker_diag["budget_timed_out"] = True
+                    logger.warning("Hydration skipped for category=%s after budget expired", category)
+                    return category, [], worker_diag
+                statement_timeout_ms = remaining_ms
+            try:
+                with get_db_connection() as conn:
+                    with conn.cursor() as active_cur:
+                        if deadline is not None:
+                            remaining_ms = _remaining_deadline_ms(deadline)
+                            if remaining_ms <= 0:
+                                worker_diag["budget_timed_out"] = True
+                                logger.warning("Hydration skipped for category=%s after budget expired", category)
+                                return category, [], worker_diag
+                            statement_timeout_ms = remaining_ms
+                        _apply_local_search_settings(
+                            active_cur,
+                            statement_timeout_ms=statement_timeout_ms,
+                        )
+                        rows = _fetch_category_rows(active_cur, category, ids)
+                        return category, rows, worker_diag
+            except psycopg2.errors.QueryCanceled:
+                if not isolate_errors:
+                    raise
+                worker_diag["budget_timed_out"] = True
+                logger.warning("Hydration timed out for category=%s after budget expired", category)
+                return category, [], worker_diag
+        finally:
+            if release_slot is not None:
+                release_slot()
+
+    if deadline is not None and _remaining_deadline_ms(deadline) <= 0:
+        _record_hydration_diagnostics(diagnostics, timed_out_categories=by_category.keys())
+        logger.warning("Hydration skipped for %d categories after budget expired", len(by_category))
+        return []
+
     if cur is not None:
-        _hydrate_with_cursor(cur)
+        try:
+            _hydrate_with_cursor(cur)
+        except psycopg2.errors.QueryCanceled:
+            if not isolate_errors:
+                raise
+            unhydrated = [
+                cat for cat in by_category
+                if not any(h_cat == cat for h_cat, _ in hydrated)
+            ]
+            _record_hydration_diagnostics(diagnostics, timed_out_categories=unhydrated)
+            logger.warning("Hydration timed out on shared cursor after budget expired")
+    elif len(by_category) > 1 and _try_acquire_parallel_hydration_slots(len(by_category)):
+        executor = get_search_executor()
+        category_items = list(by_category.items())
+        releasers = [_make_parallel_hydration_slot_releaser() for _ in category_items]
+        futures: dict[Any, tuple[str, Any]] = {}
+        try:
+            for idx, (category, ids) in enumerate(category_items):
+                release_slot = releasers[idx]
+                future = executor.submit(_hydrate_category_worker, category, ids, release_slot)
+                futures[future] = (category, release_slot)
+        except Exception:
+            submitted_count = len(futures)
+            for idx in range(submitted_count, len(releasers)):
+                releasers[idx]()
+            for pending_future, (_, releaser) in futures.items():
+                if not pending_future.done() and pending_future.cancel() and releaser is not None:
+                    releaser()
+            raise
+
+        completed_hydration_categories: set[str] = set()
+        timed_out_hydration_categories: list[str] = []
+        failed_hydration_categories: list[str] = []
+        remaining_wait_s = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+        try:
+            for future in as_completed(futures, timeout=remaining_wait_s):
+                category, _ = futures[future]
+                try:
+                    _, rows, worker_diag = future.result()
+                    if worker_diag.get("budget_timed_out"):
+                        timed_out_hydration_categories.append(category)
+                    else:
+                        for row in rows:
+                            hydrated[(category, str(row["id"]))] = row
+                        completed_hydration_categories.add(category)
+                except HTTPException:
+                    raise
+                except psycopg2.errors.QueryCanceled:
+                    if not isolate_errors:
+                        raise
+                    timed_out_hydration_categories.append(category)
+                    logger.warning("Hydration timed out for category=%s after budget expired", category)
+                except Exception as exc:
+                    if not isolate_errors:
+                        raise
+                    failed_hydration_categories.append(category)
+                    logger.warning("Hydration failed for category=%s: %s", category, type(exc).__name__)
+        except FuturesTimeoutError:
+            for category, _ in category_items:
+                if (
+                    category not in completed_hydration_categories
+                    and category not in failed_hydration_categories
+                    and category not in timed_out_hydration_categories
+                ):
+                    timed_out_hydration_categories.append(category)
+            logger.warning("Hydration budget exhausted after %d ms", SEARCH_TOTAL_BUDGET_MS)
+        finally:
+            for pending_future, (_, releaser) in futures.items():
+                if not pending_future.done() and pending_future.cancel() and releaser is not None:
+                    releaser()
+
+        _record_hydration_diagnostics(
+            diagnostics,
+            timed_out_categories=timed_out_hydration_categories,
+            failed_categories=failed_hydration_categories,
+        )
     else:
-        with get_db_connection() as conn:
-            with conn.cursor() as active_cur:
-                _hydrate_with_cursor(active_cur)
+        try:
+            with get_db_connection() as conn:
+                with conn.cursor() as active_cur:
+                    _hydrate_with_cursor(active_cur)
+        except psycopg2.errors.QueryCanceled:
+            if not isolate_errors:
+                raise
+            unhydrated = [
+                cat for cat in by_category
+                if not any(h_cat == cat for h_cat, _ in hydrated)
+            ]
+            _record_hydration_diagnostics(diagnostics, timed_out_categories=unhydrated)
+            logger.warning("Hydration timed out on fallback cursor after budget expired")
+
     results = []
     for candidate in candidates:
         row = hydrated.get((candidate["category"], str(candidate["id"])))
@@ -3634,6 +3848,8 @@ def _hydrate_candidates_stage(
     document_max_chars: Optional[int] = None,
     include_document: bool = True,
     include_metadata: bool = True,
+    deadline: Optional[float] = None,
+    diagnostics: Optional[Dict[str, Any]] = None,
 ) -> list[Dict[str, Any]]:
     target = hydrate_candidates
     if target is _HYDRATE_CANDIDATES_IMPL:
@@ -3643,6 +3859,8 @@ def _hydrate_candidates_stage(
             document_max_chars=document_max_chars,
             include_document=include_document,
             include_metadata=include_metadata,
+            deadline=deadline,
+            diagnostics=diagnostics,
         )
     sig_target = getattr(target, "side_effect", None)
     sig_target = sig_target if callable(sig_target) else target
@@ -3662,6 +3880,10 @@ def _hydrate_candidates_stage(
         candidate_kwargs["include_document"] = include_document
     if not include_metadata or "include_metadata" in params or accepts_var_kw:
         candidate_kwargs["include_metadata"] = include_metadata
+    if deadline is not None:
+        candidate_kwargs["deadline"] = deadline
+    if diagnostics is not None:
+        candidate_kwargs["diagnostics"] = diagnostics
 
     call_kwargs = {
         key: value
@@ -3677,23 +3899,19 @@ def _hydrate_search_stage1(
     *,
     cur=None,
     grounding_applies: bool = False,
+    deadline: Optional[float] = None,
+    diagnostics: Optional[Dict[str, Any]] = None,
 ) -> list[Dict[str, Any]]:
     if reranker_model is None:
-        if grounding_applies:
-            return _hydrate_candidates_stage(
-                candidates,
-                cur=cur,
-                document_max_chars=SEARCH_DOCUMENT_MAX_CHARS,
-                include_document=True,
-                include_metadata=True,
-            )
-        if cur is not None:
-            if document_max_chars is not None:
-                return hydrate_candidates(candidates, cur=cur, document_max_chars=document_max_chars)
-            return hydrate_candidates(candidates, cur=cur)
-        if document_max_chars is not None:
-            return hydrate_candidates(candidates, document_max_chars=document_max_chars)
-        return hydrate_candidates(candidates)
+        return _hydrate_candidates_stage(
+            candidates,
+            cur=cur,
+            document_max_chars=SEARCH_DOCUMENT_MAX_CHARS if grounding_applies else document_max_chars,
+            include_document=True,
+            include_metadata=True,
+            deadline=deadline,
+            diagnostics=diagnostics,
+        )
     stage1_max_chars = _stage1_reranker_document_max_chars(grounding_applies)
     return _hydrate_candidates_stage(
         candidates,
@@ -3701,6 +3919,8 @@ def _hydrate_search_stage1(
         document_max_chars=stage1_max_chars,
         include_document=True,
         include_metadata=False,
+        deadline=deadline,
+        diagnostics=diagnostics,
     )
 
 
@@ -4941,22 +5161,19 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                         )
                     )
 
-        failed_categories = [category for category in categories if category in failed_set]
-        timed_out_categories = [
-            category
-            for category in categories
-            if category not in completed_categories and category not in failed_set
-        ]
-        partial = bool(
-            embedding_fallback or failed_categories or timed_out_categories or lexical_timed_out
-        )
-
         grounding_applies = _grounding_applies_for_query(data.query)
+        hydration_diag: Dict[str, Any] = {}
+        hydration_deadline = deadline
+        if combined and _remaining_deadline_ms(hydration_deadline) <= 0:
+            grace_ms = max(1, min(SEARCH_LEXICAL_TIMEOUT_MS, SEARCH_TOTAL_BUDGET_MS))
+            hydration_deadline = time.monotonic() + grace_ms / 1000.0
         combined = combine_candidates("multi", combined, fetch_limit, data.recency_decay, explain=data.explain)
         combined = _hydrate_search_stage1(
             combined,
             data.document_max_chars,
             grounding_applies=grounding_applies,
+            deadline=hydration_deadline,
+            diagnostics=hydration_diag,
         )
         rerank_diag: Dict[str, Any] = {}
         final_results = rerank_candidates(
@@ -4980,8 +5197,32 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                 document_max_chars=data.document_max_chars if need_stage2_document else None,
                 include_document=need_stage2_document,
                 include_metadata=True,
+                deadline=hydration_deadline,
+                diagnostics=hydration_diag,
             )
         final_results = _truncate_result_documents(final_results, data.document_max_chars)
+
+        for cat in hydration_diag.get("failed_categories", ()):
+            failed_set.add(cat)
+            completed_categories.discard(cat)
+        for cat in hydration_diag.get("timed_out_categories", ()):
+            completed_categories.discard(cat)
+        if hydration_diag.get("budget_timed_out"):
+            budget_timed_out = True
+
+        failed_categories = [category for category in categories if category in failed_set]
+        timed_out_categories = [
+            category
+            for category in categories
+            if category not in completed_categories and category not in failed_set
+        ]
+        partial = bool(
+            embedding_fallback
+            or failed_categories
+            or timed_out_categories
+            or lexical_timed_out
+            or budget_timed_out
+        )
 
         latency_ms = round((time.time() - started_at) * 1000, 2)
         response: Dict[str, Any] = {
