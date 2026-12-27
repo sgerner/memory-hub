@@ -510,14 +510,25 @@ export function resetInferredProjectCache() {
   inferredProjectCache.clear();
 }
 
+// Ingested code is filed under the origin repository's name, whatever the folder is called.
+function repositoryName(url) {
+  return url.trim().replace(/(?:\.git)?\/*$/, "").split(/[/:]/).pop();
+}
+
 function gitProjectFallback(cwd) {
+  const git = (...args) => execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  }).trim();
   try {
-    const args = ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"];
-    const [root, commonDir] = execFileSync("git", args, {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim().split("\n");
+    const name = repositoryName(git("config", "--get", "remote.origin.url"));
+    if (name) return name;
+  } catch {
+    // No origin remote, or not a repository.
+  }
+  try {
+    const [root, commonDir] = git("rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir").split("\n");
     // Linked worktrees share the main checkout's .git, so they share its project name.
     const main = path.basename(commonDir || "") === ".git" ? path.dirname(commonDir) : root;
     return main ? path.basename(main) || null : null;
@@ -563,6 +574,9 @@ function findGitProjectName(cwd) {
       if (/^\s*(?:worktree\s*=|\[include)/im.test(config)) {
         return gitProjectFallback(cwd);
       }
+      const origin = config.match(/^\s*\[remote "origin"\][^[]*?^\s*url\s*=\s*(\S.*)$/m);
+      const name = origin && repositoryName(origin[1]);
+      if (name) return name;
     } catch (error) {
       if (error?.code !== "ENOENT") return gitProjectFallback(cwd);
     }

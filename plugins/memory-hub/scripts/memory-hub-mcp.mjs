@@ -489,7 +489,7 @@ server.registerTool(
 server.registerTool(
   "memory_store",
   {
-    description: "Store a durable memory in Memory Hub.",
+    description: "Store a durable memory: a decision, rule, cause, preference or procedure. Do not store progress, merge or cleanup reports, or summaries of a change that its diff already shows.",
     inputSchema: z.object({
       content: z.string(),
       category: z.string().default("agent"),
@@ -525,7 +525,7 @@ server.registerTool(
   "memory_recent",
   {
     description:
-      "List the newest notes saved for a project, without a search query. Use it when starting or resuming work to see what earlier sessions did or decided. Pass the repository directory name as project.",
+      "List the newest notes saved for a project, without a search query. Use it when starting or resuming work to see what earlier sessions did or decided. Pass the repository name as project.",
     inputSchema: z.object({
       project: z.string().optional(),
       limit: z.number().int().min(1).max(50).optional(),

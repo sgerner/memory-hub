@@ -917,6 +917,7 @@ def test_worker_loop_closes_http_session_on_shutdown():
         patch.object(worker, "http_session", session),
         patch.object(session, "close", close_spy),
         patch.object(worker, "reflection_pass", AsyncMock(return_value=None)),
+        patch.object(worker, "prune_status_notes"),
         patch.object(worker.asyncio, "sleep", side_effect=cancel_on_sleep),
     ):
         with pytest.raises(asyncio.CancelledError):

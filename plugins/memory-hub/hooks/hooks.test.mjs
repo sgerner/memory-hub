@@ -26,7 +26,7 @@ async function makeHarness(t, reply = () => ({ results: [] })) {
   ]);
 
   const fakeGit = path.join(bin, 'git');
-  await writeFile(fakeGit, '#!/bin/sh\nprintf "%s\\n" "$TEST_GIT_ROOT" "$TEST_GIT_ROOT/.git"\n', 'utf8');
+  await writeFile(fakeGit, '#!/bin/sh\n[ "$3" = config ] && exit 1\nprintf "%s\\n" "$TEST_GIT_ROOT" "$TEST_GIT_ROOT/.git"\n', 'utf8');
   await chmod(fakeGit, 0o755);
 
   const requests = [];
@@ -1016,11 +1016,16 @@ test('Claude hook recalls, then saves the turn as claude keyed by session', asyn
 });
 
 test('both hooks skip turns with credentials or without a real outcome', async (t) => {
-  const outcome = 'I fixed the login regression and decided the service must always retry once before failing.';
+  const outcome = 'The login regression is fixed. We decided the service must always retry once before failing.';
   const cases = [
     ['credential in prompt', "Fix the deploy. The sudo password is 'example'", outcome, 0],
     ['key in answer', 'Fix the login regression in the service', `${outcome} Bearer abcdefghijklmnop1234`, 0],
     ['short answer', 'Name this chat. You must always write a short title and should never add quotes to it', 'Fix login regression', 0],
+    ['background result', '<task-notification>Always run the login check first</task-notification>', outcome, 0],
+    ['plain change', 'Add a print button to the invoice page header', 'Added a print button to the invoice page header and updated its tests. All 23 checks pass and the branch is pushed.', 0],
+    ['change with a rule word', 'Tidy the invoice page', 'Updated the invoice page so the total is always visible, and removed the old header from the template.', 0],
+    ['cause', 'Why do the nightly exports fail?', 'Fixed the nightly export. The root cause was a stale lock file left behind by the backup container.', 1],
+    ['standing rule', 'From now on use the staging proxy for every deploy test in this project', 'Updated the deploy script and the tests to use the staging proxy.', 1],
     ['ordinary turn', 'Fix the login regression and the skip-to-content-link-target', outcome, 1],
   ];
   for (const [name, prompt, answer, expected] of cases) {
@@ -1045,7 +1050,7 @@ test('both hooks skip turns with credentials or without a real outcome', async (
   }
 });
 
-test('both hooks name a linked worktree after its main checkout', async (t) => {
+test('both hooks name a worktree after its origin repository or main checkout', async (t) => {
   const harness = await makeHarness(t);
   const git = (...args) => execFileSync('git', ['-C', harness.projectRoot, ...args]);
   git('init', '-q');
@@ -1059,6 +1064,12 @@ test('both hooks name a linked worktree after its main checkout', async (t) => {
   await writeTranscript(transcriptPath, [{ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: prompt }]);
   await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: 's', cwd: worktree }, env);
   assert.deepEqual(harness.requests.map((request) => request.body.project), ['example-project', 'example-project']);
+
+  harness.requests.length = 0;
+  git('remote', 'add', 'origin', 'git@example.com:team/real-name.git');
+  await runHook(harness, codexHook, 'user-prompt-submit', { prompt, session_id: 's2', cwd: worktree }, env);
+  await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: 's2', cwd: worktree }, env);
+  assert.deepEqual(harness.requests.map((request) => request.body.project), ['real-name', 'real-name']);
 });
 
 test('both hooks read the env file when the agent was started without gateway settings', async (t) => {

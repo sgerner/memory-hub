@@ -320,15 +320,23 @@ function pageArgs(args, defaultLimit, maxLimit) {
   return { offset, limit };
 }
 
-// Linked worktrees share the main checkout's .git, so they share its project name.
 function projectName(worktree) {
   if (!worktree) return "";
+  const git = (...args) => execFileSync("git", ["-C", worktree, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 1000,
+  }).trim();
   try {
-    const commonDir = execFileSync("git", ["-C", worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 1000,
-    }).trim();
+    // Ingested code is filed under the origin repository's name, whatever the folder is called.
+    const name = git("config", "--get", "remote.origin.url").replace(/(?:\.git)?\/*$/, "").split(/[/:]/).pop();
+    if (name) return name;
+  } catch {
+    // No origin remote, or not a repository.
+  }
+  try {
+    const commonDir = git("rev-parse", "--path-format=absolute", "--git-common-dir");
+    // Linked worktrees share the main checkout's .git, so they share its project name.
     if (basename(commonDir) === ".git") return basename(dirname(commonDir));
   } catch {
     // Not a Git repository, or Git is unavailable.

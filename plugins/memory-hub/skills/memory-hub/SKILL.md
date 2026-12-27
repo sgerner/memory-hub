@@ -19,6 +19,7 @@ Use the Memory Hub tools directly when the task benefits from prior context or d
 - Call `memory_history` to inspect a memory's supersession chain from oldest to newest for any active or inactive revision (`maxHops` default 20, max 50); set `includeDiff: true` to attach bounded unified diffs between consecutive revisions.
 - Call `memory_related` to inspect hydrated outgoing `related_to` links and incoming backlinks for a memory (`limit` default 20, max 50; set `includeInactive: true` to include archived or forgotten records).
 - Call `memory_store` after a fact, preference, decision, or procedure is confirmed and should persist.
+- Do not store progress, merge or cleanup reports, or a summary of a change. The diff and pull request already hold those; store the reason or rule behind them.
 - Call `memory_list` when you need to inspect recent records or confirm provenance.
 - Call `memory_patch` to correct content or add non-lifecycle metadata.
 - Call `memory_supersede` when a memory should be replaced by a newer or corrected one.

@@ -2547,7 +2547,7 @@ async def memory_store(
     metadata: dict[str, Any] | None = None,
     related_to: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Store a durable agent memory with lifecycle and provenance metadata."""
+    """Store a durable agent memory: a decision, rule, cause, preference or procedure. Do not store progress, merge or cleanup reports, or summaries of a change that its diff already shows."""
     return await service.store(
         MemoryStore(
             content=content,

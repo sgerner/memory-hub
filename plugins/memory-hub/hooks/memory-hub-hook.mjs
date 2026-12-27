@@ -228,13 +228,20 @@ function projectFor(profile, cwd) {
   if (profile !== 'coding') return null;
 
   const workingDirectory = String(cwd || process.env.PWD || process.cwd());
+  const git = (...args) => execFileSync('git', ['-C', workingDirectory, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 1000,
+  }).trim();
   try {
-    const args = ['-C', workingDirectory, 'rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir'];
-    const [root, commonDir] = execFileSync('git', args, {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 1000,
-    }).trim().split('\n');
+    // Ingested code is filed under the origin repository's name, whatever the folder is called.
+    const name = git('config', '--get', 'remote.origin.url').replace(/(?:\.git)?\/*$/, '').split(/[/:]/).pop();
+    if (name) return name;
+  } catch {
+    // No origin remote, or not a repository.
+  }
+  try {
+    const [root, commonDir] = git('rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir').split('\n');
     // Linked worktrees share the main checkout's .git, so they share its project name.
     const main = path.basename(commonDir || '') === '.git' ? path.dirname(commonDir) : root;
     return main ? path.basename(main) || null : null;
@@ -333,11 +340,23 @@ function isEphemeralOperationalSummary(prompt, assistantMessage) {
   return operational && statusOnly && !hasDurableArtifactSignal(`${prompt} ${assistantMessage}`);
 }
 
+// Background task results arrive as prompts, but nobody typed them.
+function isBackgroundNotification(prompt) {
+  return /^\s*(?:<task-notification>|\[SYSTEM NOTIFICATION)/.test(prompt);
+}
+
 // Prompts are sent and turns saved without review, so skip any that may quote a credential.
 function mayContainCredential(value) {
   return /\b(?:password|passwd|passphrase|passcode|secret|token|api[ _-]?key)\b["'`]?\s*(?:is\b|[:=])\s*\S/i.test(value) ||
     /\b(?:(?:sk|pk|rk|ghp|gho|ghs|github_pat|glpat|sbp|xox[abprs])[-_]|AKIA|AIza)[A-Za-z0-9_-]{16,}|\beyJ[\w-]+\.[\w-]+\.|\bBearer\s+[\w.~+/-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY|:\/\/[^\s/:@]+:[^\s/@]+@/.test(value);
 }
+
+// Diffs and pull requests already record what changed. Save a turn only when it
+// explains a cause, a rule, a decision or how something is run.
+const WHY = /\b(?:because|due to|root causes?|caused by|the (?:cause|reason|problem) (?:is|was)|turns? out|which is why|otherwise)\b/i;
+const LESSON = /\b(?:must|never|always|requires?|cannot|can't|avoid|polic(?:y|ies)|decided|decision|agreed|recommend(?:s|ed|ation)?|workaround|gotcha|pitfall|limitation|mismatch|silently|credentials?|environment variables?|cron|systemd|ssh|hosted|runs on)\b/i;
+const REPORTS_A_CHANGE = /^\W*(?:implemented|fixed|added|updated|merged|done|pushed|committed|removed|changed|deployed|completed|all set|both|pr)\b/i;
+const STANDING_RULE = /\b(?:from now on|going forward|in (?:the )?future|remember (?:this|that|to))\b/i;
 
 function durableTurnMemory(prompt, assistantMessage) {
   if (memoryProfile() !== 'coding') return null;
@@ -351,18 +370,10 @@ function durableTurnMemory(prompt, assistantMessage) {
   if (wordCount(assistantText) < 8) return null;
   if (mayContainCredential(promptText) || mayContainCredential(assistantText)) return null;
 
-  if (/\b(?:pr sweep|pull request sweep|pr backlog)\b/.test(combined) &&
-      !/\b(?:workaround|root cause|policy|convention|decision|procedure)\b/.test(normalizeForClassification(assistantText))) return null;
-
-  const durableSignals = [
-    /\b(?:decided|decision|confirmed|preference|convention|policy|must|should|avoid|always|never|workaround|work around|temporary fix|mitigation)\b/,
-    /\b(?:implemented|fixed|changed|added|removed|renamed|migrated|optimized|refactored)\b/,
-    /\b(?:root cause|bug|regression|schema|contract|api|workflow|procedure|gotcha|pitfall)\b/,
-    /\b(?:future agents?|durable|remember|store|recall|cross-session)\b/,
-  ];
-  if (!durableSignals.some((pattern) => pattern.test(combined))) {
-    return null;
-  }
+  // Look only at the text that will be saved, so the lesson is really in the note.
+  const outcome = clip(assistantText, 900);
+  if (!STANDING_RULE.test(promptText) && !WHY.test(outcome) &&
+      (REPORTS_A_CHANGE.test(outcome) || !LESSON.test(outcome))) return null;
 
   const kind = /\b(?:workaround|work around|mitigation|runbook)\b/.test(combined)
     ? 'procedure'
@@ -376,7 +387,6 @@ function durableTurnMemory(prompt, assistantMessage) {
 
   const importance = kind === 'decision' || kind === 'procedure' ? 0.75 : kind === 'fact' ? 0.65 : 0.45;
   const title = clip(promptText || assistantText, 90);
-  const outcome = clip(assistantText || promptText, 900);
   const goal = clip(promptText || '(not available)', 500);
   const agentValue =
     kind === 'decision'
@@ -434,6 +444,7 @@ async function userPromptSubmit(input) {
   const { pluginData } = config();
   const prompt = String(input?.prompt || '').trim();
   const turnId = String(input?.turn_id || input?.session_id || '');
+  if (isBackgroundNotification(prompt)) return { continue: true };
 
   if (turnId && memoryProfile() === 'coding') {
     await saveTurn(pluginData, turnId, {
