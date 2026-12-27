@@ -586,71 +586,81 @@
 					{/if}
 				</article>
 
-				{#if data.isEmail}
-					<section class="mt-12 border-t border-surface-800 pt-8" aria-labelledby="thread-heading">
-						<div class="mb-5 flex flex-wrap items-baseline justify-between gap-2">
-							<h2 id="thread-heading" class="text-base font-semibold text-surface-100">Email thread</h2>
-							{#if data.thread}
-								<p class="text-sm text-surface-400" aria-live="polite">
-									{#if data.thread.messages.length}
-										Showing {data.thread.rangeStart}–{data.thread.rangeEnd} of {data.thread.total}
-									{:else}
-										No thread messages
-									{/if}
-								</p>
-							{/if}
-						</div>
+				{#if data.isEmail && data.threadStream}
+					{#await data.threadStream}
+						<section class="mt-12 border-t border-surface-800 pt-8" aria-labelledby="thread-heading" aria-busy="true">
+							<div class="mb-5 flex flex-wrap items-baseline justify-between gap-2">
+								<h2 id="thread-heading" class="text-base font-semibold text-surface-100">Email thread</h2>
+							</div>
+							<p class="text-sm text-surface-400">Loading email thread…</p>
+						</section>
+					{:then threadResult}
+						{@const thread = threadResult.thread}
+						<section class="mt-12 border-t border-surface-800 pt-8" aria-labelledby="thread-heading">
+							<div class="mb-5 flex flex-wrap items-baseline justify-between gap-2">
+								<h2 id="thread-heading" class="text-base font-semibold text-surface-100">Email thread</h2>
+								{#if thread}
+									<p class="text-sm text-surface-400" aria-live="polite">
+										{#if thread.messages.length}
+											Showing {thread.rangeStart}–{thread.rangeEnd} of {thread.total}
+										{:else}
+											No thread messages
+										{/if}
+									</p>
+								{/if}
+							</div>
 
-						{#if data.threadUnavailable}
-							<p class="mb-4 border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">Thread preview is unavailable right now. The email above is unaffected.</p>
-						{:else if data.thread}
-							{#if data.thread.partial}
-								<p class="mb-4 border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">This thread preview is partial — some messages may be missing.</p>
-							{/if}
-							{#if data.thread.messages.length === 0}
-								<p class="py-2 text-sm text-surface-400">No other messages were returned for this thread.</p>
-							{:else}
-								<ol class="divide-y divide-surface-800">
-									{#each data.thread.messages as message (message.id || message.snippet)}
-										<li class="py-5 first:pt-0 last:pb-0">
-											<div class="mb-1 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+							{#if threadResult.threadUnavailable}
+								<p class="mb-4 border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">Thread preview is unavailable right now. The email above is unaffected.</p>
+							{:else if thread}
+								{#if thread.partial}
+									<p class="mb-4 border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">This thread preview is partial — some messages may be missing.</p>
+								{/if}
+								{#if thread.messages.length === 0}
+									<p class="py-2 text-sm text-surface-400">No other messages were returned for this thread.</p>
+								{:else}
+									<ol class="divide-y divide-surface-800">
+										{#each thread.messages as message (message.id || message.snippet)}
+											<li class="py-5 first:pt-0 last:pb-0">
+												<div class="mb-1 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+													{#if message.href && !message.isCurrent}
+														<a class="text-base font-semibold text-surface-100 wrap-anywhere transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={message.href}>{message.subject ?? 'Message'}</a>
+													{:else}
+														<span class="text-base font-semibold text-surface-100 wrap-anywhere">{message.subject ?? 'Message'}{#if message.isCurrent}<span class="sr-only">(current message)</span>{/if}</span>
+													{/if}
+													{#if message.isCurrent}<span class="badge preset-tonal-primary">this email</span>{/if}
+													{#if message.dateLabel}<span class="text-sm text-surface-400">{message.dateLabel}</span>{/if}
+												</div>
+												{#if message.sender}<p class="mb-1 text-sm text-surface-400 wrap-anywhere">from: {message.sender}</p>{/if}
+												<p class="line-clamp-4 text-sm leading-relaxed text-surface-300">{message.snippet || 'No preview text.'}</p>
 												{#if message.href && !message.isCurrent}
-													<a class="text-base font-semibold text-surface-100 wrap-anywhere transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={message.href}>{message.subject ?? 'Message'}</a>
-												{:else}
-													<span class="text-base font-semibold text-surface-100 wrap-anywhere">{message.subject ?? 'Message'}{#if message.isCurrent}<span class="sr-only">(current message)</span>{/if}</span>
+													<a class="mt-3 inline-flex items-center gap-1 text-sm font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={message.href}>read message <span aria-hidden="true">→</span></a>
 												{/if}
-												{#if message.isCurrent}<span class="badge preset-tonal-primary">this email</span>{/if}
-												{#if message.dateLabel}<span class="text-sm text-surface-400">{message.dateLabel}</span>{/if}
-											</div>
-											{#if message.sender}<p class="mb-1 text-sm text-surface-400 wrap-anywhere">from: {message.sender}</p>{/if}
-											<p class="line-clamp-4 text-sm leading-relaxed text-surface-300">{message.snippet || 'No preview text.'}</p>
-											{#if message.href && !message.isCurrent}
-												<a class="mt-3 inline-flex items-center gap-1 text-sm font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={message.href}>read message <span aria-hidden="true">→</span></a>
-											{/if}
-										</li>
-									{/each}
-								</ol>
-							{/if}
+											</li>
+										{/each}
+									</ol>
+								{/if}
 
-							{#if data.thread.hasPrev || data.thread.hasNext}
-								<nav class="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-surface-800 pt-5" aria-label="Thread pages">
-									{#if data.thread.hasPrev}
-										<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={threadOffsetParam(data.thread.prevOffset)} rel="prev">← newer messages</a>
-									{:else}
-										<button type="button" class="btn preset-tonal-surface opacity-50" disabled>← newer messages</button>
-									{/if}
-									<span class="text-sm text-surface-400">
-										{data.thread.messages.length ? `Showing ${data.thread.rangeStart}–${data.thread.rangeEnd} of ${data.thread.total}` : 'No messages'}
-									</span>
-									{#if data.thread.hasNext}
-										<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={threadOffsetParam(data.thread.nextOffset)} rel="next">older messages →</a>
-									{:else}
-										<button type="button" class="btn preset-tonal-surface opacity-50" disabled>older messages →</button>
-									{/if}
-								</nav>
+								{#if thread.hasPrev || thread.hasNext}
+									<nav class="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-surface-800 pt-5" aria-label="Thread pages">
+										{#if thread.hasPrev}
+											<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={threadOffsetParam(thread.prevOffset)} rel="prev">← newer messages</a>
+										{:else}
+											<button type="button" class="btn preset-tonal-surface opacity-50" disabled>← newer messages</button>
+										{/if}
+										<span class="text-sm text-surface-400">
+											{thread.messages.length ? `Showing ${thread.rangeStart}–${thread.rangeEnd} of ${thread.total}` : 'No messages'}
+										</span>
+										{#if thread.hasNext}
+											<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={threadOffsetParam(thread.nextOffset)} rel="next">older messages →</a>
+										{:else}
+											<button type="button" class="btn preset-tonal-surface opacity-50" disabled>older messages →</button>
+										{/if}
+									</nav>
+								{/if}
 							{/if}
-						{/if}
-					</section>
+						</section>
+					{/await}
 				{/if}
 			</div>
 
@@ -879,27 +889,34 @@
 					</dl>
 				</section>
 
-				{#if data.isEmail && data.originals && lifecycle === 'active'}
-					<section class="mt-10 border-t border-surface-800 pt-8" aria-labelledby="attachments-heading">
-						<h2 id="attachments-heading" class="mb-4 text-base font-semibold text-surface-100">Attachments</h2>
-						{#if data.attachmentsUnavailable}
-							<p class="border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">Attachments are unavailable right now.</p>
-						{:else if data.attachments.length === 0}
-							<p class="text-sm text-surface-400">No attachments.</p>
-						{:else}
-							<ul class="divide-y divide-surface-800 border-t border-surface-800">
-								{#each data.attachments as attachment (attachment.index)}
-									<li>
-										<a class="flex items-baseline gap-3 py-3 text-sm text-surface-100 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={attachment.href} download>
-											<span class="min-w-0 flex-1 wrap-anywhere">{attachment.name}</span>
-											{#if attachment.sizeLabel}<span class="whitespace-nowrap text-surface-400">{attachment.sizeLabel}</span>{/if}
-											<span aria-hidden="true" class="text-surface-400">↓</span>
-										</a>
-									</li>
-								{/each}
-							</ul>
-						{/if}
-					</section>
+				{#if data.isEmail && data.originals && lifecycle === 'active' && data.attachmentsStream}
+					{#await data.attachmentsStream}
+						<section class="mt-10 border-t border-surface-800 pt-8" aria-labelledby="attachments-heading" aria-busy="true">
+							<h2 id="attachments-heading" class="mb-4 text-base font-semibold text-surface-100">Attachments</h2>
+							<p class="text-sm text-surface-400">Loading attachments…</p>
+						</section>
+					{:then attachmentsResult}
+						<section class="mt-10 border-t border-surface-800 pt-8" aria-labelledby="attachments-heading">
+							<h2 id="attachments-heading" class="mb-4 text-base font-semibold text-surface-100">Attachments</h2>
+							{#if attachmentsResult.attachmentsUnavailable}
+								<p class="border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">Attachments are unavailable right now.</p>
+							{:else if attachmentsResult.attachments.length === 0}
+								<p class="text-sm text-surface-400">No attachments.</p>
+							{:else}
+								<ul class="divide-y divide-surface-800 border-t border-surface-800">
+									{#each attachmentsResult.attachments as attachment (attachment.index)}
+										<li>
+											<a class="flex items-baseline gap-3 py-3 text-sm text-surface-100 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={attachment.href} download>
+												<span class="min-w-0 flex-1 wrap-anywhere">{attachment.name}</span>
+												{#if attachment.sizeLabel}<span class="whitespace-nowrap text-surface-400">{attachment.sizeLabel}</span>{/if}
+												<span aria-hidden="true" class="text-surface-400">↓</span>
+											</a>
+										</li>
+									{/each}
+								</ul>
+							{/if}
+						</section>
+					{/await}
 				{/if}
 			</aside>
 		</div>
