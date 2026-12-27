@@ -5,6 +5,7 @@ import { createServer, type ViteDevServer } from 'vite';
 type LoadFn = (event: {
 	params: { category: string; id: string };
 	url: URL;
+	request?: Request;
 }) => Promise<Record<string, unknown>>;
 
 type ActionFn = (event: {
@@ -56,7 +57,7 @@ describe('memory reader route +page.server.ts load', () => {
 			headers: { 'Content-Type': 'application/json' }
 		});
 
-	it('loads an email via gateway with thread + attachments and keeps auth header', async () => {
+	it('loads an email via gateway with streamed thread + attachments and keeps auth header', async () => {
 		const requested: string[] = [];
 		const authHeaders: string[] = [];
 		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -68,6 +69,9 @@ describe('memory reader route +page.server.ts load', () => {
 			}
 			if (urlStr.includes('/attachments')) {
 				return json({ attachments: [{ index: 0, name: 'notes.txt', size: 12 }] });
+			}
+			if (urlStr.includes('/related')) {
+				return json({ related_to: [], referenced_by: [], truncated: false });
 			}
 			if (urlStr.includes('/v1/memories/emails/e1')) {
 				return json({
@@ -94,8 +98,14 @@ describe('memory reader route +page.server.ts load', () => {
 		assert.ok(authHeaders.every((h) => h === 'Bearer test-gateway-token'));
 		assert.equal(data.title, 'Hi');
 		assert.equal(data.isEmail, true);
-		assert.equal((data.thread as { total: number }).total, 12);
-		assert.equal((data.attachments as unknown[]).length, 1);
+		assert.ok(data.threadStream instanceof Promise);
+		assert.ok(data.attachmentsStream instanceof Promise);
+		const threadResult = (await data.threadStream) as { thread: { total: number } | null; threadUnavailable: boolean };
+		const attachmentsResult = (await data.attachmentsStream) as { attachments: unknown[]; attachmentsUnavailable: boolean };
+		assert.equal(threadResult.thread?.total, 12);
+		assert.equal(threadResult.threadUnavailable, false);
+		assert.equal(attachmentsResult.attachments.length, 1);
+		assert.equal(attachmentsResult.attachmentsUnavailable, false);
 		assert.equal(data.originalPath, '/memories/emails/e1/original');
 	});
 
@@ -112,11 +122,82 @@ describe('memory reader route +page.server.ts load', () => {
 			params: { category: 'emails', id: 'e1' },
 			url: new URL('http://localhost/memories/emails/e1')
 		});
-		assert.equal(data.thread, null);
-		assert.equal(data.threadUnavailable, true);
-		assert.deepEqual(data.attachments, []);
-		assert.equal(data.attachmentsUnavailable, true);
+		const threadResult = (await data.threadStream) as { thread: unknown; threadUnavailable: boolean };
+		const attachmentsResult = (await data.attachmentsStream) as { attachments: unknown[]; attachmentsUnavailable: boolean };
+		assert.equal(threadResult.thread, null);
+		assert.equal(threadResult.threadUnavailable, true);
+		assert.deepEqual(attachmentsResult.attachments, []);
+		assert.equal(attachmentsResult.attachmentsUnavailable, true);
 		assert.equal((data.memory as { document: string }).document, 'Readable');
+	});
+
+	it('resolves threadStream, attachmentsStream, and historyStream on POST requests', async () => {
+		const requested: string[] = [];
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			requested.push(urlStr);
+			if (urlStr.includes('/thread')) {
+				return json({ total: 3, partial: false, messages: [] });
+			}
+			if (urlStr.includes('/attachments')) {
+				return json({ attachments: [{ index: 0, name: 'post.txt', size: 8 }] });
+			}
+			if (urlStr.includes('/history')) {
+				return json({ items: [], requested_index: 0, head: null, truncated: false, broken_link: false });
+			}
+			return json({
+				category: 'emails',
+				id: 'e1',
+				document: 'Hello',
+				metadata: { subject: 'Hi', supersedes_id: 'e0', supersedes_category: 'emails' }
+			});
+		}) as typeof fetch;
+
+		const data = await load({
+			params: { category: 'emails', id: 'e1' },
+			url: new URL('http://localhost/memories/emails/e1'),
+			request: new Request('http://localhost/memories/emails/e1?/archive', { method: 'POST' })
+		});
+
+		assert.equal(data.relatedStream, null);
+		assert.equal(data.threadStream instanceof Promise, false, 'POST load must resolve threadStream');
+		assert.equal(data.attachmentsStream instanceof Promise, false, 'POST load must resolve attachmentsStream');
+		assert.equal(data.historyStream instanceof Promise, false, 'POST load must resolve historyStream');
+		assert.equal((data.threadStream as { thread: { total: number } | null }).thread?.total, 3);
+		assert.equal((data.attachmentsStream as { attachments: unknown[] }).attachments.length, 1);
+		assert.equal((data.historyStream as { historyUnavailable: boolean }).historyUnavailable, false);
+		assert.equal(requested.some((u) => u.includes('/related')), false);
+	});
+
+	it('skips attachments request for inactive emails on GET', async () => {
+		const requested: string[] = [];
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			requested.push(urlStr);
+			if (urlStr.includes('/thread')) {
+				return json({ total: 1, partial: false, messages: [] });
+			}
+			if (urlStr.includes('/related')) {
+				return json({ related_to: [], referenced_by: [], truncated: false });
+			}
+			return json({
+				category: 'emails',
+				id: 'e-archived',
+				document: 'Old email',
+				metadata: { subject: 'Old', lifecycle_status: 'archived' }
+			});
+		}) as typeof fetch;
+
+		const data = await load({
+			params: { category: 'emails', id: 'e-archived' },
+			url: new URL('http://localhost/memories/emails/e-archived')
+		});
+
+		assert.equal(data.attachmentsStream, null);
+		assert.equal(requested.some((u) => u.includes('/attachments')), false);
+		assert.ok(data.threadStream instanceof Promise);
+		const threadResult = (await data.threadStream) as { thread: { total: number } | null };
+		assert.equal(threadResult.thread?.total, 1);
 	});
 
 	it('propagates a gateway 404 for an unknown memory', async () => {
