@@ -12,6 +12,7 @@ import os
 import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from itertools import takewhile
 from typing import Any, Literal
 from urllib.parse import quote
@@ -545,44 +546,118 @@ def redact_row(category: Any, row: Any) -> Any:
 
 # Context a paged read needs on each side to mask a reference cut by a chunk edge.
 MASK_MARGIN = 128
+MASKED_REF_PATTERN = re.compile(r"[a-z0-9_-]+(?:/#?| {1,8}/ {1,8}#)•", re.IGNORECASE)
 
 
-def mask_hidden_refs(value: Any) -> Any:
+def _mask_hidden_ref_match(match: re.Match[str]) -> str:
+    return match[0] if match[1] is None else match[1] + "•" * len(match[2])
+
+
+@lru_cache(maxsize=32)
+def _hidden_ref_matcher(hidden: frozenset[str]) -> tuple[re.Pattern[str], tuple[str, ...]]:
+    aliases = set(hidden)
+    if "emails" in aliases:
+        aliases.add("email")
+    pattern = re.compile(
+        r"""://[^\s"'<>()\[\]{}|,]*"""  # Matched first so that URLs are left alone.
+        r"|(?<![\w/.\\-])"
+        rf"((?:{'|'.join(map(re.escape, sorted(aliases)))})(?:/#?|\s{{1,8}}/\s{{1,8}}#))"
+        r"(\d+)(?![\w/]|[.-]\w)",
+        re.IGNORECASE,
+    )
+    prefixes: list[str] = []
+    for alias in sorted({name.lower() for name in aliases}, key=lambda name: (len(name), name)):
+        if not any(existing in alias for existing in prefixes):
+            prefixes.append(alias)
+    return pattern, tuple(prefixes)
+
+
+def _mask_value_in_place(item: Any, pattern: re.Pattern[str], prefixes: tuple[str, ...]) -> Any:
+    if isinstance(item, str):
+        if "/" not in item:
+            return item
+        lowered = item.lower()
+        if not any(prefix in lowered for prefix in prefixes):
+            return item
+        masked = pattern.sub(_mask_hidden_ref_match, item)
+        return item if masked == item else masked
+    if isinstance(item, dict):
+        for key, child in item.items():
+            masked = _mask_value_in_place(child, pattern, prefixes)
+            if masked is not child:
+                item[key] = masked
+        return item
+    if isinstance(item, list):
+        for idx, child in enumerate(item):
+            masked = _mask_value_in_place(child, pattern, prefixes)
+            if masked is not child:
+                item[idx] = masked
+        return item
+    return item
+
+
+def _mask_value_cow(item: Any, pattern: re.Pattern[str], prefixes: tuple[str, ...]) -> Any:
+    if isinstance(item, str):
+        if "/" not in item:
+            return item
+        lowered = item.lower()
+        if not any(prefix in lowered for prefix in prefixes):
+            return item
+        masked = pattern.sub(_mask_hidden_ref_match, item)
+        return item if masked == item else masked
+    if isinstance(item, dict):
+        copied: dict[Any, Any] | None = None
+        for key, child in item.items():
+            masked = _mask_value_cow(child, pattern, prefixes)
+            if masked is not child:
+                if copied is None:
+                    copied = dict(item)
+                copied[key] = masked
+        return item if copied is None else copied
+    if isinstance(item, list):
+        copied_list: list[Any] | None = None
+        for idx, child in enumerate(item):
+            masked = _mask_value_cow(child, pattern, prefixes)
+            if masked is not child:
+                if copied_list is None:
+                    copied_list = list(item)
+                copied_list[idx] = masked
+        return item if copied_list is None else copied_list
+    return item
+
+
+def mask_hidden_refs(value: Any, *, in_place: bool = False) -> Any:
     """Mask "<disabled category>/<id>" in response text, keeping every length and offset.
 
     Only on a restricted gateway. Never write a masked value back to the backend.
     """
-    hidden = set(CONFIGURED_CATEGORIES) - set(DEFAULT_CATEGORIES)
+    hidden = frozenset(CONFIGURED_CATEGORIES) - frozenset(DEFAULT_CATEGORIES)
     if not hidden:
         return value
-    if "emails" in hidden:
-        hidden.add("email")
-    pattern = re.compile(
-        r"""://[^\s"'<>()\[\]{}|,]*"""  # Matched first so that URLs are left alone.
-        r"|(?<![\w/.\\-])"
-        rf"((?:{'|'.join(map(re.escape, sorted(hidden)))})(?:/#?|\s{{1,8}}/\s{{1,8}}#))"
-        r"(\d+)(?![\w/]|[.-]\w)",
-        re.IGNORECASE,
-    )
+    pattern, prefixes = _hidden_ref_matcher(hidden)
+    if in_place:
+        return _mask_value_in_place(value, pattern, prefixes)
+    return _mask_value_cow(value, pattern, prefixes)
 
-    def mask(match: re.Match[str]) -> str:
-        return match[0] if match[1] is None else match[1] + "•" * len(match[2])
 
-    def walk(item: Any) -> Any:
-        if isinstance(item, str):
-            return pattern.sub(mask, item)
-        if isinstance(item, dict):
-            return {key: walk(child) for key, child in item.items()}
-        if isinstance(item, list):
-            return [walk(child) for child in item]
-        return item
-
-    return walk(value)
+def _contains_masked_ref(value: Any) -> bool:
+    if isinstance(value, str):
+        return "•" in value and MASKED_REF_PATTERN.search(value) is not None
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if isinstance(key, str) and "•" in key and MASKED_REF_PATTERN.search(key) is not None:
+                return True
+            if _contains_masked_ref(child):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_contains_masked_ref(child) for child in value)
+    return False
 
 
 def reject_masked_refs(payload: Any) -> None:
     """Refuse a write that would store the mask over the real reference."""
-    if _gateway_restricted() and re.search(r"[a-z0-9_-]+(?:/#?| {1,8}/ {1,8}#)•", json.dumps(payload, ensure_ascii=False), re.IGNORECASE):
+    if _gateway_restricted() and _contains_masked_ref(payload):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Text contains a reference hidden by this gateway (shown as •). Remove it, or edit through an unrestricted gateway.",
@@ -1329,7 +1404,7 @@ class Backend:
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Memory backend error ({response.status_code})",
             )
-        return response.json() if raw else mask_hidden_refs(response.json())
+        return response.json() if raw else mask_hidden_refs(response.json(), in_place=True)
 
 
 def _estimate_json_chars(value: Any) -> int:
