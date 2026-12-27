@@ -6,7 +6,6 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:3112';
-const DEFAULT_AGENT = 'codex';
 const PROFILE_CATEGORIES = {
   coding: ['agent', 'code'],
   personal: ['agent', 'emails', 'documents', 'obsidian'],
@@ -15,7 +14,9 @@ const PROFILE_CATEGORIES = {
 };
 const MAX_RECALL_RESULTS = 3;
 const MAX_RECALL_QUERY_CODEPOINTS = 1000;
-const HOOK_SOURCE = 'codex-hook';
+// The Claude settings entry passes its agent name; Codex passes none.
+const HOOK_AGENT = process.argv[3] === 'claude' ? 'claude' : '';
+const HOOK_SOURCE = `${HOOK_AGENT || 'codex'}-hook`;
 
 function inputFromStdin() {
   const raw = fs.readFileSync(0, 'utf8').trim();
@@ -27,8 +28,8 @@ function config() {
     baseUrl: (process.env.MEMORY_GATEWAY_URL || DEFAULT_GATEWAY_URL).replace(/\/+$/, ''),
     token: process.env.MEMORY_GATEWAY_TOKEN || '',
     adminToken: process.env.MEMORY_ADMIN_TOKEN || '',
-    agent: process.env.MEMORY_AGENT_NAME || DEFAULT_AGENT,
-    pluginData: process.env.PLUGIN_DATA || path.join(os.tmpdir(), 'memory-hub-plugin-data'),
+    agent: HOOK_AGENT || process.env.MEMORY_AGENT_NAME || 'codex',
+    pluginData: process.env.PLUGIN_DATA || path.join(os.homedir(), '.cache', 'memory-hub', HOOK_SOURCE),
   };
 }
 
@@ -227,12 +228,15 @@ function projectFor(profile, cwd) {
 
   const workingDirectory = String(cwd || process.env.PWD || process.cwd());
   try {
-    const root = execFileSync('git', ['-C', workingDirectory, 'rev-parse', '--show-toplevel'], {
+    const args = ['-C', workingDirectory, 'rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir'];
+    const [root, commonDir] = execFileSync('git', args, {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 1000,
-    }).trim();
-    return root ? path.basename(path.resolve(root)) || null : null;
+    }).trim().split('\n');
+    // Linked worktrees share the main checkout's .git, so they share its project name.
+    const main = path.basename(commonDir || '') === '.git' ? path.dirname(commonDir) : root;
+    return main ? path.basename(main) || null : null;
   } catch {
     return null;
   }
@@ -324,6 +328,12 @@ function isEphemeralOperationalSummary(prompt, assistantMessage) {
   return operational && statusOnly && !hasDurableArtifactSignal(`${prompt} ${assistantMessage}`);
 }
 
+// Turns are saved without review, so skip any that may quote a credential.
+function mayContainCredential(value) {
+  return /\b(?:password|passwd|passphrase|passcode|secret|token|api[ _-]?key)\b["'`]?\s*(?:is\b|[:=])\s*\S/i.test(value) ||
+    /\b(?:(?:sk|pk|rk|ghp|gho|ghs|github_pat|glpat|sbp|xox[abprs])[-_]|AKIA|AIza)[A-Za-z0-9_-]{16,}|\beyJ[\w-]+\.[\w-]+\.|\bBearer\s+[\w.~+/-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY|:\/\/[^\s/:@]+:[^\s/@]+@/.test(value);
+}
+
 function durableTurnMemory(prompt, assistantMessage) {
   if (memoryProfile() !== 'coding') return null;
   const promptText = String(prompt || '').trim();
@@ -332,6 +342,9 @@ function durableTurnMemory(prompt, assistantMessage) {
   if (!promptText || !assistantText || wordCount(combined) < 18 || isEphemeralOperationalSummary(promptText, assistantText)) {
     return null;
   }
+  // A few words, such as "Done." or a generated chat title, record no outcome.
+  if (wordCount(assistantText) < 8) return null;
+  if (mayContainCredential(promptText) || mayContainCredential(assistantText)) return null;
 
   if (/\b(?:pr sweep|pull request sweep|pr backlog)\b/.test(combined) &&
       !/\b(?:workaround|root cause|policy|convention|decision|procedure)\b/.test(normalizeForClassification(assistantText))) return null;
@@ -449,6 +462,7 @@ export function buildStopMetadata({ input, turnId, project, memory, prompt, last
   const cleanTurnId = String(turnId || '').trim();
   return {
     source: HOOK_SOURCE,
+    device: process.env.MEMOREX_DEVICE || os.hostname(),
     hook_event: 'Stop',
     ...(sessionId ? { session_id: sessionId } : {}),
     ...(cleanTurnId ? { turn_id: cleanTurnId } : {}),
@@ -488,7 +502,7 @@ async function stop(input) {
       });
     }
   } catch {
-    // keep Codex moving even if the summary store fails
+    // keep the agent moving even if the summary store fails
   } finally {
     if (turnId) {
       await deleteTurn(pluginData, turnId);

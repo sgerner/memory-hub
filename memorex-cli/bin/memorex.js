@@ -510,14 +510,17 @@ export function resetInferredProjectCache() {
   inferredProjectCache.clear();
 }
 
-function gitToplevelFallback(cwd) {
+function gitProjectFallback(cwd) {
   try {
-    const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+    const args = ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"];
+    const [root, commonDir] = execFileSync("git", args, {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    return root ? path.basename(root) : null;
+    }).trim().split("\n");
+    // Linked worktrees share the main checkout's .git, so they share its project name.
+    const main = path.basename(commonDir || "") === ".git" ? path.dirname(commonDir) : root;
+    return main ? path.basename(main) || null : null;
   } catch {
     return null;
   }
@@ -536,32 +539,32 @@ function findGitProjectName(cwd) {
     try {
       st = statSync(gitPath);
     } catch (error) {
-      if (error?.code !== "ENOENT") return gitToplevelFallback(cwd);
+      if (error?.code !== "ENOENT") return gitProjectFallback(cwd);
       const parent = path.dirname(dir);
       if (parent === dir) return null;
       dir = parent;
       continue;
     }
     if (st.isFile()) {
-      return gitToplevelFallback(cwd);
+      return gitProjectFallback(cwd);
     }
     if (!st.isDirectory()) {
-      return gitToplevelFallback(cwd);
+      return gitProjectFallback(cwd);
     }
     try {
       if (!statSync(path.join(gitPath, "HEAD")).isFile()) {
-        return gitToplevelFallback(cwd);
+        return gitProjectFallback(cwd);
       }
     } catch {
-      return gitToplevelFallback(cwd);
+      return gitProjectFallback(cwd);
     }
     try {
       const config = readFileSync(path.join(gitPath, "config"), "utf8");
       if (/^\s*(?:worktree\s*=|\[include)/im.test(config)) {
-        return gitToplevelFallback(cwd);
+        return gitProjectFallback(cwd);
       }
     } catch (error) {
-      if (error?.code !== "ENOENT") return gitToplevelFallback(cwd);
+      if (error?.code !== "ENOENT") return gitProjectFallback(cwd);
     }
     return path.basename(dir) || null;
   }

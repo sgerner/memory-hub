@@ -40,6 +40,12 @@ def _create_bare_repo(tmp_path: Path) -> str:
         "export default function MemoryHubPlugin() {}\n", encoding="utf-8"
     )
 
+    (work / "memorex-cli" / "bin").mkdir(parents=True)
+    (work / "memorex-cli" / "bin" / "memorex.js").write_text(
+        "console.log([process.env.MEMOREX_URL, process.env.MEMOREX_TOKEN, ...process.argv.slice(2)].join(' '));\n",
+        encoding="utf-8",
+    )
+
     git_env = {
         **os.environ,
         "GIT_AUTHOR_NAME": "Test",
@@ -80,7 +86,7 @@ def _create_stub_bin(
     tmp_path: Path,
     *,
     npm_exit_code: int = 0,
-    clients: tuple[str, ...] = ("codex", "agy", "opencode"),
+    clients: tuple[str, ...] = ("codex", "claude", "agy", "opencode"),
 ) -> tuple[Path, Path]:
     bin_dir = tmp_path / "stub-bin"
     bin_dir.mkdir(exist_ok=True)
@@ -613,3 +619,82 @@ def test_headless_execution_env_precedence_and_missing_var_errors(tmp_path):
     )
     assert res_reuse.returncode == 0, res_reuse.stderr
     assert "https://new-hub.example.internal" in env_file.read_text(encoding="utf-8")
+
+
+def _run_installer(tmp_path, env):
+    return subprocess.run(
+        ["bash"],
+        input=SCRIPT.read_text(encoding="utf-8"),
+        text=True,
+        capture_output=True,
+        env=env,
+        start_new_session=True,
+        check=False,
+    )
+
+
+def test_claude_hooks_and_cli_install_beside_existing_settings(tmp_path):
+    repo_url = _create_bare_repo(tmp_path)
+    bin_dir, _ = _create_stub_bin(tmp_path)
+    _make_executable(
+        bin_dir / "codex",
+        '#!/usr/bin/env bash\n[[ "$*" == "features list" ]] && echo "hooks    stable    false"\nexit 0\n',
+    )
+    env, home_dir, _, _ = _isolated_env(
+        tmp_path,
+        bin_dir,
+        extra={
+            "MEMORY_HUB_REPO_URL": repo_url,
+            "MEMORY_GATEWAY_URL": "http://127.0.0.1:4112",
+            "MEMORY_GATEWAY_TOKEN": "test-gateway-token",
+        },
+    )
+    settings = home_dir / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    other = {"matcher": "", "hooks": [{"type": "command", "command": "other-tool"}]}
+    settings.write_text(
+        json.dumps({"theme": "dark", "hooks": {"Stop": [other], "PreToolUse": [other]}}),
+        encoding="utf-8",
+    )
+    settings.chmod(0o600)
+
+    for _ in range(2):
+        result = _run_installer(tmp_path, env)
+        assert result.returncode == 0, result.stderr
+    assert "codex features enable hooks" in result.stdout
+
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert data["theme"] == "dark"
+    assert data["hooks"]["PreToolUse"] == [other]
+    assert data["hooks"]["Stop"][0] == other
+    assert len(data["hooks"]["Stop"]) == 2
+    assert len(data["hooks"]["UserPromptSubmit"]) == 1
+    assert stat.S_IMODE(settings.stat().st_mode) == 0o600
+    assert "test-gateway-token" not in settings.read_text(encoding="utf-8")
+
+    hook = home_dir / "plugins" / "memory-hub" / "hooks" / "memory-hub-hook.mjs"
+    hook.parent.mkdir()
+    hook.write_text(
+        "console.log(process.env.MEMORY_GATEWAY_TOKEN, ...process.argv.slice(2));\n",
+        encoding="utf-8",
+    )
+    clean_env = {"PATH": os.environ["PATH"], "HOME": str(home_dir)}
+    for event, argument in (("UserPromptSubmit", "user-prompt-submit"), ("Stop", "stop")):
+        command = data["hooks"][event][-1]["hooks"][0]["command"]
+        output = subprocess.run(
+            ["sh", "-c", command], text=True, capture_output=True, env=clean_env, check=True
+        ).stdout
+        assert output == f"test-gateway-token {argument} claude\n"
+
+    env_file = home_dir / ".config" / "memory-hub" / "agent.env"
+    env_text = env_file.read_text(encoding="utf-8")
+    env_file.write_text(': "${UNSET_NAME:?}"\n', encoding="utf-8")
+    broken = subprocess.run(["sh", "-c", command], capture_output=True, env=clean_env, check=False)
+    assert broken.returncode == 1
+    env_file.write_text(env_text, encoding="utf-8")
+
+    wrapper = home_dir / ".local" / "bin" / "memorex"
+    output = subprocess.run(
+        [str(wrapper), "health"], text=True, capture_output=True, env=clean_env, check=True
+    ).stdout
+    assert output == "http://127.0.0.1:4112 test-gateway-token health\n"

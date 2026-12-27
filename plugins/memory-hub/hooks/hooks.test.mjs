@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -26,7 +26,7 @@ async function makeHarness(t, reply = () => ({ results: [] })) {
   ]);
 
   const fakeGit = path.join(bin, 'git');
-  await writeFile(fakeGit, '#!/bin/sh\nprintf "%s\\n" "$TEST_GIT_ROOT"\n', 'utf8');
+  await writeFile(fakeGit, '#!/bin/sh\nprintf "%s\\n" "$TEST_GIT_ROOT" "$TEST_GIT_ROOT/.git"\n', 'utf8');
   await chmod(fakeGit, 0o755);
 
   const requests = [];
@@ -52,9 +52,9 @@ async function makeHarness(t, reply = () => ({ results: [] })) {
   return { root, bin, projectRoot, pluginData, stateDir, gatewayUrl, requests };
 }
 
-function runHook(harness, script, event, input, extraEnv = {}) {
+function runHook(harness, script, event, input, extraEnv = {}, args = []) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [script, event], {
+    const child = spawn(process.execPath, [script, event, ...args], {
       cwd: harness.root,
       env: {
         ...process.env,
@@ -970,3 +970,78 @@ test('both hooks omit categories for MEMORY_HUB_PROFILE=all and retain custom-ca
 });
 
 
+
+test('Claude hook recalls, then saves the turn as claude keyed by session', async (t) => {
+  const harness = await makeHarness(t, ({ path: url }) =>
+    url === '/v1/recall' ? { results: [{ category: 'agent', id: 7, summary: 'Ports are fixed by policy.' }] } : { id: 8 });
+  const base = { session_id: 'claude-session', cwd: harness.root };
+  const env = { PLUGIN_DATA: undefined, HOME: harness.root, MEMORY_AGENT_NAME: 'codex', MEMOREX_DEVICE: 'test-device' };
+  const { output } = await runHook(harness, codexHook, 'user-prompt-submit', {
+    ...base,
+    hook_event_name: 'UserPromptSubmit',
+    prompt: 'What did we decide earlier about the port policy for this service?',
+  }, env, ['claude']);
+  assert.equal(output.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+  assert.match(output.hookSpecificOutput.additionalContext, /Ports are fixed by policy/);
+
+  const stop = {
+    ...base,
+    hook_event_name: 'Stop',
+    last_assistant_message: 'We decided every service keeps its fixed port, and I implemented a check that rejects duplicates.',
+  };
+  await runHook(harness, codexHook, 'stop', stop, env, ['claude']);
+  const store = harness.requests.find((request) => request.path === '/v1/memories');
+  assert.equal(store.body.source_agent, 'claude');
+  assert.equal(store.body.metadata.source, 'claude-hook');
+  assert.equal(store.body.metadata.device, 'test-device');
+  assert.equal(store.body.metadata.project, 'example-project');
+
+  await runHook(harness, codexHook, 'stop', stop, env, ['claude']);
+  assert.equal(harness.requests.filter((request) => request.path === '/v1/memories').length, 1);
+});
+
+test('both hooks skip turns with credentials or without a real outcome', async (t) => {
+  const outcome = 'I fixed the login regression and decided the service must always retry once before failing.';
+  const cases = [
+    ['credential in prompt', "Fix the deploy. The sudo password is 'example'", outcome, 0],
+    ['key in answer', 'Fix the login regression in the service', `${outcome} Bearer abcdefghijklmnop1234`, 0],
+    ['short answer', 'Name this chat. You must always write a short title and should never add quotes to it', 'Fix login regression', 0],
+    ['ordinary turn', 'Fix the login regression and the skip-to-content-link-target', outcome, 1],
+  ];
+  for (const [name, prompt, answer, expected] of cases) {
+    await t.test(name, async (t) => {
+      const harness = await makeHarness(t);
+      const ids = { session_id: 's', cwd: harness.root };
+      await runHook(harness, codexHook, 'user-prompt-submit', { ...ids, prompt });
+      await runHook(harness, codexHook, 'stop', { ...ids, last_assistant_message: answer });
+      const stores = () => harness.requests.filter((request) => request.path === '/v1/memories').length;
+      assert.equal(stores(), expected);
+
+      const transcriptPath = path.join(harness.root, 'transcript.jsonl');
+      await writeTranscript(transcriptPath, [
+        { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: prompt },
+        { source: 'MODEL', type: 'PLANNER_RESPONSE', content: answer },
+      ]);
+      const input = { transcriptPath, conversationId: 's', cwd: harness.root };
+      await runHook(harness, antigravityHook, 'pre-invocation', input);
+      await runHook(harness, antigravityHook, 'stop', { ...input, fullyIdle: true });
+      assert.equal(stores(), expected * 2);
+    });
+  }
+});
+
+test('both hooks name a linked worktree after its main checkout', async (t) => {
+  const harness = await makeHarness(t);
+  const git = (...args) => execFileSync('git', ['-C', harness.projectRoot, ...args]);
+  git('init', '-q');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '--allow-empty', '-m', 'init');
+  const worktree = path.join(harness.root, 'fix-something');
+  git('worktree', 'add', '-q', '--detach', worktree);
+  const env = { PATH: process.env.PATH };
+  const prompt = 'Recall the earlier decisions about ports in this project';
+  await runHook(harness, codexHook, 'user-prompt-submit', { prompt, session_id: 's', cwd: worktree }, env);
+  const transcriptPath = path.join(harness.root, 'transcript.jsonl');
+  await writeTranscript(transcriptPath, [{ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: prompt }]);
+  await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: 's', cwd: worktree }, env);
+  assert.deepEqual(harness.requests.map((request) => request.body.project), ['example-project', 'example-project']);
+});
