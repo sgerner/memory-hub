@@ -2463,18 +2463,35 @@ def lifecycle_status_predicate(
         if lifecycle_clause:
             clauses.append(lifecycle_clause)
         return clauses, vals, False
-    if lifecycle_status in ("archived", "forgotten"):
+    if lifecycle_status == "archived":
         if "lifecycle_status" not in existing_cols:
             return [], [], True
         clauses.append(f"{alias}.lifecycle_status = %s")
-        vals.append(lifecycle_status)
+        vals.append("archived")
+        if "superseded_by_id" in existing_cols:
+            clauses.append(f"({alias}.superseded_by_id IS NULL OR btrim({alias}.superseded_by_id) = '')")
+        return clauses, vals, False
+    if lifecycle_status == "forgotten":
+        if "lifecycle_status" not in existing_cols:
+            return [], [], True
+        clauses.append(f"{alias}.lifecycle_status = %s")
+        vals.append("forgotten")
         return clauses, vals, False
     if lifecycle_status == "superseded":
-        if "superseded_by_id" not in existing_cols:
+        has_status = "lifecycle_status" in existing_cols
+        has_superseded_by = "superseded_by_id" in existing_cols
+        if not has_status and not has_superseded_by:
             return [], [], True
-        if "lifecycle_status" in existing_cols:
-            clauses.append(f"({alias}.lifecycle_status IS NULL OR {alias}.lifecycle_status = 'active')")
-        clauses.append(f"({alias}.superseded_by_id IS NOT NULL AND btrim({alias}.superseded_by_id) <> '')")
+        if has_status and has_superseded_by:
+            clauses.append(f"{alias}.lifecycle_status IS DISTINCT FROM 'forgotten'")
+            clauses.append(
+                f"(({alias}.superseded_by_id IS NOT NULL AND btrim({alias}.superseded_by_id) <> '') "
+                f"OR {alias}.lifecycle_status = 'superseded')"
+            )
+        elif has_superseded_by:
+            clauses.append(f"({alias}.superseded_by_id IS NOT NULL AND btrim({alias}.superseded_by_id) <> '')")
+        else:
+            clauses.append(f"{alias}.lifecycle_status = 'superseded'")
         return clauses, vals, False
     if lifecycle_status == "expired":
         if not EPHEMERAL_RECALL_DAYS or EPHEMERAL_RECALL_DAYS <= 0 or not ({"retention", "created_at"} <= existing_cols):

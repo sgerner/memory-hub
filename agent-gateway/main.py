@@ -332,7 +332,6 @@ PROFILES = {
     "email": ["emails"],
     "all": DEFAULT_CATEGORIES,
 }
-LEGACY_ALL_CATEGORIES = frozenset({"agent", "emails", "obsidian", "documents", "code"})
 
 
 def canonical_profile_categories(profile: RecallProfile) -> set[str]:
@@ -564,12 +563,21 @@ def mask_hidden_refs(value: Any) -> Any:
         r"(\d+)(?![\w/]|[.-]\w)",
         re.IGNORECASE,
     )
+    names = [name.lower() for name in hidden]
 
     def mask(match: re.Match[str]) -> str:
         return match[0] if match[1] is None else match[1] + "•" * len(match[2])
 
     def walk(item: Any) -> Any:
         if isinstance(item, str):
+            # Skip the slow regex where it cannot match. Non-ASCII text always runs it:
+            # IGNORECASE also matches letters that lower() keeps, such as "ſ" for "s".
+            if "/" not in item:
+                return item
+            if item.isascii():
+                lowered = item.lower()
+                if not any(name in lowered for name in names):
+                    return item
             return pattern.sub(mask, item)
         if isinstance(item, dict):
             return {key: walk(child) for key, child in item.items()}
@@ -582,7 +590,8 @@ def mask_hidden_refs(value: Any) -> Any:
 
 def reject_masked_refs(payload: Any) -> None:
     """Refuse a write that would store the mask over the real reference."""
-    if _gateway_restricted() and re.search(r"[a-z0-9_-]+(?:/#?| {1,8}/ {1,8}#)•", json.dumps(payload, ensure_ascii=False), re.IGNORECASE):
+    # One name character is enough for a search. Adding "+" makes long words quadratic.
+    if _gateway_restricted() and re.search(r"[a-z0-9_-](?:/#?| {1,8}/ {1,8}#)•", json.dumps(payload, ensure_ascii=False), re.IGNORECASE):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Text contains a reference hidden by this gateway (shown as •). Remove it, or edit through an unrestricted gateway.",
@@ -1228,10 +1237,7 @@ class MemoryRecall(BaseModel):
     def validate_categories_for_profile(self) -> "MemoryRecall":
         if self.categories is None:
             return self
-        requested = set(self.categories)
-        if requested == canonical_profile_categories(self.profile) or (
-            self.profile == "all" and requested == LEGACY_ALL_CATEGORIES
-        ):
+        if set(self.categories) == canonical_profile_categories(self.profile):
             self.categories = None
             return self
         for category in self.categories:
@@ -1377,11 +1383,13 @@ def lifecycle_status_for(memory: dict[str, Any], *, now: float | None = None) ->
     raw = metadata.get("lifecycle_status") if isinstance(metadata, dict) else None
     stored = raw.strip() if isinstance(raw, str) else raw
     status_value = stored or "active"
-    if isinstance(status_value, str) and status_value.lower() == "active":
-        if is_superseded_memory(memory):
-            return "superseded"
-        if is_expired_ephemeral(memory, now=now):
-            return "expired"
+    normalized = status_value.lower() if isinstance(status_value, str) else ""
+    if normalized == "forgotten":
+        return status_value
+    if normalized == "superseded" or is_superseded_memory(memory):
+        return "superseded"
+    if normalized == "active" and is_expired_ephemeral(memory, now=now):
+        return "expired"
     return status_value
 
 
@@ -2316,7 +2324,19 @@ class MemoryService:
         }
 
     async def queue_status(self) -> dict[str, Any]:
-        return await self.backend.get("/queue-status")
+        payload = await self.backend.get("/queue-status")
+        if not _gateway_restricted():
+            return payload
+        categories = {
+            name: counts
+            for name, counts in (payload.get("categories") or {}).items()
+            if name in DEFAULT_CATEGORIES
+        }
+        totals = {
+            key: sum(counts.get(key, 0) for counts in categories.values())
+            for key in ("embedding_pending", "enrichment_pending")
+        }
+        return {**payload, "categories": categories, "totals": totals}
 
     async def patch(self, category: str, memory_id: str, patch: MemoryPatch) -> dict[str, Any]:
         protect_mail_identity(category, patch.metadata)
