@@ -3791,7 +3791,6 @@ _DEFAULT_SEARCH_CATEGORY_PARALLEL = search_category_parallel
 
 
 BASE_TABLE_COLUMNS = frozenset({"id", "document", "embedding", "created_at", "updated_at"})
-OUTBOX_CATEGORIES = frozenset({"agent", "emails", "documents", "obsidian", "code"})
 OUTBOX_TRIGGER_NAME = "hub_change_event"
 OUTBOX_UPDATE_TRIGGER_NAME = "hub_change_event_update"
 CONTROL_COLUMNS = {
@@ -3813,9 +3812,6 @@ def _invalidate_schema_cache(table_name: str):
 
 
 def _ensure_outbox_trigger(cur, category: str, table_name: str) -> bool:
-    if category not in OUTBOX_CATEGORIES:
-        return False
-
     cur.execute(
         """
         SELECT
@@ -3889,6 +3885,12 @@ def _ensure_outbox_trigger(cur, category: str, table_name: str) -> bool:
         f"AFTER UPDATE ON {quoted_schema}.{table_name} "
         f"REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows "
         f"FOR EACH STATEMENT EXECUTE FUNCTION {quoted_schema}.hub_notify_update('{category}')"
+    )
+    # Rows written before the triggers existed would otherwise never be delivered:
+    # hub-pump only backfills tables that are still missing them.
+    cur.execute(
+        f"INSERT INTO {quoted_schema}.hub_pending(category, source_id, historical) "
+        f"SELECT '{category}', id, true FROM {quoted_schema}.{table_name} ON CONFLICT DO NOTHING"
     )
     return True
 

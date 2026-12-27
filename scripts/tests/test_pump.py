@@ -5,6 +5,12 @@ import subprocess
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _default_categories(monkeypatch):
+    # Keep the developer's own .env out of these tests.
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails,obsidian,documents,code")
+
+
 def test_delivery(monkeypatch):
     pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
     env = pump["process"].__globals__
@@ -1725,3 +1731,23 @@ def test_sql_session_reuses_single_psql_subprocess_and_recovers_on_error(
     # Session is cleared after context exit.
     assert env["_SQL_SESSION"] is None
 
+
+
+@pytest.mark.parametrize(
+    "environ, dotenv, custom",
+    [
+        ("agent,notes", None, ("notes",)),
+        ("agent,notes", "MEMORY_CATEGORIES=ignored\n", ("notes",)),
+        ("", 'export MEMORY_CATEGORIES="agent, notes,my_log" # mine\n', ("notes", "my_log")),
+        ("", "# MEMORY_CATEGORIES=notes\n", ()),
+        ("agent,Bad-Name,x'y", None, ()),
+        ("", None, ()),
+    ],
+)
+def test_categories_include_custom_ones(tmp_path, monkeypatch, environ, dotenv, custom):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    if dotenv:
+        (tmp_path / ".env").write_text(dotenv)
+    monkeypatch.setitem(pump["load_categories"].__globals__, "ENV_FILE", tmp_path / ".env")
+    monkeypatch.setenv("MEMORY_CATEGORIES", environ)
+    assert pump["load_categories"]() == ("agent", "emails", "documents", "obsidian", "code", *custom)

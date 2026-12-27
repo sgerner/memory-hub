@@ -524,18 +524,21 @@ class SchemaCacheWriteTests(unittest.TestCase):
                 self.assertIn(missing_fn, warning_text)
                 self.assertIn("python3 scripts/hub-pump.py --install", warning_text)
 
-    def test_ensure_table_skips_outbox_check_for_non_outbox_category(self):
+    def test_ensure_table_attaches_triggers_and_backfills_custom_category(self):
         conn, cursor = _make_mock_conn()
         cursor.fetchall.return_value = [{"column_name": col} for col in BASE_AND_CONTROL_COLS]
-        cursor.fetchone.return_value = {"schema_name": "public"}
+        cursor.fetchone.side_effect = [{"schema_name": "public"}, None]
 
         with patch.object(api, "ALLOWED_CATEGORIES", api.ALLOWED_CATEGORIES | {"custom_notes"}):
             api._ensure_table(conn, "custom_notes", {"source": "cli"})
 
         sqls = [call.args[0] for call in cursor.execute.call_args_list]
-        self.assertFalse(any("FROM pg_proc" in sql for sql in sqls))
-        self.assertFalse(any("FROM pg_trigger" in sql for sql in sqls))
-        self.assertFalse(any("CREATE OR REPLACE TRIGGER" in sql for sql in sqls))
+        triggers = [i for i, sql in enumerate(sqls) if "CREATE OR REPLACE TRIGGER" in sql]
+        backfill = [i for i, sql in enumerate(sqls) if "INSERT INTO" in sql and "hub_pending" in sql]
+        self.assertEqual(len(triggers), 2)
+        self.assertTrue(all("'custom_notes'" in sqls[i] for i in triggers))
+        self.assertEqual(len(backfill), 1)
+        self.assertGreater(backfill[0], triggers[-1])
 
 
 def _legacy_ensure_table(conn, category: str, metadata):

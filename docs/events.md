@@ -28,7 +28,12 @@ prints an error to stderr listing the missing objects and
 `hub-proactive.py --pump-failed --no-drafts`. Run
 `python3 scripts/hub-pump.py --install --limit 0` to recover; the next
 scheduled pump pass reconciles late tables, backfills active rows, and resumes
-delivery. Standalone deployments with no outbox objects remain quiet no-ops. Schedule `python3 scripts/hub-pump.py --limit 100`
+delivery. Standalone deployments with no outbox objects remain quiet no-ops.
+Custom categories in `MEMORY_CATEGORIES` are delivered like the built-in ones.
+`hub-pump.py` reads that setting from its environment, then from the project
+`.env`, so set it where both Compose and the pump can see it. When either side
+attaches triggers to a table that already has rows, those rows are queued as
+historical entries. Schedule `python3 scripts/hub-pump.py --limit 100`
 each minute under the same account. For non-zero `--limit` runs, `hub-pump.py`
 uses `HUB_AGENT_TOKEN` from the environment when set and falls back to
 `$HUB_HOME/clients/operator` otherwise; it preserves a non-empty `HUB_AGENT_URL`
