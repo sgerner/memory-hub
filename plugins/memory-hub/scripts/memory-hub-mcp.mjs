@@ -24,8 +24,12 @@ function config() {
     token: process.env.MEMORY_GATEWAY_TOKEN || "",
     mailToken: process.env.MEMORY_MAIL_TOKEN || "",
     adminToken: process.env.MEMORY_ADMIN_TOKEN || "",
-    agent: process.env.MEMORY_AGENT_NAME || DEFAULT_AGENT,
+    agent: process.env.MEMORY_AGENT_NAME?.trim() || DEFAULT_AGENT,
   };
+}
+
+function resolveSourceAgent(sourceAgent) {
+  return sourceAgent?.trim() || config().agent;
 }
 
 // Mail is opt-in: personal/email/all profiles only, and only with the
@@ -497,7 +501,7 @@ server.registerTool(
       importance: z.number().min(0).max(1).optional(),
       confidence: z.number().min(0).max(1).optional(),
       retention: z.string().default("normal"),
-      sourceAgent: z.string().default(DEFAULT_AGENT),
+      sourceAgent: z.string().optional(),
       metadata: z.any().optional(),
       relatedTo: z.array(z.string()).max(50).optional(),
     }),
@@ -513,7 +517,7 @@ server.registerTool(
           importance: importance ?? 0.5,
           confidence: confidence ?? 0.8,
           retention,
-          source_agent: sourceAgent,
+          source_agent: resolveSourceAgent(sourceAgent),
           metadata: storeMetadata(category, metadata),
           ...(relatedTo !== undefined ? { related_to: relatedTo } : {}),
         },
@@ -727,7 +731,7 @@ server.registerTool(
       category: z.string(),
       memoryId: z.string(),
       content: z.string().optional(),
-      sourceAgent: z.string().default(DEFAULT_AGENT),
+      sourceAgent: z.string().optional(),
       metadata: z.any().optional(),
       relatedTo: z.array(z.string()).max(50).optional(),
     }),
@@ -738,7 +742,7 @@ server.registerTool(
         method: "PATCH",
         body: {
           content: content ?? null,
-          source_agent: sourceAgent,
+          source_agent: resolveSourceAgent(sourceAgent),
           metadata: objectMetadata(metadata),
           ...(relatedTo !== undefined ? { related_to: relatedTo } : {}),
         },
@@ -754,7 +758,7 @@ server.registerTool(
       category: z.string(),
       memoryId: z.string(),
       reason: z.string(),
-      sourceAgent: z.string().default(DEFAULT_AGENT),
+      sourceAgent: z.string().optional(),
     }),
   },
   async ({ category, memoryId, reason, sourceAgent }) =>
@@ -765,7 +769,7 @@ server.registerTool(
           method: "POST",
           body: {
             reason,
-            source_agent: sourceAgent,
+            source_agent: resolveSourceAgent(sourceAgent),
           },
         }
       )
@@ -780,7 +784,7 @@ server.registerTool(
       category: z.string(),
       memoryId: z.string(),
       reason: z.string(),
-      sourceAgent: z.string().default(DEFAULT_AGENT),
+      sourceAgent: z.string().optional(),
     }),
   },
   async ({ category, memoryId, reason, sourceAgent }) =>
@@ -791,7 +795,7 @@ server.registerTool(
           method: "POST",
           body: {
             reason,
-            source_agent: sourceAgent,
+            source_agent: resolveSourceAgent(sourceAgent),
           },
         }
       )
@@ -806,7 +810,7 @@ server.registerTool(
       category: z.string(),
       memoryId: z.string(),
       reason: z.string(),
-      sourceAgent: z.string().default(DEFAULT_AGENT),
+      sourceAgent: z.string().optional(),
     }),
   },
   async ({ category, memoryId, reason, sourceAgent }) =>
@@ -817,7 +821,7 @@ server.registerTool(
           method: "POST",
           body: {
             reason,
-            source_agent: sourceAgent,
+            source_agent: resolveSourceAgent(sourceAgent),
           },
         }
       )
@@ -834,7 +838,7 @@ server.registerTool(
       content: z.string(),
       category: z.string().default("agent"),
       kind: z.string().default("fact"),
-      sourceAgent: z.string().default(DEFAULT_AGENT),
+      sourceAgent: z.string().optional(),
       reason: z.string().default("Superseded by a corrected or newer memory"),
       metadata: z.any().optional(),
       inheritProjectScope: z.boolean().optional(),
@@ -851,7 +855,7 @@ server.registerTool(
       content,
       category,
       kind,
-      source_agent: sourceAgent,
+      source_agent: resolveSourceAgent(sourceAgent),
       reason,
       metadata: objectMetadata(metadata),
       importance: importance ?? 0.5,
