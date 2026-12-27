@@ -7039,6 +7039,53 @@ def test_provenance_tokens_and_compact_hit_include_related_count_and_ordering(mo
         assert tokens == ["source: codex"]
 
 
+def test_parse_related_links_normalization_matches_backend(monkeypatch):
+    module = app(monkeypatch)
+
+    links = module.parse_related_links(
+        "agent",
+        {"related_to": ["agent/6", "agent/06", "email/5", "Emails/6"]},
+    )
+    assert links == [
+        {"category": "agent", "id": "6"},
+        {"category": "emails", "id": "6"},
+    ]
+    assert module.provenance_tokens(
+        "agent",
+        {"related_to": ["agent/6", "agent/06", "email/5", "Emails/6"]},
+    ) == ["related: 2"]
+
+    # Integer-valued floats and leading-zero decimal IDs <= 2147483647 normalize and deduplicate.
+    # IDs > 2147483647, string IDs, and rejected malformed/non-integer entries stay consistent.
+    normalized = module.parse_related_links(
+        "agent",
+        {
+            "related_to": [
+                6.0,
+                "06",
+                "agent/6",
+                "002147483647",
+                "2147483647",
+                "02147483648",
+                "mem-4102",
+                "emails/e-99",
+                6.5,
+                float("nan"),
+                float("inf"),
+                True,
+                "a/b/c",
+            ]
+        },
+    )
+    assert normalized == [
+        {"category": "agent", "id": "6"},
+        {"category": "agent", "id": "2147483647"},
+        {"category": "agent", "id": "02147483648"},
+        {"category": "agent", "id": "mem-4102"},
+        {"category": "emails", "id": "e-99"},
+    ]
+
+
 def test_memory_read_returns_compact_provenance_and_links_on_offset_zero_only(monkeypatch):
     module = app(monkeypatch)
     doc = "hello world"
