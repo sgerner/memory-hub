@@ -1,5 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { MemoryHubPlugin } from "./plugins/memory-hub.js";
 
 test("OpenCode scopes recall and stores without idle or compaction requests", async (t) => {
@@ -663,3 +667,24 @@ test("OpenCode memory_list accepts optional lifecycleStatus and project and seri
 });
 
 
+
+test("OpenCode names a linked worktree after its main checkout", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  delete process.env.MEMORY_HUB_PROFILE;
+  delete process.env.MEMORY_HUB_PROJECT;
+  const root = mkdtempSync(join(tmpdir(), "memory-hub-opencode-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, "main-checkout");
+  const worktree = join(root, "fix-something");
+  execFileSync("git", ["init", "-q", repo]);
+  execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", "init"]);
+  execFileSync("git", ["-C", repo, "worktree", "add", "-q", "--detach", worktree]);
+  let body;
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    body = JSON.parse(init.body);
+    return Response.json({ results: [] });
+  });
+  const plugin = await MemoryHubPlugin({ worktree });
+  await plugin.tool.memory_recall.execute({ query: "policy" });
+  assert.equal(body.project, basename(repo));
+});

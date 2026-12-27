@@ -1,4 +1,5 @@
-import { basename } from "node:path";
+import { execFileSync } from "node:child_process";
+import { basename, dirname } from "node:path";
 import { tool } from "@opencode-ai/plugin";
 
 const DEFAULT_GATEWAY_URL = "http://127.0.0.1:3112";
@@ -319,11 +320,27 @@ function pageArgs(args, defaultLimit, maxLimit) {
   return { offset, limit };
 }
 
+// Linked worktrees share the main checkout's .git, so they share its project name.
+function projectName(worktree) {
+  if (!worktree) return "";
+  try {
+    const commonDir = execFileSync("git", ["-C", worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 1000,
+    }).trim();
+    if (basename(commonDir) === ".git") return basename(dirname(commonDir));
+  } catch {
+    // Not a Git repository, or Git is unavailable.
+  }
+  return basename(worktree);
+}
+
 function memoryTools(worktree) {
   const defaultProfile = process.env.MEMORY_HUB_PROFILE || "coding";
   const mailEnabled = MAIL_PROFILES.includes(defaultProfile) && Boolean(process.env.MEMORY_MAIL_TOKEN);
   const configuredProject = process.env.MEMORY_HUB_PROJECT;
-  const project = configuredProject ?? basename(worktree || "");
+  const project = configuredProject ?? projectName(worktree);
   return {
     memory_health: tool({
       description: "Check whether Memory Hub is reachable.",

@@ -174,13 +174,15 @@ If you want an LLM to do the setup or restore work, start with [LLM_SETUP_PROMPT
 
 ## Agent plugins
 
-Install the plugin bundles for any machine that already has Codex, Antigravity, or OpenCode installed:
+Install the plugin bundles for any machine that already has Codex, Claude Code, Antigravity, or OpenCode installed:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sgerner/memory-hub/main/scripts/install-agent-plugins.sh | bash
 ```
 
-That command clones the repo, stages the plugin bundles in a local data directory, and registers whichever CLIs it finds on the machine.
+That command clones the repo, stages the plugin bundles in a local data directory, and registers whichever CLIs it finds on the machine. It also installs or updates the `memorex` CLI. Rerun it to update.
+
+Codex, Claude Code and Antigravity get hooks that recall context for relevant prompts and save durable outcomes when a turn ends. Turns that seem to quote a password, token or key are not saved. Claude's hooks are added to `~/.claude/settings.json` beside any you already have. Codex runs hooks only when its `hooks` feature is on and you have approved them.
 
 ## Mailbox actions
 

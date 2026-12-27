@@ -13,6 +13,9 @@ CODEX_MARKETPLACE_FILE="$CODEX_MARKETPLACE_DIR/marketplace.json"
 CODEX_BUNDLE_DIR="$INSTALL_DIR/memory-hub"
 ANTIGRAVITY_BUNDLE_DIR="$INSTALL_DIR/antigravity-memory-hub"
 OPENCODE_BUNDLE_DIR="$HOME/.opencode/plugins"
+CLAUDE_SETTINGS_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+CLI_DIR="$HOME/.local/share/memory-hub/cli"
+CLI_WRAPPER="$HOME/.local/bin/memorex"
 
 SOURCE_ROOT=""
 CLONE_TMP_DIR=""
@@ -266,9 +269,10 @@ update_jsonc_config() {
   local config_path="$2"
   local bundle_dir="$3"
 
-  python3 - "$mode" "$config_path" "$bundle_dir" <<'PY'
+  python3 - "$mode" "$config_path" "$bundle_dir" "$MEMORY_HUB_ENV_FILE" <<'PY'
 import json
 import os
+import shlex
 import stat
 import sys
 import tempfile
@@ -390,8 +394,9 @@ def atomic_write(path: Path, text: str, mode: int) -> None:
 
 def main() -> int:
     mode_name = sys.argv[1]
-    path = Path(sys.argv[2])
+    path = Path(sys.argv[2]).resolve()
     bundle = sys.argv[3]
+    env_file = sys.argv[4]
 
     if mode_name == "codex-marketplace":
         default_data = {
@@ -454,6 +459,23 @@ def main() -> int:
         if plugin_path not in plugins:
             plugins.append(plugin_path)
         data["plugin"] = plugins
+    elif mode_name == "claude-settings":
+        data, file_mode = load_jsonc_object(path, {})
+        hooks = data.setdefault("hooks", {})
+        if not isinstance(hooks, dict):
+            raise ValueError(f"cannot update {path}: 'hooks' must be an object")
+        script = os.path.join(bundle, "hooks", "memory-hub-hook.mjs")
+        for event, argument in (("UserPromptSubmit", "user-prompt-submit"), ("Stop", "stop")):
+            groups = hooks.setdefault(event, [])
+            if not isinstance(groups, list):
+                raise ValueError(f"cannot update {path}: 'hooks.{event}' must be an array")
+            # Replace only our own entry; other tools keep hooks here too.
+            groups[:] = [g for g in groups if "memory-hub-hook.mjs" not in json.dumps(g)]
+            env = shlex.quote(env_file)
+            command = f"if [ -f {env} ]; then set -a; . {env}; set +a; fi; node {shlex.quote(script)} {argument} claude"
+            # Claude blocks the prompt on exit code 2, which a broken env file could cause.
+            command = f"({command}) || exit 1"
+            groups.append({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
     else:
         raise ValueError(f"unsupported config update mode: {mode_name}")
 
@@ -503,6 +525,33 @@ install_codex() {
   upsert_codex_marketplace
   codex plugin add memory-hub@personal >/dev/null
   log "Codex plugin installed."
+  if codex features list 2>/dev/null | grep -Eq '^hooks .*false'; then
+    log "Codex has hooks turned off, so it gets no automatic context. To turn them on: codex features enable hooks"
+  fi
+}
+
+install_claude() {
+  if ! have claude; then
+    log "Claude Code not detected; skipping Claude hook install."
+    return
+  fi
+
+  update_jsonc_config "claude-settings" "$CLAUDE_SETTINGS_FILE" "$CODEX_BUNDLE_DIR"
+  log "Claude Code hooks installed."
+}
+
+install_cli() {
+  copy_bundle "$SOURCE_ROOT/memorex-cli" "$CLI_DIR"
+  if [[ ! -e "$CLI_WRAPPER" ]]; then
+    mkdir -p "$(dirname "$CLI_WRAPPER")"
+    {
+      printf '#!/usr/bin/env bash\nset -eu\nset -a\nsource %q\nset +a\n' "$MEMORY_HUB_ENV_FILE"
+      printf 'export MEMOREX_URL="${MEMOREX_URL:-$MEMORY_GATEWAY_URL}" MEMOREX_TOKEN="${MEMOREX_TOKEN:-$MEMORY_GATEWAY_TOKEN}"\n'
+      printf 'exec node %q "$@"\n' "$CLI_DIR/bin/memorex.js"
+    } > "$CLI_WRAPPER"
+    chmod +x "$CLI_WRAPPER"
+  fi
+  log "memorex CLI installed at $CLI_WRAPPER."
 }
 
 install_antigravity() {
@@ -544,7 +593,9 @@ main() {
   copy_bundle "$source_root/plugins/antigravity-memory-hub" "$ANTIGRAVITY_BUNDLE_DIR"
   copy_bundle "$source_root/.opencode/plugins" "$OPENCODE_BUNDLE_DIR"
 
+  install_cli
   install_codex
+  install_claude
   install_antigravity
   install_opencode
 

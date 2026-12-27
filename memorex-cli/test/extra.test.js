@@ -327,7 +327,7 @@ test("inferredProject caches git project lookups and negative null results by cw
   assert.equal(inferredProject(nested), path.basename(dirB));
 });
 
-test("inferredProject falls back to git for worktree .git pointer files", async (t) => {
+test("inferredProject names a linked worktree after its main checkout", async (t) => {
   const repoDir = await mkdtemp(path.join(os.tmpdir(), "memorex-wt-repo-"));
   const wtParent = await mkdtemp(path.join(os.tmpdir(), "memorex-wt-parent-"));
   const wtDir = path.join(wtParent, "feature-branch");
@@ -342,7 +342,7 @@ test("inferredProject falls back to git for worktree .git pointer files", async 
   await execFileAsync("git", ["-C", repoDir, "worktree", "add", "-q", "-b", "wt", wtDir]);
 
   resetInferredProjectCache();
-  assert.equal(inferredProject(wtDir), "feature-branch");
+  assert.equal(inferredProject(wtDir), path.basename(repoDir));
 });
 
 test("COMMAND_OPTIONS stays in parity with EXTRA_READ_ONLY.memory and capabilities writeCommands", async () => {
