@@ -15,3 +15,6 @@
 # directory-format dump under backups/agentmemory-db is retained.
 /backups/agentmemory-db-*.sql.gz
 /backups/memory-hub-settings-*.tar.gz
+
+# ChatGPT sign-in tokens and Codex caches. Sign in again after a restore.
+/codex/**

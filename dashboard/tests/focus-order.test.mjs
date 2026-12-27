@@ -2067,7 +2067,7 @@ test('Settings forms, IMAP account saves/renames, supersede validation failure, 
 	await cdp.waitForCondition(`
 		(() => {
 			const trigger = Array.from(document.querySelectorAll('summary')).find((b) =>
-				b.textContent && b.textContent.includes('Tokens & Routing')
+				b.textContent && b.textContent.includes('Provider & Parameters')
 			);
 			const hydratedEl = document.querySelector('a[aria-label="root: Documents File Explorer"]');
 			return !!trigger && !!hydratedEl && Object.getOwnPropertySymbols(hydratedEl).length > 0;
@@ -2075,7 +2075,7 @@ test('Settings forms, IMAP account saves/renames, supersede validation failure, 
 	`);
 
 	// Expand Enrichment section
-	await openAccordion('Tokens & Routing');
+	await openAccordion('Provider & Parameters');
 	await cdp.waitForCondition(`!!document.querySelector('form[action="?/secret"] button[type="submit"]')`);
 
 	// Enrichment secret Save

@@ -12,6 +12,7 @@
 		shouldInterceptBrowseClick,
 		type BrowserRoot
 	} from '$lib/settings-browser-navigation';
+	import EnrichmentProvider from './EnrichmentProvider.svelte';
 	import type { DirectoryBrowser } from '$lib/server/filesystem-browser';
 	import { onMount, tick, untrack } from 'svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
@@ -193,8 +194,13 @@
 
 	const actionBusy = (...actions: string[]) => actions.includes(pendingAction ?? '');
 	const workerById = (id: string) => data.workerSettings.find((w: { id: string }) => w.id === id);
-	const configuredSecrets = () =>
-		data.enrichmentSecretDefinitions.filter((s: { configured: boolean }) => s.configured).length;
+	const enrichmentSummary = () => {
+		const connection = data.enrichmentConnection;
+		if (connection.type === 'chatgpt') return `ChatGPT subscription, ${connection.model_name}`;
+		if (connection.type === 'api_key') return `${connection.provider_name}, ${connection.model_name}`;
+		const active = data.enrichmentSecretDefinitions.filter((s: { configured: boolean }) => s.configured).length;
+		return `Server defaults, ${active} of ${data.enrichmentSecretDefinitions.length} tokens active`;
+	};
 
 	function focusExplorerHeading(root: BrowserRoot) {
 		const heading = root === 'documents' ? documentsHeadingEl : obsidianHeadingEl;
@@ -430,7 +436,7 @@
 		</p>
 	</header>
 
-	{#if form?.message}
+	{#if form && 'message' in form && form.message}
 		<div
 			class="preset-tonal-primary mb-8 rounded-container px-4 py-3 text-sm"
 			role="status"
@@ -447,8 +453,8 @@
 			<summary class="flex w-full cursor-pointer list-none items-center justify-between gap-4 px-1 py-6 text-left focus-visible:outline-2 focus-visible:outline-primary-400 [&::-webkit-details-marker]:hidden">
 				<h2 class="m-0 min-w-0 font-normal">
 					<span class="block text-sm font-medium uppercase tracking-wider text-surface-300">Enrichment</span>
-					<span class="mt-1 block text-xl font-semibold tracking-tight text-surface-100">Tokens & Routing</span>
-					<span class="mt-1 block text-sm text-surface-300">{configuredSecrets()} of {data.enrichmentSecretDefinitions.length} tokens active</span>
+					<span class="mt-1 block text-xl font-semibold tracking-tight text-surface-100">Provider & Parameters</span>
+					<span class="mt-1 block text-sm text-surface-300">{enrichmentSummary()}</span>
 				</h2>
 				<span class="shrink-0 text-surface-300 transition-transform duration-200 group-open:rotate-180">
 					<svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19 9l-7 7-7-7" /></svg>
@@ -457,9 +463,11 @@
 
 			<div class="space-y-10 pb-8">
 
-					<!-- API Tokens -->
-					<div>
-						<h3 class="text-base font-semibold tracking-tight text-surface-100">API Tokens</h3>
+					<EnrichmentProvider connection={data.enrichmentConnection} initialStatus={data.enrichmentStatus} />
+
+					<!-- Server default tokens -->
+					<div class="border-t border-surface-800 pt-8">
+						<h3 class="text-base font-semibold tracking-tight text-surface-100">Server Default Tokens</h3>
 						<div class="mt-2 divide-y divide-surface-800">
 							{#each data.enrichmentSecretDefinitions as secret}
 								<div class="py-6">
