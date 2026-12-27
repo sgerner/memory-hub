@@ -314,6 +314,8 @@ test('Settings explorers and memory supersede composer preserve keyboard focus w
 	const port = await getFreePort();
 	const debugPort = await getFreePort();
 	const baseUrl = `http://127.0.0.1:${port}`;
+	const password = 'focus-order-settings-password';
+	const authHeader = 'Basic ' + Buffer.from(`memory:${password}`).toString('base64');
 
 	const serverProc = spawn(process.execPath, [serverEntry], {
 		cwd: dashboardDir,
@@ -322,9 +324,10 @@ test('Settings explorers and memory supersede composer preserve keyboard focus w
 			HOST: '127.0.0.1',
 			PORT: String(port),
 			ORIGIN: baseUrl,
+			MEMORY_DASHBOARD_PASSWORD: password,
 			MEMORY_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}`,
 			MEMORY_GATEWAY_TOKEN: 'test-gateway-token',
-			MEMORY_READER_TRUST_PROXY: 'true',
+			MEMORY_READER_TRUST_PROXY: 'false',
 			MEMORY_HUB_DATA_DIR: dataDir,
 			MEMORY_INGEST_DIR: ingestDir,
 			MEMORY_OBSIDIAN_DIR: obsidianDir
@@ -354,6 +357,12 @@ test('Settings explorers and memory supersede composer preserve keyboard focus w
 		await cdp.ready();
 		await cdp.send('Page.enable');
 		await cdp.send('Network.enable');
+		await cdp.send('Network.setExtraHTTPHeaders', {
+			headers: {
+				Authorization: authHeader,
+				Origin: baseUrl
+			}
+		});
 		await cdp.send('Runtime.enable');
 
 		const browseRequests = [];

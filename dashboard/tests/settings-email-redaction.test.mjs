@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dashboardDir = path.resolve(__dirname, '..');
 const serverEntry = path.join(dashboardDir, 'build', 'index.js');
+const PASSWORD = 'settings-email-redaction-test-password';
+const authHeader = 'Basic ' + Buffer.from(`memory:${PASSWORD}`).toString('base64');
 
 /**
  * Find an available TCP port on 127.0.0.1.
@@ -44,7 +46,7 @@ async function waitForServer(baseUrl, proc) {
 			throw new Error(`Dashboard server exited early with code ${proc.exitCode}`);
 		}
 		try {
-			const res = await fetch(`${baseUrl}/settings`);
+			const res = await fetch(`${baseUrl}/settings`, { headers: { authorization: authHeader } });
 			if (res.ok) return;
 		} catch {
 			// Server still starting up.
@@ -100,7 +102,8 @@ test('GET /settings and /settings/__data.json strip IMAP passwords while preserv
 			HOST: '127.0.0.1',
 			PORT: String(port),
 			ORIGIN: baseUrl,
-			MEMORY_HUB_DATA_DIR: dataDir
+			MEMORY_HUB_DATA_DIR: dataDir,
+			MEMORY_DASHBOARD_PASSWORD: PASSWORD
 		},
 		stdio: ['ignore', 'pipe', 'pipe']
 	});
@@ -114,7 +117,7 @@ test('GET /settings and /settings/__data.json strip IMAP passwords while preserv
 		await waitForServer(baseUrl, proc);
 
 		// 1. Verify HTML response includes account metadata and never leaks secrets.
-		const htmlRes = await fetch(`${baseUrl}/settings`);
+		const htmlRes = await fetch(`${baseUrl}/settings`, { headers: { authorization: authHeader } });
 		assert.equal(htmlRes.status, 200);
 		const html = await htmlRes.text();
 		assert.ok(html.includes('Work Mailbox'), 'HTML should include configured account name');
@@ -123,7 +126,7 @@ test('GET /settings and /settings/__data.json strip IMAP passwords while preserv
 		assert.ok(!html.includes(extraSecret), 'HTML must not contain unexpected extra secret fields');
 
 		// 2. Verify __data.json includes redacted metadata + hasPassword and never leaks secrets.
-		const dataRes = await fetch(`${baseUrl}/settings/__data.json`);
+		const dataRes = await fetch(`${baseUrl}/settings/__data.json`, { headers: { authorization: authHeader } });
 		assert.equal(dataRes.status, 200);
 		const dataText = await dataRes.text();
 		assert.ok(dataText.includes('Work Mailbox'), '__data.json should include configured account name');
@@ -148,7 +151,8 @@ test('GET /settings and /settings/__data.json strip IMAP passwords while preserv
 			method: 'POST',
 			headers: {
 				'content-type': 'application/x-www-form-urlencoded',
-				origin: baseUrl
+				origin: baseUrl,
+				authorization: authHeader
 			},
 			body: form.toString()
 		});
@@ -162,7 +166,7 @@ test('GET /settings and /settings/__data.json strip IMAP passwords while preserv
 		assert.equal(updated.password, canaryPassword, 'Blank password submission must preserve existing password');
 
 		// 4. Verify subsequent load still does not leak the preserved password.
-		const afterDataRes = await fetch(`${baseUrl}/settings/__data.json`);
+		const afterDataRes = await fetch(`${baseUrl}/settings/__data.json`, { headers: { authorization: authHeader } });
 		assert.equal(afterDataRes.status, 200);
 		const afterDataText = await afterDataRes.text();
 		assert.ok(afterDataText.includes('imap.updated.example.com'));

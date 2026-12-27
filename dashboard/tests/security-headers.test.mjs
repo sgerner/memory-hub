@@ -40,7 +40,7 @@ async function waitForServer(baseUrl, proc, headers = {}) {
 		if (proc.exitCode !== null) throw new Error(`Dashboard exited early with code ${proc.exitCode}`);
 		try {
 			const res = await fetch(`${baseUrl}/`, { headers });
-			if (res.ok || res.status === 401) return;
+			if (res.ok || res.status === 401 || res.status === 403) return;
 		} catch {
 			// still starting
 		}
@@ -223,8 +223,17 @@ test('dashboard HTML routes enforce framing and CSP headers while preserving dow
 		const unauthRes = await fetch(`${baseUrl}/`);
 		assert.equal(unauthRes.status, 401, stderr());
 		assertBaseSecurityHeaders(unauthRes, '/ (401)');
-		assert.match(unauthRes.headers.get('cache-control') ?? '', /no-store/);
+		assert.equal(unauthRes.headers.get('cache-control'), 'private, no-store');
 		await unauthRes.text();
+
+		// Invalid Basic Auth credentials must also be rejected with 401.
+		const badAuthHeader = 'Basic ' + Buffer.from('memory:wrong-password').toString('base64');
+		const badAuthRes = await fetch(`${baseUrl}/access`, { headers: { authorization: badAuthHeader } });
+		assert.equal(badAuthRes.status, 401, stderr());
+		assertBaseSecurityHeaders(badAuthRes, '/access (401 bad creds)');
+		assert.equal(badAuthRes.headers.get('cache-control'), 'private, no-store');
+		const badAuthBody = await badAuthRes.text();
+		assert.ok(!badAuthBody.includes(GATEWAY_TOKEN), '401 response must not leak gateway token');
 
 		// Every HTML route must return 200 with framing protection and restrictive CSP.
 		const htmlRoutes = [
@@ -297,7 +306,7 @@ test('dashboard HTML routes enforce framing and CSP headers while preserving dow
 	}
 });
 
-test('early 403 responses for unconfigured auth include baseline security headers', async () => {
+test('early 403 responses fail closed across all routes when auth is unconfigured and proxy trust is disabled', async () => {
 	const dataDir = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-headers-403-test-'));
 	const gatewayPort = await getFreePort();
 	const dashboardPort = await getFreePort();
@@ -312,11 +321,91 @@ test('early 403 responses for unconfigured auth include baseline security header
 
 	try {
 		await waitForServer(baseUrl, proc);
-		for (const route of ['/mail', '/personal', '/memories/agent/mem-1']) {
-			const res = await fetch(`${baseUrl}${route}`);
+		for (const route of [
+			'/',
+			'/access',
+			'/access/__data.json',
+			'/settings',
+			'/settings/__data.json',
+			'/settings/browse?root=documents',
+			'/api/queue-status',
+			'/mail',
+			'/personal',
+			'/memories/agent/mem-1'
+		]) {
+			const res = await fetch(`${baseUrl}${route}`, {
+				headers: {
+					'x-forwarded-user': 'spoofed-admin',
+					'remote-user': 'spoofed-admin'
+				}
+			});
 			assert.equal(res.status, 403, `${route} should be 403; stderr=${stderr()}`);
 			assertBaseSecurityHeaders(res, `${route} (403)`);
-			assert.match(res.headers.get('cache-control') ?? '', /no-store/);
+			assert.equal(res.headers.get('cache-control'), 'private, no-store', `${route}: cache-control`);
+			const body = await res.text();
+			assert.ok(!body.includes(GATEWAY_TOKEN), `${route}: 403 body must not leak gateway token`);
+		}
+
+		const actionRes = await fetch(`${baseUrl}/settings?/secret`, {
+			method: 'POST',
+			headers: {
+				'content-type': 'application/x-www-form-urlencoded',
+				origin: baseUrl
+			},
+			body: 'key=llm_api_key&value=should-not-save'
+		});
+		assert.equal(actionRes.status, 403, `POST /settings?/secret should be 403; stderr=${stderr()}`);
+		assertBaseSecurityHeaders(actionRes, 'POST /settings?/secret (403)');
+		assert.equal(actionRes.headers.get('cache-control'), 'private, no-store');
+		await actionRes.text();
+	} finally {
+		await stop(proc);
+		await new Promise((resolve) => gateway.close(resolve));
+		await rm(dataDir, { recursive: true, force: true });
+	}
+});
+
+test('proxy trust allows overview and reader routes while keeping credential and admin routes fail-closed', async () => {
+	const dataDir = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-headers-proxy-test-'));
+	const gatewayPort = await getFreePort();
+	const dashboardPort = await getFreePort();
+	const gateway = await startFakeGateway(gatewayPort);
+	const { proc, baseUrl, stderr } = spawnDashboard({
+		port: dashboardPort,
+		gatewayPort,
+		dataDir,
+		password: null,
+		trustProxy: true
+	});
+
+	try {
+		await waitForServer(baseUrl, proc);
+
+		// Credential, admin, mail, and personal routes must always fail closed when password is unset.
+		for (const route of [
+			'/access',
+			'/access/__data.json',
+			'/settings',
+			'/settings/__data.json',
+			'/settings/browse?root=documents',
+			'/mail',
+			'/mail/__data.json',
+			'/personal',
+			'/personal/__data.json'
+		]) {
+			const res = await fetch(`${baseUrl}${route}`);
+			assert.equal(res.status, 403, `${route} should be 403 even with proxy trust; stderr=${stderr()}`);
+			assertBaseSecurityHeaders(res, `${route} (403 proxy)`);
+			assert.equal(res.headers.get('cache-control'), 'private, no-store', `${route}: cache-control`);
+			const body = await res.text();
+			assert.ok(!body.includes(GATEWAY_TOKEN), `${route}: 403 body must not leak gateway token`);
+		}
+
+		// Overview, reader, and queue-status API remain accessible behind a trusted proxy.
+		for (const route of ['/', '/memories/agent/mem-1', '/api/queue-status']) {
+			const res = await fetch(`${baseUrl}${route}`);
+			assert.equal(res.status, 200, `${route} should be 200 with proxy trust; stderr=${stderr()}`);
+			assertBaseSecurityHeaders(res, `${route} (200 proxy)`);
 			await res.text();
 		}
 	} finally {
