@@ -491,22 +491,55 @@ def rerank_candidates(
             else:
                 scored_index_set = set(exact_indices)
                 if grounding_applies:
-                    grounded_indices = [
+                    remaining = pool_size - len(scored_index_set)
+                    grounded_backfill_indices = [
                         idx
                         for idx, cand in enumerate(candidates)
-                        if idx not in scored_index_set and grounding_by_candidate[id(cand)][0]
+                        if idx not in scored_index_set
+                        and cand.get("_category_backfill")
+                        and grounding_by_candidate[id(cand)][0]
                     ]
-                    grounded_indices.sort(
+                    grounded_backfill_indices.sort(
                         key=lambda idx: (-grounding_by_candidate[id(candidates[idx])][1], idx)
                     )
-                    for idx in grounded_indices:
+                    grounded_primary_indices = [
+                        idx
+                        for idx, cand in enumerate(candidates)
+                        if idx not in scored_index_set
+                        and not cand.get("_category_backfill")
+                        and grounding_by_candidate[id(cand)][0]
+                    ]
+                    grounded_primary_indices.sort(
+                        key=lambda idx: (-grounding_by_candidate[id(candidates[idx])][1], idx)
+                    )
+                    backfill_grounded_budget = remaining // 2
+                    for idx in grounded_backfill_indices[:backfill_grounded_budget]:
                         if len(scored_index_set) >= pool_size:
                             break
                         scored_index_set.add(idx)
-                for idx in range(len(candidates)):
-                    if len(scored_index_set) >= pool_size:
-                        break
-                    scored_index_set.add(idx)
+                    for idx in grounded_primary_indices:
+                        if len(scored_index_set) >= pool_size:
+                            break
+                        scored_index_set.add(idx)
+                    for idx in grounded_backfill_indices[backfill_grounded_budget:]:
+                        if len(scored_index_set) >= pool_size:
+                            break
+                        scored_index_set.add(idx)
+                remaining_after_tier2 = pool_size - len(scored_index_set)
+                if remaining_after_tier2 > 0:
+                    backfill_budget = remaining_after_tier2 // 2
+                    if backfill_budget > 0:
+                        backfill_indices = [
+                            idx
+                            for idx, cand in enumerate(candidates)
+                            if idx not in scored_index_set and cand.get("_category_backfill")
+                        ]
+                        for idx in backfill_indices[:backfill_budget]:
+                            scored_index_set.add(idx)
+                    for idx in range(len(candidates)):
+                        if len(scored_index_set) >= pool_size:
+                            break
+                        scored_index_set.add(idx)
             scored_candidates = [
                 candidates[idx] for idx in range(len(candidates)) if idx in scored_index_set
             ]
@@ -625,6 +658,7 @@ def rerank_candidates(
                     cand.setdefault("explanation", {})["exact_name_pinned"] = True
     for cand in candidates:
         cand.pop("_exact_name", None)
+        cand.pop("_category_backfill", None)
     if explain and not reranker_applied:
         ranked_by = "grounding_coverage" if grounding_coverage_ranked else "hybrid"
         for cand in sliced:
@@ -2986,6 +3020,7 @@ def combine_candidates(
                     break
                 if counts[source] < target_count and queue:
                     row = queue.popleft()
+                    row["_category_backfill"] = True
                     selected.append(row)
                     seen.add((source, row["id"]))
                     counts[source] += 1
