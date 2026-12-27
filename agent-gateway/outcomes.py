@@ -29,10 +29,12 @@ FEEDS = {
     "radar",
 }
 KINDS = {"routine", "decision", "opportunity", "deadline", "renewal", "change"}
-SCOPES = {"emails", "code", "documents", "obsidian", "agent", "calendar", "contacts"}
+SCOPES = {"emails", "code", "documents", "obsidian", "agent", "calendar", "contacts"} | {
+    name.strip() for name in os.getenv("MEMORY_CATEGORIES", "").split(",") if name.strip()
+}
 ID = re.compile(r"^[a-zA-Z0-9_.-]{1,128}$")
 REF = re.compile(
-    r"^(emails|code|documents|obsidian|agent|calendar|contacts|work|radar|changes|draft|task):[a-zA-Z0-9_.-]{1,128}$"
+    r"^[a-z][a-z0-9_]{0,62}:[a-zA-Z0-9_.-]{1,128}$"  # Any memory category, work, radar, ...
 )
 MARKS = {
     "selected",

@@ -17,6 +17,9 @@ LOOKBACK = timedelta(days=180)
 ATLAS_LIMIT = 20000
 INDEX_LIMIT = 1000
 CATEGORIES = ("agent", "obsidian", "documents", "emails", "calendar", "contacts", "code")
+# Everything else, including custom categories, holds notes: they stay relevant
+# for longer and may state dates or blockers.
+SHORT_LIVED = ("emails", "calendar", "contacts", "code")
 FEEDS = {
     "decision": "decisions", "change": "decisions", "opportunity": "opportunities",
     "deadline": "renewals", "renewal": "renewals",
@@ -89,14 +92,14 @@ def _lines(category, text):
         yield line
 
 
-def _atlas(path, now, gaps):
+def _atlas(path, now, gaps, categories):
     sources, changes = {}, []
     # Use the existing schema without initializing, repairing or migrating a store.
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         db.execute("BEGIN")
         pending = []
-        for category in CATEGORIES:
-            horizon = LOOKBACK if category in ("agent", "documents", "obsidian") else FRESH
+        for category in categories:
+            horizon = FRESH if category in SHORT_LIVED else LOOKBACK
             rows = db.execute("""
                 SELECT s.id,s.occurred_at,s.title,substr(s.text,1,5000)
                 FROM sources s WHERE s.category=? AND s.occurred_at>=? AND s.occurred_at<=?
@@ -150,7 +153,7 @@ def _atlas(path, now, gaps):
             if idx == ATLAS_LIMIT:
                 gaps.add("chronicle")
                 break
-            if (cat not in CATEGORIES or old_cat not in CATEGORIES or not SAFE.fullmatch(sid)
+            if (cat not in categories or old_cat not in categories or not SAFE.fullmatch(sid)
                     or not SAFE.fullmatch(old_sid) or SECRET.search(f"{subject} {prop} {value} {before}")):
                 continue
             ref = f"{cat}:{sid}"
@@ -408,7 +411,7 @@ def _automatic(sources, fresh, now, results, covered):
     parked_sources = []
     for s in sources:
         category = s.ref.partition(":")[0]
-        if category not in ("agent", "obsidian", "documents", "emails"):
+        if category in ("calendar", "contacts", "code"):
             continue
         if not s.lines or CLOSED.search(s.title) or any(CLOSED.search(line) for line in s.lines):
             continue
@@ -473,8 +476,11 @@ def _automatic(sources, fresh, now, results, covered):
             break
 
 
-def collect(home, watches, *, now, sql=None):
-    """Return complete or explicitly degraded snapshots. Never mutate sources or watches."""
+def collect(home, watches, *, now, sql=None, categories=()):
+    """Return complete or explicitly degraded snapshots. Never mutate sources or watches.
+
+    categories adds configured memory categories to the built-in ones.
+    """
     if now.tzinfo is None:
         raise ValueError("now must include a time zone")
     now = now.astimezone(UTC)
@@ -484,7 +490,8 @@ def collect(home, watches, *, now, sql=None):
     gaps = set()
     sources, changes = {}, []
     try:
-        sources, changes = _atlas(home / "state" / "atlas.sqlite", now, gaps)
+        sources, changes = _atlas(home / "state" / "atlas.sqlite", now, gaps,
+                                  tuple(dict.fromkeys(CATEGORIES + tuple(categories))))
     except (sqlite3.Error, ValueError, OSError, OverflowError):
         gaps.add("atlas")
     code_requested = any(w.get("scope") == "code" and FEEDS[w["kind"]] != "renewals" for w in active)

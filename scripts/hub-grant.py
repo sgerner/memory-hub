@@ -7,10 +7,12 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import secrets
 import tempfile
 import time
 
+CATEGORIES = runpy.run_path(str(Path(__file__).with_name("hub-pump.py")))["CATEGORIES"]
 PROFILES = {
     "reader": "focus.context focus.rate focus.metrics focus.preferences knowledge.search knowledge.read knowledge.open",
     "collaborator": "changes.list changes.read changes.propose work.brief work.list work.get work.history work.create work.update files.read files.list files.create files.replace files.append",
@@ -40,7 +42,7 @@ def main():
     cli.add_argument("operation", choices=["issue", "revoke", "list"])
     cli.add_argument("actor", nargs="?")
     cli.add_argument("--profile", choices=PROFILES)
-    cli.add_argument("--category", choices=["agent", "code", "documents", "emails", "obsidian"],
+    cli.add_argument("--category", choices=sorted(CATEGORIES),
                      action="append", default=[])
     cli.add_argument("--days", type=int)
     args = cli.parse_args()

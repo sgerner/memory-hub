@@ -39,3 +39,15 @@ def test_install_creates_parent_dir_with_0700(tmp_path):
     assert target.stat().st_mode & 0o777 == 0o600
     assert target.read_text() == "secret-value"
 
+
+
+def test_custom_category_can_be_granted(tmp_path, monkeypatch):
+    monkeypatch.setenv("HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent,notes")
+    def run(actor, category):
+        return subprocess.run([sys.executable, Path(__file__).parents[1] / "hub-grant.py", "issue", actor,
+                               "--profile", "reader", "--category", category], capture_output=True, text=True)
+    assert run("custom", "notes").returncode == 0
+    assert run("typo", "note").returncode != 0
+    grants = json.loads((tmp_path / "private/agents.json").read_text())
+    assert list(grants) == ["custom"] and grants["custom"]["categories"] == ["notes"]

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { findingUrl, scopes, type CoverageStatus, type OutcomePage, type Finding, type Summary, type Signal, type Watch } from './outcomes';
+import { findingUrl, watchScopes, type CoverageStatus, type OutcomePage, type Finding, type Summary, type Signal, type Watch } from './outcomes';
 import { env } from '$env/dynamic/private';
 import { fail, isRedirect, redirect, type ActionFailure } from '@sveltejs/kit';
 import {
@@ -322,7 +322,7 @@ export const actions:Actions = {
 					const dated = ['renewal','deadline'].includes(kind);
 					if (!validId(request_id) || !title || title.length > 180 || next_step.length > 500 ||
 						(dated ? !validDate(due_date) : !['change','opportunity','decision'].includes(kind) ||
-						!query || query.length > 240 || !scopes.includes(scope) || project.length > 150)) {
+						!query || query.length > 240 || !watchScopes().includes(scope) || project.length > 150)) {
 						return fail(400,{message:'Check the watch title, date or phrase, and source.'});
 					}
 					await call('outcomes','propose',{kind,title,next_step,request_id,

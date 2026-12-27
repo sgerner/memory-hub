@@ -36,3 +36,9 @@ export function writeCategory(categories: readonly string[] = MEMORY_CATEGORIES)
 	if (categories.includes('agent')) return 'agent';
 	return categories.find((name) => !SYNCED_CATEGORIES.includes(name));
 }
+
+/** Built-in names from a fixed menu plus any enabled custom categories. */
+export function withCustomCategories(builtin: readonly string[]): string[] {
+	const custom = MEMORY_CATEGORIES.filter((name) => !DEFAULT_MEMORY_CATEGORIES.includes(name));
+	return [...new Set([...builtin, ...custom])];
+}
