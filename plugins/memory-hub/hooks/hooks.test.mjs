@@ -1088,3 +1088,57 @@ test('both hooks read the env file when the agent was started without gateway se
   await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: 's', cwd: harness.root }, env);
   assert.deepEqual(harness.requests.map((request) => request.authorization), ['Bearer file token', 'Bearer file token']);
 });
+
+test('both hooks populate empty gateway env vars from agent.env while preserving non-empty and empty MEMORY_HUB_PROJECT overrides', async (t) => {
+  const harness = await makeHarness(t);
+  const configDir = path.join(harness.root, 'config');
+  await mkdir(path.join(configDir, 'memory-hub'), { recursive: true });
+  const envFile = path.join(configDir, 'memory-hub', 'agent.env');
+  const prompt = 'Recall the earlier decisions about ports in this project';
+  const transcriptPath = path.join(harness.root, 'transcript.jsonl');
+  await writeTranscript(transcriptPath, [{ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: prompt }]);
+
+  // Empty exported gateway vars are populated from agent.env, while explicit empty MEMORY_HUB_PROJECT="" stays empty.
+  await writeFile(
+    envFile,
+    [
+      `export MEMORY_GATEWAY_URL=${harness.gatewayUrl}`,
+      `MEMORY_GATEWAY_TOKEN='file token'`,
+      `MEMORY_HUB_PROJECT='env-file-project'`,
+      '',
+    ].join('\n'),
+  );
+  const emptyGatewayEnv = {
+    XDG_CONFIG_HOME: configDir,
+    MEMORY_GATEWAY_URL: '',
+    MEMORY_GATEWAY_TOKEN: '',
+    MEMORY_HUB_PROJECT: '',
+  };
+  await runHook(harness, codexHook, 'user-prompt-submit', { prompt, session_id: 'empty-1', cwd: harness.root }, emptyGatewayEnv);
+  await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: 'empty-1', cwd: harness.root }, emptyGatewayEnv);
+  assert.deepEqual(harness.requests.map((request) => request.authorization), ['Bearer file token', 'Bearer file token']);
+  assert.deepEqual(harness.requests.map((request) => Object.hasOwn(request.body, 'project')), [false, false]);
+
+  // Non-empty process.env values override agent.env while empty vars still fall back to agent.env.
+  harness.requests.length = 0;
+  await writeFile(
+    envFile,
+    [
+      'export MEMORY_GATEWAY_URL=http://127.0.0.1:1',
+      `MEMORY_GATEWAY_TOKEN='override file token'`,
+      `MEMORY_HUB_PROJECT=''`,
+      '',
+    ].join('\n'),
+  );
+  const overrideEnv = {
+    XDG_CONFIG_HOME: configDir,
+    MEMORY_GATEWAY_URL: harness.gatewayUrl,
+    MEMORY_GATEWAY_TOKEN: '',
+    MEMORY_HUB_PROJECT: undefined,
+  };
+  await runHook(harness, codexHook, 'user-prompt-submit', { prompt, session_id: 'override-1', cwd: harness.root }, overrideEnv);
+  await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: 'override-1', cwd: harness.root }, overrideEnv);
+  assert.deepEqual(harness.requests.map((request) => request.authorization), ['Bearer override file token', 'Bearer override file token']);
+  // Omitted MEMORY_HUB_PROJECT copies the empty override from agent.env.
+  assert.deepEqual(harness.requests.map((request) => Object.hasOwn(request.body, 'project')), [false, false]);
+});
