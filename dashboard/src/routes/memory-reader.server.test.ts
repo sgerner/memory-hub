@@ -452,4 +452,52 @@ describe('memory reader route +page.server.ts load', () => {
 		assert.equal(result.data?.retention, 'durable');
 		assert.equal(result.data?.reason, 'Refresh steps');
 	});
+
+	it('forwards include_inactive=true on memory detail route load to /related', async () => {
+		const requested: string[] = [];
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			requested.push(urlStr);
+			if (urlStr.includes('/related')) {
+				return json({
+					related_to: [
+						{
+							category: 'agent',
+							id: 'mem-arch-1',
+							document: 'Archived outgoing preview.',
+							lifecycle_status: 'archived'
+						}
+					],
+					referenced_by: [
+						{
+							category: 'agent',
+							id: 'mem-sup-2',
+							document: 'Superseded incoming backlink.',
+							lifecycle_status: 'superseded'
+						}
+					],
+					truncated: false
+				});
+			}
+			return json({ category: 'agent', id: '42', document: 'Primary record', metadata: {} });
+		}) as typeof fetch;
+
+		const data = await load({
+			params: { category: 'agent', id: '42' },
+			url: new URL('http://localhost/memories/agent/42?include_inactive=true')
+		});
+
+		assert.equal(data.includeInactiveRelated, true);
+		assert.deepEqual(requested, [
+			'http://gateway.test/v1/memories/agent/42',
+			'http://gateway.test/v1/memories/agent/42/related?include_inactive=true'
+		]);
+		const relatedResult = await (data.relatedStream as Promise<{
+			related: { relatedTo: Array<{ document: string }>; referencedBy: Array<{ document: string }> } | null;
+			relatedUnavailable: boolean;
+		}>);
+		assert.equal(relatedResult.relatedUnavailable, false);
+		assert.equal(relatedResult.related?.relatedTo[0].document, 'Archived outgoing preview.');
+		assert.equal(relatedResult.related?.referencedBy[0].document, 'Superseded incoming backlink.');
+	});
 });

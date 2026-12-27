@@ -589,4 +589,132 @@ describe('home route +page.server.ts load', () => {
 		assert.deepEqual(healthyResult.failed_categories, []);
 		assert.deepEqual(healthyResult.timed_out_categories, []);
 	});
+
+	it('forwards valid lifecycle_status and trimmed project to /v1/memories/{category} including custom categories', async () => {
+		const categoriesMod = (await vite.ssrLoadModule('/src/lib/categories.ts')) as {
+			MEMORY_CATEGORIES: string[];
+			setMemoryCategories: (names: string[]) => void;
+		};
+		const previousCategories = [...categoriesMod.MEMORY_CATEGORIES];
+		categoriesMod.setMemoryCategories(['personal', 'agent', 'emails', 'obsidian', 'documents', 'code']);
+
+		try {
+			const requestedUrls: string[] = [];
+			const supersededMemory = {
+				category: 'personal',
+				id: 'mem-sup-1',
+				document: 'Superseded decision for alpha.',
+				lifecycle_status: 'superseded',
+				metadata: { lifecycle_status: 'superseded', project: 'alpha' }
+			};
+
+			globalThis.fetch = (async (input: string | URL | Request) => {
+				const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+				requestedUrls.push(urlStr);
+				return new Response(JSON.stringify({ memories: [supersededMemory] }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			}) as typeof fetch;
+
+			const data = await load({
+				url: new URL('http://localhost/?category=personal&lifecycle_status=superseded&project=%20alpha%20'),
+				depends: () => {}
+			});
+
+			assert.equal(data.category, 'personal');
+			assert.equal(data.lifecycleStatus, 'superseded');
+			assert.equal(data.project, 'alpha');
+			assert.equal(data.includeInactive, false);
+			assert.deepEqual(data.memories, [supersededMemory]);
+			assert.deepEqual(requestedUrls, [
+				'http://gateway.test/v1/memories/personal?limit=30&include_inactive=false&document_max_chars=1500&lifecycle_status=superseded&project=alpha'
+			]);
+		} finally {
+			categoriesMod.setMemoryCategories(previousCategories);
+		}
+	});
+
+	it('safely ignores invalid lifecycle_status and overlong or blank project inputs on load', async () => {
+		const requestedUrls: string[] = [];
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			requestedUrls.push(urlStr);
+			return new Response(JSON.stringify({ memories: [] }), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}) as typeof fetch;
+
+		const overlongProject = 'p'.repeat(201);
+		const data = await load({
+			url: new URL(`http://localhost/?category=agent&lifecycle_status=bogus&project=${overlongProject}`),
+			depends: () => {}
+		});
+
+		assert.equal(data.lifecycleStatus, null);
+		assert.equal(data.project, '');
+		assert.deepEqual(requestedUrls, [
+			'http://gateway.test/v1/memories/agent?limit=30&include_inactive=false&document_max_chars=1500'
+		]);
+	});
+
+	it('recall action trims and forwards project when non-empty, omits when blank, and rejects overlong project with 400', async () => {
+		const bodies: Array<Record<string, unknown>> = [];
+		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			bodies.push(JSON.parse(String(init?.body ?? '{}')));
+			return new Response(
+				JSON.stringify({
+					results: [
+						{
+							category: 'agent',
+							id: 'mem-proj-1',
+							document: 'Alpha project note.',
+							metadata: { lifecycle_status: 'active', project: 'alpha' }
+						}
+					]
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } }
+			);
+		}) as typeof fetch;
+
+		// Non-empty project with surrounding whitespace -> trimmed & included
+		const scopedForm = new FormData();
+		scopedForm.set('query', 'deployment');
+		scopedForm.set('project', '  alpha/service  ');
+		const scopedResult = await recallAction({
+			request: new Request('http://localhost/?/recall', { method: 'POST', body: scopedForm })
+		});
+		assert.equal(bodies.length, 1);
+		assert.equal(bodies[0].project, 'alpha/service');
+		assert.equal(scopedResult.project, 'alpha/service');
+
+		// Blank project -> omitted from payload
+		const blankForm = new FormData();
+		blankForm.set('query', 'deployment');
+		blankForm.set('project', '   ');
+		const blankResult = await recallAction({
+			request: new Request('http://localhost/?/recall', { method: 'POST', body: blankForm })
+		});
+		assert.equal(bodies.length, 2);
+		assert.equal('project' in bodies[1], false, 'project must be omitted when blank');
+		assert.equal(blankResult.project, '');
+
+		// Overlong (>200 chars) project -> 400 validation error without calling gateway
+		const overlongForm = new FormData();
+		overlongForm.set('query', 'deployment');
+		overlongForm.set('project', 'x'.repeat(201));
+		const overlongResult = (await recallAction({
+			request: new Request('http://localhost/?/recall', { method: 'POST', body: overlongForm })
+		})) as {
+			status?: number;
+			data?: { operation?: string; error?: boolean; project?: string; message?: string };
+		};
+		assert.equal(bodies.length, 2, 'overlong recall project must not call gateway');
+		assert.equal(overlongResult.status, 400);
+		assert.equal(overlongResult.data?.operation, 'recall');
+		assert.equal(overlongResult.data?.error, true);
+		assert.equal(overlongResult.data?.project, 'x'.repeat(201));
+		assert.match(String(overlongResult.data?.message ?? ''), /200 characters or fewer/);
+	});
 });
