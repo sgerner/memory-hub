@@ -83,16 +83,9 @@ async function claude() {
     const statuses = await Promise.all([promptScript, stopScript].map((script) => compareHook(script, source)));
     hook = statuses.includes("missing") ? "missing" : statuses.includes("stale") ? "stale" : "ok";
   }
-  const mcpFiles = process.env.CLAUDE_CONFIG_DIR
-    ? [path.join(process.env.CLAUDE_CONFIG_DIR, ".claude.json"), home(".claude.json")]
-    : [home(".claude.json")];
-  let mcp = false;
-  for (const mcpFile of mcpFiles) {
-    if ((await readJson(mcpFile))?.mcpServers?.["memory-hub"]) {
-      mcp = true;
-      break;
-    }
-  }
+  // Claude Code reads only this file when CLAUDE_CONFIG_DIR is set, not ~/.claude.json.
+  const mcpFile = path.join(process.env.CLAUDE_CONFIG_DIR || os.homedir(), ".claude.json");
+  const mcp = Boolean((await readJson(mcpFile))?.mcpServers?.["memory-hub"]);
   let fix;
   if (hook === "disabled") fix = `Remove "disableAllHooks" from ${file}.`;
   else if (hook === "missing") fix = `Add ${HOOK_NAME} UserPromptSubmit and Stop hooks to ${file}, and check that the file is valid JSON and the script exists.`;

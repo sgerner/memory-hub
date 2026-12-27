@@ -221,7 +221,7 @@ test("doctor --agents handles empty overview categories and overview failures af
   assert.deepEqual(failingResult.lines.at(-1), { error: "memory gateway request failed (HTTP 500)" });
 });
 
-test("doctor --agents honors CLAUDE_CONFIG_DIR MCP with fallback and detects stale Claude hooks", async (t) => {
+test("doctor --agents reads MCP only from CLAUDE_CONFIG_DIR and detects stale Claude hooks", async (t) => {
   const f = await fixture(t);
   await f.install("claude");
   const configDir = path.join(f.root, "custom-claude");
@@ -236,11 +236,11 @@ test("doctor --agents honors CLAUDE_CONFIG_DIR MCP with fallback and detects sta
   let claude = (await f.run({ CLAUDE_CONFIG_DIR: configDir })).lines.find((line) => line.agent === "claude");
   assert.deepEqual([claude.hook, claude.mcp, claude.fix], ["ok", true, undefined]);
 
-  // Fallback to ~/.claude.json when CLAUDE_CONFIG_DIR/.claude.json lacks memory-hub.
+  // A server registered only in ~/.claude.json is invisible to Claude under CLAUDE_CONFIG_DIR.
   await f.write("custom-claude/.claude.json", { mcpServers: {} });
   await f.write(".claude.json", { mcpServers: { "memory-hub": { env: { TOKEN: SECRET } } } });
   claude = (await f.run({ CLAUDE_CONFIG_DIR: configDir })).lines.find((line) => line.agent === "claude");
-  assert.deepEqual([claude.hook, claude.mcp], ["ok", true]);
+  assert.deepEqual([claude.hook, claude.mcp], ["ok", false]);
 
   // Stale Stop or UserPromptSubmit hook reports hook: "stale" with a reinstall hint.
   await f.write(installed, "outdated");
