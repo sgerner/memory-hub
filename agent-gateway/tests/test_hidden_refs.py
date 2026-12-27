@@ -230,3 +230,124 @@ def test_unrestricted_gateway_accepts_mask_characters(monkeypatch):
     calls = serve(monkeypatch, gateway)
     asyncio.run(gateway.memory_supersede("agent", "42", "emails/••"))
     assert len(writes(calls)) == 1
+
+
+def test_mask_hidden_refs_caches_regex_and_invalidates_on_category_change(monkeypatch):
+    gateway = load(monkeypatch, "agent,code")
+    gateway._hidden_ref_matcher.cache_clear()
+
+    compile_calls = 0
+    real_compile = gateway.re.compile
+
+    def counting_compile(*args, **kwargs):
+        nonlocal compile_calls
+        compile_calls += 1
+        return real_compile(*args, **kwargs)
+
+    monkeypatch.setattr(gateway.re, "compile", counting_compile)
+
+    assert gateway.mask_hidden_refs("see emails/97 and documents/3") == "see emails/•• and documents/•"
+    assert gateway.mask_hidden_refs("another email/8") == "another email/•"
+    assert compile_calls == 1
+
+    # Deduplicated lowercase prefixes: "email" covers "emails".
+    _, prefixes = gateway._hidden_ref_matcher(frozenset(gateway.CONFIGURED_CATEGORIES) - frozenset(gateway.DEFAULT_CATEGORIES))
+    assert "email" in prefixes
+    assert "emails" not in prefixes
+
+    # Dynamic category update compiles a fresh matcher and changes masking immediately.
+    monkeypatch.setattr(gateway, "DEFAULT_CATEGORIES", ["agent", "code", "documents"])
+    assert gateway.mask_hidden_refs("see emails/97 and documents/3") == "see emails/•• and documents/3"
+    assert compile_calls == 2
+
+    # Reverting to the previous hidden set hits the LRU cache without recompiling.
+    monkeypatch.setattr(gateway, "DEFAULT_CATEGORIES", ["agent", "code"])
+    assert gateway.mask_hidden_refs("see emails/97 and documents/3") == "see emails/•• and documents/•"
+    assert compile_calls == 2
+
+
+def test_mask_hidden_refs_cow_and_in_place_modes(monkeypatch):
+    gateway = load(monkeypatch, "agent,code")
+
+    unchanged = {"a": "plain text", "nested": ["https://x.com/emails/97", "code/2", 42]}
+    assert gateway.mask_hidden_refs(unchanged) is unchanged
+    assert gateway.mask_hidden_refs(unchanged)["nested"] is unchanged["nested"]
+
+    original = {
+        "untouched": {"note": "hello world"},
+        "changed": ["clean", "see emails/97"],
+    }
+    cow_result = gateway.mask_hidden_refs(original)
+    assert cow_result is not original
+    assert cow_result["changed"] is not original["changed"]
+    assert cow_result["untouched"] is original["untouched"]
+    assert original["changed"][1] == "see emails/97"
+    assert cow_result["changed"][1] == "see emails/••"
+
+    in_place_target = {
+        "untouched": {"note": "hello world"},
+        "changed": ["clean", "see emails/97"],
+    }
+    in_place_result = gateway.mask_hidden_refs(in_place_target, in_place=True)
+    assert in_place_result is in_place_target
+    assert in_place_result["changed"] is in_place_target["changed"]
+    assert in_place_target["changed"][1] == "see emails/••"
+
+
+def test_backend_response_masks_in_place_without_cloning(monkeypatch):
+    gateway = load(monkeypatch, "agent,code")
+    decoded = {"memory": {"id": "42", "document": "see emails/97", "metadata": {"tags": ["a", "b"]}}}
+    response = httpx.Response(200, json=decoded)
+    monkeypatch.setattr(response, "json", lambda: decoded)
+
+    result = gateway.Backend._response(response)
+    assert result is decoded
+    assert result["memory"] is decoded["memory"]
+    assert result["memory"]["metadata"] is decoded["memory"]["metadata"]
+    assert result["memory"]["metadata"]["tags"] is decoded["memory"]["metadata"]["tags"]
+    assert result["memory"]["document"] == "see emails/••"
+
+
+@pytest.mark.parametrize("payload", [
+    {"emails/••": "value"},
+    {"nested": {"key": ["ok", ("clean", "emails / #••")]}},
+    {"list_of_dicts": [{"inner": "see documents/•"}]},
+    ("prefix", {"k": "EMAIL/#•"}),
+])
+def test_reject_masked_refs_walks_nested_keys_values_lists_and_tuples(monkeypatch, payload):
+    gateway = load(monkeypatch, "agent,code")
+    monkeypatch.setattr(gateway.json, "dumps", lambda *a, **kw: pytest.fail("json.dumps must not be called"))
+
+    with pytest.raises(HTTPException) as exc:
+        gateway.reject_masked_refs(payload)
+    assert exc.value.status_code == 422
+    assert "hidden by this gateway" in exc.value.detail
+
+
+def test_reject_masked_refs_skips_json_dumps_and_only_scans_strings_with_bullet(monkeypatch):
+    gateway = load(monkeypatch, "agent,code")
+    monkeypatch.setattr(gateway.json, "dumps", lambda *a, **kw: pytest.fail("json.dumps must not be called"))
+
+    searched: list[str] = []
+    real_pattern = gateway.MASKED_REF_PATTERN
+
+    class SpyPattern:
+        def search(self, text: str):
+            searched.append(text)
+            return real_pattern.search(text)
+
+    monkeypatch.setattr(gateway, "MASKED_REF_PATTERN", SpyPattern())
+
+    clean_payload = {
+        "content": "no bullet characters here emails/97",
+        "metadata": {
+            "title": "plain title",
+            "bullets": ["• first item", ("plain tuple item", "• second item")],
+            "count": 3,
+            "flag": True,
+            "empty": None,
+        },
+    }
+    gateway.reject_masked_refs(clean_payload)
+    assert searched == ["• first item", "• second item"]
+
