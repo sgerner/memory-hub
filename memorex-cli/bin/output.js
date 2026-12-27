@@ -624,7 +624,7 @@ function truncateTextEnvelope(envelope, field, serialize, fits, { adjustNextOffs
     throw new Error("increase --max-tokens to fit result metadata");
   }
 
-  findMaxFittingPrefix(envelope[field], (clipped, keptCodePoints) => {
+  const kept = findMaxFittingPrefix(envelope[field], (clipped, keptCodePoints) => {
     bounded[field] = clipped;
     if (hasNumericOffset) {
       bounded.next_offset = envelope.offset + keptCodePoints;
@@ -636,6 +636,8 @@ function truncateTextEnvelope(envelope, field, serialize, fits, { adjustNextOffs
     }
     return false;
   });
+  // An empty slice would repeat next_offset, so a caller paging by it would never advance.
+  if (!kept) throw new Error("increase --max-tokens to fit result metadata");
   return lastFit;
 }
 

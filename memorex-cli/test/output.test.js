@@ -2058,3 +2058,18 @@ test("render truncates get (document) envelopes with Unicode-safe slicing across
 });
 
 
+
+test("render never returns an empty read or get slice as success", async () => {
+  const opts = { disallowedSpecial: new Set() };
+  for (const envelope of [
+    { id: "1", offset: 10, text: "alpha beta ".repeat(50), next_offset: null },
+    { id: "1", document: "alpha beta ".repeat(50) },
+  ]) {
+    const field = "text" in envelope ? "text" : "document";
+    const empty = { ...envelope, [field]: "", truncated: true, clipped: true };
+    if (field === "text") empty.next_offset = envelope.offset;
+    // Room for the metadata and an empty string, but not for one character.
+    const budget = countTokens(JSON.stringify(empty) + "\n", opts);
+    await assert.rejects(render(envelope, "compact", budget), /increase --max-tokens/);
+  }
+});
