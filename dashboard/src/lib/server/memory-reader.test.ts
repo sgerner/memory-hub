@@ -699,4 +699,73 @@ test('loadMemoryReader ignores ?compare=previous when memory has no predecessor'
 	assert.deepEqual(requested, ['/v1/memories/agent/mem_root', '/v1/memories/agent/mem_root/related']);
 	assert.equal(data.comparePrevious, true);
 	assert.equal(data.previousComparison, null);
+	assert.equal(data.includeInactiveRelated, false);
+});
+
+test('loadMemoryReader forwards include_inactive=true to /related and hydrates inactive outgoing and incoming memories', async () => {
+	const requested: string[] = [];
+	const get: GatewayGet = async <T>(path: string): Promise<T> => {
+		requested.push(path);
+		if (path === '/v1/memories/agent/mem-1/related?include_inactive=true') {
+			return {
+				related_to: [
+					{
+						category: 'agent',
+						id: 'mem-old-out',
+						document: 'Archived architecture note with full preview.',
+						lifecycle_status: 'archived',
+						recorded_at: '2026-11-10T10:00:00Z',
+						provenance: 'codex'
+					}
+				],
+				referenced_by: [
+					{
+						category: 'agent',
+						id: 'mem-sup-in',
+						document: 'Superseded decision that cites mem-1.',
+						lifecycle_status: 'superseded',
+						recorded_at: '2026-11-12T10:00:00Z',
+						provenance: 'claude'
+					}
+				],
+				truncated: false
+			} as T;
+		}
+		return {
+			category: 'agent',
+			id: 'mem-1',
+			document: 'Primary active memory.',
+			metadata: { lifecycle_status: 'active', related_to: JSON.stringify(['agent/mem-old-out']) }
+		} as T;
+	};
+
+	const data = await loadMemoryReader(get, 'agent', 'mem-1', params('include_inactive=true'));
+	assert.equal(data.includeInactiveRelated, true);
+	assert.deepEqual(requested, [
+		'/v1/memories/agent/mem-1',
+		'/v1/memories/agent/mem-1/related?include_inactive=true'
+	]);
+	const relatedResult = await data.relatedStream;
+	assert.equal(relatedResult?.relatedUnavailable, false);
+	assert.equal(relatedResult?.related?.relatedTo.length, 1);
+	assert.equal(relatedResult?.related?.relatedTo[0].lifecycleStatus, 'archived');
+	assert.equal(
+		relatedResult?.related?.relatedTo[0].document,
+		'Archived architecture note with full preview.'
+	);
+	assert.equal(relatedResult?.related?.referencedBy.length, 1);
+	assert.equal(relatedResult?.related?.referencedBy[0].lifecycleStatus, 'superseded');
+	assert.equal(
+		relatedResult?.related?.referencedBy[0].document,
+		'Superseded decision that cites mem-1.'
+	);
+
+	// Also supports related_inactive=true alias
+	requested.length = 0;
+	const aliasData = await loadMemoryReader(get, 'agent', 'mem-1', params('related_inactive=true'));
+	assert.equal(aliasData.includeInactiveRelated, true);
+	assert.deepEqual(requested, [
+		'/v1/memories/agent/mem-1',
+		'/v1/memories/agent/mem-1/related?include_inactive=true'
+	]);
 });

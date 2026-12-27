@@ -86,6 +86,8 @@ export type MemoryReaderData = {
 	 * memory detail rendering is never blocked by reverse lookups.
 	 */
 	relatedStream: Promise<RelatedLoadResult> | null;
+	/** True when ?include_inactive=true (or ?related_inactive=true) was requested for related links. */
+	includeInactiveRelated: boolean;
 	/** True when ?compare=previous was requested. */
 	comparePrevious: boolean;
 	/** Populated only when ?compare=previous is set and the memory supersedes a valid predecessor. */
@@ -214,7 +216,12 @@ export async function loadMemoryReader(
 		})();
 	}
 
-	const relatedPath = `/v1/memories/${enc(memory.category)}/${enc(memory.id)}/related`;
+	const includeInactiveRelated =
+		searchParams.get('include_inactive') === 'true' || searchParams.get('related_inactive') === 'true';
+	const relatedBasePath = `/v1/memories/${enc(memory.category)}/${enc(memory.id)}/related`;
+	const relatedPath = includeInactiveRelated
+		? `${relatedBasePath}?include_inactive=true`
+		: relatedBasePath;
 	const loadRelated = async (): Promise<RelatedLoadResult> => {
 		try {
 			const rawRelated = await get<unknown>(relatedPath);
@@ -278,6 +285,7 @@ export async function loadMemoryReader(
 		attachmentsStream,
 		historyStream,
 		relatedStream,
+		includeInactiveRelated,
 		comparePrevious,
 		previousComparison
 	};

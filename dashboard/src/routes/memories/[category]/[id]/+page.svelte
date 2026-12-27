@@ -1,6 +1,9 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { writeCategory } from '$lib/categories';
+	import { buildRelatedInactiveHref } from '$lib/memory-filters';
 	import Markdown from '$lib/Markdown.svelte';
 	import { parseMarkdown } from '$lib/markdown';
 	import {
@@ -38,9 +41,13 @@
 	const replacementTarget = $derived(supersessionTarget(data.memory, 'superseded_by'));
 	const predecessorTarget = $derived(supersessionTarget(data.memory, 'supersedes'));
 	const baseMemoryHref = $derived(memoryHref(data.memory.category, data.memory.id));
-	const compareToggleHref = $derived(
-		data.comparePrevious ? baseMemoryHref : `${baseMemoryHref}?compare=previous`
-	);
+	const compareToggleHref = $derived.by(() => {
+		const params = new URLSearchParams();
+		if (!data.comparePrevious) params.set('compare', 'previous');
+		if (data.includeInactiveRelated) params.set('include_inactive', 'true');
+		const query = params.toString();
+		return query ? `${baseMemoryHref}?${query}` : baseMemoryHref;
+	});
 	const badgeClassForStatus = (status: string) =>
 		status === 'active'
 			? 'badge preset-tonal-success'
@@ -62,7 +69,11 @@
 		return null;
 	}
 	const backHref = $derived(`/?category=${encodeURIComponent(data.memory.category)}#records`);
-	const threadOffsetParam = (offset: number) => `?thread_offset=${offset}`;
+	const threadOffsetParam = (offset: number) => {
+		const params = new URLSearchParams({ thread_offset: String(offset) });
+		if (data.includeInactiveRelated) params.set('include_inactive', 'true');
+		return `?${params.toString()}`;
+	};
 	const memoryKey = $derived(`${data.memory.category}:${data.memory.id}`);
 
 	const defaultKind = $derived<MemoryKind>(
@@ -821,6 +832,21 @@
 				{/snippet}
 
 				{#if data.relatedStream}
+					<div class="border-b border-surface-800 pb-4">
+						<label class="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-surface-200 select-none">
+							<input
+								id="related-include-inactive"
+								type="checkbox"
+								class="checkbox"
+								checked={data.includeInactiveRelated}
+								onchange={(event) => {
+									const nextHref = buildRelatedInactiveHref(page.url, event.currentTarget.checked);
+									void goto(nextHref, { noScroll: true, keepFocus: true });
+								}}
+							/>
+							<span>Include inactive related memories</span>
+						</label>
+					</div>
 					{#await data.relatedStream}
 						{@render bareRelated(true, false)}
 					{:then result}
@@ -864,6 +890,12 @@
 										{/each}
 									</ul>
 								</section>
+							{/if}
+
+							{#if related.relatedTo.length === 0 && nonNavigableRelatedLinks.length === 0 && related.referencedBy.length === 0}
+								<p class="border-b border-surface-800 pb-6 text-xs text-surface-400">
+									No {data.includeInactiveRelated ? '' : 'active '}related memories or incoming backlinks.
+								</p>
 							{/if}
 						{/if}
 					{/await}
