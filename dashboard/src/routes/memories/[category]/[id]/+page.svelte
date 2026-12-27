@@ -12,11 +12,13 @@
 		memoryHref,
 		memoryLifecycleStatus,
 		isSupersededMemory,
+		supersededNoticeFor,
 		supersessionTarget,
 		type HydratedRelatedMemory,
 		type MemoryKind,
 		type RetentionTier,
-		type RevisionHistory
+		type RevisionHistory,
+		type SupersededNotice
 	} from '$lib/memory-reader';
 	import { formatProvenance } from '$lib/provenance';
 	import { tick } from 'svelte';
@@ -46,14 +48,6 @@
 				? 'badge preset-tonal-error'
 				: 'badge preset-tonal-warning';
 	const badgeClass = $derived(badgeClassForStatus(lifecycle));
-	function activeHeadNoticeFor(history: RevisionHistory | null) {
-		return history?.head && !history.head.isCurrent && history.head.href
-			? {
-					head: history.head,
-					count: history.count
-				}
-			: null;
-	}
 	function historyDiagnosticNoticeFor(history: RevisionHistory | null): string | null {
 		if (!history) return null;
 		if (history.truncated && history.brokenLink) {
@@ -363,26 +357,31 @@
 			</div>
 		{/if}
 
-		{#if data.historyStream}
-			{#await data.historyStream then historyResult}
-				{@const activeHeadNotice = activeHeadNoticeFor(historyResult.history)}
-				{#if activeHeadNotice}
-					<div
-						role="status"
-						class="mt-6 flex flex-col gap-2 rounded-r-md border border-warning-700/40 border-l-2 border-l-warning-400 bg-warning-950/35 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between"
-					>
-						<p class="text-sm text-warning-200">
-							Superseded revision: a newer {activeHeadNotice.head.lifecycleStatus === 'active' ? 'active version' : 'revision'} exists ({activeHeadNotice.count} {activeHeadNotice.count === 1 ? 'revision' : 'revisions'} in chain). Superseded memories can't be restored.
-						</p>
+		{#snippet supersededBanner(notice: SupersededNotice | null)}
+			{#if notice && (lifecycle !== 'expired' || Boolean(notice.actionHref))}
+				<div
+					role="status"
+					class="mt-6 flex flex-col gap-2 rounded-r-md border border-warning-700/40 border-l-2 border-l-warning-400 bg-warning-950/35 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+				>
+					<p class="text-sm text-warning-200">{notice.message}</p>
+					{#if notice.actionHref && notice.actionLabel}
 						<a
 							class="whitespace-nowrap text-sm font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
-							href={activeHeadNotice.head.href}
+							href={notice.actionHref}
 						>
-							{activeHeadNotice.head.lifecycleStatus === 'active' ? 'Open active head' : 'Open latest revision'} <span aria-hidden="true">→</span>
+							{notice.actionLabel} <span aria-hidden="true">→</span>
 						</a>
-					</div>
-				{/if}
+					{/if}
+				</div>
+			{/if}
+		{/snippet}
+
+		{#if data.historyStream}
+			{#await data.historyStream then historyResult}
+				{@render supersededBanner(supersededNoticeFor(data.memory, historyResult.history))}
 			{/await}
+		{:else}
+			{@render supersededBanner(supersededNoticeFor(data.memory, null))}
 		{/if}
 
 		<div class="grid gap-12 pt-8 lg:grid-cols-3">

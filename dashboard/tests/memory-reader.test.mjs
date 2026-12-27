@@ -1185,3 +1185,90 @@ test('reader view renders opt-in predecessor diff toggle, inline diff panel, and
 		'current document remains visible when predecessor is unavailable'
 	);
 });
+
+test('reader SSR renders Superseded revision banner for redacted superseded memory with no lifecycle form or replacement link', async () => {
+	const manifestUrl = pathToFileURL(path.join(dashboardDir, 'build', 'server', 'manifest.js')).href;
+	const { manifest } = await import(manifestUrl);
+
+	const readerRoute = manifest._.routes.find((r) => r.id === '/memories/[category]/[id]');
+	assert.ok(readerRoute, 'memory reader route should exist in built server manifest');
+	const ReaderPage = await (await manifest._.nodes[readerRoute.page.leaf]()).component();
+
+	const redactedMemory = {
+		category: 'agent',
+		id: 'mem-4821',
+		document: '## Q4 Production Freeze Window\n\nAll non-critical production deployments are paused.',
+		lifecycle_status: 'superseded',
+		metadata: {
+			title: 'Deployment freeze policy for Q4',
+			memory_kind: 'decision',
+			retention: 'normal',
+			source: 'agent',
+			recorded_at: '2026-12-09T00:00:00Z',
+			lifecycle_status: 'archived',
+			superseded: true
+		}
+	};
+
+	const baseRedactedData = {
+		memory: redactedMemory,
+		title: 'Deployment freeze policy for Q4',
+		dateLabel: 'Dec 9, 2026',
+		dateTime: '2026-12-09T00:00:00.000Z',
+		originalPath: '/memories/agent/mem-4821/original',
+		originals: false,
+		relatedLinks: [],
+		provenanceDetails: [
+			{ label: 'Category', value: 'agent' },
+			{ label: 'ID', value: 'mem-4821' },
+			{ label: 'Status', value: 'superseded' }
+		],
+		isEmail: false,
+		thread: null,
+		threadUnavailable: false,
+		attachments: [],
+		attachmentsUnavailable: false,
+		historyStream: null,
+		relatedStream: null,
+		comparePrevious: false,
+		previousComparison: null
+	};
+
+	const redactedOut = render(ReaderPage, { props: { data: baseRedactedData, form: null } });
+	assert.match(
+		redactedOut.body,
+		/<div[^>]*role="status"[^>]*>[\s\S]*?Superseded revision: this record has been replaced by a memory outside the categories enabled on this gateway\. Superseded memories can't be restored\.[\s\S]*?<\/div>/,
+		'redacted superseded memory renders the Superseded revision status banner'
+	);
+	assert.ok(!redactedOut.body.includes('Open replacement'), 'redacted superseded memory must not render Open replacement link');
+	assert.ok(!redactedOut.body.includes('Open active head'), 'redacted superseded memory must not render Open active head link');
+	assert.ok(!redactedOut.body.includes('Open latest revision'), 'redacted superseded memory must not render Open latest revision link');
+	assert.ok(!redactedOut.body.includes('id="reader-lifecycle-reason"'), 'redacted superseded memory must not render lifecycle form');
+	assert.ok(!redactedOut.body.includes('formaction="?/restore"'), 'redacted superseded memory must not render restore action');
+	assert.ok(!redactedOut.body.includes('aria-controls="supersede-composer"'), 'redacted superseded memory must not render Supersede button');
+	assert.ok(redactedOut.body.includes('copy link'), 'redacted superseded memory keeps copy link action');
+
+	// Expired + redacted superseded memory suppresses the duplicate linkless banner because the expired banner already notes supersession.
+	const expiredRedactedOut = render(ReaderPage, {
+		props: {
+			data: {
+				...baseRedactedData,
+				memory: {
+					...redactedMemory,
+					lifecycle_status: 'expired',
+					metadata: { ...redactedMemory.metadata, retention: 'ephemeral', superseded: true }
+				}
+			},
+			form: null
+		}
+	});
+	assert.ok(
+		expiredRedactedOut.body.includes('Expired ephemeral memory:') &&
+			expiredRedactedOut.body.includes('has already been superseded'),
+		'expired redacted memory keeps the expired superseded banner'
+	);
+	assert.ok(
+		!expiredRedactedOut.body.includes('Superseded revision:'),
+		'expired redacted memory suppresses duplicate linkless Superseded revision banner'
+	);
+});

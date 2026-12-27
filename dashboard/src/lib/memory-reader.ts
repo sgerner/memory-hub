@@ -86,6 +86,12 @@ export type SupersessionTarget = {
 	href: string;
 };
 
+export type SupersededNotice = {
+	message: string;
+	actionLabel: string | null;
+	actionHref: string | null;
+};
+
 export type RevisionHistoryItem = {
 	category: string;
 	id: string;
@@ -309,6 +315,39 @@ export function supersessionTarget(
 		id,
 		label: `${category} / #${id}`,
 		href: memoryHref(category, id)
+	};
+}
+
+export function supersededNoticeFor(
+	memory: {
+		category?: string | null;
+		lifecycle_status?: unknown;
+		metadata?: Record<string, unknown> | null;
+	},
+	history: RevisionHistory | null = null
+): SupersededNotice | null {
+	if (!isSupersededMemory(memory)) return null;
+	if (history?.head && !history.head.isCurrent && history.head.href) {
+		const isActiveHead = history.head.lifecycleStatus === 'active';
+		return {
+			message: `Superseded revision: a newer ${isActiveHead ? 'active version' : 'revision'} exists (${history.count} ${history.count === 1 ? 'revision' : 'revisions'} in chain). Superseded memories can't be restored.`,
+			actionLabel: isActiveHead ? 'Open active head' : 'Open latest revision',
+			actionHref: history.head.href
+		};
+	}
+	const replacement = supersessionTarget(memory, 'superseded_by');
+	if (replacement) {
+		return {
+			message: `Superseded revision: a newer revision exists (${replacement.label}). Superseded memories can't be restored.`,
+			actionLabel: 'Open replacement',
+			actionHref: replacement.href
+		};
+	}
+	return {
+		message:
+			"Superseded revision: this record has been replaced by a memory outside the categories enabled on this gateway. Superseded memories can't be restored.",
+		actionLabel: null,
+		actionHref: null
 	};
 }
 
