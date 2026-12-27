@@ -28,6 +28,15 @@ def checksum(path):
     return digest.hexdigest()
 
 
+def _copy_and_hash(src, dst):
+    digest = hashlib.sha256()
+    with src.open("rb") as reader, dst.open("wb") as writer:
+        for chunk in iter(lambda: reader.read(65536), b""):
+            digest.update(chunk)
+            writer.write(chunk)
+    return digest.hexdigest()
+
+
 def regular(path):
     if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
         raise ValueError("Expected a private regular file")
@@ -67,17 +76,27 @@ def database(path):
     return contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True))
 
 
-def verify(root):
-    manifest = json.loads(regular(root / "manifest.json").read_text())
+def load_manifest(root):
+    raw = regular(root / "manifest.json").read_bytes()
+    manifest = json.loads(raw.decode("utf-8"))
     if not isinstance(manifest, dict) or "activity.sqlite" not in manifest:
         raise ValueError("Missing activity database")
-    for name, digest in manifest.items():
+    # Reject unexpected names before anything is read or written under them.
+    for name in manifest:
         parts = Path(name).parts
         if name not in DATABASES and not (len(parts) == 2 and parts[0] == "files"
                 and parts[1] != ".." and not parts[1].startswith(".")):
             raise ValueError("Unexpected snapshot entry")
+        if (root / name).parent.is_symlink():
+            raise ValueError("Invalid snapshot checksum or directory")
+    return manifest, raw
+
+
+def verify(root):
+    manifest, _ = load_manifest(root)
+    for name, digest in manifest.items():
         target = root / name
-        if target.parent.is_symlink() or checksum(regular(target)) != digest:
+        if checksum(regular(target)) != digest:
             raise ValueError("Invalid snapshot checksum or directory")
         if name in DATABASES:
             with database(target) as conn:
@@ -98,7 +117,7 @@ def snapshot(root, stage, mail, now=None):
     if files.is_symlink() or not files.is_dir():
         raise ValueError("Expected a workspace files directory")
     (stage / "files").mkdir()
-    names = []
+    manifest = {}
     fd = os.open(files, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH)
@@ -106,8 +125,7 @@ def snapshot(root, stage, mail, now=None):
             if path.name.startswith("."):
                 continue
             name = "files/" + path.name
-            shutil.copyfile(regular(path), stage / name)
-            names.append(name)
+            manifest[name] = _copy_and_hash(regular(path), stage / name)
     finally:
         os.close(fd)
     for name in sorted(DATABASES):
@@ -121,14 +139,30 @@ def snapshot(root, stage, mail, now=None):
             if name in {"work.sqlite", "changes.sqlite", "atlas.sqlite", "radar.sqlite", "focus.sqlite", "outcomes.sqlite"} and not src.exists() and not src.is_symlink():
                 continue
             src = regular(src)
-        with database(src) as source, contextlib.closing(sqlite3.connect(stage / name)) as dest:
+        dest_path = stage / name
+        with database(src) as source, contextlib.closing(sqlite3.connect(dest_path)) as dest:
             source.backup(dest)
             dest.execute("PRAGMA journal_mode=DELETE")
-        names.append(name)
-    (stage / "manifest.json").write_text(json.dumps({n:checksum(stage / n) for n in names}, sort_keys=True))
+        manifest[name] = checksum(dest_path)
+    (stage / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
     (stage / "metadata.json").write_text(
         json.dumps({"created_at": _utc_timestamp(now)}, sort_keys=True) + "\n"
     )
+    # Reads every destination file back, so a bad write is never published.
+    return verify(stage)
+
+
+def restore(source, stage):
+    manifest, raw_manifest = load_manifest(source)
+    (stage / "files").mkdir()
+    (stage / "manifest.json").write_bytes(raw_manifest)
+    for name in manifest:
+        (stage / name).parent.mkdir(exist_ok=True)
+        shutil.copyfile(regular(source / name), stage / name)
+    metadata = source / "metadata.json"
+    if metadata.exists() or metadata.is_symlink():
+        shutil.copyfile(regular(metadata), stage / "metadata.json")
+    # Checking the copy against the manifest also catches a damaged source.
     return verify(stage)
 
 
@@ -161,16 +195,7 @@ def main():
                 print(f"Error: {exc}", file=sys.stderr)
                 raise SystemExit(1) from exc
         else:
-            manifest = verify(args.source)
-            (stage / "files").mkdir()
-            for name in [*manifest, "manifest.json"]:
-                (stage / name).parent.mkdir(exist_ok=True)
-                shutil.copyfile(regular(args.source / name), stage / name)
-            metadata = args.source / "metadata.json"
-            if metadata.exists() or metadata.is_symlink():
-                shutil.copyfile(regular(metadata), stage / "metadata.json")
-            if verify(stage) != manifest:
-                raise ValueError("Restore did not match snapshot")
+            manifest = restore(args.source, stage)
         stage.rename(target)
         print("Verified entries", len(manifest))
 

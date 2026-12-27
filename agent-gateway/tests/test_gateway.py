@@ -1817,16 +1817,12 @@ def test_canonical_profile_categories_respect_custom_configured_categories_and_c
         assert email_response.json()["detail"] == "No enabled categories for this profile"
 
         module.service.backend.calls.clear()
-        default_five_response = client.post(
+        omitted_all_response = client.post(
             "/v1/recall",
-            json={
-                "query": "notes",
-                "profile": "all",
-                "categories": ["agent", "emails", "obsidian", "documents", "code"],
-            },
+            json={"query": "notes", "profile": "all"},
         )
-        assert default_five_response.status_code == 200
-        assert default_five_response.json()["searched_categories"] == ["agent", "custom"]
+        assert omitted_all_response.status_code == 200
+        assert omitted_all_response.json()["searched_categories"] == ["agent", "custom"]
         assert module.service.backend.calls == [
             (
                 "/search-multi",
@@ -1839,6 +1835,7 @@ def test_canonical_profile_categories_respect_custom_configured_categories_and_c
 
         module.service.backend.calls.clear()
         for rejected in (
+            {"profile": "all", "categories": ["agent", "emails", "obsidian", "documents", "code"]},
             {"profile": "all", "categories": ["code"]},
             {"profile": "all", "categories": ["agent", "obsidian"]},
             {"profile": "all", "categories": ["agent", "emails", "obsidian", "documents", "code", "extra"]},
@@ -1849,7 +1846,7 @@ def test_canonical_profile_categories_respect_custom_configured_categories_and_c
         assert not module.service.backend.calls
 
 
-def test_profile_all_subset_and_superset_memory_categories_with_legacy_compatibility(monkeypatch):
+def test_profile_all_subset_and_superset_memory_categories_strict_explicit_filters(monkeypatch):
     # Subset deployment: MEMORY_CATEGORIES omits obsidian and documents
     monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails,code")
     monkeypatch.delenv("MEMORY_GATEWAY_CATEGORIES", raising=False)
@@ -1861,21 +1858,8 @@ def test_profile_all_subset_and_superset_memory_categories_with_legacy_compatibi
         assert omitted.json()["searched_categories"] == ["agent", "emails", "code"]
 
         subset_module.service.backend.calls.clear()
-        legacy = client.post(
-            "/v1/recall",
-            json={
-                "query": "deploy checklist",
-                "profile": "all",
-                "categories": ["agent", "emails", "obsidian", "documents", "code"],
-            },
-        )
-        assert legacy.status_code == 200
-        assert legacy.json()["searched_categories"] == ["agent", "emails", "code"]
-        assert len(subset_module.service.backend.calls) == 1
-        assert subset_module.service.backend.calls[0][1]["categories"] == ["agent", "emails", "code"]
-
-        subset_module.service.backend.calls.clear()
         for rejected in (
+            {"profile": "all", "categories": ["agent", "emails", "obsidian", "documents", "code"]},
             {"profile": "all", "categories": ["obsidian"]},
             {"profile": "all", "categories": ["agent", "obsidian"]},
             {"profile": "coding", "categories": ["agent", "obsidian"]},
@@ -1907,25 +1891,38 @@ def test_profile_all_subset_and_superset_memory_categories_with_legacy_compatibi
 
     superset_module.service.backend = SupersetBackend()
     with TestClient(superset_module.app, headers=headers) as client:
-        for payload in (
-            {"query": "deploy checklist", "profile": "all", "limit": 10},
-            {
+        superset_module.service.backend.calls.clear()
+        omitted_response = client.post(
+            "/v1/recall",
+            json={"query": "deploy checklist", "profile": "all", "limit": 10},
+        )
+        assert omitted_response.status_code == 200
+        omitted_body = omitted_response.json()
+        assert omitted_body["searched_categories"] == ["agent", "emails", "obsidian", "documents", "code", "notes"]
+        assert len(superset_module.service.backend.calls) == 1
+        assert superset_module.service.backend.calls[0][1]["categories"] == [
+            "agent", "emails", "obsidian", "documents", "code", "notes"
+        ]
+        assert any(row["category"] == "notes" for row in omitted_body["results"])
+
+        superset_module.service.backend.calls.clear()
+        explicit_five_response = client.post(
+            "/v1/recall",
+            json={
                 "query": "deploy checklist",
                 "profile": "all",
                 "categories": ["agent", "emails", "obsidian", "documents", "code"],
                 "limit": 10,
             },
-        ):
-            superset_module.service.backend.calls.clear()
-            response = client.post("/v1/recall", json=payload)
-            assert response.status_code == 200
-            body = response.json()
-            assert body["searched_categories"] == ["agent", "emails", "obsidian", "documents", "code", "notes"]
-            assert len(superset_module.service.backend.calls) == 1
-            assert superset_module.service.backend.calls[0][1]["categories"] == [
-                "agent", "emails", "obsidian", "documents", "code", "notes"
-            ]
-            assert any(row["category"] == "notes" for row in body["results"])
+        )
+        assert explicit_five_response.status_code == 200
+        explicit_five_body = explicit_five_response.json()
+        assert explicit_five_body["searched_categories"] == ["agent", "emails", "obsidian", "documents", "code"]
+        assert len(superset_module.service.backend.calls) == 1
+        assert superset_module.service.backend.calls[0][1]["categories"] == [
+            "agent", "emails", "obsidian", "documents", "code"
+        ]
+        assert not any(row["category"] == "notes" for row in explicit_five_body["results"])
 
         superset_module.service.backend.calls.clear()
         for rejected in (
@@ -4396,8 +4393,8 @@ def test_compact_hit_provenance_includes_superseded_by_and_cross_category_prefix
             },
         }
     )
-    assert cross_cat_archived["provenance"] == "supersedes: obsidian/#abcdef · superseded by: agent/#998877 · archived"
-    assert cross_cat_archived["lifecycle_status"] == "archived"
+    assert cross_cat_archived["provenance"] == "supersedes: obsidian/#abcdef · superseded by: agent/#998877 · superseded"
+    assert cross_cat_archived["lifecycle_status"] == "superseded"
 
 
 def test_memory_history_rest_and_mcp_traverses_multi_hop_cross_category_chain(monkeypatch):
@@ -7047,7 +7044,7 @@ def test_provenance_tokens_and_compact_hit_include_related_count_and_ordering(mo
         "supersedes: #4610",
         "superseded by: #4905",
         "related: 2",
-        "archived by dashboard: Superseded",
+        "superseded: Superseded",
     ]
 
     # Malformed JSON strings, invalid entries, and empty lists omit related token safely.
@@ -7191,12 +7188,12 @@ def test_memory_read_returns_compact_provenance_and_links_on_offset_zero_only(mo
         assert archived == {
             "category": "agent",
             "id": "arch-1",
-            "lifecycle_status": "archived",
+            "lifecycle_status": "superseded",
             "offset": 0,
             "total": 11,
             "text": "hello world",
             "next_offset": None,
-            "provenance": "source: dashboard · superseded by: documents/#88 · archived by dashboard: Updated",
+            "provenance": "source: dashboard · superseded by: documents/#88 · superseded: Updated",
             "superseded_by": {"category": "documents", "id": "88"},
         }
 
@@ -8712,7 +8709,8 @@ def test_supersede_expired_ephemeral_memory_archives_previous_and_creates_active
         assert sent["inherit_project_scope"] is True
 
         archived_prev = client.get("/v1/memories/documents/doc-ephemeral-042", headers=headers).json()
-        assert archived_prev["lifecycle_status"] == "archived"
+        assert archived_prev["lifecycle_status"] == "superseded"
+        assert archived_prev["metadata"]["lifecycle_status"] == "archived"
         assert archived_prev["metadata"]["superseded_by_id"] == "mem-promoted-001"
 
         replacement = client.get("/v1/memories/agent/mem-promoted-001", headers=headers).json()
@@ -9108,7 +9106,7 @@ def test_transition_actors_preserved_across_patches_and_legacy_fallbacks(monkeyp
             == 200
         )
         sup_tokens = module.provenance_tokens("agent", store[("agent", "m_supersede_old")]["metadata"])
-        assert "archived by alice: Updated policy" in sup_tokens
+        assert "superseded by alice: Updated policy" in sup_tokens
         sup_hist = client.get("/v1/memories/agent/m_supersede_old/history", headers=headers).json()["items"][0]
         assert sup_hist["modified_by"] == "bob"
         assert sup_hist["lifecycle_actor"] == "alice"
@@ -9213,9 +9211,31 @@ def test_derived_superseded_lifecycle_status_precedence_and_provenance(monkeypat
         "metadata": {
             "lifecycle_status": "archived",
             "superseded_by_id": "mem-new",
+            "archived_by": "operator",
+            "archive_reason": "Explicitly archived",
+        },
+    }
+    superseded_literal = {
+        "id": "sup-literal",
+        "metadata": {
+            "lifecycle_status": "  SUPERSEDED ",
+        },
+    }
+    manually_archived = {
+        "id": "manual-archived",
+        "metadata": {
+            "lifecycle_status": "archived",
             "modified_by": "operator",
             "archive_reason": "Explicitly archived",
         },
+    }
+    archived_with_blank_link = {
+        "id": "archived-blank-link",
+        "metadata": {"lifecycle_status": "archived", "superseded_by_id": "   "},
+    }
+    archived_with_bool_link = {
+        "id": "archived-bool-link",
+        "metadata": {"lifecycle_status": "archived", "superseded_by_id": True},
     }
     superseded_forgotten = {
         "id": "sup-forgotten",
@@ -9241,11 +9261,17 @@ def test_derived_superseded_lifecycle_status_precedence_and_provenance(monkeypat
     assert module.is_inactive_memory(superseded_missing, now=now) is True
     assert module.lifecycle_status_for(superseded_blank, now=now) == "superseded"
     assert module.is_inactive_memory(superseded_blank, now=now) is True
-    # Supersession takes precedence over ephemeral expiration
+    # Supersession takes precedence over ephemeral expiration and stored archived status
     assert module.lifecycle_status_for(superseded_expired_ephemeral, now=now) == "superseded"
     assert module.is_inactive_memory(superseded_expired_ephemeral, now=now) is True
-    # Explicit archived/forgotten statuses are preserved
-    assert module.lifecycle_status_for(superseded_archived, now=now) == "archived"
+    assert module.lifecycle_status_for(superseded_archived, now=now) == "superseded"
+    assert module.is_inactive_memory(superseded_archived, now=now) is True
+    assert module.lifecycle_status_for(superseded_literal, now=now) == "superseded"
+    assert module.is_inactive_memory(superseded_literal, now=now) is True
+    # Manually archived rows without valid superseded_by_id stay archived; forgotten takes highest precedence
+    assert module.lifecycle_status_for(manually_archived, now=now) == "archived"
+    assert module.lifecycle_status_for(archived_with_blank_link, now=now) == "archived"
+    assert module.lifecycle_status_for(archived_with_bool_link, now=now) == "archived"
     assert module.lifecycle_status_for(superseded_forgotten, now=now) == "forgotten"
     # Blank or boolean superseded_by_id does not trigger superseded
     assert module.lifecycle_status_for(active_with_blank_link, now=now) == "active"
@@ -9257,6 +9283,7 @@ def test_derived_superseded_lifecycle_status_precedence_and_provenance(monkeypat
     assert superseded_active["metadata"]["lifecycle_status"] == "active"
     assert "lifecycle_status" not in superseded_missing["metadata"]
     assert superseded_expired_ephemeral["metadata"]["lifecycle_status"] == "active"
+    assert superseded_archived["metadata"]["lifecycle_status"] == "archived"
 
     # _resolve_lifecycle_reason and provenance_tokens ignore restore_reason for derived superseded
     assert module._resolve_lifecycle_reason("superseded", superseded_active["metadata"]) == ""
@@ -9276,7 +9303,9 @@ def test_derived_superseded_lifecycle_status_precedence_and_provenance(monkeypat
     assert "superseded: Superseded stale fact" in blank_sup_tokens
     assert not any("restored" in t.lower() for t in blank_sup_tokens)
 
-    archived_tokens = module.provenance_tokens("agent", superseded_archived["metadata"])
+    superseded_archived_tokens = module.provenance_tokens("agent", superseded_archived["metadata"])
+    assert "superseded by operator: Explicitly archived" in superseded_archived_tokens
+    archived_tokens = module.provenance_tokens("agent", manually_archived["metadata"])
     assert "archived by operator: Explicitly archived" in archived_tokens
     forgotten_tokens = module.provenance_tokens("agent", superseded_forgotten["metadata"])
     assert "forgotten by operator: Explicitly forgotten" in forgotten_tokens
@@ -9326,6 +9355,15 @@ def test_derived_superseded_status_across_gateway_endpoints(monkeypatch):
                 "project": "alpha",
                 "superseded_by_id": "sup-current",
                 "archive_reason": "Archived on supersede",
+            },
+        },
+        ("agent", "manual-archived"): {
+            "id": "manual-archived",
+            "document": "Manually archived fact",
+            "metadata": {
+                "lifecycle_status": "archived",
+                "project": "alpha",
+                "archive_reason": "Manually archived",
             },
         },
         ("agent", "sup-forgotten"): {
@@ -9409,14 +9447,15 @@ def test_derived_superseded_status_across_gateway_endpoints(monkeypatch):
         recalled_all = client.post(
             "/v1/recall",
             headers=headers,
-            json={"query": "fact", "categories": ["agent"], "include_inactive": True, "compact": False},
+            json={"query": "fact", "categories": ["agent"], "limit": 10, "include_inactive": True, "compact": False},
         ).json()
         recall_statuses = {m["id"]: m["lifecycle_status"] for m in recalled_all["results"]}
         assert recall_statuses == {
             "sup-current": "active",
             "sup-active-stored": "superseded",
             "sup-missing-stored": "superseded",
-            "sup-archived": "archived",
+            "sup-archived": "superseded",
+            "manual-archived": "archived",
             "sup-forgotten": "forgotten",
         }
 
@@ -9430,7 +9469,8 @@ def test_derived_superseded_status_across_gateway_endpoints(monkeypatch):
             "sup-current": "active",
             "sup-active-stored": "superseded",
             "sup-missing-stored": "superseded",
-            "sup-archived": "archived",
+            "sup-archived": "superseded",
+            "manual-archived": "archived",
             "sup-forgotten": "forgotten",
         }
 
@@ -9441,7 +9481,7 @@ def test_derived_superseded_status_across_gateway_endpoints(monkeypatch):
         # overview reports derived lifecycle_status and counts "superseded"
         overview = client.get("/v1/overview?sample_limit=10", headers=headers).json()
         assert overview["loaded_statuses"]["active"] == 1
-        assert overview["loaded_statuses"]["superseded"] == 2
+        assert overview["loaded_statuses"]["superseded"] == 3
         assert overview["loaded_statuses"]["archived"] == 1
         assert overview["loaded_statuses"]["forgotten"] == 1
         overview_agent = {m["id"]: m["lifecycle_status"] for m in overview["categories"]["agent"]["memories"]}
@@ -9742,4 +9782,390 @@ def test_list_memories_lifecycle_status_and_project_filters(monkeypatch):
     with pytest.raises(HTTPException) as exc_proj:
         asyncio.run(module.memory_list(category="agent", project="   "))
     assert exc_proj.value.status_code == 422
+
+
+def test_restricted_gateway_queue_status_filters_categories_and_recomputes_totals(monkeypatch):
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails,obsidian")
+    monkeypatch.setenv("MEMORY_GATEWAY_CATEGORIES", "agent")
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    backend_payload = {
+        "success": True,
+        "generated_at": "2026-12-27T00:00:00Z",
+        "totals": {"embedding_pending": 11, "enrichment_pending": 6},
+        "categories": {
+            "agent": {"embedding_pending": 4, "enrichment_pending": 1},
+            "emails": {"embedding_pending": 2, "enrichment_pending": 3},
+            "obsidian": {"embedding_pending": 5, "enrichment_pending": 2},
+        },
+    }
+
+    async def get(path, params=None):
+        assert path == "/queue-status"
+        return backend_payload
+
+    monkeypatch.setattr(module.service.backend, "get", get, raising=False)
+
+    with TestClient(module.app, headers=headers) as client:
+        resp = client.get("/v1/queue-status")
+        assert resp.status_code == 200
+        body = resp.json()
+
+    expected = {
+        "success": True,
+        "generated_at": "2026-12-27T00:00:00Z",
+        "totals": {"embedding_pending": 4, "enrichment_pending": 1},
+        "categories": {
+            "agent": {"embedding_pending": 4, "enrichment_pending": 1},
+        },
+    }
+    assert body == expected
+
+    mcp_body = asyncio.run(module.memory_queue_status())
+    assert mcp_body == expected
+
+    # Ensure the backend's shared payload dict was not mutated in place
+    assert set(backend_payload["categories"].keys()) == {"agent", "emails", "obsidian"}
+    assert backend_payload["totals"] == {"embedding_pending": 11, "enrichment_pending": 6}
+
+
+def test_unrestricted_gateway_queue_status_returns_all_categories_and_totals(monkeypatch):
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails,obsidian")
+    monkeypatch.delenv("MEMORY_GATEWAY_CATEGORIES", raising=False)
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    backend_payload = {
+        "success": True,
+        "generated_at": "2026-12-27T00:00:00Z",
+        "totals": {"embedding_pending": 11, "enrichment_pending": 6},
+        "categories": {
+            "agent": {"embedding_pending": 4, "enrichment_pending": 1},
+            "emails": {"embedding_pending": 2, "enrichment_pending": 3},
+            "obsidian": {"embedding_pending": 5, "enrichment_pending": 2},
+        },
+    }
+
+    async def get(path, params=None):
+        assert path == "/queue-status"
+        return backend_payload
+
+    monkeypatch.setattr(module.service.backend, "get", get, raising=False)
+
+    with TestClient(module.app, headers=headers) as client:
+        resp = client.get("/v1/queue-status")
+        assert resp.status_code == 200
+        assert resp.json() == backend_payload
+
+    assert asyncio.run(module.memory_queue_status()) == backend_payload
+
+
+def test_restricted_gateway_queue_status_reproduction_and_edge_cases(monkeypatch):
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent,emails,restricted_marker")
+    monkeypatch.setenv("MEMORY_GATEWAY_CATEGORIES", "agent")
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    current_payload: dict = {
+        "success": True,
+        "totals": {"embedding_pending": 7, "enrichment_pending": 3},
+        "categories": {
+            "agent": {"embedding_pending": 0, "enrichment_pending": 0},
+            "emails": {"embedding_pending": 2, "enrichment_pending": 1},
+            "restricted_marker": {"embedding_pending": 5, "enrichment_pending": 2},
+        },
+    }
+
+    async def get(path, params=None):
+        if path == "/queue-status":
+            return current_payload
+        raise AssertionError(f"Unexpected backend call: {path}")
+
+    monkeypatch.setattr(module.service.backend, "get", get, raising=False)
+
+    with TestClient(module.app, headers=headers) as client:
+        # Restricted category is rejected with HTTP 422
+        assert client.get("/v1/memories/restricted_marker").status_code == 422
+
+        # Queue status exposes only agent with zeroed totals
+        resp = client.get("/v1/queue-status")
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "success": True,
+            "totals": {"embedding_pending": 0, "enrichment_pending": 0},
+            "categories": {
+                "agent": {"embedding_pending": 0, "enrichment_pending": 0},
+            },
+        }
+
+        # Edge case: enabled category absent from backend categories map
+        current_payload = {
+            "success": True,
+            "generated_at": "2026-12-27T00:00:00Z",
+            "totals": {"embedding_pending": 7, "enrichment_pending": 3},
+            "categories": {
+                "emails": {"embedding_pending": 2, "enrichment_pending": 1},
+                "restricted_marker": {"embedding_pending": 5, "enrichment_pending": 2},
+            },
+        }
+        absent_resp = client.get("/v1/queue-status")
+        assert absent_resp.status_code == 200
+        assert absent_resp.json() == {
+            "success": True,
+            "generated_at": "2026-12-27T00:00:00Z",
+            "totals": {"embedding_pending": 0, "enrichment_pending": 0},
+            "categories": {},
+        }
+
+        # Edge case: missing or null categories field
+        for malformed in (
+            {"success": True, "totals": {"embedding_pending": 9, "enrichment_pending": 4}},
+            {"success": True, "totals": {"embedding_pending": 9, "enrichment_pending": 4}, "categories": None},
+        ):
+            current_payload = malformed
+            malformed_resp = client.get("/v1/queue-status")
+            assert malformed_resp.status_code == 200
+            assert malformed_resp.json() == {
+                "success": True,
+                "totals": {"embedding_pending": 0, "enrichment_pending": 0},
+                "categories": {},
+            }
+
+
+def test_supersede_then_list_superseded_and_archived_filters(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    store: dict[tuple[str, str], dict[str, Any]] = {
+        ("agent", "m-orig"): {
+            "id": "m-orig",
+            "document": "Original fact",
+            "metadata": {"lifecycle_status": "active", "project": "memory-hub"},
+        },
+        ("agent", "m-manual-archived"): {
+            "id": "m-manual-archived",
+            "document": "Manually archived fact",
+            "metadata": {"lifecycle_status": "archived", "project": "memory-hub"},
+        },
+        ("agent", "m-forgotten-superseded"): {
+            "id": "m-forgotten-superseded",
+            "document": "Forgotten superseded fact",
+            "metadata": {
+                "lifecycle_status": "forgotten",
+                "superseded_by_id": "m-orig",
+                "project": "memory-hub",
+            },
+        },
+    }
+
+    class SupersedeListBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            parts = path.strip("/").split("/")
+            if len(parts) == 3 and parts[0] == "memories":
+                rec = store.get((parts[1], parts[2]))
+                if rec is None:
+                    raise HTTPException(404, "Memory not found")
+                return {"memory": rec}
+            if len(parts) == 2 and parts[0] == "memories":
+                cat = parts[1]
+                return {"memories": [rec for (c, _), rec in store.items() if c == cat]}
+            return await super().get(path, params)
+
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/supersede":
+                prev_key = (payload["previous_category"], str(payload["previous_id"]))
+                prev = store[prev_key]
+                new_id = "m-new"
+                prev_meta = dict(prev["metadata"])
+                prev_meta.update(payload.get("previous_metadata") or {})
+                prev_meta["superseded_by_category"] = payload["category"]
+                prev_meta["superseded_by_id"] = new_id
+                prev["metadata"] = prev_meta
+                new_meta = dict(payload.get("metadata") or {})
+                new_meta["supersedes_category"] = payload["previous_category"]
+                new_meta["supersedes_id"] = str(payload["previous_id"])
+                store[(payload["category"], new_id)] = {
+                    "id": new_id,
+                    "document": payload["content"],
+                    "metadata": new_meta,
+                }
+                return {
+                    "success": True,
+                    "memory": {"category": payload["category"], "id": new_id},
+                    "previous": {
+                        "category": payload["previous_category"],
+                        "id": str(payload["previous_id"]),
+                        "status": prev_meta.get("lifecycle_status", "archived"),
+                    },
+                }
+            return await super().post(path, payload)
+
+    module.service.backend = SupersedeListBackend()
+
+    with TestClient(module.app) as client:
+        sup_resp = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "agent",
+                "previous_id": "m-orig",
+                "category": "agent",
+                "content": "Updated fact",
+                "reason": "Corrected value",
+                "source_agent": "alice",
+            },
+        )
+        assert sup_resp.status_code == 200
+        sup_body = sup_resp.json()
+        assert sup_body["previous"]["status"] == "archived"
+        assert store[("agent", "m-orig")]["metadata"]["lifecycle_status"] == "archived"
+        assert store[("agent", "m-orig")]["metadata"]["superseded_by_id"] == "m-new"
+
+        # Listing superseded returns the replaced row with lifecycle_status="superseded"
+        sup_list = client.get("/v1/memories/agent?lifecycle_status=superseded", headers=headers).json()
+        assert [m["id"] for m in sup_list["memories"]] == ["m-orig"]
+        assert sup_list["memories"][0]["lifecycle_status"] == "superseded"
+        assert sup_list["memories"][0]["metadata"]["superseded_by_id"] == "m-new"
+
+        # Listing archived excludes superseded rows and returns only manually archived rows
+        arch_list = client.get("/v1/memories/agent?lifecycle_status=archived", headers=headers).json()
+        assert [m["id"] for m in arch_list["memories"]] == ["m-manual-archived"]
+        assert arch_list["memories"][0]["lifecycle_status"] == "archived"
+
+        # Listing forgotten preserves forgotten precedence even when superseded_by_id is set
+        forg_list = client.get("/v1/memories/agent?lifecycle_status=forgotten", headers=headers).json()
+        assert [m["id"] for m in forg_list["memories"]] == ["m-forgotten-superseded"]
+        assert forg_list["memories"][0]["lifecycle_status"] == "forgotten"
+
+    # MCP memory_list with lifecycle_status="superseded" returns the replaced memory
+    mcp_sup = asyncio.run(module.memory_list(category="agent", lifecycle_status="superseded"))
+    assert [m["id"] for m in mcp_sup["memories"]] == ["m-orig"]
+    assert mcp_sup["memories"][0]["lifecycle_status"] == "superseded"
+
+
+def test_supersede_preserves_writable_previous_category_and_falls_back_for_synced(monkeypatch):
+    from pydantic import ValidationError
+
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    supersede_payloads: list[dict] = []
+
+    class CaptureSupersedeBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/supersede":
+                supersede_payloads.append(payload)
+            return await super().post(path, payload)
+
+    module.service.backend = CaptureSupersedeBackend()
+    monkeypatch.setattr(
+        module,
+        "DEFAULT_CATEGORIES",
+        ["agent", "emails", "obsidian", "documents", "code", "work", "notes"],
+    )
+
+    with TestClient(module.app) as client:
+        # Omitting category on a writable custom category preserves previous_category.
+        resp = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={"previous_category": "work", "previous_id": "10", "content": "updated work note"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["memory"]["category"] == "work"
+        assert supersede_payloads[-1]["category"] == "work"
+
+        # Explicit category override is preserved.
+        resp_override = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "work",
+                "previous_id": "10",
+                "content": "moved to notes",
+                "category": "notes",
+            },
+        )
+        assert resp_override.status_code == 200
+        assert resp_override.json()["memory"]["category"] == "notes"
+        assert supersede_payloads[-1]["category"] == "notes"
+
+        # Synced read-only categories fall back to agent when enabled.
+        for synced in ("emails", "obsidian", "documents", "code"):
+            resp_synced = client.post(
+                "/v1/memories/supersede",
+                headers=headers,
+                json={"previous_category": synced, "previous_id": "20", "content": f"corrected {synced}"},
+            )
+            assert resp_synced.status_code == 200
+            assert resp_synced.json()["memory"]["category"] == "agent"
+            assert supersede_payloads[-1]["category"] == "agent"
+
+        # When agent is disabled, synced categories fall back to the first enabled writable category.
+        monkeypatch.setattr(
+            module,
+            "DEFAULT_CATEGORIES",
+            ["emails", "obsidian", "documents", "code", "notes", "work"],
+        )
+        resp_no_agent = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={"previous_category": "emails", "previous_id": "21", "content": "fallback to notes"},
+        )
+        assert resp_no_agent.status_code == 200
+        assert resp_no_agent.json()["memory"]["category"] == "notes"
+        assert supersede_payloads[-1]["category"] == "notes"
+
+        # When no writable category is enabled, omitting category fails with 422.
+        monkeypatch.setattr(
+            module,
+            "DEFAULT_CATEGORIES",
+            ["emails", "obsidian", "documents", "code"],
+        )
+        resp_none = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={"previous_category": "emails", "previous_id": "22", "content": "nowhere to write"},
+        )
+        assert resp_none.status_code == 422
+
+    # FastMCP memory_supersede follows the same default resolution and override rules.
+    monkeypatch.setattr(
+        module,
+        "DEFAULT_CATEGORIES",
+        ["agent", "emails", "obsidian", "documents", "code", "work", "notes"],
+    )
+    mcp_custom = asyncio.run(
+        module.memory_supersede(previous_category="work", previous_id="30", content="mcp work update")
+    )
+    assert mcp_custom["memory"]["category"] == "work"
+    assert supersede_payloads[-1]["category"] == "work"
+
+    mcp_override = asyncio.run(
+        module.memory_supersede(
+            previous_category="work",
+            previous_id="30",
+            content="mcp moved",
+            category="notes",
+        )
+    )
+    assert mcp_override["memory"]["category"] == "notes"
+    assert supersede_payloads[-1]["category"] == "notes"
+
+    mcp_synced = asyncio.run(
+        module.memory_supersede(previous_category="documents", previous_id="31", content="mcp doc fix")
+    )
+    assert mcp_synced["memory"]["category"] == "agent"
+    assert supersede_payloads[-1]["category"] == "agent"
+
+    monkeypatch.setattr(
+        module,
+        "DEFAULT_CATEGORIES",
+        ["emails", "obsidian", "documents", "code"],
+    )
+    with pytest.raises(ValidationError):
+        asyncio.run(
+            module.memory_supersede(previous_category="emails", previous_id="32", content="no writable")
+        )
+
 

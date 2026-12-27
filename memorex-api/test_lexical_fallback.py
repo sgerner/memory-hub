@@ -747,6 +747,40 @@ class LexicalFallbackEndpointTests(unittest.TestCase):
 
         self.assertEqual(seen_timeouts, [(2.0, 4.5), (2.0, 5.5)])
 
+    def test_custom_category_lexical_fallback_single_and_multi(self):
+        allowed = {"agent", "notes"}
+        derived_lexical = main._parse_lexical_index_categories("", allowed)
+        patches = self._fallback_patches(
+            mock.patch.object(main, "get_cached_embedding", return_value=[])
+        )
+        with (
+            patches[0],
+            patches[1],
+            patches[2],
+            mock.patch.object(main, "ALLOWED_CATEGORIES", allowed),
+            mock.patch.object(main, "LEXICAL_INDEX_CATEGORIES", derived_lexical),
+        ):
+            single_resp = self.client.post(
+                "/search",
+                headers=self.headers,
+                json={"query": "alpha beta", "category": "notes", "limit": 10},
+            )
+            multi_resp = self.client.post(
+                "/search-multi",
+                headers=self.headers,
+                json={"query": "alpha beta", "categories": ["agent", "notes"], "limit": 10},
+            )
+
+        self.assertEqual(single_resp.status_code, 200)
+        single_body = single_resp.json()
+        self.assertTrue(single_body["embedding_fallback"])
+        self.assertEqual([row["id"] for row in single_body["results"]], [1, 2])
+
+        self.assertEqual(multi_resp.status_code, 200)
+        multi_body = multi_resp.json()
+        self.assertTrue(multi_body["embedding_fallback"])
+        self.assertEqual({row["category"] for row in multi_body["results"]}, {"agent", "notes"})
+
 
 if __name__ == "__main__":
     unittest.main()

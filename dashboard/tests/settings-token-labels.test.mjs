@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dashboardDir = path.resolve(__dirname, '..');
 const serverEntry = path.join(dashboardDir, 'build', 'index.js');
+const PASSWORD = 'settings-token-labels-test-password';
+const authHeader = 'Basic ' + Buffer.from(`memory:${PASSWORD}`).toString('base64');
 
 /**
  * Find an available TCP port on 127.0.0.1.
@@ -44,7 +46,7 @@ async function waitForServer(baseUrl, proc) {
 			throw new Error(`Dashboard server exited early with code ${proc.exitCode}`);
 		}
 		try {
-			const res = await fetch(`${baseUrl}/settings`);
+			const res = await fetch(`${baseUrl}/settings`, { headers: { authorization: authHeader } });
 			if (res.ok) return;
 		} catch {
 			// Server still starting up.
@@ -76,7 +78,8 @@ test('GET /settings exposes semantic grouping, unique labels, descriptions, and 
 			HOST: '127.0.0.1',
 			PORT: String(port),
 			ORIGIN: baseUrl,
-			MEMORY_HUB_DATA_DIR: dataDir
+			MEMORY_HUB_DATA_DIR: dataDir,
+			MEMORY_DASHBOARD_PASSWORD: PASSWORD
 		},
 		stdio: ['ignore', 'pipe', 'pipe']
 	});
@@ -89,7 +92,7 @@ test('GET /settings exposes semantic grouping, unique labels, descriptions, and 
 	try {
 		await waitForServer(baseUrl, proc);
 
-		const htmlRes = await fetch(`${baseUrl}/settings`);
+		const htmlRes = await fetch(`${baseUrl}/settings`, { headers: { authorization: authHeader } });
 		assert.equal(htmlRes.status, 200, `Expected 200 from /settings; stderr=${stderr}`);
 		const html = await htmlRes.text();
 

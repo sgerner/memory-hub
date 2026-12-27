@@ -24,7 +24,8 @@ test("output respects the serialized o200k budget, preserves source keys and par
     }
   }
   await assert.rejects(render({ results: [hit] }, "compact", 1), /increase/);
-  await assert.rejects(render({ document: "long".repeat(100) }, "json", 8), /exceeds/);
+  await assert.rejects(render({ document: "long".repeat(100) }, "json", 8), /increase --max-tokens to fit result metadata/);
+  await assert.rejects(render({ unknown_payload: "long".repeat(100) }, "json", 8), /response exceeds --max-tokens/);
 });
 
 test("CLI context deduplicates in rank order and uses the selected gateway", async t => {
@@ -1753,3 +1754,322 @@ test("textOutput renders non-active lifecycle_status badges on compact and full 
   ]);
 });
 
+test("render truncates list (memories) envelopes with boundary item clipping across formats", async () => {
+  const opts = { disallowedSpecial: new Set() };
+  const makeListEnvelope = () => ({
+    memories: [
+      { id: "m1", document: "First concise memory record.", lifecycle_status: "active" },
+      { id: "m2", document: "Second longer 🌎 中文 memory document that should be clipped to fit budget. ".repeat(4), lifecycle_status: "active" },
+      { id: "m3", document: "Third memory record that will be omitted.", lifecycle_status: "active" },
+    ],
+    category: "agent",
+    limit: 20,
+    offset: 0,
+    include_inactive: false,
+  });
+
+  for (const format of ["compact", "json", "text"]) {
+    const input = makeListEnvelope();
+    const snapshot = structuredClone(input);
+    const oneItemTokens = countTokens(
+      (await render({ ...input, memories: input.memories.slice(0, 1), truncated: true, omitted_count: 2 }, format)) + "\n",
+      opts,
+    );
+    const twoItemTokens = countTokens(
+      (await render({ ...input, memories: input.memories.slice(0, 2), truncated: true, omitted_count: 1 }, format)) + "\n",
+      opts,
+    );
+    const budget = Math.floor((oneItemTokens + twoItemTokens) / 2);
+
+    const output = await render(input, format, budget);
+    assert.ok(countTokens(output + "\n", opts) <= budget, `${format} exceeded budget`);
+    assert.deepEqual(input, snapshot, `${format} must not mutate caller input`);
+
+    if (format === "text") {
+      assert.match(output, /truncated: true/);
+      assert.match(output, /omitted_count: 1/);
+      assert.match(output, /…/);
+    } else {
+      const parsed = JSON.parse(output);
+      assert.equal(parsed.truncated, true);
+      assert.equal(parsed.category, "agent");
+      assert.equal(parsed.memories.length, 2);
+      assert.equal(parsed.omitted_count, 1);
+      assert.equal(parsed.memories[0].clipped, undefined);
+      assert.equal(parsed.memories[1].clipped, true);
+      assert.ok(parsed.memories[1].document.endsWith("…"));
+    }
+  }
+
+  await assert.rejects(
+    render(makeListEnvelope(), "compact", 5),
+    /increase --max-tokens to fit result metadata/,
+  );
+});
+
+test("render truncates history (items) envelopes, preserves count consistency, and clips boundary items", async () => {
+  const opts = { disallowedSpecial: new Set() };
+  const makeHistoryEnvelope = () => ({
+    items: [
+      { category: "agent", id: "v1", lifecycle_status: "archived", recorded_at: "2026-10-01", summary: "Initial policy revision." },
+      { category: "agent", id: "v2", lifecycle_status: "superseded", recorded_at: "2026-11-01", summary: "Detailed intermediate revision 🌎 中文 explaining rollout constraints. ".repeat(4) },
+      { category: "agent", id: "v3", lifecycle_status: "active", recorded_at: "2026-12-01", summary: "Current active policy head." },
+    ],
+    requested: { category: "agent", id: "v1" },
+    requested_index: 0,
+    head: { category: "agent", id: "v3", lifecycle_status: "active" },
+    count: 3,
+    max_hops: 20,
+    truncated: false,
+    broken_link: false,
+  });
+
+  for (const format of ["compact", "json", "text"]) {
+    const input = makeHistoryEnvelope();
+    const snapshot = structuredClone(input);
+    const oneItemTokens = countTokens(
+      (await render({ ...input, items: input.items.slice(0, 1), count: 1, truncated: true, omitted_count: 2 }, format)) + "\n",
+      opts,
+    );
+    const twoItemTokens = countTokens(
+      (await render({ ...input, items: input.items.slice(0, 2), count: 2, truncated: true, omitted_count: 1 }, format)) + "\n",
+      opts,
+    );
+    const budget = twoItemTokens - 8;
+
+    const output = await render(input, format, budget);
+    assert.ok(countTokens(output + "\n", opts) <= budget, `${format} exceeded budget`);
+    assert.deepEqual(input, snapshot, `${format} must not mutate caller input`);
+
+    if (format === "text") {
+      assert.match(output, /\[agent\/v1\]/);
+      assert.match(output, /\[clipped\]/);
+      assert.match(output, /\[truncated: omitted=1\]/);
+    } else {
+      const parsed = JSON.parse(output);
+      assert.equal(parsed.truncated, true);
+      assert.equal(parsed.items.length, 2);
+      assert.equal(parsed.count, 2);
+      assert.equal(parsed.omitted_count, 1);
+      assert.equal(parsed.items[0].clipped, undefined);
+      assert.equal(parsed.items[1].clipped, true);
+      assert.ok(parsed.items[1].summary.endsWith("…"));
+    }
+  }
+
+  await assert.rejects(
+    render(makeHistoryEnvelope(), "compact", 5),
+    /increase --max-tokens to fit result metadata/,
+  );
+});
+
+test("render truncates thread (messages) envelopes and clips content boundary items across formats", async () => {
+  const opts = { disallowedSpecial: new Set() };
+  const makeThreadEnvelope = () => ({
+    messages: [
+      { id: "msg-1", subject: "Re: Deploy", content: "Looks good to ship." },
+      { id: "msg-2", subject: "Re: Deploy", content: "Follow-up notes with 🌎 中文 details about staging verification. ".repeat(4) },
+      { id: "msg-3", subject: "Re: Deploy", content: "Final confirmation after release." },
+    ],
+    total: 12,
+    offset: 0,
+    limit: 10,
+  });
+
+  for (const format of ["compact", "json", "text"]) {
+    const input = makeThreadEnvelope();
+    const snapshot = structuredClone(input);
+    const oneItemTokens = countTokens(
+      (await render({ ...input, messages: input.messages.slice(0, 1), truncated: true, omitted_count: 2 }, format)) + "\n",
+      opts,
+    );
+    const twoItemTokens = countTokens(
+      (await render({ ...input, messages: input.messages.slice(0, 2), truncated: true, omitted_count: 1 }, format)) + "\n",
+      opts,
+    );
+    const budget = Math.floor((oneItemTokens + twoItemTokens) / 2);
+
+    const output = await render(input, format, budget);
+    assert.ok(countTokens(output + "\n", opts) <= budget, `${format} exceeded budget`);
+    assert.deepEqual(input, snapshot, `${format} must not mutate caller input`);
+
+    if (format === "text") {
+      assert.match(output, /truncated: true/);
+      assert.match(output, /omitted_count: 1/);
+      assert.match(output, /…/);
+    } else {
+      const parsed = JSON.parse(output);
+      assert.equal(parsed.truncated, true);
+      assert.equal(parsed.total, 12);
+      assert.equal(parsed.messages.length, 2);
+      assert.equal(parsed.omitted_count, 1);
+      assert.equal(parsed.messages[0].clipped, undefined);
+      assert.equal(parsed.messages[1].clipped, true);
+      assert.ok(parsed.messages[1].content.endsWith("…"));
+    }
+  }
+
+  await assert.rejects(
+    render(makeThreadEnvelope(), "compact", 5),
+    /increase --max-tokens to fit result metadata/,
+  );
+});
+
+test("render truncates related (related_to and referenced_by) envelopes across formats", async () => {
+  const opts = { disallowedSpecial: new Set() };
+  const makeRelatedEnvelope = () => ({
+    requested: { category: "agent", id: "42" },
+    related_to: [
+      { category: "code", id: "7", document: "Rotation helper", lifecycle_status: "active" },
+      { category: "code", id: "8", document: "Auth middleware with 🌎 中文 notes and detailed description. ".repeat(3), lifecycle_status: "active" },
+    ],
+    referenced_by: [
+      { category: "agent", id: "55", document: "Follow-up ADR referencing the token policy. ".repeat(3), lifecycle_status: "active" },
+      { category: "agent", id: "56", document: "Postmortem checklist.", lifecycle_status: "active" },
+    ],
+    truncated: false,
+  });
+
+  for (const format of ["compact", "json", "text"]) {
+    const input = makeRelatedEnvelope();
+    const snapshot = structuredClone(input);
+    const full = await render(input, format);
+    const fullTokens = countTokens(full + "\n", opts);
+    const budget = Math.floor(fullTokens * 0.6);
+
+    const output = await render(input, format, budget);
+    assert.ok(countTokens(output + "\n", opts) <= budget, `${format} exceeded budget`);
+    assert.deepEqual(input, snapshot, `${format} must not mutate caller input`);
+
+    if (format === "text") {
+      assert.match(output, /Related to:/);
+      assert.match(output, /\[truncated: omitted=\d+\]/);
+    } else {
+      const parsed = JSON.parse(output);
+      assert.equal(parsed.truncated, true);
+      const kept = parsed.related_to.length + parsed.referenced_by.length;
+      assert.equal(parsed.omitted_count, 4 - kept);
+      assert.ok(kept >= 1 && kept < 4);
+    }
+  }
+
+  await assert.rejects(
+    render(makeRelatedEnvelope(), "compact", 5),
+    /increase --max-tokens to fit result metadata/,
+  );
+});
+
+test("render truncates read (text) envelopes with Unicode-safe slicing and next_offset adjustment", async () => {
+  const opts = { disallowedSpecial: new Set() };
+  const body = "🌎 中文 alpha beta gamma delta ".repeat(20);
+  const makeReadEnvelope = (offset = 100) => ({
+    category: "documents",
+    id: "doc-9",
+    lifecycle_status: "active",
+    offset,
+    total: 5000,
+    text: body,
+    next_offset: null,
+    related_to: [{ category: "agent", id: "1" }],
+  });
+
+  for (const format of ["compact", "json", "text"]) {
+    const input = makeReadEnvelope(100);
+    const snapshot = structuredClone(input);
+    const full = await render(input, format);
+    const fullTokens = countTokens(full + "\n", opts);
+    const budget = Math.floor(fullTokens * 0.5);
+
+    const output = await render(input, format, budget);
+    assert.ok(countTokens(output + "\n", opts) <= budget, `${format} exceeded budget`);
+    assert.deepEqual(input, snapshot, `${format} must not mutate caller input`);
+
+    if (format === "text") {
+      assert.match(output, /truncated: true/);
+      assert.match(output, /clipped: true/);
+      assert.match(output, /next_offset: \d+/);
+    } else {
+      const parsed = JSON.parse(output);
+      assert.equal(parsed.truncated, true);
+      assert.equal(parsed.clipped, true);
+      assert.ok(parsed.text.endsWith("…"));
+      const keptCodePoints = [...parsed.text].length - 1;
+      assert.ok(keptCodePoints >= 1 && keptCodePoints < [...body].length);
+      assert.equal(parsed.text, [...body].slice(0, keptCodePoints).join("") + "…");
+      assert.equal(parsed.next_offset, 100 + keptCodePoints);
+    }
+  }
+
+  // Non-numeric offset leaves next_offset untouched.
+  const noOffset = { category: "documents", id: "doc-9", text: body };
+  const noOffsetOut = JSON.parse(await render(noOffset, "compact", 45));
+  assert.equal(noOffsetOut.truncated, true);
+  assert.equal(noOffsetOut.clipped, true);
+  assert.equal("next_offset" in noOffsetOut, false);
+
+  await assert.rejects(
+    render(makeReadEnvelope(0), "compact", 5),
+    /increase --max-tokens to fit result metadata/,
+  );
+});
+
+test("render truncates get (document) envelopes with Unicode-safe slicing across formats", async () => {
+  const opts = { disallowedSpecial: new Set() };
+  const doc = "🌎 中文 deployment runbook step details ".repeat(20);
+  const makeGetEnvelope = () => ({
+    category: "agent",
+    id: "mem-77",
+    lifecycle_status: "active",
+    document: doc,
+    metadata: { project: "memory-hub" },
+  });
+
+  for (const format of ["compact", "json", "text"]) {
+    const input = makeGetEnvelope();
+    const snapshot = structuredClone(input);
+    const full = await render(input, format);
+    const fullTokens = countTokens(full + "\n", opts);
+    const budget = Math.floor(fullTokens * 0.5);
+
+    const output = await render(input, format, budget);
+    assert.ok(countTokens(output + "\n", opts) <= budget, `${format} exceeded budget`);
+    assert.deepEqual(input, snapshot, `${format} must not mutate caller input`);
+
+    if (format === "text") {
+      assert.match(output, /truncated: true/);
+      assert.match(output, /clipped: true/);
+      assert.match(output, /…/);
+    } else {
+      const parsed = JSON.parse(output);
+      assert.equal(parsed.truncated, true);
+      assert.equal(parsed.clipped, true);
+      assert.equal(parsed.id, "mem-77");
+      assert.ok(parsed.document.endsWith("…"));
+      const keptCodePoints = [...parsed.document].length - 1;
+      assert.ok(keptCodePoints >= 1 && keptCodePoints < [...doc].length);
+      assert.equal(parsed.document, [...doc].slice(0, keptCodePoints).join("") + "…");
+    }
+  }
+
+  await assert.rejects(
+    render(makeGetEnvelope(), "compact", 5),
+    /increase --max-tokens to fit result metadata/,
+  );
+});
+
+
+
+test("render never returns an empty read or get slice as success", async () => {
+  const opts = { disallowedSpecial: new Set() };
+  for (const envelope of [
+    { id: "1", offset: 10, text: "alpha beta ".repeat(50), next_offset: null },
+    { id: "1", document: "alpha beta ".repeat(50) },
+  ]) {
+    const field = "text" in envelope ? "text" : "document";
+    const empty = { ...envelope, [field]: "", truncated: true, clipped: true };
+    if (field === "text") empty.next_offset = envelope.offset;
+    // Room for the metadata and an empty string, but not for one character.
+    const budget = countTokens(JSON.stringify(empty) + "\n", opts);
+    await assert.rejects(render(envelope, "compact", budget), /increase --max-tokens/);
+  }
+});

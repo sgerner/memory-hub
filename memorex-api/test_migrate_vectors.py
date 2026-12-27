@@ -3577,3 +3577,237 @@ class SearchGenDebounceAndReuseTests(unittest.IsolatedAsyncioTestCase):
         # Cycle 1 was INTRANS -> rolled back before sleep.
         # Cycle 2 was already IDLE -> no extra rollback.
         self.assertEqual(rollback_counts, [1, 1])
+
+
+class CategoryValidationAndComposeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        mv._clear_table_schema_cache()
+        mv._clear_ollama_embed_capability_cache()
+
+    def tearDown(self):
+        mv._clear_table_schema_cache()
+        mv._clear_ollama_embed_capability_cache()
+
+    def test_parse_memory_categories_filters_invalid_and_deduplicates(self):
+        with self.assertLogs(mv.logger, level="WARNING") as logs:
+            categories = mv._parse_memory_categories(
+                " agent , notes, bad-name;DROP, notes, 123invalid, UpperCase, , custom_2 "
+            )
+
+        self.assertEqual(categories, ["agent", "notes", "custom_2"])
+        joined = "\n".join(logs.output)
+        self.assertIn("bad-name;DROP", joined)
+        self.assertIn("123invalid", joined)
+        self.assertIn("UpperCase", joined)
+
+    def test_parse_memory_categories_only_invalid_logs_warning_and_returns_empty(self):
+        with self.assertLogs(mv.logger, level="WARNING") as logs:
+            categories = mv._parse_memory_categories("bad-name;DROP, 123bad, ")
+
+        self.assertEqual(categories, [])
+        joined = "\n".join(logs.output)
+        self.assertIn("bad-name;DROP", joined)
+        self.assertIn("No valid categories configured", joined)
+
+    async def test_migrate_table_rejects_invalid_category_without_db_queries(self):
+        conn = FakeConnection(lambda q, p: (_ for _ in ()).throw(AssertionError(f"Unexpected SQL: {q}")))
+        saved_statuses = []
+
+        with (
+            patch.object(mv, "connect_db_with_retry", AsyncMock(side_effect=AssertionError("Should not connect"))),
+            patch.object(mv, "save_status", side_effect=saved_statuses.append),
+            self.assertLogs(mv.logger, level="WARNING") as logs,
+        ):
+            result_none_conn = await mv.migrate_table("bad-name;DROP")
+            result_with_conn = await mv.migrate_table("BadName", conn=conn)
+
+        self.assertEqual(result_none_conn, 0)
+        self.assertEqual(result_with_conn, 0)
+        self.assertEqual(conn.executed, [])
+        self.assertEqual(saved_statuses, [])
+        joined = "\n".join(logs.output)
+        self.assertIn("bad-name;DROP", joined)
+        self.assertIn("BadName", joined)
+
+    def test_check_remaining_work_skips_invalid_categories_before_to_regclass(self):
+        def db_handler(query, params):
+            if "to_regclass" in query:
+                self.assertEqual(params, ("public.memory_notes",))
+                return {"to_regclass": "memory_notes"}
+            if "information_schema.columns" in query:
+                return None
+            if "AS total_count" in query:
+                self.assertIn("FROM memory_notes", query)
+                return {"total_count": 2, "due_count": 2, "failed_count": 0}
+            return None
+
+        conn = FakeConnection(db_handler)
+        with self.assertLogs(mv.logger, level="WARNING") as logs:
+            any_left, due_left, failed_count = mv._check_remaining_work(
+                conn, ["bad-name;DROP", "notes", "123bad"]
+            )
+
+        self.assertTrue(any_left)
+        self.assertTrue(due_left)
+        self.assertEqual(failed_count, 0)
+        to_regclass_params = [p for q, p in conn.executed if "to_regclass" in q]
+        self.assertEqual(to_regclass_params, [("public.memory_notes",)])
+        joined = "\n".join(logs.output)
+        self.assertIn("bad-name;DROP", joined)
+        self.assertIn("123bad", joined)
+
+    async def test_main_drains_custom_category_and_skips_invalid_entries(self):
+        pending_rows = [
+            {
+                "id": 101,
+                "document": "first note",
+                "embedding_source_text": None,
+                "embedding_started_at": "1000.0",
+                "embedding_attempts": 1,
+            },
+            {
+                "id": 102,
+                "document": "second note",
+                "embedding_source_text": None,
+                "embedding_started_at": "1000.0",
+                "embedding_attempts": 1,
+            },
+        ]
+        claimed = False
+
+        def db_handler(query, params):
+            nonlocal claimed
+            if "to_regclass" in query:
+                self.assertEqual(params, ("public.memory_notes",))
+                return {"to_regclass": "memory_notes"}
+            if "information_schema.columns" in query and "column_name=%s" in query:
+                return None
+            if "information_schema.columns" in query:
+                return [{"column_name": col} for col in mv.INTERNAL_CONTROL_COLUMNS]
+            if "SELECT COUNT(*) as count" in query:
+                self.assertIn("FROM memory_notes", query)
+                remaining = 0 if claimed else len(pending_rows)
+                return {"count": remaining, "total_count": remaining, "due_count": remaining, "failed_count": 0}
+            if "WITH claimed AS" in query:
+                self.assertIn("FROM memory_notes", query)
+                if claimed:
+                    return []
+                claimed = True
+                return list(pending_rows)
+            if "AS total_count" in query:
+                return {"total_count": 0, "due_count": 0, "failed_count": 0}
+            return None
+
+        def embed_responder(url, payload, timeout):
+            inputs = payload["input"]
+            return FakeHTTPResponse(status=200, json_data={"embeddings": [[0.1, 0.2] for _ in inputs]})
+
+        conn = FakeConnection(db_handler)
+        saved_statuses = []
+
+        class _StopLoop(Exception):
+            pass
+
+        with (
+            patch.dict(os.environ, {"MEMORY_CATEGORIES": "bad-name;DROP,notes,notes"}),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=saved_statuses.append),
+            patch.object(mv.aiohttp, "ClientSession", return_value=FakeHTTPSession(embed_responder)),
+            patch.object(mv.asyncio, "sleep", AsyncMock(side_effect=_StopLoop)),
+            self.assertLogs(mv.logger, level="WARNING") as logs,
+        ):
+            with self.assertRaises(_StopLoop):
+                await mv.main()
+
+        to_regclass_params = [p for q, p in conn.executed if "to_regclass" in q]
+        self.assertEqual(to_regclass_params, [("public.memory_notes",)])
+        self.assertEqual(saved_statuses[-1]["status"], "idle")
+        self.assertEqual(saved_statuses[-1]["items_processed"], 2)
+        self.assertIn("bad-name;DROP", "\n".join(logs.output))
+
+    async def test_main_only_invalid_categories_reports_idle_without_db_queries(self):
+        conn = FakeConnection(lambda q, p: (_ for _ in ()).throw(AssertionError(f"Unexpected SQL: {q}")))
+        saved_statuses = []
+
+        class _StopLoop(Exception):
+            pass
+
+        with (
+            patch.dict(os.environ, {"MEMORY_CATEGORIES": "bad-name;DROP,123bad"}),
+            patch.object(mv, "connect_db_with_retry", AsyncMock(return_value=conn)),
+            patch.object(mv, "save_status", side_effect=saved_statuses.append),
+            patch.object(mv.asyncio, "sleep", AsyncMock(side_effect=_StopLoop)),
+            self.assertLogs(mv.logger, level="WARNING") as logs,
+        ):
+            with self.assertRaises(_StopLoop):
+                await mv.main()
+
+        self.assertEqual(conn.executed, [])
+        self.assertEqual(saved_statuses[-1]["status"], "idle")
+        self.assertEqual(saved_statuses[-1]["items_processed"], 0)
+        joined = "\n".join(logs.output)
+        self.assertIn("bad-name;DROP", joined)
+        self.assertIn("No valid categories configured", joined)
+
+    def test_compose_files_forward_memory_categories_parity(self):
+        def _extract_service_env(compose_path: Path) -> dict[str, dict[str, str]]:
+            lines = compose_path.read_text(encoding="utf-8").splitlines()
+            services: dict[str, dict[str, str]] = {}
+            in_services = False
+            current_service = None
+            in_env = False
+            env_indent = None
+
+            for raw_line in lines:
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                indent = len(raw_line) - len(raw_line.lstrip(" "))
+                if indent == 0:
+                    in_services = stripped == "services:"
+                    current_service = None
+                    in_env = False
+                    env_indent = None
+                    continue
+                if not in_services:
+                    continue
+                if indent == 2 and stripped.endswith(":"):
+                    current_service = stripped[:-1].strip()
+                    services.setdefault(current_service, {})
+                    in_env = False
+                    env_indent = None
+                    continue
+                if current_service is None:
+                    continue
+                if indent == 4:
+                    in_env = stripped == "environment:"
+                    env_indent = None
+                    continue
+                if in_env and indent > 4:
+                    if env_indent is None:
+                        env_indent = indent
+                    if indent != env_indent:
+                        continue
+                    if stripped.startswith("- "):
+                        entry = stripped[2:].strip()
+                        if "=" in entry:
+                            key, val = entry.split("=", 1)
+                            services[current_service][key.strip()] = val.strip()
+                    elif ":" in stripped:
+                        key, val = stripped.split(":", 1)
+                        services[current_service][key.strip()] = val.strip()
+            return services
+
+        repo_root = Path(__file__).resolve().parent.parent
+        expected = "${MEMORY_CATEGORIES:-agent,emails,obsidian,documents,code}"
+
+        root_compose_env = _extract_service_env(repo_root / "compose.yml")
+        for service in ("agentmemory", "embedding-worker", "embedding-worker-remote"):
+            self.assertIn(service, root_compose_env)
+            self.assertEqual(root_compose_env[service].get("MEMORY_CATEGORIES"), expected)
+
+        api_compose_env = _extract_service_env(repo_root / "memorex-api" / "compose.yml")
+        for service in ("agentmemory", "embedding-worker"):
+            self.assertIn(service, api_compose_env)
+            self.assertEqual(api_compose_env[service].get("MEMORY_CATEGORIES"), expected)
+

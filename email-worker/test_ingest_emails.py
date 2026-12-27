@@ -387,6 +387,111 @@ class EmailWorkerTests(unittest.TestCase):
             "See attached.\n\n--- Attachment Content: report.pdf ---\n1234567890\nabcd\n--- End Attachment ---\n\nAttachments: report.pdf",
         )
 
+    def test_parse_message_headers_records_rfc822_size_and_handles_invalid_values(self):
+        self.assertEqual(
+            worker.parse_message_headers(
+                1,
+                {b"RFC822.HEADER": HEADER, b"INTERNALDATE": "d", b"RFC822.SIZE": 4096},
+            )["rfc822_size"],
+            4096,
+        )
+        self.assertEqual(
+            worker.parse_message_headers(
+                2,
+                {b"RFC822.HEADER": HEADER, b"INTERNALDATE": "d", "RFC822.SIZE": "8192"},
+            )["rfc822_size"],
+            8192,
+        )
+        self.assertEqual(
+            worker.parse_message_headers(
+                3,
+                {b"RFC822.HEADER": HEADER, b"INTERNALDATE": "d", b"RFC822.SIZE": b"0"},
+            )["rfc822_size"],
+            0,
+        )
+        for bad_data in (
+            {b"RFC822.HEADER": HEADER, b"INTERNALDATE": "d"},
+            {b"RFC822.HEADER": HEADER, b"INTERNALDATE": "d", b"RFC822.SIZE": "not-a-number"},
+            {b"RFC822.HEADER": HEADER, b"INTERNALDATE": "d", b"RFC822.SIZE": -10},
+            {b"RFC822.HEADER": HEADER, b"INTERNALDATE": "d", b"RFC822.SIZE": True},
+            {b"RFC822.HEADER": HEADER, b"INTERNALDATE": "d", b"RFC822.SIZE": None},
+        ):
+            self.assertIsNone(worker.parse_message_headers(4, bad_data)["rfc822_size"])
+
+    def test_parse_rfc822_email_still_indexes_a_file_named_only_by_its_type(self):
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+
+        msg = MIMEMultipart()
+        part = MIMEText("kept text", "plain")
+        part.add_header("Content-Disposition", "attachment", filename="txt")
+        msg.attach(part)
+
+        parsed = worker._parse_rfc822_email({b"RFC822": msg.as_bytes(), b"INTERNALDATE": "d"}, 50000)
+
+        self.assertIn("--- Attachment Content: txt ---\nkept text", parsed["body"])
+
+    def test_parse_rfc822_email_skips_decoding_unindexed_attachments_while_preserving_footer(self):
+        from email.message import Message
+        from email.mime.application import MIMEApplication
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+
+        msg = MIMEMultipart()
+        msg["Message-ID"] = "<mixed-att@example.test>"
+        msg["Subject"] = "Mixed Attachments"
+        msg["From"] = "sender@example.test"
+        msg["To"] = "recipient@example.test"
+        msg.attach(MIMEText("Main body text.", "plain"))
+
+        indexed_txt = MIMEApplication(b"Hello from txt", _subtype="plain")
+        indexed_txt.add_header("Content-Disposition", "attachment", filename="notes.TXT")
+        msg.attach(indexed_txt)
+
+        indexed_pdf = MIMEApplication(b"%PDF-1.4 fake", _subtype="pdf")
+        indexed_pdf.add_header("Content-Disposition", "attachment", filename="report.pdf")
+        msg.attach(indexed_pdf)
+
+        for fname in ("blob.bin", "photo.PNG", "archive.zip", "README"):
+            unindexed = MIMEApplication(b"\x00\x01\x02binary-data", _subtype="octet-stream")
+            unindexed.add_header("Content-Disposition", "attachment", filename=fname)
+            msg.attach(unindexed)
+
+        msg_data = {
+            b"RFC822": msg.as_bytes(),
+            b"INTERNALDATE": "2026-01-01 00:00:00+00:00",
+        }
+
+        decoded_filenames = []
+        original_get_payload = Message.get_payload
+
+        def spy_get_payload(part, i=None, decode=False):
+            if decode and part.get_filename():
+                decoded_filenames.append(part.get_filename())
+            return original_get_payload(part, i=i, decode=decode)
+
+        class _SinglePagePdf:
+            class _Page:
+                def extract_text(self):
+                    return "PDF extracted text"
+
+            def __init__(self, _stream):
+                self.pages = [self._Page()]
+
+        with patch.object(Message, "get_payload", spy_get_payload), \
+             patch.object(worker, "PdfReader", _SinglePagePdf):
+            parsed = worker._parse_rfc822_email(msg_data, 50000)
+
+        self.assertEqual(decoded_filenames, ["notes.TXT", "report.pdf"])
+        self.assertIn("Main body text.", parsed["body"])
+        self.assertIn("--- Attachment Content: notes.TXT ---\nHello from txt\n--- End Attachment ---", parsed["body"])
+        self.assertIn("--- Attachment Content: report.pdf ---\nPDF extracted text\n--- End Attachment ---", parsed["body"])
+        self.assertTrue(
+            parsed["body"].endswith(
+                "\n\nAttachments: notes.TXT, report.pdf, blob.bin, photo.PNG, archive.zip, README"
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

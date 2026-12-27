@@ -124,7 +124,27 @@ REDIS_FAILURE_COOLDOWN_SECONDS = _parse_positive_float_env(
 )
 SEARCH_GEN_KEY_PREFIX = "memorex:search:gen:"
 SEARCH_GEN_DEBOUNCE_SECONDS = _parse_float_env("SEARCH_GEN_DEBOUNCE_SECONDS", 15.0, minimum=0.0)
+DEFAULT_MEMORY_CATEGORIES = "agent,emails,obsidian,documents,code"
 SAFE_CATEGORY = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+
+
+def _parse_memory_categories(raw: Optional[str] = None) -> List[str]:
+    source = os.getenv("MEMORY_CATEGORIES", DEFAULT_MEMORY_CATEGORIES) if raw is None else raw
+    categories: List[str] = []
+    seen: set[str] = set()
+    for item in str(source).split(","):
+        category = item.strip()
+        if not category:
+            continue
+        if not SAFE_CATEGORY.fullmatch(category):
+            logger.warning("Skipping invalid category in MEMORY_CATEGORIES: %r", category)
+            continue
+        if category not in seen:
+            seen.add(category)
+            categories.append(category)
+    if not categories:
+        logger.warning("No valid categories configured in MEMORY_CATEGORIES; worker will remain idle.")
+    return categories
 _redis_cooldown_lock = threading.Lock()
 redis_cooldown_until = 0.0
 pending_dirty_search_categories: set[str] = set()
@@ -1452,6 +1472,9 @@ def _check_remaining_work(conn, categories: List[str]):
     due_left = False
     failed_count = 0
     for category in categories:
+        if not isinstance(category, str) or not SAFE_CATEGORY.fullmatch(category):
+            logger.warning("Skipping invalid category in _check_remaining_work: %r", category)
+            continue
         table_name = f"memory_{category}"
         try:
             if not _table_exists(conn, table_name):
@@ -1871,6 +1894,9 @@ async def process_row_group(
 
 
 async def migrate_table(category, conn=None, shutdown_event: Optional[asyncio.Event] = None):
+    if not isinstance(category, str) or not SAFE_CATEGORY.fullmatch(category):
+        logger.warning("Skipping invalid category in migrate_table: %r", category)
+        return 0
     table_name = f"memory_{category}"
     active_shutdown_event = (
         shutdown_event
@@ -2364,11 +2390,7 @@ async def main(shutdown_event: Optional[asyncio.Event] = None):
     conn_holder: Optional[_ConnectionHolder] = None
     try:
         while not shutdown_event.is_set():
-            categories = [
-                item.strip()
-                for item in os.getenv("MEMORY_CATEGORIES", "agent,emails,documents,obsidian,code").split(",")
-                if item.strip()
-            ]
+            categories = _parse_memory_categories()
             total_processed = 0
 
             await save_status_async(

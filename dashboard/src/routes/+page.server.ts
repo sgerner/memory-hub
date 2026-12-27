@@ -1,5 +1,10 @@
 import { fail, isHttpError } from '@sveltejs/kit';
 import { NO_WRITE_CATEGORY_MESSAGE, writeCategory } from '$lib/categories';
+import {
+	parseLifecycleStatus,
+	parseProjectFilter,
+	validateRecallProject
+} from '$lib/memory-filters';
 import { MEMORY_CATEGORIES, MEMORY_ID_PATTERN, gateway } from '$lib/server/gateway';
 import type { HitExplanation, RecallExplanation } from '$lib/recall-explain';
 import type { Actions, PageServerLoad } from './$types';
@@ -27,15 +32,32 @@ export const load: PageServerLoad = async ({ url, depends }) => {
 		? (url.searchParams.get('category') as string)
 		: (writeCategory(categories) ?? categories[0]);
 	const includeInactive = url.searchParams.get('inactive') === 'true';
+	const lifecycleStatus = parseLifecycleStatus(url.searchParams.get('lifecycle_status'));
+	const project = parseProjectFilter(url.searchParams.get('project'));
+
+	const query = new URLSearchParams({
+		limit: '30',
+		include_inactive: String(includeInactive),
+		document_max_chars: String(OVERVIEW_DOCUMENT_MAX_CHARS)
+	});
+	if (lifecycleStatus) {
+		query.set('lifecycle_status', lifecycleStatus);
+	}
+	if (project) {
+		query.set('project', project);
+	}
+
 	try {
 		const listed = await gateway<{ memories: Memory[] }>(
-			`/v1/memories/${category}?limit=30&include_inactive=${includeInactive}&document_max_chars=${OVERVIEW_DOCUMENT_MAX_CHARS}`
+			`/v1/memories/${category}?${query.toString()}`
 		);
 		return {
 			memories: listed.memories,
 			categories,
 			category,
 			includeInactive,
+			lifecycleStatus,
+			project,
 			backendError: null
 		};
 	} catch {
@@ -44,6 +66,8 @@ export const load: PageServerLoad = async ({ url, depends }) => {
 			categories,
 			category,
 			includeInactive,
+			lifecycleStatus,
+			project,
 			backendError: 'Memory data is temporarily unavailable while the backend is busy or restarting.'
 		};
 	}
@@ -54,10 +78,34 @@ export const actions: Actions = {
 		const input = await request.formData();
 		const query = String(input.get('query') ?? '').trim();
 		const category = String(input.get('category') ?? '');
+		const projectCheck = validateRecallProject(input.get('project'));
 		const explain = input.get('explain') === 'true' || input.get('explain') === 'on';
 		const includeInactive =
 			input.get('include_inactive') === 'true' || input.get('include_inactive') === 'on';
-		if (!query) return fail(400, { operation: 'recall', message: 'Enter a search query.' });
+		if (!query) {
+			return fail(400, {
+				operation: 'recall',
+				query,
+				category,
+				project: projectCheck.value,
+				explain,
+				includeInactive,
+				message: 'Enter a search query.'
+			});
+		}
+		if (!projectCheck.ok) {
+			return fail(400, {
+				operation: 'recall',
+				error: true,
+				query,
+				category,
+				project: projectCheck.value,
+				explain,
+				includeInactive,
+				message: projectCheck.message
+			});
+		}
+		const project = projectCheck.value;
 		const result = await gateway<{
 			results: Memory[];
 			explanation?: RecallExplanation;
@@ -72,6 +120,7 @@ export const actions: Actions = {
 			body: JSON.stringify({
 				query,
 				categories: categories.includes(category) ? [category] : undefined,
+				...(project ? { project } : {}),
 				limit: 12,
 				include_inactive: includeInactive,
 				document_max_chars: OVERVIEW_DOCUMENT_MAX_CHARS,
@@ -87,6 +136,7 @@ export const actions: Actions = {
 			operation: 'recall',
 			query,
 			category,
+			project,
 			explain,
 			includeInactive,
 			recallResults,

@@ -6,7 +6,7 @@ import {
 	isValidMemoryKind,
 	isValidRetentionTier
 } from '$lib/memory-reader';
-import { NO_WRITE_CATEGORY_MESSAGE, writeCategory } from '$lib/categories';
+import { NO_WRITE_CATEGORY_MESSAGE, supersedeTargetCategory } from '$lib/categories';
 import { gateway, isValidMemoryCategory, isValidMemoryId } from '$lib/server/gateway';
 import { loadMemoryReader } from '$lib/server/memory-reader';
 import type { Actions, PageServerLoad } from './$types';
@@ -19,11 +19,15 @@ export const load: PageServerLoad = async ({ params, url, request }) => {
 		const isRead = method === 'GET' || method === 'HEAD';
 		// Form posts cannot stream, so skip the optional related lookup rather than wait for it.
 		const reader = await loadMemoryReader(get, params.category, params.id, url.searchParams, originals, isRead);
-		const historyStream =
-			!isRead && reader.historyStream
-				? await reader.historyStream
-				: reader.historyStream;
-		return { ...reader, historyStream, originals };
+		if (isRead) {
+			return { ...reader, originals };
+		}
+		const [historyStream, threadStream, attachmentsStream] = await Promise.all([
+			reader.historyStream,
+			reader.threadStream,
+			reader.attachmentsStream
+		]);
+		return { ...reader, historyStream, threadStream, attachmentsStream, originals };
 	} catch (cause) {
 		// Gateway errors (e.g. 404 for an unknown memory) keep their status.
 		if (isHttpError(cause)) throw cause;
@@ -116,7 +120,7 @@ async function supersedeMemory(params: { category: string; id: string }, request
 	if (!isValidMemoryCategory(previousCategory) || !isValidMemoryId(previousId)) {
 		return fail(400, { ...draft, message: 'Invalid memory reference.' });
 	}
-	const targetCategory = writeCategory();
+	const targetCategory = supersedeTargetCategory(previousCategory);
 	if (!targetCategory) {
 		return fail(400, { ...draft, message: NO_WRITE_CATEGORY_MESSAGE });
 	}

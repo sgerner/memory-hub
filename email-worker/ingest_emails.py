@@ -116,9 +116,16 @@ QUARANTINE_FLAGS = {'\\trash', '\\spam', '\\junk', '\\deleted'}
 QUARANTINE_NAMES = {'spam', 'junk', 'junk e-mail', 'trash', 'deleted', 'deleted items', 'deleted messages', 'bulk mail'}
 DRAFT_FLAGS = {'\\drafts'}
 DRAFT_NAMES = {'draft', 'drafts'}
-HEADER_FETCH_ITEMS = ['RFC822.HEADER', 'INTERNALDATE']
+HEADER_FETCH_ITEMS = ['RFC822.HEADER', 'INTERNALDATE', 'RFC822.SIZE']
 BODY_FETCH_ITEMS = ['RFC822', 'INTERNALDATE']
 DEFAULT_BODY_FETCH_CHUNK_SIZE = 20
+DEFAULT_BODY_FETCH_CHUNK_MAX_BYTES = _parse_positive_int_env(
+    "BODY_FETCH_CHUNK_MAX_BYTES",
+    10 * 1024 * 1024,
+)
+INDEXED_ATTACHMENT_EXTENSIONS = ('txt', 'pdf', 'docx')
+
+
 THREAD_HEADERS_VERSION = 1
 BACKFILL_PAGE_SIZE = 250
 BACKFILL_FETCH_CHUNK_SIZE = 50
@@ -1314,6 +1321,24 @@ def is_all_mail_folder(flags, folder_name):
     }
 
 
+def _parse_rfc822_size(msg_data):
+    if not isinstance(msg_data, dict):
+        return None
+    if b'RFC822.SIZE' in msg_data:
+        raw_size = msg_data[b'RFC822.SIZE']
+    elif 'RFC822.SIZE' in msg_data:
+        raw_size = msg_data['RFC822.SIZE']
+    else:
+        return None
+    if isinstance(raw_size, bool) or raw_size is None:
+        return None
+    try:
+        size = int(raw_size)
+    except (TypeError, ValueError):
+        return None
+    return size if size >= 0 else None
+
+
 def parse_message_headers(uid, msg_data):
     """Extract the fields needed for deduplication from RFC822 headers only."""
     raw_headers = msg_data.get(b'RFC822.HEADER') or msg_data.get('RFC822.HEADER') or b''
@@ -1326,6 +1351,7 @@ def parse_message_headers(uid, msg_data):
         "date": str(msg_data.get(b'INTERNALDATE') or msg_data.get('INTERNALDATE') or ""),
         "date_header": sanitize_str(msg.get("Date")),
         "message_id": normalize_message_id(msg.get("Message-ID")),
+        "rfc822_size": _parse_rfc822_size(msg_data),
     }
     summary.update(extract_thread_headers(msg))
     return summary
@@ -1612,9 +1638,12 @@ def _parse_rfc822_email(msg_data, attachment_text_limit):
                     filename_str = decode_header_value(filename)
                     attachments.append(filename_str)
 
+                    ext = filename_str.lower().split('.')[-1]
+                    if ext not in INDEXED_ATTACHMENT_EXTENSIONS:
+                        continue
+
                     payload_bytes = part.get_payload(decode=True)
                     if payload_bytes:
-                        ext = filename_str.lower().split('.')[-1]
                         extracted_text = ""
                         try:
                             if ext == 'txt':
@@ -2368,7 +2397,10 @@ def process_account(account, settings):
                                         msg_data = body_cache.pop(uid, None)
                                         if msg_data is None:
                                             msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
-                                        parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
+                                        try:
+                                            parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
+                                        finally:
+                                            msg_data = None
                                         push_result = _normalize_push_result(
                                             push_to_memory(build_push_payload(candidate, parsed_email))
                                         )
@@ -2499,7 +2531,10 @@ def process_account(account, settings):
                                         msg_data = body_cache.pop(uid, None)
                                         if msg_data is None:
                                             msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
-                                        parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
+                                        try:
+                                            parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
+                                        finally:
+                                            msg_data = None
                                         push_result = _normalize_push_result(
                                             push_to_memory(build_push_payload(candidate, parsed_email))
                                         )
@@ -2631,9 +2666,11 @@ def process_account(account, settings):
                             body_cache.clear()
 
                         # Collect a contiguous chunk of candidates for this folder up to
-                        # DEFAULT_BODY_FETCH_CHUNK_SIZE unique body fetches.
+                        # DEFAULT_BODY_FETCH_CHUNK_SIZE unique body fetches and the configured
+                        # RFC822.SIZE byte budget (always allowing at least one message).
                         chunk_candidates = []
                         chunk_uids = []
+                        chunk_bytes = 0
                         planned_keys = set()
                         scan_idx = normal_idx
                         while scan_idx < len(normal_candidates):
@@ -2659,7 +2696,12 @@ def process_account(account, settings):
                             if len(chunk_uids) >= DEFAULT_BODY_FETCH_CHUNK_SIZE:
                                 break
                             if upcoming_uid not in body_cache:
+                                # An unknown size counts as 0, leaving only the count limit.
+                                upcoming_size = upcoming["summary"].get("rfc822_size") or 0
+                                if chunk_uids and chunk_bytes + upcoming_size > DEFAULT_BODY_FETCH_CHUNK_MAX_BYTES:
+                                    break
                                 chunk_uids.append(upcoming_uid)
+                                chunk_bytes += upcoming_size
                             if upcoming_key:
                                 planned_keys.add(upcoming_key)
                             chunk_candidates.append(upcoming)
@@ -2672,6 +2714,7 @@ def process_account(account, settings):
                                 fetched_bodies = fetch_message_bodies(client, chunk_uids)
                                 if isinstance(fetched_bodies, dict):
                                     body_cache.update(fetched_bodies)
+                                fetched_bodies = None
                             except Exception as error:
                                 batch_disabled.add(folder_name)
                                 logger.warning(
@@ -2710,6 +2753,8 @@ def process_account(account, settings):
                                 except Exception as parse_error:
                                     prepared_items.append(("parse_error", chunk_candidate, parse_error))
                                     continue
+                                finally:
+                                    msg_data = None
                                 effective_key = c_key or parsed_email["message_id"]
                                 if effective_key and (
                                     effective_key in seen_message_ids
@@ -3489,6 +3534,14 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
     for candidate in candidates:
         by_account.setdefault(candidate["identity"]["account"], []).append(candidate)
 
+    def _apply_thread_header_update(candidate_id, fields, fresh_metadata):
+        try:
+            return update_backend_thread_headers(candidate_id, fields, fresh_metadata)
+        except Exception as error:
+            logger.warning("Backfill: backend update failed for memory %s (%s)",
+                           candidate_id, type(error).__name__)
+            return False
+
     for account_name_group, account_candidates in by_account.items():
         account = accounts_by_name.get(account_name_group)
         if account is None:
@@ -3588,6 +3641,7 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                         defer(chunk)
                         continue
 
+                    chunk_ready = []
                     for candidate in chunk:
                         identity = candidate["identity"]
                         summary = None
@@ -3682,17 +3736,48 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                                         candidate["id"], account_name_group, folder_name, identity["uid"])
                             continue
 
-                        # Apply path: reuse fresh record if fetched in this run's retry batch.
-                        fresh = candidate.pop("_fresh_record", None)
-                        if fresh is None:
-                            try:
-                                fresh = fetch_backend_memory(candidate["id"])
-                            except Exception as error:
-                                logger.warning("Backfill: backend re-check failed for memory %s (%s)",
-                                               candidate["id"], type(error).__name__)
-                                stats["skipped"] += 1
-                                defer([candidate])
-                                continue
+                        chunk_ready.append({
+                            "candidate": candidate,
+                            "summary": summary,
+                            "fields": fields,
+                            "fresh": candidate.pop("_fresh_record", None),
+                            "deferred": False,
+                        })
+
+                    if not chunk_ready:
+                        continue
+
+                    # Apply path: batch re-check candidates that do not already carry
+                    # _fresh_record from the retry path, in slices of at most 250 IDs.
+                    needs_recheck = [item for item in chunk_ready if item["fresh"] is None]
+                    for start in range(0, len(needs_recheck), 250):
+                        batch_slice = needs_recheck[start:start + 250]
+                        batch_ids = [item["candidate"]["id"] for item in batch_slice]
+                        try:
+                            records_by_id = fetch_backend_memories_by_ids(
+                                batch_ids, include_document=False
+                            )
+                        except Exception as error:
+                            logger.warning(
+                                "Backfill: backend batch re-check failed for %s record(s) (%s)",
+                                len(batch_slice), type(error).__name__,
+                            )
+                            stats["skipped"] += len(batch_slice)
+                            defer([item["candidate"] for item in batch_slice])
+                            for item in batch_slice:
+                                item["deferred"] = True
+                            continue
+                        for item in batch_slice:
+                            item["fresh"] = records_by_id.get(item["candidate"]["id"])
+
+                    to_update = []
+                    for item in chunk_ready:
+                        if item["deferred"]:
+                            continue
+                        candidate = item["candidate"]
+                        identity = candidate["identity"]
+                        summary = item["summary"]
+                        fresh = item["fresh"]
                         fresh_metadata = fresh.get("metadata") if isinstance(fresh, dict) else None
                         if (
                             fresh is None
@@ -3706,12 +3791,19 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                             stats["skipped"] += 1
                             attempts.pop(candidate["id"], None)
                             continue
-                        try:
-                            ok = update_backend_thread_headers(candidate["id"], fields, fresh_metadata)
-                        except Exception as error:
-                            logger.warning("Backfill: backend update failed for memory %s (%s)",
-                                           candidate["id"], type(error).__name__)
-                            ok = False
+                        to_update.append((candidate, item["fields"], fresh_metadata))
+
+                    # The server rejects a write whose identity changed since the re-check.
+                    with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=_resolve_memory_concurrency()
+                    ) as executor:
+                        results = list(executor.map(
+                            lambda update: _apply_thread_header_update(*update),
+                            [(c["id"], fields, expected) for c, fields, expected in to_update],
+                        ))
+                    update_results = [(update[0], ok) for update, ok in zip(to_update, results)]
+
+                    for candidate, ok in update_results:
                         if ok:
                             stats["would_update"] += 1
                             stats["updated"] += 1

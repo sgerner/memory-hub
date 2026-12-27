@@ -235,15 +235,31 @@ function startFakeGateway(port, options = {}) {
 			return send(200, { memories });
 		}
 		if (pathname === '/v1/memories/emails/e1/thread') {
-			return send(200, {
-				total: 25,
-				partial: true,
-				messages: [
-					{ id: 'e0', document: 'Earlier thread body', metadata: { subject: 'Re: Friday deploy', sender: 'Bob <bob@example.com>' } }
-				]
-			});
+			const sendThread = () =>
+				send(200, {
+					total: 25,
+					partial: true,
+					messages: [
+						{ id: 'e0', document: 'Earlier thread body', metadata: { subject: 'Re: Friday deploy', sender: 'Bob <bob@example.com>' } }
+					]
+				});
+			if (options.gateThread) {
+				options.gateThread(sendThread);
+				return;
+			}
+			return sendThread();
 		}
-		if (pathname === '/v1/memories/emails/e1/attachments') return send(503, { detail: 'attachments down' });
+		if (pathname === '/v1/memories/emails/e1/attachments') {
+			const sendAttachments = () =>
+				options.attachments
+					? send(200, { attachments: options.attachments })
+					: send(503, { detail: 'attachments down' });
+			if (options.gateAttachments) {
+				options.gateAttachments(sendAttachments);
+				return;
+			}
+			return sendAttachments();
+		}
 		if (pathname === '/v1/memories/emails/e1') return send(200, emailMemory);
 		if (pathname === '/v1/memories/documents/doc-1') return send(200, documentMemory);
 		if (pathname === '/v1/memories/code/test-doc') return send(200, deepQuoteMemory);
@@ -506,23 +522,19 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		assert.ok(!archivedPrevHtml.includes('aria-controls="supersede-composer"'), 'archived predecessor hides Supersede button');
 		assert.ok(!archivedPrevHtml.includes('formaction="?/restore"'), 'superseded predecessor hides restore button');
 
-		// Email reader: thread preview + pagination survive attachments failure.
+		// Email reader: streams thread preview + attachments and survives attachments failure.
 		const emailRes = await fetch(`${baseUrl}/memories/emails/e1`);
 		assert.equal(emailRes.status, 200, stderr);
 		const email = await emailRes.text();
 		assert.ok(email.includes('Latest email body.'), 'email body shown');
-		assert.ok(email.includes('Earlier thread body'), 'thread preview shown');
-		assert.ok(email.includes('partial'), 'partial thread notice shown');
-		assert.ok(email.includes('?thread_offset=10'), 'thread next page link shown');
-		assert.ok(!email.includes('aria-disabled="true"'), 'disabled thread pager must not use span with aria-disabled');
-		assert.match(
-			email,
-			/<button[^>]*type="button"[^>]*class="btn preset-tonal-surface[^"]*"[^>]*disabled[^>]*>← newer messages<\/button>/,
-			'disabled thread pager control renders as native disabled button'
-		);
+		assert.ok(email.includes('id="thread-heading"'), 'email thread section heading rendered');
+		assert.ok(email.includes('id="attachments-heading"'), 'email attachments section heading rendered');
+		assert.ok(email.includes('Earlier thread body'), 'streamed thread preview payload included');
+		assert.ok(email.includes('partial:true'), 'streamed partial thread flag included');
+		assert.ok(email.includes('nextOffset:10'), 'streamed thread next page offset included');
 		assert.ok(email.includes('href="/memories/emails/e1/original"'), 'email original link shown');
-		assert.ok(email.includes('Attachments are unavailable'), 'attachments degrade gracefully');
-		assert.ok(email.includes('href="/memories/emails/e0"'), 'thread message links to its reader');
+		assert.ok(email.includes('attachmentsUnavailable:true'), 'streamed attachments failure degrades gracefully');
+		assert.ok(email.includes('/memories/emails/e0'), 'streamed thread message links to its reader');
 
 		// Documents reader: renders plain text inside whitespace-pre-wrap without Markdown formatting.
 		const docRes = await fetch(`${baseUrl}/memories/documents/doc-1`);
@@ -665,6 +677,173 @@ test('primary SSR HTML flushes before /history settles', async () => {
 	}
 });
 
+test('primary SSR HTML flushes before email /thread and /attachments settle', async () => {
+	const dataDir = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-email-stream-test-'));
+	const gatewayPort = await getFreePort();
+	const dashboardPort = await getFreePort();
+	let releaseThread = () => {};
+	let releaseAttachments = () => {};
+	let threadSent = false;
+	let attachmentsSent = false;
+	const threadGate = new Promise((resolve) => {
+		releaseThread = resolve;
+	});
+	const attachmentsGate = new Promise((resolve) => {
+		releaseAttachments = resolve;
+	});
+	const gateway = await startFakeGateway(gatewayPort, {
+		attachments: [{ index: 0, name: 'deploy-checklist.pdf', size: 2048 }],
+		gateThread: (sendThread) => {
+			threadGate.then(() => {
+				threadSent = true;
+				sendThread();
+			});
+		},
+		gateAttachments: (sendAttachments) => {
+			attachmentsGate.then(() => {
+				attachmentsSent = true;
+				sendAttachments();
+			});
+		}
+	});
+	const baseUrl = `http://127.0.0.1:${dashboardPort}`;
+	const proc = spawn(process.execPath, [serverEntry], {
+		cwd: dashboardDir,
+		env: {
+			...process.env,
+			HOST: '127.0.0.1',
+			PORT: String(dashboardPort),
+			ORIGIN: baseUrl,
+			MEMORY_HUB_DATA_DIR: dataDir,
+			MEMORY_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}`,
+			MEMORY_GATEWAY_TOKEN: 'test-gateway-token',
+			MEMORY_ORIGINAL_CATEGORIES: 'emails',
+			MEMORY_READER_TRUST_PROXY: 'true'
+		},
+		stdio: ['ignore', 'pipe', 'pipe']
+	});
+	let stderr = '';
+	proc.stderr.on('data', (chunk) => {
+		stderr += String(chunk);
+	});
+
+	try {
+		await waitForServer(baseUrl, proc);
+
+		const res = await fetch(`${baseUrl}/memories/emails/e1`);
+		assert.equal(res.status, 200, stderr);
+		const readerStream = res.body.getReader();
+		const decoder = new TextDecoder();
+		let initialHtml = '';
+
+		// Read streamed chunks until primary email body and loading placeholders appear, while /thread and /attachments are still gated.
+		while (
+			!initialHtml.includes('Latest email body.') ||
+			!initialHtml.includes('Loading email thread') ||
+			!initialHtml.includes('Loading attachments')
+		) {
+			const { value, done } = await readerStream.read();
+			assert.equal(done, false, 'response stream ended before primary email HTML flushed');
+			initialHtml += decoder.decode(value, { stream: true });
+		}
+
+		assert.equal(threadSent, false, '/thread must still be pending when primary SSR HTML flushes');
+		assert.equal(attachmentsSent, false, '/attachments must still be pending when primary SSR HTML flushes');
+		assert.ok(initialHtml.includes('Friday deploy'), 'primary email subject flushed before /thread and /attachments');
+		assert.ok(initialHtml.includes('aria-busy="true"'), 'pending placeholders expose aria-busy');
+		assert.ok(!initialHtml.includes('Earlier thread body'), 'resolved thread must not be present before /thread settles');
+		assert.ok(!initialHtml.includes('deploy-checklist.pdf'), 'resolved attachments must not be present before /attachments settles');
+
+		releaseThread();
+		releaseAttachments();
+		let tail = '';
+		while (true) {
+			const { value, done } = await readerStream.read();
+			if (done) break;
+			tail += decoder.decode(value, { stream: true });
+		}
+		tail += decoder.decode();
+		assert.equal(threadSent, true, '/thread should have settled after releasing gate');
+		assert.equal(attachmentsSent, true, '/attachments should have settled after releasing gate');
+		assert.ok(tail.includes('Earlier thread body'), 'streamed tail should deliver resolved email thread');
+		assert.ok(tail.includes('deploy-checklist.pdf'), 'streamed tail should deliver resolved attachments');
+	} finally {
+		releaseThread();
+		releaseAttachments();
+		proc.kill('SIGTERM');
+		await new Promise((resolve) => proc.once('exit', resolve));
+		await new Promise((resolve) => gateway.close(resolve));
+		await rm(dataDir, { recursive: true, force: true });
+	}
+});
+
+test('reader SSR renders resolved email thread pager, partial notice, and attachments states', async () => {
+	const manifestUrl = pathToFileURL(path.join(dashboardDir, 'build', 'server', 'manifest.js')).href;
+	const { manifest } = await import(manifestUrl);
+	const route = manifest._.routes.find((r) => r.id === '/memories/[category]/[id]');
+	assert.ok(route, 'memory reader route should exist in built server manifest');
+	const Page = await (await manifest._.nodes[route.page.leaf]()).component();
+
+	const out = render(Page, {
+		props: {
+			data: {
+				memory: emailMemory,
+				title: 'Friday deploy',
+				dateLabel: 'Dec 10, 2026',
+				dateTime: '2026-12-10T09:00:00.000Z',
+				originalPath: '/memories/emails/e1/original',
+				originals: true,
+				relatedLinks: [],
+				provenanceDetails: [],
+				isEmail: true,
+				threadStream: {
+					threadUnavailable: false,
+					thread: {
+						total: 25,
+						partial: true,
+						rangeStart: 1,
+						rangeEnd: 10,
+						hasPrev: false,
+						hasNext: true,
+						prevOffset: 0,
+						nextOffset: 10,
+						messages: [
+							{
+								id: 'e0',
+								subject: 'Re: Friday deploy',
+								sender: 'Bob <bob@example.com>',
+								dateLabel: 'Dec 10, 2026',
+								snippet: 'Earlier thread body',
+								href: '/memories/emails/e0',
+								isCurrent: false
+							}
+						]
+					}
+				},
+				attachmentsStream: {
+					attachmentsUnavailable: true,
+					attachments: []
+				},
+				historyStream: null,
+				relatedStream: null
+			},
+			form: null
+		}
+	});
+
+	assert.ok(out.body.includes('Earlier thread body'), 'resolved thread preview shown');
+	assert.ok(out.body.includes('partial'), 'partial thread notice shown');
+	assert.ok(out.body.includes('?thread_offset=10'), 'thread next page link shown');
+	assert.ok(!out.body.includes('aria-disabled="true"'), 'disabled thread pager must not use span with aria-disabled');
+	assert.match(
+		out.body,
+		/<button[^>]*type="button"[^>]*class="btn preset-tonal-surface[^"]*"[^>]*disabled[^>]*>← newer messages<\/button>/,
+		'disabled thread pager control renders as native disabled button'
+	);
+	assert.ok(out.body.includes('Attachments are unavailable'), 'attachments degrade gracefully');
+	assert.ok(out.body.includes('href="/memories/emails/e0"'), 'thread message links to its reader');
+});
+
 test('reader SSR skips parseMarkdown for emails and documents while parsing markdown categories', async () => {
 	const pageSource = await readFile(
 		path.join(dashboardDir, 'src/routes/memories/[category]/[id]/+page.svelte'),
@@ -707,10 +886,8 @@ test('reader SSR skips parseMarkdown for emails and documents while parsing mark
 		originals: false,
 		provenanceDetails: [],
 		isEmail: category === 'emails',
-		thread: null,
-		threadUnavailable: false,
-		attachments: [],
-		attachmentsUnavailable: false,
+		threadStream: null,
+		attachmentsStream: null,
 		historyStream: null
 	});
 
@@ -799,10 +976,8 @@ test('reader SSR renders structured actor, lifecycle reasons, provenance fallbac
 				provenanceDetails: [],
 				relatedLinks: [],
 				isEmail: false,
-				thread: null,
-				threadUnavailable: false,
-				attachments: [],
-				attachmentsUnavailable: false,
+				threadStream: null,
+				attachmentsStream: null,
 				historyStream: {
 					historyUnavailable: false,
 					history: {
@@ -917,10 +1092,8 @@ test('reader and list views render expired badge, notice, enable supersede with 
 			{ label: 'Status', value: 'expired' }
 		],
 		isEmail: false,
-		thread: null,
-		threadUnavailable: false,
-		attachments: [],
-		attachmentsUnavailable: false,
+		threadStream: null,
+		attachmentsStream: null,
 		historyStream: null
 	};
 
@@ -1094,10 +1267,8 @@ test('reader view renders opt-in predecessor diff toggle, inline diff panel, and
 			{ label: 'ID', value: 'mem-v2' }
 		],
 		isEmail: false,
-		thread: null,
-		threadUnavailable: false,
-		attachments: [],
-		attachmentsUnavailable: false,
+		threadStream: null,
+		attachmentsStream: null,
 		historyStream: null,
 		comparePrevious: false,
 		previousComparison: null
@@ -1183,5 +1354,92 @@ test('reader view renders opt-in predecessor diff toggle, inline diff panel, and
 	assert.ok(
 		unavailableOut.body.includes('Rotate tokens every 30 days.'),
 		'current document remains visible when predecessor is unavailable'
+	);
+});
+
+test('reader SSR renders Superseded revision banner for redacted superseded memory with no lifecycle form or replacement link', async () => {
+	const manifestUrl = pathToFileURL(path.join(dashboardDir, 'build', 'server', 'manifest.js')).href;
+	const { manifest } = await import(manifestUrl);
+
+	const readerRoute = manifest._.routes.find((r) => r.id === '/memories/[category]/[id]');
+	assert.ok(readerRoute, 'memory reader route should exist in built server manifest');
+	const ReaderPage = await (await manifest._.nodes[readerRoute.page.leaf]()).component();
+
+	const redactedMemory = {
+		category: 'agent',
+		id: 'mem-4821',
+		document: '## Q4 Production Freeze Window\n\nAll non-critical production deployments are paused.',
+		lifecycle_status: 'superseded',
+		metadata: {
+			title: 'Deployment freeze policy for Q4',
+			memory_kind: 'decision',
+			retention: 'normal',
+			source: 'agent',
+			recorded_at: '2026-12-09T00:00:00Z',
+			lifecycle_status: 'archived',
+			superseded: true
+		}
+	};
+
+	const baseRedactedData = {
+		memory: redactedMemory,
+		title: 'Deployment freeze policy for Q4',
+		dateLabel: 'Dec 9, 2026',
+		dateTime: '2026-12-09T00:00:00.000Z',
+		originalPath: '/memories/agent/mem-4821/original',
+		originals: false,
+		relatedLinks: [],
+		provenanceDetails: [
+			{ label: 'Category', value: 'agent' },
+			{ label: 'ID', value: 'mem-4821' },
+			{ label: 'Status', value: 'superseded' }
+		],
+		isEmail: false,
+		thread: null,
+		threadUnavailable: false,
+		attachments: [],
+		attachmentsUnavailable: false,
+		historyStream: null,
+		relatedStream: null,
+		comparePrevious: false,
+		previousComparison: null
+	};
+
+	const redactedOut = render(ReaderPage, { props: { data: baseRedactedData, form: null } });
+	assert.match(
+		redactedOut.body,
+		/<div[^>]*role="status"[^>]*>[\s\S]*?Superseded revision: this record has been replaced by a memory outside the categories enabled on this gateway\. Superseded memories can't be restored\.[\s\S]*?<\/div>/,
+		'redacted superseded memory renders the Superseded revision status banner'
+	);
+	assert.ok(!redactedOut.body.includes('Open replacement'), 'redacted superseded memory must not render Open replacement link');
+	assert.ok(!redactedOut.body.includes('Open active head'), 'redacted superseded memory must not render Open active head link');
+	assert.ok(!redactedOut.body.includes('Open latest revision'), 'redacted superseded memory must not render Open latest revision link');
+	assert.ok(!redactedOut.body.includes('id="reader-lifecycle-reason"'), 'redacted superseded memory must not render lifecycle form');
+	assert.ok(!redactedOut.body.includes('formaction="?/restore"'), 'redacted superseded memory must not render restore action');
+	assert.ok(!redactedOut.body.includes('aria-controls="supersede-composer"'), 'redacted superseded memory must not render Supersede button');
+	assert.ok(redactedOut.body.includes('copy link'), 'redacted superseded memory keeps copy link action');
+
+	// Expired + redacted superseded memory suppresses the duplicate linkless banner because the expired banner already notes supersession.
+	const expiredRedactedOut = render(ReaderPage, {
+		props: {
+			data: {
+				...baseRedactedData,
+				memory: {
+					...redactedMemory,
+					lifecycle_status: 'expired',
+					metadata: { ...redactedMemory.metadata, retention: 'ephemeral', superseded: true }
+				}
+			},
+			form: null
+		}
+	});
+	assert.ok(
+		expiredRedactedOut.body.includes('Expired ephemeral memory:') &&
+			expiredRedactedOut.body.includes('has already been superseded'),
+		'expired redacted memory keeps the expired superseded banner'
+	);
+	assert.ok(
+		!expiredRedactedOut.body.includes('Superseded revision:'),
+		'expired redacted memory suppresses duplicate linkless Superseded revision banner'
 	);
 });

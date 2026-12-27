@@ -1,0 +1,185 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+
+const MCP_SERVERS = [
+  {
+    name: 'plugins/memory-hub',
+    script: path.join(repositoryRoot, 'plugins/memory-hub/scripts/memory-hub-mcp.mjs'),
+    defaultAgent: 'codex',
+    hasPurgeSourceAgent: false,
+  },
+  {
+    name: 'plugins/antigravity-memory-hub',
+    script: path.join(repositoryRoot, 'plugins/antigravity-memory-hub/scripts/memory-hub-mcp.mjs'),
+    defaultAgent: 'antigravity',
+    hasPurgeSourceAgent: true,
+  },
+];
+
+const WRITE_AND_LIFECYCLE_TOOLS = [
+  {
+    name: 'memory_store',
+    method: 'POST',
+    path: '/v1/memories',
+    args: { content: 'Use explicit timeouts on gateway calls.' },
+  },
+  {
+    name: 'memory_patch',
+    method: 'PATCH',
+    path: '/v1/memories/agent/42',
+    args: { category: 'agent', memoryId: '42', content: 'Updated timeout note.' },
+  },
+  {
+    name: 'memory_archive',
+    method: 'POST',
+    path: '/v1/memories/agent/42/archive',
+    args: { category: 'agent', memoryId: '42', reason: 'Replaced by newer guidance' },
+  },
+  {
+    name: 'memory_forget',
+    method: 'POST',
+    path: '/v1/memories/agent/42/forget',
+    args: { category: 'agent', memoryId: '42', reason: 'No longer relevant' },
+  },
+  {
+    name: 'memory_restore',
+    method: 'POST',
+    path: '/v1/memories/agent/42/restore',
+    args: { category: 'agent', memoryId: '42', reason: 'Still needed' },
+  },
+  {
+    name: 'memory_supersede',
+    method: 'POST',
+    path: '/v1/memories/supersede',
+    args: {
+      previousCategory: 'agent',
+      previousId: '42',
+      content: 'Superseding timeout note.',
+    },
+  },
+];
+
+async function startMockGateway(t) {
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let rawBody = '';
+    for await (const chunk of req) rawBody += chunk;
+    const body = rawBody ? JSON.parse(rawBody) : null;
+    requests.push({ method: req.method, path: req.url, body });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  return { url, requests };
+}
+
+async function connectMcpClient(t, script, gatewayUrl, extraEnv = {}) {
+  const require = createRequire(script);
+  const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
+  const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
+
+  const env = {
+    PATH: process.env.PATH,
+    MEMORY_GATEWAY_URL: gatewayUrl,
+    MEMORY_GATEWAY_TOKEN: 'mcp-test-token',
+    ...extraEnv,
+  };
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) delete env[key];
+  }
+
+  const client = new Client({ name: 'mcp-source-agent-test', version: '1.0.0' });
+  await client.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [script],
+      env,
+    }),
+  );
+  t.after(() => client.close());
+  return client;
+}
+
+for (const target of MCP_SERVERS) {
+  test(`${target.name} uses MEMORY_AGENT_NAME when sourceAgent is omitted or blank, and honors explicit overrides`, async (t) => {
+    const gateway = await startMockGateway(t);
+    const client = await connectMcpClient(t, target.script, gateway.url, {
+      MEMORY_AGENT_NAME: '  claude  ',
+    });
+
+    const { tools } = await client.listTools();
+    const toolsByName = new Map(tools.map((tool) => [tool.name, tool]));
+    for (const spec of WRITE_AND_LIFECYCLE_TOOLS) {
+      const schema = toolsByName.get(spec.name)?.inputSchema;
+      assert.ok(schema, `${spec.name} should be registered`);
+      assert.equal(schema.properties.sourceAgent.default, undefined, `${spec.name}.sourceAgent should not hardcode a default`);
+      assert.equal(schema.required?.includes('sourceAgent') ?? false, false, `${spec.name}.sourceAgent should be optional`);
+    }
+    if (target.hasPurgeSourceAgent) {
+      const purgeSchema = toolsByName.get('memory_purge')?.inputSchema;
+      assert.ok(purgeSchema, 'memory_purge should be registered');
+      assert.equal(purgeSchema.properties.sourceAgent.default, undefined, 'memory_purge.sourceAgent should not hardcode a default');
+      assert.equal(purgeSchema.required?.includes('sourceAgent') ?? false, false, 'memory_purge.sourceAgent should be optional');
+    }
+
+    for (const spec of WRITE_AND_LIFECYCLE_TOOLS) {
+      // 1. Omitted sourceAgent resolves to trimmed MEMORY_AGENT_NAME.
+      const omittedResult = await client.callTool({ name: spec.name, arguments: spec.args });
+      assert.ok(!omittedResult.isError, `${spec.name} failed when sourceAgent omitted: ${omittedResult.content?.[0]?.text}`);
+      const omittedReq = gateway.requests.at(-1);
+      assert.equal(omittedReq.method, spec.method);
+      assert.equal(omittedReq.path, spec.path);
+      assert.equal(omittedReq.body.source_agent, 'claude', `${spec.name} should default source_agent to MEMORY_AGENT_NAME`);
+
+      // 2. Blank/whitespace-only sourceAgent falls back to MEMORY_AGENT_NAME.
+      const blankResult = await client.callTool({
+        name: spec.name,
+        arguments: { ...spec.args, sourceAgent: '   ' },
+      });
+      assert.ok(!blankResult.isError, `${spec.name} failed when sourceAgent blank: ${blankResult.content?.[0]?.text}`);
+      assert.equal(gateway.requests.at(-1).body.source_agent, 'claude', `${spec.name} should ignore blank sourceAgent`);
+
+      // 3. Explicit sourceAgent overrides MEMORY_AGENT_NAME (trimmed).
+      const explicitResult = await client.callTool({
+        name: spec.name,
+        arguments: { ...spec.args, sourceAgent: '  reviewer-bot  ' },
+      });
+      assert.ok(!explicitResult.isError, `${spec.name} failed with explicit sourceAgent: ${explicitResult.content?.[0]?.text}`);
+      assert.equal(gateway.requests.at(-1).body.source_agent, 'reviewer-bot', `${spec.name} should honor explicit sourceAgent`);
+    }
+  });
+
+  test(`${target.name} falls back to DEFAULT_AGENT (${target.defaultAgent}) when MEMORY_AGENT_NAME is unset`, async (t) => {
+    const gateway = await startMockGateway(t);
+    const client = await connectMcpClient(t, target.script, gateway.url, {
+      MEMORY_AGENT_NAME: undefined,
+    });
+
+    for (const spec of WRITE_AND_LIFECYCLE_TOOLS) {
+      const result = await client.callTool({ name: spec.name, arguments: spec.args });
+      assert.ok(!result.isError, `${spec.name} failed when MEMORY_AGENT_NAME unset: ${result.content?.[0]?.text}`);
+      assert.equal(gateway.requests.at(-1).body.source_agent, target.defaultAgent);
+    }
+  });
+
+  test(`${target.name} falls back to DEFAULT_AGENT (${target.defaultAgent}) when MEMORY_AGENT_NAME is blank`, async (t) => {
+    const gateway = await startMockGateway(t);
+    const client = await connectMcpClient(t, target.script, gateway.url, {
+      MEMORY_AGENT_NAME: '   ',
+    });
+
+    for (const spec of WRITE_AND_LIFECYCLE_TOOLS) {
+      const result = await client.callTool({ name: spec.name, arguments: spec.args });
+      assert.ok(!result.isError, `${spec.name} failed when MEMORY_AGENT_NAME blank: ${result.content?.[0]?.text}`);
+      assert.equal(gateway.requests.at(-1).body.source_agent, target.defaultAgent);
+    }
+  });
+}

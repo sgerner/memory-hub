@@ -45,7 +45,7 @@ function usage() {
   memorex related <category> <id> [--limit <number>] [--inactive]
   memorex store <content> [--project <name>] [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
-  memorex supersede <category> <id> <content> [--project <name>] [--new-category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--reason <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
+  memorex supersede <category> <id> <content> [--project <name>] [--new-category <category>] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--reason <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex archive <category> <id> --reason <text> [--agent <name>]
   memorex forget <category> <id> --reason <text> [--agent <name>]
   memorex restore <category> <id> --reason <text> [--agent <name>]
@@ -603,11 +603,21 @@ function explicitProjectOption(override) {
   return trimmed;
 }
 
-function recallProject(profile, hasExplicitCategories, override) {
+function hasExplicitProjectFilter(parsedMetadata, parsedFilters) {
+  if (parsedMetadata && Object.keys(parsedMetadata).some((key) => key.toLowerCase() === "project")) {
+    return true;
+  }
+  if (Array.isArray(parsedFilters) && parsedFilters.some((entry) => entry?.key?.toLowerCase() === "project")) {
+    return true;
+  }
+  return false;
+}
+
+function recallProject(profile, hasExplicitCategories, override, explicitProjectFilter = false) {
   if (override !== undefined) return explicitProjectOption(override);
   const project = configuredProject();
   if (project !== undefined) return project || undefined;
-  if (profile !== "coding" || hasExplicitCategories) return undefined;
+  if (profile !== "coding" || hasExplicitCategories || explicitProjectFilter) return undefined;
   return inferredProject() || undefined;
 }
 
@@ -1013,19 +1023,26 @@ async function runMemory(args, { positional, options, filterArgs }) {
         const explicitCategories = validateCategories(categoryOption(options));
         const categories = explicitCategories.length ? explicitCategories : PROFILE_CATEGORIES[profile];
         const minScore = optionMinScore(options);
+        const parsedMetadata = metadata(options.meta);
+        const parsedFilters = parseAllFilters(filterArgs);
         const requestBody = {
           query,
           profile,
           ...(categories ? { categories } : {}),
-          project: recallProject(profile, explicitCategories.length > 0, options.project),
+          project: recallProject(
+            profile,
+            explicitCategories.length > 0,
+            options.project,
+            hasExplicitProjectFilter(parsedMetadata, parsedFilters),
+          ),
           compact: !options.full,
           limit: optionInteger(options, "limit", command === "context" ? 10 : 3, { min: 1, max: 50 }),
           include_inactive: Boolean(options.inactive),
           explain: options.explain ? true : undefined,
           min_score: minScore,
-          metadata: metadata(options.meta),
+          metadata: parsedMetadata,
           recency_decay: optionRecencyDecay(options),
-          filters: parseAllFilters(filterArgs),
+          filters: parsedFilters,
         };
         const response = await request("/v1/recall", "POST", requestBody, config);
         result = options.full ? fullRecall(response, categories) : compactRecall(response, categories);
@@ -1172,12 +1189,10 @@ async function runMemory(args, { positional, options, filterArgs }) {
         throw new Error("supersede requires category, id, and new content");
       }
       {
-        const targetCategory = options["new-category"] || "agent";
-        result = await request("/v1/memories/supersede", "POST", {
+        const payload = {
           previous_category: positional[0],
           previous_id: positional[1],
           content: positional[2],
-          category: targetCategory,
           kind: options.kind,
           importance: optionUnitInterval(options, "importance"),
           confidence: optionUnitInterval(options, "confidence"),
@@ -1186,7 +1201,11 @@ async function runMemory(args, { positional, options, filterArgs }) {
           source_agent: options.agent ?? process.env.MEMOREX_AGENT,
           metadata: supersedeMetadata(options.meta, options.project),
           related_to: parseRelatedTo(options["related-to"]),
-        }, config);
+        };
+        if (options["new-category"] !== undefined) {
+          payload.category = options["new-category"];
+        }
+        result = await request("/v1/memories/supersede", "POST", payload, config);
       }
       break;
     case "archive":

@@ -1,6 +1,9 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { writeCategory } from '$lib/categories';
+	import { buildRelatedInactiveHref } from '$lib/memory-filters';
 	import Markdown from '$lib/Markdown.svelte';
 	import { parseMarkdown } from '$lib/markdown';
 	import {
@@ -12,11 +15,13 @@
 		memoryHref,
 		memoryLifecycleStatus,
 		isSupersededMemory,
+		supersededNoticeFor,
 		supersessionTarget,
 		type HydratedRelatedMemory,
 		type MemoryKind,
 		type RetentionTier,
-		type RevisionHistory
+		type RevisionHistory,
+		type SupersededNotice
 	} from '$lib/memory-reader';
 	import { formatProvenance } from '$lib/provenance';
 	import { tick } from 'svelte';
@@ -36,9 +41,13 @@
 	const replacementTarget = $derived(supersessionTarget(data.memory, 'superseded_by'));
 	const predecessorTarget = $derived(supersessionTarget(data.memory, 'supersedes'));
 	const baseMemoryHref = $derived(memoryHref(data.memory.category, data.memory.id));
-	const compareToggleHref = $derived(
-		data.comparePrevious ? baseMemoryHref : `${baseMemoryHref}?compare=previous`
-	);
+	const compareToggleHref = $derived.by(() => {
+		const params = new URLSearchParams();
+		if (!data.comparePrevious) params.set('compare', 'previous');
+		if (data.includeInactiveRelated) params.set('include_inactive', 'true');
+		const query = params.toString();
+		return query ? `${baseMemoryHref}?${query}` : baseMemoryHref;
+	});
 	const badgeClassForStatus = (status: string) =>
 		status === 'active'
 			? 'badge preset-tonal-success'
@@ -46,14 +55,6 @@
 				? 'badge preset-tonal-error'
 				: 'badge preset-tonal-warning';
 	const badgeClass = $derived(badgeClassForStatus(lifecycle));
-	function activeHeadNoticeFor(history: RevisionHistory | null) {
-		return history?.head && !history.head.isCurrent && history.head.href
-			? {
-					head: history.head,
-					count: history.count
-				}
-			: null;
-	}
 	function historyDiagnosticNoticeFor(history: RevisionHistory | null): string | null {
 		if (!history) return null;
 		if (history.truncated && history.brokenLink) {
@@ -68,7 +69,11 @@
 		return null;
 	}
 	const backHref = $derived(`/?category=${encodeURIComponent(data.memory.category)}#records`);
-	const threadOffsetParam = (offset: number) => `?thread_offset=${offset}`;
+	const threadOffsetParam = (offset: number) => {
+		const params = new URLSearchParams({ thread_offset: String(offset) });
+		if (data.includeInactiveRelated) params.set('include_inactive', 'true');
+		return `?${params.toString()}`;
+	};
 	const memoryKey = $derived(`${data.memory.category}:${data.memory.id}`);
 
 	const defaultKind = $derived<MemoryKind>(
@@ -363,26 +368,31 @@
 			</div>
 		{/if}
 
-		{#if data.historyStream}
-			{#await data.historyStream then historyResult}
-				{@const activeHeadNotice = activeHeadNoticeFor(historyResult.history)}
-				{#if activeHeadNotice}
-					<div
-						role="status"
-						class="mt-6 flex flex-col gap-2 rounded-r-md border border-warning-700/40 border-l-2 border-l-warning-400 bg-warning-950/35 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between"
-					>
-						<p class="text-sm text-warning-200">
-							Superseded revision: a newer {activeHeadNotice.head.lifecycleStatus === 'active' ? 'active version' : 'revision'} exists ({activeHeadNotice.count} {activeHeadNotice.count === 1 ? 'revision' : 'revisions'} in chain). Superseded memories can't be restored.
-						</p>
+		{#snippet supersededBanner(notice: SupersededNotice | null)}
+			{#if notice && (lifecycle !== 'expired' || Boolean(notice.actionHref))}
+				<div
+					role="status"
+					class="mt-6 flex flex-col gap-2 rounded-r-md border border-warning-700/40 border-l-2 border-l-warning-400 bg-warning-950/35 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+				>
+					<p class="text-sm text-warning-200">{notice.message}</p>
+					{#if notice.actionHref && notice.actionLabel}
 						<a
 							class="whitespace-nowrap text-sm font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
-							href={activeHeadNotice.head.href}
+							href={notice.actionHref}
 						>
-							{activeHeadNotice.head.lifecycleStatus === 'active' ? 'Open active head' : 'Open latest revision'} <span aria-hidden="true">→</span>
+							{notice.actionLabel} <span aria-hidden="true">→</span>
 						</a>
-					</div>
-				{/if}
+					{/if}
+				</div>
+			{/if}
+		{/snippet}
+
+		{#if data.historyStream}
+			{#await data.historyStream then historyResult}
+				{@render supersededBanner(supersededNoticeFor(data.memory, historyResult.history))}
 			{/await}
+		{:else}
+			{@render supersededBanner(supersededNoticeFor(data.memory, null))}
 		{/if}
 
 		<div class="grid gap-12 pt-8 lg:grid-cols-3">
@@ -587,71 +597,81 @@
 					{/if}
 				</article>
 
-				{#if data.isEmail}
-					<section class="mt-12 border-t border-surface-800 pt-8" aria-labelledby="thread-heading">
-						<div class="mb-5 flex flex-wrap items-baseline justify-between gap-2">
-							<h2 id="thread-heading" class="text-base font-semibold text-surface-100">Email thread</h2>
-							{#if data.thread}
-								<p class="text-sm text-surface-400" aria-live="polite">
-									{#if data.thread.messages.length}
-										Showing {data.thread.rangeStart}–{data.thread.rangeEnd} of {data.thread.total}
-									{:else}
-										No thread messages
-									{/if}
-								</p>
-							{/if}
-						</div>
+				{#if data.isEmail && data.threadStream}
+					{#await data.threadStream}
+						<section class="mt-12 border-t border-surface-800 pt-8" aria-labelledby="thread-heading" aria-busy="true">
+							<div class="mb-5 flex flex-wrap items-baseline justify-between gap-2">
+								<h2 id="thread-heading" class="text-base font-semibold text-surface-100">Email thread</h2>
+							</div>
+							<p class="text-sm text-surface-400">Loading email thread…</p>
+						</section>
+					{:then threadResult}
+						{@const thread = threadResult.thread}
+						<section class="mt-12 border-t border-surface-800 pt-8" aria-labelledby="thread-heading">
+							<div class="mb-5 flex flex-wrap items-baseline justify-between gap-2">
+								<h2 id="thread-heading" class="text-base font-semibold text-surface-100">Email thread</h2>
+								{#if thread}
+									<p class="text-sm text-surface-400" aria-live="polite">
+										{#if thread.messages.length}
+											Showing {thread.rangeStart}–{thread.rangeEnd} of {thread.total}
+										{:else}
+											No thread messages
+										{/if}
+									</p>
+								{/if}
+							</div>
 
-						{#if data.threadUnavailable}
-							<p class="mb-4 border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">Thread preview is unavailable right now. The email above is unaffected.</p>
-						{:else if data.thread}
-							{#if data.thread.partial}
-								<p class="mb-4 border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">This thread preview is partial — some messages may be missing.</p>
-							{/if}
-							{#if data.thread.messages.length === 0}
-								<p class="py-2 text-sm text-surface-400">No other messages were returned for this thread.</p>
-							{:else}
-								<ol class="divide-y divide-surface-800">
-									{#each data.thread.messages as message (message.id || message.snippet)}
-										<li class="py-5 first:pt-0 last:pb-0">
-											<div class="mb-1 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+							{#if threadResult.threadUnavailable}
+								<p class="mb-4 border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">Thread preview is unavailable right now. The email above is unaffected.</p>
+							{:else if thread}
+								{#if thread.partial}
+									<p class="mb-4 border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">This thread preview is partial — some messages may be missing.</p>
+								{/if}
+								{#if thread.messages.length === 0}
+									<p class="py-2 text-sm text-surface-400">No other messages were returned for this thread.</p>
+								{:else}
+									<ol class="divide-y divide-surface-800">
+										{#each thread.messages as message (message.id || message.snippet)}
+											<li class="py-5 first:pt-0 last:pb-0">
+												<div class="mb-1 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+													{#if message.href && !message.isCurrent}
+														<a class="text-base font-semibold text-surface-100 wrap-anywhere transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={message.href}>{message.subject ?? 'Message'}</a>
+													{:else}
+														<span class="text-base font-semibold text-surface-100 wrap-anywhere">{message.subject ?? 'Message'}{#if message.isCurrent}<span class="sr-only">(current message)</span>{/if}</span>
+													{/if}
+													{#if message.isCurrent}<span class="badge preset-tonal-primary">this email</span>{/if}
+													{#if message.dateLabel}<span class="text-sm text-surface-400">{message.dateLabel}</span>{/if}
+												</div>
+												{#if message.sender}<p class="mb-1 text-sm text-surface-400 wrap-anywhere">from: {message.sender}</p>{/if}
+												<p class="line-clamp-4 text-sm leading-relaxed text-surface-300">{message.snippet || 'No preview text.'}</p>
 												{#if message.href && !message.isCurrent}
-													<a class="text-base font-semibold text-surface-100 wrap-anywhere transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={message.href}>{message.subject ?? 'Message'}</a>
-												{:else}
-													<span class="text-base font-semibold text-surface-100 wrap-anywhere">{message.subject ?? 'Message'}{#if message.isCurrent}<span class="sr-only">(current message)</span>{/if}</span>
+													<a class="mt-3 inline-flex items-center gap-1 text-sm font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={message.href}>read message <span aria-hidden="true">→</span></a>
 												{/if}
-												{#if message.isCurrent}<span class="badge preset-tonal-primary">this email</span>{/if}
-												{#if message.dateLabel}<span class="text-sm text-surface-400">{message.dateLabel}</span>{/if}
-											</div>
-											{#if message.sender}<p class="mb-1 text-sm text-surface-400 wrap-anywhere">from: {message.sender}</p>{/if}
-											<p class="line-clamp-4 text-sm leading-relaxed text-surface-300">{message.snippet || 'No preview text.'}</p>
-											{#if message.href && !message.isCurrent}
-												<a class="mt-3 inline-flex items-center gap-1 text-sm font-medium text-primary-400 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={message.href}>read message <span aria-hidden="true">→</span></a>
-											{/if}
-										</li>
-									{/each}
-								</ol>
-							{/if}
+											</li>
+										{/each}
+									</ol>
+								{/if}
 
-							{#if data.thread.hasPrev || data.thread.hasNext}
-								<nav class="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-surface-800 pt-5" aria-label="Thread pages">
-									{#if data.thread.hasPrev}
-										<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={threadOffsetParam(data.thread.prevOffset)} rel="prev">← newer messages</a>
-									{:else}
-										<button type="button" class="btn preset-tonal-surface opacity-50" disabled>← newer messages</button>
-									{/if}
-									<span class="text-sm text-surface-400">
-										{data.thread.messages.length ? `Showing ${data.thread.rangeStart}–${data.thread.rangeEnd} of ${data.thread.total}` : 'No messages'}
-									</span>
-									{#if data.thread.hasNext}
-										<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={threadOffsetParam(data.thread.nextOffset)} rel="next">older messages →</a>
-									{:else}
-										<button type="button" class="btn preset-tonal-surface opacity-50" disabled>older messages →</button>
-									{/if}
-								</nav>
+								{#if thread.hasPrev || thread.hasNext}
+									<nav class="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-surface-800 pt-5" aria-label="Thread pages">
+										{#if thread.hasPrev}
+											<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={threadOffsetParam(thread.prevOffset)} rel="prev">← newer messages</a>
+										{:else}
+											<button type="button" class="btn preset-tonal-surface opacity-50" disabled>← newer messages</button>
+										{/if}
+										<span class="text-sm text-surface-400">
+											{thread.messages.length ? `Showing ${thread.rangeStart}–${thread.rangeEnd} of ${thread.total}` : 'No messages'}
+										</span>
+										{#if thread.hasNext}
+											<a class="btn preset-tonal-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={threadOffsetParam(thread.nextOffset)} rel="next">older messages →</a>
+										{:else}
+											<button type="button" class="btn preset-tonal-surface opacity-50" disabled>older messages →</button>
+										{/if}
+									</nav>
+								{/if}
 							{/if}
-						{/if}
-					</section>
+						</section>
+					{/await}
 				{/if}
 			</div>
 
@@ -812,6 +832,21 @@
 				{/snippet}
 
 				{#if data.relatedStream}
+					<div class="border-b border-surface-800 pb-4">
+						<label class="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-surface-200 select-none">
+							<input
+								id="related-include-inactive"
+								type="checkbox"
+								class="checkbox"
+								checked={data.includeInactiveRelated}
+								onchange={(event) => {
+									const nextHref = buildRelatedInactiveHref(page.url, event.currentTarget.checked);
+									void goto(nextHref, { noScroll: true, keepFocus: true });
+								}}
+							/>
+							<span>Include inactive related memories</span>
+						</label>
+					</div>
 					{#await data.relatedStream}
 						{@render bareRelated(true, false)}
 					{:then result}
@@ -856,6 +891,12 @@
 									</ul>
 								</section>
 							{/if}
+
+							{#if related.relatedTo.length === 0 && nonNavigableRelatedLinks.length === 0 && related.referencedBy.length === 0}
+								<p class="border-b border-surface-800 pb-6 text-xs text-surface-400">
+									No {data.includeInactiveRelated ? '' : 'active '}related memories or incoming backlinks.
+								</p>
+							{/if}
 						{/if}
 					{/await}
 				{:else}
@@ -880,27 +921,34 @@
 					</dl>
 				</section>
 
-				{#if data.isEmail && data.originals && lifecycle === 'active'}
-					<section class="mt-10 border-t border-surface-800 pt-8" aria-labelledby="attachments-heading">
-						<h2 id="attachments-heading" class="mb-4 text-base font-semibold text-surface-100">Attachments</h2>
-						{#if data.attachmentsUnavailable}
-							<p class="border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">Attachments are unavailable right now.</p>
-						{:else if data.attachments.length === 0}
-							<p class="text-sm text-surface-400">No attachments.</p>
-						{:else}
-							<ul class="divide-y divide-surface-800 border-t border-surface-800">
-								{#each data.attachments as attachment (attachment.index)}
-									<li>
-										<a class="flex items-baseline gap-3 py-3 text-sm text-surface-100 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={attachment.href} download>
-											<span class="min-w-0 flex-1 wrap-anywhere">{attachment.name}</span>
-											{#if attachment.sizeLabel}<span class="whitespace-nowrap text-surface-400">{attachment.sizeLabel}</span>{/if}
-											<span aria-hidden="true" class="text-surface-400">↓</span>
-										</a>
-									</li>
-								{/each}
-							</ul>
-						{/if}
-					</section>
+				{#if data.isEmail && data.originals && lifecycle === 'active' && data.attachmentsStream}
+					{#await data.attachmentsStream}
+						<section class="mt-10 border-t border-surface-800 pt-8" aria-labelledby="attachments-heading" aria-busy="true">
+							<h2 id="attachments-heading" class="mb-4 text-base font-semibold text-surface-100">Attachments</h2>
+							<p class="text-sm text-surface-400">Loading attachments…</p>
+						</section>
+					{:then attachmentsResult}
+						<section class="mt-10 border-t border-surface-800 pt-8" aria-labelledby="attachments-heading">
+							<h2 id="attachments-heading" class="mb-4 text-base font-semibold text-surface-100">Attachments</h2>
+							{#if attachmentsResult.attachmentsUnavailable}
+								<p class="border-l-2 border-warning-500 pl-4 text-sm leading-relaxed text-warning-300" role="note">Attachments are unavailable right now.</p>
+							{:else if attachmentsResult.attachments.length === 0}
+								<p class="text-sm text-surface-400">No attachments.</p>
+							{:else}
+								<ul class="divide-y divide-surface-800 border-t border-surface-800">
+									{#each attachmentsResult.attachments as attachment (attachment.index)}
+										<li>
+											<a class="flex items-baseline gap-3 py-3 text-sm text-surface-100 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={attachment.href} download>
+												<span class="min-w-0 flex-1 wrap-anywhere">{attachment.name}</span>
+												{#if attachment.sizeLabel}<span class="whitespace-nowrap text-surface-400">{attachment.sizeLabel}</span>{/if}
+												<span aria-hidden="true" class="text-surface-400">↓</span>
+											</a>
+										</li>
+									{/each}
+								</ul>
+							{/if}
+						</section>
+					{/await}
 				{/if}
 			</aside>
 		</div>

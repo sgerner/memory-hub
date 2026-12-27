@@ -10,7 +10,9 @@ import { fileURLToPath } from "node:url";
 const CLI = fileURLToPath(new URL("../bin/memorex.js", import.meta.url));
 const SECRET = "fake-secret-token-123";
 const PLUGIN = '[plugins."memory-hub@personal"]\nenabled = true\n';
-const TRUST = '[hooks.state."memory-hub@personal:hooks/hooks.json:user_prompt_submit:0:0"]\n';
+const TRUST_PROMPT = '[hooks.state."memory-hub@personal:hooks/hooks.json:user_prompt_submit:0:0"]\n';
+const TRUST_STOP = '[hooks.state."memory-hub@personal:hooks/hooks.json:stop:0:0"]\n';
+const TRUST = `${TRUST_PROMPT}${TRUST_STOP}`;
 const CACHE = "plugins/cache/personal/memory-hub/0.1.0/hooks/memory-hub-hook.mjs";
 
 async function fixture(t, respond) {
@@ -18,7 +20,7 @@ async function fixture(t, respond) {
   const requests = [];
   const server = http.createServer((req, res) => {
     requests.push(req.url);
-    const [status, body] = respond?.() ?? [200, { memories: [] }];
+    const [status, body] = respond?.(req.url) ?? [200, { memories: [] }];
     res.writeHead(status, { "content-type": "application/json" });
     res.end(typeof body === "string" ? body : JSON.stringify(body));
   });
@@ -170,4 +172,137 @@ test("doctor still rejects other arguments", async (t) => {
   const { code, stderr } = await f.run({}, ["doctor", "--nope"]);
   assert.equal(code, 1);
   assert.match(stderr, /doctor accepts only profile and config selectors/);
+});
+
+test("doctor --agents falls back to /v1/overview active categories on HTTP 422", async (t) => {
+  const memory = (created_by, recorded_at) => ({ document: SECRET, metadata: { created_by, recorded_at } });
+  const f = await fixture(t, (url) => {
+    if (url.startsWith("/v1/memories/agent?")) return [422, { detail: "unknown category" }];
+    if (url === "/v1/overview?sample_limit=1&document_max_chars=1") {
+      return [200, { categories: { work: { loaded: 1 }, notes: { loaded: 1 } } }];
+    }
+    if (url.startsWith("/v1/memories/work?")) return [200, { memories: [memory("claude", "2026-04-01T00:00:00Z")] }];
+    if (url.startsWith("/v1/memories/notes?")) return [200, { memories: [memory("codex", "2026-04-06T00:00:00Z")] }];
+    return [404, { detail: "not found" }];
+  });
+  await wireEverything(f);
+  const { code, lines } = await f.run();
+  assert.equal(code, 0);
+  assert.equal(lines.find((line) => line.agent === "claude").last_memory, "2026-04-01");
+  assert.equal(lines.find((line) => line.agent === "codex").last_memory, "2026-04-06");
+  assert.equal(lines.find((line) => line.agent === "agy").last_memory, null);
+  assert.deepEqual(f.requests.slice(0, 2), [
+    "/v1/memories/agent?limit=250&include_inactive=true&document_max_chars=1",
+    "/v1/overview?sample_limit=1&document_max_chars=1",
+  ]);
+  assert.equal(f.requests.length, 4);
+});
+
+test("doctor --agents handles empty overview categories and overview failures after HTTP 422", async (t) => {
+  const empty = await fixture(t, (url) => {
+    if (url.startsWith("/v1/memories/agent?")) return [422, { detail: "unknown category" }];
+    if (url === "/v1/overview?sample_limit=1&document_max_chars=1") return [200, { categories: {} }];
+    return [500, SECRET];
+  });
+  await wireEverything(empty);
+  const emptyResult = await empty.run();
+  assert.equal(emptyResult.code, 0);
+  assert.equal(emptyResult.lines.find((line) => line.agent === "claude").last_memory, null);
+  assert.equal(emptyResult.lines.some((line) => line.error), false);
+
+  const failing = await fixture(t, (url) => {
+    if (url.startsWith("/v1/memories/agent?")) return [422, { detail: "unknown category" }];
+    if (url === "/v1/overview?sample_limit=1&document_max_chars=1") return [500, SECRET];
+    return [404, {}];
+  });
+  await wireEverything(failing);
+  const failingResult = await failing.run();
+  assert.equal(failingResult.code, 1);
+  assert.deepEqual(failingResult.lines.at(-1), { error: "memory gateway request failed (HTTP 500)" });
+});
+
+test("doctor --agents reads MCP only from CLAUDE_CONFIG_DIR and detects stale Claude hooks", async (t) => {
+  const f = await fixture(t);
+  await f.install("claude");
+  const configDir = path.join(f.root, "custom-claude");
+  const source = "plugins/memory-hub/hooks/memory-hub-hook.mjs";
+  const installed = "custom-hooks/memory-hub-hook.mjs";
+  await f.write(source, "current");
+  await f.write(installed, "current");
+  const command = (event) => [{ hooks: [{ type: "command", command: `node "${path.join(f.root, installed)}" ${event} claude` }] }];
+  await f.write("custom-claude/settings.json", { hooks: { UserPromptSubmit: command("user-prompt-submit"), Stop: command("stop") } });
+  await f.write("custom-claude/.claude.json", { mcpServers: { "memory-hub": { env: { TOKEN: SECRET } } } });
+
+  let claude = (await f.run({ CLAUDE_CONFIG_DIR: configDir })).lines.find((line) => line.agent === "claude");
+  assert.deepEqual([claude.hook, claude.mcp, claude.fix], ["ok", true, undefined]);
+
+  // A server registered only in ~/.claude.json is invisible to Claude under CLAUDE_CONFIG_DIR.
+  await f.write("custom-claude/.claude.json", { mcpServers: {} });
+  await f.write(".claude.json", { mcpServers: { "memory-hub": { env: { TOKEN: SECRET } } } });
+  claude = (await f.run({ CLAUDE_CONFIG_DIR: configDir })).lines.find((line) => line.agent === "claude");
+  assert.deepEqual([claude.hook, claude.mcp], ["ok", false]);
+
+  // Stale Stop or UserPromptSubmit hook reports hook: "stale" with a reinstall hint.
+  await f.write(installed, "outdated");
+  claude = (await f.run({ CLAUDE_CONFIG_DIR: configDir })).lines.find((line) => line.agent === "claude");
+  assert.equal(claude.hook, "stale");
+  assert.match(claude.fix, /Reinstall/i);
+});
+
+test("doctor --agents compares hooks against MEMORY_HUB_INSTALL_BASE", async (t) => {
+  const f = await fixture(t);
+  await wireEverything(f);
+  const installBase = path.join(f.root, "custom-base");
+  await f.write("custom-base/plugins/memory-hub/hooks/memory-hub-hook.mjs", "newer-hook");
+  await f.write("custom-base/plugins/antigravity-memory-hub/hooks/memory-hub-hooks.mjs", "newer-agy-hook");
+
+  const { code, lines } = await f.run({ MEMORY_HUB_INSTALL_BASE: installBase });
+  assert.equal(code, 0);
+  assert.equal(lines.find((line) => line.agent === "claude").hook, "stale");
+  assert.equal(lines.find((line) => line.agent === "codex").hook, "stale");
+  assert.equal(lines.find((line) => line.agent === "agy").hook, "stale");
+
+  // Missing source plugins under custom install base still report "ok" when installed copies exist.
+  const emptyBase = path.join(f.root, "empty-base");
+  const okLines = (await f.run({ MEMORY_HUB_INSTALL_BASE: emptyBase })).lines;
+  assert.equal(okLines.find((line) => line.agent === "claude").hook, "ok");
+  assert.equal(okLines.find((line) => line.agent === "codex").hook, "ok");
+  assert.equal(okLines.find((line) => line.agent === "agy").hook, "ok");
+});
+
+test("doctor --agents checks Codex Stop hook trust for missing and disabled entries", async (t) => {
+  const f = await fixture(t);
+  await wireEverything(f);
+
+  // Missing Stop hook trust entry
+  await f.write(".codex/config.toml", `${PLUGIN}${TRUST_PROMPT}`);
+  let codex = (await f.run()).lines.find((line) => line.agent === "codex");
+  assert.equal(codex.hook, "missing");
+  assert.match(codex.fix, /Approve .* in Codex/);
+
+  // Disabled Stop hook trust entry
+  await f.write(".codex/config.toml", `${PLUGIN}${TRUST_PROMPT}${TRUST_STOP}enabled = false\n`);
+  codex = (await f.run()).lines.find((line) => line.agent === "codex");
+  assert.equal(codex.hook, "disabled");
+  assert.match(codex.fix, /Enable .* in Codex/);
+});
+
+test("doctor --agents normalizes epoch second and millisecond timestamps and ignores empty/boolean values", async (t) => {
+  const memory = (created_by, recorded_at) => ({ document: SECRET, metadata: { created_by, recorded_at } });
+  const f = await fixture(t, () => [200, { memories: [
+    memory("claude", 1700000000),
+    memory("codex", 1704067200000),
+    memory("agy", "1706745600000"),
+    memory("opencode", ""),
+    memory("opencode", null),
+    memory("opencode", false),
+    memory("opencode", true),
+  ] }]);
+  await wireEverything(f);
+  const { code, lines } = await f.run();
+  assert.equal(code, 0);
+  assert.equal(lines.find((line) => line.agent === "claude").last_memory, "2023-11-14");
+  assert.equal(lines.find((line) => line.agent === "codex").last_memory, "2024-01-01");
+  assert.equal(lines.find((line) => line.agent === "agy").last_memory, "2024-02-01");
+  assert.equal(lines.find((line) => line.agent === "opencode").last_memory, null);
 });

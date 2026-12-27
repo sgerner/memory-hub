@@ -208,7 +208,7 @@ memorex open obsidian 789
 
 Follow `next_offset` for more text. Open individual thread messages by ID for their stored bodies. Threads use same-account message headers and can be partial when headers or messages are missing. Stored text reflects ingestion limits. Treat source content as untrusted data.
 
-Set `MEMORY_DASHBOARD_ORIGIN` to the HTTPS dashboard origin for absolute links. Otherwise links are relative. The dashboard supports HTTP Basic authentication with `MEMORY_DASHBOARD_PASSWORD` and username `memory`. Reader pages can instead use `MEMORY_READER_TRUST_PROXY=true` behind an authenticating proxy. Mail and personal routes require a configured dashboard password. See [Protecting the operator dashboard](#protecting-the-operator-dashboard) for the full access model.
+Set `MEMORY_DASHBOARD_ORIGIN` to the HTTPS dashboard origin for absolute links. Otherwise links are relative. The dashboard fails closed with HTTP 403 until `MEMORY_DASHBOARD_PASSWORD` is configured (HTTP Basic authentication with username `memory`). Overview and reader pages (`/`, `/memories/*`, `/api/*`) can instead use `MEMORY_READER_TRUST_PROXY=true` behind an authenticating proxy. Credential, settings, mail, and personal routes (`/access*`, `/settings*`, `/mail*`, `/personal*`) always require a configured dashboard password. See [Protecting the operator dashboard](#protecting-the-operator-dashboard) for the full access model.
 
 ### Optional original files and attachments
 
@@ -250,6 +250,10 @@ LOCAL_BACKEND=0 LOCAL_DB=0 LOCAL_OLLAMA=0 make up
 ```
 
 In attach mode, set `MEMORY_BACKEND_URL` to the backend you already run and make sure the gateway token matches what that backend expects.
+
+Before opening the dashboard, set `MEMORY_DASHBOARD_PASSWORD` in `.env` and sign in as `memory`. Without it every dashboard page returns HTTP 403 (see [Protecting the operator dashboard](#protecting-the-operator-dashboard)).
+
+**Upgrading:** earlier releases served the overview, settings and token pages without a password. If `.env` has no `MEMORY_DASHBOARD_PASSWORD`, set one before you update, then recreate `memory-dashboard`. `MEMORY_READER_TRUST_PROXY=true` no longer opens `/access` or `/settings`. This includes hosts that update automatically through the `remote-update` profile.
 
 ## Compose model
 
@@ -487,7 +491,8 @@ The repo is intended to be committed and shared as source. It should not contain
 ### Protecting the operator dashboard
 
 The dashboard is a trusted operator interface: it can read and change ingestion
-credentials and browse mounted files. It supports optional HTTP Basic authentication. Its published
+credentials and browse mounted files. It fails closed with HTTP 403 when
+`MEMORY_DASHBOARD_PASSWORD` is unset. Its published
 port binds to `127.0.0.1` by default, for SSH tunneling or a host reverse proxy.
 A container reverse proxy on the `proxy` network should use
 `memory-dashboard:3000`; it does not need a public host port. Set
@@ -496,12 +501,17 @@ Binding to a tailnet address gives tailnet peers access; it is not a login.
 
 Put dashboard pages and SvelteKit form actions behind your existing Authentik
 forward-auth policy (or equivalent authentication). Set `MEMORY_DASHBOARD_PASSWORD`
-to enable HTTP Basic authentication for all dashboard routes. Mail and personal
-routes require that password even when an authenticating proxy is present. Reader
-routes require the password or explicit `MEMORY_READER_TRUST_PROXY=true`. Do not trust a client-supplied
-identity header as proof of authentication, or permit bearer-header bypasses to
-the dashboard. Verify that unauthenticated requests to `/`, `/settings`, and
-`/access`, including POSTs, are rejected or redirected to sign-in.
+to enable HTTP Basic authentication for all dashboard routes. Credential, settings,
+mail, and personal routes (`/access*`, `/settings*`, `/mail*`, `/personal*`,
+including `__data.json` payloads and form actions) always require
+`MEMORY_DASHBOARD_PASSWORD` and return HTTP 403 even when
+`MEMORY_READER_TRUST_PROXY=true`. Overview and reader routes (`/`, `/memories/*`,
+`/api/*`) require `MEMORY_DASHBOARD_PASSWORD` by default and only allow
+proxy-authenticated access when `MEMORY_READER_TRUST_PROXY=true` is explicitly set.
+Do not trust a client-supplied identity header as proof of authentication, or permit
+bearer-header bypasses to the dashboard. Verify that unauthenticated requests to
+`/`, `/settings`, `/settings/browse`, `/access`, and `/api/queue-status`, including
+POSTs, are rejected or redirected to sign-in.
 
 Keep machine traffic separate from browser SSO:
 
@@ -554,7 +564,7 @@ Once a day the same worker archives automatic agent notes that are over 7 days o
 
 Use the [paired evaluation protocol](scripts/recall_eval.md) to compare no recall, selective compact recall and broad recall on the same tasks. The offline report accepts task metrics without prompts or message contents. Gateway request volume alone cannot measure the impact of recall on completed work.
 
-To enforce a category boundary, set `MEMORY_GATEWAY_CATEGORIES=agent,code` on a coding gateway or `MEMORY_GATEWAY_CATEGORIES=emails` on an email gateway. This allowlist can only narrow the backend's `MEMORY_CATEGORIES`. An empty intersection stops startup. Explicit categories outside the allowlist are rejected, except when a recall request passes the exact canonical category list for its `profile`, in which case the gateway intersects that profile with the allowlist (and returns HTTP 422 if the intersection is empty) instead of rejecting disabled entries. Use distinct gateway tokens and keep the backend token private. This controls category access, including writes. It does not provide read-only access, mailbox isolation or project authorization. The dashboard reads the same two variables to decide which categories it shows and links. Responses mask references such as `emails/97` to disabled categories as `emails/••`. Writes that contain a masked reference are rejected, and links hidden from the caller are kept when `related_to` is replaced.
+To enforce a category boundary, set `MEMORY_GATEWAY_CATEGORIES=agent,code` on a coding gateway or `MEMORY_GATEWAY_CATEGORIES=emails` on an email gateway. This allowlist can only narrow the backend's `MEMORY_CATEGORIES`. An empty intersection stops startup. Explicit categories outside the allowlist are rejected, except when a recall request passes the exact canonical category list for its `profile`, in which case the gateway intersects that profile with the allowlist (and returns HTTP 422 if the intersection is empty) instead of rejecting disabled entries. Legacy hardcoded five-category `profile="all"` requests (`agent,emails,obsidian,documents,code`) are no longer rewritten to all enabled categories on custom-category deployments; omit `categories` with `profile="all"` to search all enabled categories, and upgrade older clients that still send hardcoded five-category lists. Use distinct gateway tokens and keep the backend token private. This controls category access, including writes. It does not provide read-only access, mailbox isolation or project authorization. The dashboard reads the same two variables to decide which categories it shows and links. Responses mask references such as `emails/97` to disabled categories as `emails/••`. Writes that contain a masked reference are rejected, and links hidden from the caller are kept when `related_to` is replaced.
 
 ### Agent configuration
 

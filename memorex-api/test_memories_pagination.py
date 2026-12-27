@@ -296,28 +296,67 @@ class GetMemoriesEndpointTests(unittest.TestCase):
         self.assertIn("t.retention IS DISTINCT FROM 'ephemeral'", sql)
         self.assertEqual(params, [7 * 86400, 10, 0])
 
-        # archived and forgotten use direct equality predicate for (lifecycle_status, id DESC) index
-        for status_val in ("archived", "forgotten"):
-            with self.subTest(status=status_val):
-                conn, cursor = self._mock_db(rows=[])
-                with patch.object(api, "get_db_connection") as db, patch.object(
-                    api, "existing_columns", return_value=full_cols
-                ), patch.object(api, "EPHEMERAL_RECALL_DAYS", 7):
-                    db.return_value.__enter__.return_value = conn
-                    api.get_memories_endpoint(
-                        category="agent",
-                        limit=20,
-                        offset=5,
-                        include_inactive=False,
-                        lifecycle_status=status_val.upper(),
-                        token="test",
-                    )
-                sql, params = cursor.execute.call_args_list[-1].args
-                self.assertIn("t.lifecycle_status = %s", sql)
-                self.assertNotIn("IS DISTINCT FROM 'ephemeral'", sql)
-                self.assertEqual(params, [status_val, 20, 5])
+        # archived uses direct equality predicate and excludes rows with non-empty superseded_by_id
+        conn, cursor = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value=full_cols
+        ), patch.object(api, "EPHEMERAL_RECALL_DAYS", 7):
+            db.return_value.__enter__.return_value = conn
+            api.get_memories_endpoint(
+                category="agent",
+                limit=20,
+                offset=5,
+                include_inactive=False,
+                lifecycle_status="ARCHIVED",
+                token="test",
+            )
+        sql, params = cursor.execute.call_args_list[-1].args
+        self.assertIn("t.lifecycle_status = %s", sql)
+        self.assertIn("(t.superseded_by_id IS NULL OR btrim(t.superseded_by_id) = '')", sql)
+        self.assertNotIn("IS DISTINCT FROM 'ephemeral'", sql)
+        self.assertEqual(params, ["archived", 20, 5])
 
-        # superseded requires active/null lifecycle_status and non-empty superseded_by_id
+        # archived without superseded_by_id column omits superseded_by_id guard
+        conn, cursor = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document", "lifecycle_status"}
+        ), patch.object(api, "EPHEMERAL_RECALL_DAYS", 7):
+            db.return_value.__enter__.return_value = conn
+            api.get_memories_endpoint(
+                category="agent",
+                limit=20,
+                offset=5,
+                include_inactive=False,
+                lifecycle_status="archived",
+                token="test",
+            )
+        sql, params = cursor.execute.call_args_list[-1].args
+        self.assertIn("t.lifecycle_status = %s", sql)
+        self.assertNotIn("superseded_by_id", sql)
+        self.assertEqual(params, ["archived", 20, 5])
+
+        # forgotten uses direct equality predicate regardless of superseded_by_id
+        conn, cursor = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value=full_cols
+        ), patch.object(api, "EPHEMERAL_RECALL_DAYS", 7):
+            db.return_value.__enter__.return_value = conn
+            api.get_memories_endpoint(
+                category="agent",
+                limit=20,
+                offset=5,
+                include_inactive=False,
+                lifecycle_status="FORGOTTEN",
+                token="test",
+            )
+        sql, params = cursor.execute.call_args_list[-1].args
+        where_clause = sql.split("WHERE", 1)[1]
+        self.assertIn("t.lifecycle_status = %s", where_clause)
+        self.assertNotIn("superseded_by_id", where_clause)
+        self.assertNotIn("IS DISTINCT FROM 'ephemeral'", where_clause)
+        self.assertEqual(params, ["forgotten", 20, 5])
+
+        # superseded matches non-forgotten rows with non-empty superseded_by_id or literal lifecycle_status='superseded'
         conn, cursor = self._mock_db(rows=[])
         with patch.object(api, "get_db_connection") as db, patch.object(
             api, "existing_columns", return_value=full_cols
@@ -331,8 +370,47 @@ class GetMemoriesEndpointTests(unittest.TestCase):
                 token="test",
             )
         sql, params = cursor.execute.call_args_list[-1].args
-        self.assertIn("(t.lifecycle_status IS NULL OR t.lifecycle_status = 'active')", sql)
+        self.assertIn("t.lifecycle_status IS DISTINCT FROM 'forgotten'", sql)
+        self.assertIn(
+            "((t.superseded_by_id IS NOT NULL AND btrim(t.superseded_by_id) <> '') OR t.lifecycle_status = 'superseded')",
+            sql,
+        )
+        self.assertEqual(params, [15, 0])
+
+        # superseded with only lifecycle_status column still matches literal lifecycle_status='superseded'
+        conn, cursor = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document", "lifecycle_status"}
+        ), patch.object(api, "EPHEMERAL_RECALL_DAYS", 7):
+            db.return_value.__enter__.return_value = conn
+            api.get_memories_endpoint(
+                category="agent",
+                limit=15,
+                include_inactive=False,
+                lifecycle_status="superseded",
+                token="test",
+            )
+        sql, params = cursor.execute.call_args_list[-1].args
+        self.assertIn("t.lifecycle_status = 'superseded'", sql)
+        self.assertNotIn("superseded_by_id", sql)
+        self.assertEqual(params, [15, 0])
+
+        # superseded with only superseded_by_id column matches non-empty superseded_by_id
+        conn, cursor = self._mock_db(rows=[])
+        with patch.object(api, "get_db_connection") as db, patch.object(
+            api, "existing_columns", return_value={"id", "document", "superseded_by_id"}
+        ), patch.object(api, "EPHEMERAL_RECALL_DAYS", 7):
+            db.return_value.__enter__.return_value = conn
+            api.get_memories_endpoint(
+                category="agent",
+                limit=15,
+                include_inactive=False,
+                lifecycle_status="superseded",
+                token="test",
+            )
+        sql, params = cursor.execute.call_args_list[-1].args
         self.assertIn("(t.superseded_by_id IS NOT NULL AND btrim(t.superseded_by_id) <> '')", sql)
+        self.assertNotIn("lifecycle_status", sql)
         self.assertEqual(params, [15, 0])
 
         # expired requires active/null lifecycle_status, empty/null superseded_by_id, retention='ephemeral', and expired created_at
@@ -380,7 +458,7 @@ class GetMemoriesEndpointTests(unittest.TestCase):
         cases = [
             ("archived", {"id", "document"}, 7),
             ("forgotten", {"id", "document"}, 7),
-            ("superseded", {"id", "document", "lifecycle_status"}, 7),
+            ("superseded", {"id", "document"}, 7),
             ("expired", {"id", "document", "lifecycle_status", "retention"}, 7),
             ("expired", {"id", "document", "lifecycle_status", "created_at"}, 7),
             ("expired", {"id", "document", "lifecycle_status", "retention", "created_at"}, 0),
@@ -429,6 +507,46 @@ class GetMemoriesEndpointTests(unittest.TestCase):
         sql, params = cursor.execute.call_args_list[-1].args
         self.assertNotIn("WHERE", sql)
         self.assertEqual(params, [10, 0])
+
+    def test_lifecycle_status_predicate_matches_superseded_archived_and_forgotten_rows(self):
+        import sqlite3
+
+        cols = {"id", "document", "lifecycle_status", "superseded_by_id"}
+        db = sqlite3.connect(":memory:")
+        db.create_function("btrim", 1, lambda s: s.strip() if isinstance(s, str) else s)
+        db.execute(
+            "CREATE TABLE memory_agent (id INTEGER, document TEXT, lifecycle_status TEXT, superseded_by_id TEXT)"
+        )
+        rows = [
+            (1, "active row", "active", None),
+            (2, "active blank link", "active", "   "),
+            (3, "manually archived", "archived", None),
+            (4, "manually archived blank link", "archived", "  "),
+            (5, "post-supersede archived row", "archived", "1"),
+            (6, "legacy superseded active row", "active", "1"),
+            (7, "legacy superseded null row", None, "1"),
+            (8, "literal superseded row", "superseded", None),
+            (9, "forgotten row", "forgotten", None),
+            (10, "forgotten superseded row", "forgotten", "1"),
+        ]
+        db.executemany(
+            "INSERT INTO memory_agent (id, document, lifecycle_status, superseded_by_id) VALUES (?, ?, ?, ?)",
+            rows,
+        )
+
+        def eval_status(status_name: str) -> list[int]:
+            clauses, vals, unsatisfiable = api.lifecycle_status_predicate(cols, status_name, alias="t")
+            self.assertFalse(unsatisfiable)
+            # Translate PostgreSQL IS DISTINCT FROM and %s placeholders to SQLite equivalents.
+            where_sql = " AND ".join(clauses).replace("IS DISTINCT FROM", "IS NOT").replace("%s", "?")
+            cur = db.execute(f"SELECT t.id FROM memory_agent t WHERE {where_sql} ORDER BY t.id", vals)
+            return [row[0] for row in cur.fetchall()]
+
+        self.assertEqual(eval_status("active"), [1, 2])
+        self.assertEqual(eval_status("archived"), [3, 4])
+        self.assertEqual(eval_status("superseded"), [5, 6, 7, 8])
+        self.assertEqual(eval_status("forgotten"), [9, 10])
+        db.close()
 
     def test_uses_existing_columns_instead_of_information_schema_query(self):
         conn, cursor = self._mock_db(rows=[])

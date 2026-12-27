@@ -230,3 +230,30 @@ def test_unrestricted_gateway_accepts_mask_characters(monkeypatch):
     calls = serve(monkeypatch, gateway)
     asyncio.run(gateway.memory_supersede("agent", "42", "emails/••"))
     assert len(writes(calls)) == 1
+
+
+@pytest.mark.parametrize("text, masked", [
+    ("see emails/97", "see emails/••"),
+    ("see documentſ/42", "see documentſ/••"),
+    ("see obsıdıan/7 and obsİdian/8", "see obsıdıan/• and obsİdian/•"),
+    ("EMAİL / #12 — done", "EMAİL / #•• — done"),
+    ("Documents\n/\n#5", "Documents\n/\n#•"),
+])
+def test_masking_covers_case_insensitive_unicode_spellings(monkeypatch, text, masked):
+    gateway = load(monkeypatch, "agent,code")
+    assert gateway.mask_hidden_refs({"nested": [text]}) == {"nested": [masked]}
+
+
+@pytest.mark.parametrize("payload", [
+    {"emails/••": "value"},
+    {"nested": {"key": ["ok", ("clean", "emails / #••")]}},
+    {"list_of_dicts": [{"inner": "see documents/•"}]},
+    ("prefix", {"k": "EMAIL/#•"}),
+])
+def test_reject_masked_refs_checks_nested_keys_and_values(monkeypatch, payload):
+    gateway = load(monkeypatch, "agent,code")
+
+    with pytest.raises(HTTPException) as exc:
+        gateway.reject_masked_refs(payload)
+    assert exc.value.status_code == 422
+    assert "hidden by this gateway" in exc.value.detail

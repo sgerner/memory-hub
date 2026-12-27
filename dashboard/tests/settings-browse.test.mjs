@@ -387,7 +387,8 @@ test('Settings lazy directory browsers synchronize docs_path/obsidian_path with 
 			ORIGIN: baseUrl,
 			MEMORY_HUB_DATA_DIR: dataDir,
 			MEMORY_INGEST_DIR: ingestDir,
-			MEMORY_OBSIDIAN_DIR: obsidianDir
+			MEMORY_OBSIDIAN_DIR: obsidianDir,
+			MEMORY_DASHBOARD_PASSWORD: PASSWORD
 		},
 		stdio: ['ignore', 'pipe', 'pipe']
 	});
@@ -408,12 +409,18 @@ test('Settings lazy directory browsers synchronize docs_path/obsidian_path with 
 
 	let cdp = null;
 	try {
-		await waitForServer(baseUrl, serverProc);
+		await waitForServer(baseUrl, serverProc, { authorization: authHeader });
 		const wsUrl = await waitForDevToolsWebSocket(debugPort, chromeProc);
 		cdp = createCdpClient(wsUrl);
 		await cdp.ready();
 		await cdp.send('Page.enable');
 		await cdp.send('Network.enable');
+		await cdp.send('Network.setExtraHTTPHeaders', {
+			headers: {
+				Authorization: authHeader,
+				Origin: baseUrl
+			}
+		});
 		await cdp.send('Runtime.enable');
 
 		const browseRequests = [];

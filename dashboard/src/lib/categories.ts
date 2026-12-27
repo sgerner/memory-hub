@@ -37,6 +37,22 @@ export function writeCategory(categories: readonly string[] = MEMORY_CATEGORIES)
 	return categories.find((name) => !SYNCED_CATEGORIES.includes(name));
 }
 
+export function isWritableMemoryCategory(
+	category: string,
+	categories: readonly string[] = MEMORY_CATEGORIES
+): boolean {
+	return categories.includes(category) && !SYNCED_CATEGORIES.includes(category);
+}
+
+/** Target category for superseding a memory: keep a writable source category, else fall back to writeCategory(). */
+export function supersedeTargetCategory(
+	previousCategory: string,
+	categories: readonly string[] = MEMORY_CATEGORIES
+): string | undefined {
+	if (isWritableMemoryCategory(previousCategory, categories)) return previousCategory;
+	return writeCategory(categories);
+}
+
 /** Built-in names from a fixed menu plus any enabled custom categories. */
 export function withCustomCategories(builtin: readonly string[]): string[] {
 	const custom = MEMORY_CATEGORIES.filter((name) => !DEFAULT_MEMORY_CATEGORIES.includes(name));
