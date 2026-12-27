@@ -1,0 +1,218 @@
+// Read-only checks behind `memorex doctor --agents`.
+// Agent config files hold tokens: report statuses and paths only, never file contents or parse errors.
+import fs from "node:fs/promises";
+import { constants } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const HOOK_NAME = "memory-hub-hook.mjs";
+const CODEX_PLUGIN = 'plugins."memory-hub@personal"';
+const CODEX_TRUST = 'hooks.state."memory-hub@personal:hooks/hooks.json:user_prompt_submit:0:0"';
+// The newest page of agent memories; 250 is the gateway's maximum.
+const RECENT = "/v1/memories/agent?limit=250&include_inactive=true&document_max_chars=1";
+
+const home = (...parts) => path.join(os.homedir(), ...parts);
+const read = (file) => fs.readFile(file, "utf8").catch(() => null);
+const list = (value) => (Array.isArray(value) ? value : []);
+
+// Parses JSON or JSONC; a missing or malformed file is null.
+async function readJson(file) {
+  const text = await read(file);
+  if (text === null) return null;
+  const strings = String.raw`("(?:\\.|[^"\\])*")`;
+  try {
+    return JSON.parse(text
+      .replace(new RegExp(String.raw`${strings}|//.*|/\*[\s\S]*?\*/`, "g"), (_, string) => string ?? "")
+      .replace(new RegExp(String.raw`${strings}|,(?=\s*[}\]])`, "g"), (_, string) => string ?? ""));
+  } catch {
+    return null;
+  }
+}
+
+async function onPath(command) {
+  const extensions = process.platform === "win32" ? [".exe", ".cmd", ".bat"] : [""];
+  for (const directory of (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
+    for (const extension of extensions) {
+      const file = path.join(directory, command + extension);
+      try {
+        await fs.access(file, constants.X_OK);
+        if ((await fs.stat(file)).isFile()) return true;
+      } catch { /* not here */ }
+    }
+  }
+  return false;
+}
+
+// "missing" without an installed copy, "stale" when it differs from the source copy.
+async function compareHook(installed, source) {
+  const current = await read(installed);
+  if (current === null) return "missing";
+  const latest = await read(source);
+  return latest !== null && latest !== current ? "stale" : "ok";
+}
+
+async function hookScriptExists(groups) {
+  for (const hook of list(groups).flatMap((group) => list(group?.hooks))) {
+    const match = typeof hook?.command === "string"
+      && hook.command.match(/"([^"]*memory-hub-hook\.mjs)"|'([^']*memory-hub-hook\.mjs)'|(\S*memory-hub-hook\.mjs)/);
+    if (!match) continue;
+    const script = (match[1] ?? match[2] ?? match[3]).replace(/^(~|\$HOME\b|\$\{HOME\})/, () => os.homedir());
+    if (path.isAbsolute(script) && await read(script) !== null) return true;
+  }
+  return false;
+}
+
+async function claude() {
+  const file = path.join(process.env.CLAUDE_CONFIG_DIR || home(".claude"), "settings.json");
+  const settings = await readJson(file);
+  const wired = await hookScriptExists(settings?.hooks?.UserPromptSubmit) && await hookScriptExists(settings?.hooks?.Stop);
+  const hook = !wired ? "missing" : settings.disableAllHooks === true ? "disabled" : "ok";
+  const mcp = Boolean((await readJson(home(".claude.json")))?.mcpServers?.["memory-hub"]);
+  let fix;
+  if (hook === "disabled") fix = `Remove "disableAllHooks" from ${file}.`;
+  else if (hook === "missing") fix = `Add ${HOOK_NAME} UserPromptSubmit and Stop hooks to ${file}, and check that the file is valid JSON and the script exists.`;
+  else if (!mcp) fix = "Add the memory-hub MCP server with `claude mcp add`.";
+  return [{ hook, mcp, fix }];
+}
+
+// Line scan, not a TOML parser: maps "section.key" (and each section name) to its raw value.
+function scanToml(text) {
+  const values = new Map();
+  let section = "";
+  for (const line of (text ?? "").split("\n")) {
+    const header = line.match(/^\s*\[+\s*(.*?)\s*\]+\s*(?:#.*)?$/);
+    if (header) {
+      section = header[1];
+      values.set(section, true);
+      continue;
+    }
+    const pair = line.match(/^\s*([\w.-]+)\s*=\s*([^#]*)/);
+    if (pair) values.set(section ? `${section}.${pair[1]}` : pair[1], pair[2].trim());
+  }
+  return values;
+}
+
+async function codexHome(directory) {
+  const file = path.join(directory, "config.toml");
+  const toml = scanToml(await read(file));
+  const enabled = toml.get(`${CODEX_PLUGIN}.enabled`) === "true";
+  const cache = path.join(directory, "plugins", "cache", "personal", "memory-hub");
+  const version = (await fs.readdir(cache).catch(() => []))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).at(-1);
+  let hook;
+  let fix;
+  if (toml.get("features.hooks") === "false") {
+    hook = "disabled";
+    fix = `Set hooks = true under [features] in ${file}.`;
+  } else if (!enabled) {
+    hook = "missing";
+    fix = `Install and enable the memory-hub@personal plugin in ${file}.`;
+  } else if (!toml.has(CODEX_TRUST)) {
+    hook = "missing";
+    fix = "Approve the memory-hub hooks in Codex.";
+  } else if (toml.get(`${CODEX_TRUST}.enabled`) === "false") {
+    hook = "disabled";
+    fix = "Enable the memory-hub hooks in Codex.";
+  } else {
+    hook = version
+      ? await compareHook(path.join(cache, version, "hooks", HOOK_NAME), home("plugins", "memory-hub", "hooks", HOOK_NAME))
+      : "missing";
+    if (hook !== "ok") fix = "Reinstall the memory-hub plugin in Codex.";
+  }
+  const server = "mcp_servers.memory-hub";
+  const mcp = (enabled && toml.get(`${CODEX_PLUGIN}.mcp_servers.memory-hub.enabled`) !== "false")
+    || (toml.has(server) && toml.get(`${server}.enabled`) !== "false");
+  if (!mcp) fix ??= `Enable the memory-hub plugin or add [${server}] to ${file}.`;
+  return { hook, mcp, fix };
+}
+
+async function codex() {
+  const standard = home(".codex");
+  const custom = path.resolve(process.env.CODEX_HOME || standard);
+  if (custom === standard) return [await codexHome(standard)];
+  return Promise.all([custom, standard].map(async (directory) => ({ home: directory, ...await codexHome(directory) })));
+}
+
+async function agy() {
+  const plugin = home(".gemini", "config", "plugins", "memory-hub");
+  const script = path.join("hooks", "memory-hub-hooks.mjs");
+  let hook = await compareHook(path.join(plugin, script), home("plugins", "antigravity-memory-hub", script));
+  if (hook !== "missing" && (await readJson(path.join(plugin, "hooks.json")))?.["memory-hub"]?.enabled === false) hook = "disabled";
+  const file = home(".gemini", "config", "mcp_config.json");
+  const server = (await readJson(file))?.mcpServers?.["memory-hub"];
+  const mcp = Boolean(server) && server.disabled !== true;
+  let fix;
+  if (hook === "missing") fix = `Install the Memory Hub Antigravity plugin in ${plugin}.`;
+  else if (hook === "stale") fix = "Reinstall the Memory Hub Antigravity plugin.";
+  else if (hook === "disabled") fix = `Enable memory-hub in ${path.join(plugin, "hooks.json")}.`;
+  else if (!mcp) fix = `Add the memory-hub MCP server to ${file}.`;
+  return [{ hook, mcp, fix }];
+}
+
+async function opencode() {
+  let mcp = false;
+  for (const name of ["opencode.json", "opencode.jsonc"]) {
+    const config = await readJson(home(".config", "opencode", name));
+    const server = config?.mcp?.["memory-hub"];
+    mcp ||= Boolean(server) && server.enabled !== false;
+    mcp ||= list(config?.plugin).some((entry) => typeof entry === "string" && entry.endsWith("memory-hub.js"));
+  }
+  return [{ hook: "unsupported", mcp, fix: mcp ? undefined : "Add a memory-hub MCP server or plugin to ~/.config/opencode/opencode.json." }];
+}
+
+const AGENTS = [
+  { agent: "claude", inspect: claude, sources: ["claude"] },
+  { agent: "codex", inspect: codex, sources: ["codex"] },
+  { agent: "agy", inspect: agy, sources: ["agy", "antigravity"] },
+  { agent: "opencode", inspect: opencode, sources: ["opencode"] },
+];
+
+function day(value) {
+  // Numbers are epoch seconds.
+  const date = new Date(Number.isFinite(Number(value)) ? Number(value) * 1000 : value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
+}
+
+// The gateway stores a write's source_agent as metadata.created_by.
+function lastMemory(memories, sources) {
+  return memories
+    .filter((memory) => sources.includes(String(memory?.metadata?.created_by).toLowerCase()))
+    .map((memory) => day(memory.metadata.recorded_at || memory.metadata.created_at))
+    .filter(Boolean)
+    .sort()
+    .at(-1) ?? null;
+}
+
+async function recentMemories(request) {
+  if (process.env.MEMOREX_OFFLINE === "1") return { error: "offline: last_memory was not checked" };
+  const token = process.env.MEMOREX_TOKEN;
+  if (!token) return { error: "set MEMOREX_TOKEN to check last_memory" };
+  try {
+    const url = (process.env.MEMOREX_URL || "http://127.0.0.1:3112").replace(/\/$/, "");
+    const data = await request(url, RECENT, token);
+    if (Array.isArray(data?.memories)) return { memories: data.memories };
+  } catch (error) {
+    // Only the status code: other messages can quote the response or the configured URL.
+    const status = error.message.match(/\(HTTP \d+\)/)?.[0];
+    if (status) return { error: `memory gateway request failed ${status}` };
+  }
+  return { error: "memory gateway unreachable or returned an invalid response" };
+}
+
+export async function doctorAgents(request) {
+  const [{ memories = [], error }, reports] = await Promise.all([
+    recentMemories(request),
+    Promise.all(AGENTS.map(async ({ agent, inspect, sources }) => {
+      if (!await onPath(agent)) return [{ agent, installed: false }];
+      return (await inspect()).map(({ fix, ...status }) => ({ agent, ...status, sources, fix }));
+    })),
+  ]);
+  for (const { sources, fix, ...report } of reports.flat()) {
+    if (sources) report.last_memory = lastMemory(memories, sources);
+    console.log(JSON.stringify({ ...report, fix }));
+  }
+  if (error) {
+    console.log(JSON.stringify({ error }));
+    process.exitCode = 1;
+  }
+}

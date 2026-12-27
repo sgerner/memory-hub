@@ -24,7 +24,7 @@ function fail(message) {
 function usage() {
   console.log(`Usage:
   memorex setup --profile <name> --agent <agent> [--device <name>] [--url <url>] [--token-env <name>]
-  memorex doctor [--agent-profile <name>]
+  memorex doctor [--agents] [--agent-profile <name>]
   memorex capabilities
   memorex agent <tool> <action> [--args-json <object>]
   memorex batch [--input-json <array>]
