@@ -459,6 +459,186 @@ function updateEvictionCounts(bounded, omittedCount, baseTokenBudget, pruneZeros
   bounded.explanation = { ...bounded.explanation, dropped };
 }
 
+const LIST_CLIP_FIELDS = ["summary", "document", "content"];
+
+function findClipField(item, fields, maxLength = Infinity) {
+  if (!isRecord(item)) return null;
+  for (const field of fields) {
+    if (typeof item[field] === "string" && item[field].length > 0 && item[field].length <= maxLength) {
+      return field;
+    }
+  }
+  return null;
+}
+
+function findMaxFittingCount(total, tryCount) {
+  let low = 0;
+  let step = 1;
+  while (step <= total && tryCount(step)) {
+    low = step;
+    if (step === total) break;
+    step = Math.min(total, step * 2);
+  }
+  let high = low === total ? total : Math.min(total, step - 1);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (tryCount(mid)) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return low;
+}
+
+function findMaxFittingPrefix(text, trySlice) {
+  const chars = [...text];
+  let low = 0;
+  let high = Math.max(0, chars.length - 1);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (trySlice(chars.slice(0, mid).join("") + "…", mid)) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return low;
+}
+
+function truncateListEnvelope(envelope, field, serialize, fits, { syncCount = false } = {}) {
+  const source = envelope[field];
+  const total = source.length;
+  const bounded = { ...envelope, [field]: [], truncated: true, omitted_count: total };
+  const trackCount = syncCount && typeof envelope.count === "number";
+  if (trackCount) bounded.count = 0;
+
+  let lastFit = serialize(bounded);
+  if (!fits(lastFit)) {
+    throw new Error("increase --max-tokens to fit result metadata");
+  }
+
+  const low = findMaxFittingCount(total, count => {
+    bounded[field] = source.slice(0, count);
+    bounded.omitted_count = total - count;
+    if (trackCount) bounded.count = count;
+    const candidate = serialize(bounded);
+    if (fits(candidate)) {
+      lastFit = candidate;
+      return true;
+    }
+    return false;
+  });
+
+  if (low < total) {
+    const item = source[low];
+    const clipField = findClipField(item, LIST_CLIP_FIELDS);
+    if (clipField) {
+      bounded[field] = source.slice(0, low);
+      findMaxFittingPrefix(item[clipField], clipped => {
+        bounded[field].push({ ...item, [clipField]: clipped, clipped: true });
+        bounded.omitted_count = total - bounded[field].length;
+        if (trackCount) bounded.count = bounded[field].length;
+        const candidate = serialize(bounded);
+        bounded[field].pop();
+        if (fits(candidate)) {
+          lastFit = candidate;
+          return true;
+        }
+        return false;
+      });
+    }
+  }
+  return lastFit;
+}
+
+function truncateRelatedEnvelope(envelope, serialize, fits) {
+  const relatedTo = envelope.related_to;
+  const referencedBy = envelope.referenced_by;
+  const total = relatedTo.length + referencedBy.length;
+  const bounded = {
+    ...envelope,
+    related_to: [],
+    referenced_by: [],
+    truncated: true,
+    omitted_count: total,
+  };
+
+  let lastFit = serialize(bounded);
+  if (!fits(lastFit)) {
+    throw new Error("increase --max-tokens to fit result metadata");
+  }
+
+  const low = findMaxFittingCount(total, count => {
+    const keptRelated = Math.min(count, relatedTo.length);
+    const keptReferenced = Math.max(0, count - relatedTo.length);
+    bounded.related_to = relatedTo.slice(0, keptRelated);
+    bounded.referenced_by = referencedBy.slice(0, keptReferenced);
+    bounded.omitted_count = total - count;
+    const candidate = serialize(bounded);
+    if (fits(candidate)) {
+      lastFit = candidate;
+      return true;
+    }
+    return false;
+  });
+
+  if (low < total) {
+    const inRelated = low < relatedTo.length;
+    const targetField = inRelated ? "related_to" : "referenced_by";
+    const item = inRelated ? relatedTo[low] : referencedBy[low - relatedTo.length];
+    const clipField = findClipField(item, LIST_CLIP_FIELDS);
+    if (clipField) {
+      bounded.related_to = relatedTo.slice(0, Math.min(low, relatedTo.length));
+      bounded.referenced_by = referencedBy.slice(0, Math.max(0, low - relatedTo.length));
+      findMaxFittingPrefix(item[clipField], clipped => {
+        bounded[targetField].push({ ...item, [clipField]: clipped, clipped: true });
+        bounded.omitted_count = total - (bounded.related_to.length + bounded.referenced_by.length);
+        const candidate = serialize(bounded);
+        bounded[targetField].pop();
+        if (fits(candidate)) {
+          lastFit = candidate;
+          return true;
+        }
+        return false;
+      });
+    }
+  }
+  return lastFit;
+}
+
+function truncateTextEnvelope(envelope, field, serialize, fits, { adjustNextOffset = false } = {}) {
+  const hasNumericOffset = adjustNextOffset
+    && typeof envelope.offset === "number"
+    && Number.isFinite(envelope.offset);
+  const bounded = {
+    ...envelope,
+    [field]: "",
+    truncated: true,
+    clipped: true,
+    ...(hasNumericOffset ? { next_offset: envelope.offset } : {}),
+  };
+
+  let lastFit = serialize(bounded);
+  if (!fits(lastFit)) {
+    throw new Error("increase --max-tokens to fit result metadata");
+  }
+
+  findMaxFittingPrefix(envelope[field], (clipped, keptCodePoints) => {
+    bounded[field] = clipped;
+    if (hasNumericOffset) {
+      bounded.next_offset = envelope.offset + keptCodePoints;
+    }
+    const candidate = serialize(bounded);
+    if (fits(candidate)) {
+      lastFit = candidate;
+      return true;
+    }
+    return false;
+  });
+  return lastFit;
+}
+
 export async function render(value, format, budget) {
   const serialize = format === "text"
     ? item => textOutput(item).replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, " ")
@@ -470,11 +650,32 @@ export async function render(value, format, budget) {
   const tokenizerOptions = { disallowedSpecial: new Set() };
   if (countTokens(output + "\n", tokenizerOptions) <= budget) return output;
   const envelope = Array.isArray(value) ? { results: value } : value;
+  const counter = createIncrementalCounter(tokenizerOptions);
+  const fits = text => counter.update(text + "\n") <= budget;
+
+  if (isRecord(envelope) && !Array.isArray(envelope.results)) {
+    if (Array.isArray(envelope.memories)) {
+      return truncateListEnvelope(envelope, "memories", serialize, fits);
+    }
+    if (Array.isArray(envelope.items)) {
+      return truncateListEnvelope(envelope, "items", serialize, fits, { syncCount: true });
+    }
+    if (Array.isArray(envelope.messages)) {
+      return truncateListEnvelope(envelope, "messages", serialize, fits);
+    }
+    if (Array.isArray(envelope.related_to) && Array.isArray(envelope.referenced_by)) {
+      return truncateRelatedEnvelope(envelope, serialize, fits);
+    }
+    if (typeof envelope.text === "string") {
+      return truncateTextEnvelope(envelope, "text", serialize, fits, { adjustNextOffset: true });
+    }
+    if (typeof envelope.document === "string") {
+      return truncateTextEnvelope(envelope, "document", serialize, fits);
+    }
+  }
   if (!Array.isArray(envelope?.results)) {
     throw new Error("response exceeds --max-tokens, reduce --limit or request a smaller range");
   }
-  const counter = createIncrementalCounter(tokenizerOptions);
-  const fits = text => counter.update(text + "\n") <= budget;
   const total = envelope.results.length;
   const baseTokenBudget = isRecord(envelope.explanation) && isRecord(envelope.explanation.dropped)
     && typeof envelope.explanation.dropped.token_budget === "number"
@@ -521,7 +722,7 @@ export async function render(value, format, budget) {
   }
   if (!baseFits) throw new Error("increase --max-tokens to fit result metadata");
 
-  const tryCount = count => {
+  const low = findMaxFittingCount(total, count => {
     bounded.results = envelope.results.slice(0, count);
     updateEvictionCounts(bounded, total - count, baseTokenBudget, pruneZeros);
     const candidate = serialize(bounded);
@@ -530,44 +731,24 @@ export async function render(value, format, budget) {
       return true;
     }
     return false;
-  };
-
-  let low = 0;
-  let step = 1;
-  while (step <= total && tryCount(step)) {
-    low = step;
-    if (step === total) break;
-    step = Math.min(total, step * 2);
-  }
-  let high = low === total ? total : Math.min(total, step - 1);
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    if (tryCount(mid)) {
-      low = mid;
-    } else {
-      high = mid - 1;
-    }
-  }
+  });
 
   if (low < total) {
     const hit = envelope.results[low];
-    if (typeof hit?.summary === "string" && hit.summary.length <= 1024) {
+    const clipField = findClipField(hit, ["summary"], 1024);
+    if (clipField) {
       bounded.results = envelope.results.slice(0, low);
-      const chars = [...hit.summary];
-      let clipLow = 0, clipHigh = Math.max(0, chars.length - 1);
-      while (clipLow < clipHigh) {
-        const mid = Math.ceil((clipLow + clipHigh) / 2);
-        bounded.results.push({ ...hit, summary: chars.slice(0, mid).join("") + "…", clipped: true });
+      findMaxFittingPrefix(hit[clipField], clipped => {
+        bounded.results.push({ ...hit, [clipField]: clipped, clipped: true });
         updateEvictionCounts(bounded, total - bounded.results.length, baseTokenBudget, pruneZeros);
         const clippedCandidate = serialize(bounded);
-        if (fits(clippedCandidate)) {
-          clipLow = mid;
-          lastFit = clippedCandidate;
-        } else {
-          clipHigh = mid - 1;
-        }
         bounded.results.pop();
-      }
+        if (fits(clippedCandidate)) {
+          lastFit = clippedCandidate;
+          return true;
+        }
+        return false;
+      });
     }
   }
   return lastFit;
