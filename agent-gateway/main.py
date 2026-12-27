@@ -483,6 +483,77 @@ def parse_related_links(
     return links
 
 
+def _gateway_restricted() -> bool:
+    return not set(CONFIGURED_CATEGORIES) <= set(DEFAULT_CATEGORIES)
+
+
+def redact_links(category: Any, metadata: Any) -> Any:
+    """Drop references to memories outside the enabled categories from response metadata.
+
+    Returns a copy, and only on a restricted gateway. Callers must derive lifecycle
+    status from the original metadata and must never write the result back.
+    """
+    if not _gateway_restricted() or not isinstance(metadata, dict):
+        return metadata
+    allowed = set(DEFAULT_CATEGORIES)
+
+    def enabled(entry: Any) -> bool:
+        return bool(parse_related_links(category, {"related_to": [entry]}, allowed_categories=allowed))
+
+    result = dict(metadata)
+    for prefix in ("supersedes", "superseded_by"):
+        linked_category = str(result.get(f"{prefix}_category") or "").strip() or str(category or "")
+        linked_category = linked_category.lower()
+        if linked_category == "email":
+            linked_category = "emails"
+        linked_id = result.get(f"{prefix}_id")
+        linked_id = "" if linked_id is None else str(linked_id).strip()
+        if linked_category not in allowed or (linked_id and not RELATED_ID_RE.fullmatch(linked_id)):
+            result.pop(f"{prefix}_category", None)
+            result.pop(f"{prefix}_id", None)
+            if prefix == "superseded_by" and linked_id:
+                result["superseded"] = True  # Clients still need to know it cannot be restored.
+
+    value = result.get("related_to")
+    if value is None:
+        return result
+    entries = value
+    encoded = False
+    if isinstance(value, str):
+        if not value.strip():
+            return result
+        try:
+            entries = json.loads(value)
+        except (ValueError, RecursionError):
+            entries = None
+        encoded = isinstance(entries, list)
+    if isinstance(entries, list):
+        kept = [entry for entry in entries if enabled(entry)]
+        if len(kept) != len(entries):
+            result["related_to"] = json.dumps(kept) if encoded else kept
+    elif not (isinstance(value, str) and enabled(value)):
+        result.pop("related_to")
+    return result
+
+
+def redact_row(category: Any, row: Any) -> Any:
+    if not isinstance(row, dict) or not isinstance(row.get("metadata"), dict):
+        return row
+    metadata = redact_links(category, row["metadata"])
+    return row if metadata is row["metadata"] else {**row, "metadata": metadata}
+
+
+def redact_error_detail(detail: Any) -> Any:
+    """The backend names the successor when it refuses to change a superseded memory."""
+    if not _gateway_restricted() or not isinstance(detail, str):
+        return detail
+    return re.sub(
+        r"superseded by ([A-Za-z0-9_-]+)/[A-Za-z0-9_-]+",
+        lambda match: match[0] if match[1] in DEFAULT_CATEGORIES else "superseded by another memory",
+        detail,
+    )
+
+
 def _clean_provenance_string(value: Any) -> str:
     if isinstance(value, bool):
         return ""
@@ -795,17 +866,18 @@ def provenance_tokens(category: Any, metadata: dict[str, Any] | None) -> list[st
         seen_origins.add(created_by.lower())
         push_token(f"by: {_clip_text(created_by, PROVENANCE_MAX_TOKEN_LEN)}")
 
+    links = redact_links(normalized_category, metadata)
     supersedes = _format_linked_ref(
-        metadata.get("supersedes_id"),
-        metadata.get("supersedes_category"),
+        links.get("supersedes_id"),
+        links.get("supersedes_category"),
         normalized_category,
     )
     if supersedes:
         push_token(f"supersedes: {supersedes}")
 
     superseded_by = _format_linked_ref(
-        metadata.get("superseded_by_id"),
-        metadata.get("superseded_by_category"),
+        links.get("superseded_by_id"),
+        links.get("superseded_by_category"),
         normalized_category,
     )
     if superseded_by:
@@ -929,6 +1001,7 @@ def _compact_history_item(row: dict[str, Any]) -> dict[str, Any]:
     text = f"{str(title)[:90]}: {body}" if title and title != body else str(body)
     summary = " ".join(text.split())
     lifecycle_status = lifecycle_status_for(row)
+    links = redact_links(category, meta)
     item: dict[str, Any] = {
         "category": category,
         "id": memory_id,
@@ -936,8 +1009,8 @@ def _compact_history_item(row: dict[str, Any]) -> dict[str, Any]:
         "recorded_at": format_memory_date(meta),
         "summary": summary if len(summary) <= 260 else summary[:259] + "…",
         "provenance": format_provenance(category, meta),
-        "supersedes": _linked_memory_ref(category, meta, "supersedes_category", "supersedes_id"),
-        "superseded_by": _linked_memory_ref(category, meta, "superseded_by_category", "superseded_by_id"),
+        "supersedes": _linked_memory_ref(category, links, "supersedes_category", "supersedes_id"),
+        "superseded_by": _linked_memory_ref(category, links, "superseded_by_category", "superseded_by_id"),
     }
     created_by = _clean_provenance_string(meta.get("created_by"))
     if created_by:
@@ -1197,7 +1270,7 @@ class Backend:
             except ValueError:
                 if response.text:
                     detail = response.text
-            raise HTTPException(status_code=response.status_code, detail=detail)
+            raise HTTPException(status_code=response.status_code, detail=redact_error_detail(detail))
         if response.is_error:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -1335,7 +1408,7 @@ class MemoryService:
         if item.related_to:
             payload["related_to"] = item.related_to
         result = await self.backend.post("/remember", payload)
-        return {"category": item.category, **result["memory"]}
+        return redact_row(item.category, {"category": item.category, **result["memory"]})
 
     async def recall(self, request: MemoryRecall) -> dict[str, Any]:
         started = time.monotonic()
@@ -1543,7 +1616,7 @@ class MemoryService:
                 if isinstance(doc, str) and len(doc) > request.document_max_chars:
                     formatted["document"] = doc[:request.document_max_chars]
             formatted["lifecycle_status"] = lifecycle_status_for(formatted)
-            return formatted
+            return redact_row(formatted.get("category"), formatted)
 
         for row in rows:
             if row.get("category") not in searched:
@@ -1720,7 +1793,7 @@ class MemoryService:
             if normalized_project is not None and not matches_project(record, normalized_project):
                 continue
             record["lifecycle_status"] = resolved_status
-            memories.append(record)
+            memories.append(redact_row(category, record))
         response: dict[str, Any] = {
             "memories": memories,
             "category": category,
@@ -2179,6 +2252,7 @@ class MemoryService:
             for memory in entry["memories"]:
                 lifecycle = lifecycle_status_for(memory)
                 loaded_statuses[lifecycle] = loaded_statuses.get(lifecycle, 0) + 1
+            entry["memories"] = [redact_row(category, memory) for memory in entry["memories"]]
             categories[category] = entry
 
         return {
@@ -2317,7 +2391,10 @@ class MemoryService:
             "status": "archived",
             **(result.get("previous") or {}),
         }
-        return {"memory": new_memory, "previous": previous}
+        return {
+            "memory": redact_row(item.category, new_memory),
+            "previous": redact_row(item.previous_category, previous),
+        }
 
 
 backend = Backend()
@@ -2452,7 +2529,7 @@ async def memory_get(category: str, memory_id: str) -> dict[str, Any]:
     """Fetch one full memory by category and id after recall returns a compact hit."""
     require_category(category)
     require_memory_id(memory_id)
-    return await service.get_memory(category, memory_id)
+    return redact_row(category, await service.get_memory(category, memory_id))
 
 
 async def fetch_memory_for_read(
@@ -2527,10 +2604,11 @@ async def memory_read(
         recorded_at = format_memory_date(meta)
         if recorded_at:
             result["recorded_at"] = recorded_at
-        supersedes = _linked_memory_ref(category, meta, "supersedes_category", "supersedes_id")
+        links = redact_links(category, meta)
+        supersedes = _linked_memory_ref(category, links, "supersedes_category", "supersedes_id")
         if supersedes:
             result["supersedes"] = supersedes
-        superseded_by = _linked_memory_ref(category, meta, "superseded_by_category", "superseded_by_id")
+        superseded_by = _linked_memory_ref(category, links, "superseded_by_category", "superseded_by_id")
         if superseded_by:
             result["superseded_by"] = superseded_by
         related_to = parse_related_links(category, meta, allowed_categories=set(DEFAULT_CATEGORIES))
@@ -2590,7 +2668,10 @@ async def memory_thread(memory_id: str, offset: int = 0, limit: int = 10) -> dic
     require_memory_id(memory_id)
     if offset < 0 or not 1 <= limit <= 30:
         raise HTTPException(422, "Expected offset >= 0 and limit 1–30")
-    return await service.backend.get(f"/memories/emails/{memory_id}/thread", {"limit": limit, "offset": offset})
+    result = await service.backend.get(f"/memories/emails/{memory_id}/thread", {"limit": limit, "offset": offset})
+    if not _gateway_restricted():
+        return result
+    return {**result, "messages": [redact_row("emails", row) for row in result.get("messages") or []]}
 
 
 @mcp.tool()
@@ -3033,7 +3114,7 @@ async def list_memories(
 async def get_memory(category: str, memory_id: str) -> dict[str, Any]:
     require_category(category)
     require_memory_id(memory_id)
-    return await service.get_memory(category, memory_id)
+    return redact_row(category, await service.get_memory(category, memory_id))
 
 
 @app.patch("/v1/memories/{category}/{memory_id}", dependencies=[Depends(require_gateway_token)])
