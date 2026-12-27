@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -515,7 +515,7 @@ function repositoryName(url) {
   return url.trim().replace(/(?:\.git)?\/*$/, "").split(/[/:]/).pop();
 }
 
-function gitProjectFallback(cwd) {
+function findGitProjectName(cwd) {
   const git = (...args) => execFileSync("git", args, {
     cwd,
     encoding: "utf8",
@@ -534,53 +534,6 @@ function gitProjectFallback(cwd) {
     return main ? path.basename(main) || null : null;
   } catch {
     return null;
-  }
-}
-
-function findGitProjectName(cwd) {
-  let dir = path.resolve(cwd);
-  try {
-    if (!statSync(dir).isDirectory()) return null;
-  } catch {
-    return null;
-  }
-  while (true) {
-    const gitPath = path.join(dir, ".git");
-    let st;
-    try {
-      st = statSync(gitPath);
-    } catch (error) {
-      if (error?.code !== "ENOENT") return gitProjectFallback(cwd);
-      const parent = path.dirname(dir);
-      if (parent === dir) return null;
-      dir = parent;
-      continue;
-    }
-    if (st.isFile()) {
-      return gitProjectFallback(cwd);
-    }
-    if (!st.isDirectory()) {
-      return gitProjectFallback(cwd);
-    }
-    try {
-      if (!statSync(path.join(gitPath, "HEAD")).isFile()) {
-        return gitProjectFallback(cwd);
-      }
-    } catch {
-      return gitProjectFallback(cwd);
-    }
-    try {
-      const config = readFileSync(path.join(gitPath, "config"), "utf8");
-      if (/^\s*(?:worktree\s*=|\[include)/im.test(config)) {
-        return gitProjectFallback(cwd);
-      }
-      const origin = config.match(/^\s*\[remote "origin"\][^[]*?^\s*url\s*=\s*(\S.*)$/m);
-      const name = origin && repositoryName(origin[1]);
-      if (name) return name;
-    } catch (error) {
-      if (error?.code !== "ENOENT") return gitProjectFallback(cwd);
-    }
-    return path.basename(dir) || null;
   }
 }
 
