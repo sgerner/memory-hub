@@ -1224,3 +1224,204 @@ def test_round_robin_backfill_drains_short_source_and_caps_when_extra_smaller_th
     assert len(small_keys) == len(set(small_keys))
     assert [row["category"] for row in small_candidates] == ["agent", "agent", "emails", "obsidian"]
 
+
+def _make_fake_st_cross_encoder(captured: dict, high_tag: str = "agent:999"):
+    class FakeCrossEncoder:
+        __module__ = "sentence_transformers.cross_encoder"
+
+        def predict(self, pairs, batch_size=None, show_progress_bar=None, convert_to_numpy=None):
+            captured["pairs"] = list(pairs)
+            scores = []
+            for _, doc in pairs:
+                if high_tag in doc:
+                    scores.append(10.0)
+                else:
+                    scores.append(-5.0)
+            return scores
+
+    return FakeCrossEncoder()
+
+
+def _hydrate_multi_rows(candidates: list[dict], doc_template: str) -> list[dict]:
+    for cand in candidates:
+        cand["document"] = f"{cand['category']}:{cand['id']} {doc_template}"
+    return candidates
+
+
+def test_combine_and_rerank_multi_backfill_promotes_high_logit_hit_for_two_term_query():
+    # 2-term query: grounding_applies is False (_GROUNDING_MIN_QUERY_TERMS == 3).
+    query = "reflection memory"
+    rows = [
+        {"category": "emails", "id": i, "distance": 0.10 + i * 0.001, "lexical_rank": 0.9}
+        for i in range(25)
+    ]
+    rows.append({"category": "agent", "id": 999, "distance": 0.25, "lexical_rank": 0.0})
+    for source, base_dist in [("agent", 0.26), ("obsidian", 0.27), ("documents", 0.28), ("code", 0.29)]:
+        for i in range(6):
+            rows.append({"category": source, "id": i, "distance": base_dist + i * 0.001, "lexical_rank": 0.0})
+
+    captured: dict = {}
+    fake_ce = _make_fake_st_cross_encoder(captured, high_tag="agent:999")
+    with (
+        mock.patch.object(main, "reranker_model", fake_ce),
+        mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 20),
+    ):
+        combined = main.combine_candidates("multi", rows, limit=20)
+        assert len(combined) == 36
+        assert all(not row.get("_category_backfill") for row in combined[:20])
+        assert all(row.get("_category_backfill") is True for row in combined[20:])
+
+        _hydrate_multi_rows(combined, UNRELATED_DOC)
+        ranked = main.rerank_candidates(query, combined, limit=10, explain=True)
+
+    assert len(captured["pairs"]) <= 20
+    assert len(captured["pairs"]) == 20
+    assert len(ranked) == 10
+    assert (ranked[0]["category"], ranked[0]["id"]) == ("agent", 999)
+    assert ranked[0]["cross_encoder_score"] == 10.0
+    for cand in ranked:
+        assert "_category_backfill" not in cand
+        assert "_exact_name" not in cand
+    for cand in combined:
+        assert "_category_backfill" not in cand
+
+
+def test_combine_and_rerank_multi_backfill_promotes_high_logit_hit_for_three_term_query():
+    # 3-term query: grounding_applies is True; both dominant emails and backfill rows are grounded.
+    query = QUERY
+    rows = [
+        {"category": "emails", "id": i, "distance": 0.10 + i * 0.001, "lexical_rank": 0.9}
+        for i in range(25)
+    ]
+    rows.append({"category": "agent", "id": 999, "distance": 0.25, "lexical_rank": 0.0})
+    for source, base_dist in [("agent", 0.26), ("obsidian", 0.27), ("documents", 0.28), ("code", 0.29)]:
+        for i in range(6):
+            rows.append({"category": source, "id": i, "distance": base_dist + i * 0.001, "lexical_rank": 0.0})
+
+    captured: dict = {}
+    fake_ce = _make_fake_st_cross_encoder(captured, high_tag="agent:999")
+    with (
+        mock.patch.object(main, "reranker_model", fake_ce),
+        mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 20),
+    ):
+        combined = main.combine_candidates("multi", rows, limit=20)
+        assert len(combined) == 36
+        _hydrate_multi_rows(combined, RELEVANT_DOC)
+        diag: dict = {}
+        ranked = main.rerank_candidates(query, combined, limit=10, explain=True, diagnostics=diag)
+
+    assert diag["reranker_applied"] is True
+    assert len(captured["pairs"]) == 20
+    assert len(ranked) == 10
+    assert (ranked[0]["category"], ranked[0]["id"]) == ("agent", 999)
+    assert ranked[0]["cross_encoder_score"] == 10.0
+    scored_docs = [doc for _, doc in captured["pairs"]]
+    assert sum(doc.startswith("emails:") for doc in scored_docs) == 10
+    assert sum(not doc.startswith("emails:") for doc in scored_docs) == 10
+    for cand in ranked:
+        assert "_category_backfill" not in cand
+        assert "_exact_name" not in cand
+
+
+def test_combine_and_rerank_multi_backfill_preserves_exact_name_priority_and_strips_flags():
+    query = QUERY
+    rows = [
+        {
+            "category": "code",
+            "id": i,
+            "distance": 0.10 + i * 0.001,
+            "lexical_rank": 0.9,
+            "_exact_name": True,
+        }
+        for i in range(20)
+    ]
+    rows.append({"category": "agent", "id": 999, "distance": 0.25, "lexical_rank": 0.0})
+    for source, base_dist in [("emails", 0.26), ("obsidian", 0.27), ("documents", 0.28)]:
+        for i in range(6):
+            rows.append({"category": source, "id": i, "distance": base_dist + i * 0.001, "lexical_rank": 0.0})
+
+    captured: dict = {}
+    fake_ce = _make_fake_st_cross_encoder(captured, high_tag="agent:999")
+    with (
+        mock.patch.object(main, "reranker_model", fake_ce),
+        mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 20),
+    ):
+        combined = main.combine_candidates("multi", rows, limit=20)
+        assert len(combined) == 36
+        _hydrate_multi_rows(combined, RELEVANT_DOC)
+        ranked = main.rerank_candidates(query, combined, limit=10, explain=True)
+
+    # All 20 slots are occupied by Tier 1 _exact_name hits; backfill takes 0 slots.
+    assert len(captured["pairs"]) == 20
+    scored_docs = [doc for _, doc in captured["pairs"]]
+    assert all(doc.startswith("code:") for doc in scored_docs)
+    assert not any("agent:999" in doc for doc in scored_docs)
+    for cand in ranked:
+        assert "_category_backfill" not in cand
+        assert "_exact_name" not in cand
+    for cand in combined:
+        assert "_category_backfill" not in cand
+
+
+def test_combine_and_rerank_multi_backfill_unused_slots_flow_to_top_hybrid_hits():
+    query = "reflection memory"
+    rows = [
+        {"category": "emails", "id": i, "distance": 0.10 + i * 0.001, "lexical_rank": 0.9}
+        for i in range(20)
+    ]
+    # Only 3 backfill rows total (< reserved share of 10).
+    rows.append({"category": "agent", "id": 999, "distance": 0.25, "lexical_rank": 0.0})
+    rows.append({"category": "obsidian", "id": 1, "distance": 0.26, "lexical_rank": 0.0})
+    rows.append({"category": "code", "id": 2, "distance": 0.27, "lexical_rank": 0.0})
+
+    captured: dict = {}
+    fake_ce = _make_fake_st_cross_encoder(captured, high_tag="agent:999")
+    with (
+        mock.patch.object(main, "reranker_model", fake_ce),
+        mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 20),
+    ):
+        combined = main.combine_candidates("multi", rows, limit=20)
+        assert len(combined) == 23
+        _hydrate_multi_rows(combined, UNRELATED_DOC)
+        ranked = main.rerank_candidates(query, combined, limit=10, explain=True)
+
+    assert len(captured["pairs"]) == 20
+    scored_docs = [doc for _, doc in captured["pairs"]]
+    assert sum(doc.startswith("emails:") for doc in scored_docs) == 17
+    assert any("agent:999" in doc for doc in scored_docs)
+    assert any("obsidian:1" in doc for doc in scored_docs)
+    assert any("code:2" in doc for doc in scored_docs)
+    assert (ranked[0]["category"], ranked[0]["id"]) == ("agent", 999)
+    for cand in ranked:
+        assert "_category_backfill" not in cand
+
+
+def test_rerank_backfill_reservation_is_capped_at_half_across_grounding_tiers():
+    # Grounded backfill uses the whole reservation; the ungrounded tier must not
+    # reserve a second share on top of it.
+    def rows(prefix, count, document, backfill):
+        return [
+            {"category": "agent", "id": f"{prefix}{i}", "document": f"{prefix} {document}",
+             "_category_backfill": backfill}
+            for i in range(count)
+        ]
+
+    candidates = (
+        rows("primary-grounded", 2, RELEVANT_DOC, False)
+        + rows("primary-other", 30, UNRELATED_DOC, False)
+        + rows("backfill-grounded", 10, RELEVANT_DOC, True)
+        + rows("backfill-other", 10, UNRELATED_DOC, True)
+    )
+    captured: dict = {}
+    with (
+        mock.patch.object(main, "reranker_model", _make_fake_st_cross_encoder(captured)),
+        mock.patch.object(main, "RERANKER_MAX_CANDIDATES", 20),
+    ):
+        main.rerank_candidates(QUERY, candidates, limit=10)
+
+    scored = [doc.split()[0] for _, doc in captured["pairs"]]
+    assert len(scored) == 20
+    assert scored.count("backfill-grounded") == 10
+    assert scored.count("backfill-other") == 0
+    assert scored.count("primary-grounded") == 2
+    assert scored.count("primary-other") == 8

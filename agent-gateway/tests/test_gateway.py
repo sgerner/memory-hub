@@ -5775,14 +5775,39 @@ def test_recall_min_score_validation_filtering_explain_and_cache_invariance(monk
     module.service.backend = ScoredBackend()
 
     with TestClient(module.app) as client:
-        # 1. Invalid min_score values rejected with HTTP 422
-        for bad in (-0.01, 1.01, "0.5", "high", True, False):
+        # 1. Invalid min_score values rejected with HTTP 422 without calling backend
+        for bad in (-0.01, 1.01, "0.5", "high", "", "   ", True, False, 10**400, -10**400):
             resp = client.post(
                 "/v1/recall",
                 headers=headers,
                 json={"query": "q", "categories": ["agent"], "min_score": bad},
             )
             assert resp.status_code == 422, f"expected 422 for min_score={bad!r}"
+
+        for raw_token in ("NaN", "Infinity", "-Infinity"):
+            resp = client.post(
+                "/v1/recall",
+                headers={**headers, "Content-Type": "application/json"},
+                content=f'{{"query": "q", "categories": ["agent"], "min_score": {raw_token}}}',
+            )
+            assert resp.status_code == 422, f"expected 422 for raw min_score={raw_token}"
+
+        assert module.service.backend.calls == []
+
+        # Integer boundary values 0 and 1 still validate as floats 0.0 and 1.0
+        zero_model = module.MemoryRecall(query="q", min_score=0)
+        one_model = module.MemoryRecall(query="q", min_score=1)
+        assert type(zero_model.min_score) is float and zero_model.min_score == 0.0
+        assert type(one_model.min_score) is float and one_model.min_score == 1.0
+
+        int_one_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "q", "categories": ["agent"], "min_score": 1, "explain": True},
+        )
+        assert int_one_resp.status_code == 200
+        assert int_one_resp.json()["explanation"]["scope"]["min_score"] == 1.0
+        module.service.backend.calls.clear()
 
         # 2. Omitted min_score and min_score=0.0 return identical results and omit min_score from backend payload
         default_resp = client.post(
@@ -7037,6 +7062,53 @@ def test_provenance_tokens_and_compact_hit_include_related_count_and_ordering(mo
     ):
         tokens = module.provenance_tokens("agent", {"source": "codex", "related_to": bad_related})
         assert tokens == ["source: codex"]
+
+
+def test_parse_related_links_normalization_matches_backend(monkeypatch):
+    module = app(monkeypatch)
+
+    links = module.parse_related_links(
+        "agent",
+        {"related_to": ["agent/6", "agent/06", "email/5", "Emails/6"]},
+    )
+    assert links == [
+        {"category": "agent", "id": "6"},
+        {"category": "emails", "id": "6"},
+    ]
+    assert module.provenance_tokens(
+        "agent",
+        {"related_to": ["agent/6", "agent/06", "email/5", "Emails/6"]},
+    ) == ["related: 2"]
+
+    # Integer-valued floats and leading-zero decimal IDs <= 2147483647 normalize and deduplicate.
+    # IDs > 2147483647, string IDs, and rejected malformed/non-integer entries stay consistent.
+    normalized = module.parse_related_links(
+        "agent",
+        {
+            "related_to": [
+                6.0,
+                "06",
+                "agent/6",
+                "002147483647",
+                "2147483647",
+                "02147483648",
+                "mem-4102",
+                "emails/e-99",
+                6.5,
+                float("nan"),
+                float("inf"),
+                True,
+                "a/b/c",
+            ]
+        },
+    )
+    assert normalized == [
+        {"category": "agent", "id": "6"},
+        {"category": "agent", "id": "2147483647"},
+        {"category": "agent", "id": "02147483648"},
+        {"category": "agent", "id": "mem-4102"},
+        {"category": "emails", "id": "e-99"},
+    ]
 
 
 def test_memory_read_returns_compact_provenance_and_links_on_offset_zero_only(monkeypatch):

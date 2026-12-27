@@ -1,5 +1,7 @@
 import asyncio
 import json as json_lib
+import logging
+import re
 import threading
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,6 +10,61 @@ import pytest
 import requests
 
 import reflection_worker as worker
+
+
+@pytest.fixture(autouse=True)
+def _reset_worker_cursor():
+    worker.reset_candidate_cursor()
+    yield
+    worker.reset_candidate_cursor()
+
+
+_RELATED_URL_RE = re.compile(r"/memories/agent/([^/]+)/related$")
+
+
+def _related_ids(value):
+    if isinstance(value, str):
+        value = json_lib.loads(value)
+    return {str(item) for item in value or []}
+
+
+def _related_response(store, url, params=None):
+    match = _RELATED_URL_RE.search(url)
+    assert match, f"Expected /memories/agent/<id>/related URL, got {url}"
+    target_id = match.group(1)
+    params = params or {}
+    limit = int(params.get("limit", 50))
+    include_inactive = str(params.get("include_inactive", "false")).lower() == "true"
+
+    target_row = next((row for row in store if str(row["id"]) == target_id), None)
+    if target_row is None:
+        return _mock_response(404, {"detail": "Memory not found"})
+
+    referenced_by = []
+    for row in sorted(store, key=lambda x: x["id"], reverse=True):
+        if str(row["id"]) == target_id:
+            continue
+        meta = row.get("metadata") or {}
+        if not include_inactive and (meta.get("lifecycle_status") or "active") != "active":
+            continue
+        if target_id in _related_ids(meta.get("related_to")):
+            referenced_by.append({
+                "category": "agent",
+                "id": str(row["id"]),
+                "document": (row.get("document") or "")[: int(params.get("document_limit", 1))],
+                "metadata": dict(meta),
+            })
+
+    return _mock_response(
+        200,
+        {
+            "success": True,
+            "requested": {"category": "agent", "id": target_id},
+            "related_to": [],
+            "referenced_by": referenced_by[:limit],
+            "truncated": len(referenced_by) > limit,
+        },
+    )
 
 
 def test_update_uses_string_id_for_numeric_search_result():
@@ -39,7 +96,8 @@ def test_reflection_is_scoped_and_skips_temporary_or_hidden_rows():
 
 def test_failed_synthesis_store_does_not_mark_inputs():
     rows = [{"id": i, "metadata": {"project": "a"}} for i in range(5)]
-    with (patch.object(worker, "get_memories", return_value=rows),
+    with (patch.object(worker, "get_memories", return_value=(rows, None)),
+          patch.object(worker.http_session, "get", return_value=_mock_response(200, {"referenced_by": [], "truncated": False})),
           patch.object(worker, "synthesize_memories", AsyncMock(return_value="summary")),
           patch.object(worker.http_session, "post") as post):
         post.return_value.raise_for_status.side_effect = requests.HTTPError()
@@ -68,7 +126,7 @@ def test_get_memories_paginates_with_before_id_and_clamps_limit():
         return _mock_response(200, {"memories": [{"id": 10}]})
 
     with patch.object(worker.http_session, "get", side_effect=fake_get):
-        result = worker.get_memories("agent", limit=2)
+        result, _ = worker.get_memories("agent", limit=2)
 
     assert [row["id"] for row in result] == [30, 25, 20, 15, 10]
     assert len(calls) == 3
@@ -83,7 +141,7 @@ def test_get_memories_paginates_with_before_id_and_clamps_limit():
         return _mock_response(200, {"memories": []})
 
     with patch.object(worker.http_session, "get", side_effect=fake_get_clamped):
-        assert worker.get_memories("agent", limit=500) == []
+        assert worker.get_memories("agent", limit=500) == ([], None)
     assert clamped_calls == [{"limit": 250, "include_inactive": "false", "document_max_chars": 1000}]
 
 
@@ -95,7 +153,7 @@ def test_get_memories_stops_on_non_decreasing_id_and_page_cap():
         return _mock_response(200, {"memories": [{"id": 50}, {"id": 50}]})
 
     with patch.object(worker.http_session, "get", side_effect=fake_non_decreasing):
-        rows = worker.get_memories("agent", limit=2, max_pages=10)
+        rows, _ = worker.get_memories("agent", limit=2, max_pages=10)
     assert len(non_decreasing_calls) == 2
     assert len(rows) == 4
 
@@ -107,22 +165,13 @@ def test_get_memories_stops_on_non_decreasing_id_and_page_cap():
         return _mock_response(200, {"memories": [{"id": top}, {"id": top - 1}]})
 
     with patch.object(worker.http_session, "get", side_effect=fake_many_pages):
-        rows = worker.get_memories("agent", limit=2, max_pages=3)
+        rows, _ = worker.get_memories("agent", limit=2, max_pages=3)
     assert len(capped_calls) == 3
     assert len(rows) == 6
 
 
-def test_parse_related_to_handles_json_list_and_malformed_inputs():
-    assert worker.parse_related_to('["1", 2, " 3 "]') == {"1", "2", "3"}
-    assert worker.parse_related_to([10, "20", None, True, {"bad": 1}, "", "  "]) == {"10", "20"}
-    assert worker.parse_related_to("{invalid json") == set()
-    assert worker.parse_related_to('{"not": "a list"}') == set()
-    assert worker.parse_related_to(12345) == set()
-    assert worker.parse_related_to(None) == set()
-
-
 def test_reconciles_related_to_after_503_update_failures_without_duplicate_synthesis():
-    # Pass 1: 5 unreflected rows -> /remember succeeds, /update fails with 503 on rows 2, 3, 4.
+    # Pass 1: 5 unreflected rows -> /remember succeeds, /update fails with 503 on all 5 rows.
     store = [
         {"id": i, "document": f"note {i}", "metadata": {"project": "alpha"}}
         for i in range(5, 0, -1)
@@ -133,6 +182,8 @@ def test_reconciles_related_to_after_503_update_failures_without_duplicate_synth
     fail_update_on_pass_1 = True
 
     def fake_get(url, params=None, headers=None, timeout=30):
+        if _RELATED_URL_RE.search(url):
+            return _related_response(store, url, params)
         before_id = params.get("before_id")
         limit = params["limit"]
         rows = [
@@ -172,15 +223,18 @@ def test_reconciles_related_to_after_503_update_failures_without_duplicate_synth
         assert synth_mock.await_count == 1
         assert set(update_attempts) == {1, 2, 3, 4, 5}
 
-        # Pass 2: /update recovers; worker must backfill rows 1, 2, 3 and NOT re-synthesize.
+        # Pass 2: /update recovers and 2 new alpha notes arrive, making alpha eligible again.
+        # Worker must backfill rows 1, 2, 3 via /related and NOT re-synthesize (only 2 new rows remain).
         fail_update_on_pass_1 = False
+        store.append({"id": 6, "document": "note 6", "metadata": {"project": "alpha"}})
+        store.append({"id": 7, "document": "note 7", "metadata": {"project": "alpha"}})
         update_attempts.clear()
         asyncio.run(worker.reflection_pass())
         assert len(remember_calls) == 1
         assert synth_mock.await_count == 1
         assert set(update_attempts) == {1, 2, 3}
 
-        # Pass 3: everything is reflected; no further /remember or /update calls.
+        # Pass 3: only 2 unreflected rows remain (< MIN_REFLECTION_GROUP_SIZE); no further /remember or /update calls.
         update_attempts.clear()
         asyncio.run(worker.reflection_pass())
         assert len(remember_calls) == 1
@@ -207,7 +261,8 @@ def test_http_404_on_update_continues_remaining_rows_and_other_projects():
             return _mock_response(200, {"success": True})
         raise AssertionError(f"Unexpected URL {url}")
 
-    with (patch.object(worker, "get_memories", return_value=rows),
+    with (patch.object(worker, "get_memories", return_value=(rows, None)),
+          patch.object(worker.http_session, "get", return_value=_mock_response(200, {"referenced_by": [], "truncated": False})),
           patch.object(worker, "synthesize_memories", AsyncMock(return_value="summary")),
           patch.object(worker.http_session, "post", side_effect=fake_post)):
         asyncio.run(worker.reflection_pass())
@@ -240,7 +295,8 @@ def test_reflection_pass_chunks_large_groups_and_respects_minimum():
             return _mock_response(200, {"success": True})
         raise AssertionError(f"Unexpected URL {url}")
 
-    with (patch.object(worker, "get_memories", return_value=rows),
+    with (patch.object(worker, "get_memories", return_value=(rows, None)),
+          patch.object(worker.http_session, "get", return_value=_mock_response(200, {"referenced_by": [], "truncated": False})),
           patch.object(worker, "synthesize_memories", side_effect=fake_synthesize),
           patch.object(worker.http_session, "post", side_effect=fake_post)):
         asyncio.run(worker.reflection_pass())
@@ -267,12 +323,16 @@ def test_reflection_pass_drains_older_unreflected_rows_across_pages():
             for i in range(5, 0, -1)
         ]
     )
-    get_calls = []
+    list_calls = []
+    related_calls = []
     remember_calls = []
     updated_ids = []
 
     def fake_get(url, params=None, headers=None, timeout=30):
-        get_calls.append(dict(params or {}))
+        if _RELATED_URL_RE.search(url):
+            related_calls.append((url, dict(params or {})))
+            return _related_response(store, url, params)
+        list_calls.append(dict(params or {}))
         before_id = params.get("before_id")
         limit = params["limit"]
         page = [
@@ -294,7 +354,7 @@ def test_reflection_pass_drains_older_unreflected_rows_across_pages():
           patch.object(worker, "synthesize_memories", AsyncMock(return_value="older summary"))):
         asyncio.run(worker.reflection_pass())
 
-    assert len(get_calls) == 4
+    assert len(list_calls) == 2
     expected_candidate_params = {
         "limit": 250,
         "include_inactive": "false",
@@ -304,16 +364,11 @@ def test_reflection_pass_drains_older_unreflected_rows_across_pages():
         "exclude_retention": "ephemeral",
         "has_scope": "true",
     }
-    expected_synthesis_params = {
-        "limit": 250,
-        "include_inactive": "false",
-        "document_max_chars": 1,
-        "source": "reflection_worker",
-    }
-    assert get_calls[0] == expected_candidate_params
-    assert get_calls[1] == {**expected_candidate_params, "before_id": 16}
-    assert get_calls[2] == expected_synthesis_params
-    assert get_calls[3] == {**expected_synthesis_params, "before_id": 16}
+    assert list_calls[0] == expected_candidate_params
+    assert list_calls[1] == {**expected_candidate_params, "before_id": 16}
+    assert len(related_calls) == 5
+    for _, params in related_calls:
+        assert params == {"categories": "agent", "limit": 50, "document_limit": 1, "include_inactive": "false"}
     assert len(remember_calls) == 1
     assert remember_calls[0]["related_to"] == ["5", "4", "3", "2", "1"]
     assert set(updated_ids) == {5, 4, 3, 2, 1}
@@ -349,8 +404,10 @@ def _filter_aware_page(store, params):
         if exclude_retention is not None and meta.get("retention") == exclude_retention:
             continue
         if has_scope is not None:
-            scope_val = meta.get("project") or meta.get("repo") or meta.get("repository")
-            is_scoped = bool(scope_val and str(scope_val).strip())
+            is_scoped = any(
+                meta.get(key) is not None and str(meta.get(key)).strip()
+                for key in ("project", "repo", "repository")
+            )
             if str(has_scope).lower() == "true" and not is_scoped:
                 continue
             if str(has_scope).lower() == "false" and is_scoped:
@@ -400,13 +457,17 @@ def test_reconciles_related_to_after_503_with_filter_aware_backend():
         for i in range(5, 0, -1)
     ]
     next_id = 100
-    get_calls = []
+    list_calls = []
+    related_calls = []
     remember_calls = []
     update_attempts = []
     fail_update_on_pass_1 = True
 
     def fake_get(url, params=None, headers=None, timeout=30):
-        get_calls.append(dict(params or {}))
+        if _RELATED_URL_RE.search(url):
+            related_calls.append((url, dict(params or {})))
+            return _related_response(store, url, params)
+        list_calls.append(dict(params or {}))
         return _mock_response(200, {"memories": _filter_aware_page(store, params or {})})
 
     def fake_post(url, json=None, headers=None, timeout=30):
@@ -421,7 +482,7 @@ def test_reconciles_related_to_after_503_with_filter_aware_backend():
         if url.endswith("/update"):
             row_id = int(json["id"])
             update_attempts.append(row_id)
-            if fail_update_on_pass_1 and row_id in {1, 2, 3}:
+            if fail_update_on_pass_1:
                 return _mock_response(503, {"detail": "transient error"})
             for row in store:
                 if row["id"] == row_id:
@@ -434,39 +495,40 @@ def test_reconciles_related_to_after_503_with_filter_aware_backend():
     with (patch.object(worker.http_session, "get", side_effect=fake_get),
           patch.object(worker.http_session, "post", side_effect=fake_post),
           patch.object(worker, "synthesize_memories", synth_mock)):
-        # Pass 1: synthesizes 5 rows, /update fails with 503 on 1, 2, 3.
+        # Pass 1: synthesizes 5 rows, /update fails with 503 on all 5 rows.
         asyncio.run(worker.reflection_pass())
         assert len(remember_calls) == 1
         assert synth_mock.await_count == 1
         assert set(update_attempts) == {1, 2, 3, 4, 5}
-        assert len(get_calls) == 2
-        assert get_calls[0]["reflected"] == "false"
-        assert get_calls[0]["exclude_source"] == "reflection_worker"
-        assert get_calls[0]["exclude_retention"] == "ephemeral"
-        assert get_calls[0]["document_max_chars"] == 1000
-        assert get_calls[1]["source"] == "reflection_worker"
-        assert get_calls[1]["document_max_chars"] == 1
+        assert len(list_calls) == 1
+        assert list_calls[0]["reflected"] == "false"
+        assert list_calls[0]["exclude_source"] == "reflection_worker"
+        assert list_calls[0]["exclude_retention"] == "ephemeral"
+        assert list_calls[0]["document_max_chars"] == 1000
+        assert len(related_calls) == 5
 
-        # Pass 2: fetches only unreflected 1, 2, 3 and synthesis metadata, backfills without re-synthesizing.
+        # Pass 2: /update recovers; worker checks /related for the 5 unreflected rows, backfills without re-synthesizing.
         fail_update_on_pass_1 = False
         update_attempts.clear()
-        get_calls.clear()
+        list_calls.clear()
+        related_calls.clear()
         asyncio.run(worker.reflection_pass())
         assert len(remember_calls) == 1
         assert synth_mock.await_count == 1
-        assert set(update_attempts) == {1, 2, 3}
-        assert len(get_calls) == 2
-        assert get_calls[1]["source"] == "reflection_worker"
-        assert get_calls[1]["document_max_chars"] == 1
+        assert set(update_attempts) == {1, 2, 3, 4, 5}
+        assert len(list_calls) == 1
+        assert len(related_calls) == 5
 
-        # Pass 3: no unreflected candidates -> returns early and skips synthesis fetch.
+        # Pass 3: no unreflected candidates -> returns early and skips /related lookups.
         update_attempts.clear()
-        get_calls.clear()
+        list_calls.clear()
+        related_calls.clear()
         asyncio.run(worker.reflection_pass())
         assert len(remember_calls) == 1
         assert update_attempts == []
-        assert len(get_calls) == 1
-        assert get_calls[0]["reflected"] == "false"
+        assert len(list_calls) == 1
+        assert list_calls[0]["reflected"] == "false"
+        assert related_calls == []
 
 
 def test_reflection_pass_requests_single_candidate_page_on_500_reflected_and_5_unreflected():
@@ -480,12 +542,16 @@ def test_reflection_pass_requests_single_candidate_page_on_500_reflected_and_5_u
             for i in range(5, 0, -1)
         ]
     )
-    get_calls = []
+    list_calls = []
+    related_calls = []
     remember_calls = []
     updated_ids = []
 
     def fake_get(url, params=None, headers=None, timeout=30):
-        get_calls.append(dict(params or {}))
+        if _RELATED_URL_RE.search(url):
+            related_calls.append((url, dict(params or {})))
+            return _related_response(store, url, params)
+        list_calls.append(dict(params or {}))
         return _mock_response(200, {"memories": _filter_aware_page(store, params or {})})
 
     def fake_post(url, json=None, headers=None, timeout=30):
@@ -502,10 +568,8 @@ def test_reflection_pass_requests_single_candidate_page_on_500_reflected_and_5_u
           patch.object(worker, "synthesize_memories", AsyncMock(return_value="summary"))):
         asyncio.run(worker.reflection_pass())
 
-    candidate_calls = [call for call in get_calls if call.get("reflected") == "false"]
-    synthesis_calls = [call for call in get_calls if call.get("source") == "reflection_worker"]
-    assert len(candidate_calls) == 1
-    assert len(synthesis_calls) == 1
+    assert len(list_calls) == 1
+    assert len(related_calls) == 5
     assert len(remember_calls) == 1
     assert remember_calls[0]["related_to"] == ["5", "4", "3", "2", "1"]
     assert set(updated_ids) == {5, 4, 3, 2, 1}
@@ -515,7 +579,9 @@ def test_reflection_pass_requests_single_candidate_page_on_500_reflected_and_5_u
 def test_reflection_bounds_synthesis_calls_per_pass():
     rows = [{"id": i, "metadata": {"project": "hub"}} for i in range(300)]
     synth = AsyncMock(return_value=None)
-    with patch.object(worker, "get_memories", return_value=rows), patch.object(worker, "synthesize_memories", synth):
+    with (patch.object(worker, "get_memories", return_value=(rows, None)),
+          patch.object(worker.http_session, "get", return_value=_mock_response(200, {"referenced_by": [], "truncated": False})),
+          patch.object(worker, "synthesize_memories", synth)):
         asyncio.run(worker.reflection_pass())
     assert synth.await_count == worker.MAX_SYNTHESIS_BATCHES_PER_PASS
 
@@ -584,11 +650,11 @@ def test_reflection_pass_aborts_on_503_during_synthesis_dedup_page_1():
 
     def fake_get(url, params=None, headers=None, timeout=30):
         params = params or {}
+        if _RELATED_URL_RE.search(url):
+            return _mock_response(503, {"detail": "service unavailable"})
         if params.get("reflected") == "false":
             return _mock_response(200, {"memories": candidates})
-        if params.get("source") == "reflection_worker":
-            return _mock_response(503, {"detail": "service unavailable"})
-        raise AssertionError(f"Unexpected params {params}")
+        raise AssertionError(f"Unexpected GET {url} {params}")
 
     synth_mock = AsyncMock(return_value="duplicate synthesis")
     with (
@@ -604,46 +670,43 @@ def test_reflection_pass_aborts_on_503_during_synthesis_dedup_page_1():
     post_mock.assert_not_called()
 
 
-def test_reflection_pass_aborts_on_503_during_synthesis_dedup_page_2():
-    candidates = [
-        {"id": i, "document": f"note {i}", "metadata": {"project": "alpha"}}
-        for i in range(5, 0, -1)
-    ]
-    synthesis_page_1 = [
-        {
-            "id": i,
-            "document": "s",
-            "metadata": {"source": "reflection_worker", "related_to": '["999"]'},
-        }
-        for i in range(500, 500 - worker.MEMORY_PAGE_SIZE, -1)
-    ]
-    synthesis_calls = []
+@pytest.mark.parametrize(
+    "failure",
+    [_mock_response(500), _mock_response(422), requests.Timeout("slow lookup")],
+    ids=["500", "422", "timeout"],
+)
+# 1 is alone in the trailing lookup chunk; 11 is in the middle of the first.
+@pytest.mark.parametrize("poison_id", [11, 1])
+def test_one_failing_related_lookup_does_not_block_the_pass(failure, poison_id):
+    worker.candidate_before_id = 9000
+    rows = [{"id": i, "document": f"note {i}", "metadata": {"project": "alpha"}} for i in range(21, 0, -1)]
+    looked_up = []
 
     def fake_get(url, params=None, headers=None, timeout=30):
-        params = params or {}
-        if params.get("reflected") == "false":
-            return _mock_response(200, {"memories": candidates})
-        if params.get("source") == "reflection_worker":
-            synthesis_calls.append(dict(params))
-            if len(synthesis_calls) == 1:
-                return _mock_response(200, {"memories": synthesis_page_1})
-            return _mock_response(503, {"detail": "service unavailable"})
-        raise AssertionError(f"Unexpected params {params}")
+        match = _RELATED_URL_RE.search(url)
+        if not match:
+            return _mock_response(200, {"memories": rows})
+        looked_up.append(int(match.group(1)))
+        if looked_up[-1] != poison_id:
+            return _mock_response(200, {"referenced_by": [], "truncated": False})
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
 
-    synth_mock = AsyncMock(return_value="duplicate synthesis")
+    store = MagicMock()
     with (
         patch.object(worker.http_session, "get", side_effect=fake_get),
-        patch.object(worker.http_session, "post") as post_mock,
-        patch.object(worker, "synthesize_memories", synth_mock),
+        patch.object(worker, "synthesize_memories", AsyncMock(return_value="summary")),
+        patch.object(worker, "store_reflection", store),
+        patch.object(worker, "mark_memories_reflected", AsyncMock()),
     ):
-        with pytest.raises(requests.HTTPError) as exc_info:
-            asyncio.run(worker.reflection_pass())
+        asyncio.run(worker.reflection_pass())
 
-    assert exc_info.value.response.status_code == 503
-    assert len(synthesis_calls) == 2
-    assert synthesis_calls[1]["before_id"] == 500 - worker.MEMORY_PAGE_SIZE + 1
-    assert synth_mock.await_count == 0
-    post_mock.assert_not_called()
+    assert poison_id in looked_up
+    store.assert_called_once()
+    assert str(poison_id) not in store.call_args.args[1]
+    assert len(store.call_args.args[1]) == 20
+    assert worker.candidate_before_id is None
 
 
 def test_all_http_calls_reuse_pooled_session_without_top_level_requests(monkeypatch):
@@ -661,8 +724,8 @@ def test_all_http_calls_reuse_pooled_session_without_top_level_requests(monkeypa
 
         def fake_get(url, params=None, headers=None, timeout=30):
             get_calls.append((url, dict(params or {})))
-            if params and params.get("source") == "reflection_worker":
-                return _mock_response(200, {"memories": []})
+            if _RELATED_URL_RE.search(url):
+                return _mock_response(200, {"referenced_by": [], "truncated": False})
             return _mock_response(
                 200,
                 {
@@ -688,7 +751,7 @@ def test_all_http_calls_reuse_pooled_session_without_top_level_requests(monkeypa
         ):
             asyncio.run(worker.reflection_pass())
 
-        assert len(get_calls) == 2
+        assert len(get_calls) == 6
         assert any(url.endswith("/chat/completions") for url in post_calls)
         assert any(url.endswith("/remember") for url in post_calls)
         assert sum(1 for url in post_calls if url.endswith("/update")) == 5
@@ -730,24 +793,23 @@ def test_reflection_pass_backfill_respects_configured_concurrency_cap(monkeypatc
         {"id": i, "document": f"doc {i}", "metadata": {"project": "alpha"}}
         for i in range(1, 13)
     ]
-    synthesis_rows = [
-        {
-            "id": 999,
-            "document": "s",
-            "metadata": {
-                "source": "reflection_worker",
-                "related_to": json_lib.dumps([str(i) for i in range(1, 13)]),
-            },
-        }
-    ]
+    synthesis_row = {
+        "id": 999,
+        "document": "s",
+        "metadata": {
+            "source": "reflection_worker",
+            "related_to": json_lib.dumps([str(i) for i in range(1, 13)]),
+        },
+    }
+    store = candidates + [synthesis_row]
     in_flight = 0
     max_in_flight = 0
     updated_ids = []
     lock = threading.Lock()
 
     def fake_get(url, params=None, headers=None, timeout=30):
-        if params and params.get("source") == "reflection_worker":
-            return _mock_response(200, {"memories": synthesis_rows})
+        if _RELATED_URL_RE.search(url):
+            return _related_response(store, url, params)
         return _mock_response(200, {"memories": candidates})
 
     def fake_post(url, json=None, headers=None, timeout=30):
@@ -852,7 +914,7 @@ def test_worker_loop_closes_http_session_on_shutdown():
 
 
 def test_reflection_pass_skips_unscoped_notes_and_bounds_page_scans():
-    # Only unscoped notes exist -> has_scope="true" returns empty on page 1 and skips synthesis_rows fetch.
+    # Only unscoped notes exist -> has_scope="true" returns empty on page 1 and skips /related lookups.
     unscoped_store = [
         {"id": i, "document": f"personal note {i}", "metadata": {"kind": "note"}}
         for i in range(600, 0, -1)
@@ -869,7 +931,8 @@ def test_reflection_pass_skips_unscoped_notes_and_bounds_page_scans():
     assert len(get_calls) == 1
     assert get_calls[0]["has_scope"] == "true"
 
-    # Large store of scoped unreflected notes + historical reflections -> bounded to MAX_CANDIDATE_PAGES + MAX_SYNTHESIS_DEDUP_PAGES.
+    # Large store of scoped unreflected notes (all < MIN_REFLECTION_GROUP_SIZE in window) + historical reflections
+    # -> bounded to MAX_CANDIDATE_PAGES with zero global synthesis list scans and zero /related calls.
     large_store = (
         [
             {"id": 10000 + i, "document": f"note {i}", "metadata": {"project": f"proj-{i % 300}"}}
@@ -883,7 +946,9 @@ def test_reflection_pass_skips_unscoped_notes_and_bounds_page_scans():
     bounded_calls = []
 
     def fake_get_large(url, params=None, headers=None, timeout=30):
-        bounded_calls.append(dict(params or {}))
+        bounded_calls.append((url, dict(params or {})))
+        if _RELATED_URL_RE.search(url):
+            return _related_response(large_store, url, params)
         return _mock_response(200, {"memories": _filter_aware_page(large_store, params or {})})
 
     with (
@@ -892,9 +957,397 @@ def test_reflection_pass_skips_unscoped_notes_and_bounds_page_scans():
     ):
         asyncio.run(worker.reflection_pass())
 
-    candidate_calls = [c for c in bounded_calls if c.get("reflected") == "false"]
-    synthesis_calls = [c for c in bounded_calls if c.get("source") == "reflection_worker"]
+    candidate_calls = [p for _, p in bounded_calls if p.get("reflected") == "false"]
+    synthesis_calls = [p for _, p in bounded_calls if p.get("source") == "reflection_worker"]
+    related_calls = [url for url, _ in bounded_calls if _RELATED_URL_RE.search(url)]
     assert len(candidate_calls) == worker.MAX_CANDIDATE_PAGES
-    assert len(synthesis_calls) == worker.MAX_SYNTHESIS_DEDUP_PAGES
+    assert synthesis_calls == []
+    assert related_calls == []
+    assert worker.candidate_before_id == 10500
 
 
+def test_get_memories_accepts_before_id_and_returns_next_cursor():
+    store = [{"id": i} for i in range(10, 0, -1)]
+    calls = []
+
+    def fake_get(url, params=None, headers=None, timeout=30):
+        params = dict(params or {})
+        calls.append(params)
+        before_id = params.get("before_id")
+        limit = params["limit"]
+        page = [row for row in store if before_id is None or row["id"] < before_id][:limit]
+        return _mock_response(200, {"memories": page})
+
+    with patch.object(worker.http_session, "get", side_effect=fake_get):
+        rows1, cursor1 = worker.get_memories("agent", limit=2, max_pages=2)
+        rows2, cursor2 = worker.get_memories("agent", limit=2, max_pages=2, before_id=cursor1)
+        rows3, cursor3 = worker.get_memories("agent", limit=2, max_pages=2, before_id=cursor2)
+
+    assert [r["id"] for r in rows1] == [10, 9, 8, 7]
+    assert cursor1 == 7
+    assert [r["id"] for r in rows2] == [6, 5, 4, 3]
+    assert cursor2 == 3
+    assert [r["id"] for r in rows3] == [2, 1]
+    assert cursor3 is None
+    assert "before_id" not in calls[0]
+    assert calls[2]["before_id"] == 7
+    assert calls[4]["before_id"] == 3
+
+
+def test_rolling_cursor_reflects_older_alpha_behind_1000_small_scope_rows_and_wraps():
+    # 1,000 newer small-scope rows (each project has 4 rows < MIN_REFLECTION_GROUP_SIZE)
+    # ahead of 10 older eligible alpha rows (ids 10..1).
+    store = (
+        [
+            {"id": 1000 + i, "document": f"small {i}", "metadata": {"project": f"tiny-{i // 4}"}}
+            for i in range(1000, 0, -1)
+        ]
+        + [
+            {"id": i, "document": f"alpha {i}", "metadata": {"project": "alpha"}}
+            for i in range(10, 0, -1)
+        ]
+    )
+    next_id = 5000
+    pass_candidate_calls = []
+    pass_related_calls = []
+    remember_calls = []
+    updated_ids = []
+
+    def fake_get(url, params=None, headers=None, timeout=30):
+        if _RELATED_URL_RE.search(url):
+            pass_related_calls[-1].append((url, dict(params or {})))
+            return _related_response(store, url, params)
+        pass_candidate_calls[-1].append(dict(params or {}))
+        return _mock_response(200, {"memories": _filter_aware_page(store, params or {})})
+
+    def fake_post(url, json=None, headers=None, timeout=30):
+        nonlocal next_id
+        if url.endswith("/remember"):
+            remember_calls.append(json)
+            meta = dict(json["metadata"])
+            meta["related_to"] = json_lib.dumps(json["related_to"])
+            store.append({"id": next_id, "document": json["content"], "metadata": meta})
+            next_id += 1
+            return _mock_response(200, {"success": True})
+        if url.endswith("/update"):
+            row_id = int(json["id"])
+            updated_ids.append(row_id)
+            for row in store:
+                if row["id"] == row_id:
+                    row["metadata"].update(json["metadata"])
+                    return _mock_response(200, {"success": True})
+            return _mock_response(404, {"detail": "Memory not found"})
+        raise AssertionError(f"Unexpected URL {url}")
+
+    with (
+        patch.object(worker.http_session, "get", side_effect=fake_get),
+        patch.object(worker.http_session, "post", side_effect=fake_post),
+        patch.object(worker, "synthesize_memories", AsyncMock(return_value="alpha summary")),
+    ):
+        # Pass 1: scans top 1,000 small-scope rows (ids 2000..1001), hits page cap -> cursor advances to 1001.
+        pass_candidate_calls.append([])
+        pass_related_calls.append([])
+        asyncio.run(worker.reflection_pass())
+        assert len(pass_candidate_calls[0]) == worker.MAX_CANDIDATE_PAGES
+        assert "before_id" not in pass_candidate_calls[0][0]
+        assert pass_related_calls[0] == []
+        assert remember_calls == []
+        assert worker.candidate_before_id == 1001
+
+        # Pass 2: resumes at before_id=1001, finds all 10 alpha rows (ids 10..1), reflects them, and wraps cursor to None.
+        pass_candidate_calls.append([])
+        pass_related_calls.append([])
+        asyncio.run(worker.reflection_pass())
+        assert len(pass_candidate_calls[1]) == 1
+        assert pass_candidate_calls[1][0]["before_id"] == 1001
+        assert len(pass_related_calls[1]) == 10
+        assert len(remember_calls) == 1
+        assert remember_calls[0]["metadata"]["project"] == "alpha"
+        assert set(remember_calls[0]["related_to"]) == {str(i) for i in range(1, 11)}
+        assert set(updated_ids) == set(range(1, 11))
+        assert worker.candidate_before_id is None
+
+        # Pass 3: wraps back to newest rows (no before_id on first page).
+        pass_candidate_calls.append([])
+        pass_related_calls.append([])
+        asyncio.run(worker.reflection_pass())
+        assert len(pass_candidate_calls[2]) == worker.MAX_CANDIDATE_PAGES
+        assert "before_id" not in pass_candidate_calls[2][0]
+
+
+def test_restart_recovery_deduplicates_behind_more_than_500_newer_syntheses():
+    # 5 unmarked beta memories (ids 5..1) whose synthesis (id 100) sits behind 600 newer syntheses (ids 700..101).
+    store = (
+        [
+            {"id": i, "document": f"beta {i}", "metadata": {"project": "beta"}}
+            for i in range(5, 0, -1)
+        ]
+        + [
+            {
+                "id": 100,
+                "document": "beta synthesis",
+                "metadata": {
+                    "kind": "synthesis",
+                    "source": "reflection_worker",
+                    "project": "beta",
+                    "related_to": json_lib.dumps(["5", "4", "3", "2", "1"]),
+                },
+            }
+        ]
+        + [
+            {
+                "id": 100 + i,
+                "document": f"newer synth {i}",
+                "metadata": {
+                    "kind": "synthesis",
+                    "source": "reflection_worker",
+                    "project": "other",
+                    "related_to": json_lib.dumps([str(10000 + i)]),
+                },
+            }
+            for i in range(1, 601)
+        ]
+    )
+    list_calls = []
+    related_calls = []
+    remember_calls = []
+    updated_ids = []
+
+    def fake_get(url, params=None, headers=None, timeout=30):
+        if _RELATED_URL_RE.search(url):
+            related_calls.append((url, dict(params or {})))
+            return _related_response(store, url, params)
+        list_calls.append(dict(params or {}))
+        return _mock_response(200, {"memories": _filter_aware_page(store, params or {})})
+
+    def fake_post(url, json=None, headers=None, timeout=30):
+        if url.endswith("/remember"):
+            remember_calls.append(json)
+            return _mock_response(200, {"success": True})
+        if url.endswith("/update"):
+            row_id = int(json["id"])
+            updated_ids.append(row_id)
+            for row in store:
+                if row["id"] == row_id:
+                    row["metadata"].update(json["metadata"])
+                    return _mock_response(200, {"success": True})
+            return _mock_response(404, {"detail": "Memory not found"})
+        raise AssertionError(f"Unexpected URL {url}")
+
+    synth_mock = AsyncMock(return_value="duplicate synthesis")
+    with (
+        patch.object(worker.http_session, "get", side_effect=fake_get),
+        patch.object(worker.http_session, "post", side_effect=fake_post),
+        patch.object(worker, "synthesize_memories", synth_mock),
+    ):
+        asyncio.run(worker.reflection_pass())
+
+    assert all(call.get("source") != "reflection_worker" for call in list_calls)
+    assert len(related_calls) == 5
+    assert synth_mock.await_count == 0
+    assert remember_calls == []
+    assert set(updated_ids) == {1, 2, 3, 4, 5}
+
+
+def test_whitespace_project_falls_back_to_repo_and_repository_consistently():
+    store = [
+        {"id": i, "document": f"gamma {i}", "metadata": {"project": "   ", "repo": "gamma"}}
+        for i in range(5, 0, -1)
+    ]
+    remember_calls = []
+    updated_ids = []
+
+    def fake_get(url, params=None, headers=None, timeout=30):
+        if _RELATED_URL_RE.search(url):
+            return _related_response(store, url, params)
+        return _mock_response(200, {"memories": _filter_aware_page(store, params or {})})
+
+    def fake_post(url, json=None, headers=None, timeout=30):
+        if url.endswith("/remember"):
+            remember_calls.append(json)
+            return _mock_response(200, {"success": True})
+        if url.endswith("/update"):
+            updated_ids.append(int(json["id"]))
+            return _mock_response(200, {"success": True})
+        raise AssertionError(f"Unexpected URL {url}")
+
+    with (
+        patch.object(worker.http_session, "get", side_effect=fake_get),
+        patch.object(worker.http_session, "post", side_effect=fake_post),
+        patch.object(worker, "synthesize_memories", AsyncMock(return_value="gamma summary")),
+    ):
+        asyncio.run(worker.reflection_pass())
+
+    assert len(remember_calls) == 1
+    assert remember_calls[0]["metadata"]["project"] == "gamma"
+    assert set(remember_calls[0]["related_to"]) == {"5", "4", "3", "2", "1"}
+    assert set(updated_ids) == {1, 2, 3, 4, 5}
+
+    # Verify fallback order and whitespace trimming directly in reflection_groups().
+    rows = [
+        {"id": 1, "metadata": {"project": "   ", "repo": "  ", "repository": " delta "}},
+        {"id": 2, "metadata": {"project": " delta "}},
+        {"id": 3, "metadata": {"project": "   ", "repo": "   ", "repository": ""}},
+    ]
+    groups = worker.reflection_groups(rows)
+    assert list(groups.keys()) == ["delta"]
+    assert [row["id"] for row in groups["delta"]] == [1, 2]
+
+
+def test_truncated_related_response_skips_conservatively_and_logs_warning(caplog):
+    candidates = [
+        {"id": i, "document": f"doc {i}", "metadata": {"project": "alpha"}}
+        for i in range(6, 0, -1)
+    ]
+    remember_calls = []
+    updated_ids = []
+
+    def fake_get(url, params=None, headers=None, timeout=30):
+        match = _RELATED_URL_RE.search(url)
+        if match:
+            mem_id = int(match.group(1))
+            if mem_id == 6:
+                # Truncated WITHOUT reflection_worker entry -> conservative skip + warning.
+                return _mock_response(200, {"referenced_by": [{"id": "99", "metadata": {"source": "agent_cli"}}], "truncated": True})
+            if mem_id == 5:
+                # Truncated WITH active reflection_worker entry -> backfill reflected=true.
+                return _mock_response(200, {"referenced_by": [{"id": "98", "metadata": {"source": "reflection_worker"}}], "truncated": True})
+            return _mock_response(200, {"referenced_by": [], "truncated": False})
+        return _mock_response(200, {"memories": candidates})
+
+    def fake_post(url, json=None, headers=None, timeout=30):
+        if url.endswith("/remember"):
+            remember_calls.append(json)
+            return _mock_response(200, {"success": True})
+        if url.endswith("/update"):
+            updated_ids.append(int(json["id"]))
+            return _mock_response(200, {"success": True})
+        raise AssertionError(f"Unexpected URL {url}")
+
+    synth_mock = AsyncMock(return_value="should not run")
+    with (
+        caplog.at_level(logging.WARNING, logger=worker.logger.name),
+        patch.object(worker.http_session, "get", side_effect=fake_get),
+        patch.object(worker.http_session, "post", side_effect=fake_post),
+        patch.object(worker, "synthesize_memories", synth_mock),
+    ):
+        asyncio.run(worker.reflection_pass())
+
+    # 1 skipped (id 6), 1 backfilled (id 5), only 4 unreflected remain (< 5) -> no synthesis.
+    assert synth_mock.await_count == 0
+    assert remember_calls == []
+    assert updated_ids == [5]
+    assert any("truncated" in rec.message.lower() and "6" in rec.message for rec in caplog.records)
+
+
+def test_http_404_on_related_skips_missing_memory_without_aborting_pass():
+    candidates = [
+        {"id": i, "document": f"doc {i}", "metadata": {"project": "alpha"}}
+        for i in range(6, 0, -1)
+    ]
+    remember_calls = []
+    updated_ids = []
+
+    def fake_get(url, params=None, headers=None, timeout=30):
+        match = _RELATED_URL_RE.search(url)
+        if match:
+            if match.group(1) == "6":
+                return _mock_response(404, {"detail": "Memory not found"})
+            return _mock_response(200, {"referenced_by": [], "truncated": False})
+        return _mock_response(200, {"memories": candidates})
+
+    def fake_post(url, json=None, headers=None, timeout=30):
+        if url.endswith("/remember"):
+            remember_calls.append(json)
+            return _mock_response(200, {"success": True})
+        if url.endswith("/update"):
+            updated_ids.append(int(json["id"]))
+            return _mock_response(200, {"success": True})
+        raise AssertionError(f"Unexpected URL {url}")
+
+    with (
+        patch.object(worker.http_session, "get", side_effect=fake_get),
+        patch.object(worker.http_session, "post", side_effect=fake_post),
+        patch.object(worker, "synthesize_memories", AsyncMock(return_value="alpha summary")),
+    ):
+        asyncio.run(worker.reflection_pass())
+
+    assert len(remember_calls) == 1
+    assert remember_calls[0]["related_to"] == ["5", "4", "3", "2", "1"]
+    assert set(updated_ids) == {5, 4, 3, 2, 1}
+
+
+def test_check_memories_synthesis_status_enforces_concurrency_cap():
+    cap = 3
+    in_flight = 0
+    max_in_flight = 0
+    lock = threading.Lock()
+
+    def fake_get(url, params=None, headers=None, timeout=30):
+        nonlocal in_flight, max_in_flight
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        time.sleep(0.025)
+        with lock:
+            in_flight -= 1
+        return _mock_response(200, {"referenced_by": [], "truncated": False})
+
+    with patch.object(worker.http_session, "get", side_effect=fake_get):
+        statuses = asyncio.run(worker.check_memories_synthesis_status(range(1, 13), concurrency=cap))
+
+    assert statuses == ["unreflected"] * 12
+    assert 1 < max_in_flight <= cap
+
+
+def test_rolling_cursor_preserved_when_related_lookup_fails_with_503():
+    worker.candidate_before_id = 500
+    candidates = [
+        {"id": i, "document": f"doc {i}", "metadata": {"project": "alpha"}}
+        for i in range(499, 494, -1)
+    ]
+
+    def fake_get(url, params=None, headers=None, timeout=30):
+        if _RELATED_URL_RE.search(url):
+            return _mock_response(503, {"detail": "service unavailable"})
+        return _mock_response(200, {"memories": candidates})
+
+    with patch.object(worker.http_session, "get", side_effect=fake_get):
+        with pytest.raises(requests.HTTPError):
+            asyncio.run(worker.reflection_pass())
+
+    assert worker.candidate_before_id == 500
+
+
+
+
+@pytest.mark.parametrize(
+    "total, synthesized, batches, lookups",
+    [
+        (200, set(), [20] * 5, 100),
+        # Already-synthesized rows in one chunk are topped up from the next.
+        (45, set(range(30, 46)), [20, 9], 45),
+        (23, {23}, [20], 23),
+    ],
+    ids=["budget", "partial-chunks", "short-remainder"],
+)
+def test_related_lookups_stop_when_synthesis_budget_is_used(total, synthesized, batches, lookups):
+    rows = [{"id": i, "metadata": {"project": "alpha"}} for i in range(total, 0, -1)]
+    looked_up = []
+
+    def status(memory_id):
+        looked_up.append(memory_id)
+        return "synthesized" if memory_id in synthesized else "unreflected"
+
+    store = MagicMock()
+    with (
+        patch.object(worker, "get_memories", return_value=(rows, None)),
+        patch.object(worker, "check_memory_synthesis_status", side_effect=status),
+        patch.object(worker, "synthesize_memories", AsyncMock(return_value="summary")),
+        patch.object(worker, "store_reflection", store),
+        patch.object(worker, "mark_memories_reflected", AsyncMock()),
+    ):
+        asyncio.run(worker.reflection_pass())
+
+    assert [len(call.args[1]) for call in store.call_args_list] == batches
+    assert len(looked_up) == lookups
