@@ -603,11 +603,21 @@ function explicitProjectOption(override) {
   return trimmed;
 }
 
-function recallProject(profile, hasExplicitCategories, override) {
+function hasExplicitProjectFilter(parsedMetadata, parsedFilters) {
+  if (parsedMetadata && Object.keys(parsedMetadata).some((key) => key.toLowerCase() === "project")) {
+    return true;
+  }
+  if (Array.isArray(parsedFilters) && parsedFilters.some((entry) => entry?.key?.toLowerCase() === "project")) {
+    return true;
+  }
+  return false;
+}
+
+function recallProject(profile, hasExplicitCategories, override, explicitProjectFilter = false) {
   if (override !== undefined) return explicitProjectOption(override);
   const project = configuredProject();
   if (project !== undefined) return project || undefined;
-  if (profile !== "coding" || hasExplicitCategories) return undefined;
+  if (profile !== "coding" || hasExplicitCategories || explicitProjectFilter) return undefined;
   return inferredProject() || undefined;
 }
 
@@ -1013,19 +1023,26 @@ async function runMemory(args, { positional, options, filterArgs }) {
         const explicitCategories = validateCategories(categoryOption(options));
         const categories = explicitCategories.length ? explicitCategories : PROFILE_CATEGORIES[profile];
         const minScore = optionMinScore(options);
+        const parsedMetadata = metadata(options.meta);
+        const parsedFilters = parseAllFilters(filterArgs);
         const requestBody = {
           query,
           profile,
           ...(categories ? { categories } : {}),
-          project: recallProject(profile, explicitCategories.length > 0, options.project),
+          project: recallProject(
+            profile,
+            explicitCategories.length > 0,
+            options.project,
+            hasExplicitProjectFilter(parsedMetadata, parsedFilters),
+          ),
           compact: !options.full,
           limit: optionInteger(options, "limit", command === "context" ? 10 : 3, { min: 1, max: 50 }),
           include_inactive: Boolean(options.inactive),
           explain: options.explain ? true : undefined,
           min_score: minScore,
-          metadata: metadata(options.meta),
+          metadata: parsedMetadata,
           recency_decay: optionRecencyDecay(options),
-          filters: parseAllFilters(filterArgs),
+          filters: parsedFilters,
         };
         const response = await request("/v1/recall", "POST", requestBody, config);
         result = options.full ? fullRecall(response, categories) : compactRecall(response, categories);
