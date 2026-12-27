@@ -27,7 +27,7 @@ STATUS = re.compile(
 )
 
 
-def is_status_report(memory, now):
+def is_status_report_candidate(memory, now):
     meta = memory.get("metadata") or {}
     if meta.get("source") not in HOOK_SOURCES or (meta.get("lifecycle_status") or "active") != "active":
         return False
@@ -41,6 +41,16 @@ def is_status_report(memory, now):
             return False
     except (KeyError, TypeError, ValueError):
         return False
+    metadata_text = " ".join((str(meta.get("enrichment_title") or ""), str(meta.get("enrichment_summary") or "")))
+    if LESSON.search(metadata_text):
+        return False
+    return True
+
+
+def is_status_report(memory, now):
+    if not is_status_report_candidate(memory, now):
+        return False
+    meta = memory.get("metadata") or {}
     # Hooks add the same closing line to every note.
     document = re.sub(r"Future agent value:.*", "", memory.get("document") or "", flags=re.S)
     text = " ".join((document, str(meta.get("enrichment_title") or ""), str(meta.get("enrichment_summary") or "")))

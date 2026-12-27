@@ -10,7 +10,7 @@ import time
 import requests
 from requests.adapters import HTTPAdapter
 
-from prune_notes import HOOK_SOURCES, is_status_report
+from prune_notes import HOOK_SOURCES, is_status_report, is_status_report_candidate
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -38,13 +38,19 @@ REFLECTION_BATCH_SIZE = 20
 MAX_SYNTHESIS_BATCHES_PER_PASS = 5
 DEFAULT_UPDATE_CONCURRENCY = 8
 PRUNE_INTERVAL_SECONDS = 86400
+MAX_PRUNE_PAGES_PER_SOURCE = 20
 
 candidate_before_id = None
+prune_before_ids = {}
 
 
 def reset_candidate_cursor():
     global candidate_before_id
     candidate_before_id = None
+
+
+def reset_prune_cursors():
+    prune_before_ids.clear()
 
 
 def _parse_positive_int(raw_value, default):
@@ -96,6 +102,28 @@ def close_http_session():
 atexit.register(close_http_session)
 
 
+def _normalize_memory_ids(ids):
+    if isinstance(ids, str):
+        raw_items = [part.strip() for part in ids.split(",") if part.strip()]
+    else:
+        raw_items = list(ids)
+    normalized = []
+    seen = set()
+    for raw in raw_items:
+        if isinstance(raw, bool):
+            raise ValueError("Memory IDs must be positive integers")
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid memory ID: {raw!r}") from exc
+        if value < 1:
+            raise ValueError(f"Memory IDs must be positive integers, got {value}")
+        if value not in seen:
+            seen.add(value)
+            normalized.append(value)
+    return normalized
+
+
 def get_memories(
     category,
     limit=MEMORY_PAGE_SIZE,
@@ -107,10 +135,57 @@ def get_memories(
     exclude_retention=None,
     has_scope=None,
     document_max_chars=1000,
+    include_document=True,
+    ids=None,
     session=None,
 ):
     active_session = session or get_http_session()
     headers = {"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"}
+    base_params = {"include_inactive": "false"}
+    if not include_document:
+        base_params["include_document"] = "false"
+    elif document_max_chars is not None:
+        base_params["document_max_chars"] = document_max_chars
+    if reflected is not None:
+        base_params["reflected"] = reflected
+    if source is not None:
+        base_params["source"] = source
+    if exclude_source is not None:
+        base_params["exclude_source"] = exclude_source
+    if exclude_retention is not None:
+        base_params["exclude_retention"] = exclude_retention
+    if has_scope is not None:
+        base_params["has_scope"] = str(has_scope).lower() if isinstance(has_scope, bool) else has_scope
+
+    if ids is not None:
+        if before_id is not None:
+            raise ValueError("Cannot combine ids with before_id")
+        normalized_ids = _normalize_memory_ids(ids)
+        if not normalized_ids:
+            return [], None
+        memories = []
+        for start in range(0, len(normalized_ids), MEMORY_PAGE_SIZE):
+            chunk = normalized_ids[start : start + MEMORY_PAGE_SIZE]
+            params = {
+                **base_params,
+                "ids": ",".join(str(item) for item in chunk),
+                "limit": len(chunk),
+            }
+            resp = active_session.get(
+                f"{AGENTMEMORY_URL}/memories/{category}",
+                params=params,
+                headers=headers,
+                timeout=30,
+            )
+            resp.raise_for_status()
+            if resp.status_code != 200:
+                raise requests.HTTPError(
+                    f"Unexpected HTTP {resp.status_code} fetching {category} memories",
+                    response=resp,
+                )
+            memories.extend(resp.json().get("memories") or [])
+        return memories, None
+
     page_size = max(1, min(int(limit), MEMORY_PAGE_SIZE))
     page_cap = max(0, int(max_pages))
     memories = []
@@ -118,19 +193,7 @@ def get_memories(
     next_cursor = None
 
     for _ in range(page_cap):
-        params = {"limit": page_size, "include_inactive": "false"}
-        if document_max_chars is not None:
-            params["document_max_chars"] = document_max_chars
-        if reflected is not None:
-            params["reflected"] = reflected
-        if source is not None:
-            params["source"] = source
-        if exclude_source is not None:
-            params["exclude_source"] = exclude_source
-        if exclude_retention is not None:
-            params["exclude_retention"] = exclude_retention
-        if has_scope is not None:
-            params["has_scope"] = str(has_scope).lower() if isinstance(has_scope, bool) else has_scope
+        params = {**base_params, "limit": page_size}
         if current_before_id is not None:
             params["before_id"] = current_before_id
         resp = active_session.get(
@@ -428,34 +491,69 @@ async def reflection_pass():
     candidate_before_id = next_before_id
 
 
-def prune_status_notes():
+def prune_status_notes(max_pages_per_source=None):
     now = time.time()
+    page_budget = (
+        MAX_PRUNE_PAGES_PER_SOURCE
+        if max_pages_per_source is None
+        else max(0, int(max_pages_per_source))
+    )
     archived = 0
     for source in HOOK_SOURCES:
-        memories, _ = get_memories("agent", source=source, document_max_chars=None)
-        for memory in memories:
-            if not is_status_report(memory, now):
-                continue
-            try:
-                get_http_session().post(
-                    f"{AGENTMEMORY_URL}/update",
-                    json={
-                        "id": str(memory["id"]),
-                        "category": "agent",
-                        "metadata": {
-                            "lifecycle_status": "archived",
-                            "archived_at": datetime.now(timezone.utc).isoformat(),
-                            "archive_reason": "Automatic note that only reports finished work",
-                            "archived_by": "memory-pruner",
-                            "modified_by": "memory-pruner",
-                        },
-                    },
-                    headers={"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"},
-                    timeout=30,
-                ).raise_for_status()
-                archived += 1
-            except requests.RequestException as exc:
-                logger.warning("Could not archive memory %s: %s", memory["id"], type(exc).__name__)
+        cursor = prune_before_ids.get(source)
+        for _ in range(page_budget):
+            page, next_cursor = get_memories(
+                "agent",
+                limit=MEMORY_PAGE_SIZE,
+                max_pages=1,
+                before_id=cursor,
+                source=source,
+                exclude_retention="durable",
+                include_document=False,
+                document_max_chars=None,
+            )
+            if not page:
+                prune_before_ids[source] = None
+                break
+            candidate_ids = [
+                memory["id"]
+                for memory in page
+                if memory.get("id") is not None and is_status_report_candidate(memory, now)
+            ]
+            if candidate_ids:
+                full_memories, _ = get_memories(
+                    "agent",
+                    ids=candidate_ids,
+                    include_document=True,
+                    document_max_chars=None,
+                )
+                for memory in full_memories:
+                    if not is_status_report(memory, now):
+                        continue
+                    try:
+                        get_http_session().post(
+                            f"{AGENTMEMORY_URL}/update",
+                            json={
+                                "id": str(memory["id"]),
+                                "category": "agent",
+                                "metadata": {
+                                    "lifecycle_status": "archived",
+                                    "archived_at": datetime.now(timezone.utc).isoformat(),
+                                    "archive_reason": "Automatic note that only reports finished work",
+                                    "archived_by": "memory-pruner",
+                                    "modified_by": "memory-pruner",
+                                },
+                            },
+                            headers={"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"},
+                            timeout=30,
+                        ).raise_for_status()
+                        archived += 1
+                    except requests.RequestException as exc:
+                        logger.warning("Could not archive memory %s: %s", memory["id"], type(exc).__name__)
+            cursor = next_cursor
+            prune_before_ids[source] = cursor
+            if cursor is None:
+                break
     logger.info("Archived %d automatic status notes", archived)
     return archived
 
