@@ -243,6 +243,10 @@ LOCAL_BACKEND=0 LOCAL_DB=0 LOCAL_OLLAMA=0 make up
 
 In attach mode, set `MEMORY_BACKEND_URL` to the backend you already run and make sure the gateway token matches what that backend expects.
 
+Before opening the dashboard, set `MEMORY_DASHBOARD_PASSWORD` in `.env` and sign in as `memory`. Without it every dashboard page returns HTTP 403 (see [Protecting the operator dashboard](#protecting-the-operator-dashboard)).
+
+**Upgrading:** earlier releases served the overview, settings and token pages without a password. If `.env` has no `MEMORY_DASHBOARD_PASSWORD`, set one before you update, then recreate `memory-dashboard`. `MEMORY_READER_TRUST_PROXY=true` no longer opens `/access` or `/settings`. This includes hosts that update automatically through the `remote-update` profile.
+
 ## Compose model
 
 The root `compose.yml` is the canonical deployment file.
