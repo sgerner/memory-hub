@@ -22,6 +22,7 @@ import {
 	originalHref,
 	parseRelatedLinks,
 	parseThreadOffset,
+	supersededNoticeFor,
 	supersessionTarget,
 	threadSnippet
 } from './memory-reader.ts';
@@ -1068,4 +1069,107 @@ test('isSupersededMemory recognises a successor hidden by a restricted gateway',
 	assert.equal(isSupersededMemory({ metadata: { lifecycle_status: 'archived', superseded: true } }), true);
 	assert.equal(isSupersededMemory({ lifecycle_status: 'superseded', metadata: {} }), true);
 	assert.equal(isSupersededMemory({ metadata: { lifecycle_status: 'archived' } }), false);
+});
+
+test('supersededNoticeFor covers active heads, non-active heads, replacementTarget fallback, redacted records, predecessor-only chains, and non-superseded records', () => {
+	// Active non-current head
+	const supersededMemory = {
+		category: 'agent',
+		lifecycle_status: 'archived',
+		metadata: { superseded_by_category: 'agent', superseded_by_id: 'mem-2' }
+	};
+	const activeHeadNotice = supersededNoticeFor(supersededMemory, {
+		items: [],
+		requestedIndex: 0,
+		head: {
+			category: 'agent',
+			id: 'mem-3',
+			lifecycleStatus: 'active',
+			href: '/memories/agent/mem-3',
+			isCurrent: false
+		},
+		count: 3,
+		truncated: false,
+		brokenLink: false
+	});
+	assert.deepEqual(activeHeadNotice, {
+		message: "Superseded revision: a newer active version exists (3 revisions in chain). Superseded memories can't be restored.",
+		actionLabel: 'Open active head',
+		actionHref: '/memories/agent/mem-3'
+	});
+
+	// Non-active non-current head
+	const archivedHeadNotice = supersededNoticeFor(supersededMemory, {
+		items: [],
+		requestedIndex: 0,
+		head: {
+			category: 'agent',
+			id: 'mem-2',
+			lifecycleStatus: 'archived',
+			href: '/memories/agent/mem-2',
+			isCurrent: false
+		},
+		count: 2,
+		truncated: false,
+		brokenLink: false
+	});
+	assert.deepEqual(archivedHeadNotice, {
+		message: "Superseded revision: a newer revision exists (2 revisions in chain). Superseded memories can't be restored.",
+		actionLabel: 'Open latest revision',
+		actionHref: '/memories/agent/mem-2'
+	});
+
+	// Replacement target fallback when historyStream fails transiently (history is null)
+	const replacementFallback = supersededNoticeFor(supersededMemory, null);
+	assert.deepEqual(replacementFallback, {
+		message: "Superseded revision: a newer revision exists (agent / #mem-2). Superseded memories can't be restored.",
+		actionLabel: 'Open replacement',
+		actionHref: '/memories/agent/mem-2'
+	});
+
+	// Redacted superseded record with null history
+	const redactedMemory = {
+		category: 'agent',
+		lifecycle_status: 'superseded',
+		metadata: { lifecycle_status: 'archived', superseded: true }
+	};
+	const redactedNotice = supersededNoticeFor(redactedMemory, null);
+	assert.deepEqual(redactedNotice, {
+		message:
+			"Superseded revision: this record has been replaced by a memory outside the categories enabled on this gateway. Superseded memories can't be restored.",
+		actionLabel: null,
+		actionHref: null
+	});
+
+	// Redacted superseded record with predecessor-only history chain (head.isCurrent === true)
+	const predecessorOnlyRedacted = {
+		category: 'agent',
+		lifecycle_status: 'superseded',
+		metadata: { supersedes_id: 'mem-0', superseded: true }
+	};
+	const predecessorOnlyNotice = supersededNoticeFor(predecessorOnlyRedacted, {
+		items: [],
+		requestedIndex: 1,
+		head: {
+			category: 'agent',
+			id: 'mem-1',
+			lifecycleStatus: 'superseded',
+			href: '/memories/agent/mem-1',
+			isCurrent: true
+		},
+		count: 2,
+		truncated: false,
+		brokenLink: false
+	});
+	assert.deepEqual(predecessorOnlyNotice, redactedNotice);
+
+	// Non-superseded records return null even if history is passed
+	assert.equal(
+		supersededNoticeFor({ category: 'agent', lifecycle_status: 'active', metadata: {} }, null),
+		null
+	);
+	assert.equal(
+		supersededNoticeFor({ category: 'agent', lifecycle_status: 'archived', metadata: { supersedes_id: 'mem-0' } }, null),
+		null
+	);
 });
